@@ -1,0 +1,51 @@
+[package]
+name = "mdcap"
+description = "The resident program of mdcap: tray icon, hotkeys, notifications and the standby capture child"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+default-run = "mdcap"
+
+[lib]
+name = "mdcap"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mdcap"
+path = "src/main.rs"
+
+# A stand-in for mdcap-app.exe that speaks the standby protocol, for the tests and --selftest.
+[[bin]]
+name = "mdcap-fake-app"
+path = "src/bin/mdcap-fake-app.rs"
+
+[dependencies]
+mdcap-model = { path = "../mdcap-model" }
+mdcap-proto = { path = "../mdcap-proto" }
+
+# System interfaces only. No graphics feature (Direct3D, DXGI, composition) is named, and the
+# import test in tests/imports.rs keeps it that way: see NOTES.md for why.
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]

@@ -1,0 +1,352 @@
+//! The tray menu as data: which items, in which order, enabled or not, checked or not.
+//!
+//! [`build`] makes the list from the resident's state, and [`Command::from_id`] turns the number
+//! `TrackPopupMenuEx` returns back into what was chosen. The system edge turns the list into a
+//! native popup menu and acts on the command; nothing here touches a menu handle.
+//!
+//! Deliberately not here: showing the menu, the foreground rule for tray menus, and doing what a
+//! command asks.
+
+use mdcap_model::keytable::{After, Mode};
+
+use crate::keys::RowState;
+
+/// What a menu item asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Capture a region (as the first `select` row would).
+    CaptureRegion,
+    /// Capture the window under the pointer.
+    CaptureWindow,
+    /// Capture the display under the pointer.
+    CaptureScreen,
+    /// Capture a region after five seconds.
+    CaptureDelayed,
+    /// Record (not built yet; the item is disabled).
+    Record,
+    /// Open the main window (not built yet; the item is disabled).
+    Open,
+    /// Let go of every hotkey, or take them again.
+    PauseHotkeys,
+    /// Turn off the Windows screenshot keys (route a of open question 1).
+    TakeWindowsKeys,
+    /// Put the Windows screenshot keys back.
+    GiveWindowsKeysBack,
+    /// Leave mdcap.
+    Quit,
+}
+
+impl Command {
+    /// The menu item id of the command; ids start at 100 so they cannot meet the rows' ids.
+    pub const fn id(self) -> u32 {
+        match self {
+            Command::CaptureRegion => 100,
+            Command::CaptureWindow => 101,
+            Command::CaptureScreen => 102,
+            Command::CaptureDelayed => 103,
+            Command::Record => 104,
+            Command::Open => 105,
+            Command::PauseHotkeys => 106,
+            Command::TakeWindowsKeys => 107,
+            Command::GiveWindowsKeysBack => 108,
+            Command::Quit => 109,
+        }
+    }
+
+    /// The command an item id stands for; `None` for 0 (the menu was dismissed) or an id of no
+    /// command, such as an item of the Keys submenu.
+    pub fn from_id(id: u32) -> Option<Command> {
+        [
+            Command::CaptureRegion,
+            Command::CaptureWindow,
+            Command::CaptureScreen,
+            Command::CaptureDelayed,
+            Command::Record,
+            Command::Open,
+            Command::PauseHotkeys,
+            Command::TakeWindowsKeys,
+            Command::GiveWindowsKeysBack,
+            Command::Quit,
+        ]
+        .into_iter()
+        .find(|c| c.id() == id)
+    }
+
+    /// The capture a capture command takes, given the first `select` row's after-capture choice
+    /// (`AsSetting` when there is no such row); `None` for commands that do not capture.
+    pub fn capture(self, select_after: After) -> Option<(Mode, After)> {
+        match self {
+            Command::CaptureRegion => Some((Mode::Select, select_after)),
+            Command::CaptureWindow => Some((Mode::Window, After::AsSetting)),
+            Command::CaptureScreen => Some((Mode::Display, After::AsSetting)),
+            Command::CaptureDelayed => Some((Mode::SelectAfterDelay(5), After::AsSetting)),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of the menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    /// A line between groups.
+    Separator,
+    /// A command. `text` may hold a tab, after which Windows right-aligns the rest.
+    Entry {
+        /// The item's id, which `TrackPopupMenuEx` returns.
+        id: u32,
+        /// What the item says.
+        text: String,
+        /// Whether it can be chosen.
+        enabled: bool,
+        /// Whether it shows a check mark.
+        checked: bool,
+    },
+    /// A submenu.
+    Sub {
+        /// What the item says.
+        text: String,
+        /// The submenu's entries.
+        items: Vec<Item>,
+    },
+}
+
+/// The ids of the Keys submenu's rows: the row index plus this. They are shown, not chosen.
+pub const ROW_ID_BASE: u32 = 1000;
+
+/// What the menu depends on.
+pub struct MenuState<'a> {
+    /// The rows with their registration.
+    pub rows: &'a [RowState],
+    /// Whether "Pause hotkeys" is on.
+    pub paused: bool,
+    /// Whether the Windows keys are taken (a backup of the old values exists).
+    pub windows_keys_taken: bool,
+    /// The standby child's state in one word, shown at the foot of the Keys submenu.
+    pub standby: &'a str,
+}
+
+/// The tray menu for this state.
+///
+/// The order is the design's: the four captures, Record and Open (both disabled until they are
+/// built), Pause hotkeys, the Keys submenu, the Windows keys command, Quit. A table with no rows
+/// gives a Keys submenu with one disabled line that says so.
+pub fn build(state: &MenuState<'_>) -> Vec<Item> {
+    let entry = |command: Command, text: &str, enabled: bool, checked: bool| Item::Entry {
+        id: command.id(),
+        text: String::from(text),
+        enabled,
+        checked,
+    };
+    let mut keys: Vec<Item> = state
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| Item::Entry {
+            id: ROW_ID_BASE + u32::try_from(i).unwrap_or(0),
+            text: row.menu_text(),
+            enabled: false,
+            checked: false,
+        })
+        .collect();
+    if keys.is_empty() {
+        keys.push(Item::Entry {
+            id: ROW_ID_BASE,
+            text: String::from("No keys in the table"),
+            enabled: false,
+            checked: false,
+        });
+    }
+    keys.push(Item::Separator);
+    keys.push(Item::Entry {
+        id: ROW_ID_BASE - 1,
+        text: format!("Capture helper\t{}", state.standby),
+        enabled: false,
+        checked: false,
+    });
+    vec![
+        entry(Command::CaptureRegion, "Capture region", true, false),
+        entry(Command::CaptureWindow, "Capture window", true, false),
+        entry(Command::CaptureScreen, "Capture screen", true, false),
+        entry(
+            Command::CaptureDelayed,
+            "Capture after 5 seconds",
+            true,
+            false,
+        ),
+        Item::Separator,
+        entry(Command::Record, "Record\tnot built yet", false, false),
+        entry(Command::Open, "Open mdcap\tnot built yet", false, false),
+        Item::Separator,
+        entry(Command::PauseHotkeys, "Pause hotkeys", true, state.paused),
+        Item::Sub {
+            text: String::from("Keys"),
+            items: keys,
+        },
+        if state.windows_keys_taken {
+            entry(
+                Command::GiveWindowsKeysBack,
+                "Give the Windows keys back\u{2026}",
+                true,
+                false,
+            )
+        } else {
+            entry(
+                Command::TakeWindowsKeys,
+                "Take the Windows screenshot keys\u{2026}",
+                true,
+                false,
+            )
+        },
+        Item::Separator,
+        entry(Command::Quit, "Quit", true, false),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::{Held, plan};
+    use mdcap_model::keytable::KeyTable;
+
+    fn ids(items: &[Item]) -> Vec<u32> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Entry { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn find(items: &[Item], command: Command) -> &Item {
+        items
+            .iter()
+            .find(|i| matches!(i, Item::Entry { id, .. } if *id == command.id()))
+            .unwrap()
+    }
+
+    #[test]
+    fn every_command_id_reads_back_and_zero_is_nothing() {
+        for id in 100..110 {
+            assert_eq!(Command::from_id(id).unwrap().id(), id);
+        }
+        assert_eq!(Command::from_id(0), None);
+        assert_eq!(Command::from_id(ROW_ID_BASE), None);
+    }
+
+    #[test]
+    fn captures_map_to_modes_and_others_to_nothing() {
+        assert_eq!(
+            Command::CaptureRegion.capture(After::Quiet),
+            Some((Mode::Select, After::Quiet))
+        );
+        assert_eq!(
+            Command::CaptureDelayed.capture(After::Quiet),
+            Some((Mode::SelectAfterDelay(5), After::AsSetting))
+        );
+        assert_eq!(
+            Command::CaptureWindow.capture(After::Quiet).unwrap().0,
+            Mode::Window
+        );
+        assert_eq!(
+            Command::CaptureScreen.capture(After::Quiet).unwrap().0,
+            Mode::Display
+        );
+        assert_eq!(Command::Quit.capture(After::Quiet), None);
+    }
+
+    #[test]
+    fn the_menu_has_the_designs_order_with_record_and_open_disabled() {
+        let (rows, _) = plan(&KeyTable::defaults());
+        let items = build(&MenuState {
+            rows: &rows,
+            paused: false,
+            windows_keys_taken: false,
+            standby: "ready",
+        });
+        assert_eq!(
+            ids(&items),
+            vec![100, 101, 102, 103, 104, 105, 106, 107, 109]
+        );
+        assert!(matches!(
+            find(&items, Command::Record),
+            Item::Entry { enabled: false, .. }
+        ));
+        assert!(matches!(
+            find(&items, Command::Open),
+            Item::Entry { enabled: false, .. }
+        ));
+        assert!(matches!(
+            find(&items, Command::PauseHotkeys),
+            Item::Entry { checked: false, .. }
+        ));
+    }
+
+    #[test]
+    fn pause_is_checked_and_the_windows_keys_item_turns_into_give_back() {
+        let items = build(&MenuState {
+            rows: &[],
+            paused: true,
+            windows_keys_taken: true,
+            standby: "ready",
+        });
+        assert!(matches!(
+            find(&items, Command::PauseHotkeys),
+            Item::Entry { checked: true, .. }
+        ));
+        assert!(ids(&items).contains(&Command::GiveWindowsKeysBack.id()));
+        assert!(!ids(&items).contains(&Command::TakeWindowsKeys.id()));
+    }
+
+    #[test]
+    fn the_keys_submenu_lists_each_row_with_its_state_and_the_helper() {
+        let (mut rows, _) =
+            plan(&KeyTable::parse("Ctrl+Alt+F10 = select\nCtrl+Alt+F11 = window\n").table);
+        rows[0].held = Held::Yes;
+        rows[1].held = Held::Refused(String::from("taken"));
+        let items = build(&MenuState {
+            rows: &rows,
+            paused: false,
+            windows_keys_taken: false,
+            standby: "stopped",
+        });
+        let Some(Item::Sub { items: keys, .. }) =
+            items.iter().find(|i| matches!(i, Item::Sub { .. }))
+        else {
+            panic!("no Keys submenu");
+        };
+        let texts: Vec<&str> = keys
+            .iter()
+            .filter_map(|i| match i {
+                Item::Entry { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Ctrl+Alt+F10  select\tregistered",
+                "Ctrl+Alt+F11  window\trefused: taken",
+                "Capture helper\tstopped"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_table_says_so_in_the_keys_submenu() {
+        let items = build(&MenuState {
+            rows: &[],
+            paused: false,
+            windows_keys_taken: false,
+            standby: "ready",
+        });
+        let Some(Item::Sub { items: keys, .. }) =
+            items.iter().find(|i| matches!(i, Item::Sub { .. }))
+        else {
+            panic!();
+        };
+        assert!(
+            matches!(&keys[0], Item::Entry { text, enabled: false, .. } if text == "No keys in the table")
+        );
+    }
+}

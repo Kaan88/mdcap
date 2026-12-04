@@ -1,0 +1,1135 @@
+//! The resident program: a hidden window, the tray icon, the hotkeys, the notifications, the
+//! standby child, and the one loop that waits for all of them.
+//!
+//! **One thread, asleep while idle.** The loop waits in `MsgWaitForMultipleObjectsEx` on the
+//! message queue plus, while a child exists, the event of the outstanding read on its output and
+//! its process handle (see [`super::child`]). The wait has no time limit unless the standby
+//! machine has a deadline, which it has only while a child is starting (its five-second ready
+//! limit) or during a back-off wait. With a ready standby child, nothing wakes the thread until a
+//! key, a tray click, a notification or a line from the child arrives. There is no timer, no
+//! polling, no file watching and no other thread. (A timer exists for one moment only when a test
+//! asks the menu to close itself, `MDCAP_MENU_CLOSE_MS`; it is killed with the menu.)
+//!
+//! **The window** is a zero-sized `WS_OVERLAPPED` top-level window that is never shown: a
+//! message-only window would miss the broadcasts (`TaskbarCreated`, `WM_POWERBROADCAST`), as S1
+//! and S3 found. It never takes focus, except for the tray menu (see [`Resident::show_menu`]).
+//!
+//! **State** lives in a thread-local `App`. The window procedure borrows it briefly for each
+//! message and never while a modal loop (the menu, a message box) runs; a message that arrives
+//! while it is borrowed (a message sent to us while we wait inside a system call) is posted
+//! again to be handled a moment later.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use mdcap_model::keytable::{After, KeyTable};
+use mdcap_proto::{FromChild, ToChild};
+use windows::Win32::Foundation::{
+    HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, INFINITE};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
+
+use super::child::{Child, Job};
+use super::log::Log;
+use super::{now_ms, qpc, wide};
+use crate::args::Request;
+use crate::icon;
+use crate::keys::{self, Held, RowState};
+use crate::menu::{self, Command, Item, MenuState};
+use crate::standby::{Action, ChildId, Event, Shot, Standby};
+use crate::status::Status;
+use crate::takeover;
+
+/// The tray icon's callback message.
+const WM_TRAY: u32 = WM_APP + 1;
+/// Posted to show the menu after a second start's request has been answered.
+const WM_SHOW_MENU: u32 = WM_APP + 2;
+/// Posted to serve the queued requests.
+const WM_SERVE: u32 = WM_APP + 3;
+/// The timer that closes the menu in a test.
+const MENU_CLOSE_TIMER: usize = 77;
+/// `PBT_APMSUSPEND`, `PBT_APMRESUMESUSPEND` and `PBT_APMRESUMEAUTOMATIC`.
+const PBT_APMSUSPEND: u32 = 0x4;
+const PBT_APMRESUMESUSPEND: u32 = 0x7;
+const PBT_APMRESUMEAUTOMATIC: u32 = 0x12;
+/// `WTS_SESSION_LOCK` and `WTS_SESSION_UNLOCK`.
+const WTS_SESSION_LOCK: u32 = 7;
+const WTS_SESSION_UNLOCK: u32 = 8;
+
+/// `NIN_KEYSELECT`: the icon chosen with the keyboard (`NIN_SELECT | NINF_KEY`).
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Requests from second starts, with the counter reading at their arrival, waiting to be
+    /// served by the loop (never answered "failed" because the resident was busy).
+    static REQUESTS: RefCell<VecDeque<(Request, u64)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// What the resident is started with.
+pub struct Config {
+    /// The key table file; it need not exist.
+    pub keys: PathBuf,
+    /// Whether `keys` was given on the command line (then a missing file is an error in the log,
+    /// not the defaults' quiet case).
+    pub keys_given: bool,
+    /// The capture child's executable.
+    pub app: PathBuf,
+    /// The log file.
+    pub log: PathBuf,
+    /// The hidden window's title, which tells instances apart.
+    pub title: String,
+}
+
+/// The tray icon's two pictures at one size.
+struct Icons {
+    normal: HICON,
+    warning: HICON,
+}
+
+impl Icons {
+    fn new(dpi: u32) -> Icons {
+        let size = icon::size_for_dpi(dpi);
+        Icons {
+            normal: make_icon(size, false),
+            warning: make_icon(size, true),
+        }
+    }
+}
+
+impl Drop for Icons {
+    fn drop(&mut self) {
+        // SAFETY: icons we created; destroying a null handle fails harmlessly.
+        unsafe {
+            let _ = DestroyIcon(self.normal);
+            let _ = DestroyIcon(self.warning);
+        }
+    }
+}
+
+/// The DPI of the tray window (the system's when the window gives none).
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: reads the DPI of our own window, or of the system.
+    unsafe {
+        match GetDpiForWindow(hwnd) {
+            0 => GetDpiForSystem(),
+            d => d,
+        }
+    }
+}
+
+/// An icon handle made from the drawn camera, or the system's application icon if that fails.
+fn make_icon(size: u32, warning: bool) -> HICON {
+    let pixels = icon::camera(size, warning);
+    if let Some(bytes) = icon::resource(size, &pixels) {
+        // SAFETY: the bytes are a complete icon resource built by `icon::resource`.
+        if let Ok(h) = unsafe {
+            CreateIconFromResourceEx(
+                &bytes,
+                true,
+                0x0003_0000,
+                size as i32,
+                size as i32,
+                LR_DEFAULTCOLOR,
+            )
+        } {
+            return h;
+        }
+    }
+    // SAFETY: a shared system icon.
+    unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+}
+
+/// Everything the resident holds.
+struct App {
+    hwnd: HWND,
+    log: Log,
+    rows: Vec<RowState>,
+    paused: bool,
+    standby: Standby,
+    children: Vec<(ChildId, Child)>,
+    job: Job,
+    dpi: u32,
+    app: PathBuf,
+    icons: Icons,
+    icon_added: bool,
+    menu_close_ms: Option<u32>,
+}
+
+/// The resident.
+pub struct Resident;
+
+impl Resident {
+    /// Run the resident until it is asked to quit; the process's exit code.
+    pub fn run(config: Config) -> i32 {
+        // SAFETY: process-wide setting made before any window exists.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let mut log = Log::new(config.log.clone());
+        log.line(&format!(
+            "start: pid {} keys={} app={}",
+            std::process::id(),
+            config.keys.display(),
+            config.app.display()
+        ));
+        let job = match Job::new() {
+            Ok(j) => j,
+            Err(e) => {
+                log.line(&format!("start failed: no job object: {}", e.message()));
+                return 1;
+            }
+        };
+        let table = load_table(&config, &mut log);
+        let (rows, notes) = keys::plan(&table);
+        for note in notes {
+            log.line(&note);
+        }
+        let hwnd = match create_window(&config.title) {
+            Ok(h) => h,
+            Err(e) => {
+                log.line(&format!("start failed: no window: {e}"));
+                return 1;
+            }
+        };
+        // SAFETY: registers for this session's lock and unlock messages on our window.
+        if let Err(e) = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } {
+            log.line(&format!(
+                "session notifications not available: {}",
+                e.message()
+            ));
+        }
+        let menu_close_ms = std::env::var("MDCAP_MENU_CLOSE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        let app = App {
+            hwnd,
+            log,
+            rows,
+            paused: false,
+            standby: Standby::new(),
+            children: Vec::new(),
+            job,
+            app: config.app,
+            dpi: window_dpi(hwnd),
+            icons: Icons::new(window_dpi(hwnd)),
+            icon_added: false,
+            menu_close_ms,
+        };
+        APP.with(|cell| *cell.borrow_mut() = Some(app));
+        with_app(|a| {
+            a.register_all("start");
+            a.tray(false);
+            a.feed(Event::Begin);
+            a.log.flush();
+        });
+        let code = run_loop();
+        APP.with(|cell| {
+            if let Some(mut a) = cell.borrow_mut().take() {
+                a.shutdown();
+            }
+        });
+        code
+    }
+}
+
+/// Borrow the app for one step; `None` when it is already borrowed or gone.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut guard) => guard.as_mut().map(f),
+        Err(_) => None,
+    })
+}
+
+/// Whether the app is free to borrow now.
+fn app_free() -> bool {
+    APP.with(|cell| cell.try_borrow_mut().is_ok())
+}
+
+/// The key table: the file, or the defaults when the file does not exist.
+fn load_table(config: &Config, log: &mut Log) -> KeyTable {
+    match std::fs::read_to_string(&config.keys) {
+        Ok(text) => {
+            let parsed = KeyTable::parse(&text);
+            for e in &parsed.errors {
+                log.line(&format!("keys: {}: {e}", config.keys.display()));
+            }
+            log.line(&format!(
+                "keys: {} rows from {}",
+                parsed.table.len(),
+                config.keys.display()
+            ));
+            parsed.table
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !config.keys_given => {
+            log.line("keys: no key table file; using the four default rows");
+            KeyTable::defaults()
+        }
+        Err(e) => {
+            log.line(&format!(
+                "keys: cannot read {}: {e}; using the default rows",
+                config.keys.display()
+            ));
+            KeyTable::defaults()
+        }
+    }
+}
+
+fn create_window(title: &str) -> Result<HWND, String> {
+    let class = wide(super::single::CLASS);
+    let title = wide(title);
+    // SAFETY: registers our class and creates a hidden window; the strings outlive the calls.
+    unsafe {
+        let instance = GetModuleHandleW(None).map_err(|e| e.message().to_string())?;
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(windows::core::w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .map_err(|e| e.message().to_string())
+    }
+}
+
+/// The wait loop. Returns the exit code of `WM_QUIT`.
+///
+/// After every wake-up, whatever woke it, the children's pipes and exits are read first (without
+/// waiting), then a due deadline is acted on, then the queued log lines are written. So a `ready`
+/// line that arrived while a menu or message box held the thread is seen before the ready limit
+/// is judged, and the disk is touched only after the work of the wake-up is done.
+fn run_loop() -> i32 {
+    loop {
+        let Some((handles, deadline)) = with_app(|a| (a.wait_handles(), a.standby.deadline()))
+        else {
+            return 1;
+        };
+        let raw: Vec<_> = handles.iter().map(|(h, _, _)| *h).collect();
+        let timeout = match deadline {
+            Some(d) => d.saturating_sub(now_ms()).min(u64::from(INFINITE - 1)) as u32,
+            None => INFINITE,
+        };
+        // SAFETY: waits on handles owned by the app, which are not closed during the wait.
+        let r = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&raw), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        let n = raw.len() as u32;
+        if r == WAIT_FAILED {
+            with_app(|a| {
+                a.log.line("loop: the wait failed; quitting");
+                a.log.flush();
+            });
+            return 1;
+        } else if r.0 == WAIT_OBJECT_0.0 + n {
+            let mut msg = MSG::default();
+            // SAFETY: the usual message pump on this thread's queue.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return msg.wParam.0 as i32;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        with_app(|a| {
+            a.poll_children();
+            if a.standby.deadline().is_some_and(|d| now_ms() >= d) {
+                a.feed(Event::Tick);
+            }
+            a.log.flush();
+        });
+    }
+}
+
+impl App {
+    fn wait_handles(&self) -> Vec<(windows::Win32::Foundation::HANDLE, ChildId, bool)> {
+        self.children
+            .iter()
+            .flat_map(|(id, c)| c.wait_handles().into_iter().map(move |(h, r)| (h, *id, r)))
+            .collect()
+    }
+
+    fn child(&mut self, id: ChildId) -> Option<&mut Child> {
+        self.children.iter_mut().find(|(c, _)| *c == id).map(|(_, c)| c)
+    }
+
+    /// Give the machine an event and carry out what it says, including the events that carrying
+    /// it out produces (a start that fails, a write that fails). Log lines are only queued here.
+    fn feed(&mut self, event: Event) {
+        let mut queue = VecDeque::from([event]);
+        while let Some(event) = queue.pop_front() {
+            let warned = self.standby.warned();
+            for action in self.standby.step(event, now_ms()) {
+                match action {
+                    Action::Send(id, shot) => {
+                        let line = ToChild::Shot {
+                            mode: shot.mode,
+                            after: shot.after,
+                            hotkey_qpc: shot.qpc,
+                        }
+                        .encode();
+                        let result = match self.child(id) {
+                            Some(c) => c.write(&line),
+                            None => Err(String::from("no such child")),
+                        };
+                        if let Err(e) = result {
+                            queue.push_back(Event::WriteFailed(id, e));
+                        }
+                    }
+                    Action::Start(id) => match Child::start(&self.app, &self.job) {
+                        Ok(c) => {
+                            self.log.line(&format!("child {id}: started pid {}", c.pid));
+                            self.children.push((id, c));
+                        }
+                        Err(e) => queue.push_back(Event::StartFailed(id, e)),
+                    },
+                    Action::Kill(id) => {
+                        if let Some(at) = self.children.iter().position(|(c, _)| *c == id) {
+                            let (_, mut c) = self.children.remove(at);
+                            self.log.line(&format!("child {id}: killed pid {}", c.pid));
+                            c.kill();
+                        }
+                    }
+                    Action::SendQuit(id) => {
+                        if let Some(c) = self.child(id) {
+                            let _ = c.write(&ToChild::Quit.encode());
+                        }
+                    }
+                    Action::StartRole(role) => {
+                        let args = role.args();
+                        match super::child::start_role(&self.app, &args) {
+                            Ok(pid) => self
+                                .log
+                                .line(&format!("role: started {} (pid {pid})", args.join(" "))),
+                            Err(e) => self
+                                .log
+                                .line(&format!("role: could not start {}: {e}", args.join(" "))),
+                        }
+                    }
+                    Action::Log(text) => self.log.line(&text),
+                    Action::Warn(_) => {}
+                }
+            }
+            if warned != self.standby.warned() {
+                self.tray(false);
+            }
+        }
+    }
+
+    /// The machine's event for one line from child `id`.
+    fn line_event(id: ChildId, line: &str) -> Event {
+        match FromChild::decode(line) {
+            Ok(FromChild::Ready) => Event::Ready(id),
+            Ok(FromChild::Visible {
+                pixels_ms,
+                visible_ms,
+            }) => Event::Visible {
+                child: id,
+                pixels_ms,
+                visible_ms,
+            },
+            Ok(FromChild::Done { id: cap, outcome }) => Event::Done {
+                child: id,
+                id: cap,
+                outcome,
+            },
+            Ok(FromChild::Failed { reason }) => Event::Failed(id, reason),
+            Err(e) => Event::BadLine(id, format!("{e}: {:?}", line.trim_end())),
+        }
+    }
+
+    /// Read every child's finished reads and exits, without waiting.
+    fn poll_children(&mut self) {
+        let ids: Vec<ChildId> = self.children.iter().map(|(id, _)| *id).collect();
+        for id in ids {
+            while let Some(c) = self.child(id) {
+                if c.ended || !c.read_ready() {
+                    break;
+                }
+                let lines = c.collect();
+                for line in lines {
+                    self.feed(Self::line_event(id, &line));
+                }
+            }
+            let Some(c) = self.child(id) else { continue };
+            if c.has_exited() {
+                // The exit is final: what is already in the pipe is read, and the rest (a
+                // grandchild may hold the pipe open) is not waited for.
+                let lines = c.drain_now();
+                let code = c.exit_code();
+                let pid = c.pid;
+                for line in lines {
+                    self.feed(Self::line_event(id, &line));
+                }
+                if let Some(at) = self.children.iter().position(|(c, _)| *c == id) {
+                    self.children.remove(at);
+                    self.log
+                        .line(&format!("child {id}: pid {pid} exited with code {code}"));
+                    self.feed(Event::Exited(id, code));
+                }
+            }
+        }
+    }
+
+    /// Ask Windows for every row's key (after letting go of it, so a key held is verified), unless
+    /// paused. Each result is logged.
+    fn register_all(&mut self, why: &str) {
+        if self.paused {
+            return;
+        }
+        self.log.line(&format!("keys: registering ({why})"));
+        for (i, state) in self.rows.iter_mut().enumerate() {
+            if matches!(state.held, Held::Skipped(_)) {
+                self.log
+                    .line(&format!("  {}: {}", state.row.to_text(), state.held.text()));
+                continue;
+            }
+            let id = RowState::id(i);
+            let (mods, vk) = keys::hotkey_numbers(&state.row.key);
+            // SAFETY: registrations on our own window.
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), id);
+                state.held = match RegisterHotKey(Some(self.hwnd), id, HOT_KEY_MODIFIERS(mods), vk)
+                {
+                    Ok(()) => Held::Yes,
+                    Err(e) => Held::Refused(format!("0x{:08X} {}", e.code().0 as u32, e.message())),
+                };
+            }
+            self.log
+                .line(&format!("  {}: {}", state.row.to_text(), state.held.text()));
+        }
+        self.tray(false);
+    }
+
+    /// Let go of every key ("Pause hotkeys" or quitting).
+    fn unregister_all(&mut self, paused: bool) {
+        for (i, state) in self.rows.iter_mut().enumerate() {
+            if matches!(state.held, Held::Yes) {
+                // SAFETY: our own registration.
+                unsafe {
+                    let _ = UnregisterHotKey(Some(self.hwnd), RowState::id(i));
+                }
+            }
+            if paused && !matches!(state.held, Held::Skipped(_)) {
+                state.held = Held::Paused;
+            }
+        }
+    }
+
+    /// Add the tray icon (`add`, or when it is not there) or bring its picture and tooltip up to
+    /// date.
+    fn tray(&mut self, add: bool) {
+        let warning = keys::refused(&self.rows) > 0 || self.standby.warned();
+        let tip = keys::tooltip(&self.rows, self.paused, self.standby.word() == "stopped");
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: if warning {
+                self.icons.warning
+            } else {
+                self.icons.normal
+            },
+            ..Default::default()
+        };
+        for (out, unit) in data.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
+            *out = unit;
+        }
+        // SAFETY: the structure is complete and ours.
+        let added = unsafe {
+            let add_it = |data: &mut NOTIFYICONDATAW| {
+                let ok = Shell_NotifyIconW(NIM_ADD, data).as_bool();
+                if ok {
+                    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                    let _ = Shell_NotifyIconW(NIM_SETVERSION, data);
+                }
+                ok
+            };
+            if add || !self.icon_added {
+                // A new taskbar has no icon of ours; at start there is none either. If the add
+                // fails because the icon is in fact there, a modify brings it up to date.
+                add_it(&mut data) || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+            } else {
+                Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() || add_it(&mut data)
+            }
+        };
+        if added != self.icon_added {
+            self.log.line(if added {
+                "tray: icon shown"
+            } else {
+                "tray: icon could not be shown (no taskbar yet?)"
+            });
+        }
+        self.icon_added = added;
+    }
+
+    /// Resume, unlock or a new taskbar: put the icon back if needed and take the keys again.
+    fn recheck(&mut self, why: &str, new_taskbar: bool) {
+        if new_taskbar {
+            self.dpi = window_dpi(self.hwnd);
+            self.icons = Icons::new(self.dpi);
+            self.icon_added = false;
+        }
+        self.tray(new_taskbar);
+        if self.paused {
+            self.log
+                .line(&format!("keys: paused; not registering after {why}"));
+        } else {
+            self.register_all(why);
+        }
+    }
+
+    /// A capture asked for by a key, the tray or `--capture`; `qpc` was read first.
+    fn capture(&mut self, shot: Shot, source: &str) {
+        if matches!(
+            shot.mode,
+            mdcap_model::keytable::Mode::Record | mdcap_model::keytable::Mode::RecordLastRegion
+        ) {
+            self.log
+                .line(&format!("{source}: recording is not built yet; ignored"));
+            return;
+        }
+        let mode = shot.mode.to_text();
+        self.feed(Event::Hotkey(shot));
+        self.log.line(&format!("{source}: capture {mode}"));
+    }
+
+    /// The after-capture choice of the first `select` row.
+    fn select_after(&self) -> After {
+        keys::first_select(&self.rows)
+            .map(|r| r.after)
+            .unwrap_or(After::AsSetting)
+    }
+
+    /// The tray window's DPI changed: draw the icon again when its size changes.
+    fn dpi_changed(&mut self, dpi: u32) {
+        if icon::redraw_needed(self.dpi, dpi) {
+            self.log.line(&format!(
+                "tray: DPI {} -> {dpi}; icon redrawn at {} px",
+                self.dpi,
+                icon::size_for_dpi(dpi)
+            ));
+            self.icons = Icons::new(dpi);
+            self.dpi = dpi;
+            self.tray(false);
+        }
+        self.dpi = dpi;
+    }
+
+    fn status(&self) -> Status {
+        // SAFETY: the pseudo handle of this process.
+        let me = unsafe { GetCurrentProcess() };
+        let (private_bytes, working_set) = super::memory(me);
+        Status {
+            pid: std::process::id(),
+            paused: self.paused,
+            warning: keys::refused(&self.rows) > 0 || self.standby.warned(),
+            rows: self
+                .rows
+                .iter()
+                .map(|s| (s.row.to_text(), s.held.text()))
+                .collect(),
+            standby: String::from(self.standby.word()),
+            standby_pid: self
+                .standby
+                .current()
+                .and_then(|id| self.children.iter().find(|(c, _)| *c == id))
+                .map(|(_, c)| c.pid)
+                .unwrap_or(0),
+            failures: self.standby.failures(),
+            captures: self.standby.captures(),
+            private_bytes,
+            working_set,
+            cpu_ms: super::cpu_100ns(me).unwrap_or(0) as f64 / 10_000.0,
+        }
+    }
+
+    /// Quit: the child is told to quit and given a second, then the job closes on anything left.
+    fn shutdown(&mut self) {
+        let current = self.standby.current();
+        self.feed(Event::Quit);
+        for (id, mut c) in std::mem::take(&mut self.children) {
+            if Some(id) == current && !c.close_and_wait(1_000) {
+                self.log.line(&format!(
+                    "child {id}: pid {} did not quit in time; the job ends it",
+                    c.pid
+                ));
+            }
+        }
+        self.log.line("quit");
+        self.log.flush();
+    }
+}
+
+/// What a request from a second start does; whether it was done. `stamp` is the counter
+/// reading taken when the request arrived.
+fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
+    match request {
+        Request::Menu => {
+            // SAFETY: posts to our own window.
+            unsafe { PostMessageW(Some(hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) }.is_ok()
+        }
+        Request::Quit => {
+            // SAFETY: posts to our own window.
+            unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
+        }
+        Request::Capture(mode) => {
+            let qpc = stamp;
+            with_app(|a| {
+                a.capture(
+                    Shot {
+                        mode,
+                        after: After::AsSetting,
+                        qpc,
+                    },
+                    "--capture",
+                );
+            })
+            .is_some()
+        }
+        Request::Status(path) => with_app(|a| {
+            // Written whole and then renamed, so a reader never sees half a file.
+            let text = a.status().to_text();
+            let tmp = format!("{path}.tmp");
+            std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+        })
+        .unwrap_or(false),
+    }
+}
+
+impl Resident {
+    /// Show the tray menu at the pointer and do what was chosen.
+    ///
+    /// The tray menu is the documented exception to "never take focus": a popup menu that does
+    /// not belong to the foreground window does not close when the user clicks elsewhere, so
+    /// Microsoft's notes for `TrackPopupMenu` require `SetForegroundWindow` on the owner before
+    /// it and a posted `WM_NULL` after it. This happens only when the user opened the menu. The
+    /// capture itself never does this: the hotkey path below writes one line to the child and
+    /// takes no focus at all (rule 2).
+    fn show_menu(hwnd: HWND) {
+        let Some((items, close_ms)) = with_app(|a| {
+            let taken = super::backup_path().exists();
+            let items = menu::build(&MenuState {
+                rows: &a.rows,
+                paused: a.paused,
+                windows_keys_taken: taken,
+                standby: a.standby.word(),
+            });
+            (items, a.menu_close_ms)
+        }) else {
+            return;
+        };
+        // SAFETY: a popup menu we build, show and destroy; the app is not borrowed meanwhile,
+        // because the menu runs its own message loop.
+        let (chosen, shown_ms) = unsafe {
+            let Ok(popup) = CreatePopupMenu() else { return };
+            fill(popup, &items);
+            let mut at = POINT::default();
+            let _ = GetCursorPos(&mut at);
+            let _ = SetForegroundWindow(hwnd);
+            if let Some(ms) = close_ms {
+                SetTimer(Some(hwnd), MENU_CLOSE_TIMER, ms, None);
+            }
+            let opened = now_ms();
+            let chosen = TrackPopupMenuEx(
+                popup,
+                (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN)
+                    .0,
+                at.x,
+                at.y,
+                hwnd,
+                None,
+            );
+            let shown = now_ms() - opened;
+            if close_ms.is_some() {
+                let _ = KillTimer(Some(hwnd), MENU_CLOSE_TIMER);
+            }
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(popup);
+            (chosen.0 as u32, shown)
+        };
+        let qpc = qpc();
+        with_app(|a| {
+            a.log
+                .line(&format!("menu: shown for {shown_ms} ms, chose {chosen}"))
+        });
+        let Some(command) = Command::from_id(chosen) else {
+            return;
+        };
+        let select_after = with_app(|a| a.select_after()).unwrap_or(After::AsSetting);
+        if let Some((mode, after)) = command.capture(select_after) {
+            with_app(|a| a.capture(Shot { mode, after, qpc }, "menu"));
+            return;
+        }
+        match command {
+            Command::PauseHotkeys => {
+                with_app(|a| {
+                    if a.paused {
+                        a.paused = false;
+                        a.log.line("keys: hotkeys resumed");
+                        a.register_all("resume from pause");
+                    } else {
+                        a.unregister_all(true);
+                        a.paused = true;
+                        a.log.line("keys: hotkeys paused");
+                        a.tray(false);
+                    }
+                });
+            }
+            Command::TakeWindowsKeys => take_keys(hwnd),
+            Command::GiveWindowsKeysBack => give_keys_back(hwnd),
+            Command::Quit => {
+                // SAFETY: our own window.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Fill a native menu from the model.
+unsafe fn fill(menu: HMENU, items: &[Item]) {
+    for item in items {
+        let r = match item {
+            Item::Separator => unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) },
+            Item::Entry {
+                id,
+                text,
+                enabled,
+                checked,
+            } => {
+                let mut flags = MF_STRING;
+                if !enabled {
+                    flags |= MF_GRAYED;
+                }
+                if *checked {
+                    flags |= MF_CHECKED;
+                }
+                let w = wide(text);
+                unsafe { AppendMenuW(menu, flags, *id as usize, PCWSTR(w.as_ptr())) }
+            }
+            Item::Sub { text, items } => match unsafe { CreatePopupMenu() } {
+                Ok(sub) => {
+                    unsafe { fill(sub, items) };
+                    let w = wide(text);
+                    unsafe { AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr())) }
+                }
+                Err(e) => Err(e),
+            },
+        };
+        let _ = r;
+    }
+}
+
+/// A native message box owned by our window; the button pressed.
+fn ask(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let (t, c) = (wide(text), wide("mdcap"));
+    // SAFETY: strings outlive the call; the app is not borrowed while the box runs its loop.
+    unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), style) }
+}
+
+/// The menu's "Take the Windows screenshot keys…": explain, and act only on Yes or No.
+fn take_keys(hwnd: HWND) {
+    let text = takeover::take_text(&super::registry::current());
+    let answer = ask(
+        hwnd,
+        &text,
+        MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3,
+    );
+    if answer == IDCANCEL || (answer != IDYES && answer != IDNO) {
+        with_app(|a| a.log.line("takeover: cancelled"));
+        return;
+    }
+    let result = super::registry::apply(&super::backup_path());
+    finish_registry(hwnd, "takeover", result, answer == IDYES);
+}
+
+/// The menu's "Give the Windows keys back…".
+fn give_keys_back(hwnd: HWND) {
+    let saved = match super::registry::saved(&super::backup_path()) {
+        Ok(s) => s,
+        Err(e) => {
+            ask(hwnd, &e, MB_OK | MB_ICONWARNING);
+            return;
+        }
+    };
+    let answer = ask(
+        hwnd,
+        &takeover::give_back_text(&saved),
+        MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3,
+    );
+    if answer != IDYES && answer != IDNO {
+        with_app(|a| a.log.line("restore: cancelled"));
+        return;
+    }
+    let result = super::registry::restore(&super::backup_path());
+    finish_registry(hwnd, "restore", result, answer == IDYES);
+}
+
+fn finish_registry(hwnd: HWND, what: &str, result: Result<Vec<String>, String>, restart: bool) {
+    let mut text = match &result {
+        Ok(lines) => lines.join("\n"),
+        Err(e) => format!("Not done:\n{e}"),
+    };
+    with_app(|a| a.log.line(&format!("{what}: {}", text.replace('\n', "; "))));
+    if result.is_ok() && restart {
+        match super::registry::restart_explorer() {
+            Ok(()) => text.push_str("\n\nExplorer was restarted."),
+            Err(e) => text.push_str(&format!("\n\nExplorer could not be restarted: {e}. Restart it in Task Manager, or sign out and in.")),
+        }
+        with_app(|a| {
+            a.log
+                .line(&format!("{what}: explorer restart requested by the user"))
+        });
+    } else if result.is_ok() {
+        text.push_str("\n\nRestart Explorer (Task Manager > Windows Explorer > Restart) or sign out and in for this to take effect.");
+    }
+    ask(
+        hwnd,
+        &text,
+        MB_OK
+            | if result.is_ok() {
+                MB_ICONINFORMATION
+            } else {
+                MB_ICONWARNING
+            },
+    );
+    // The keys may be free now (or taken by Windows again).
+    with_app(|a| a.register_all(what));
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // The counter is read first of all, so a hotkey's time does not include our own work.
+    let stamp = qpc();
+    let handled = matches!(
+        msg,
+        WM_HOTKEY
+            | WM_TRAY
+            | WM_POWERBROADCAST
+            | WM_WTSSESSION_CHANGE
+            | WM_SHOW_MENU
+            | WM_SERVE
+            | WM_DPICHANGED
+    ) || (msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed));
+    if handled && !app_free() {
+        // A message sent to us while the app is busy inside a system call: handle it shortly.
+        // SAFETY: posts to our own window.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), msg, wp, lp);
+        }
+        return LRESULT(if msg == WM_POWERBROADCAST { 1 } else { 0 });
+    }
+    match msg {
+        WM_HOTKEY => {
+            with_app(|a| {
+                let id = wp.0 as i32;
+                match RowState::index(id, a.rows.len()) {
+                    Some(i) => {
+                        let row = a.rows[i].row.clone();
+                        // Sent first; the log line only after (and only queued).
+                        a.capture(
+                            Shot {
+                                mode: row.mode,
+                                after: row.after,
+                                qpc: stamp,
+                            },
+                            "hotkey",
+                        );
+                        a.log.line(&format!("hotkey: {}", row.key.to_text()));
+                    }
+                    None => a.log.line(&format!("hotkey: unknown id {id}")),
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            let event = (lp.0 & 0xFFFF) as u32;
+            match event {
+                NIN_SELECT | NIN_KEYSELECT => {
+                    with_app(|a| {
+                        let row = keys::first_select(&a.rows).cloned();
+                        let (mode, after) = row
+                            .map(|r| (r.mode, r.after))
+                            .unwrap_or((mdcap_model::keytable::Mode::Select, After::AsSetting));
+                        a.capture(
+                            Shot {
+                                mode,
+                                after,
+                                qpc: stamp,
+                            },
+                            "tray click",
+                        );
+                    });
+                }
+                WM_CONTEXTMENU => Resident::show_menu(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_SERVE => {
+            while let Some((r, at)) = REQUESTS.with(|q| q.borrow_mut().pop_front()) {
+                // Status requests are polled by tests and are not events worth a line.
+                if !matches!(r, Request::Status(_)) {
+                    with_app(|a| {
+                        a.log
+                            .line(&format!("request: {}", r.encode().replace('\t', " ")))
+                    });
+                }
+                on_request(hwnd, r, at);
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let dpi = (wp.0 & 0xFFFF) as u32;
+            with_app(|a| a.dpi_changed(dpi));
+            LRESULT(0)
+        }
+        WM_SHOW_MENU => {
+            Resident::show_menu(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == MENU_CLOSE_TIMER => {
+            // SAFETY: closes the menu this thread shows; the timer is ours.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), MENU_CLOSE_TIMER);
+                let _ = EndMenu();
+            }
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            // SAFETY: the system copies the sender's data into our process for this call.
+            let request = unsafe {
+                let data = &*(lp.0 as *const COPYDATASTRUCT);
+                if data.dwData != super::single::MAGIC || data.lpData.is_null() {
+                    None
+                } else {
+                    let bytes =
+                        std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize);
+                    std::str::from_utf8(bytes).ok().and_then(Request::decode)
+                }
+            };
+            // Accepted now, served from the queue when the resident is free: a request that
+            // arrives during a nested wait is never refused for it.
+            let ok = match request {
+                Some(r) => {
+                    REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
+                    // SAFETY: posts to our own window.
+                    unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok()
+                }
+                None => false,
+            };
+            LRESULT(ok as isize)
+        }
+        WM_POWERBROADCAST => {
+            match wp.0 as u32 {
+                PBT_APMSUSPEND => {
+                    with_app(|a| a.log.line("power: suspend"));
+                }
+                PBT_APMRESUMESUSPEND => {
+                    with_app(|a| a.log.line("power: resume (user present)"));
+                }
+                PBT_APMRESUMEAUTOMATIC => {
+                    with_app(|a| {
+                        a.log.line("power: resume");
+                        a.recheck("resume", false);
+                    });
+                }
+                _ => {}
+            }
+            LRESULT(1)
+        }
+        WM_WTSSESSION_CHANGE => {
+            let what = wp.0 as u32;
+            with_app(|a| match what {
+                WTS_SESSION_LOCK => a.log.line("session: lock"),
+                WTS_SESSION_UNLOCK => {
+                    a.log.line("session: unlock");
+                    a.recheck("unlock", false);
+                }
+                other => a.log.line(&format!("session: event {other}")),
+            });
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // SAFETY: our own window.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            with_app(|a| {
+                a.unregister_all(false);
+                let data = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: 1,
+                    ..Default::default()
+                };
+                // SAFETY: removes our icon and our session registration.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                }
+            });
+            // SAFETY: ends this thread's loop.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            with_app(|a| {
+                a.log
+                    .line("notification: TaskbarCreated (Explorer started again)");
+                a.recheck("TaskbarCreated", true);
+            });
+            LRESULT(0)
+        }
+        // SAFETY: the default handling of everything else.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}

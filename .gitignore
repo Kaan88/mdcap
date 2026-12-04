@@ -1,0 +1,6 @@
+target/
+out/
+*.tmp
+*.log
+s3-takeover-backup.txt
+takeover-backup.txt

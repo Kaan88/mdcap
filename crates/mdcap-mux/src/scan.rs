@@ -1,0 +1,438 @@
+//! Reading a fragmented MP4 back, for the normal stop and for recovery after a crash.
+//!
+//! [`Scan`] walks the file's top-level boxes without reading the media data: it asks for a box
+//! header, then for the whole `moov` or `moof` when it meets one, and skips each `mdat` by its
+//! size. The caller owns the file and answers each [`Need`] with the bytes asked for. The walk
+//! stops at the first box that is cut short or makes no sense; a fragment counts only when its
+//! `moof` was read and its whole `mdat` is in the file with every sample inside it.
+//!
+//! The result, [`Scanned`], says where the last whole fragment ends (truncate the file there),
+//! how long the video plays, and holds the sample records for [`crate::movie::progressive`].
+//! [`scan`] does the whole walk over a file held in memory.
+//!
+//! Deliberately not here: reading or truncating files, `sidx` and `mfra` (they are skipped),
+//! more than one sample description per track, and files whose header comes after fragments.
+
+use crate::boxes::{be32, be64, child, children, header};
+use crate::movie::{Kind, Movie, Sample, Track};
+
+/// The largest `moov` or `moof` the walk reads; a larger one is taken for damage.
+pub const MAX_HEADER_BOX: u64 = 64 << 20;
+
+/// What the walk wants next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// The bytes of the file from `offset`, `len` of them. Fewer may be given at the end.
+    Read { offset: u64, len: u64 },
+    /// The walk is over; take the result with [`Scan::result`].
+    Done,
+}
+
+/// What the walk found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scanned {
+    /// The tracks and the samples of every whole fragment, or `None` when the header itself
+    /// was missing or cut short.
+    pub movie: Option<Movie>,
+    /// Where the last whole fragment ends (or the header, when no fragment is whole; 0 when the
+    /// header is not whole). Truncating the file here leaves only whole boxes.
+    pub whole_end: u64,
+    /// How many whole fragments there are.
+    pub fragments: usize,
+    /// How long the video of the whole fragments plays, in 100 ns units.
+    pub duration_100ns: i64,
+    /// Why the walk stopped before the end of the file, or `None` when the file ends cleanly
+    /// after a whole box.
+    pub problem: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Trex {
+    id: u32,
+    duration: u32,
+    size: u32,
+    flags: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Header,
+    Body { kind: [u8; 4], start: u64, end: u64 },
+}
+
+/// A walk over a fragmented MP4; see the module doc.
+pub struct Scan {
+    file_len: u64,
+    pos: u64,
+    step: Step,
+    done: bool,
+    movie: Option<Movie>,
+    trex: Vec<Trex>,
+    pending: Option<Vec<(usize, Sample)>>,
+    pending_times: Vec<u64>,
+    times: Vec<u64>,
+    whole_end: u64,
+    fragments: usize,
+    problem: Option<&'static str>,
+}
+
+impl Scan {
+    /// A walk over a file of `file_len` bytes.
+    pub fn new(file_len: u64) -> Scan {
+        Scan {
+            file_len,
+            pos: 0,
+            step: Step::Header,
+            done: file_len == 0,
+            movie: None,
+            trex: Vec::new(),
+            pending: None,
+            pending_times: Vec::new(),
+            times: Vec::new(),
+            whole_end: 0,
+            fragments: 0,
+            problem: if file_len == 0 {
+                Some("the file is empty")
+            } else {
+                None
+            },
+        }
+    }
+
+    /// What the walk wants next.
+    pub fn need(&self) -> Need {
+        if self.done {
+            return Need::Done;
+        }
+        match self.step {
+            Step::Header => Need::Read {
+                offset: self.pos,
+                len: (self.file_len - self.pos).min(16),
+            },
+            Step::Body { start, end, .. } => Need::Read {
+                offset: start,
+                len: end - start,
+            },
+        }
+    }
+
+    fn stop(&mut self, why: &'static str) {
+        self.done = true;
+        self.problem = Some(why);
+    }
+
+    /// Gives the walk the bytes it asked for in [`Scan::need`]. Fewer bytes than asked end the
+    /// walk as a file cut short; a call when the walk is done does nothing.
+    pub fn supply(&mut self, bytes: &[u8]) {
+        if self.done {
+            return;
+        }
+        match self.step {
+            Step::Header => self.on_header(bytes),
+            Step::Body { kind, start, end } => {
+                if (bytes.len() as u64) < end - start {
+                    return self.stop("the file ends inside a box");
+                }
+                let Some((_, hlen, _)) = header(bytes) else {
+                    return self.stop("a box header is damaged");
+                };
+                let body = &bytes[hlen..];
+                if &kind == b"moov" {
+                    match parse_moov(body) {
+                        Some((m, trex)) => {
+                            self.times = vec![0; m.tracks.len()];
+                            self.movie = Some(m);
+                            self.trex = trex;
+                            self.whole_end = end;
+                        }
+                        None => return self.stop("the header has no usable track"),
+                    }
+                } else {
+                    let (m, trex) = (self.movie.as_ref(), &self.trex);
+                    match m.and_then(|m| parse_moof(body, start, m, trex, &self.times)) {
+                        Some((samples, times)) => {
+                            self.pending = Some(samples);
+                            self.pending_times = times;
+                        }
+                        None => return self.stop("a fragment header is damaged"),
+                    }
+                }
+                self.pos = end;
+                self.step = Step::Header;
+                self.done = self.pos >= self.file_len;
+            }
+        }
+    }
+
+    fn on_header(&mut self, bytes: &[u8]) {
+        let Some((kind, hlen, size)) = header(bytes) else {
+            return self.stop("the file ends inside a box header, or a box header is damaged");
+        };
+        if bytes.len() < hlen {
+            return self.stop("the file ends inside a box header");
+        }
+        let size = size.unwrap_or(self.file_len - self.pos);
+        let Some(end) = self.pos.checked_add(size).filter(|&e| e <= self.file_len) else {
+            return self.stop("the file ends inside a box");
+        };
+        match &kind {
+            b"moov" | b"moof" => {
+                if size > MAX_HEADER_BOX {
+                    return self.stop("a header box is too large to be real");
+                }
+                if &kind == b"moof" && self.movie.is_none() {
+                    return self.stop("a fragment comes before the header");
+                }
+                if &kind == b"moov" && self.movie.is_some() {
+                    return self.stop("a second header");
+                }
+                self.step = Step::Body {
+                    kind,
+                    start: self.pos,
+                    end,
+                };
+                return;
+            }
+            b"mdat" => {
+                if let Some(samples) = self.pending.take() {
+                    let body = self.pos + hlen as u64;
+                    if samples
+                        .iter()
+                        .any(|(_, s)| s.offset < body || s.offset + s.size as u64 > end)
+                    {
+                        return self.stop("a fragment's samples lie outside its media data");
+                    }
+                    if let Some(m) = self.movie.as_mut() {
+                        for (ti, s) in samples {
+                            m.tracks[ti].samples.push(s);
+                        }
+                    }
+                    self.times = std::mem::take(&mut self.pending_times);
+                    self.fragments += 1;
+                    self.whole_end = end;
+                }
+            }
+            _ => {}
+        }
+        self.pos = end;
+        self.done = self.pos >= self.file_len;
+    }
+
+    /// What the walk found so far; after [`Need::Done`], what it found in all.
+    pub fn result(&self) -> Scanned {
+        let movie = self.movie.clone();
+        let duration_100ns = movie
+            .as_ref()
+            .and_then(|m| m.video())
+            .map_or(0, |v| v.end_100ns());
+        let problem = self.problem.or(if self.pending.is_some() {
+            Some("the file ends after a fragment header")
+        } else if self.movie.is_none() {
+            Some("the file has no header")
+        } else {
+            None
+        });
+        Scanned {
+            movie,
+            whole_end: self.whole_end,
+            fragments: self.fragments,
+            duration_100ns,
+            problem,
+        }
+    }
+}
+
+/// Walks a whole fragmented file held in memory; see [`Scan`].
+pub fn scan(file: &[u8]) -> Scanned {
+    let mut s = Scan::new(file.len() as u64);
+    while let Need::Read { offset, len } = s.need() {
+        let a = offset as usize;
+        let b = (a + len as usize).min(file.len());
+        s.supply(&file[a.min(b)..b]);
+    }
+    s.result()
+}
+
+fn parse_moov(body: &[u8]) -> Option<(Movie, Vec<Trex>)> {
+    let mut movie = Movie::default();
+    for b in children(body) {
+        if &b.kind != b"trak" {
+            continue;
+        }
+        let trak = &body[b.body..b.end];
+        let tkhd = child(trak, b"tkhd")?;
+        let id = be32(tkhd, if tkhd.first() == Some(&1) { 20 } else { 12 })?;
+        let n = tkhd.len();
+        let width = be32(tkhd, n.checked_sub(8)?)? >> 16;
+        let height = be32(tkhd, n - 4)? >> 16;
+        let mdia = child(trak, b"mdia")?;
+        let mdhd = child(mdia, b"mdhd")?;
+        let timescale = be32(mdhd, if mdhd.first() == Some(&1) { 20 } else { 12 })?;
+        let hdlr = child(mdia, b"hdlr")?;
+        let kind = match hdlr.get(8..12)? {
+            b"vide" => Kind::Video,
+            b"soun" => Kind::Audio,
+            _ => continue,
+        };
+        let stbl = child(child(mdia, b"minf")?, b"stbl")?;
+        let stsd = child(stbl, b"stsd")?;
+        let e = children(stsd.get(8..)?).into_iter().next()?;
+        let entry = stsd[8 + e.start..8 + e.end].to_vec();
+        if timescale == 0 {
+            return None;
+        }
+        movie.tracks.push(Track {
+            id,
+            kind,
+            timescale,
+            width,
+            height,
+            entry,
+            samples: Vec::new(),
+        });
+    }
+    let mut trex = Vec::new();
+    if let Some(mvex) = child(body, b"mvex") {
+        for b in children(mvex) {
+            if &b.kind == b"trex" {
+                let t = &mvex[b.body..b.end];
+                trex.push(Trex {
+                    id: be32(t, 4)?,
+                    duration: be32(t, 12)?,
+                    size: be32(t, 16)?,
+                    flags: be32(t, 20)?,
+                });
+            }
+        }
+    }
+    movie.video()?;
+    Some((movie, trex))
+}
+
+type Fragment = (Vec<(usize, Sample)>, Vec<u64>);
+
+fn parse_moof(
+    body: &[u8],
+    moof_start: u64,
+    movie: &Movie,
+    trex: &[Trex],
+    times: &[u64],
+) -> Option<Fragment> {
+    let mut out = Vec::new();
+    let mut times = times.to_vec();
+    let mut prev_end: Option<u64> = None;
+    for b in children(body) {
+        if &b.kind != b"traf" {
+            continue;
+        }
+        let traf = &body[b.body..b.end];
+        let tfhd = child(traf, b"tfhd")?;
+        let flags = be32(tfhd, 0)? & 0xff_ffff;
+        let id = be32(tfhd, 4)?;
+        let ti = movie.tracks.iter().position(|t| t.id == id)?;
+        let tx = trex.iter().find(|t| t.id == id).copied().unwrap_or(Trex {
+            id,
+            duration: 0,
+            size: 0,
+            flags: 0,
+        });
+        let mut at = 8;
+        let mut base = if flags & 0x2_0000 != 0 {
+            moof_start
+        } else {
+            prev_end.unwrap_or(moof_start)
+        };
+        if flags & 0x1 != 0 {
+            base = be64(tfhd, at)?;
+            at += 8;
+        }
+        if flags & 0x2 != 0 {
+            at += 4;
+        }
+        let mut def_dur = tx.duration;
+        let mut def_size = tx.size;
+        let mut def_flags = tx.flags;
+        if flags & 0x8 != 0 {
+            def_dur = be32(tfhd, at)?;
+            at += 4;
+        }
+        if flags & 0x10 != 0 {
+            def_size = be32(tfhd, at)?;
+            at += 4;
+        }
+        if flags & 0x20 != 0 {
+            def_flags = be32(tfhd, at)?;
+        }
+        if let Some(tfdt) = child(traf, b"tfdt") {
+            times[ti] = if tfdt.first() == Some(&1) {
+                be64(tfdt, 4)?
+            } else {
+                be32(tfdt, 4)? as u64
+            };
+        }
+        let mut cursor = base;
+        for r in children(traf) {
+            if &r.kind != b"trun" {
+                continue;
+            }
+            let trun = &traf[r.body..r.end];
+            let f = be32(trun, 0)? & 0xff_ffff;
+            let count = be32(trun, 4)? as usize;
+            let mut p = 8;
+            if f & 0x1 != 0 {
+                cursor = base.checked_add_signed(be32(trun, p)? as i32 as i64)?;
+                p += 4;
+            }
+            let mut first_flags = None;
+            if f & 0x4 != 0 {
+                first_flags = Some(be32(trun, p)?);
+                p += 4;
+            }
+            let per = [0x100, 0x200, 0x400, 0x800]
+                .iter()
+                .filter(|&&x| f & x != 0)
+                .count()
+                * 4;
+            if count.checked_mul(per)? > trun.len().saturating_sub(p) {
+                return None;
+            }
+            for i in 0..count {
+                let mut field = |on: bool, def: u32| -> Option<u32> {
+                    if !on {
+                        return Some(def);
+                    }
+                    let v = be32(trun, p)?;
+                    p += 4;
+                    Some(v)
+                };
+                let duration = field(f & 0x100 != 0, def_dur)?;
+                let size = field(f & 0x200 != 0, def_size)?;
+                let mut sflags = field(f & 0x400 != 0, def_flags)?;
+                let cto = field(f & 0x800 != 0, 0)? as i32;
+                if i == 0 && f & 0x400 == 0 {
+                    sflags = first_flags.unwrap_or(sflags);
+                }
+                let key = movie.tracks[ti].kind == Kind::Audio || sflags & 0x1_0000 == 0;
+                out.push((
+                    ti,
+                    Sample {
+                        offset: cursor,
+                        size,
+                        time: times[ti],
+                        duration,
+                        cto,
+                        key,
+                    },
+                ));
+                times[ti] = times[ti].checked_add(duration as u64)?;
+                cursor = cursor.checked_add(size as u64)?;
+            }
+        }
+        prev_end = Some(cursor);
+    }
+    Some((out, times))
+}
+
+#[cfg(test)]
+#[path = "scan_tests.rs"]
+mod tests;

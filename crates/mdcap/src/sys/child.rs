@@ -1,0 +1,513 @@
+//! Starting the capture child and talking to it without a thread.
+//!
+//! The child is `mdcap-app.exe shot --standby`, started with no window, suspended, put into the
+//! resident's job object (which kills every child when the resident's handle to it closes, so
+//! no child outlives the resident), then resumed.
+//!
+//! Its standard input is an anonymous pipe: the resident writes one short line to it, which fits
+//! the pipe's buffer, so the write never waits. Its standard output is a named pipe whose
+//! resident end is opened for overlapped reads. One read is always outstanding on it; its event
+//! and the child's process handle are what the resident's loop waits on, beside its message
+//! queue, in `MsgWaitForMultipleObjectsEx`. So the child's lines are read by the one resident
+//! thread with no reader thread and no polling: the thread sleeps until a line arrives, the child
+//! exits, or a message comes. This was chosen over a blocked reader thread per child because it
+//! keeps the resident at one thread at all times, which the idle requirement asks for, and makes
+//! the order of events (a line before the exit that followed it) one thread's order.
+//!
+//! Deliberately not here: what the lines mean (that is `mdcap-proto` and the standby machine).
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use windows::Win32::Foundation::{
+    ERROR_IO_PENDING, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    WAIT_OBJECT_0,
+};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    ReadFile, WriteFile,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
+use windows::Win32::System::Pipes::{
+    CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
+};
+use windows::Win32::System::Threading::{
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_CREATION_FLAGS, CreateEventW, CreateProcessW, GetExitCodeProcess,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
+};
+use windows::core::{PCWSTR, PWSTR};
+
+use super::{Owned, wide};
+
+/// The job object every child is put into.
+pub struct Job(Owned);
+
+impl Job {
+    /// A job that kills its processes when its last handle closes.
+    pub fn new() -> windows::core::Result<Job> {
+        // SAFETY: plain creation; the limit structure is ours and its size is passed.
+        unsafe {
+            let job = Owned(CreateJobObjectW(None, PCWSTR::null())?);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job.raw(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )?;
+            Ok(Job(job))
+        }
+    }
+}
+
+/// A running capture child.
+pub struct Child {
+    /// The child's process id.
+    pub pid: u32,
+    process: Owned,
+    stdin: Option<Owned>,
+    stdout: Owned,
+    event: Owned,
+    // Boxed so their addresses stay put while a read is outstanding.
+    overlapped: Box<OVERLAPPED>,
+    buffer: Box<[u8; 4096]>,
+    partial: Vec<u8>,
+    reading: bool,
+    /// The child closed its output.
+    pub ended: bool,
+    /// The process has exited (its handle was signalled).
+    pub exited: bool,
+}
+
+static PIPE_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+impl Child {
+    /// Start `app shot --standby` in `job`, with its output read by overlapped reads.
+    pub fn start(app: &Path, job: &Job) -> Result<Child, String> {
+        // SAFETY: every handle made here is owned by an `Owned` or passed to the child and then
+        // closed; the strings outlive the calls that read them.
+        unsafe { Self::start_inner(app, job) }.map_err(|e| e.message().to_string())
+    }
+
+    unsafe fn start_inner(app: &Path, job: &Job) -> windows::core::Result<Child> {
+        let inherit = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: true.into(),
+        };
+        // Standard input: an anonymous pipe; the resident's end is not inherited.
+        let (mut child_in, mut our_in) = (HANDLE::default(), HANDLE::default());
+        unsafe { CreatePipe(&mut child_in, &mut our_in, Some(&inherit), 0)? };
+        let (child_in, our_in) = (Owned(child_in), Owned(our_in));
+        unsafe { SetHandleInformation(our_in.raw(), HANDLE_FLAG_INHERIT.0, Default::default())? };
+
+        // Standard output: a named pipe, overlapped on the resident's end.
+        let name = format!(
+            r"\\.\pipe\mdcap-{}-{}",
+            std::process::id(),
+            PIPE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let wname = wide(&name);
+        let server = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wname.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(
+                    PIPE_ACCESS_INBOUND.0
+                        | FILE_FLAG_OVERLAPPED.0
+                        | FILE_FLAG_FIRST_PIPE_INSTANCE.0,
+                ),
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                0,
+                4096,
+                0,
+                None,
+            )
+        };
+        if server.is_invalid() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let our_out = Owned(server);
+        let child_out = Owned(unsafe {
+            CreateFileW(
+                PCWSTR(wname.as_ptr()),
+                GENERIC_WRITE.0 | FILE_GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                Some(&inherit),
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )?
+        });
+        let nul = wide("NUL");
+        let child_err = Owned(unsafe {
+            CreateFileW(
+                PCWSTR(nul.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                Some(&inherit),
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )?
+        });
+
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: child_in.raw(),
+            hStdOutput: child_out.raw(),
+            hStdError: child_err.raw(),
+            ..Default::default()
+        };
+        let app_text = app.to_string_lossy();
+        let mut command = wide(&format!(
+            "\"{app_text}\" {} {}",
+            mdcap_proto::args::SHOT,
+            mdcap_proto::args::STANDBY
+        ));
+        let wapp = wide(&app_text);
+        // Everything that can fail is made before the process exists, so a failure leaves no child.
+        let event = Owned(unsafe { CreateEventW(None, true, false, PCWSTR::null())? });
+        let mut info = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                PCWSTR(wapp.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                true,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                None,
+                PCWSTR::null(),
+                &startup,
+                &mut info,
+            )?
+        };
+        let process = Owned(info.hProcess);
+        let thread = Owned(info.hThread);
+        // From here on, any failure ends the (still suspended) child before the error returns.
+        let started = (|| {
+            unsafe { AssignProcessToJobObject(job.0.raw(), process.raw())? };
+            if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
+                return Err(windows::core::Error::from_thread());
+            }
+            Ok(())
+        })();
+        if let Err(e) = started {
+            let _ = unsafe { TerminateProcess(process.raw(), 1) };
+            return Err(e);
+        }
+        drop(thread);
+        // The child's ends now belong to the child.
+        drop((child_in, child_out, child_err));
+        let mut child = Child {
+            pid: info.dwProcessId,
+            process,
+            stdin: Some(our_in),
+            stdout: our_out,
+            event,
+            overlapped: Box::default(),
+            buffer: Box::new([0; 4096]),
+            partial: Vec::new(),
+            reading: false,
+            ended: false,
+            exited: false,
+        };
+        child.read();
+        Ok(child)
+    }
+
+    /// Start the next overlapped read, unless the output has ended.
+    fn read(&mut self) {
+        if self.ended || self.reading {
+            return;
+        }
+        *self.overlapped = OVERLAPPED {
+            hEvent: self.event.raw(),
+            ..Default::default()
+        };
+        // SAFETY: the buffer and the OVERLAPPED are boxed and live until the read completes or
+        // is cancelled and waited for in `drop`.
+        let result = unsafe {
+            ReadFile(
+                self.stdout.raw(),
+                Some(&mut self.buffer[..]),
+                None,
+                Some(&mut *self.overlapped),
+            )
+        };
+        match result {
+            // Done at once: the event is set and the result is collected in `collect`.
+            Ok(()) => self.reading = true,
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => self.reading = true,
+            Err(_) => self.ended = true,
+        }
+    }
+
+    /// The handles the loop should wait on for this child: the read's event while output is
+    /// open, and the process while it has not exited.
+    pub fn wait_handles(&self) -> Vec<(HANDLE, bool)> {
+        let mut out = Vec::new();
+        if !self.ended {
+            out.push((self.event.raw(), true));
+        }
+        if !self.exited {
+            out.push((self.process.raw(), false));
+        }
+        out
+    }
+
+    /// Collect the read whose event was signalled, start the next one, and return the whole
+    /// lines that arrived. When the output has ended, [`Child::ended`] is set; the lines that
+    /// came before the end are still returned.
+    pub fn collect(&mut self) -> Vec<String> {
+        let mut got = 0u32;
+        // SAFETY: the OVERLAPPED belongs to the outstanding read on this handle.
+        let result =
+            unsafe { GetOverlappedResult(self.stdout.raw(), &*self.overlapped, &mut got, false) };
+        self.reading = false;
+        match result {
+            Ok(()) => {
+                self.partial.extend_from_slice(&self.buffer[..got as usize]);
+                let lines = self.take_lines();
+                self.read();
+                lines
+            }
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                self.reading = true;
+                Vec::new()
+            }
+            // ERROR_BROKEN_PIPE when the child closed its end, or any other failure: either way
+            // nothing more will come, and a last line without its newline is still a line.
+            Err(_) => {
+                self.ended = true;
+                split_lines(&mut self.partial, true)
+            }
+        }
+    }
+
+    /// The whole lines in the buffer so far, leaving a partial line for the next read.
+    fn take_lines(&mut self) -> Vec<String> {
+        split_lines(&mut self.partial, false)
+    }
+
+    /// The process has exited: read what is already in the pipe without waiting (a grandchild
+    /// may hold the pipe's write end open, so its end may never come), including a last line
+    /// with no newline. After this the child is finished with.
+    pub fn drain_now(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for _ in 0..256 {
+            if self.ended || !self.reading {
+                break;
+            }
+            // SAFETY: a zero-time wait on our own event.
+            if unsafe { WaitForSingleObject(self.event.raw(), 0) } != WAIT_OBJECT_0 {
+                break;
+            }
+            lines.extend(self.collect());
+        }
+        lines.extend(split_lines(&mut self.partial, true));
+        lines
+    }
+
+    /// Write one line to the child's standard input.
+    pub fn write(&mut self, line: &str) -> Result<(), String> {
+        let Some(stdin) = &self.stdin else {
+            return Err(String::from("the child's input is closed"));
+        };
+        let mut written = 0u32;
+        // SAFETY: a synchronous write of bytes we own to a handle we own.
+        unsafe { WriteFile(stdin.raw(), Some(line.as_bytes()), Some(&mut written), None) }
+            .map_err(|e| e.message().to_string())?;
+        if written as usize != line.len() {
+            return Err(format!("wrote {written} of {} bytes", line.len()));
+        }
+        Ok(())
+    }
+
+    /// Whether the outstanding read has finished (its event is set), checked without waiting.
+    pub fn read_ready(&self) -> bool {
+        // SAFETY: a zero-time wait on our own event.
+        self.reading && unsafe { WaitForSingleObject(self.event.raw(), 0) } == WAIT_OBJECT_0
+    }
+
+    /// Whether the process has exited, checked without waiting.
+    pub fn has_exited(&self) -> bool {
+        // SAFETY: a zero-time wait on our own process handle.
+        self.exited || unsafe { WaitForSingleObject(self.process.raw(), 0) } == WAIT_OBJECT_0
+    }
+
+    /// The process handle, for measurements.
+    pub fn process(&self) -> HANDLE {
+        self.process.raw()
+    }
+
+    /// Mark the process as exited and read its exit code.
+    pub fn exit_code(&mut self) -> u32 {
+        self.exited = true;
+        let mut code = 0u32;
+        // SAFETY: reads the exit code of a process handle we own.
+        unsafe {
+            let _ = GetExitCodeProcess(self.process.raw(), &mut code);
+        }
+        code
+    }
+
+    /// End the child now.
+    pub fn kill(&mut self) {
+        // SAFETY: a process handle we own; failure means it has already gone.
+        unsafe {
+            let _ = TerminateProcess(self.process.raw(), 1);
+        }
+    }
+
+    /// Close the child's input (so a child blocked reading it sees the end) and wait up to
+    /// `ms` milliseconds for it to exit; whether it did.
+    pub fn close_and_wait(&mut self, ms: u32) -> bool {
+        self.stdin = None;
+        // SAFETY: waits on a process handle we own.
+        unsafe { WaitForSingleObject(self.process.raw(), ms) == WAIT_OBJECT_0 }
+    }
+}
+
+/// Take the complete lines out of `buffer`, leaving a trailing partial line, unless `at_end`, when
+/// a non-empty rest is a line too. A rest longer than 64 KiB with no newline is thrown away, so a
+/// child that writes without line breaks cannot make the resident grow.
+pub fn split_lines(buffer: &mut Vec<u8>, at_end: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(at) = buffer.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = buffer.drain(..=at).collect();
+        lines.push(String::from_utf8_lossy(&line).into_owned());
+    }
+    if at_end && !buffer.is_empty() {
+        lines.push(String::from_utf8_lossy(buffer).into_owned());
+        buffer.clear();
+    }
+    if buffer.len() > 64 * 1024 {
+        buffer.clear();
+    }
+    lines
+}
+
+/// Start a long-lived role of `app` with these arguments: outside the job (it must survive the
+/// resident quitting or crashing), breaking away from any job the resident itself runs in where
+/// that is allowed, and with no inherited handles.
+pub fn start_role(app: &Path, args: &[String]) -> Result<u32, String> {
+    let app_text = app.to_string_lossy();
+    let mut line = format!("\"{app_text}\"");
+    for a in args {
+        line.push(' ');
+        line.push_str(&quote(a));
+    }
+    let wapp = wide(&app_text);
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    for flags in [CREATE_BREAKAWAY_FROM_JOB, PROCESS_CREATION_FLAGS(0)] {
+        let mut command = wide(&line);
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: plain creation with no inherited handles; both returned handles are closed.
+        let r = unsafe {
+            CreateProcessW(
+                PCWSTR(wapp.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags,
+                None,
+                PCWSTR::null(),
+                &startup,
+                &mut info,
+            )
+        };
+        if r.is_ok() {
+            drop((Owned(info.hProcess), Owned(info.hThread)));
+            return Ok(info.dwProcessId);
+        }
+    }
+    Err(windows::core::Error::from_thread().message().to_string())
+}
+
+/// One argument quoted for a Windows command line when it needs it.
+pub fn quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return String::from(arg);
+    }
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+                continue;
+            }
+            _ => {}
+        }
+        if c != '\\' {
+            out.push_str(&"\\".repeat(slashes));
+            slashes = 0;
+            out.push(c);
+        }
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        if self.reading {
+            let mut got = 0u32;
+            // SAFETY: cancels our own outstanding read and waits for it, so the buffer and the
+            // OVERLAPPED are no longer used when they are freed.
+            unsafe {
+                let _ = CancelIoEx(self.stdout.raw(), Some(&*self.overlapped));
+                let _ = GetOverlappedResult(self.stdout.raw(), &*self.overlapped, &mut got, true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_lines_keeps_a_partial_line_until_the_end_and_then_returns_it() {
+        let mut b = b"v1\tready\nv1\tdone\tx\tcop".to_vec();
+        assert_eq!(split_lines(&mut b, false), vec!["v1\tready\n"]);
+        assert_eq!(b, b"v1\tdone\tx\tcop");
+        b.extend_from_slice(b"ied");
+        assert_eq!(split_lines(&mut b, true), vec!["v1\tdone\tx\tcopied"]);
+        assert!(b.is_empty());
+        assert!(split_lines(&mut b, true).is_empty());
+        let mut big = vec![b'a'; 70 * 1024];
+        assert!(split_lines(&mut big, false).is_empty());
+        assert!(big.is_empty());
+    }
+
+    #[test]
+    fn arguments_are_quoted_only_when_needed() {
+        assert_eq!(quote("abc"), "abc");
+        assert_eq!(quote("a b"), "\"a b\"");
+        assert_eq!(quote(""), "\"\"");
+        assert_eq!(quote("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote("c:\\x y\\"), "\"c:\\x y\\\\\"");
+    }
+}

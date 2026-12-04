@@ -1,0 +1,212 @@
+use super::*;
+use crate::bits::Out;
+use crate::fragment::{Codec, Cutting};
+use crate::movie::{self, progressive};
+use crate::test_support::*;
+
+/// The end offsets of the header and of every fragment, read with the test parser.
+fn ends(file: &[u8]) -> (usize, Vec<usize>) {
+    let top = tboxes(file, 0, file.len());
+    let header = top.iter().find(|b| &b.kind == b"moov").unwrap().end;
+    let frags = top
+        .iter()
+        .filter(|b| &b.kind == b"mdat")
+        .map(|b| b.end)
+        .collect();
+    (header, frags)
+}
+
+#[test]
+fn a_whole_file_reads_back_as_the_records_the_writer_kept() {
+    for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+        let fr = frames(codec, 150, 30, 60, false);
+        let (file, w, _) = record(codec, &fr, true, Cutting::After(10_000_000));
+        let s = scan(&file);
+        assert_eq!(s.problem, None);
+        assert_eq!(s.whole_end, file.len() as u64);
+        assert_eq!(s.fragments, ends(&file).1.len());
+        assert_eq!(s.movie.as_ref(), Some(w.movie()));
+        assert_eq!(s.duration_100ns, w.movie().tracks[0].end_100ns());
+        let span = fr.last().unwrap().time + 166_666 - fr[0].time;
+        assert!(
+            (s.duration_100ns - span).abs() < 200,
+            "{} vs {span}",
+            s.duration_100ns
+        );
+    }
+}
+
+#[test]
+fn a_file_cut_off_at_any_byte_reports_only_whole_fragments() {
+    let fr = frames(Codec::H264, 75, 15, 60, false);
+    let (file, _, _) = record(Codec::H264, &fr, true, Cutting::After(2_000_000));
+    let (header, frag_ends) = ends(&file);
+    assert!(frag_ends.len() >= 5);
+    for cut in 0..=file.len() {
+        let s = scan(&file[..cut]);
+        let whole = frag_ends.iter().filter(|&&e| e <= cut).count();
+        assert_eq!(s.fragments, whole, "cut at {cut}");
+        let expect_end = if cut < header {
+            0
+        } else if whole == 0 {
+            header
+        } else {
+            frag_ends[whole - 1]
+        };
+        assert_eq!(s.whole_end, expect_end as u64, "cut at {cut}");
+        assert_eq!(s.movie.is_some(), cut >= header);
+        assert_eq!(
+            s.problem.is_none(),
+            cut == expect_end && cut > 0,
+            "cut at {cut}: {:?}",
+            s.problem
+        );
+        if let Some(m) = &s.movie {
+            for t in &m.tracks {
+                for x in &t.samples {
+                    assert!(x.offset + x.size as u64 <= s.whole_end);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_recovered_file_truncated_at_the_reported_end_becomes_a_playable_ordinary_file() {
+    let fr = frames(Codec::Av1, 120, 20, 60, false);
+    let (file, _, aud) = record(Codec::Av1, &fr, true, Cutting::After(5_000_000));
+    let (_, frag_ends) = ends(&file);
+    let cut = frag_ends[1] + 100;
+    let s = scan(&file[..cut]);
+    assert_eq!(s.whole_end, frag_ends[1] as u64);
+    let kept = &file[..s.whole_end as usize];
+    let again = scan(kept);
+    assert_eq!(again.problem, None);
+    let m = again.movie.unwrap();
+    let r = progressive(&m).unwrap();
+    let out = r.assemble(kept).unwrap();
+    let vs = table_samples(&out, 0);
+    assert_eq!(vs.len(), m.tracks[0].samples.len());
+    for (i, v) in vs.iter().enumerate() {
+        assert_eq!(&out[v.0 as usize..][..v.1 as usize], &fr[i].expected[..]);
+    }
+    for (i, a) in table_samples(&out, 1).iter().enumerate() {
+        assert_eq!(&out[a.0 as usize..][..a.1 as usize], &aud[i].0[..]);
+    }
+}
+
+#[test]
+fn the_pull_walk_reads_only_headers_and_never_the_media_data() {
+    let fr = frames(Codec::Hevc, 120, 30, 60, false);
+    let (file, _, _) = record(Codec::Hevc, &fr, false, Cutting::After(10_000_000));
+    let mut s = Scan::new(file.len() as u64);
+    let mut read = 0u64;
+    while let Need::Read { offset, len } = s.need() {
+        read += len;
+        s.supply(&file[offset as usize..(offset + len) as usize]);
+    }
+    let media: u64 = find(&file, &["mdat"])
+        .iter()
+        .map(|b| (b.end - b.body) as u64)
+        .sum();
+    assert!(
+        read + media / 2 < file.len() as u64,
+        "read {read} of {}",
+        file.len()
+    );
+    assert_eq!(s.result().fragments, ends(&file).1.len());
+    // Supplying too few bytes ends the walk; supplying after the end does nothing.
+    let mut s = Scan::new(file.len() as u64);
+    s.supply(&file[..16]);
+    s.supply(&file[..5]);
+    assert_eq!(s.need(), Need::Done);
+    assert!(s.result().problem.is_some());
+    s.supply(&file);
+    assert_eq!(s.result().fragments, 0);
+}
+
+#[test]
+fn nonsense_and_empty_input_give_no_movie_and_no_panic() {
+    assert_eq!(scan(&[]).problem, Some("the file is empty"));
+    let mut x = 12345u32;
+    for len in [1usize, 7, 8, 16, 100, 1000] {
+        let d: Vec<u8> = (0..len)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (x >> 16) as u8
+            })
+            .collect();
+        let s = scan(&d);
+        assert!(s.movie.is_none() && s.whole_end == 0);
+    }
+    // A fragment before any header.
+    let fr = frames(Codec::H264, 30, 10, 60, false);
+    let (file, _, _) = record(Codec::H264, &fr, false, Cutting::After(1));
+    let (header, _) = ends(&file);
+    let s = scan(&file[header..]);
+    assert_eq!(s.problem, Some("a fragment comes before the header"));
+    // A damaged trun count.
+    let mut bad = file.clone();
+    let trun = find(&bad, &["moof", "traf", "trun"])[0];
+    bad[trun.body + 4..trun.body + 8].copy_from_slice(&[0x7f, 0, 0, 0]);
+    let s = scan(&bad);
+    assert_eq!((s.fragments, s.whole_end), (0, header as u64));
+}
+
+#[test]
+fn default_sample_fields_and_an_implicit_data_offset_are_read_as_the_spec_says() {
+    // The writer's header, then a hand-made fragment: tfhd with default duration, size and
+    // flags; a trun with only a first-sample-flags field and no data offset, so the data
+    // starts at the moof (default-base-is-moof) ... which is wrong, so use an explicit base.
+    let fr = frames(Codec::H264, 1, 1, 60, false);
+    let (file, _, _) = record(Codec::H264, &fr, false, Cutting::Caller);
+    let (header, _) = ends(&file);
+    let mut f = file[..header].to_vec();
+    let moof_at = f.len() as u64;
+    let mut o = Out::new();
+    let moof = o.open(b"moof");
+    let b = o.open_full(b"mfhd", 0, 0);
+    o.u32(1);
+    o.close(b);
+    let traf = o.open(b"traf");
+    let b = o.open_full(b"tfhd", 0, 0x1 | 0x8 | 0x10 | 0x20);
+    o.u32(1);
+    let base_at = o.buf.len();
+    o.u64(0);
+    o.u32(1500);
+    o.u32(4);
+    o.u32(0x0101_0000);
+    o.close(b);
+    let b = o.open_full(b"tfdt", 0, 0);
+    o.u32(9000);
+    o.close(b);
+    let b = o.open_full(b"trun", 0, 0x4);
+    o.u32(3);
+    o.u32(0x0200_0000);
+    o.close(b);
+    o.close(traf);
+    o.close(moof);
+    let data_at = moof_at + o.buf.len() as u64 + 8;
+    o.buf[base_at..base_at + 8].copy_from_slice(&data_at.to_be_bytes());
+    o.u32(8 + 12);
+    o.bytes(b"mdat");
+    o.bytes(&[1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+    f.extend_from_slice(&o.buf);
+    let s = scan(&f);
+    assert_eq!(s.problem, None);
+    let v = &s.movie.unwrap().tracks[0];
+    let got: Vec<(u64, u32, u64, u32, bool)> = v
+        .samples
+        .iter()
+        .map(|x| (x.offset, x.size, x.time, x.duration, x.key))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (data_at, 4, 9000, 1500, true),
+            (data_at + 4, 4, 10500, 1500, false),
+            (data_at + 8, 4, 12000, 1500, false)
+        ]
+    );
+    assert_eq!(movie::to_100ns(v.end(), 90_000), 1_500_000);
+}

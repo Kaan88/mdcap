@@ -1,0 +1,510 @@
+//! Deferred desktop duplication and the corresponding GDI comparison sample.
+
+use crate::{
+    Capture, Clock, desktop,
+    hdr::{Float, LateFrame, Output, rotate},
+};
+use mdcap_model::geom::Rect;
+use std::{
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Devices::Display::*,
+        Foundation::{ERROR_SUCCESS, HLOCAL, HMODULE, LocalFree},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        System::{
+            Power::*,
+            SystemInformation::GetTickCount,
+            SystemServices::{GUID_VIDEO_POWERDOWN_TIMEOUT, GUID_VIDEO_SUBGROUP},
+        },
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+        },
+    },
+    core::{GUID, Interface},
+};
+
+const LIMIT: Duration = Duration::from_millis(400);
+
+/// The consumer side of one background capture.
+pub struct GpuJob(mpsc::Receiver<(Instant, Result<LateFrame, String>)>);
+
+/// Cancels a pending GPU capture when its overlay is dismissed or unwinds.
+pub struct GpuCancel(Arc<AtomicBool>);
+
+impl Drop for GpuCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl GpuJob {
+    /// Starts a worker after the overlay's first frame, or when a quiet shot is ready.
+    pub fn start(displays: Vec<Rect>) -> (Self, GpuCancel) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = Arc::clone(&cancel);
+        let (send, receive) = mpsc::channel();
+        let start = Instant::now();
+        thread::spawn(move || {
+            let result = acquire_desktop(
+                &displays,
+                Deadline {
+                    start,
+                    cancel: &token,
+                },
+            );
+            let _ = send.send((Instant::now(), result));
+        });
+        (Self(receive), GpuCancel(cancel))
+    }
+
+    /// Waits off the interface thread. Frames completed after the confirm deadline are ignored.
+    pub fn until(self, deadline: Instant) -> Result<LateFrame, String> {
+        let (completed, result) = self
+            .0
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => "GPU frame missed the confirm deadline",
+                mpsc::RecvTimeoutError::Disconnected => "GPU capture worker stopped",
+            })?;
+        if completed > deadline {
+            return Err("GPU frame missed the confirm deadline".into());
+        }
+        result
+    }
+}
+
+/// Time since real input and the current display-idle limit, when available.
+pub fn display_idle_ms() -> Option<(u32, Option<u32>)> {
+    // SAFETY: These calls read the active power scheme and session input timestamp.
+    // PowerGetActiveScheme allocates the GUID; LocalFree releases it on the same path.
+    unsafe {
+        let mut input = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetLastInputInfo(&mut input).as_bool() {
+            return None;
+        }
+        let idle = GetTickCount().wrapping_sub(input.dwTime);
+        let mut scheme = ptr::null_mut::<GUID>();
+        if PowerGetActiveScheme(None, &mut scheme) != ERROR_SUCCESS || scheme.is_null() {
+            return Some((idle, None));
+        }
+        let mut source = SYSTEM_POWER_STATUS::default();
+        let mut seconds = 0;
+        let (group, setting) = (GUID_VIDEO_SUBGROUP, GUID_VIDEO_POWERDOWN_TIMEOUT);
+        let args = (
+            Some(scheme.cast_const()),
+            Some(&raw const group),
+            Some(&raw const setting),
+        );
+        let ok = if GetSystemPowerStatus(&mut source).is_ok() && source.ACLineStatus == 0 {
+            PowerReadDCValueIndex(None, args.0, args.1, args.2, &mut seconds) == 0
+        } else {
+            PowerReadACValueIndex(None, args.0, args.1, args.2, &mut seconds) == ERROR_SUCCESS
+        };
+        let _ = LocalFree(Some(HLOCAL(scheme.cast())));
+        Some((
+            idle,
+            (ok && seconds != 0).then(|| seconds.saturating_mul(1_000)),
+        ))
+    }
+}
+
+struct Deadline<'a> {
+    start: Instant,
+    cancel: &'a AtomicBool,
+}
+
+impl Deadline<'_> {
+    fn remaining(&self) -> Result<Duration, String> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("GPU capture cancelled".into());
+        }
+        LIMIT
+            .checked_sub(self.start.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "GPU step exceeded 400 ms".into())
+    }
+}
+
+fn acquire_desktop(expected: &[Rect], time: Deadline<'_>) -> Result<LateFrame, String> {
+    // SAFETY: DuplicateOutput1 needs per-monitor awareness on its calling thread.
+    // The UI's DPI context does not carry over to this worker.
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    if let Some((idle, Some(limit))) = display_idle_ms()
+        && idle >= limit
+    {
+        return Err(format!(
+            "display idle timeout passed ({idle} ms idle, limit {limit} ms)"
+        ));
+    }
+    desktop::check_input_desktop().map_err(context("GPU input desktop"))?;
+    let clock = Clock::new().map_err(context("QPC"))?;
+    let whites = white_levels();
+    let mut outputs = Vec::new();
+    let mut pointer_frames = 0;
+    let mut sampled_at = time.start;
+    // SAFETY: COM interfaces are owned and used only on this worker. All out pointers are local.
+    unsafe {
+        time.remaining()?;
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(context("CreateDXGIFactory1"))?;
+        let mut adapter_index = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
+            adapter_index += 1;
+            let mut output_index = 0;
+            let mut device = None;
+            while let Ok(output) = adapter.EnumOutputs(output_index) {
+                output_index += 1;
+                time.remaining()?;
+                let output: IDXGIOutput6 = output.cast().map_err(context("DXGI output"))?;
+                let desc = output.GetDesc1().map_err(context("GetDesc1"))?;
+                let rect = desktop::physical(desc.DesktopCoordinates);
+                if !desc.AttachedToDesktop.as_bool()
+                    || !expected.contains(&rect)
+                    || outputs.iter().any(|o: &Output| o.rect == rect)
+                {
+                    continue;
+                }
+                if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                    outputs.push(Output {
+                        rect,
+                        gdi: late_gdi(clock, rect)?,
+                        float: None,
+                    });
+                    sampled_at = Instant::now();
+                    continue;
+                }
+                let white = whites
+                    .iter()
+                    .find(|(name, _)| *name == desc.DeviceName)
+                    .map(|(_, white)| *white)
+                    .ok_or("DisplayConfig did not supply the SDR white level")?;
+                if device.is_none() {
+                    time.remaining()?;
+                    device = Some(d3d(&adapter)?);
+                }
+                let (device, ctx) = device.as_ref().ok_or("D3D11 device unavailable")?;
+                time.remaining()
+                    .map_err(|e| format!("{e} creating D3D11 device"))?;
+                // DXGI requires the common BGRA format in the list. Readback still rejects
+                // any negotiated format other than FP16 for an HDR output.
+                let dup = output
+                    .DuplicateOutput1(
+                        device,
+                        0,
+                        &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM],
+                    )
+                    .map_err(context("DuplicateOutput1 refused"))?;
+                let opened = time.start.elapsed().as_millis();
+                let acquired = image(&dup, &time, &mut pointer_frames).map_err(|e| {
+                    format!("{e} acquiring desktop image (opened at {opened} ms, {pointer_frames} pointer-only)")
+                })?;
+                let gdi = late_gdi(clock, rect)?;
+                sampled_at = Instant::now();
+                desktop::check_input_desktop().map_err(context("Comparison input desktop"))?;
+                let rgba = readback(device, ctx, &acquired.texture, rect, desc.Rotation, &time)
+                    .map_err(|e| {
+                        format!(
+                            "{e} reading FP16 after {} ms",
+                            time.start.elapsed().as_millis()
+                        )
+                    })?;
+                outputs.push(Output {
+                    rect,
+                    gdi,
+                    float: Some(Float { rgba, white }),
+                });
+            }
+        }
+    }
+    time.remaining()?;
+    if expected
+        .iter()
+        .any(|r| !outputs.iter().any(|o| o.rect == *r))
+    {
+        return Err("Display topology changed during the GPU capture".into());
+    }
+    Ok(LateFrame {
+        outputs,
+        elapsed_ms: time.start.elapsed().as_millis(),
+        pointer_frames,
+        sampled_at,
+    })
+}
+
+fn late_gdi(clock: Clock, rect: Rect) -> Result<Vec<u32>, String> {
+    let copy = Capture::take_rect(clock, rect).map_err(context("Comparison BitBlt"))?;
+    copy.flush(clock).map_err(context("Comparison GdiFlush"))?;
+    Ok(copy.pixels().to_vec())
+}
+
+fn context(what: &str) -> impl FnOnce(windows::core::Error) -> String + '_ {
+    move |e| format!("{what}: {e}")
+}
+
+fn d3d(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    let (mut dev, mut ctx) = (None, None);
+    // SAFETY: Win32 writes the two owned interfaces to these local variables.
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            Some(&mut ctx),
+        )
+        .map_err(context("D3D11CreateDevice"))?;
+    }
+    dev.zip(ctx)
+        .ok_or_else(|| "D3D11 did not return a device and context".into())
+}
+
+struct Acquired<'a> {
+    dup: &'a IDXGIOutputDuplication,
+    texture: ID3D11Texture2D,
+}
+
+impl Drop for Acquired<'_> {
+    fn drop(&mut self) {
+        // SAFETY: This object owns exactly one acquired frame.
+        unsafe {
+            let _ = self.dup.ReleaseFrame();
+        }
+    }
+}
+
+fn image<'a>(
+    dup: &'a IDXGIOutputDuplication,
+    deadline: &Deadline<'_>,
+    pointers: &mut u32,
+) -> Result<Acquired<'a>, String> {
+    let mut first = true;
+    loop {
+        let remaining = deadline.remaining()?;
+        let timeout = if first {
+            0
+        } else {
+            remaining.as_millis().min(100) as u32
+        };
+        first = false;
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        // SAFETY: The duplication is on its owner thread and the buffers are live writable outputs.
+        unsafe {
+            match dup.AcquireNextFrame(timeout, &mut info, &mut resource) {
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
+                Err(e) => return Err(context("AcquireNextFrame")(e)),
+                Ok(()) => {}
+            }
+            if info.LastPresentTime == 0 {
+                *pointers += 1;
+                dup.ReleaseFrame()
+                    .map_err(context("Release pointer-only frame"))?;
+                continue;
+            }
+            let texture = resource
+                .ok_or_else(|| "DXGI returned no texture".to_string())
+                .and_then(|r: IDXGIResource| {
+                    r.cast::<ID3D11Texture2D>().map_err(context("DXGI texture"))
+                });
+            match texture {
+                Ok(texture) => return Ok(Acquired { dup, texture }),
+                Err(e) => {
+                    let _ = dup.ReleaseFrame();
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+fn readback(
+    dev: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+    rect: Rect,
+    rotation: DXGI_MODE_ROTATION,
+    deadline: &Deadline<'_>,
+) -> Result<Vec<u16>, String> {
+    // SAFETY: The acquired texture remains valid throughout the staging copy. Map is paired with Unmap.
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        let turns = match rotation {
+            DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => 0,
+            DXGI_MODE_ROTATION_ROTATE90 => 1,
+            DXGI_MODE_ROTATION_ROTATE180 => 2,
+            DXGI_MODE_ROTATION_ROTATE270 => 3,
+            _ => return Err("Unexpected output rotation".into()),
+        };
+        let (w, h) = (desc.Width as usize, desc.Height as usize);
+        let (out_w, out_h) = if turns % 2 == 0 { (w, h) } else { (h, w) };
+        if desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+            || (out_w, out_h) != (rect.w as usize, rect.h as usize)
+        {
+            return Err("Duplication did not return the expected FP16 display dimensions".into());
+        }
+        deadline.remaining()?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            MiscFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..desc
+        };
+        let mut staging = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut staging))
+            .map_err(context("Create staging texture"))?;
+        let staging: ID3D11Texture2D = staging.ok_or("No staging texture")?;
+        let mut result = vec![
+            0_u16;
+            w.checked_mul(h)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or("Oversized display")?
+        ];
+        ctx.CopyResource(&staging, tex);
+        ctx.Flush();
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        loop {
+            deadline.remaining()?;
+            match ctx.Map(
+                &staging,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut map),
+            ) {
+                Ok(()) => break,
+                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                    thread::sleep(Duration::from_millis(1))
+                }
+                Err(e) => return Err(context("Readback map")(e)),
+            }
+        }
+        for (y, row) in result.chunks_exact_mut(w * 4).enumerate() {
+            ptr::copy_nonoverlapping(
+                (map.pData.cast::<u8>()).add(y * map.RowPitch as usize),
+                row.as_mut_ptr().cast(),
+                w * 8,
+            );
+        }
+        ctx.Unmap(&staging, 0);
+        Ok(rotate(result, w, h, turns))
+    }
+}
+
+fn white_levels() -> Vec<([u16; 32], f64)> {
+    // SAFETY: DisplayConfig receives the documented buffers and writes into initialized structures.
+    unsafe {
+        let (mut count, mut modes) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut count, &mut modes)
+            != ERROR_SUCCESS
+        {
+            return Vec::new();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); count as usize];
+        let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut count,
+            paths.as_mut_ptr(),
+            &mut modes,
+            mode_info.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return Vec::new();
+        }
+        paths.truncate(count as usize);
+        paths
+            .iter()
+            .filter_map(|path| {
+                let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+                src.header.adapterId = path.sourceInfo.adapterId;
+                src.header.id = path.sourceInfo.id;
+                if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
+                    return None;
+                }
+                let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+                white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+                white.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+                white.header.adapterId = path.targetInfo.adapterId;
+                white.header.id = path.targetInfo.id;
+                if DisplayConfigGetDeviceInfo(&mut white.header) != 0 || white.SDRWhiteLevel == 0 {
+                    return None;
+                }
+                Some((
+                    src.viewGdiDeviceName,
+                    f64::from(white.SDRWhiteLevel) / 1000.0,
+                ))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_and_elapsed_budget_stop_new_gpu_commands() {
+        let cancel = AtomicBool::new(false);
+        let active = Deadline {
+            start: Instant::now(),
+            cancel: &cancel,
+        };
+        assert!(active.remaining().is_ok());
+        let expired = Deadline {
+            start: Instant::now() - LIMIT,
+            cancel: &cancel,
+        };
+        assert!(expired.remaining().unwrap_err().contains("400 ms"));
+        cancel.store(true, Ordering::Release);
+        assert!(active.remaining().unwrap_err().contains("cancelled"));
+    }
+
+    #[test]
+    fn confirmation_ignores_a_frame_that_completed_after_its_deadline() {
+        let cutoff = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        tx.send((cutoff + Duration::from_millis(1), Err("late".into())))
+            .unwrap();
+        assert_eq!(
+            GpuJob(rx).until(cutoff).err().as_deref(),
+            Some("GPU frame missed the confirm deadline")
+        );
+        let (tx, rx) = mpsc::channel();
+        tx.send((
+            cutoff - Duration::from_millis(1),
+            Err("earlier refusal".into()),
+        ))
+        .unwrap();
+        assert_eq!(
+            GpuJob(rx).until(cutoff).err().as_deref(),
+            Some("earlier refusal")
+        );
+    }
+}

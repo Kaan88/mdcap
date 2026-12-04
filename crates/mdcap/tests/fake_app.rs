@@ -1,0 +1,74 @@
+//! The fake capture child speaks the standby protocol the resident expects.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use mdcap_model::keytable::{After, Mode};
+use mdcap_proto::{FromChild, ToChild};
+
+fn start() -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_mdcap-fake-app"))
+        .args(["shot", "--standby"])
+        .env_remove("MDCAP_FAKE_CONTROL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn the_fake_child_says_ready_then_visible_and_done_for_a_shot_and_exits_with_zero() {
+    let mut child = start();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(FromChild::decode(&line), Ok(FromChild::Ready));
+    let shot = ToChild::Shot {
+        mode: Mode::Select,
+        after: After::AsSetting,
+        hotkey_qpc: 0,
+    };
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(shot.encode().as_bytes())
+        .unwrap();
+    line.clear();
+    out.read_line(&mut line).unwrap();
+    assert!(
+        matches!(FromChild::decode(&line), Ok(FromChild::Visible { .. })),
+        "{line:?}"
+    );
+    line.clear();
+    out.read_line(&mut line).unwrap();
+    assert!(
+        matches!(FromChild::decode(&line), Ok(FromChild::Done { .. })),
+        "{line:?}"
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn the_fake_child_quits_on_quit_and_on_the_end_of_its_input() {
+    let mut child = start();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ToChild::Quit.encode().as_bytes())
+        .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let mut child = start();
+    drop(child.stdin.take());
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn the_fake_child_refuses_other_arguments() {
+    let status = Command::new(env!("CARGO_BIN_EXE_mdcap-fake-app"))
+        .arg("ui")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(mdcap_proto::exit::BAD_ARGUMENTS));
+}

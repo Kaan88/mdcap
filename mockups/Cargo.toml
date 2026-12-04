@@ -1,0 +1,18 @@
+[package]
+name = "capture-mockups"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Still pictures of the capture tool's screens, drawn with the real toolkit.
+# Nothing here opens a window or takes input: `cargo run` writes PNGs under `out/`.
+
+[dependencies]
+# The toolkit, pinned to one commit of main (2026-12-04), as every application pins it.
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "dc78d37ae378ccb4079315b2b2731093a3ace912" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "dc78d37ae378ccb4079315b2b2731093a3ace912" }
+
+# The painter is software: unoptimised it is slow on a 3440 px wide picture.
+[profile.dev]
+opt-level = 2
+debug = false

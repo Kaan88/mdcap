@@ -1,0 +1,749 @@
+use super::{
+    CaptureKind, Finished, LineError, Record, VERSION, compact, decode_line, encode, header,
+    header_version, needs_newline_before_append, replay, with_checksum,
+};
+use crate::ids::CaptureId;
+
+fn id(n: u64) -> CaptureId {
+    CaptureId::new(1_733_311_333_000 + n, 0)
+}
+
+fn created(index: u64, kind: CaptureKind) -> Record {
+    Record::Created {
+        id: id(index),
+        time_ms: 1_733_311_333_000 + index,
+        kind,
+        width: 812,
+        height: 460,
+        app: String::from("firefox"),
+        title: String::from("Pull requests"),
+        taken: String::from("dxgi"),
+        extra: Vec::new(),
+    }
+}
+
+fn journal(records: &[Record]) -> String {
+    let mut text = header();
+    for record in records {
+        text.push_str(&encode(record));
+    }
+    text
+}
+
+#[test]
+fn the_header_names_the_format_and_version() {
+    let line = header();
+    assert!(line.starts_with("#mdcap-journal "));
+    assert!(line.contains(&VERSION.to_string()));
+    assert!(line.ends_with('\n'));
+    assert!(header_version(&line).is_some());
+    assert_eq!(decode_line(&line), Err(LineError::NotARecord));
+}
+
+#[test]
+fn a_created_screenshot_round_trips() {
+    let record = created(0, CaptureKind::Screenshot);
+    assert_eq!(decode_line(&encode(&record)), Ok(record));
+}
+
+#[test]
+fn a_created_recording_round_trips() {
+    let record = created(1, CaptureKind::Recording);
+    assert_eq!(decode_line(&encode(&record)), Ok(record));
+}
+
+#[test]
+fn every_record_kind_round_trips() {
+    let records = [
+        created(0, CaptureKind::Screenshot),
+        Record::Used {
+            id: id(0),
+            used: false,
+            extra: Vec::new(),
+        },
+        Record::Starred {
+            id: id(0),
+            starred: true,
+            extra: Vec::new(),
+        },
+        Record::Annotated {
+            id: id(0),
+            annotated: true,
+            extra: Vec::new(),
+        },
+        Record::Exported {
+            id: id(0),
+            path: String::from(r"C:\Users\a\Pictures\shot.png"),
+            extra: Vec::new(),
+        },
+        Record::Finished {
+            id: id(1),
+            duration_ms: 12_345,
+            bytes: 4_567_890,
+            extra: Vec::new(),
+        },
+        Record::Deleted {
+            id: id(2),
+            extra: Vec::new(),
+        },
+    ];
+    for record in records {
+        assert_eq!(decode_line(&encode(&record)), Ok(record.clone()));
+    }
+}
+
+#[test]
+fn text_fields_escape_tabs_newlines_carriage_returns_and_backslashes() {
+    let record = Record::Created {
+        id: id(0),
+        time_ms: 5,
+        kind: CaptureKind::Screenshot,
+        width: 1,
+        height: 2,
+        app: String::from("tab\there"),
+        title: String::from("line\none\r\nline\\two\\"),
+        taken: String::from("g\\d\\i"),
+        extra: Vec::new(),
+    };
+    let line = encode(&record);
+    assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+    assert_eq!(line.trim_end_matches('\n').matches('\t').count(), 9);
+    assert_eq!(decode_line(&line), Ok(record));
+}
+
+#[test]
+fn an_empty_text_field_round_trips() {
+    let record = Record::Created {
+        id: id(0),
+        time_ms: 0,
+        kind: CaptureKind::Screenshot,
+        width: 0,
+        height: 0,
+        app: String::new(),
+        title: String::new(),
+        taken: String::new(),
+        extra: Vec::new(),
+    };
+    assert_eq!(decode_line(&encode(&record)), Ok(record));
+}
+
+#[test]
+fn a_changed_character_fails_the_checksum() {
+    let line = encode(&created(0, CaptureKind::Screenshot));
+    let changed = line.replace("firefox", "firefoy");
+    assert_eq!(decode_line(&changed), Err(LineError::BadChecksum));
+}
+
+#[test]
+fn a_line_without_its_checksum_is_torn() {
+    assert_eq!(decode_line("deleted"), Err(LineError::NoChecksum));
+    assert_eq!(decode_line(""), Err(LineError::NoChecksum));
+    let wrong = with_checksum("created\tnot-an-id");
+    assert!(matches!(decode_line(&wrong), Err(LineError::Field(_))));
+}
+
+#[test]
+fn a_checksum_that_is_not_hexadecimal_is_damaged() {
+    let line = encode(&created(0, CaptureKind::Screenshot));
+    let (payload, _) = line.trim_end_matches('\n').rsplit_once('\t').unwrap();
+    assert_eq!(
+        decode_line(&format!("{payload}\tzzzz")),
+        Err(LineError::BadChecksum)
+    );
+}
+
+#[test]
+fn a_record_with_the_wrong_number_of_fields_is_damaged() {
+    let line = with_checksum("deleted");
+    assert!(matches!(decode_line(&line), Err(LineError::Field(_))));
+    let line = with_checksum("deleted\t1\t2");
+    assert!(matches!(decode_line(&line), Err(LineError::Field(_))));
+}
+
+#[test]
+fn a_malformed_field_is_reported() {
+    let cases = [
+        "created\t1\t2\tscreenshot\t3\t4\ta\tb\tc",
+        "created\t1733311333000-0\tnot-a-number\tscreenshot\t3\t4\ta\tb\tc",
+        "used\t1733311333000-0\t2",
+        "finished\t1733311333000-0\t1",
+        "exported\t1733311333000-0\tbad\\qescape",
+    ];
+    for payload in cases {
+        assert!(
+            matches!(
+                decode_line(&with_checksum(payload)),
+                Err(LineError::Field(_)) | Err(LineError::Escape(_))
+            ),
+            "{payload}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_capture_kind_is_kept_as_other() {
+    let payload = "created\t1733311333000-0\t1\tspherical\t3\t4\ta\tb\tc";
+    let record = decode_line(&with_checksum(payload)).expect("a record");
+    let Record::Created { kind, extra, .. } = &record else {
+        panic!("a created record");
+    };
+    assert_eq!(kind, &CaptureKind::Other(String::from("spherical")));
+    assert!(extra.is_empty());
+    assert_eq!(decode_line(&encode(&record)), Ok(record));
+}
+
+#[test]
+fn an_unknown_record_kind_is_kept_apart_from_damage() {
+    let text = format!(
+        "{}{}",
+        journal(&[created(0, CaptureKind::Screenshot)]),
+        with_checksum("favourited\t1733311333000-0\t1")
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.unknown, 1);
+    assert_eq!(replayed.damaged, 0);
+    assert_eq!(replayed.captures.len(), 1);
+}
+
+#[test]
+fn an_unknown_kind_with_a_bad_checksum_is_damage() {
+    let line = with_checksum("favourited\t1733311333000-0\t1");
+    let text = format!(
+        "{}{}",
+        journal(&[]),
+        line.replace("favourited", "favouritex")
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.unknown, 0);
+    assert_eq!(replayed.damaged, 1);
+}
+
+#[test]
+fn an_empty_journal_replays_to_nothing() {
+    let replayed = replay("");
+    assert_eq!(replayed, super::Replayed::default());
+}
+
+#[test]
+fn a_header_alone_replays_to_nothing() {
+    let replayed = replay(&header());
+    assert!(replayed.captures.is_empty());
+    assert_eq!(replayed.damaged, 0);
+}
+
+#[test]
+fn a_torn_last_line_is_skipped_and_counted() {
+    let text = journal(&[
+        created(0, CaptureKind::Screenshot),
+        created(1, CaptureKind::Screenshot),
+    ]);
+    let cut = text.len() - 10;
+    let replayed = replay(&text[..cut]);
+    assert_eq!(replayed.captures.len(), 1);
+    assert_eq!(replayed.damaged, 1);
+    assert_eq!(replayed.captures[0].id, id(0));
+}
+
+#[test]
+fn a_damaged_line_in_the_middle_is_counted_and_the_rest_read() {
+    let mut records = vec![created(0, CaptureKind::Screenshot)];
+    let mut text = journal(&records);
+    text.push_str("not a record at all\n");
+    records.push(created(1, CaptureKind::Screenshot));
+    text.push_str(&encode(&records[1]));
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert_eq!(replayed.captures.len(), 2);
+}
+
+#[test]
+fn blank_lines_are_skipped_without_being_damage() {
+    let text = format!(
+        "{}\n\n{}\n",
+        header(),
+        encode(&created(0, CaptureKind::Screenshot))
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 0);
+    assert_eq!(replayed.captures.len(), 1);
+}
+
+#[test]
+fn a_missing_header_still_allows_the_records_after_it_to_be_read() {
+    let text = encode(&created(0, CaptureKind::Screenshot));
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 0);
+    assert_eq!(replayed.captures.len(), 1);
+}
+
+#[test]
+fn a_damaged_header_is_counted_and_the_records_still_read() {
+    let text = format!(
+        "{}\n{}",
+        header().replace("1\t", "2\t"),
+        encode(&created(0, CaptureKind::Screenshot))
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert_eq!(replayed.captures.len(), 1);
+}
+
+#[test]
+fn a_newer_version_line_is_skipped_and_its_known_records_read() {
+    let text = format!(
+        "{}{}",
+        with_checksum("#mdcap-journal 99"),
+        encode(&created(0, CaptureKind::Screenshot))
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 0);
+    assert_eq!(replayed.captures.len(), 1);
+}
+
+#[test]
+fn records_for_an_unknown_id_are_ignored_silently() {
+    let records = [
+        Record::Used {
+            id: id(9),
+            used: false,
+            extra: Vec::new(),
+        },
+        Record::Starred {
+            id: id(9),
+            starred: true,
+            extra: Vec::new(),
+        },
+        Record::Annotated {
+            id: id(9),
+            annotated: true,
+            extra: Vec::new(),
+        },
+        Record::Exported {
+            id: id(9),
+            path: String::from("x"),
+            extra: Vec::new(),
+        },
+        Record::Finished {
+            id: id(9),
+            duration_ms: 1,
+            bytes: 2,
+            extra: Vec::new(),
+        },
+        Record::Deleted {
+            id: id(9),
+            extra: Vec::new(),
+        },
+    ];
+    let replayed = replay(&journal(&records));
+    assert_eq!(replayed.damaged, 0);
+    assert_eq!(replayed.unknown, 0);
+    assert!(replayed.captures.is_empty());
+    assert!(replayed.unfinished.is_empty());
+}
+
+#[test]
+fn state_changes_are_folded_into_the_capture() {
+    let records = [
+        created(0, CaptureKind::Screenshot),
+        Record::Used {
+            id: id(0),
+            used: false,
+            extra: Vec::new(),
+        },
+        Record::Starred {
+            id: id(0),
+            starred: true,
+            extra: Vec::new(),
+        },
+        Record::Annotated {
+            id: id(0),
+            annotated: true,
+            extra: Vec::new(),
+        },
+        Record::Exported {
+            id: id(0),
+            path: String::from("C:\\shots\\one.png"),
+            extra: Vec::new(),
+        },
+    ];
+    let capture = replay(&journal(&records)).captures.remove(0);
+    assert!(!capture.used);
+    assert!(capture.starred);
+    assert!(capture.annotated);
+    assert_eq!(capture.copied_to.as_deref(), Some("C:\\shots\\one.png"));
+    assert_eq!(capture.finished, None);
+}
+
+#[test]
+fn a_deleted_capture_disappears_and_later_records_are_ignored() {
+    let records = [
+        created(0, CaptureKind::Screenshot),
+        Record::Deleted {
+            id: id(0),
+            extra: Vec::new(),
+        },
+        Record::Starred {
+            id: id(0),
+            starred: true,
+            extra: Vec::new(),
+        },
+    ];
+    let replayed = replay(&journal(&records));
+    assert!(replayed.captures.is_empty());
+    assert_eq!(replayed.damaged, 0);
+}
+
+#[test]
+fn a_capture_created_again_after_its_delete_is_not_resurrected() {
+    let records = [
+        created(0, CaptureKind::Screenshot),
+        Record::Deleted {
+            id: id(0),
+            extra: Vec::new(),
+        },
+        created(0, CaptureKind::Screenshot),
+    ];
+    let replayed = replay(&journal(&records));
+    assert!(replayed.captures.is_empty());
+    assert_eq!(replayed.duplicates, 1);
+}
+
+#[test]
+fn a_second_created_line_is_ignored_and_counted() {
+    let mut second = created(0, CaptureKind::Screenshot);
+    if let Record::Created { title, .. } = &mut second {
+        *title = String::from("second title");
+    }
+    let replayed = replay(&journal(&[created(0, CaptureKind::Screenshot), second]));
+    assert_eq!(replayed.captures.len(), 1);
+    assert_eq!(replayed.captures[0].title, "Pull requests");
+    assert_eq!(replayed.duplicates, 1);
+}
+
+#[test]
+fn captures_come_back_newest_first() {
+    let records = [
+        created(1, CaptureKind::Screenshot),
+        created(3, CaptureKind::Screenshot),
+        created(2, CaptureKind::Screenshot),
+    ];
+    let replayed = replay(&journal(&records));
+    let ids: Vec<CaptureId> = replayed.captures.iter().map(|capture| capture.id).collect();
+    assert_eq!(ids, vec![id(3), id(2), id(1)]);
+}
+
+#[test]
+fn unfinished_recordings_are_reported_and_finished_or_deleted_ones_are_not() {
+    let records = [
+        created(0, CaptureKind::Screenshot),
+        created(1, CaptureKind::Recording),
+        created(2, CaptureKind::Recording),
+        Record::Finished {
+            id: id(2),
+            duration_ms: 5_000,
+            bytes: 1_000,
+            extra: Vec::new(),
+        },
+        created(3, CaptureKind::Recording),
+        Record::Deleted {
+            id: id(3),
+            extra: Vec::new(),
+        },
+        created(4, CaptureKind::Recording),
+    ];
+    let replayed = replay(&journal(&records));
+    assert_eq!(replayed.unfinished, vec![id(4), id(1)]);
+    assert_eq!(
+        replayed.get(id(2)).and_then(|capture| capture.finished),
+        Some(Finished::new(5_000, 1_000))
+    );
+}
+
+#[test]
+fn a_finished_record_before_the_created_record_is_ignored() {
+    let records = [
+        Record::Finished {
+            id: id(0),
+            duration_ms: 5,
+            bytes: 6,
+            extra: Vec::new(),
+        },
+        created(0, CaptureKind::Recording),
+    ];
+    let replayed = replay(&journal(&records));
+    assert_eq!(replayed.unfinished, vec![id(0)]);
+}
+
+#[test]
+fn compact_round_trips_the_whole_state() {
+    let records = [
+        created(0, CaptureKind::Screenshot),
+        created(1, CaptureKind::Recording),
+        created(2, CaptureKind::Screenshot),
+        Record::Used {
+            id: id(0),
+            used: false,
+            extra: Vec::new(),
+        },
+        Record::Starred {
+            id: id(1),
+            starred: true,
+            extra: Vec::new(),
+        },
+        Record::Annotated {
+            id: id(2),
+            annotated: true,
+            extra: Vec::new(),
+        },
+        Record::Exported {
+            id: id(2),
+            path: String::from("C:\\shots\\two.png"),
+            extra: Vec::new(),
+        },
+        Record::Finished {
+            id: id(1),
+            duration_ms: 9_000,
+            bytes: 8_000,
+            extra: Vec::new(),
+        },
+        Record::Deleted {
+            id: id(0),
+            extra: Vec::new(),
+        },
+    ];
+    let first = replay(&journal(&records));
+    let text = compact(&first);
+    let second = replay(&text);
+    assert_eq!(second.captures, first.captures);
+    assert_eq!(second.unfinished, first.unfinished);
+    assert_eq!(second.damaged, 0);
+    assert_eq!(second.unknown, 0);
+}
+
+#[test]
+fn compact_writes_one_line_for_a_plain_capture() {
+    let text = compact(&replay(&journal(&[created(0, CaptureKind::Screenshot)])));
+    assert_eq!(text.lines().count(), 2);
+    assert!(text.starts_with(&format!("#mdcap-journal {VERSION}")));
+}
+
+#[test]
+fn compact_is_idempotent() {
+    let records = [
+        created(0, CaptureKind::Screenshot),
+        created(1, CaptureKind::Recording),
+        Record::Used {
+            id: id(0),
+            used: false,
+            extra: Vec::new(),
+        },
+        Record::Finished {
+            id: id(1),
+            duration_ms: 2,
+            bytes: 3,
+            extra: Vec::new(),
+        },
+    ];
+    let once = compact(&replay(&journal(&records)));
+    let twice = compact(&replay(&once));
+    assert_eq!(once, twice);
+}
+
+#[test]
+fn compact_writes_the_oldest_capture_first() {
+    let text = compact(&replay(&journal(&[
+        created(2, CaptureKind::Screenshot),
+        created(0, CaptureKind::Screenshot),
+        created(1, CaptureKind::Screenshot),
+    ])));
+    let order: Vec<&str> = text
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        vec![id(0).to_text(), id(1).to_text(), id(2).to_text()]
+    );
+}
+
+#[test]
+fn a_crlf_line_ending_is_accepted() {
+    let line = encode(&created(0, CaptureKind::Screenshot));
+    let line = line.trim_end_matches('\n');
+    assert_eq!(decode_line(&format!("{line}\r\n")), decode_line(line));
+}
+
+#[test]
+fn an_unknown_escape_is_an_error_but_ordinary_backslashes_are_text() {
+    let line = with_checksum("exported\t1733311333000-0\tC:\\shots\\one.png");
+    assert!(matches!(decode_line(&line), Err(LineError::Escape(_))));
+
+    let record = Record::Exported {
+        id: id(0),
+        path: String::from("C:\\shots\\one.png"),
+        extra: Vec::new(),
+    };
+    assert_eq!(decode_line(&encode(&record)), Ok(record));
+}
+
+#[test]
+fn extra_fields_of_a_known_record_are_kept_verbatim() {
+    let payload =
+        "created\t1733311333000-0\t1\tscreenshot\t3\t4\tfirefox\ttitle\tdxgi\ttag one\ttag two";
+    let record = decode_line(&with_checksum(payload)).expect("a record");
+    let Record::Created { extra, .. } = &record else {
+        panic!("a created record");
+    };
+    assert_eq!(extra, &["tag one", "tag two"]);
+
+    let line = encode(&record);
+    assert!(line.contains("\ttag one\ttag two\t"), "{line:?}");
+    assert_eq!(decode_line(&line), Ok(record));
+}
+
+#[test]
+fn extra_fields_survive_compact() {
+    let payload = "created\t1733311333000-0\t1\tscreenshot\t3\t4\tfirefox\ttitle\tdxgi\tfuture";
+    let text = format!("{}{}", header(), with_checksum(payload));
+    let first = replay(&text);
+    let compacted = compact(&first);
+    assert!(compacted.contains("\tfuture\t"), "{compacted:?}");
+    assert_eq!(replay(&compacted).captures, first.captures);
+}
+
+#[test]
+fn an_unknown_capture_kind_survives_replay_and_compact() {
+    let payload = "created\t1733311333000-0\t1\thorogram\t3\t4\ta\tb\tc";
+    let text = format!("{}{}", header(), with_checksum(payload));
+    let first = replay(&text);
+    assert_eq!(
+        first.captures[0].kind,
+        CaptureKind::Other(String::from("horogram"))
+    );
+    let compacted = compact(&first);
+    assert!(compacted.contains("\thorogram\t"), "{compacted:?}");
+    assert_eq!(replay(&compacted).captures, first.captures);
+}
+
+#[test]
+fn unknown_record_kinds_are_kept_and_written_back_in_order() {
+    let first = with_checksum("favourited\t1733311333000-0\t1");
+    let second = with_checksum("moved\t1733311333000-0\t2");
+    let text = format!(
+        "{}{}{}{}",
+        header(),
+        encode(&created(0, CaptureKind::Screenshot)),
+        first,
+        second
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.unknown, 2);
+    assert_eq!(
+        replayed.unknown_lines,
+        [first.trim_end_matches('\n'), second.trim_end_matches('\n')]
+    );
+
+    let compacted = compact(&replayed);
+    let first_at = compacted.find("favourited").expect("the first line");
+    let second_at = compacted.find("moved").expect("the second line");
+    assert!(first_at < second_at);
+    assert_eq!(replay(&compacted).unknown_lines, replayed.unknown_lines);
+}
+
+#[test]
+fn the_headers_version_is_read() {
+    let known = replay(&journal(&[]));
+    assert_eq!(known.version, Some(VERSION));
+    assert!(!known.newer_than_known);
+
+    let newer = replay(&format!(
+        "{}{}",
+        with_checksum("#mdcap-journal 99"),
+        encode(&created(0, CaptureKind::Screenshot))
+    ));
+    assert_eq!(newer.version, Some(99));
+    assert!(newer.newer_than_known);
+    assert_eq!(newer.captures.len(), 1);
+
+    let none = replay(&encode(&created(0, CaptureKind::Screenshot)));
+    assert_eq!(none.version, None);
+    assert!(!none.newer_than_known);
+}
+
+#[test]
+fn the_highest_id_seen_includes_deleted_captures() {
+    let records = [
+        created(1, CaptureKind::Screenshot),
+        created(5, CaptureKind::Screenshot),
+        Record::Deleted {
+            id: id(5),
+            extra: Vec::new(),
+        },
+        Record::Used {
+            id: id(9),
+            used: false,
+            extra: Vec::new(),
+        },
+    ];
+    let mut text = journal(&records);
+    text.push_str(&with_checksum("favourited\t1733311333012-0\t1"));
+    let replayed = replay(&text);
+    assert_eq!(replayed.highest_id, Some(id(12)));
+
+    let deleted_only = replay(&journal(&[
+        created(5, CaptureKind::Screenshot),
+        Record::Deleted {
+            id: id(5),
+            extra: Vec::new(),
+        },
+    ]));
+    assert_eq!(deleted_only.highest_id, Some(id(5)));
+}
+
+#[test]
+fn a_torn_last_line_only_needs_a_line_feed_before_the_next_record() {
+    assert!(needs_newline_before_append(b"torn"));
+    assert!(!needs_newline_before_append(b"whole\n"));
+    assert!(!needs_newline_before_append(b""));
+
+    let torn = "created\tbroken without a checksum";
+    let good = encode(&created(0, CaptureKind::Screenshot));
+    let next = encode(&created(1, CaptureKind::Screenshot));
+    let mut file = format!("{}{}{torn}", header(), good);
+    assert!(needs_newline_before_append(file.as_bytes()));
+    file.push('\n');
+    file.push_str(&next);
+    let replayed = replay(&file);
+    assert_eq!(replayed.captures.len(), 2);
+    assert_eq!(replayed.damaged, 1);
+
+    let fused = format!("{}{}{torn}{next}", header(), good);
+    assert_eq!(replay(&fused).captures.len(), 1);
+}
+
+#[test]
+fn fifty_thousand_records_replay_in_one_pass() {
+    let mut text = header();
+    for n in 0..50_000 {
+        text.push_str(&encode(&created(n, CaptureKind::Screenshot)));
+    }
+    let replayed = replay(&text);
+    assert_eq!(replayed.captures.len(), 50_000);
+    assert_eq!(replayed.damaged, 0);
+    assert_eq!(replayed.duplicates, 0);
+}
+
+#[test]
+fn resuming_from_the_replayed_highest_id_stays_above_it() {
+    let replayed = replay(&journal(&[
+        created(5, CaptureKind::Screenshot),
+        Record::Deleted {
+            id: id(5),
+            extra: Vec::new(),
+        },
+    ]));
+    let highest = replayed.highest_id.expect("an id");
+    let mut ids = crate::ids::Ids::resume(highest);
+    assert!(ids.next(0) > highest);
+}

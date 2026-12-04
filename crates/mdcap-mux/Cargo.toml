@@ -1,0 +1,8 @@
+[package]
+name = "mdcap-mux"
+description = "A hand-written MP4 muxer: fragmented recording, the ordinary file at a normal stop, recovery, and cuts without re-encoding"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

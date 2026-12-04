@@ -1,0 +1,167 @@
+use super::*;
+use crate::fragment::{Codec, Cutting};
+use crate::test_support::*;
+
+const SEC: i64 = 10_000_000;
+
+fn regular(n: u64, gop: u64) -> Movie {
+    // 10 frames a second on a 1000 timescale, a key frame every `gop`; sound of 50 ms frames.
+    let v = (0..n)
+        .map(|i| Sample {
+            offset: i * 100,
+            size: 100,
+            time: i * 100,
+            duration: 100,
+            cto: 0,
+            key: i % gop == 0,
+        })
+        .collect();
+    let a = (0..n * 2)
+        .map(|i| Sample {
+            offset: 1_000_000 + i * 10,
+            size: 10,
+            time: i * 50,
+            duration: 50,
+            cto: 0,
+            key: true,
+        })
+        .collect();
+    let t = |id, kind, samples| Track {
+        id,
+        kind,
+        timescale: 1000,
+        width: 8,
+        height: 8,
+        entry: b"\0\0\0\x08avc1".to_vec(),
+        samples,
+    };
+    Movie {
+        tracks: vec![t(1, Kind::Video, v), t(2, Kind::Audio, a)],
+    }
+}
+
+#[test]
+fn groups_run_from_each_key_frame_to_the_next() {
+    let m = regular(25, 10);
+    let g = groups(m.video().unwrap());
+    assert_eq!(
+        g,
+        vec![
+            (0, 10, 0, SEC),
+            (10, 20, SEC, 2 * SEC),
+            (20, 25, 2 * SEC, 25 * SEC / 10)
+        ]
+    );
+}
+
+#[test]
+fn outward_cuts_grow_to_whole_groups_and_inward_cuts_shrink_to_them() {
+    let m = regular(50, 10);
+    let keep = [(SEC + SEC / 2, 3 * SEC + SEC / 2)];
+    let c = cut(&m, &keep, Snap::Outward).unwrap();
+    assert_eq!(c.kept, vec![(SEC, 4 * SEC)]);
+    let c = cut(&m, &keep, Snap::Inward).unwrap();
+    assert_eq!(c.kept, vec![(2 * SEC, 3 * SEC)]);
+    // A range on group boundaries is the same either way.
+    let exact = [(SEC, 3 * SEC)];
+    assert_eq!(
+        cut(&m, &exact, Snap::Inward).unwrap().kept,
+        cut(&m, &exact, Snap::Outward).unwrap().kept
+    );
+    // Inward inside one group keeps nothing.
+    assert_eq!(
+        cut(&m, &[(SEC + 1, 2 * SEC - 1)], Snap::Inward),
+        Err(Error::NothingKept)
+    );
+}
+
+#[test]
+fn two_ranges_close_up_with_no_gap_and_sound_stays_in_step() {
+    let m = regular(60, 10);
+    let c = cut(
+        &m,
+        &[
+            (SEC, 2 * SEC),
+            (4 * SEC, 5 * SEC),
+            (4 * SEC + 1, 4 * SEC + 2),
+        ],
+        Snap::Outward,
+    )
+    .unwrap();
+    assert_eq!(c.kept, vec![(SEC, 2 * SEC), (4 * SEC, 5 * SEC)]);
+    let src: Vec<u8> = (0..1_100_000u32).map(|i| (i % 251) as u8).collect();
+    let out = c.rewrite.assemble(&src).unwrap();
+    let v = table_samples(&out, 0);
+    assert_eq!(v.len(), 20);
+    for (i, s) in v.iter().enumerate() {
+        assert_eq!(s.2, i as u64 * 100, "times close up");
+        let from = if i < 10 {
+            1000 + i * 100
+        } else {
+            4000 + (i - 10) * 100
+        };
+        assert_eq!(&out[s.0 as usize..][..100], &src[from..from + 100]);
+        assert_eq!(s.3, i % 10 == 0);
+    }
+    let a = table_samples(&out, 1);
+    assert_eq!(a.len(), 40);
+    for (i, s) in a.iter().enumerate() {
+        assert_eq!(s.2, i as u64 * 50);
+        let from = 1_000_000
+            + if i < 20 {
+                200 + i * 10
+            } else {
+                800 + (i - 20) * 10
+            };
+        assert_eq!(&out[s.0 as usize..][..10], &src[from..from + 10]);
+    }
+    let mdhd = find(&out, &["moov", "trak", "mdia", "mdhd"]);
+    assert_eq!(rd32(&out, mdhd[0].body + 16), 2000);
+    assert_eq!(rd32(&out, mdhd[1].body + 16), 2000);
+}
+
+#[test]
+fn a_cut_of_a_real_recording_keeps_the_key_frame_first_and_the_bytes_right() {
+    let fr = frames(Codec::Hevc, 240, 30, 60, false);
+    let (file, w, _) = record(Codec::Hevc, &fr, true, Cutting::After(SEC));
+    let m = w.movie();
+    let c = cut(m, &[(SEC, SEC * 2), (SEC * 3, SEC * 3 + 1)], Snap::Outward).unwrap();
+    let out = c.rewrite.assemble(&file).unwrap();
+    let v = table_samples(&out, 0);
+    assert!(v[0].3, "the first frame is a key frame");
+    let g = groups(m.video().unwrap());
+    let kept: Vec<usize> = g
+        .iter()
+        .filter(|x| c.kept.iter().any(|k| x.2 >= k.0 && x.3 <= k.1))
+        .flat_map(|x| x.0..x.1)
+        .collect();
+    assert_eq!(v.len(), kept.len());
+    for (s, &i) in v.iter().zip(&kept) {
+        assert_eq!(&out[s.0 as usize..][..s.1 as usize], &fr[i].expected[..]);
+    }
+    let a = table_samples(&out, 1);
+    assert!(!a.is_empty());
+    assert!(a.windows(2).all(|p| p[1].2 > p[0].2));
+}
+
+#[test]
+fn empty_reversed_and_out_of_range_cuts_keep_nothing() {
+    let m = regular(20, 10);
+    assert_eq!(cut(&m, &[], Snap::Outward), Err(Error::NothingKept));
+    assert_eq!(
+        cut(&m, &[(5 * SEC, SEC)], Snap::Outward),
+        Err(Error::NothingKept)
+    );
+    assert_eq!(
+        cut(&m, &[(10 * SEC, 20 * SEC)], Snap::Outward),
+        Err(Error::NothingKept)
+    );
+    assert_eq!(
+        cut(&Movie::default(), &[(0, SEC)], Snap::Inward),
+        Err(Error::NoVideo)
+    );
+    assert_eq!(
+        cut(&m, &[(i64::MIN, i64::MAX)], Snap::Inward).unwrap().kept,
+        vec![(0, 2 * SEC)]
+    );
+}

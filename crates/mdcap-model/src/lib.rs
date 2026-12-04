@@ -1,0 +1,23 @@
+//! The model of mdcap, with no system calls of any kind.
+//!
+//! This crate holds the plain state and arithmetic the rest of mdcap shares: points and
+//! rectangles in device pixels, the selection while the user aims, snapping edges to what is on
+//! screen, capture ids, the library's journal and cleaning rule, the folder copy's name
+//! templates, and the table of hotkeys with its text form for the settings file. Nothing here
+//! opens a window, reads a clock or touches a file. The application owns the events, the time and
+//! the settings file; it passes values in and acts on what comes back.
+//!
+//! Deliberately not here: drawing, colours, fonts, any system interface, the text formats of
+//! annotations, and the folder paths of the library. Those are other modules of this crate or
+//! other crates.
+
+#![forbid(unsafe_code)]
+
+pub mod geom;
+pub mod ids;
+pub mod journal;
+pub mod keytable;
+pub mod names;
+pub mod retention;
+pub mod select;
+pub mod snap;

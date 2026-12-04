@@ -1,0 +1,10 @@
+[package]
+name = "mdcap-draw"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mdcap-model = { path = "../mdcap-model" }
+mdshared-ui.workspace = true
+mdshared-text.workspace = true

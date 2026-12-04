@@ -1,0 +1,832 @@
+//! A frozen screen DC copy and its device-pixel coordinates. The caller decides what to keep.
+
+use std::{cell::Cell, ffi::c_void, path::Path, slice};
+
+use mdcap_model::geom::{Pt, Rect};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::{Dwm::*, Gdi::*};
+use windows::Win32::System::{Performance::*, StationsAndDesktops::*, Threading::*};
+use windows::Win32::UI::{
+    HiDpi::*, Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*,
+};
+use windows::core::{BOOL, Error, PWSTR, Result};
+
+/// Reads the same performance counter as the resident. Elapsed time saturates on bad input.
+#[derive(Clone, Copy)]
+pub struct Clock(u64);
+
+impl Clock {
+    /// Opens the performance clock before timing a shot.
+    pub fn new() -> Result<Self> {
+        let mut hz = 0;
+        // SAFETY: The output points to writable stack storage.
+        unsafe { QueryPerformanceFrequency(&mut hz)? };
+        Ok(Self(hz as u64))
+    }
+
+    /// Reads a counter value that can be compared across processes.
+    pub fn now(self) -> u64 {
+        let mut counter = 0;
+        // SAFETY: The output points to writable stack storage. The counter is always available on Windows 11.
+        unsafe { QueryPerformanceCounter(&mut counter).expect("Windows performance counter") };
+        counter as u64
+    }
+
+    /// Gives elapsed whole milliseconds, or zero if the end precedes the start.
+    pub fn ms(self, start: u64, end: u64) -> u32 {
+        ticks_to_units(self.0, start, end, 1000)
+    }
+
+    /// Gives elapsed microseconds for the short steps in the capture profile.
+    pub fn us(self, start: u64, end: u64) -> u32 {
+        ticks_to_units(self.0, start, end, 1_000_000)
+    }
+}
+
+fn ticks_to_units(hz: u64, start: u64, end: u64, units_per_second: u128) -> u32 {
+    let ms = u128::from(end.saturating_sub(start)) * units_per_second / u128::from(hz.max(1));
+    u32::try_from(ms).unwrap_or(u32::MAX)
+}
+
+/// A top-level display in physical desktop coordinates, which may have a negative origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Display {
+    /// Visible desktop bounds in device pixels.
+    pub rect: Rect,
+    /// DPI used to scale the overlay's controls.
+    pub dpi: u32,
+}
+
+/// The source program and title kept with a capture. Either field can be empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Source {
+    /// File stem of the source process when Windows can name it.
+    pub app: String,
+    /// Caption seen at capture time.
+    pub title: String,
+}
+
+/// A visible, uncloaked top-level window, in desktop device pixels.
+#[derive(Debug, Clone)]
+pub struct Window {
+    /// Extended frame rectangle, clipped to the capture bounds.
+    pub rect: Rect,
+    /// A sampled point where native layered hit testing passed through this window.
+    pub pass_through: Option<Pt>,
+}
+
+/// A cursor image kept apart from the screen pixels. Bytes are straight RGBA, top-down.
+#[derive(Debug)]
+pub struct Cursor {
+    /// Image width in device pixels.
+    pub width: u32,
+    /// Image height in device pixels.
+    pub height: u32,
+    /// Cursor tip relative to the bitmap's upper-left corner.
+    pub hotspot: Pt,
+    /// The four channels per pixel, with no extra bytes between rows.
+    pub rgba: Vec<u8>,
+}
+
+/// Returns the foreground window as a diagnostic number. Zero means Windows has none.
+pub fn foreground() -> usize {
+    // SAFETY: Reading the foreground HWND transfers no ownership and does not activate a window.
+    unsafe { GetForegroundWindow().0 as usize }
+}
+
+/// The desktop data sampled separately from the frozen pixels.
+pub struct Metadata {
+    /// Cursor tip in desktop coordinates.
+    pub pointer: Pt,
+    /// Cursor image at the key, when its handle remains available.
+    pub cursor: Option<Cursor>,
+    /// Display geometry and effective DPI.
+    pub displays: Vec<Display>,
+    /// Visible foreign windows in Z order.
+    pub windows: Vec<Window>,
+    /// Foreground application at the key.
+    pub source: Source,
+    /// Cursor rasterisation, monitor/DPI and window-list costs in microseconds.
+    pub metadata_us: [u32; 3],
+}
+
+/// A snapshot of the native handles and pointer position before the overlay is shown.
+pub struct Snapshot {
+    /// Foreground HWND sampled after the blit and before any window is shown.
+    pub foreground: usize,
+    pointer: Pt,
+    cursor: usize,
+    hit: usize,
+}
+
+impl Snapshot {
+    /// Captures the underlying hit target and the cursor handle before the overlay can alter them.
+    pub fn sample() -> Result<Self> {
+        check_input_desktop()?;
+        // SAFETY: These are read-only queries on the input desktop and copy the handle values.
+        unsafe {
+            let mut pos = POINT::default();
+            GetCursorPos(&mut pos).map_err(|error| screen_error("GetCursorPos", error))?;
+            let mut info = CURSORINFO {
+                cbSize: size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            let cursor = if GetCursorInfo(&mut info).is_ok() && info.flags == CURSOR_SHOWING {
+                info.hCursor.0 as usize
+            } else {
+                0
+            };
+            Ok(Self {
+                foreground: GetForegroundWindow().0 as usize,
+                pointer: Pt::new(pos.x, pos.y),
+                cursor,
+                hit: GetAncestor(WindowFromPoint(pos), GA_ROOT).0 as usize,
+            })
+        }
+    }
+
+    /// Resolves the sampled handles and enumerates foreign windows on a worker.
+    pub fn read(self, clock: Clock, bounds: Rect) -> Result<Metadata> {
+        // SAFETY: DPI context is local to the capture worker. Native handles are borrowed snapshots.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let start = clock.now();
+        let cursor = cursor(HICON(self.cursor as *mut c_void));
+        let pointer_done = clock.now();
+        let displays = enumerate(Some(display))?;
+        let display_done = clock.now();
+        let windows = windows(bounds, self.pointer, HWND(self.hit as *mut c_void));
+        let source = identify(HWND(self.foreground as *mut c_void));
+        Ok(Metadata {
+            pointer: self.pointer,
+            cursor,
+            displays,
+            windows,
+            source,
+            metadata_us: [
+                clock.us(start, pointer_done),
+                clock.us(pointer_done, display_done),
+                clock.us(display_done, clock.now()),
+            ],
+        })
+    }
+}
+
+/// Gets monitor rectangles for first-frame placement. Effective DPI is queried later.
+pub fn display_bounds() -> Result<Vec<Rect>> {
+    enumerate(Some(bounds_only))
+}
+
+fn enumerate<T>(callback: MONITORENUMPROC) -> Result<Vec<T>> {
+    let mut values = Vec::<T>::new();
+    // SAFETY: Each private callback receives the matching accumulator for the synchronous call.
+    unsafe {
+        EnumDisplayMonitors(None, None, callback, LPARAM((&raw mut values) as isize)).ok()?;
+    }
+    Ok(values)
+}
+
+unsafe extern "system" fn bounds_only(
+    _: HMONITOR,
+    _: HDC,
+    rect: *mut RECT,
+    target: LPARAM,
+) -> BOOL {
+    // SAFETY: USER supplies the live RECT and enumerate supplied the matching vector.
+    unsafe {
+        (&mut *(target.0 as *mut Vec<Rect>)).push(physical(*rect));
+    }
+    BOOL(1)
+}
+
+/// One DIB, owned and released by the capture thread.
+pub struct Capture {
+    /// Virtual desktop bounds in physical pixels.
+    pub rect: Rect,
+    /// Counter just after BitBlt returned.
+    pub held: u64,
+    /// Counter immediately before BitBlt.
+    pub blit_started: u64,
+    flush_us: Cell<Option<u32>>,
+    pub(crate) dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    data: *const u32,
+    len: usize,
+}
+
+impl Capture {
+    /// Copies the virtual desktop. Call on a fresh capture thread before creating a window.
+    pub fn take(clock: Clock) -> Result<Self> {
+        // SAFETY: This DPI context applies only to the capture thread.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        Self::take_rect(clock, screen_bounds())
+    }
+
+    pub(crate) fn take_rect(clock: Clock, rect: Rect) -> Result<Self> {
+        // SAFETY: All handles are checked, DIB storage is sized to the physical desktop, and
+        // the screen DC and partially built bitmap are released on every failure path.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let len = pixel_len(rect).ok_or_else(|| {
+                Error::new(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                    "Empty or oversized desktop",
+                )
+            })?;
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return Err(screen_error("GetDC", Error::from_thread()));
+            }
+            let capture = Self::blit(clock, rect, len, screen);
+            ReleaseDC(None, screen);
+            capture
+        }
+    }
+
+    unsafe fn blit(clock: Clock, rect: Rect, len: usize, screen: HDC) -> Result<Self> {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            return Err(Error::from_thread());
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: rect.w,
+                biHeight: -rect.h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut data: *mut c_void = std::ptr::null_mut();
+        // SAFETY: These GDI calls use the caller's live screen DC and the validated DIB layout above.
+        unsafe {
+            let bitmap = match CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut data, None, 0) {
+                Ok(bitmap) => bitmap,
+                Err(error) => {
+                    let _ = DeleteDC(dc);
+                    return Err(error);
+                }
+            };
+            let old = SelectObject(dc, bitmap.into());
+            if old.is_invalid() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(dc);
+                return Err(Error::from_thread());
+            }
+            let mut capture = Self {
+                rect,
+                held: 0,
+                blit_started: 0,
+                flush_us: Cell::new(None),
+                dc,
+                bitmap,
+                old,
+                data: data.cast(),
+                len,
+            };
+            capture.blit_started = clock.now();
+            BitBlt(
+                dc,
+                0,
+                0,
+                rect.w,
+                rect.h,
+                Some(screen),
+                rect.x,
+                rect.y,
+                SRCCOPY | CAPTUREBLT,
+            )
+            .map_err(|error| screen_error("BitBlt", error))?;
+            capture.held = clock.now();
+            Ok(capture)
+        }
+    }
+
+    /// Flushes GDI before the DIB may be read from the CPU.
+    pub fn flush(&self, clock: Clock) -> Result<u32> {
+        if let Some(us) = self.flush_us.get() {
+            return Ok(us);
+        }
+        let start = clock.now();
+        // SAFETY: The capture remains on the thread that wrote these pixels.
+        unsafe {
+            GdiFlush()
+                .ok()
+                .map_err(|error| screen_error("GdiFlush", error))?;
+        }
+        let elapsed = clock.us(start, clock.now());
+        self.flush_us.set(Some(elapsed));
+        Ok(elapsed)
+    }
+
+    /// Borrows the frozen top-down pixels as XRGB DWORDs. The upper byte is unspecified.
+    pub fn pixels(&self) -> &[u32] {
+        assert!(
+            self.flush_us.get().is_some(),
+            "Flush GDI before reading the DIB"
+        );
+        // SAFETY: The DIB holds `len` words for this borrow. GdiFlush finished the only write,
+        // and the UI uses the bitmap solely as a source until this object is dropped.
+        unsafe { slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+pub(crate) fn screen_bounds() -> Rect {
+    // SAFETY: These are read-only queries for the physical desktop on a DPI-aware thread.
+    unsafe {
+        Rect::new(
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+fn screen_error(operation: &str, error: Error) -> Error {
+    Error::new(
+        error.code(),
+        format!(
+            "{operation} failed. The interactive desktop may be locked or unavailable ({error})"
+        ),
+    )
+}
+
+pub(crate) fn check_input_desktop() -> Result<()> {
+    fn desktop_name(desktop: HDESK) -> Result<Vec<u16>> {
+        let mut name = vec![0u16; 256];
+        // SAFETY: A live desktop handle and writable buffer are used synchronously.
+        unsafe {
+            GetUserObjectInformationW(
+                HANDLE(desktop.0),
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                (name.len() * size_of::<u16>()) as u32,
+                None,
+            )?;
+        }
+        Ok(name)
+    }
+    // SAFETY: This only queries names. The input handle is owned and the thread handle is borrowed.
+    unsafe {
+        let input = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+            .map_err(|error| screen_error("OpenInputDesktop", error))?;
+        let result = desktop_name(input);
+        let _ = CloseDesktop(input);
+        let current = GetThreadDesktop(GetCurrentThreadId())?;
+        let mut receiving = BOOL(0);
+        GetUserObjectInformationW(
+            HANDLE(current.0),
+            UOI_IO,
+            Some((&raw mut receiving).cast()),
+            size_of::<BOOL>() as u32,
+            None,
+        )
+        .map_err(|error| screen_error("GetUserObjectInformationW", error))?;
+        if !receiving.as_bool() || result? != desktop_name(current)? {
+            return Err(Error::new(
+                E_ACCESSDENIED,
+                "The session is locked or the input desktop has changed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn cursor(cursor: HICON) -> Option<Cursor> {
+    if cursor.is_invalid() {
+        return None;
+    }
+    // SAFETY: GetIconInfo validates the borrowed handle and copies owned bitmap handles.
+    unsafe {
+        let mut icon = ICONINFO::default();
+        GetIconInfo(cursor, &mut icon).ok()?;
+        let result = (|| {
+            let has_colour = !icon.hbmColor.is_invalid();
+            let bitmap = if has_colour {
+                icon.hbmColor
+            } else {
+                icon.hbmMask
+            };
+            let mut description = BITMAP::default();
+            if GetObjectW(
+                bitmap.into(),
+                size_of::<BITMAP>() as i32,
+                Some((&raw mut description).cast()),
+            ) == 0
+            {
+                return None;
+            }
+            let w = description.bmWidth;
+            let h = if has_colour {
+                description.bmHeight
+            } else {
+                description.bmHeight / 2
+            };
+            if !(1..=512).contains(&w) || !(1..=512).contains(&h) {
+                return None;
+            }
+            let black = draw_cursor(HCURSOR(cursor.0), w, h, 0)?;
+            let white = draw_cursor(HCURSOR(cursor.0), w, h, 255)?;
+            Some(Cursor {
+                width: w as u32,
+                height: h as u32,
+                hotspot: Pt::new(icon.xHotspot as i32, icon.yHotspot as i32),
+                rgba: black
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(white.as_chunks::<4>().0)
+                    .flat_map(|(b, w)| cursor_pixel(b, w))
+                    .collect(),
+            })
+        })();
+        if !icon.hbmColor.is_invalid() {
+            let _ = DeleteObject(icon.hbmColor.into());
+        }
+        if !icon.hbmMask.is_invalid() {
+            let _ = DeleteObject(icon.hbmMask.into());
+        }
+        result
+    }
+}
+
+unsafe fn draw_cursor(cursor: HCURSOR, w: i32, h: i32, background: u8) -> Option<Vec<u8>> {
+    // SAFETY: The cursor handle is borrowed for the synchronous DrawIconEx. The DIB is selected
+    // only in this private DC, whose old bitmap is restored before deleting the DIB.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = std::ptr::null_mut();
+        let result = (|| {
+            let bitmap =
+                CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0).ok()?;
+            let old = SelectObject(dc, bitmap.into());
+            if old.is_invalid() {
+                let _ = DeleteObject(bitmap.into());
+                return None;
+            }
+            let bytes = slice::from_raw_parts_mut(pixels.cast::<u8>(), w as usize * h as usize * 4);
+            bytes.fill(background);
+            let result = DrawIconEx(dc, 0, 0, HICON(cursor.0), w, h, 0, None, DI_NORMAL);
+            let _ = GdiFlush();
+            let data = result.is_ok().then(|| bytes.to_vec());
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            data
+        })();
+        let _ = DeleteDC(dc);
+        result
+    }
+}
+
+fn cursor_pixel(black: &[u8], white: &[u8]) -> [u8; 4] {
+    let uncovered = white[..3]
+        .iter()
+        .zip(&black[..3])
+        .map(|(&w, &b)| w.saturating_sub(b))
+        .max()
+        .unwrap_or(255);
+    let alpha = 255 - uncovered;
+    if alpha == 0 {
+        return [0; 4];
+    }
+    let straight = |value: u8| {
+        ((u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8
+    };
+    [
+        straight(black[2]),
+        straight(black[1]),
+        straight(black[0]),
+        alpha,
+    ]
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // SAFETY: The DIB and DC are owned by the capture; restore the previous selection first.
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+fn pixel_len(rect: Rect) -> Option<usize> {
+    let len = usize::try_from(rect.w)
+        .ok()?
+        .checked_mul(usize::try_from(rect.h).ok()?)?;
+    (len > 0 && len <= isize::MAX as usize / 4).then_some(len)
+}
+
+pub(crate) fn physical(rect: RECT) -> Rect {
+    Rect::new(
+        rect.left,
+        rect.top,
+        rect.right.saturating_sub(rect.left),
+        rect.bottom.saturating_sub(rect.top),
+    )
+}
+
+unsafe extern "system" fn display(
+    monitor: HMONITOR,
+    _: HDC,
+    rect: *mut RECT,
+    target: LPARAM,
+) -> BOOL {
+    let (mut dpi, mut y) = (96, 96);
+    // SAFETY: EnumDisplayMonitors calls synchronously, with a live RECT and the supplied vector.
+    unsafe {
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
+        (&mut *(target.0 as *mut Vec<Display>)).push(Display {
+            rect: physical(*rect),
+            dpi,
+        });
+    }
+    BOOL(1)
+}
+
+#[derive(Clone, Copy)]
+struct WindowDescription {
+    rect: Rect,
+    visible: bool,
+    minimized: bool,
+    cloaked: bool,
+    owned: bool,
+    click_through: bool,
+    fully_transparent: bool,
+}
+
+fn hittable(description: WindowDescription, bounds: Rect) -> Option<Rect> {
+    let WindowDescription {
+        rect,
+        visible,
+        minimized,
+        cloaked,
+        owned,
+        click_through,
+        fully_transparent,
+    } = description;
+    if !visible || minimized || cloaked || owned || click_through || fully_transparent {
+        return None;
+    }
+    rect.intersect(bounds)
+}
+
+fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
+    let mut found = Vec::new();
+    // SAFETY: HWNDs are borrowed. The desktop snapshot does not send messages to other programs.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let desktop = GetDesktopWindow();
+        let shell = GetShellWindow();
+        let mut above_native_hit = !root_hit.is_invalid();
+        let mut next = GetTopWindow(None);
+        for _ in 0..4096 {
+            let Ok(hwnd) = next else { break };
+            next = GetWindow(hwnd, GW_HWNDNEXT);
+            if hwnd == root_hit {
+                above_native_hit = false;
+            }
+            if hwnd == desktop
+                || hwnd == shell
+                || !IsWindowVisible(hwnd).as_bool()
+                || !IsWindowEnabled(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+            {
+                continue;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == own {
+                continue;
+            }
+            let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+            let layered = ex.contains(WS_EX_LAYERED);
+            let mut alpha = 255;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            let uniform_alpha = layered
+                && GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
+                    .is_ok()
+                && flags.contains(LWA_ALPHA);
+            let mut cloak = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4);
+            let mut rect = RECT::default();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut rect).cast(),
+                size_of::<RECT>() as u32,
+            )
+            .is_err()
+                && GetWindowRect(hwnd, &mut rect).is_err()
+            {
+                continue;
+            }
+            let description = WindowDescription {
+                rect: physical(rect),
+                visible: IsWindowVisible(hwnd).as_bool(),
+                minimized: IsIconic(hwnd).as_bool(),
+                cloaked: cloak != 0,
+                owned: pid == own,
+                click_through: ex.contains(WS_EX_TRANSPARENT),
+                fully_transparent: uniform_alpha && alpha == 0,
+            };
+            if let Some(rect) = hittable(description, bounds) {
+                // Native hit testing wins at the sampled pixel for layered holes, for
+                // which USER does not expose a foreign window's alpha bitmap.
+                let pass_through = (layered && above_native_hit && rect.contains(at)).then_some(at);
+                found.push(Window { rect, pass_through });
+            }
+        }
+    }
+    found
+}
+
+pub(crate) fn identify(hwnd: HWND) -> Source {
+    if hwnd.0.is_null() {
+        return Source::default();
+    }
+    let mut caption = [0u16; 512];
+    let mut pid = 0;
+    // SAFETY: The pointers refer to live writable buffers and the process handle is closed here.
+    unsafe {
+        let len = GetWindowTextW(hwnd, &mut caption).max(0) as usize;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let app = if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buffer = [0u16; 1024];
+            let mut count = buffer.len() as u32;
+            let result = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut count,
+            );
+            let _ = CloseHandle(process);
+            if result.is_ok() {
+                let path = String::from_utf16_lossy(&buffer[..count as usize]);
+                Path::new(&path)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        Source {
+            app,
+            title: String::from_utf16_lossy(&caption[..len]),
+        }
+    }
+}
+
+/// Private bytes and combined CPU time in 100 ns units, for an owned child of the caller.
+pub fn process_usage(pid: u32) -> Result<(usize, u64)> {
+    use windows::Win32::{Foundation::FILETIME, System::ProcessStatus::*};
+    // SAFETY: The process handle and counters are local, and the handle is closed after querying.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let usage = (|| {
+            let mut stats = PROCESS_MEMORY_COUNTERS_EX {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                ..Default::default()
+            };
+            GetProcessMemoryInfo(process, (&raw mut stats).cast(), stats.cb)?;
+            let [mut born, mut exited, mut system, mut user] = [FILETIME::default(); 4];
+            GetProcessTimes(process, &mut born, &mut exited, &mut system, &mut user)?;
+            let ticks = |time: FILETIME| {
+                (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+            };
+            Ok((stats.PrivateUsage, ticks(system) + ticks(user)))
+        })();
+        let _ = CloseHandle(process);
+        usage
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_filter_keeps_visible_tools_in_z_order_and_ignores_unhittable_windows() {
+        let bounds = Rect::new(-50, 0, 100, 80);
+        let normal = WindowDescription {
+            rect: Rect::new(-60, 3, 80, 30),
+            visible: true,
+            minimized: false,
+            cloaked: false,
+            owned: false,
+            click_through: false,
+            fully_transparent: false,
+        };
+        let tool = WindowDescription {
+            rect: Rect::new(-6, 5, 10, 10),
+            ..normal
+        };
+        let list = [
+            WindowDescription {
+                click_through: true,
+                ..normal
+            },
+            WindowDescription {
+                fully_transparent: true,
+                ..normal
+            },
+            WindowDescription {
+                rect: Rect::new(0, 0, 0, 0),
+                ..normal
+            },
+            WindowDescription {
+                visible: false,
+                ..normal
+            },
+            WindowDescription {
+                cloaked: true,
+                ..normal
+            },
+            WindowDescription {
+                minimized: true,
+                ..normal
+            },
+            WindowDescription {
+                owned: true,
+                ..normal
+            },
+            tool,
+            normal,
+        ];
+        let filtered = list
+            .into_iter()
+            .filter_map(|d| hittable(d, bounds))
+            .collect::<Vec<_>>();
+        assert_eq!(filtered, [tool.rect, Rect::new(-50, 3, 70, 30)]);
+    }
+
+    #[test]
+    fn capture_reports_access_failure_as_desktop_unavailable() {
+        let error = screen_error("BitBlt", Error::new(E_ACCESSDENIED, "Denied"));
+        assert_eq!(error.code(), E_ACCESSDENIED);
+        assert!(error.to_string().contains("desktop may be locked"));
+    }
+
+    #[test]
+    fn counter_arithmetic_saturates_and_does_not_wrap() {
+        assert_eq!(ticks_to_units(10_000, 10_000, 10_301, 1000), 30);
+        assert_eq!(ticks_to_units(10_000, 2, 1, 1000), 0);
+        assert_eq!(ticks_to_units(1, 0, u64::MAX, 1000), u32::MAX);
+        let clock = Clock::new().unwrap();
+        let counter = clock.now();
+        assert_eq!(clock.ms(counter, counter), 0);
+        let _ = foreground();
+        assert_eq!(Clock(1000).us(1, 2), 1000);
+    }
+
+    #[test]
+    fn physical_rectangles_keep_negative_origins_and_reject_empty_bitmaps() {
+        assert_eq!(
+            physical(RECT {
+                left: -1200,
+                top: -20,
+                right: 0,
+                bottom: 980
+            }),
+            Rect::new(-1200, -20, 1200, 1000)
+        );
+        assert_eq!(pixel_len(Rect::new(-50, -60, 2, 3)), Some(6));
+        assert_eq!(pixel_len(Rect::new(0, 0, 0, 3)), None);
+    }
+
+    #[test]
+    fn a_cursor_pixel_preserves_transparency_and_unpremultiplies_colour() {
+        assert_eq!(cursor_pixel(&[0, 0, 0], &[255, 255, 255]), [0; 4]);
+        assert_eq!(
+            cursor_pixel(&[0, 0, 128], &[127, 127, 255]),
+            [255, 0, 0, 128]
+        );
+    }
+}

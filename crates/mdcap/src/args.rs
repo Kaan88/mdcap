@@ -1,0 +1,277 @@
+//! The command line of `mdcap.exe`, and the requests one instance sends to the running one.
+//!
+//! ```text
+//! mdcap.exe [options]            run the resident; if one runs already, it shows its menu
+//! mdcap.exe --quit               ask the running resident to quit
+//! mdcap.exe --capture <mode>     ask it to capture (`select`, `window`, `display`, `delay:5` ...)
+//! mdcap.exe --status <file>      ask it to write its state to <file>
+//! mdcap.exe --takeover           take the Windows screenshot keys (registry, see takeover.rs)
+//! mdcap.exe --restore            give them back
+//! mdcap.exe --selftest           run the self test with the fake capture child
+//!
+//! options:
+//!   --keys <file>      the key table instead of %APPDATA%\mdcap\keys.txt
+//!   --app <file>       the capture child instead of mdcap-app.exe beside mdcap.exe
+//!   --log <file>       the log instead of %LOCALAPPDATA%\mdcap\log\resident.log
+//!   --instance <name>  a separate resident (its own mutex and window), for tests
+//! ```
+//!
+//! A request travels to the running instance as the text of a `WM_COPYDATA` message
+//! ([`Request::encode`] and [`Request::decode`]).
+//!
+//! Deliberately not here: finding the running instance, sending the message, and the paths'
+//! defaults (the system edge reads the environment).
+
+use mdcap_model::keytable::Mode;
+
+/// The options every form of the command line may carry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// `--keys`: the key table file.
+    pub keys: Option<String>,
+    /// `--app`: the capture child's executable.
+    pub app: Option<String>,
+    /// `--log`: the log file.
+    pub log: Option<String>,
+    /// `--instance`: a name that keeps a test resident apart from the real one.
+    pub instance: Option<String>,
+}
+
+/// What the command line asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Run the resident (or, if one runs, show its menu).
+    Run,
+    /// Send a request to the running resident.
+    Send(Request),
+    /// Apply the key takeover.
+    Takeover,
+    /// Undo the key takeover.
+    Restore,
+    /// Run the self test.
+    Selftest,
+}
+
+/// A request to the running resident.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Show the tray menu (a second plain start).
+    Menu,
+    /// Quit.
+    Quit,
+    /// Capture in this mode, with the row default after-capture choice.
+    Capture(Mode),
+    /// Write the state to this file.
+    Status(String),
+}
+
+impl Request {
+    /// The request as the text of the message: `menu`, `quit`, `capture\t<mode>`,
+    /// `status\t<path>`.
+    pub fn encode(&self) -> String {
+        match self {
+            Request::Menu => String::from("menu"),
+            Request::Quit => String::from("quit"),
+            Request::Capture(mode) => format!("capture\t{}", mode.to_text()),
+            Request::Status(path) => format!("status\t{path}"),
+        }
+    }
+
+    /// Read a request's text; `None` for anything else.
+    pub fn decode(text: &str) -> Option<Request> {
+        let (word, rest) = match text.split_once('\t') {
+            Some((w, r)) => (w, Some(r)),
+            None => (text, None),
+        };
+        match (word, rest) {
+            ("menu", None) => Some(Request::Menu),
+            ("quit", None) => Some(Request::Quit),
+            ("capture", Some(mode)) => Mode::parse(mode).ok().map(Request::Capture),
+            ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
+            _ => None,
+        }
+    }
+}
+
+/// Read the arguments after the program's name.
+///
+/// Each option takes the next argument as its value. Two commands at once, a missing value, an
+/// unknown argument or a mode the key table cannot read are errors with a plain reason.
+pub fn parse<I, S>(args: I) -> Result<(Command, Options), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = args.into_iter().map(|a| String::from(a.as_ref())).collect();
+    let mut options = Options::default();
+    let mut command: Option<Command> = None;
+    let mut i = 0;
+    let set = |command: &mut Option<Command>, c: Command| -> Result<(), String> {
+        if command.is_some() {
+            return Err(String::from(
+                "only one of --quit, --capture, --status, --takeover, --restore and --selftest can be given",
+            ));
+        }
+        *command = Some(c);
+        Ok(())
+    };
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut value = |name: &str| -> Result<String, String> {
+            i += 1;
+            args.get(i)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match arg {
+            "--keys" => options.keys = Some(value("--keys")?),
+            "--app" => options.app = Some(value("--app")?),
+            "--log" => options.log = Some(value("--log")?),
+            "--instance" => {
+                let name = value("--instance")?;
+                if !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Err(String::from(
+                        "--instance takes letters, digits, '-' and '_' only",
+                    ));
+                }
+                options.instance = Some(name);
+            }
+            "--quit" => set(&mut command, Command::Send(Request::Quit))?,
+            "--capture" => {
+                let mode = value("--capture")?;
+                let mode = Mode::parse(&mode)?;
+                set(&mut command, Command::Send(Request::Capture(mode)))?;
+            }
+            "--status" => {
+                let path = value("--status")?;
+                set(&mut command, Command::Send(Request::Status(path)))?;
+            }
+            "--takeover" => set(&mut command, Command::Takeover)?,
+            "--restore" => set(&mut command, Command::Restore)?,
+            "--selftest" => set(&mut command, Command::Selftest)?,
+            other => return Err(format!("unknown argument \"{other}\"")),
+        }
+        i += 1;
+    }
+    Ok((command.unwrap_or(Command::Run), options))
+}
+
+/// The names that keep one resident apart from another: the mutex and the window title.
+pub fn names(instance: Option<&str>) -> (String, String) {
+    match instance {
+        None => (
+            String::from("Local\\mdcap-resident"),
+            String::from("mdcap resident"),
+        ),
+        Some(i) => (
+            format!("Local\\mdcap-resident-{i}"),
+            format!("mdcap resident {i}"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_arguments_run_the_resident() {
+        assert_eq!(
+            parse(Vec::<String>::new()).unwrap(),
+            (Command::Run, Options::default())
+        );
+    }
+
+    #[test]
+    fn options_and_a_command_are_read_in_any_order() {
+        let (c, o) = parse([
+            "--keys",
+            "k.txt",
+            "--capture",
+            "window",
+            "--instance",
+            "t-1",
+            "--app",
+            "a.exe",
+            "--log",
+            "l",
+        ])
+        .unwrap();
+        assert_eq!(c, Command::Send(Request::Capture(Mode::Window)));
+        assert_eq!(o.keys.as_deref(), Some("k.txt"));
+        assert_eq!(o.app.as_deref(), Some("a.exe"));
+        assert_eq!(o.log.as_deref(), Some("l"));
+        assert_eq!(o.instance.as_deref(), Some("t-1"));
+        assert_eq!(parse(["--quit"]).unwrap().0, Command::Send(Request::Quit));
+        assert_eq!(
+            parse(["--status", "s.txt"]).unwrap().0,
+            Command::Send(Request::Status(String::from("s.txt")))
+        );
+        assert_eq!(parse(["--takeover"]).unwrap().0, Command::Takeover);
+        assert_eq!(parse(["--restore"]).unwrap().0, Command::Restore);
+        assert_eq!(parse(["--selftest"]).unwrap().0, Command::Selftest);
+    }
+
+    #[test]
+    fn mistakes_are_refused_with_a_reason() {
+        assert!(
+            parse(["--keys"])
+                .unwrap_err()
+                .contains("--keys needs a value")
+        );
+        assert!(parse(["--keys", ""]).is_err());
+        assert!(
+            parse(["--quit", "--selftest"])
+                .unwrap_err()
+                .contains("only one")
+        );
+        assert!(
+            parse(["--capture", "sideways"])
+                .unwrap_err()
+                .contains("unknown mode")
+        );
+        assert!(
+            parse(["--frobnicate"])
+                .unwrap_err()
+                .contains("unknown argument")
+        );
+        assert!(parse(["--instance", "a b"]).is_err());
+        assert!(parse(["--instance", "a\\b"]).is_err());
+    }
+
+    #[test]
+    fn requests_round_trip_and_nonsense_is_refused() {
+        for r in [
+            Request::Menu,
+            Request::Quit,
+            Request::Capture(Mode::SelectAfterDelay(5)),
+            Request::Capture(Mode::Preset(String::from("Wide"))),
+            Request::Status(String::from("C:\\t\\s.txt")),
+        ] {
+            assert_eq!(Request::decode(&r.encode()), Some(r));
+        }
+        for bad in [
+            "",
+            "menu\tx",
+            "capture",
+            "capture\tnope",
+            "status\t",
+            "status",
+            "hello",
+        ] {
+            assert_eq!(Request::decode(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn instance_names_are_kept_apart() {
+        assert_eq!(names(None).0, "Local\\mdcap-resident");
+        let (m, w) = names(Some("t1"));
+        assert_eq!(m, "Local\\mdcap-resident-t1");
+        assert_eq!(w, "mdcap resident t1");
+    }
+}

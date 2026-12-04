@@ -1,0 +1,249 @@
+//! HEVC: Annex B access units turned into length-prefixed samples, the sequence parameter set
+//! read for the profile, tier, level, chroma format, bit depth and size, and the `hvcC`
+//! configuration record built from the video, sequence and picture parameter sets.
+//!
+//! Deliberately not here: slice parsing, VUI, and range extension details beyond what `hvcC`
+//! needs.
+
+use crate::Error;
+use crate::avc::{length_prefixed, nal_units};
+use crate::bits::{Bits, Out, unescape};
+
+/// One HEVC access unit taken apart: the sample data (length-prefixed, without parameter sets,
+/// delimiters, end markers or filler) and the parameter sets it carried.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AccessUnit {
+    pub sample: Vec<u8>,
+    pub vps: Vec<Vec<u8>>,
+    pub sps: Vec<Vec<u8>>,
+    pub pps: Vec<Vec<u8>>,
+}
+
+fn nal_type(u: &[u8]) -> u8 {
+    (u[0] >> 1) & 0x3f
+}
+
+/// Takes an HEVC Annex B access unit apart. Video, sequence and picture parameter sets (types
+/// 32, 33, 34) go to the sample entry, as `hvc1` requires; access unit delimiters, end of
+/// sequence, end of bitstream and filler data (35 to 38) are dropped; the rest stays. A unit
+/// shorter than its two-byte header is dropped.
+pub fn access_unit(stream: &[u8]) -> AccessUnit {
+    let mut au = AccessUnit::default();
+    let mut keep = Vec::new();
+    for u in nal_units(stream) {
+        if u.len() < 2 {
+            continue;
+        }
+        match nal_type(u) {
+            32 => au.vps.push(u.to_vec()),
+            33 => au.sps.push(u.to_vec()),
+            34 => au.pps.push(u.to_vec()),
+            35..=38 => {}
+            _ => keep.push(u),
+        }
+    }
+    au.sample = length_prefixed(&keep);
+    au
+}
+
+/// What the HEVC sequence parameter set says that the file needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sps {
+    pub max_sub_layers: u8,
+    pub temporal_id_nested: bool,
+    /// general_profile_space (2 bits), general_tier_flag (1) and general_profile_idc (5), as
+    /// one byte in that order.
+    pub profile_byte: u8,
+    pub compatibility: u32,
+    /// The 48 bits of general constraint indicator flags.
+    pub constraints: u64,
+    pub level: u8,
+    pub chroma_format: u32,
+    pub bit_depth_luma: u32,
+    pub bit_depth_chroma: u32,
+    /// Picture size in pixels, after the conformance window.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Reads an HEVC sequence parameter set (the NAL unit, two header bytes included) as far as the
+/// bit depths. Anything malformed or cut short gives [`Error::BadCodecHeader`].
+pub fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
+    let bad = Error::BadCodecHeader("HEVC sequence parameter set");
+    if nal.len() < 3 || nal_type(nal) != 33 {
+        return Err(bad);
+    }
+    read_sps(&unescape(&nal[2..])).ok_or(bad)
+}
+
+fn read_sps(rbsp: &[u8]) -> Option<Sps> {
+    let mut b = Bits::new(rbsp);
+    b.bits(4)?;
+    let sub = b.bits(3)?;
+    let nested = b.flag()?;
+    let profile_byte = b.bits(8)? as u8;
+    let compatibility = b.bits(32)?;
+    let constraints = b.bits64(48)?;
+    let level = b.bits(8)? as u8;
+    let mut present = Vec::new();
+    for _ in 0..sub {
+        present.push((b.flag()?, b.flag()?));
+    }
+    if sub > 0 {
+        for _ in sub..8 {
+            b.bits(2)?;
+        }
+    }
+    for (profile, lvl) in present {
+        if profile {
+            b.skip(88)?;
+        }
+        if lvl {
+            b.skip(8)?;
+        }
+    }
+    b.ue()?;
+    let chroma_format = b.ue()?;
+    if chroma_format > 3 {
+        return None;
+    }
+    if chroma_format == 3 {
+        b.bit()?;
+    }
+    let w = b.ue()? as u64;
+    let h = b.ue()? as u64;
+    let (mut l, mut r, mut t, mut bo) = (0u64, 0u64, 0u64, 0u64);
+    if b.flag()? {
+        l = b.ue()? as u64;
+        r = b.ue()? as u64;
+        t = b.ue()? as u64;
+        bo = b.ue()? as u64;
+    }
+    let (sw, sh) = match chroma_format {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    let depth_l = 8 + b.ue()?;
+    let depth_c = 8 + b.ue()?;
+    if depth_l > 16 || depth_c > 16 {
+        return None;
+    }
+    Some(Sps {
+        max_sub_layers: sub as u8 + 1,
+        temporal_id_nested: nested,
+        profile_byte,
+        compatibility,
+        constraints,
+        level,
+        chroma_format,
+        bit_depth_luma: depth_l,
+        bit_depth_chroma: depth_c,
+        width: u32::try_from(w.checked_sub(sw * (l + r))?).ok()?,
+        height: u32::try_from(h.checked_sub(sh * (t + bo))?).ok()?,
+    })
+}
+
+/// Builds the payload of an `hvcC` box (the HEVCDecoderConfigurationRecord of ISO/IEC 14496-15)
+/// with four-byte NAL lengths and one array each for the video, sequence and picture parameter
+/// sets, marked complete. Frame rate fields are zero (unknown): the file's times are per sample.
+pub fn config(vps: &[Vec<u8>], sps: &[Vec<u8>], pps: &[Vec<u8>]) -> Result<(Vec<u8>, Sps), Error> {
+    if vps.is_empty() || sps.is_empty() || pps.is_empty() {
+        return Err(Error::MissingParameterSets);
+    }
+    let info = parse_sps(&sps[0])?;
+    let mut o = Out::new();
+    o.u8(1);
+    o.u8(info.profile_byte);
+    o.u32(info.compatibility);
+    o.u16((info.constraints >> 32) as u16);
+    o.u32(info.constraints as u32);
+    o.u8(info.level);
+    o.u16(0xf000);
+    o.u8(0xfc);
+    o.u8(0xfc | info.chroma_format as u8);
+    o.u8(0xf8 | (info.bit_depth_luma - 8) as u8);
+    o.u8(0xf8 | (info.bit_depth_chroma - 8) as u8);
+    o.u16(0);
+    o.u8(((info.max_sub_layers & 7) << 3) | ((info.temporal_id_nested as u8) << 2) | 3);
+    o.u8(3);
+    for (kind, list) in [(32u8, vps), (33, sps), (34, pps)] {
+        o.u8(0x80 | kind);
+        o.u16(list.len() as u16);
+        for n in list {
+            o.u16(n.len() as u16);
+            o.bytes(n);
+        }
+    }
+    Ok((o.buf, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[test]
+    fn an_access_unit_sends_its_parameter_sets_out_and_drops_the_delimiter() {
+        let (v, s, p) = (hevc_vps(), hevc_sps(1920, 1080, 10), hevc_pps());
+        let idr = [0x26, 0x01, 0xaf, 1, 2];
+        let stream = annex_b(&[
+            &[0x46, 0x01, 0x50],
+            &v,
+            &s,
+            &p,
+            &[0x4e, 0x01, 5],
+            &idr,
+            &[0x4c],
+        ]);
+        let au = access_unit(&stream);
+        assert_eq!((au.vps, au.sps, au.pps), (vec![v], vec![s], vec![p]));
+        assert_eq!(au.sample, length_prefixed(&[&[0x4e, 0x01, 5], &idr]));
+    }
+
+    #[test]
+    fn the_sequence_parameter_set_gives_profile_level_depth_and_size() {
+        let s = parse_sps(&hevc_sps(1920, 1080, 10)).unwrap();
+        assert_eq!(
+            (s.profile_byte, s.level, s.width, s.height),
+            (2, 153, 1920, 1080)
+        );
+        assert_eq!(
+            (s.bit_depth_luma, s.chroma_format, s.max_sub_layers),
+            (10, 1, 1)
+        );
+        assert_eq!(s.compatibility, 0x2000_0000);
+        let s = parse_sps(&hevc_sps(1278, 718, 8)).unwrap();
+        assert_eq!((s.width, s.height, s.bit_depth_luma), (1278, 718, 8));
+        assert!(parse_sps(&hevc_pps()).is_err());
+        assert!(parse_sps(&[0x42, 0x01, 1]).is_err());
+        assert!(parse_sps(&[]).is_err());
+    }
+
+    #[test]
+    fn the_config_record_has_three_complete_arrays_in_order() {
+        let (v, s, p) = (hevc_vps(), hevc_sps(1280, 720, 10), hevc_pps());
+        let (c, _) = config(
+            std::slice::from_ref(&v),
+            std::slice::from_ref(&s),
+            std::slice::from_ref(&p),
+        )
+        .unwrap();
+        assert_eq!(c[0], 1);
+        assert_eq!(c[1], 2);
+        assert_eq!(&c[2..6], &[0x20, 0, 0, 0]);
+        assert_eq!(c[12], 153);
+        assert_eq!(&c[13..22], &[0xf0, 0, 0xfc, 0xfd, 0xfa, 0xfa, 0, 0, 0x0f]);
+        assert_eq!(c[22], 3);
+        let mut at = 23;
+        for (kind, n) in [(32u8, &v), (33, &s), (34, &p)] {
+            assert_eq!(c[at], 0x80 | kind);
+            assert_eq!(&c[at + 1..at + 3], &[0, 1]);
+            assert_eq!(&c[at + 3..at + 5], &(n.len() as u16).to_be_bytes());
+            assert_eq!(&c[at + 5..at + 5 + n.len()], &n[..]);
+            at += 5 + n.len();
+        }
+        assert_eq!(at, c.len());
+        assert_eq!(config(&[], &[s], &[p]), Err(Error::MissingParameterSets));
+    }
+}

@@ -1,0 +1,55 @@
+//! Windows application roles. The tray executable is a separate process.
+
+#![forbid(unsafe_code)]
+
+#[cfg(windows)]
+mod selftest;
+#[cfg(windows)]
+mod shot;
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let status = match args
+        .next()
+        .and_then(|role| role.into_string().ok())
+        .as_deref()
+    {
+        #[cfg(windows)]
+        Some(mdcap_proto::args::SHOT) => shot::run(args.collect()),
+        #[cfg(windows)]
+        Some("--selftest") => selftest::run(),
+        #[cfg(windows)]
+        Some("--gdi-bench") => selftest::gdi_bench(),
+        #[cfg(windows)]
+        Some("--hdr-selftest") => selftest::hdr_selftest(),
+        Some(role @ (mdcap_proto::args::UI | mdcap_proto::args::PIN)) => {
+            eprintln!("not built yet");
+            let verb = if role == mdcap_proto::args::UI {
+                "--open"
+            } else {
+                "--add"
+            };
+            match (args.next(), args.next(), args.next()) {
+                (Some(flag), Some(id), None)
+                    if flag == verb
+                        && id
+                            .to_str()
+                            .and_then(mdcap_model::ids::CaptureId::parse)
+                            .is_some() =>
+                {
+                    mdcap_proto::exit::OK
+                }
+                _ => mdcap_proto::exit::BAD_ARGUMENTS,
+            }
+        }
+        Some(mdcap_proto::args::RECORD | mdcap_proto::args::CODEC) => {
+            eprintln!("not built yet");
+            mdcap_proto::exit::BAD_ARGUMENTS
+        }
+        _ => {
+            eprintln!("usage: mdcap-app shot");
+            mdcap_proto::exit::BAD_ARGUMENTS
+        }
+    };
+    std::process::exit(status);
+}
