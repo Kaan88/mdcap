@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(windows)]
+mod experiments;
+#[cfg(windows)]
 mod selftest;
 #[cfg(windows)]
 mod shot;
@@ -22,6 +24,14 @@ fn main() {
         Some("--gdi-bench") => selftest::gdi_bench(),
         #[cfg(windows)]
         Some("--hdr-selftest") => selftest::hdr_selftest(),
+        #[cfg(windows)]
+        Some("--hover-probe") => experiments::hover(),
+        #[cfg(windows)]
+        Some("--fp16-fixture") => experiments::fixture(),
+        #[cfg(windows)]
+        Some("--warm-spike") => {
+            experiments::warm(args.next().and_then(|a| a.into_string().ok()).as_deref())
+        }
         Some(role @ (mdcap_proto::args::UI | mdcap_proto::args::PIN)) => {
             eprintln!("not built yet");
             let verb = if role == mdcap_proto::args::UI {

@@ -2,6 +2,47 @@
 //! crate's own, so the tests do not check the crate against itself.
 
 use crate::fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub struct TestDir(PathBuf);
+
+impl TestDir {
+    pub fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("mdcap-mux-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create test directory {}: {e}", dir.display()),
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn ffprobe_test_directory_is_removed_on_drop() {
+    let path = {
+        let dir = TestDir::new();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, b"test output").unwrap();
+        assert!(path.is_file());
+        dir.path().to_owned()
+    };
+    assert!(!path.exists());
+}
 
 /// Writes bit fields, most significant first, for building codec headers.
 #[derive(Default)]
@@ -300,7 +341,10 @@ pub fn record(codec: Codec, fr: &[Frame], audio: bool, cutting: Cutting) -> Reco
     let mut ai = 0;
     for f in fr {
         while ai < aud.len() && aud[ai].1 <= f.time {
-            w.push_audio(&aud[ai].0, aud[ai].1);
+            assert_eq!(
+                w.push_audio(&aud[ai].0, aud[ai].1),
+                crate::fragment::AudioOutcome::Accepted
+            );
             ai += 1;
         }
         let s = VideoSample {
@@ -313,7 +357,10 @@ pub fn record(codec: Codec, fr: &[Frame], audio: bool, cutting: Cutting) -> Reco
         file.extend(w.push_video(s).unwrap());
     }
     for a in &aud[ai..] {
-        w.push_audio(&a.0, a.1);
+        assert_eq!(
+            w.push_audio(&a.0, a.1),
+            crate::fragment::AudioOutcome::Accepted
+        );
     }
     file.extend(w.finish(Some(end)));
     (file, w, aud)

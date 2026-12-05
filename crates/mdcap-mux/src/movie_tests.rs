@@ -280,9 +280,12 @@ fn desktop_aac_edit_preserves_the_first_sample_after_rewrite() {
             cut_here: false,
         })
         .unwrap();
-    writer.push_audio(
-        include_bytes!("../tests/fixtures/aac-lc.raw"),
-        origin + 123_750,
+    assert_eq!(
+        writer.push_audio(
+            include_bytes!("../tests/fixtures/aac-lc.raw"),
+            origin + 123_750,
+        ),
+        crate::fragment::AudioOutcome::Accepted
     );
     file.extend(writer.finish(Some(origin + 333_333)));
     let scanned = scan(&file).movie.unwrap();
@@ -402,10 +405,10 @@ fn av1_sync_samples_need_the_sequence_obu_and_cannot_carry_cto() {
     assert!(progressive(&invalid).is_err());
 }
 
-/// Keep the MFT's decode clock and a controlled one-frame presentation delay through finish.
+/// Preserve composition offsets when rewriting an index from an older recording.
 #[test]
 #[ignore = "requires ffprobe on PATH"]
-fn ffprobe_preserves_h264_composition_delay_when_finishing() {
+fn ffprobe_preserves_legacy_h264_composition_delay_when_rewriting() {
     use crate::fragment::{FragmentWriter, VideoFormat, VideoSample};
     let access_unit = [
         include_bytes!("../tests/fixtures/h264-720.header").as_slice(),
@@ -428,7 +431,7 @@ fn ffprobe_preserves_h264_composition_delay_when_finishing() {
             writer
                 .push_video(VideoSample {
                     data: &access_unit,
-                    time: dts + 1_000_000,
+                    time: dts,
                     decode_time: Some(dts),
                     key: true,
                     cut_here: true,
@@ -437,36 +440,33 @@ fn ffprobe_preserves_h264_composition_delay_when_finishing() {
         );
     }
     fragmented.extend(writer.finish(Some(3_000_000)));
-    let finished = progressive(writer.movie())
-        .unwrap()
-        .assemble(&fragmented)
-        .unwrap();
-    for (name, bytes) in [("fragmented", fragmented), ("finished", finished)] {
-        let file =
-            std::env::temp_dir().join(format!("mdcap-mux-cto-{}-{name}.mp4", std::process::id()));
-        std::fs::write(&file, bytes).unwrap();
-        let probe = std::process::Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-of",
-                "csv=p=0",
-                "-show_packets",
-                "-show_entries",
-                "packet=pts,dts",
-            ])
-            .arg(&file)
-            .output()
-            .unwrap();
-        std::fs::remove_file(file).unwrap();
-        assert!(probe.status.success() && probe.stderr.is_empty());
-        assert_eq!(
-            String::from_utf8(probe.stdout)
-                .unwrap()
-                .lines()
-                .collect::<Vec<_>>(),
-            ["9000,0", "18000,9000", "27000,18000"],
-            "{name}"
-        );
+    let mut legacy = writer.movie().clone();
+    for sample in &mut legacy.tracks[0].samples {
+        sample.cto = 9000;
     }
+    let finished = progressive(&legacy).unwrap().assemble(&fragmented).unwrap();
+    let temp = TestDir::new();
+    let file = temp.path().join("legacy-cto.mp4");
+    std::fs::write(&file, finished).unwrap();
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-of",
+            "csv=p=0",
+            "-show_packets",
+            "-show_entries",
+            "packet=pts,dts",
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(probe.status.success() && probe.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(probe.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["9000,0", "18000,9000", "27000,18000"]
+    );
 }

@@ -14,14 +14,20 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
 
+pub(crate) fn verified_awake() -> bool {
+    std::env::var("MDCAP_GPU_VERIFIED_AWAKE").as_deref() == Ok("1")
+}
+
 pub(crate) fn hdr_selftest() -> i32 {
-    if let Some((idle, Some(limit))) = mdcap_capture::display_idle_ms()
+    if !verified_awake()
+        && let Some((idle, Some(limit))) = mdcap_capture::display_idle_ms()
         && idle >= limit
     {
         println!(
@@ -57,12 +63,58 @@ fn check_hdr() -> ResultBox<()> {
         .ok_or("No usable desktop display")?;
     let region = Rect::new(display.x + 30, display.bottom() - 236, 340, 160);
     let mut mismatches = Vec::new();
-    for (name, disable, animate) in [
-        ("still", false, false),
-        ("changed", false, true),
-        ("disabled", true, false),
-    ] {
-        let dir = root.join(name);
+    let mut samples = [[0; 2]; 3];
+    let mut cases = Vec::new();
+    for (group, delay) in [150, 300, 450].into_iter().enumerate() {
+        for trial in 1..=3 {
+            cases.push((
+                format!("confirm-{delay}-{trial}"),
+                delay,
+                false,
+                None,
+                Some(group),
+            ));
+        }
+    }
+    cases.extend([
+        ("changed".into(), 450, true, None, None),
+        ("disabled".into(), 450, false, Some("--no-gpu"), None),
+        (
+            "metadata".into(),
+            150,
+            false,
+            Some("metadata-failure"),
+            None,
+        ),
+        (
+            "rebuild-panic".into(),
+            450,
+            false,
+            Some("panic-in-rebuild"),
+            None,
+        ),
+        (
+            "preview-panic".into(),
+            480,
+            false,
+            Some("panic-in-preview"),
+            None,
+        ),
+        (
+            "repaint-error".into(),
+            450,
+            false,
+            Some("repaint-failure"),
+            None,
+        ),
+    ]);
+    let faults_only = std::env::var_os("MDCAP_HDR_FAULTS_ONLY").is_some();
+    for (name, delay, animate, inject, timing_group) in
+        cases.into_iter().filter(|(_, _, _, inject, _)| {
+            !faults_only || matches!(inject, Some("panic-in-preview" | "repaint-failure"))
+        })
+    {
+        let dir = root.join(&name);
         fs::create_dir_all(&dir)?;
         let lib = dir.join("library");
         let folder = dir.join("export");
@@ -70,7 +122,7 @@ fn check_hdr() -> ResultBox<()> {
         fs::write(
             &script,
             format!(
-                "0 down {} {} ctrl\n35 up {} {} ctrl\n420 key enter\n",
+                "0 down {} {} ctrl\n35 up {} {} ctrl\n{delay} key enter\n",
                 region.x,
                 region.y,
                 region.right(),
@@ -95,8 +147,12 @@ fn check_hdr() -> ResultBox<()> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(0x0800_0000);
-        if disable {
-            command.arg("--no-gpu");
+        if let Some(flag) = inject {
+            if flag == "--no-gpu" {
+                command.arg(flag);
+            } else {
+                command.args(["--inject", flag]);
+            }
         }
         let mut child = command.spawn()?;
         let mut witness = animate
@@ -127,7 +183,9 @@ fn check_hdr() -> ResultBox<()> {
         {
             w.colour(true)?;
         }
-        thread::sleep(Duration::from_millis(425));
+        if animate {
+            thread::sleep(Duration::from_millis(delay + 5));
+        }
         drop(witness);
         wait(&mut child, Duration::from_secs(3))?;
         let output = child.wait_with_output()?;
@@ -142,8 +200,25 @@ fn check_hdr() -> ResultBox<()> {
             .find(|l| l.starts_with("notice_ready_ms="))
             .ok_or_else(|| log.to_string())?;
         println!("{name}: {decision}; {timing}");
-        if !output.status.success() || !log.contains("activation_messages=0") {
+        for line in log.lines().filter(|l| {
+            l.starts_with("repaint")
+                || l.starts_with("preview skipped")
+                || l.starts_with("max_active_pump_gap_us=")
+        }) {
+            println!("{name}: {line}");
+        }
+        if !output.status.success()
+            || !log.contains("activation_messages=0")
+            || !log.contains("done_before_fade=true")
+        {
             return Err(log.into_owned().into());
+        }
+        let terminal = stdout.lines().collect::<Result<Vec<_>, _>>()?;
+        if !terminal
+            .iter()
+            .any(|line| matches!(FromChild::decode(line), Ok(FromChild::Done { .. })))
+        {
+            return Err("No Done on capture stdout".into());
         }
         let replay = journal::replay(&fs::read_to_string(lib.join("journal.txt"))?);
         let capture = replay
@@ -163,19 +238,60 @@ fn check_hdr() -> ResultBox<()> {
             .copied_to
             .as_ref()
             .ok_or("No exported HDR test picture")?;
-        let mut expected = false;
-        if disable {
-            expected = decision.contains("disabled");
-        } else if animate {
-            expected = decision.starts_with("screen changed, GDI copy used");
-        } else if decision.starts_with("GPU frame used")
-            && decision.contains("sampled_before_confirm=true")
-        {
-            let original = original_directory(&lib, &capture.id.to_text())?;
-            expected = fs::read(original.join("exact.png"))? == fs::read(exported)?;
+        let used_gpu = decision.starts_with("GPU frame used");
+        if let Some(group) = timing_group {
+            samples[group][0] += usize::from(used_gpu);
+            samples[group][1] += 1;
         }
-        if !expected {
+        let original = original_directory(&lib, &capture.id.to_text())?;
+        let expected = if used_gpu {
+            let png_matches = fs::read(original.join("exact.png"))? == fs::read(exported)?;
+            let delivery = measured(decision, "delivery_us=")?;
+            let enhancement = measured(decision, "enhancement_start_us=")?;
+            let durable_first = measured(decision, "gpu_after_store_us=").is_ok()
+                && original.join("original.png").is_file();
+            if !durable_first || delivery > enhancement {
+                return Err("HDR publication stages were out of order".into());
+            }
+            let changed =
+                measured(decision, "corrected_tiles=")? + measured(decision, "uncorrected_tiles=")?;
+            png_matches && (!animate || changed > 0) && inject != Some("panic-in-rebuild")
+        } else if decision.starts_with("GDI copy used") {
+            let data = mdshared_text::image::decode(
+                &fs::read(original.join("original.png"))?,
+                mdshared_text::image::Limits::DEFAULT,
+            )
+            .map_err(std::io::Error::other)?;
+            let x = (region.x - display.x) as usize;
+            let y = (region.y - display.y) as usize;
+            let mut rgba = Vec::new();
+            for j in y..y + region.h as usize {
+                let start = (j * data.width as usize + x) * 4;
+                rgba.extend_from_slice(&data.rgba[start..start + region.w as usize * 4]);
+            }
+            let image = mdshared_text::image::Image::new(region.w as u32, region.h as u32, rgba)
+                .ok_or("Invalid key-time crop")?;
+            mdcap_library::verify_image(Path::new(exported), &image)?;
+            if inject == Some("panic-in-rebuild") {
+                decision.contains("rebuild panicked")
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        let exercised = match inject {
+            Some("panic-in-preview") => log.contains("preview skipped: rebuild panicked"),
+            Some("repaint-failure") => log.contains("repaint skipped:"),
+            _ => true,
+        };
+        if !expected || (faults_only && !exercised) {
             mismatches.push(format!("Unexpected {name} decision: {decision}"));
+        }
+    }
+    for (delay, [rebuilt, total]) in [150, 300, 450].into_iter().zip(samples) {
+        if total != 0 {
+            println!("confirm_ms={delay} rebuilt={rebuilt}/{total}");
         }
     }
     if mismatches.is_empty() {
@@ -183,6 +299,18 @@ fn check_hdr() -> ResultBox<()> {
     } else {
         Err(mismatches.join("\n").into())
     }
+}
+
+fn measured(line: &str, key: &str) -> ResultBox<u128> {
+    let text = line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(key))
+        .ok_or("Missing stage timing")?;
+    Ok(text
+        .strip_prefix("Some(")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(text)
+        .parse()?)
 }
 
 fn original_directory(library: &Path, id: &str) -> ResultBox<PathBuf> {
@@ -240,6 +368,12 @@ fn check() -> ResultBox<()> {
         .join(id.to_string());
     fs::create_dir_all(&folder)?;
     println!("Test files: {}", folder.display());
+    if std::env::var_os("MDCAP_PRECREATE_AB").is_some() {
+        return standby_windows_ab(&folder);
+    }
+    if let Ok(spacing) = std::env::var("MDCAP_STANDBY_SPACING_MS") {
+        return standby_cadence(&folder, Duration::from_millis(spacing.parse()?));
+    }
     let cases = [
         (
             "rectangle",
@@ -287,6 +421,33 @@ fn check() -> ResultBox<()> {
             true,
         ),
         (
+            "last-region",
+            "0 key l\n",
+            Mode::LastRegion,
+            After::Quiet,
+            Outcome::Saved,
+            Some("300,240,200,120"),
+            true,
+        ),
+        (
+            "last-region-off-display",
+            RECTANGLE,
+            Mode::LastRegion,
+            After::Quiet,
+            Outcome::Saved,
+            Some("300,240,200,120"),
+            true,
+        ),
+        (
+            "discard",
+            "0 down 300 240 ctrl\n10 up 500 360 ctrl\n35 key discard\n",
+            Mode::Select,
+            After::Annotate,
+            Outcome::Discarded,
+            None,
+            false,
+        ),
+        (
             "display-change",
             "0 close\n",
             Mode::Select,
@@ -306,8 +467,16 @@ fn check() -> ResultBox<()> {
         ),
     ];
     let benchmark = std::env::var_os("MDCAP_PROFILE").is_some();
+    let overlay_cases = std::env::var_os("MDCAP_OVERLAY_CASES").is_some();
     for (name, script, mode, after, outcome, rect, exported) in
-        cases.into_iter().filter(|_| !benchmark)
+        cases.into_iter().filter(|(name, ..)| {
+            !benchmark
+                && (!overlay_cases
+                    || matches!(
+                        *name,
+                        "window" | "quiet" | "last-region" | "last-region-off-display" | "discard"
+                    ))
+        })
     {
         let case = Case {
             name,
@@ -318,9 +487,12 @@ fn check() -> ResultBox<()> {
             rect,
             exported,
         };
-        one(&folder, &case, false, false)?;
+        one(&folder, &case, name.starts_with("last-region"), false)?;
     }
-    for injection in ["panic-in-interact", "error-in-interact"]
+    if overlay_cases {
+        return Ok(());
+    }
+    for injection in ["panic-in-interact", "error-in-interact", "panic-in-library"]
         .into_iter()
         .filter(|_| !benchmark)
     {
@@ -329,7 +501,11 @@ fn check() -> ResultBox<()> {
     let mut pixels = Vec::new();
     let mut visible = Vec::new();
     let mut profile = [const { Vec::new() }; 5];
-    let count = if benchmark { 30 } else { 20 };
+    let count = if benchmark && std::env::var_os("MDCAP_PROFILE_GPU").is_none() {
+        30
+    } else {
+        20
+    };
     for index in 0..count {
         let name = format!("standby-{}", index + 1);
         let case = Case {
@@ -367,8 +543,20 @@ fn check() -> ResultBox<()> {
 fn interrupted(root: &Path, injection: &str) -> ResultBox<()> {
     let folder = root.join(injection);
     let library = folder.join("library");
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["shot", "--no-clipboard", "--inject", injection, "--library"])
+    let mut command = Command::new(std::env::current_exe()?);
+    if injection == "panic-in-library" {
+        fs::create_dir_all(&folder)?;
+        let script = folder.join("events.txt");
+        fs::write(
+            &script,
+            "0 down 300 240 ctrl\n10 up 440 300 ctrl\n25 key enter\n",
+        )?;
+        command.args(["shot", "--script"]).arg(script);
+    } else {
+        command.arg("shot");
+    }
+    let mut child = command
+        .args(["--no-clipboard", "--inject", injection, "--library"])
         .arg(&library)
         .arg("--folder")
         .arg(folder.join("export"))
@@ -391,7 +579,7 @@ fn interrupted(root: &Path, injection: &str) -> ResultBox<()> {
         .ok_or("Failure lost the stored id")?;
     let replay = journal::replay(&fs::read_to_string(library.join("journal.txt"))?);
     if output.status.code() != Some(mdcap_proto::exit::FAILED)
-        || !matches!(failure, FromChild::Failed { reason } if reason.contains("interaction"))
+        || !matches!(failure, FromChild::Failed { reason } if reason.contains("interaction") || reason.contains("library worker") || reason.contains("scoped thread panicked"))
         || !log.contains("activation_messages=0")
         || replay.get(id).is_none_or(|cap| cap.used)
         || replay.damaged != 0
@@ -424,19 +612,63 @@ fn one(
     standby: bool,
     idle: bool,
 ) -> ResultBox<Option<(u32, u32, [u32; 5])>> {
+    one_ready(root, case, standby, idle, None, false, || Ok(()))
+}
+
+fn one_ready(
+    root: &Path,
+    case: &Case<'_>,
+    standby: bool,
+    idle: bool,
+    shared: Option<&Path>,
+    precreate: bool,
+    ready: impl FnOnce() -> ResultBox<()>,
+) -> ResultBox<Option<(u32, u32, [u32; 5])>> {
     let dir = root.join(case.name);
     fs::create_dir_all(&dir)?;
     let script = dir.join("events.txt");
     fs::write(&script, case.script)?;
-    let library = dir.join("library");
-    let exports = dir.join("exports");
+    let library = shared.unwrap_or(&dir).join("library");
+    let exports = shared.unwrap_or(&dir).join("exports");
     let failed_export = case.name == "folder-failure";
+    if case.name.starts_with("last-region") {
+        let bounds = if case.name == "last-region-off-display" {
+            mdcap_model::geom::Rect::new(i32::MAX - 200, 240, 200, 120)
+        } else {
+            mdcap_model::geom::Rect::new(300, 240, 200, 120)
+        };
+        let coverage = [bounds];
+        let seed = mdcap_library::Shot {
+            time_ms: 1,
+            fields: mdcap_model::names::Fields {
+                year: 2026,
+                month: 12,
+                day: 5,
+                ..Default::default()
+            },
+            bounds,
+            pointer: None,
+            displays: "",
+            coverage: &coverage,
+            cursor: None,
+        };
+        let original = mdcap_library::store_fast(&library, &seed, &vec![0; 200 * 120])?;
+        mdcap_library::finish(
+            &library,
+            &original,
+            Some(bounds),
+            "saved",
+            None,
+            "selftest seed",
+            &[],
+        )?;
+    }
     if failed_export {
         fs::write(&exports, b"not a directory")?;
     }
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .args(["shot", "--no-clipboard", "--no-gpu", "--library"])
+        .args(["shot", "--no-clipboard", "--library"])
         .arg(&library)
         .arg("--folder")
         .arg(&exports)
@@ -446,8 +678,14 @@ fn one(
         .stderr(Stdio::piped())
         .stdin(Stdio::piped())
         .creation_flags(0x0800_0000);
+    if std::env::var_os("MDCAP_PROFILE_GPU").is_none() {
+        command.arg("--no-gpu");
+    }
     if standby {
         command.arg("--standby");
+        if precreate {
+            command.arg("--precreate-overlay");
+        }
     } else {
         command
             .arg("--mode")
@@ -461,6 +699,11 @@ fn one(
         BufReader::new(child.stdout.as_mut().ok_or("Missing stdout")?).read_line(&mut line)?;
         if FromChild::decode(&line)? != FromChild::Ready {
             return Err("Missing Ready".into());
+        }
+        if let Err(error) = ready() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
         }
         if idle {
             let pid = child.id();
@@ -538,6 +781,22 @@ fn one(
     }
     let id = found.ok_or_else(details)?;
     let replay = journal::replay(&fs::read_to_string(library.join("journal.txt"))?);
+    if case.outcome == Outcome::Discarded {
+        if replay.get(id).is_some()
+            || replay.highest_id != Some(id)
+            || original_directory(&library, &id.to_text()).is_ok()
+        {
+            return Err(details().into());
+        }
+        println!("discard: original removed and id tombstoned");
+        return Ok(timing.map(|(p, v)| (p, v, [0; 5])));
+    }
+    if case.name == "last-region" && (timing.is_some() || !log.contains("thumbnail_ready=true")) {
+        return Err(details().into());
+    }
+    if case.name == "last-region-off-display" && timing.is_none() {
+        return Err(details().into());
+    }
     let entry = replay.get(id).ok_or_else(details)?;
     let selected = entry
         .extras
@@ -565,6 +824,11 @@ fn one(
             value("pixels_ms=").unwrap_or("unavailable")
         );
     }
+    if std::env::var_os("MDCAP_PROFILE_GPU").is_some()
+        && let Some(line) = log.lines().find(|line| line.starts_with("picture="))
+    {
+        println!("{line}");
+    }
     if let Some(line) = log.lines().find(|line| line.starts_with("first_frame ")) {
         println!("{line}");
     }
@@ -577,6 +841,133 @@ fn one(
         *value = field.split_once('=').ok_or_else(details)?.1.parse()?;
     }
     Ok(timing.map(|(p, v)| (p, v, profile)))
+}
+
+fn standby_cadence(root: &Path, spacing: Duration) -> ResultBox<()> {
+    const COUNT: usize = 20;
+    thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(COUNT);
+        let mut overlap = 0;
+        let mut scheduled = Instant::now();
+        for index in 0..COUNT {
+            let (ready, wait_ready) = mpsc::channel();
+            let (fire, start) = mpsc::channel();
+            let worker = scope.spawn(move || {
+                let name = format!("cadence-{:02}", index + 1);
+                let case = Case {
+                    name: &name,
+                    script: "0 down 300 240 ctrl\n65 up 500 360 ctrl\n",
+                    mode: Mode::Select,
+                    after: After::Quiet,
+                    outcome: Outcome::Saved,
+                    rect: Some("300,240,200,120"),
+                    exported: true,
+                };
+                one_ready(root, &case, true, false, Some(root), false, || {
+                    ready.send(())?;
+                    start.recv()?;
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())
+            });
+            workers.push(worker);
+            wait_ready.recv_timeout(Duration::from_secs(10))?;
+            thread::sleep(scheduled.saturating_duration_since(Instant::now()));
+            scheduled = Instant::now() + spacing;
+            if workers[..index].iter().any(|worker| !worker.is_finished()) {
+                overlap += 1;
+            }
+            fire.send(())?;
+        }
+        let mut pixels = Vec::new();
+        let mut visible = Vec::new();
+        for worker in workers {
+            let (p, v, _) = worker
+                .join()
+                .map_err(|_| "Cadence worker panicked")??
+                .ok_or("Missing standby visibility timing")?;
+            pixels.push(p);
+            visible.push(v);
+        }
+        println!(
+            "cadence n={COUNT} spacing_ms={} overlap={overlap} min/median/max ms pixels={} visible={}",
+            spacing.as_millis(),
+            summary(&mut pixels),
+            summary(&mut visible)
+        );
+        Ok(())
+    })
+}
+
+fn standby_windows_ab(root: &Path) -> ResultBox<()> {
+    let mut idle = Vec::new();
+    for precreate in [false, true] {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["shot", "--standby", "--no-clipboard", "--library"])
+            .arg(root.join("library"))
+            .arg("--folder")
+            .arg(root.join("exports"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .creation_flags(0x0800_0000);
+        if precreate {
+            command.arg("--precreate-overlay");
+        }
+        let mut child = command.spawn()?;
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().ok_or("Missing stdout")?).read_line(&mut line)?;
+        if FromChild::decode(&line)? != FromChild::Ready {
+            return Err("Missing Ready from memory probe".into());
+        }
+        idle.push(child);
+    }
+    thread::sleep(Duration::from_secs(30));
+    for (precreate, mut child) in [false, true].into_iter().zip(idle) {
+        let (private, _) = process_usage(child.id())?;
+        child
+            .stdin
+            .take()
+            .ok_or("Missing probe stdin")?
+            .write_all(ToChild::Quit.encode().as_bytes())?;
+        wait(&mut child, Duration::from_secs(5))?;
+        println!("standby_windows private_30s precreate={precreate} bytes={private}");
+    }
+
+    let mut scheduled = Instant::now();
+    let mut pixels = [Vec::new(), Vec::new()];
+    let mut visible = [Vec::new(), Vec::new()];
+    for pair in 0..20 {
+        for precreate in [pair % 2 != 0, pair % 2 == 0] {
+            let name = format!("windows-{precreate}-{:02}", pair + 1);
+            let case = Case {
+                name: &name,
+                script: STANDBY,
+                mode: Mode::Select,
+                after: After::Annotate,
+                outcome: Outcome::Saved,
+                rect: Some("300,240,200,120"),
+                exported: false,
+            };
+            let (p, v, _) = one_ready(root, &case, true, false, Some(root), precreate, || {
+                thread::sleep(scheduled.saturating_duration_since(Instant::now()));
+                scheduled = Instant::now() + Duration::from_secs(5);
+                Ok(())
+            })?
+            .ok_or("Missing standby visibility timing")?;
+            pixels[usize::from(precreate)].push(p);
+            visible[usize::from(precreate)].push(v);
+        }
+    }
+    for precreate in [false, true] {
+        let index = usize::from(precreate);
+        println!(
+            "standby_windows precreate={precreate} n=20 min/median/max ms pixels={} visible={}",
+            summary(&mut pixels[index]),
+            summary(&mut visible[index])
+        );
+    }
+    Ok(())
 }
 
 fn wait(child: &mut Child, timeout: Duration) -> io_result::Result<()> {

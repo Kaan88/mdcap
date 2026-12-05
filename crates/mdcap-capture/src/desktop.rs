@@ -1,6 +1,6 @@
 //! A frozen screen DC copy and its device-pixel coordinates. The caller decides what to keep.
 
-use std::{cell::Cell, ffi::c_void, path::Path, slice};
+use std::{cell::Cell, ffi::c_void, marker::PhantomData, path::Path, rc::Rc, slice};
 
 use mdcap_model::geom::{Pt, Rect};
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, POINT, RECT};
@@ -9,7 +9,7 @@ use windows::Win32::System::{Performance::*, StationsAndDesktops::*, Threading::
 use windows::Win32::UI::{
     HiDpi::*, Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*,
 };
-use windows::core::{BOOL, Error, PWSTR, Result};
+use windows::core::{BOOL, Error, PCWSTR, PWSTR, Result};
 
 /// Reads the same performance counter as the resident. Elapsed time saturates on bad input.
 #[derive(Clone, Copy)]
@@ -55,6 +55,37 @@ pub struct Display {
     pub rect: Rect,
     /// DPI used to scale the overlay's controls.
     pub dpi: u32,
+    /// Stable fingerprint of the monitor interface path, or zero when unavailable.
+    pub id: u64,
+}
+
+impl From<Display> for mdcap_model::overlay::RegionDisplay {
+    fn from(display: Display) -> Self {
+        Self {
+            id: display.id,
+            bounds: display.rect,
+            dpi: display.dpi,
+        }
+    }
+}
+
+/// Restores the current thread's resource priority when dropped on that same thread.
+pub struct BackgroundThread(PhantomData<Rc<()>>);
+
+impl BackgroundThread {
+    /// Lowers CPU, I/O and memory scheduling priority for this thread.
+    pub fn enter() -> Result<Self> {
+        // SAFETY: This changes only the calling Windows thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)? };
+        Ok(Self(PhantomData))
+    }
+}
+
+impl Drop for BackgroundThread {
+    fn drop(&mut self) {
+        // SAFETY: This guard is thread-local and a successful entry preceded it.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+    }
 }
 
 /// The source program and title kept with a capture. Either field can be empty.
@@ -69,8 +100,12 @@ pub struct Source {
 /// A visible, uncloaked top-level window, in desktop device pixels.
 #[derive(Debug, Clone)]
 pub struct Window {
+    /// Native identity paired with the owning PID to distinguish a recycled handle.
+    pub identity: (usize, u32),
     /// Extended frame rectangle, clipped to the capture bounds.
     pub rect: Rect,
+    /// DWM corner shape in physical coordinates, when the window uses rounding.
+    pub rounded: Option<mdcap_model::overlay::Rounded>,
     /// A sampled point where native layered hit testing passed through this window.
     pub pass_through: Option<Pt>,
 }
@@ -92,6 +127,20 @@ pub struct Cursor {
 pub fn foreground() -> usize {
     // SAFETY: Reading the foreground HWND transfers no ownership and does not activate a window.
     unsafe { GetForegroundWindow().0 as usize }
+}
+
+/// Reads the current pointer location without querying window hit tests.
+pub fn pointer_position() -> Option<Pt> {
+    let mut pos = POINT::default();
+    // SAFETY: The call only writes to the local POINT.
+    unsafe { GetCursorPos(&mut pos) }
+        .ok()
+        .map(|()| Pt::new(pos.x, pos.y))
+}
+
+/// Resolves the application and caption from a sampled foreground handle.
+pub fn foreground_source(handle: usize) -> Source {
+    identify(HWND(handle as *mut c_void))
 }
 
 /// The desktop data sampled separately from the frozen pixels.
@@ -145,6 +194,11 @@ impl Snapshot {
         }
     }
 
+    /// Returns the sampled pointer, even if the later metadata read fails.
+    pub fn pointer(&self) -> Pt {
+        self.pointer
+    }
+
     /// Resolves the sampled handles and enumerates foreign windows on a worker.
     pub fn read(self, clock: Clock, bounds: Rect) -> Result<Metadata> {
         // SAFETY: DPI context is local to the capture worker. Native handles are borrowed snapshots.
@@ -175,6 +229,10 @@ impl Snapshot {
 
 /// Gets monitor rectangles for first-frame placement. Effective DPI is queried later.
 pub fn display_bounds() -> Result<Vec<Rect>> {
+    // SAFETY: The thread uses physical coordinates for all capture operations.
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     enumerate(Some(bounds_only))
 }
 
@@ -210,10 +268,38 @@ pub struct Capture {
     pub blit_started: u64,
     flush_us: Cell<Option<u32>>,
     pub(crate) dc: HDC,
-    bitmap: HBITMAP,
+    bitmap: std::sync::Arc<Bitmap>,
     old: HGDIOBJ,
+}
+
+struct Bitmap {
+    handle: HBITMAP,
     data: *const u32,
     len: usize,
+}
+// SAFETY: The only writer is Capture::blit before sharing. Once shared, both CPU
+// and GDI use the mapping as read-only. Capture restores its DC before releasing
+// its reference, so the bitmap is never selected when its last reference is dropped.
+unsafe impl Send for Bitmap {}
+unsafe impl Sync for Bitmap {}
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        // SAFETY: All references, including the DC owner, have released the bitmap.
+        unsafe {
+            let _ = DeleteObject(self.handle.into());
+        }
+    }
+}
+
+/// Read-only reference to the frozen bitmap. Can outlive the overlay and its DC.
+#[derive(Clone)]
+pub struct FrozenPixels(std::sync::Arc<Bitmap>);
+
+impl AsRef<[u32]> for FrozenPixels {
+    fn as_ref(&self) -> &[u32] {
+        // SAFETY: The capture flushed the only bitmap write before sharing it.
+        unsafe { slice::from_raw_parts(self.0.data, self.0.len) }
+    }
 }
 
 impl Capture {
@@ -286,10 +372,12 @@ impl Capture {
                 blit_started: 0,
                 flush_us: Cell::new(None),
                 dc,
-                bitmap,
+                bitmap: std::sync::Arc::new(Bitmap {
+                    handle: bitmap,
+                    data: data.cast(),
+                    len,
+                }),
                 old,
-                data: data.cast(),
-                len,
             };
             capture.blit_started = clock.now();
             BitBlt(
@@ -316,14 +404,22 @@ impl Capture {
         }
         let start = clock.now();
         // SAFETY: The capture remains on the thread that wrote these pixels.
-        unsafe {
-            GdiFlush()
-                .ok()
-                .map_err(|error| screen_error("GdiFlush", error))?;
-        }
+        let result = unsafe { GdiFlush().ok() };
         let elapsed = clock.us(start, clock.now());
+        // Even when an operation failed, GdiFlush has completed the current batch.
         self.flush_us.set(Some(elapsed));
-        Ok(elapsed)
+        result
+            .map(|()| elapsed)
+            .map_err(|error| screen_error("GdiFlush", error))
+    }
+
+    /// Shares immutable pixels after the capture thread has flushed its GDI batch.
+    pub fn share(&self) -> FrozenPixels {
+        assert!(
+            self.flush_us.get().is_some(),
+            "Flush GDI before sharing the DIB"
+        );
+        FrozenPixels(self.bitmap.clone())
     }
 
     /// Borrows the frozen top-down pixels as XRGB DWORDs. The upper byte is unspecified.
@@ -334,7 +430,7 @@ impl Capture {
         );
         // SAFETY: The DIB holds `len` words for this borrow. GdiFlush finished the only write,
         // and the UI uses the bitmap solely as a source until this object is dropped.
-        unsafe { slice::from_raw_parts(self.data, self.len) }
+        unsafe { slice::from_raw_parts(self.bitmap.data, self.bitmap.len) }
     }
 }
 
@@ -528,7 +624,6 @@ impl Drop for Capture {
         // SAFETY: The DIB and DC are owned by the capture; restore the previous selection first.
         unsafe {
             SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.dc);
         }
     }
@@ -563,9 +658,56 @@ unsafe extern "system" fn display(
         (&mut *(target.0 as *mut Vec<Display>)).push(Display {
             rect: physical(*rect),
             dpi,
+            id: monitor_id(monitor),
         });
     }
     BOOL(1)
+}
+
+fn monitor_id(monitor: HMONITOR) -> u64 {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut device = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Both structures remain valid for these calls and szDevice is NUL-terminated.
+    let found = unsafe {
+        GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool()
+            && EnumDisplayDevicesW(
+                PCWSTR(info.szDevice.as_ptr()),
+                0,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+            .as_bool()
+    };
+    if !found || device.DeviceID[0] == 0 {
+        return 0;
+    }
+    device
+        .DeviceID
+        .into_iter()
+        .take_while(|&c| c != 0)
+        .fold(0xcbf29ce484222325, |hash, c| {
+            (hash ^ u64::from(c)).wrapping_mul(0x100000001b3)
+        })
+}
+
+fn mdcap_class(class: &[u16]) -> bool {
+    // Capture windows use a common prefix. The resident predates that naming convention.
+    class
+        .get(..6)
+        .is_some_and(|prefix| prefix.iter().copied().eq("mdcap ".encode_utf16()))
+        || class.iter().copied().eq("mdcap-resident".encode_utf16())
+}
+
+fn corner_radius(preference: Option<u32>) -> i32 {
+    match preference {
+        Some(0 | 2) => 8,
+        Some(3) => 4,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -577,6 +719,10 @@ struct WindowDescription {
     owned: bool,
     click_through: bool,
     fully_transparent: bool,
+}
+
+fn layered_click_through(ex: WINDOW_EX_STYLE) -> bool {
+    ex.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT)
 }
 
 fn hittable(description: WindowDescription, bounds: Rect) -> Option<Rect> {
@@ -595,7 +741,7 @@ fn hittable(description: WindowDescription, bounds: Rect) -> Option<Rect> {
     rect.intersect(bounds)
 }
 
-fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
+pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
     let mut found = Vec::new();
     // SAFETY: HWNDs are borrowed. The desktop snapshot does not send messages to other programs.
     unsafe {
@@ -620,7 +766,9 @@ fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
             }
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == own {
+            let mut class = [0u16; 64];
+            let count = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            if pid == own || mdcap_class(&class[..count]) {
                 continue;
             }
             let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
@@ -651,14 +799,50 @@ fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
                 minimized: IsIconic(hwnd).as_bool(),
                 cloaked: cloak != 0,
                 owned: pid == own,
-                click_through: ex.contains(WS_EX_TRANSPARENT),
+                click_through: layered_click_through(ex),
                 fully_transparent: uniform_alpha && alpha == 0,
             };
             if let Some(rect) = hittable(description, bounds) {
                 // Native hit testing wins at the sampled pixel for layered holes, for
                 // which USER does not expose a foreign window's alpha bitmap.
                 let pass_through = (layered && above_native_hit && rect.contains(at)).then_some(at);
-                found.push(Window { rect, pass_through });
+                let frame = description.rect;
+                let mut corner = 0u32;
+                let preference = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw mut corner).cast(),
+                    4,
+                )
+                .ok()
+                .map(|()| corner);
+                let mut monitor = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let have_monitor = GetMonitorInfoW(
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                )
+                .as_bool();
+                let full = have_monitor && physical(monitor.rcMonitor) == frame;
+                let radius = corner_radius(preference);
+                let rounded = if full || IsZoomed(hwnd).as_bool() || layered {
+                    None
+                } else {
+                    mdcap_model::overlay::Rounded::window(
+                        frame,
+                        have_monitor.then(|| physical(monitor.rcWork)),
+                        GetDpiForWindow(hwnd),
+                        radius,
+                    )
+                };
+                found.push(Window {
+                    identity: (hwnd.0 as usize, pid),
+                    rect,
+                    pass_through,
+                    rounded,
+                });
             }
         }
     }
@@ -730,7 +914,53 @@ pub fn process_usage(pid: u32) -> Result<(usize, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn previous_child_controls_and_resident_are_recognized_by_class() {
+        use super::mdcap_class;
+        for class in [
+            "mdcap drawn control",
+            "mdcap frozen display",
+            "mdcap selection shade",
+            "mdcap-resident",
+        ] {
+            assert!(mdcap_class(&class.encode_utf16().collect::<Vec<_>>()));
+        }
+        for class in ["Chrome_WidgetWin_1", "mdcapture", "unrelated mdcap window"] {
+            assert!(!mdcap_class(&class.encode_utf16().collect::<Vec<_>>()));
+        }
+    }
+
+    #[test]
+    fn failed_corner_preference_query_produces_square_corners() {
+        use super::corner_radius;
+        assert_eq!(corner_radius(None), 0);
+        assert_eq!(corner_radius(Some(1)), 0);
+        assert_eq!(corner_radius(Some(0)), 8);
+        assert_eq!(corner_radius(Some(3)), 4);
+    }
+
+    #[test]
+    fn background_thread_mode_is_restored_on_drop() {
+        std::thread::spawn(|| {
+            let guard = super::BackgroundThread::enter().unwrap();
+            assert!(super::BackgroundThread::enter().is_err());
+            drop(guard);
+            assert!(super::BackgroundThread::enter().is_ok());
+        })
+        .join()
+        .unwrap();
+    }
+
     use super::*;
+
+    #[test]
+    fn only_layered_transparent_style_is_skipped_by_layered_hit_testing() {
+        assert!(!layered_click_through(WS_EX_TRANSPARENT));
+        assert!(!layered_click_through(WS_EX_LAYERED));
+        assert!(layered_click_through(
+            WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW
+        ));
+    }
 
     #[test]
     fn hit_filter_keeps_visible_tools_in_z_order_and_ignores_unhittable_windows() {

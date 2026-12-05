@@ -33,3 +33,29 @@ Both final WAVs are exactly 4.000000 seconds, or 768,044 bytes each including th
 Microsoft documents the process-loopback activation parameters as requiring build 20348 ([Microsoft documentation](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params)). The activation-function documentation contains a conflicting 20438 number; the earliest build was not tested here. This does not contradict DESIGN.md's build-20348 Sound statement, and does not resolve its more restrictive Windows 11 build-22000 product assumption. The recorded numbers do not establish how browser process trees map to individual tabs. Exclude mode, child-process inheritance, device changes and failure recovery were not tested.
 
 The remaining human acceptance check is to record a browser tab playing a visible click track with its picture, while another program makes sound, and verify both isolation and audio-to-picture alignment within 20 ms. No browser or video recording was made in this spike.
+
+## Whole-system loopback diagnosis
+
+Run B1 delivered 400 consecutive 480-frame packets. Only packet 1 carried `DATA_DISCONTINUITY`. The recorder converted QPC units correctly, but repositioned every packet using its timestamp. Adjacent timestamps jittered by −42 to +40 frames while device positions advanced exactly 480. Across 3.99 seconds the clocks differed by just 2.4 frames. B6 measured 0.6 ppm relative drift in a 22-second fit. [WASAPI packet position units](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer)
+
+System capture now anchors the first packet to QPC and places subsequent packets by device-frame differences. It re-anchors when the device clock resets or fails to span a delivery break. Startup flags, later flags, boundary padding and unobserved time have separate counters.
+
+| Four-second two-tone runs | Before, inserted / trimmed frames | After, interior gap / overlap frames |
+|---|---:|---:|
+| B1 → A1, events | 4,287 / 2,919 | 0 / 0 |
+| B2 → A2, polling | 4,822 / 3,421 | 0 / 0 |
+| B3 → A3, larger buffer | 3,567 / 2,587 | 0 / 0 |
+
+Period was 10 ms throughout. B3/A3 increased capacity from 1,056 to 4,800 frames. B1 included 1,370 leading frames. A1 reported 1,381 separately. A1–A3 passed with one startup flag and zero later flags.
+
+A4 received zero packets and wrote 96,000 silent frames. A5 preserved 87,602 unobserved frames between bursts and reported four later flags. A 384-frame device-position gap at tone startup remains unexplained. Long-duration drift remains untested. Numbered logs and `--trace` CSVs are in `out/`.
+
+## Clock alignment and recovery
+
+A5 returned 96 frames at position 960. The next position, 1440, left a 384-frame hole. Meanwhile QPC advanced 19.0707 ms for 10 ms of device progress. The extra 435 frames persisted through the burst (median 434), establishing a clock-offset step. Its driver-level cause is unknown. Replay moved packet 4 forward 434 frames.
+
+Both paths now fit the median QPC-minus-device offset over up to 17 packets, including startup. A sustained phase error exceeding 96 frames in either direction triggers a new fit. Backward positions start a new fit regardless of flags. Process loopback returned all-zero positions, so packet lengths supply its frame counter. The original 244 gap frames were entirely leading silence (5.081 ms).
+
+R2 on Sound BlasterX G6 delivered 30,001 packets in 300 seconds with zero interior gaps, overlaps or re-anchors. Regression of QPC elapsed frames against device frames gave +0.0158 ppm (0.23 frame). The position tracked QPC closely. WASAPI exposes correlated readings and leaves driver clock provenance undetermined. A recorder should estimate the rate ratio per continuous segment, low-pass it and slew a fractional resampler against QPC. [WASAPI clock contract](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)
+
+WAV data streams during capture. Injected invalidation preserved 60,000 frames with a valid header, versus no new WAV previously. Bad-position tests preserved the valid prefix. R1 failed on a flagged 384-frame hole. R3 passed with zero interior gaps or overlaps on both paths, 76.63 dB isolation and 0.212 ms click spread.

@@ -62,6 +62,10 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
             "key" => Event::Key(match fields.next().ok_or_else(error)? {
                 "enter" => Key::Enter,
                 "escape" => Key::Escape,
+                "discard" => Key::Discard,
+                "l" => Key::LastRegion,
+                "c" => Key::Colour,
+                "tab" => Key::Live,
                 "copy" => Key::Copy,
                 "save" => Key::Save,
                 "f" => Key::Full,

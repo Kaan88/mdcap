@@ -1,6 +1,7 @@
 use super::*;
 use crate::bits::Out;
-use crate::fragment::{Codec, Cutting};
+use crate::cut::{Snap, cut};
+use crate::fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample};
 use crate::movie::{self, progressive};
 use crate::test_support::*;
 
@@ -68,6 +69,111 @@ fn a_file_cut_off_at_any_byte_reports_only_whole_fragments() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn every_byte_of_a_checkpoint_and_audio_tail_recovers_and_rewrites() {
+    let key = [
+        include_bytes!("../tests/fixtures/h264-720.header").as_slice(),
+        include_bytes!("../tests/fixtures/h264-720-idr.annexb").as_slice(),
+    ]
+    .concat();
+    let aac = include_bytes!("../tests/fixtures/aac-lc.raw");
+    let mut w = FragmentWriter::new_at(
+        VideoFormat {
+            codec: Codec::H264,
+            colour: Default::default(),
+        },
+        Some(&ASC),
+        Cutting::Caller,
+        0,
+    )
+    .unwrap();
+    let mut file = w
+        .push_video(VideoSample {
+            data: &key,
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: false,
+        })
+        .unwrap();
+    let header = file.len();
+    let init_movie = w.movie().clone();
+    let pause = movie::to_100ns(2642, 48_000);
+    assert_eq!(
+        w.push_audio(aac, movie::to_100ns(594, 48_000)),
+        crate::fragment::AudioOutcome::Accepted
+    );
+    file.extend(w.checkpoint(pause).unwrap());
+    let checkpoint = file.len();
+    let checkpoint_movie = w.movie().clone();
+    assert_eq!(checkpoint_movie.tracks[1].samples.len(), 1);
+    let sealed_end = checkpoint_movie.video().unwrap().end_100ns();
+    // Stop while paused. The encoder delivered one more whole packet through the pause.
+    assert_eq!(
+        w.push_audio(aac, movie::to_100ns(1618, 48_000)),
+        crate::fragment::AudioOutcome::Accepted
+    );
+    assert_eq!(
+        w.push_audio(aac, movie::to_100ns(2642, 48_000)),
+        crate::fragment::AudioOutcome::Accepted
+    );
+    file.extend(w.finish(Some(pause)));
+    assert_eq!(ends(&file), (header, vec![checkpoint, file.len()]));
+    assert_eq!(w.movie().tracks[1].samples.len(), 2);
+
+    for len in 0..=file.len() {
+        let prefix = &file[..len];
+        let scanned = scan(prefix);
+        let (whole_end, fragments, expected) = if len == file.len() {
+            (len, 2, Some(w.movie()))
+        } else if len >= checkpoint {
+            (checkpoint, 1, Some(&checkpoint_movie))
+        } else if len >= header {
+            (header, 0, Some(&init_movie))
+        } else {
+            (0, 0, None)
+        };
+        assert_eq!(scanned.whole_end, whole_end as u64, "byte {len}");
+        assert_eq!(scanned.fragments, fragments, "byte {len}");
+        assert_eq!(scanned.movie.as_ref(), expected, "byte {len}");
+        assert_eq!(
+            scanned.duration_100ns,
+            if fragments > 0 { sealed_end } else { 0 }
+        );
+        assert_eq!(scanned.problem.is_none(), len > 0 && len == whole_end);
+        let Some(index) = scanned.movie.filter(|_| fragments > 0) else {
+            continue;
+        };
+        let plain = progressive(&index).unwrap().assemble(prefix).unwrap();
+        assert_eq!(tboxes(&plain, 0, plain.len())[1].kind, *b"moov");
+        for (i, track) in index.tracks.iter().enumerate() {
+            let samples = table_samples(&plain, i);
+            assert_eq!(samples.len(), track.samples.len());
+            for ((offset, size, time, key), s) in samples.into_iter().zip(&track.samples) {
+                assert_eq!(
+                    (size, time, key),
+                    (s.size, s.time - track.samples[0].time, s.key)
+                );
+                assert_eq!(
+                    &plain[offset as usize..][..size as usize],
+                    &prefix[s.offset as usize..][..s.size as usize]
+                );
+            }
+        }
+        let kept = cut(&index, &[(0, sealed_end)], Snap::Inward).unwrap();
+        assert_eq!(kept.kept, [(0, sealed_end)]);
+        let trimmed = kept.rewrite.assemble(prefix).unwrap();
+        let audio = table_samples(&trimmed, 1);
+        // The cut keeps AAC packets starting in the kept video interval.
+        assert_eq!(audio.len(), fragments);
+        assert!(
+            audio.iter().all(|&(offset, size, _, _)| {
+                &trimmed[offset as usize..][..size as usize] == aac
+            })
+        );
     }
 }
 

@@ -3,8 +3,16 @@
 
 #![forbid(unsafe_code)]
 
-use mdcap_model::geom::{Pt, Rect};
+use mdcap_model::{
+    geom::{Pt, Rect},
+    overlay::{LOUPE_SIDE, Rounded},
+};
 use mdshared_text::bitmap::Bitmap;
+use mdshared_text::image::Image;
+use mdshared_ui::{
+    controls::{button, icon_button},
+    glyph,
+};
 use mdshared_ui::{
     gfx::{Face, Gfx, Painter, Rect as BoxRect},
     theme::{DARK, LIGHT, Palette},
@@ -24,11 +32,11 @@ pub enum Button {
 const BUTTONS: [Button; 3] = [Button::Copy, Button::Save, Button::Close];
 
 impl Button {
-    fn label(self) -> &'static str {
+    fn glyph(self) -> &'static str {
         match self {
-            Self::Copy => "Copy",
-            Self::Save => "Save",
-            Self::Close => "Close",
+            Self::Copy => glyph::COPY,
+            Self::Save => glyph::SAVE,
+            Self::Close => glyph::CLOSE,
         }
     }
     fn hint(self) -> &'static str {
@@ -54,11 +62,14 @@ impl Bar {
             return None;
         }
         let scale = scale(dpi);
-        let w = ((228.0 * scale).round() as i32).min(bounds.w);
+        let w = ((114.0 * scale).round() as i32).min(bounds.w);
         let h = ((38.0 * scale).round() as i32).min(bounds.h);
         let mut y = selected.bottom().saturating_add(8);
         if y.saturating_add(h) > bounds.bottom() {
             y = selected.y.saturating_sub(h).saturating_sub(8);
+            if y < bounds.y {
+                y = selected.bottom().saturating_sub(h);
+            }
         }
         let rect = Rect::new(selected.x, y, w, h).clamp_into(bounds);
         let slots = [0, 1, 2].map(|i| {
@@ -89,12 +100,16 @@ pub struct Look<'a> {
     pub selected: Option<Rect>,
     /// The window under the mouse while no selection exists.
     pub proposed: Option<Rect>,
+    /// Rounded window silhouette when outlining a window capture.
+    pub rounded: Option<Rounded>,
     /// The rectangle of the toolbar if this display owns it.
     pub bar: Option<Bar>,
     /// The button currently pressed.
     pub pressed: Option<Button>,
     /// Whether this display owns the selection size label.
     pub size_label: bool,
+    /// Hides aiming furniture while the desktop is live.
+    pub frame_only: bool,
     /// Brief explanation of an unavailable shortcut.
     pub hint: Option<&'a str>,
     /// The size currently being typed.
@@ -126,12 +141,17 @@ impl Draw {
 
     /// Paints the crosshair, label, outline, handles, and toolbar pieces that intersect the display.
     pub fn aim(&mut self, look: &Look<'_>) -> Vec<Sprite> {
+        self.aim_pieces(look, None)
+    }
+
+    /// Outlines the screen pieces of a repeated capture, with handles on the output canvas.
+    pub fn aim_pieces(&mut self, look: &Look<'_>, pieces: Option<&[Rect]>) -> Vec<Sprite> {
         let mut images = Vec::new();
         if look.bounds.is_empty() {
             return images;
         }
         let hover = look.bar.and_then(|bar| bar.hit(look.pointer));
-        if look.bounds.contains(look.pointer) && hover.is_none() {
+        if !look.frame_only && look.bounds.contains(look.pointer) && hover.is_none() {
             self.piece(
                 &mut images,
                 look.bounds,
@@ -160,15 +180,32 @@ impl Draw {
             .or(look.proposed)
             .filter(|r| !r.is_empty() && r.intersect(look.bounds).is_some())
         {
-            for edge in [
-                Rect::new(rect.x, rect.y, rect.w, 1),
-                Rect::new(rect.x, rect.bottom() - 1, rect.w, 1),
-                Rect::new(rect.x, rect.y, 1, rect.h),
-                Rect::new(rect.right() - 1, rect.y, 1, rect.h),
-            ] {
-                self.piece(&mut images, look.bounds, edge, look.dpi, Art::Outline);
+            if let Some(round) = look.rounded {
+                let frame = round.frame;
+                let radius = round.radius.clamp(0, frame.w.min(frame.h).max(0) / 2);
+                for edge in outline_edges(frame, radius) {
+                    self.piece(&mut images, look.bounds, edge, look.dpi, Art::Outline);
+                }
+                for x in [frame.x, frame.right() - radius] {
+                    for y in [frame.y, frame.bottom() - radius] {
+                        let corner = Rect::new(x, y, radius, radius);
+                        self.piece(
+                            &mut images,
+                            look.bounds,
+                            corner,
+                            look.dpi,
+                            Art::Corner(round, corner),
+                        );
+                    }
+                }
+            } else {
+                for &part in pieces.unwrap_or(std::slice::from_ref(&rect)) {
+                    for edge in outline_edges(part, 0) {
+                        self.piece(&mut images, look.bounds, edge, look.dpi, Art::Outline);
+                    }
+                }
             }
-            if look.selected.is_some() {
+            if look.selected.is_some() && !look.frame_only {
                 let side = (8.0 * scale(look.dpi)).round() as i32;
                 for (row, y) in [rect.y, rect.y + rect.h / 2, rect.bottom()]
                     .into_iter()
@@ -248,6 +285,41 @@ impl Draw {
         images.pop()
     }
 
+    /// Draws the pixel grid, centre colour and coordinates beside the pointer.
+    pub fn loupe(
+        &mut self,
+        bounds: Rect,
+        pointer: Pt,
+        dpi: u32,
+        pixels: &[u32; 121],
+    ) -> Option<Sprite> {
+        let rect = loupe_rect(bounds, pointer, dpi)?;
+        let mut pieces = Vec::new();
+        self.piece(&mut pieces, bounds, rect, dpi, Art::Loupe(pointer, pixels));
+        pieces.pop()
+    }
+
+    /// Draws a quiet capture thumbnail at the lower right of the work area.
+    pub fn thumbnail(&mut self, bounds: Rect, dpi: u32, picture: &Image) -> Option<Sprite> {
+        if bounds.is_empty() {
+            return None;
+        }
+        let s = scale(dpi);
+        let w = ((204.0 * s).round() as i32).min(bounds.w);
+        let h = ((138.0 * s).round() as i32).min(bounds.h);
+        let margin = (14.0 * s).round() as i32;
+        let rect = Rect::new(
+            bounds.right() - w - margin,
+            bounds.bottom() - h - margin,
+            w,
+            h,
+        )
+        .clamp_into(bounds);
+        let mut pieces = Vec::new();
+        self.piece(&mut pieces, bounds, rect, dpi, Art::Thumbnail(picture));
+        pieces.pop()
+    }
+
     fn piece(&mut self, out: &mut Vec<Sprite>, bounds: Rect, rect: Rect, dpi: u32, art: Art<'_>) {
         let Some(visible) = rect.intersect(bounds) else {
             return;
@@ -311,14 +383,52 @@ fn label_rect(bounds: Rect, point: Pt, dpi: u32, above: bool) -> Rect {
     .clamp_into(bounds)
 }
 
+fn loupe_rect(bounds: Rect, at: Pt, dpi: u32) -> Option<Rect> {
+    let s = scale(dpi);
+    let (w, h, gap) = (
+        (158.0 * s).round() as i32,
+        (194.0 * s).round() as i32,
+        (24.0 * s).round() as i32,
+    );
+    if w > bounds.w || h > bounds.h || !bounds.contains(at) {
+        return None;
+    }
+    let x = if at.x + gap + w <= bounds.right() {
+        at.x + gap
+    } else {
+        at.x - gap - w
+    };
+    let y = if at.y + gap + h <= bounds.bottom() {
+        at.y + gap
+    } else {
+        at.y - gap - h
+    };
+    let rect = Rect::new(x, y, w, h).clamp_into(bounds);
+    (!rect.contains(at)).then_some(rect)
+}
+
 #[derive(Clone, Copy)]
 enum Art<'a> {
     Cross(bool),
     Outline,
+    Corner(Rounded, Rect),
     Handle,
     Label(&'a str),
     Toolbar(Option<Button>, Option<Button>),
     Notice(&'a str),
+    Loupe(Pt, &'a [u32; 121]),
+    Thumbnail(&'a Image),
+}
+
+fn outline_edges(frame: Rect, radius: i32) -> [Rect; 4] {
+    let w = frame.w - 2 * radius;
+    let h = frame.h - 2 * radius;
+    [
+        Rect::new(frame.x + radius, frame.y, w, 1),
+        Rect::new(frame.x + radius, frame.bottom() - 1, w, 1),
+        Rect::new(frame.x, frame.y + radius, 1, h),
+        Rect::new(frame.right() - 1, frame.y + radius, 1, h),
+    ]
 }
 
 fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
@@ -336,6 +446,36 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
             );
         }
         Art::Outline => p.fill(r, pal.accent),
+        Art::Corner(shape, corner) => {
+            let inside = Rounded {
+                frame: Rect::new(
+                    shape.frame.x + 1,
+                    shape.frame.y + 1,
+                    shape.frame.w - 2,
+                    shape.frame.h - 2,
+                ),
+                radius: (shape.radius - 1).max(0),
+            };
+            let pixel = p.px();
+            for y in 0..corner.h {
+                for x in 0..corner.w {
+                    let at = Pt::new(corner.x + x, corner.y + y);
+                    let alpha = shape.alpha(at).saturating_sub(inside.alpha(at));
+                    if alpha != 0 {
+                        p.fill_a(
+                            BoxRect::new(
+                                r.x + x as f32 * pixel,
+                                r.y + y as f32 * pixel,
+                                pixel,
+                                pixel,
+                            ),
+                            pal.accent,
+                            f32::from(alpha) / 255.0,
+                        );
+                    }
+                }
+            }
+        }
         Art::Handle => p.frame(r, 2.0, pal.page, pal.accent),
         Art::Label(text) => {
             p.rbox(r, 4.0, DARK.popup);
@@ -345,26 +485,121 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
             p.frame(r, 13.0, pal.popup, pal.popup_line);
             p.text_center(Face::Semibold, 12.0, r, text, pal.text);
         }
+        Art::Loupe(at, pixels) => {
+            p.frame(r, 8.0, pal.popup, pal.popup_line);
+            let side = 132.0;
+            let grid = BoxRect::new(r.cx() - side / 2.0, r.y + 6.0, side, side);
+            let cell = side / LOUPE_SIDE as f32;
+            for (i, &pixel) in pixels.iter().enumerate() {
+                p.fill(
+                    BoxRect::new(
+                        grid.x + (i % LOUPE_SIDE) as f32 * cell,
+                        grid.y + (i / LOUPE_SIDE) as f32 * cell,
+                        cell,
+                        cell,
+                    ),
+                    mdshared_ui::gfx::rgb(pixel & 0xff_ffff),
+                );
+            }
+            for n in 1..LOUPE_SIDE {
+                let offset = n as f32 * cell;
+                p.fill_a(
+                    BoxRect::new(grid.x + offset, grid.y, p.px(), side),
+                    [0; 3],
+                    0.32,
+                );
+                p.fill_a(
+                    BoxRect::new(grid.x, grid.y + offset, side, p.px()),
+                    [0; 3],
+                    0.32,
+                );
+            }
+            let centre = BoxRect::new(grid.x + 5.0 * cell, grid.y + 5.0 * cell, cell, cell);
+            let old = p.clip(centre.inset(-2.0));
+            for line in [
+                BoxRect::new(centre.x - 1.0, centre.y - 1.0, centre.w + 2.0, 2.0),
+                BoxRect::new(centre.x - 1.0, centre.bottom() - 1.0, centre.w + 2.0, 2.0),
+                BoxRect::new(centre.x - 1.0, centre.y, 2.0, centre.h),
+                BoxRect::new(centre.right() - 1.0, centre.y, 2.0, centre.h),
+            ] {
+                p.fill(line, [255; 3]);
+            }
+            p.restore(old);
+            let colour = pixels[60] & 0xff_ffff;
+            let rgb = mdshared_ui::gfx::rgb(colour);
+            let y = grid.bottom();
+            p.text(
+                Face::Semibold,
+                12.0,
+                r.x + 8.0,
+                y + 16.0,
+                &format!("#{colour:06X}"),
+                pal.text,
+                72.0,
+            );
+            p.text_right(
+                Face::Ui,
+                12.0,
+                r.right() - 8.0,
+                y + 16.0,
+                &format!("{} {} {}", rgb[0], rgb[1], rgb[2]),
+                pal.muted,
+            );
+            p.text(
+                Face::Ui,
+                12.0,
+                r.x + 8.0,
+                y + 37.0,
+                &format!("{}, {}", at.x, at.y),
+                pal.muted,
+                84.0,
+            );
+            p.text_right(
+                Face::Ui,
+                11.0,
+                r.right() - 8.0,
+                y + 37.0,
+                "C copies",
+                pal.muted,
+            );
+        }
+        Art::Thumbnail(image) => {
+            p.frame(r, 8.0, pal.popup, pal.popup_line);
+            let body = r.inset(6.0);
+            let scale = (body.w / image.width as f32).min((body.h - 20.0) / image.height as f32);
+            let (w, h) = (image.width as f32 * scale, image.height as f32 * scale);
+            p.image(
+                &image.rgba,
+                image.width,
+                image.height,
+                BoxRect::new(r.cx() - w / 2.0, body.y + (body.h - 20.0 - h) / 2.0, w, h),
+                4.0,
+                1.0,
+            );
+            p.text_center(
+                Face::Ui,
+                11.0,
+                BoxRect::new(body.x, body.bottom() - 20.0, body.w, 20.0),
+                "Click to edit · Drag to share",
+                pal.text,
+            );
+        }
         Art::Toolbar(hover, press) => {
             p.frame(r, 8.0, pal.popup, pal.popup_line);
             for (i, button) in BUTTONS.into_iter().enumerate() {
                 let slot = BoxRect::new(r.x + i as f32 * r.w / 3.0, r.y, r.w / 3.0, r.h).inset(4.0);
-                let colour = if press == Some(button) {
-                    pal.press
-                } else if hover == Some(button) {
-                    pal.hover
-                } else if button == Button::Copy {
-                    pal.accent
-                } else {
-                    pal.popup
-                };
-                p.rbox(slot, 5.0, colour);
-                let text = if colour == pal.accent {
-                    pal.on_accent
-                } else {
-                    pal.text
-                };
-                p.text_center(Face::Semibold, 12.0, slot, button.label(), text);
+                icon_button::draw(
+                    p,
+                    pal,
+                    slot,
+                    button.glyph(),
+                    button::Look {
+                        hovered: hover == Some(button),
+                        pressed: press == Some(button),
+                        default: button == Button::Copy,
+                        ..Default::default()
+                    },
+                );
             }
         }
     }
@@ -398,9 +633,11 @@ mod tests {
                 pointer: Pt::new(180, 25),
                 selected: Some(rect),
                 proposed: None,
+                rounded: None,
                 bar: Some(bar),
                 pressed: None,
                 size_label: true,
+                frame_only: false,
                 hint: None,
                 size: "",
             };
@@ -472,6 +709,36 @@ mod tests {
         assert_eq!(squeezed.rect, small);
     }
 
+    #[test]
+    fn repeat_outline_only_draws_the_selected_pieces() {
+        let left = Rect::new(0, 10, 48, 46);
+        let right = Rect::new(52, 0, 48, 30);
+        let selected = left.union(right);
+        let look = Look {
+            bounds: selected,
+            dpi: 96,
+            pointer: Pt::default(),
+            selected: Some(selected),
+            proposed: None,
+            rounded: None,
+            bar: None,
+            pressed: None,
+            size_label: false,
+            frame_only: true,
+            hint: None,
+            size: "",
+        };
+        for dark in [false, true] {
+            let sprites = Draw::new(dark).aim_pieces(&look, Some(&[left, right]));
+            assert_eq!(sprites.len(), 8);
+            assert!(sprites.iter().all(|sprite| {
+                [left, right]
+                    .iter()
+                    .any(|part| part.intersect(sprite.rect) == Some(sprite.rect))
+            }));
+        }
+    }
+
     fn references(dark: bool, dpi: u32) {
         use mdshared_text::image::{self, Image, Limits};
         let mut draw = Draw::new(dark);
@@ -484,9 +751,11 @@ mod tests {
             pointer: Pt::new(12, 17),
             selected: Some(selection),
             proposed: None,
+            rounded: None,
             bar: Some(bar),
             pressed: None,
             size_label: true,
+            frame_only: false,
             hint: None,
             size: "",
         };
@@ -507,7 +776,28 @@ mod tests {
         look.pointer = Pt::new(50, 43);
         look.hint = Some("Not built yet");
         let unavailable = draw.aim(&look);
+        let patch = std::array::from_fn(|i| if i % 11 > 3 { 0x2da44e } else { 0x15181e });
+        let loupe = draw
+            .loupe(Rect::new(0, 0, 760, 600), Pt::new(740, 580), dpi, &patch)
+            .unwrap();
+        let art = Image::new(48, 28, [37, 126, 218, 255].repeat(48 * 28)).unwrap();
+        let thumb = draw.thumbnail(bounds, dpi, &art).unwrap();
+        let round = Rounded {
+            frame: Rect::new(3, 3, 70, 40),
+            radius: 8,
+        };
+        let mut sample = Vec::new();
+        draw.piece(
+            &mut sample,
+            bounds,
+            Rect::new(3, 3, 8, 8),
+            dpi,
+            Art::Corner(round, Rect::new(3, 3, 8, 8)),
+        );
         let controls = [
+            &sample[0],
+            &loupe,
+            &thumb,
             &normal,
             &hover[hover.len() - 2],
             &pressed[pressed.len() - 2],
@@ -602,9 +892,11 @@ mod tests {
                     pointer,
                     selected: Some(selection),
                     proposed: None,
+                    rounded: None,
                     bar: Bar::place(bounds, selection, dpi),
                     pressed: None,
                     size_label: true,
+                    frame_only: false,
                     hint: None,
                     size: "",
                 });

@@ -8,8 +8,18 @@ the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit (
 this document adds beyond those choices were accepted as a whole on 2026-12-04; what was not
 selected is under [Future, maybe](#future-maybe) and is not designed here.
 
-**Status: draft 3, 2026-12-04. The spikes have been run; nothing else is built** apart from the
-three pure crates listed under [Crates](#crates). Statements about how Windows behaves that the
+**Status: draft 3, 2026-12-04, brought up to date with M1. The spikes have been run, and M1 is
+built and works end to end:** the tray program `mdcap.exe` (icon, native menu, hotkeys, the
+standby child) and the `mdcap-app shot` capture child (GDI copy on the key, frozen overlay,
+rectangle, window with rounded corners and full screen, the loupe with `C` to copy the colour,
+the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, last region with
+`L` and `Ctrl+Shift+PrtSc`, the quiet thumbnail, live mode on `Tab`, the library and its
+journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
+and the picture rebuild described below. **Not built yet:** every annotation tool, size
+presets, freeform, scrolling, "window alone", the pointer layer, Save as, pin, text
+recognition, Record, the main window and editor (the thumbnail's click starts a stub), and pins;
+their keys and menu items say "not built yet". The pure crates are listed under
+[Crates](#crates). Statements about how Windows behaves that the
 spikes measured on the owner's PC say so and give the number; the others are still from
 documentation and experience. The spikes' results and what is left of them are under
 [Spikes](#spikes-what-must-be-proved-first). Pictures of the screens are in `mockups/out/`
@@ -27,15 +37,19 @@ measurements; each is the owner's to overturn, and each says what it costs where
 - **The frozen picture is a GDI screen copy, not DXGI duplication.** Creating a GPU device on the
   key took 120 to 170 ms (measured) and cannot meet the 60 ms target; the GDI copy was visible in
   54 ms median (measured). See [Capture](#capture) and [The overlay](#the-overlay).
-- **A GPU frame is taken after the overlay is up**, and when the screen did not change in between
-  it becomes both the saved picture and the HDR original. Proved in S2 part two, which also found
-  that the GDI copy is slightly wrong on blended surfaces (Mica, acrylic, shadows, wallpaper).
-  See [Colour and HDR](#colour-and-hdr).
+- **A GPU frame is taken after the overlay is up, and the saved picture is rebuilt from it.** S2
+  part two found that the GDI copy is slightly wrong on blended surfaces (Mica, acrylic, shadows,
+  wallpaper); M1 found that it is badly wrong on windows that present in HDR (Edge and other
+  Chromium programs, video, games). The saved picture is therefore the screen at the key, rebuilt
+  window by window and tile by tile from the GDI copy and the GPU frame; the GDI copy is always
+  kept. This replaces the earlier rule "if the two GDI copies match use the GPU frame, else the
+  GDI copy from the key". See [Colour and HDR](#colour-and-hdr).
 - **The tray menu is a native Windows menu** for M1, not the toolkit's (open question 21).
 - **H.264 at level 6.0** holds 3440 x 1440 at 143; **the hand-written muxer is required**, because
   Windows' fragmented sink rejects the NVIDIA HEVC stream (S4).
-- **The system-mix sound capture has an unexplained discontinuity** that must be fixed before M3,
-  and the sound offset is measured per recording (S5).
+- **Sound is placed by the device's frame count, not by each packet's timestamp**: the system-mix
+  "discontinuity" was timestamp jitter (S5, second round). The sound offset is measured per
+  recording (S5). See [What is recorded](#what-is-recorded).
 
 Contents: [Goals](#goals) · [The five rules](#the-five-rules) · [Decisions so far](#decisions-so-far)
 · [Against Snipping Tool](#against-snipping-tool) · [Taking a screenshot](#taking-a-screenshot)
@@ -51,7 +65,8 @@ Contents: [Goals](#goals) · [The five rules](#the-five-rules) · [Decisions so 
    window, with its menus open, its hover states lit and its acrylic backdrop drawn, from the key
    press until the capture is finished. This is the owner's first complaint about Snipping Tool: it
    activates itself, the window being debugged goes to its inactive look, and the bug cannot be
-   photographed.
+   photographed. Hover is the one part not yet kept while the overlay is up (see
+   [The overlay](#the-overlay) and [open question 22](#open-questions)).
 2. **It is there at once.** The picture is taken on the key press, not after a window has opened.
 3. **It never loses a capture.** Every capture is on disk before anything else is tried, and all of
    them stay reachable, not only the last.
@@ -186,8 +201,10 @@ capture. Rows can be added, changed and removed; these four are there from the s
   until one is pressed.
 
 **After a screenshot** is one setting with three choices: *annotate in place* (the default, the
-toolbar on the overlay), *quiet* (copied and saved at once; a thumbnail sits in a corner for a
-few seconds: click it to edit, drag it into a program, or ignore it), and *open the editor* (the
+toolbar on the overlay), *quiet* (copied and saved at once; a thumbnail of the saved picture sits
+at the lower right of the work area of the display under the pointer for three seconds: click it
+to edit, drag it into a program as the saved PNG, or ignore it; it never takes focus, and like
+every mdcap window it is never offered as a window to pick in a later capture), and *open the editor* (the
 main window opens with the capture). It is what a row uses unless the row says otherwise. Window,
 screen, presets and the rest are also reached on the overlay by their keys (`W`, `F`, `1` to
 `9`), with no row of their own needed.
@@ -206,18 +223,39 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
    it, into a bitmap in memory with a GDI `BitBlt` (see [Capture](#capture)). The pointer's
    picture and position are taken separately. The time, the active window and the rectangles of
    all windows are noted. The child has created no window before this copy.
-3. The capture is given an id and its record is opened in the library (rule 3). Writing the
-   pixels to disk starts on a worker.
+3. The capture is given an id and, on a worker started straight after the copy, the copy is
+   written to the library as `original.png` with its journal line, both flushed (rule 3). To be
+   durable sooner this first file is an uncompressed PNG: durable 110 ms after the key (median of
+   twenty, measured in M1). The compressed PNG replaces it after the capture is finished, and only
+   after it has been decoded and found equal to the file on disk pixel for pixel; if it is not,
+   the fast file stays.
 4. The child creates the overlay windows of each display and shows them without activating them:
    the copy in one window, the dimming in a second, constant-alpha layered window over it. It
    shows exactly the pixels that were on screen, so nothing appears to change except that the
-   picture dims slightly and a crosshair appears. Measured in S1 with a ready standby child: pixels
-   held 29 ms and visible 54 ms after the key (medians of ten).
-5. Behind the overlay the child creates the GPU device and the duplication (ready about 250 to
-   270 ms after the key, measured). It then takes one GPU frame and a second GDI copy; if the two
-   GDI copies match inside the selection, the screen did not change and the GPU frame becomes the
-   saved picture, and the HDR original where there is HDR content (see
-   [Colour and HDR](#colour-and-hdr)).
+   picture dims slightly and a crosshair appears. Measured in M1 with a ready standby child: pixels
+   held 31.5 ms and visible 55 ms after the key (medians of twenty; maxima 40 and 68 ms). Measured
+   again with the overlay features added, interleaved against the committed version: pixels 34 to
+   36 ms and visible 59 to 61 ms (medians), the two versions about a millisecond apart, so the
+   60 ms target is now met only about half the time. Of that, the GDI copy (`BitBlt`) takes about
+   34 ms, creating the picture window about 10 ms and waiting for the compositor (`DwmFlush`)
+   about 7 ms. The copy can be as quick as 19 ms on this PC (S1 measured 29 and 54 ms).
+   Creating the overlay windows in advance is [open question 23](#open-questions).
+5. Only once the original is durable does the child start the GPU step, behind the overlay. It
+   reads only the displays it is likely to need. Before there is a selection that is one
+   speculative job for the display under the pointer; when the pointer has rested 100 ms on
+   another display, that job is cancelled and, once it has let go of the GPU, replaced by one for
+   the new display. During a drag the selection decides: each display it touches gets a job, and
+   pointer moves alone change nothing. It is not started when less than 240 ms would remain
+   before the capture's deadline (300 ms after the selection is confirmed; for a quiet key, 300 ms
+   after the original is durable), it stops at 400 ms, and it is cancelled when it can no longer
+   be used: the overlay closed without a selection, the pointer has rested 100 ms on another
+   display, a drag stopped touching the display, or (at the confirm) the final selection does not
+   touch it.
+   It creates the GPU device and the duplication, takes one float frame and a second GDI copy of
+   the display, and the saved picture is rebuilt from them (see
+   [Colour and HDR](#colour-and-hdr)). With the GPU step on, the frame was there 345 ms after the
+   key (median of twenty, 319 to 424, measured in M1). When the rebuild is ready while the overlay
+   is still up, the frozen picture on screen is repainted from it.
 6. In the background, with a time limit: the element rectangles under each window are asked from
    UI Automation, and text recognition starts on a request.
 7. When the capture is finished the child exits, which returns all the memory it used, and the
@@ -229,17 +267,28 @@ acrylic is still there when the overlay closes.
 
 **Live on a key.** `Tab` switches the overlay to the live desktop: the frozen picture is replaced
 by a transparent overlay with only the selection frame, and the pixels are taken when the
-selection is confirmed. `Tab` again freezes the desktop as it is at that moment. Live is for
-things that must keep moving; it cannot keep a menu open that closes by itself. Live mode uses the
-GPU, so it is offered once the device is up behind the overlay (about a quarter of a second after
-the key, measured); a `Tab` pressed before then takes effect when the device is ready.
+selection is confirmed. `Tab` again freezes the desktop as it is at that moment (a fresh sample,
+shown in place of the frozen picture). Live is for things that must keep moving; it cannot keep a
+menu open that closes by itself. Live mode uses Windows.Graphics.Capture on the GPU, so a `Tab`
+pressed early takes effect once the original is durable and the capture supplies frames; a second
+`Tab` before then cancels it. When live mode cannot start (Windows refuses access, see
+[Capture](#capture)), the overlay stays frozen and says so.
+The confirmed live picture is written and flushed as `exact.png`, and recorded as the confirmed
+picture, before anything goes to the clipboard or the folder (rule 3); `original.png` stays the
+copy from the key. When the selection holds values above SDR white, `original.jxr` holds the
+live moment (not the moment of the key), at the reference white of the first HDR display the
+selection touches. If the live sample fails or misses its 300 ms, the reason is recorded and the
+frozen picture is used instead: the rebuild, or else the copy from the key. A window picked in
+live mode is cut from the live frame by the window's outline at that moment.
 
 ### Aiming
 
 - **Crosshair** across the display, with the pointer's position in pixels.
-- **Loupe:** an enlarged view of the pixels round the pointer with a pixel grid, the colour under
-  the centre as hex and RGB, and `C` copies that colour. It moves out of the way of the corner the
-  pointer is in.
+- **Loupe:** an enlarged view of the 11 by 11 pixels round the pointer, the colour under the
+  centre as hex and RGB, and the pointer's position in device pixels; `C` copies the hex value.
+  It shows the rebuilt colours once the rebuild has repainted the frozen picture (before that,
+  the copy from the key; after a `Tab` freeze, the live sample). It moves to a side with room,
+  and is hidden while dragging, once there is a selection, and while the desktop is live.
 - **Hover picks things:** the window under the pointer is outlined; holding still, or turning the
   wheel, steps to the parts inside it (panel, list, button, menu) and back out. A click takes what
   is outlined. A drag draws a rectangle instead.
@@ -248,7 +297,8 @@ the key, measured); a `Tab` pressed before then takes effect when the device is 
 - **Keys while selecting** (read without focus, see [Keys without focus](#keys-without-focus)):
   arrows move the selection by one pixel, `Shift`+arrows resize it, `Ctrl` makes the step ten;
   `Space` held moves the whole rectangle while dragging; `Shift` held keeps it square;
-  `Enter` or `Ctrl+C` copies, `Ctrl+S` saves, `Esc` goes back one step and then closes;
+  `Enter` or `Ctrl+C` copies, `Ctrl+S` saves, `Esc` goes back one step and then closes
+  (during a drag or resize, `Esc` and `Shift+Esc` only cancel that drag, restoring the selection);
   `F` takes the whole display, `W` the window under the pointer, `L` the last region,
   `1` to `9` a size preset, `Tab` live or frozen, `P` shows or hides the pointer,
   right-click cancels the selection (a second one closes the overlay).
@@ -260,11 +310,11 @@ the key, measured); a `Tab` pressed before then takes effect when the device is 
 | Mode | How |
 |---|---|
 | Rectangle | Drag. Handles on the edges and corners afterwards |
-| Window | Click an outlined window. As seen on screen, corners cut to the window's own rounding and made transparent. `A` on the toolbar switches to "window alone" (the window as the compositor holds it, with nothing in front of it) and back |
+| Window | Click an outlined window. As seen on screen, corners cut to the window's own rounding and made transparent: the window's corner preference from the compositor, as Windows 11's 8- or 4-pixel radius at the window's DPI. Square when the window is full screen, maximised or layered, when it touches two edges of the work area (taken as snapped), and when the corner query fails. The saved PNG and the HDR original share the cut; changing the rectangle by hand removes it. The estimate can differ for programs that draw their own frame. `A` on the toolbar switches to "window alone" (the window as the compositor holds it, with nothing in front of it) and back |
 | Element | Click an outlined part of a window. The rectangles come from UI Automation, asked in the background; when a program does not answer in time, only its windows are offered |
 | Full screen | `F`, or the key bound to it. With several displays: the one under the pointer; `F` twice takes all |
 | Freeform | `O` (outline), then draw. The result is the outline's bounding box with the outside transparent |
-| Last region, presets | `L`, or `1` to `9` for sizes and aspect ratios kept in Settings; a preset is placed by moving it and clicking |
+| Last region, presets | `L` on the overlay, or `Ctrl+Shift+PrtSc` with no overlay (quiet), repeats the newest used screenshot selection from the journal. It is kept as one piece per display, each with the display's id, origin and DPI, and each piece is moved and scaled onto its display now and clipped to it; the picture is the box round the pieces, with the gaps between them transparent. When no earlier region falls on any display now, `Ctrl+Shift+PrtSc` opens the normal aiming overlay with a notice. `1` to `9` for sizes and aspect ratios kept in Settings; a preset is placed by moving it and clicking |
 | Delay | From the tray menu or a key: a countdown pill in a corner (click-through, never active), then the capture as above |
 | Scrolling | `S` on a selection: the user scrolls the content (wheel, keys, dragging the bar) while mdcap watches the region and joins the frames where they overlap; a strip at the side shows the picture growing. `Enter` ends it. Fixed headers and footers are detected and kept once. An automatic mode that sends wheel turns itself is offered, but the user-driven one is the default, because it works with every kind of content |
 
@@ -289,7 +339,11 @@ The toolbar appears under the selection (above it, or inside it, when there is n
 - **Edit** (`Ctrl+E`): the main window opens with this capture.
 - Dragging from the selection's grip drops the picture into another program as a file.
 - `Esc`: closes. The capture is still in the library (marked "not used") and is cleaned sooner
-  than the others; `Shift+Esc` discards it at once.
+  than the others; `Shift+Esc` discards it at once: a `Deleted` record is written to the journal
+  and flushed first (its id stays used), then the original and the capture's other files are
+  removed; if removing fails, a marker lets the next recovery finish it.
+
+In M1 the toolbar holds only copy, save and close, as the toolkit's icon buttons with tooltips.
 
 Whatever the user does, the capture is in the library with its annotations.
 
@@ -431,8 +485,23 @@ keeping a reference in view.
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
   0.6 ms within a run, but the fixed offset between sound and the render clock was between about 5
   and 13 ms and differed from run to run, so **the recorder measures the offset in each recording**
-  and does not assume one. The system-mix capture reported a discontinuity in every run and had
-  gaps and overlaps to patch; the cause was not found, and it is to be fixed before M3.
+  and does not assume one.
+- **Placing the sound in time** (S5, second round). The system-mix "discontinuities" were not lost
+  sound: the flag came only on the first packet, and the gaps and overlaps came from placing every
+  packet by its QPC timestamp, which jittered by about ±40 frames while the device position moved
+  exactly 480 frames a packet. Sound is now placed by device frames: the start is anchored to QPC
+  with a fit (the median offset) over the first packets (up to 17, about 170 ms); when the
+  accumulated error passes 96 frames (2 ms) in either direction a new fit is made, and when the
+  device position goes backwards or resets the stream is anchored again. Per-application loopback
+  reports device positions of zero, so there the lengths of the packets are the frame counter.
+  After the change the four-second test runs had no gaps or overlaps inside the recording, and a
+  five-minute run on this PC's device (Sound BlasterX G6) drifted +0.016 ppm against QPC. Still
+  unexplained: a 384-frame hole in the device position when a tone starts, and one step in the
+  clock offset.
+- **What the recorder must still do** (the spike does not): correct the rate smoothly, by
+  resampling slowly towards QPC, since the spike's 2 ms jumps would be heard as clicks; restart
+  the stream after a device or format change (the spike only keeps what it had); use a container
+  that can grow past 4 GB; and write the sound as it records, as the spike's file already does.
 - **HDR:** on an HDR display the recording is SDR by default (converted as in
   [Colour and HDR](#colour-and-hdr)); "keep HDR" records HDR10 (10 bits, PQ, BT.2020).
 
@@ -478,9 +547,12 @@ The original recording stays in the library; an export is a new file.
     journal.txt                one line per event (added, changed, starred, removed); replayed at start
     2026\12\04\
       140213-a41f\             one folder per capture
-        meta.txt               time, kind, display, scale, region, source program and window title, HDR, SDR white level
-        original.png           the pixels as captured (SDR)
-        original.jxr           instead, on an HDR display: the HDR pixels, lossless
+        meta.txt               time, kind, display, scale, region, source program and window title, HDR, SDR white level;
+                               which picture was saved and why (tile counts, window classes, fallback reason)
+        original.png           the GDI copy at the key, every display (SDR); always kept
+        exact.png              the rebuilt selection, when the GPU step gave one, or the live selection in live mode
+                               (written and flushed before the clipboard); this is what was copied and saved
+        original.jxr           beside them, when the selection holds values above SDR white: its HDR pixels, lossless
         pointer.png            the pointer's picture; its place is in meta.txt
         objects.txt            the annotations, a versioned text format
         thumb.png
@@ -494,7 +566,11 @@ The original recording stays in the library; an export is a new file.
 - **Text formats, written by hand**, so a record can be read and repaired with an editor.
 - **The journal is the truth.** The folders can be rebuilt from it and it from them. A capture is
   "in the library" when its line is in the journal and its original is on disk; both are written
-  and flushed before the clipboard is touched.
+  and flushed before the clipboard is touched, and before the GPU step starts. The order: the
+  fast (uncompressed) `original.png` and the journal line, about 110 ms after the key; then the
+  GPU step; then the clipboard and the folder copy; then `exact.png` and `original.jxr`; last,
+  after the capture is finished, the compressed `original.png`, which replaces the fast one only
+  when its pixels are verified equal.
 - **Limits:** age (default 90 days) and total size (default 20 GB), whichever is reached first;
   cleaned oldest first, when the tool is idle. Starred captures are never cleaned. Captures closed
   with `Esc` are cleaned after a day. The limits and "clean now" are in Settings, with the
@@ -527,26 +603,38 @@ The aim: **a saved SDR picture holds exactly the numbers the application drew**,
 picture can be had as well.
 
 - **SDR display.** The desktop is 8 bits a channel in sRGB; it is copied bit for bit. Nothing is
-  converted. The PNG says sRGB.
+  converted. The PNG says sRGB. The GPU step sees that the display is SDR before it creates a
+  device, and the GDI copy is the picture.
 - **HDR display.** The compositor's desktop is linear floating point (scRGB), where SDR content
-  sits at the "SDR content brightness" the user set and HDR content goes above it. The capture is
-  taken in that format and kept as the original (`original.jxr`, lossless JPEG XR, written by
-  Windows' own imaging component, so it costs no dependency). Measured in S2: a full desktop
-  capture round-tripped through JPEG XR with 0 values changed; only negative zero comes back as
-  positive zero.
+  sits at the "SDR content brightness" the user set and HDR content goes above it. The GPU frame
+  is taken in that format. Where the selection holds values above SDR white, its float pixels are
+  kept as `original.jxr` beside `original.png` (lossless JPEG XR, written by Windows' own imaging
+  component, so it costs no dependency). Measured in S2: a full desktop capture round-tripped
+  through JPEG XR with 0 values changed; only negative zero comes back as positive zero.
   The SDR picture is made from it by: dividing by the display's SDR white level, so SDR content
   comes back to the range 0 to 1; applying the same sRGB curve Windows used to lift it, inverted;
   and rounding to 8 bits. For every pixel that was SDR content this returns the exact value the
-  application drew. Pixels above SDR white (true HDR highlights) are rolled off smoothly instead
-  of clipped. This is what Snipping Tool gets wrong. Measured in S2 on the owner's display (SDR
-  white 240 nits): a 32,768-pixel SDR test card came back byte for byte (98,304 of 98,304
+  application drew. This is what Snipping Tool gets wrong. Measured in S2 on the owner's display
+  (SDR white 240 nits): a 32,768-pixel SDR test card came back byte for byte (98,304 of 98,304
   channels). The SDR white level is read again at every capture, since the owner can move the
-  slider. The roll-off of real HDR highlights is not yet tested.
+  slider.
+- **Pixels above SDR white** (true HDR highlights; values up to one half-float step above white
+  still count as white): the pixel's three channels are divided by its brightest one, so that
+  one becomes 255 and the hue is kept, and the sRGB curve is applied. This replaces the smooth
+  roll-off draft 3 planned: an 8-bit SDR value cannot be brighter than white and keep white at
+  255. How real highlights look this way has not been judged by eye.
+- **HDR original.** `original.jxr` covers the selection and is written only when tiles taken from
+  the float frame (below) hold values above SDR white. All displays in it are put at one
+  reference white: the SDR white of the first HDR display the selection touches, in Windows'
+  order of displays. Float pixels from that display are kept as they are, those of other HDR
+  displays are scaled to it in linear light, and SDR displays and rebuilt tiles are written from
+  their 8-bit values at that white (so rebuilt tiles cannot hold highlights that GDI clipped). Not
+  tested on more than one display.
 - **Two pictures on an HDR display, taken at different moments.** The frozen picture is the GDI
-  copy taken on the key (see [Capture](#capture)), which is already the SDR picture: GDI's copy of
-  SDR content on this HDR display was measured exact (98,304 of 98,304 channels, S1). The float
-  frame comes later, once the GPU device is up behind the overlay (about 250 to 270 ms after the
-  key, measured). Measured in S2 part two, with the display on and the screen still:
+  copy taken on the key (see [Capture](#capture)), kept as `original.png` whatever happens later.
+  GDI's copy of SDR content on this HDR display was measured exact (98,304 of 98,304 channels,
+  S1). The float frame comes later, from the GPU step behind the overlay (345 ms median after the
+  key, measured in M1). Measured in S2 part two, with the display on and the screen still:
   - **Getting the frame works.** The first acquire after opening duplication returns only the
     pointer (60 of 60); releasing it and acquiring again returns the picture 1 to 21 ms later (60
     of 60). The overlay, being left out of captures, never appears in it. The whole check costs
@@ -557,22 +645,61 @@ picture can be had as well.
     this desktop: wallpaper, taskbar acrylic, Explorer's Mica, terminal acrylic and window
     shadows. A third capture, by Windows.Graphics.Capture, agrees with duplication on 99.6 % of
     pixels and with GDI on 90.1 %, so GDI is the one that is off. Most differences are one level
-    in 255; up to 13 on Mica and 142 on a few taskbar pixels. Opaque application content is exact.
-  - **The rule, decision of 2026-12-04, which the owner can overturn:** when the float frame
-    arrives, a second GDI copy is taken (the overlay is left out of it too) and compared with the
-    one from the key inside the selection. **Equal means the screen did not change:** the float
-    frame, converted by the rule above, becomes the saved and copied picture (it is the more
-    faithful one, which matters most on exactly the acrylic and Mica surfaces the owner
-    photographs), and is kept as the HDR original when it holds values above SDR white. **Not
-    equal means something moved:** the GDI copy from the key is the picture, exact in time and
-    slightly off on blended surfaces, and the capture's record says so. The frozen picture on
-    screen stays the GDI copy either way; whether to swap it for the better frame once it is
-    there, and whether that swap is visible, is not tested.
-  - **What this costs:** a capture finished faster than the float frame arrives (a quiet-mode
-    key, or Enter within a quarter second) either waits for it or uses the GDI copy; assumed:
-    waits up to 300 ms. A setting "exact at the key, slower start" that creates the device before
-    the overlay (about 220 ms to visible, measured in S1) remains possible for whoever needs the
-    exact picture of a moving screen.
+    in 255; up to 13 on Mica and 142 on a few taskbar pixels. Opaque application content of
+    ordinary windows is exact.
+  - **The GDI copy is badly wrong on windows that present in HDR** (found in M1). On an HDR
+    display GDI returns the pixels of a window that presents through an HDR swap chain (Edge and
+    other Chromium programs, video, games) multiplied in linear light by SDR white / 80 nits, and
+    clipped at 255. The owner met it in an Edge capture. Measured in M1 on an FP16 test window at
+    240 nits (a factor of 3): 51,51,51 came back as 89,89,89, 65,81,99 as 111,136,165, and
+    235,235,235 as 255,255,255; an ordinary SDR window beside it changed by 0 levels. So the
+    earlier rule ("if the two GDI copies match use the GPU frame, else the GDI copy from the
+    key") gave badly wrong colours exactly where pages and video are, whenever anything moved.
+  - **The rule now, which the owner can overturn:** the saved and copied picture is the screen as
+    it was at the key, in faithful colours, rebuilt from three pictures of each display: the GDI
+    copy at the key (A), a second GDI copy taken with the float frame (B; the overlay is left out
+    of it), and the float frame converted as above. Pixels where A and B are equal are
+    *unchanged*.
+    1. **A table per window.** For each top-level window, and for the desktop behind them, the
+       unchanged pixels give, channel by channel, which converted GPU value each GDI value stands
+       for. GDI values of 255 are left out, as they may be clipped. A table whose samples
+       disagree, or go down, by more than two levels is rejected. From its shape the window is
+       classed as unchanged by GDI, HDR-presenting, other or unknown. A table is used only for an
+       HDR-presenting window, or for an "other" window that meets two tests: it has at least six
+       informative levels (a level counted in one channel, from 8 up, where the HDR curve and
+       "no change" differ by 8 or more), and on its unchanged pixels it differs from "no change"
+       by more than 2 levels per informative level on average. A near-identity or sparse table
+       is not used. Between the values seen
+       the table is interpolated, never going down; above the highest value seen, an
+       HDR-presenting table runs on to the value GDI's 255 stands for (white divided by the
+       multiplier).
+    2. **Tiles of 64 by 64 pixels,** aligned to the display. A tile whose pixels are all unchanged
+       takes the float frame. In an HDR-presenting window a GDI channel at 255 in such a tile is
+       trusted only when the float frame there is at least that clipping point; otherwise the
+       tile counts as changed. A changed tile keeps A, passed through its window's table where
+       there is one, with channels at 255 kept at 255 ("clipped kept"); where there is no table,
+       A as it is.
+    3. **Limits.** The rebuild has 150 ms; when the time runs out, or it fails, the picture is A.
+       So it is when no frame came by the deadline. Which picture was used, and why, is recorded
+       with the capture (`meta.txt` and the journal): the number of tiles taken from the GPU
+       frame, corrected and not corrected, the clipped channels kept, and each window's class.
+    `original.png` (the GDI copy at the key) is always kept; the rebuilt selection is `exact.png`
+    and is what goes to the clipboard and the folder.
+  - **What this cannot do:** colours GDI clipped cannot be recovered in changed tiles and stay at
+    255; a colour seen nowhere unchanged is interpolated; equal clipped values in A and B can hide
+    a change. Measured in M1 on the FP16 test window: all unclipped pixels exact; the 5,888 of
+    24,576 pixels that differed were all clipped channels kept from A; the ordinary SDR window
+    changed by 0 levels.
+  - **What this costs:** a capture finished before the frame arrives waits for it until 300 ms
+    after the confirm (after the original is durable, for a quiet key), then uses A. Measured in
+    M1 with confirms 150 and 300 ms after the overlay showed: the rebuilt picture 3 times of 3;
+    at 450 ms, once of 3 (the two misses had slow disk writes). Holding a GPU device ready so that
+    the picture is the exact GPU frame at the key is [open question 23](#open-questions).
+  - **Display asleep.** Duplication gives no frames while the display sleeps, so the GPU step is
+    not started when the time since the last input has passed the power plan's display-off time;
+    the picture is then the GDI copy and the record says so. This is an estimate of the display's
+    state, so it also skips a display another program keeps awake (in one M1 run all twenty
+    shots used the GDI copy this way).
 - **Wide gamut and "auto colour management"** displays: the same rule, with the display's colour
   space taken from the system. Auto colour management was off on the owner's display, so S2 did
   not measure this; nor Night light, nor other SDR white levels.
@@ -583,7 +710,10 @@ picture can be had as well.
   GDI copy, shown back in a window, is mapped by the compositor to exactly what the live screen
   showed: bit-equal in a float capture of a 256 x 144 SDR card on the HDR display. HDR content
   on screen (above SDR white) cannot be held by an 8-bit copy, so the frozen picture is expected
-  to show it at SDR white (not tested); no human has yet compared the two by eye. See [The overlay](#the-overlay).
+  to show it at SDR white (not tested); and windows that present in HDR are wrong in the GDI
+  copy (above), so they are expected to look too bright on the frozen picture until the rebuild
+  repaints it. No human has yet compared the two by eye, nor judged whether the repaint can be
+  seen. See [The overlay](#the-overlay).
 
 ## Windows of the application
 
@@ -647,7 +777,7 @@ about 2.5 MiB private with the icon registered, and 0 ms of processor time over 
 | Role | Lives | Does |
 |---|---|---|
 | `mdcap.exe` (resident) | From sign-in to quit | Tray icon and native menu, hotkeys, notifications, starting the roles below; the standby child |
-| `mdcap-app shot` | For one capture, then exits | The screen copy, the overlay, annotating in place, copy and save, the HDR check |
+| `mdcap-app shot` | For one capture, then exits | The screen copy, the overlay, annotating in place, copy and save, the GPU step and the rebuild |
 | `mdcap-app ui` | Only while the main window is open | The main window: library, editor, trim, settings |
 | `mdcap-app record` | For one recording | Capture session, encoder, sound, muxer. Separate so that the interface dying cannot end a recording, and a driver fault in the encoder cannot take the resident program with it |
 | `mdcap-app codec` | On demand, exits when idle | WebP, AVIF and JPEG XL encoders, animated WebP, later a recognition model. The only place third-party encoder code runs |
@@ -714,27 +844,34 @@ Three system interfaces, each used for what it is best at:
 
 | | GDI screen copy (`BitBlt`) | DXGI desktop duplication | Windows.Graphics.Capture |
 |---|---|---|---|
-| Used for | The frozen picture on the hotkey | The HDR original, taken behind the overlay | Recording; live mode; "window alone"; following a window |
-| Why | Needs no GPU device, so it is fast from a cold process: pixels held 29 ms, visible 54 ms after the key (medians of ten, all ten under 60 ms, measured on a busy PC) | Gives the whole composed desktop in floating point, and the pointer separately | Per-window capture, excludes our own windows, steady frame delivery |
-| HDR | 8 bits; exact for SDR content on the HDR display (98,304 of 98,304 channels, measured) | Floating-point output | Floating-point output |
+| Used for | The frozen picture on the hotkey, kept as `original.png`; the second copy the rebuild compares it with | The rebuilt picture and the HDR original, taken behind the overlay once the original is durable | Recording; live mode; "window alone"; following a window |
+| Why | Needs no GPU device, so it is fast from a cold process: pixels held 31.5 ms, visible 55 ms after the key (medians of twenty, measured in M1; S1: 29 and 54) | Gives the whole composed desktop in floating point, and the pointer separately | Per-window capture, excludes our own windows, steady frame delivery |
+| HDR | 8 bits; exact for SDR content on the HDR display (98,304 of 98,304 channels, measured); windows that present in HDR come out multiplied by SDR white / 80 nits and clipped | Floating-point output | Floating-point output |
 
 Decision of 2026-12-04, from S1, which the owner can overturn: **the frozen picture is a GDI
 copy**. Draft 2 planned duplication on the key. S1 measured creating the Direct3D 11 device alone
 at 120 to 170 ms (one outlier at 309 ms), so a device made on the key cannot meet the 60 ms
 target; keeping one ready met it but held 54 to 154 MiB while idle (measured), against the idle
-requirement. The cost of GDI: the frozen picture is SDR, the HDR original comes later and only
-when the screen did not change (see [Colour and HDR](#colour-and-hdr)), and live mode waits for
-the device.
+requirement. The cost of GDI: the frozen picture is SDR and wrong on windows that present in HDR
+until the rebuild repaints it, the faithful picture and the HDR original come later and are
+rebuilt rather than taken at the key (see [Colour and HDR](#colour-and-hdr)), and live mode waits
+for the device. Keeping a device ready was measured again in M1 ([open question 23](#open-questions)).
 
-The GPU device and the duplication are created by the `shot` child behind the overlay (ready
-about 250 to 270 ms after the key, measured) and go when the child exits, so an idle mdcap holds
-no device and no capture session and costs the compositor nothing (see
-[Idle in the tray](#idle-in-the-tray)). If the device or duplication fails (a display driver
-without it, a remote session, the secure desktop: S1 saw access denied there), the capture is
-SDR only and its record says why.
+The GPU device and the duplication are created by the `shot` child behind the overlay, only after
+the original is durable (frame there 345 ms median after the key, measured in M1), and go when the
+child exits, so an idle mdcap holds no device and no capture session and costs the compositor
+nothing (see [Idle in the tray](#idle-in-the-tray)). If the device or duplication fails (a display
+driver without it, a remote session, the secure desktop: S1 saw access denied there), or the
+display seems asleep, the picture is the GDI copy from the key and its record says why.
 
 Windows.Graphics.Capture worked in the owner's session in S4 (203 AV1 frames in a three-second
-recording); in the spike's sandbox it failed, which was a limit of the sandbox.
+recording); in the spike's sandbox it failed, which was a limit of the sandbox. For live mode the
+`shot` child asks Windows for capture without the yellow border before it starts a session; when
+that is unavailable or refused, live mode is not offered and the overlay stays frozen. Microsoft
+documents the request as needing the `graphicsCaptureWithoutBorder` capability in a package
+manifest, which the standalone `mdcap-app.exe` does not declare; the code treats "not declared"
+as a refusal, so live mode is expected to be unavailable until mdcap is packaged (or the border
+is accepted); neither a live capture on this PC nor its border has been checked.
 
 Things no capture can see, said in the notice when they are met: the secure desktop (the UAC
 prompt, the lock screen), and windows that ask not to be captured (some password managers,
@@ -763,6 +900,20 @@ first frame with GDI (decision of 2026-12-04, which the owner can overturn).
   presented as layered windows with per-pixel alpha instead of through softbuffer. Fonts and the
   painter are loaded in the `shot` child, after the first frame. Annotations are painted onto a
   copy of the selection's pixels and that copy replaces the picture under the selection.
+- **Repainted from the rebuild.** When the rebuilt picture (see [Colour and HDR](#colour-and-hdr))
+  is ready while the overlay is still up, each display's under-window is given its rebuilt
+  picture in place, together, with one compositor flush (4.8 to 5.6 ms on a small test window,
+  measured in M1). The rebuild for this has its own 150 ms; if it fails or the upload fails, the
+  GDI copies stay. A quiet key shows no overlay and has nothing to repaint.
+- **Hover is lost (known limitation).** The overlay's picture window takes the mouse, so showing
+  it makes the application underneath lose its hover: Windows sends it `WM_MOUSELEAVE`, and the
+  hover comes back when the overlay closes, without the mouse moving. Measured in M1 with a
+  native test window under a still pointer: the leave arrived 10 ms after the cover went up;
+  after it closed, `WM_MOUSEMOVE` came 6 ms later and a new `WM_MOUSEHOVER` 83 ms later. A layered
+  click-through cover kept the hit underneath and sent no leave. The picture is not affected: it
+  is taken before the overlay shows, and the tiles where the hover went away count as changed
+  and keep the pixels from the key. The product is unchanged for now ([open question
+  22](#open-questions)).
 - **The GPU composition path of draft 2** (the capture as a texture, dimming in a shader,
   controls as small textures) becomes an optional later step, for the overlay's later frames once
   the device is up, if the layered windows prove too slow or too plain. It is not the base, and
@@ -813,7 +964,7 @@ mdcap exits.
 |---|---|
 | Resident (`mdcap.exe`, its only thread) | The message loop: hotkeys, tray, notifications, starting and waking children. Never blocks |
 | Interface (each `mdcap-app` role) | The window loop and drawing; in `shot`, the GDI copy on the key, before any window. Never blocks: no file, no clipboard wait, no call into another program |
-| Capture (`shot`, `record`) | The GPU device, duplication and Windows.Graphics.Capture, created behind the overlay; the HDR check |
+| Capture (`shot`, `record`) | The GPU device, duplication and Windows.Graphics.Capture, created behind the overlay; in `shot`, one GPU step per display after the original is durable, and the rebuild with its 150 ms limit |
 | Library | The journal and files; one writer, so order is certain |
 | Workers | The toolkit's `pool`: PNG encoding, thumbnails, recognition, UI Automation queries, helper requests |
 
@@ -884,23 +1035,29 @@ for it:
   used goes back to the system. S1 measured that freeing it inside a living process does not:
   56 to 67 MiB stayed committed after any capture.
 - The GPU device is the one real trade: keeping one ready made the overlay visible in 10 to 20 ms
-  (medians, measured) but held 54 to 154 MiB all day. **The design does not keep one**; the GDI
-  copy meets the 60 ms target without it (see [Capture](#capture)).
+  (medians, measured in S1) but held 54 to 154 MiB all day. Measured again in M1 with a standby
+  child holding a device and duplication: 15.5 ms median to visible and the exact GPU frame, for
+  about 56 MiB private (resident and standby together) and processor time while idle. **The
+  design does not keep one**; the GDI copy meets the 60 ms target without it (see
+  [Capture](#capture)). This is the owner's to decide ([open question 23](#open-questions)).
 
 Both are measured, not assumed: a test starts mdcap, leaves it idle for ten minutes and fails if
 the resident or the standby child used any processor time or grew.
 
 ## Budgets
 
-Targets, with what the spikes measured on the owner's PC beside them. Spike numbers are from
-spike programs on a PC in normal use with other spikes sharing the GPU, not from mdcap itself;
-each is to be measured again on the real programs, and checked in CI where a GPU is not needed.
+Targets, with what was measured on the owner's PC beside them. Spike numbers are from spike
+programs on a PC in normal use with other spikes sharing the GPU, not from mdcap itself; M1
+numbers are from the real `shot` child with a ready standby child, twenty shots, scripted (no key
+pressed by a person). Each is to be measured again as the programs grow, and checked in CI where a
+GPU is not needed.
 
-| What | Target | Measured in the spikes |
+| What | Target | Measured |
 |---|---|---|
-| Hotkey to pixels held | 30 ms | 29 ms median, 32 ms max, ready standby child (S1) |
-| Hotkey to overlay visible | 60 ms (Snipping Tool: several hundred) | 54 ms median, all ten under 60 ms, ready standby child; 66 ms median when no child is ready (S1) |
-| Hotkey to HDR original checked | none set | not measured: the float frame did not arrive in S1 |
+| Hotkey to pixels held | 30 ms | 34 to 36 ms median with the overlay features, interleaved against the committed version (earlier M1 run: 31.5 ms, 23 to 40); the GDI copy alone is about 19 ms at best. S1: 29 ms median, 32 ms max |
+| Hotkey to overlay visible | 60 ms (Snipping Tool: several hundred) | 59 to 61 ms median with the overlay features (earlier M1 run: 55 ms median, 68 ms max); 46 ms median with the overlay windows created in advance (open question 23). S1: 54 ms median, all ten under 60 ms; 66 ms median when no child is ready |
+| Hotkey to original durable | none set | 110.5 ms median, 100 to 160 (M1) |
+| Hotkey to GPU frame available | none set (a confirmed capture waits for it until 300 ms after the confirm) | 345.5 ms median, 319 to 424 (M1, another run of twenty with the GPU step on: there pixels 24.5, visible 54 and durable 106.5 ms median) |
 | Selection released to clipboard filled | 100 ms for a 3440 x 1440 PNG | not measured |
 | Idle: processor | zero processor time over ten idle minutes | 0 ms over 60 s, resident and standby child (S1); ten minutes not measured |
 | Idle: memory | under 10 MB private memory; no GPU device, no window bitmap, no fonts held | about 2.5 MiB resident with icon, about 1.5 MiB standby child (S1) |
@@ -913,7 +1070,8 @@ each is to be measured again on the real programs, and checked in CI where a GPU
 | Failure | What mdcap does |
 |---|---|
 | A hotkey is held by another program | Says which key at start-up and on the tray; offers another key; checks again after sleep, unlock and an Explorer restart |
-| The GPU device or duplication fails, or the screen changed before the float frame | The capture is the GDI copy, SDR only; the record says why |
+| The GPU device or duplication fails, no frame arrives by the deadline, the display seems asleep, or the rebuild runs past 150 ms or fails | The picture is the GDI copy from the key, SDR only; the record says why |
+| The GPU step crashes inside the driver (native code, not a Rust panic) | The `shot` child ends, and the overlay with it; the original is already durable and stays. A separate GPU helper would contain it ([open question 23](#open-questions)) |
 | No standby child is ready when the key is pressed | A child is started at once (66 ms median to visible, measured) |
 | The AV1 or HEVC Video Extensions are missing | Recording in that codec still works; the trim editor says that playback needs the extension and offers H.264 for exports |
 | The `shot` child crashes | The resident starts the next standby child; whatever the child had written to the library stays |
@@ -939,17 +1097,17 @@ All five were run on 2026-12-04; their reports are `spikes\s1-overlay\REPORT.md`
 | S2 | Is the HDR path exact? | On the owner's HDR display: an SDR test card captured and converted comes back identical byte for byte; an HDR test picture round-trips through JPEG XR; the frozen overlay cannot be told from the live screen | **Passed in part.** Card byte for byte; JPEG XR bit exact apart from the sign of zero. The overlay against the live screen was measured bit-equal for the GDI picture in S1, not judged by eye. Left: auto colour management, Night light, other SDR white levels, real HDR content on screen; looking at the saved pictures against the screen |
 | S3 | Can `Win+Shift+S` and `Win+Shift+R` be taken reliably? | One of the three routes works after sign-in, sleep, unlock and an Explorer restart, with the side effects known | **Passed in part.** Route (a) freed all four keys in the owner's test (open question 1). Left for the owner by hand: sleep, lock, Explorer restart and sign-in with `watch` running; a real Print Screen press; whether `open-search` opens Start search; undoing the takeover |
 | S4 | Does the hardware AV1 encoder hold 3440 x 1440 at 143 frames a second through Media Foundation, and does the fragmented file survive the process being killed? | Ten minutes with no dropped frame; the file of a killed recording plays to its last second | **Passed in part.** One minute: AV1 and H.264 no drops, HEVC 360 dropped (none in a 15-second repeat). Killed files played to 6.000 s on all three codecs. Left for the owner: the three ten-minute runs; the hand-written muxer's matrix against the real encoder and players (running) |
-| S5 | Does per-process loopback record one application's sound only, in step with the picture? | A clip of a browser tab playing a click track: no other program's sound, and sound and picture within 20 ms | **Passed in part.** Two test tones: other tone 76 dB down, click offsets within 20 ms. The system-mix capture had a discontinuity in every run. Left for the owner by hand: a browser tab with a visible click track and another program making sound, checked for isolation and picture alignment |
+| S5 | Does per-process loopback record one application's sound only, in step with the picture? | A clip of a browser tab playing a click track: no other program's sound, and sound and picture within 20 ms | **Passed in part.** Two test tones: other tone 76 dB down, click offsets within 20 ms. The system-mix capture's discontinuity was traced to timestamp jitter and fixed by placing sound by device frames (no interior gaps or overlaps afterwards; +0.016 ppm over five minutes). Left for the owner by hand: a browser tab with a visible click track and another program making sound, checked for isolation and picture alignment |
 
 ## Milestones
 
 | | Contains | Usable for |
 |---|---|---|
 | M0 | The five spikes. **Done** apart from the hand checks listed in the Status column under [Spikes](#spikes-what-must-be-proved-first) | Deciding what stays in the design |
-| M1 | First, as its first proof: the HDR-original check behind the overlay (a float frame arrives on a still desktop, the overlay stays out of it, and what it costs). Then: the lean resident `mdcap.exe` with the standby `shot` child, tray with the native menu, hotkeys, the GDI-first frozen overlay, rectangle, window and full screen, copy and save, the library's journal, pictures on the clipboard, the notice pill | Daily screenshots instead of Snipping Tool |
+| M1 | First, as its first proof: the HDR-original check behind the overlay (a float frame arrives on a still desktop, the overlay stays out of it, and what it costs). Then: the lean resident `mdcap.exe` with the standby `shot` child, tray with the native menu, hotkeys, the GDI-first frozen overlay, rectangle, window and full screen, copy and save, the library's journal, pictures on the clipboard, the notice pill. Built in M1 ahead of plan: the folder copy, the loupe, rounded window corners, `Shift+Esc`, last region, the quiet thumbnail and live mode | Daily screenshots instead of Snipping Tool |
 | M2 | Annotation on the overlay (baseline tools), the main window with strip and editor, re-editing, the folder copy, drag out, copy as file, path and link | Bug reports with arrows |
 | M3 | Recording: region, window, screen; AV1, HEVC and H.264; sound; the bar; the crash-safe file; trim and export to MP4 | Bug clips |
-| M4 | Elements, freeform, last region and presets, delay, pins, the pointer layer, live mode; redaction, steps, callouts, spotlight, magnifier, measure | The full overlay |
+| M4 | Elements, freeform, presets, delay, pins, the pointer layer; redaction, steps, callouts, spotlight, magnifier, measure | The full overlay |
 | M5 | The helper: WebP, AVIF, JPEG XL, animated WebP. Text recognition, QR, sensitive text. HDR originals and HDR export. Scrolling capture | Everything decided so far |
 | M6 | Settings complete, grid and search, updater, installer, accessibility, pieces offered to the toolkit | A release |
 
@@ -1031,3 +1189,24 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
     appears at once, costs 352 KiB private (measured in S1), but does not match the mockup's
     look. (b) The toolkit's menu shown by the `ui` child: matches the mockup, but needs a process
     start and appears later (not measured). Assumed: (a) for M1.
+22. **Hover under the overlay.** Showing the overlay makes the application underneath lose its
+    hover (`WM_MOUSELEAVE`); it comes back when the overlay closes, without the mouse moving (see
+    [The overlay](#the-overlay)). The captured picture keeps the hover. (a) Leave it so. (b) A
+    layered, click-through overlay, which in M1 kept the hit underneath and sent no leave; the
+    overlay would then need its mouse input another way, which is not designed. Assumed: (a), the
+    product unchanged for now.
+23. **A warm standby, and a GPU helper.** Measured in M1. Now: a standby child with no GPU, about
+    4 MiB private with the resident, 0 ms of processor time over five idle minutes, about 55 to
+    61 ms to visible, and the rebuilt picture. A lighter warm option: the standby child creates
+    the overlay's picture and dimming windows in advance, hidden, and only fills them on the key:
+    46 ms median to visible (42 to 58) against 61.5 ms in the same interleaved run, but about
+    56 MiB private for the standby child instead of about 1.4 MiB. It costs the same block of
+    graphics memory as holding a device, the one S1 found committed by the first window of a
+    process with DXGI loaded (see [Programs](#programs)), and buys less. Warm: a standby child holding a device and duplication,
+    about 56 MiB private with the resident, 15.6 ms of processor time in the first idle minute
+    (172 ms over five minutes), 15.5 ms median to visible, and the exact GPU frame at the key.
+    The compositor's own load was higher during the warm runs, but the runs do not show that the
+    duplication caused it, and a held duplication must be opened again after a display mode
+    change (not tested). Separately: the GPU step runs inside the `shot` child, so a native crash
+    in it ends the overlay (the original survives); a separate GPU helper process would contain
+    it, estimated at 20 to 35 ms more and 1 to 2 MiB (not built). Assumed: neither, as now.

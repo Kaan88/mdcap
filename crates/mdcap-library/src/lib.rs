@@ -2,11 +2,12 @@
 //! Deliberately not here: retention policy, capture timing, and the clipboard.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use mdcap_model::{
@@ -18,6 +19,10 @@ use mdcap_model::{
 use mdshared_text::image::{self, Image};
 
 const TEMPLATE: &str = "{yyyy}-{MM}-{dd} {HH}.{mm}.{ss} {program}";
+const CAPTURE_CLEANUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const COMPRESSED_ORIGINAL_TAG: &[u8] = b"mdcap-compression\0deflate";
+const COMPRESSED_ORIGINAL_CHUNK: &[u8] =
+    b"\0\0\0\x19tEXtmdcap-compression\0deflate\xf8\x56\xbe\xee";
 
 /// Immutable metadata recorded from the capture. Rectangles are in desktop device pixels.
 pub struct Shot<'a> {
@@ -28,7 +33,7 @@ pub struct Shot<'a> {
     /// Virtual desktop bounds.
     pub bounds: Rect,
     /// The cursor tip in desktop coordinates.
-    pub pointer: (i32, i32),
+    pub pointer: Option<(i32, i32)>,
     /// Additional plain-text lines describing display geometry and scale.
     pub displays: &'a str,
     /// Areas covered by a display, excluding gaps in the virtual desktop.
@@ -43,6 +48,8 @@ pub struct Stored {
     pub id: CaptureId,
     /// Directory holding the original and metadata.
     pub directory: PathBuf,
+    /// Commit phase durations in microseconds: reservation, PNG encoding, files, and journal.
+    pub commit_us: [u128; 4],
 }
 
 /// Builds a straight RGBA crop, with transparent pixels between displays.
@@ -137,17 +144,646 @@ pub fn default_root() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))
 }
 
+/// Reads back the last finished screenshot region for the current display layout.
+pub fn last_region(
+    root: &Path,
+    displays: &[mdcap_model::overlay::RegionDisplay],
+) -> io::Result<Option<mdcap_model::overlay::RepeatRegion>> {
+    let bytes = match fs::read(root.join("journal.txt")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(mdcap_model::overlay::last_region(
+        &journal::replay(&String::from_utf8_lossy(&bytes)),
+        displays,
+    ))
+}
+
+/// Journals an explicit discard before removing files owned by a fresh shot.
+pub fn discard(root: &Path, stored: &Stored) -> io::Result<()> {
+    let relative = stored
+        .directory
+        .strip_prefix(root)
+        .map_err(io::Error::other)?;
+    let relative = relative
+        .to_str()
+        .filter(|path| reserved_path(path, stored.id).is_some())
+        .ok_or_else(|| io::Error::other("Invalid discard path"))?;
+    let tmp = root.join("tmp");
+    let marker = tmp.join(format!("{}.discard", stored.id));
+    {
+        let _lock = lock(root)?;
+        replace_small(&marker, relative.as_bytes())?;
+        sync_dir(&tmp)?;
+        let (mut file, prior) = journal_tail(root)?;
+        append(
+            &mut file,
+            &prior,
+            [Record::Deleted {
+                id: stored.id,
+                extra: vec![],
+            }],
+        )?;
+    }
+    remove_discarded(root, &stored.directory)?;
+    remove(&marker)
+}
+
+fn remove_discarded(root: &Path, directory: &Path) -> io::Result<()> {
+    if !safe_capture_directory(root, directory)? {
+        return Ok(());
+    }
+    for name in [
+        "original.png",
+        "pointer.png",
+        "meta.txt",
+        "exact.png",
+        "original.jxr",
+    ] {
+        remove(&directory.join(name))?;
+    }
+    remove_temps(directory, Duration::ZERO)?;
+    match fs::remove_dir(directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Publishes the original and metadata, then appends and flushes the journal creation record.
 pub fn store(root: &Path, shot: &Shot<'_>, pixels: &[u32]) -> io::Result<Stored> {
-    store_with(root, shot, pixels, |_| Ok(()))
+    store_with(root, shot, pixels, false, |_| Ok(()))
+}
+
+/// Commits a valid sRGB PNG with no DEFLATE compression on the critical path.
+pub fn store_fast(root: &Path, shot: &Shot<'_>, pixels: &[u32]) -> io::Result<Stored> {
+    store_with(root, shot, pixels, true, |_| Ok(()))
+}
+
+fn fast_png(picture: &Image) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(picture.rgba.len() + 65536);
+    let mut encoder = png::Encoder::new(&mut bytes, picture.width, picture.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_compression(png::Compression::NoCompression);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut writer = encoder.write_header().map_err(io::Error::other)?;
+    writer
+        .write_image_data(&picture.rgba)
+        .map_err(io::Error::other)?;
+    writer.finish().map_err(io::Error::other)?;
+    Ok(bytes)
+}
+
+/// Replaces the already durable PNG atomically with the compressed edition.
+pub fn compress_original(stored: &Stored, image: &Image) -> io::Result<()> {
+    let path = stored.directory.join("original.png");
+    let durable = fs::read(&path)?;
+    let before = decode_original(&durable)?;
+    replace_compressed_original(&stored.directory, &durable, &before, image, None)
+}
+
+fn decode_original(bytes: &[u8]) -> io::Result<Image> {
+    image::decode(bytes, image::Limits::DEFAULT).map_err(io::Error::other)
+}
+
+fn compress_recovered_original(
+    directory: &Path,
+    durable: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Adopted compression budget expired",
+        ));
+    }
+    let before = decode_original(durable)?;
+    replace_compressed_original(directory, durable, &before, &before, Some(deadline))
+}
+
+fn replace_compressed_original(
+    directory: &Path,
+    durable: &[u8],
+    before: &Image,
+    image: &Image,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let within_budget = || {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Adopted compression budget expired",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    within_budget()?;
+    let mut candidate = png(image)?;
+    if deadline.is_some() {
+        candidate.splice(33..33, COMPRESSED_ORIGINAL_CHUNK.iter().copied());
+    }
+    within_budget()?;
+    let after = decode_original(&candidate)?;
+    if *before != after {
+        return Err(io::Error::other(
+            "Compressed original pixels differ from the durable original",
+        ));
+    }
+    within_budget()?;
+    if candidate != durable {
+        write_through(
+            directory,
+            &directory.join("original.png"),
+            &candidate,
+            true,
+            false,
+        )?;
+        sync_dir(directory)?;
+    }
+    Ok(())
+}
+
+fn compression_request(root: &Path, directory: &Path, id: CaptureId) -> io::Result<()> {
+    let tmp = root.join("tmp");
+    let request = tmp.join(format!("{id}.compress"));
+    let directory = directory.strip_prefix(root).map_err(io::Error::other)?;
+    let relative = directory.to_string_lossy();
+    if reserved_path(&relative, id).is_none() {
+        return Err(io::Error::other("Invalid adopted capture path"));
+    }
+    let check = |path: &Path| {
+        if fs::read_to_string(path)?.lines().next() == Some(relative.as_ref()) {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "compression request names a different directory",
+            ))
+        }
+    };
+    match check(&request) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
+    }
+    match write_new(&request, relative.as_bytes()) {
+        Ok(()) => sync_dir(&tmp),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => check(&request),
+        Err(error) => Err(error),
+    }
+}
+
+fn compression_estimate(width: u32, height: u32, file_bytes: u64) -> Duration {
+    // Allow 200 ms for setup and I/O, plus 100 ms per megapixel for encoding and verification.
+    let pixels = (u64::from(width) * u64::from(height)).max(file_bytes.div_ceil(4));
+    Duration::from_millis(200 + pixels.div_ceil(10_000))
+}
+
+const MAX_COMPRESSION_ATTEMPTS: u8 = 2;
+
+struct CompressionRequest {
+    relative: String,
+    attempts: u8,
+    measured: Duration,
+    in_progress: Option<Duration>,
+    end: u64,
+    separator: bool,
+}
+
+impl CompressionRequest {
+    fn read(file: &mut File) -> io::Result<Self> {
+        const MAX_REQUEST_BYTES: u64 = 4096;
+        let mut text = String::new();
+        file.take(MAX_REQUEST_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_REQUEST_BYTES {
+            return Err(io::Error::other("Compression request is too large"));
+        }
+        // An older request is just the path. An interrupted statistics append can
+        // leave an incomplete final line after the path and prior complete records.
+        let end = text.rfind('\n').map_or(text.len(), |at| at + 1);
+        let mut lines = text[..end].lines();
+        let relative = lines.next().unwrap_or_default().to_owned();
+        let mut status = Self {
+            relative,
+            attempts: 0,
+            measured: Duration::ZERO,
+            in_progress: None,
+            end: end as u64,
+            separator: !text[..end].ends_with('\n'),
+        };
+        for line in lines {
+            let (kind, millis) = line
+                .split_once('\t')
+                .and_then(|(kind, millis)| Some((kind, millis.parse::<u64>().ok()?)))
+                .ok_or_else(|| io::Error::other("Invalid compression attempt record"))?;
+            let duration = Duration::from_millis(millis);
+            match kind {
+                "attempt" if status.attempts < MAX_COMPRESSION_ATTEMPTS => {
+                    if let Some(limit) = status.in_progress.replace(duration) {
+                        status.measured = status.measured.max(limit);
+                    }
+                    status.attempts += 1;
+                }
+                "elapsed" if status.in_progress.take().is_some() => {
+                    status.measured = status.measured.max(duration);
+                }
+                _ => return Err(io::Error::other("Unexpected compression attempt record")),
+            }
+        }
+        Ok(status)
+    }
+
+    fn estimate(&self, baseline: Duration) -> Duration {
+        let observed = self.measured.max(self.in_progress.unwrap_or_default());
+        if observed.is_zero() {
+            baseline
+        } else {
+            baseline.max(observed.saturating_add(Duration::from_millis(50)))
+        }
+    }
+
+    fn record(&mut self, file: &mut File, kind: &str, duration: Duration) -> io::Result<()> {
+        // Keep the locked request file in place while committing the attempt.
+        file.set_len(self.end)?;
+        file.seek(SeekFrom::Start(self.end))?;
+        let separator = if self.separator { "\n" } else { "" };
+        let line = format!("{separator}{kind}\t{}\n", duration.as_millis());
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+        self.end += line.len() as u64;
+        self.separator = false;
+        Ok(())
+    }
+}
+
+fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut rest = bytes.get(8..).unwrap_or_default();
+    std::iter::from_fn(move || {
+        let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let (chunk, next) = rest.split_at_checked(len.checked_add(12)?)?;
+        rest = next;
+        Some((&chunk[4..8], &chunk[8..8 + len]))
+    })
+}
+
+fn original_needs_compression(bytes: &[u8]) -> io::Result<bool> {
+    if png_chunks(bytes).any(|(kind, data)| kind == b"tEXt" && data == COMPRESSED_ORIGINAL_TAG) {
+        return Ok(false);
+    }
+    // An uncompressed PNG uses only stored DEFLATE blocks. IDAT boundaries can split a block.
+    let mut zlib = png_chunks(bytes)
+        .filter(|(kind, _)| *kind == b"IDAT")
+        .flat_map(|(_, data)| data.iter().copied())
+        .skip(2);
+    let invalid = || io::Error::other("Invalid PNG compression stream");
+    loop {
+        let header = zlib.next().ok_or_else(invalid)?;
+        match (header >> 1) & 3 {
+            1 | 2 => return Ok(false),
+            3 => return Err(invalid()),
+            _ => {}
+        }
+        let mut lengths = [0; 4];
+        for byte in &mut lengths {
+            *byte = zlib.next().ok_or_else(invalid)?;
+        }
+        let len = u16::from_le_bytes([lengths[0], lengths[1]]);
+        if len != !u16::from_le_bytes([lengths[2], lengths[3]])
+            || (len != 0 && zlib.nth(usize::from(len) - 1).is_none())
+        {
+            return Err(invalid());
+        }
+        if header & 1 != 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Compresses at most one adopted original whose estimated work fits before the deadline.
+pub fn compress_one_adopted(root: &Path, deadline: Instant) -> io::Result<()> {
+    compress_one_adopted_with(root, deadline, compress_recovered_original)
+}
+
+enum CompressionWork {
+    Clear,
+    Defer,
+    Exhausted,
+    Encode {
+        directory: PathBuf,
+        durable: Vec<u8>,
+        estimate: Duration,
+    },
+}
+
+fn prepare_compression(
+    root: &Path,
+    capture: &journal::Capture,
+    status: &CompressionRequest,
+    deadline: Instant,
+) -> io::Result<CompressionWork> {
+    let directory = root.join(
+        reserved_path(&status.relative, capture.id)
+            .ok_or_else(|| io::Error::other("Invalid adopted compression request"))?,
+    );
+    if !safe_capture_directory(root, &directory)? {
+        return Ok(CompressionWork::Clear);
+    }
+    let Some(mut original) = open_original(&directory)? else {
+        return Ok(CompressionWork::Clear);
+    };
+    let mut header = [0; 24];
+    original.read_exact(&mut header)?;
+    let width = u32::from_be_bytes(header[16..20].try_into().expect("PNG width"));
+    let height = u32::from_be_bytes(header[20..24].try_into().expect("PNG height"));
+    if &header[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"
+        || (width, height) != (capture.width, capture.height)
+    {
+        return Err(io::Error::other(
+            "Adopted PNG header differs from the journal",
+        ));
+    }
+    if status.attempts >= MAX_COMPRESSION_ATTEMPTS {
+        // The atomic publish can succeed just before the child loses its exit budget.
+        original.seek(SeekFrom::Start(33))?;
+        let mut marker = [0; COMPRESSED_ORIGINAL_CHUNK.len()];
+        return match original.read_exact(&mut marker) {
+            Ok(()) if marker == COMPRESSED_ORIGINAL_CHUNK => Ok(CompressionWork::Clear),
+            Ok(()) => Ok(CompressionWork::Exhausted),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                Ok(CompressionWork::Exhausted)
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let estimate = status.estimate(compression_estimate(
+        width,
+        height,
+        original.metadata()?.len(),
+    ));
+    if !image::Limits::DEFAULT.allows(width, height)
+        || deadline.saturating_duration_since(Instant::now()) < estimate
+    {
+        return Ok(CompressionWork::Defer);
+    }
+    original.seek(SeekFrom::Start(0))?;
+    let mut durable = Vec::new();
+    original.read_to_end(&mut durable)?;
+    if !original_needs_compression(&durable)? {
+        return Ok(CompressionWork::Clear);
+    }
+    Ok(CompressionWork::Encode {
+        directory,
+        durable,
+        estimate,
+    })
+}
+
+fn discard_compression_request(path: &Path, reason: impl std::fmt::Display) {
+    eprintln!(
+        "Discarding adopted compression request {}: {reason}",
+        path.display()
+    );
+    if let Err(error) = remove(path) {
+        log_cleanup_error(path, &error);
+    }
+}
+
+fn compress_one_adopted_with(
+    root: &Path,
+    deadline: Instant,
+    compress: impl FnOnce(&Path, &[u8], Instant) -> io::Result<()>,
+) -> io::Result<()> {
+    let tmp = root.join("tmp");
+    let entries = match fs::read_dir(&tmp) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut requests = Vec::new();
+    for entry in entries {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("compress")
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let Some(id) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(CaptureId::parse)
+        else {
+            continue;
+        };
+        match tmp.join(format!("{id}.pending")).try_exists() {
+            Ok(false) => requests.push((id, path)),
+            Ok(true) => {}
+            Err(error) => log_cleanup_error(&path, &error),
+        }
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    requests.sort_unstable();
+    // Pending recovery queues work before releasing its reservation. Quarantine
+    // adoption queues under the journal lock, so this snapshot sees its full commit.
+    let bytes = {
+        let _lock = lock(root)?;
+        journal(root)?.1
+    };
+    let state = journal::replay(&String::from_utf8_lossy(&bytes));
+    if state.newer_than_known {
+        return Err(io::Error::other(
+            "The capture journal belongs to a newer mdcap",
+        ));
+    }
+    for (id, path) in requests {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut request = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(request) => request,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                discard_compression_request(&path, error);
+                continue;
+            }
+        };
+        match request.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(error) => {
+                drop(request);
+                discard_compression_request(&path, error);
+                continue;
+            }
+        }
+        let Some(capture) = state.get(id) else {
+            let _lock = lock(root)?;
+            // A concurrent recovery may have completed after the snapshot.
+            // Its append or its still-live reservation takes precedence.
+            if fs::metadata(root.join("journal.txt"))?.len() != bytes.len() as u64
+                || tmp.join(format!("{id}.pending")).try_exists()?
+            {
+                continue;
+            }
+            drop(request);
+            discard_compression_request(&path, "capture is absent from the journal");
+            continue;
+        };
+        let ready = CompressionRequest::read(&mut request).and_then(|status| {
+            prepare_compression(root, capture, &status, deadline).map(|work| (status, work))
+        });
+        let (mut status, work) = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                drop(request);
+                discard_compression_request(&path, error);
+                continue;
+            }
+        };
+        let (directory, durable, estimate) = match work {
+            CompressionWork::Clear => {
+                drop(request);
+                if let Err(error) = remove(&path) {
+                    log_cleanup_error(&path, &error);
+                }
+                continue;
+            }
+            CompressionWork::Defer => continue,
+            CompressionWork::Exhausted => {
+                drop(request);
+                discard_compression_request(
+                    &path,
+                    "two attempts exceeded the deadline; kept the original",
+                );
+                continue;
+            }
+            CompressionWork::Encode {
+                directory,
+                durable,
+                estimate,
+            } => (directory, durable, estimate),
+        };
+        let started = Instant::now();
+        let remaining = deadline.saturating_duration_since(started);
+        if remaining < estimate {
+            continue;
+        }
+        // Give the first attempt room to report its actual time before the child exits.
+        let budget = if status.attempts == 0 {
+            (remaining * 3 / 4).max(estimate)
+        } else {
+            remaining
+        };
+        status.record(&mut request, "attempt", budget)?;
+        match compress(&directory, &durable, started + budget) {
+            Ok(()) => {
+                eprintln!("Compressed adopted original {}", directory.display());
+                drop(request);
+                remove(&path)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                if status.attempts + 1 == MAX_COMPRESSION_ATTEMPTS {
+                    drop(request);
+                    discard_compression_request(
+                        &path,
+                        "two attempts exceeded the deadline; kept the original",
+                    );
+                } else {
+                    status.record(&mut request, "elapsed", started.elapsed())?;
+                    eprintln!(
+                        "Adopted compression timed out for {} after {} ms",
+                        directory.display(),
+                        started.elapsed().as_millis()
+                    );
+                }
+            }
+            Err(error) => {
+                drop(request);
+                discard_compression_request(&path, error);
+            }
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// Best-effort details that arrive after the screenshot commit.
+pub fn describe(
+    stored: &Stored,
+    source: &str,
+    title: &str,
+    position: Option<(i32, i32)>,
+    displays: &str,
+    cursor: Option<&Image>,
+) -> io::Result<()> {
+    let path = stored.directory.join("meta.txt");
+    let existing = fs::read_to_string(&path)?;
+    let mut lines: Vec<_> = existing.lines().collect();
+    let origin = provenance(source, title, position);
+    let mut changed = false;
+    for line in origin
+        .lines()
+        .chain(displays.lines())
+        .filter(|line| !line.is_empty())
+    {
+        let Some((key, _)) = line.split_once('=') else {
+            continue;
+        };
+        if key != "display"
+            && let Some(old) = lines.iter_mut().find(|old| {
+                old.split_once('=')
+                    .is_some_and(|(old_key, _)| old_key == key)
+            })
+        {
+            if old.ends_with('=') {
+                *old = line;
+                changed = true;
+            }
+        } else if !lines.contains(&line) {
+            lines.push(line);
+            changed = true;
+        }
+    }
+    if changed {
+        let mut bytes = lines.join("\n");
+        bytes.push('\n');
+        replace_small(&path, bytes.as_bytes())?;
+        sync_dir(&stored.directory)?;
+    }
+    if let Some(cursor) = cursor {
+        replace_small(&stored.directory.join("pointer.png"), &png(cursor)?)?;
+        sync_dir(&stored.directory)?;
+    }
+    Ok(())
+}
+
+fn provenance(source: &str, title: &str, pointer: Option<(i32, i32)>) -> String {
+    let mut data = String::new();
+    use std::fmt::Write as _;
+    if !source.is_empty() {
+        let _ = writeln!(data, "source={}", clean(source));
+    }
+    if !title.is_empty() {
+        let _ = writeln!(data, "title={}", clean(title));
+    }
+    if let Some((x, y)) = pointer {
+        let _ = writeln!(data, "pointer={x},{y}");
+    }
+    data
 }
 
 fn store_with(
     root: &Path,
     shot: &Shot<'_>,
     pixels: &[u32],
+    fast: bool,
     checkpoint: impl Fn(Stage) -> io::Result<()>,
 ) -> io::Result<Stored> {
+    let started = Instant::now();
     fs::create_dir_all(root)?;
     let f = &shot.fields;
     let day = root
@@ -207,16 +843,20 @@ fn store_with(
     checkpoint(Stage::Reserved)?;
     fs::create_dir(&directory)?;
     checkpoint(Stage::Directory)?;
-    let png = png(&picture(pixels, shot.bounds, shot.bounds, shot.coverage)?)?;
+    let reserved = Instant::now();
+    let picture = picture(pixels, shot.bounds, shot.bounds, shot.coverage)?;
+    let png = if fast {
+        fast_png(&picture)?
+    } else {
+        png(&picture)?
+    };
+    let encoded = Instant::now();
     let data = format!(
-        "id={}\ntime_ms={}\nkind=screenshot\nsource={}\ntitle={}\nregion={}\npointer={},{}\nhdr=sdr-gdi\n{}",
+        "id={}\ntime_ms={}\nkind=screenshot\nregion={}\nhdr=sdr-gdi\n{}{}",
         id.to_text(),
         shot.time_ms,
-        clean(&f.app),
-        clean(&f.title),
         rect_text(shot.bounds),
-        shot.pointer.0,
-        shot.pointer.1,
+        provenance(&f.app, &f.title, shot.pointer),
         shot.displays
     );
     write_new(&directory.join("original.png"), &png)?;
@@ -227,14 +867,12 @@ fn store_with(
     checkpoint(Stage::Pointer)?;
     write_new(&directory.join("meta.txt"), data.as_bytes())?;
     checkpoint(Stage::Metadata)?;
-    for path in directory.ancestors().take_while(|p| *p != root) {
-        sync_dir(path)?;
-    }
-    sync_dir(root)?;
+    sync_capture_dirs(root, &directory)?;
     checkpoint(Stage::Flushed)?;
+    let flushed = Instant::now();
     {
         let _lock = lock(root)?;
-        let (mut journal, bytes) = journal(root)?;
+        let (mut journal, bytes) = journal_tail(root)?;
         append(
             &mut journal,
             &bytes,
@@ -250,18 +888,24 @@ fn store_with(
                     taken: "gdi-sdr".into(),
                     extra: vec![],
                 },
-                Record::Used {
-                    id,
-                    used: false,
-                    extra: vec![],
-                },
+                unused(id),
             ],
         )?;
     }
     checkpoint(Stage::Journal)?;
+    let journaled = Instant::now();
     drop(reservation);
     let _ = fs::remove_file(reservation_path);
-    Ok(Stored { id, directory })
+    Ok(Stored {
+        id,
+        directory,
+        commit_us: [
+            (reserved - started).as_micros(),
+            (encoded - reserved).as_micros(),
+            (flushed - encoded).as_micros(),
+            (journaled - flushed).as_micros(),
+        ],
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,67 +927,56 @@ fn replace_small(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_through(parent, path, bytes, true, false)
 }
 
-/// Removes abandoned, unjournaled originals and old files created by this writer.
+/// Adopts readable interrupted captures and removes abandoned files created by this writer.
 pub fn recover(root: &Path, folder: Option<&Path>) -> io::Result<()> {
+    recover_library(root, folder, None)
+}
+
+/// Recovers captures within the caller's post-fade cleanup window.
+pub fn recover_until(root: &Path, folder: Option<&Path>, deadline: Instant) -> io::Result<()> {
+    recover_library(root, folder, Some(deadline))
+}
+
+fn recover_library(
+    root: &Path,
+    folder: Option<&Path>,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
     let tmp = root.join("tmp");
     let entries = match fs::read_dir(&tmp) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
+    let mut pending = Vec::new();
+    let mut discards = Vec::new();
     for entry in entries.into_iter().flatten() {
         let entry = entry?;
-        let path = entry.path();
-        if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "pending") {
-            continue;
-        }
-        let Some(id) = path
-            .file_stem()
-            .and_then(|id| id.to_str())
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.strip_suffix(".discard"))
             .and_then(CaptureId::parse)
-        else {
+            && entry.file_type()?.is_file()
+        {
+            discards.push((entry.path(), id));
+            continue;
+        }
+        let Some(id) = pending_id(&entry.path()) else {
             continue;
         };
-        let journal_lock = lock(root)?;
-        let Ok(mut reservation) = OpenOptions::new().read(true).write(true).open(&path) else {
-            continue;
-        };
-        match reservation.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => continue,
-            Err(error) => return Err(error.into()),
+        if entry.file_type()?.is_file() {
+            pending.push((entry.path(), id));
         }
-        let mut relative_path = String::new();
-        reservation.read_to_string(&mut relative_path)?;
-        let committed = {
-            let (mut journal, bytes) = journal(root)?;
-            let state = journal::replay(&String::from_utf8_lossy(&bytes));
-            if state.newer_than_known {
-                return Err(io::Error::other(
-                    "The capture journal belongs to a newer mdcap",
-                ));
-            }
-            let capture = state.get(id);
-            if capture.is_some_and(|capture| capture.used && capture.extras.used.is_empty()) {
-                // A torn creation batch can leave just Created, whose model default is used.
-                append(
-                    &mut journal,
-                    &bytes,
-                    [Record::Used {
-                        id,
-                        used: false,
-                        extra: vec![],
-                    }],
-                )?;
-            }
-            capture.is_some()
-        };
-        drop(journal_lock);
-        if !committed && let Some(relative) = reserved_path(&relative_path, id) {
-            remove_orphan(&root.join(relative))?;
-        }
-        drop(reservation);
-        remove(&path)?;
+    }
+    if !discards.is_empty() {
+        recover_discards(root, discards, deadline)?;
+    }
+    if !pending.is_empty() {
+        recover_pending(root, pending, deadline)?;
+    }
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Ok(());
     }
     let age = Duration::from_secs(60);
     for path in [root, tmp.as_path()] {
@@ -352,7 +985,671 @@ pub fn recover(root: &Path, folder: Option<&Path>) -> io::Result<()> {
     if let Some(folder) = folder {
         let _ = remove_temps(folder, age);
     }
+    clean_stale(root, deadline)
+}
+
+fn recover_discards(
+    root: &Path,
+    markers: Vec<(PathBuf, CaptureId)>,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let bytes = {
+        let _lock = lock(root)?;
+        journal(root)?.1
+    };
+    let deleted: BTreeSet<_> = String::from_utf8_lossy(&bytes)
+        .split_inclusive('\n')
+        .filter_map(|line| {
+            match journal::decode_line(line.strip_suffix('\n')?.trim_end_matches('\r')) {
+                Ok(Record::Deleted { id, .. }) => Some(id),
+                _ => None,
+            }
+        })
+        .collect();
+    for (marker, id) in markers {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            break;
+        }
+        if !deleted.contains(&id) {
+            continue;
+        }
+        let result = (|| {
+            let path = fs::read_to_string(&marker)?;
+            let relative = reserved_path(&path, id)
+                .ok_or_else(|| io::Error::other("Invalid discard marker"))?;
+            remove_discarded(root, &root.join(relative))?;
+            remove(&marker)
+        })();
+        if let Err(error) = result {
+            log_cleanup_error(&marker, &error);
+        }
+    }
     Ok(())
+}
+
+fn recover_pending(
+    root: &Path,
+    pending: Vec<(PathBuf, CaptureId)>,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let mut locked = Vec::new();
+    let bytes = {
+        // Writers create and lock the reservation under this same journal lock.
+        let _journal_lock = lock(root)?;
+        for (path, id) in pending {
+            let Ok(mut reservation) = OpenOptions::new().read(true).write(true).open(&path) else {
+                continue;
+            };
+            match reservation.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => continue,
+                Err(error) => {
+                    log_cleanup_error(&path, &error.into());
+                    continue;
+                }
+            }
+            let mut text = String::new();
+            match reservation.read_to_string(&mut text) {
+                Ok(_) => {
+                    if let Some(relative) = reserved_path(&text, id) {
+                        locked.push((id, path, reservation, root.join(relative)));
+                        continue;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Err(error) => {
+                    log_cleanup_error(&path, &error);
+                    continue;
+                }
+            }
+            drop(reservation);
+            if let Err(error) = quarantine(&path) {
+                log_cleanup_error(&path, &error);
+            }
+        }
+        if locked.is_empty() {
+            return Ok(());
+        }
+        journal(root)?.1
+    };
+
+    let text = String::from_utf8_lossy(&bytes);
+    let state = journal::replay(&text);
+    if state.newer_than_known {
+        return Err(io::Error::other(
+            "The capture journal belongs to a newer mdcap",
+        ));
+    }
+    let candidates: BTreeSet<_> = locked.iter().map(|(id, ..)| *id).collect();
+    let recorded: BTreeSet<_> = text
+        .lines()
+        .filter_map(|line| match journal::decode_line(line) {
+            Ok(Record::Created { id, .. } | Record::Deleted { id, .. })
+                if candidates.contains(&id) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut mentions = None;
+    let mut repairs = Vec::new();
+    let mut recovered = Vec::new();
+    for (id, path, reservation, directory) in locked {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            break;
+        }
+        let result = (|| -> io::Result<bool> {
+            if let Some(capture) = state.get(id) {
+                if capture.used && capture.extras.used.is_empty() {
+                    repairs.push(unused(id));
+                }
+                if safe_capture_directory(root, &directory)? && open_original(&directory)?.is_some()
+                {
+                    // Includes an earlier adoption interrupted after its journal append.
+                    compression_request(root, &directory, id)?;
+                }
+            } else if !recorded.contains(&id) && safe_capture_directory(root, &directory)? {
+                match inspect_original(&directory)? {
+                    Original::Complete(dimensions) => {
+                        let creation = adopted_creation(root, &directory, id, dimensions)?;
+                        compression_request(root, &directory, id)?;
+                        repairs.push(creation);
+                        repairs.push(unused(id));
+                    }
+                    Original::Damaged => move_damaged(root, &directory)?,
+                    Original::Missing => {
+                        let seen =
+                            mentions.get_or_insert_with(|| journal_mentions(&text, &candidates));
+                        match seen {
+                            Ok(ids) if ids.contains_key(&id) => return Ok(false),
+                            Err(reason) => return Err(io::Error::other(reason.clone())),
+                            Ok(_) => remove_orphan(&directory)?,
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => recovered.push((path, reservation)),
+            Ok(false) => {}
+            Err(error) => log_cleanup_error(&directory, &error),
+        }
+    }
+    if !repairs.is_empty() {
+        let _journal_lock = lock(root)?;
+        let (mut file, tail) = journal_tail(root)?;
+        append(&mut file, &tail, repairs)?;
+    }
+    for (path, reservation) in recovered {
+        drop(reservation);
+        if let Err(error) = remove(&path) {
+            log_cleanup_error(&path, &error);
+        }
+    }
+    Ok(())
+}
+
+fn unused(id: CaptureId) -> Record {
+    Record::Used {
+        id,
+        used: false,
+        extra: vec![],
+    }
+}
+
+fn adopted_creation(
+    root: &Path,
+    directory: &Path,
+    id: CaptureId,
+    (width, height): (u32, u32),
+) -> io::Result<Record> {
+    let path = directory.join("meta.txt");
+    let meta = match fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let meta = format!(
+                "id={id}\ntime_ms={}\nkind=screenshot\nhdr=sdr-gdi\n",
+                id.time_ms()
+            );
+            write_new(&path, meta.as_bytes())?;
+            meta
+        }
+        Err(error) => return Err(error),
+    };
+    let field = |key| {
+        meta.lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(name, value)| (name == key).then_some(value))
+    };
+    if field("id")
+        .and_then(CaptureId::parse)
+        .is_some_and(|value| value != id)
+    {
+        return Err(io::Error::other("capture metadata names a different id"));
+    }
+    sync_capture_dirs(root, directory)?;
+    Ok(Record::Created {
+        id,
+        time_ms: field("time_ms")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(id.time_ms()),
+        kind: CaptureKind::Screenshot,
+        width,
+        height,
+        app: field("source").unwrap_or_default().into(),
+        title: field("title").unwrap_or_default().into(),
+        taken: "gdi-sdr".into(),
+        extra: vec![],
+    })
+}
+
+fn sync_capture_dirs(root: &Path, directory: &Path) -> io::Result<()> {
+    for path in directory.ancestors().take_while(|p| *p != root) {
+        sync_dir(path)?;
+    }
+    sync_dir(root)
+}
+
+fn safe_capture_directory(root: &Path, directory: &Path) -> io::Result<bool> {
+    let relative = directory.strip_prefix(root).map_err(io::Error::other)?;
+    let mut current = root.to_path_buf();
+    for part in relative {
+        current.push(part);
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_dir() || is_reparse_point(&metadata) {
+            return Err(io::Error::other(
+                "capture path is not an ordinary directory",
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Original {
+    Missing,
+    Complete((u32, u32)),
+    Damaged,
+}
+
+fn open_original(directory: &Path) -> io::Result<Option<File>> {
+    let path = directory.join("original.png");
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Err(io::Error::other("original.png is not an ordinary file"));
+    }
+    File::open(path).map(Some)
+}
+
+fn inspect_original(directory: &Path) -> io::Result<Original> {
+    let Some(file) = open_original(directory)? else {
+        return Ok(Original::Missing);
+    };
+    let decode = || -> Result<_, png::DecodingError> {
+        let mut options = png::DecodeOptions::default();
+        options.set_ignore_checksums(false);
+        let decoder = png::Decoder::new_with_options(io::BufReader::new(file), options);
+        let mut reader = decoder.read_info()?;
+        let dimensions = (reader.info().width, reader.info().height);
+        while reader.next_row()?.is_some() {}
+        reader.finish()?;
+        Ok(dimensions)
+    };
+    match decode() {
+        Ok(dimensions) => Ok(Original::Complete(dimensions)),
+        Err(png::DecodingError::Format(_)) => Ok(Original::Damaged),
+        Err(png::DecodingError::IoError(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            Ok(Original::Damaged)
+        }
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+fn clean_stale(root: &Path, deadline: Option<Instant>) -> io::Result<()> {
+    let tmp = root.join("tmp");
+    let mut markers = BTreeMap::<CaptureId, Vec<(PathBuf, bool)>>::new();
+    if let Ok(entries) = fs::read_dir(&tmp) {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    log_cleanup_error(&tmp, &error);
+                    continue;
+                }
+            };
+            if let Some(id) = entry.file_name().to_str().and_then(quarantine_id) {
+                let file_age = (|| {
+                    if !entry.file_type()?.is_file() {
+                        return Ok(None);
+                    }
+                    old(&entry.metadata()?, CAPTURE_CLEANUP_AGE).map(Some)
+                })();
+                match file_age {
+                    Ok(Some(expired)) => {
+                        markers.entry(id).or_default().push((entry.path(), expired));
+                    }
+                    Ok(None) => {}
+                    Err(error) => log_cleanup_error(&entry.path(), &error),
+                }
+            }
+        }
+    }
+    let mut sweep = QuarantineSweep {
+        root,
+        deadline,
+        orphans: BTreeSet::new(),
+        expired: BTreeSet::new(),
+        adopted: BTreeSet::new(),
+        deferred: BTreeSet::new(),
+        missed_branch: false,
+    };
+    if !markers.is_empty() {
+        let bytes = {
+            let _lock = lock(root)?;
+            let (_, bytes) = journal(root)?;
+            markers.retain(|id, _| !tmp.join(format!("{id}.pending")).exists());
+            bytes
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let candidates = markers.keys().copied().collect();
+        match journal_mentions(&text, &candidates) {
+            Ok(mentioned) => {
+                sweep.orphans.extend(
+                    candidates
+                        .into_iter()
+                        .filter(|id| !mentioned.contains_key(id)),
+                );
+                markers.retain(|id, _| mentioned.get(id) != Some(&JournalId::Partial));
+                sweep.expired.extend(
+                    markers
+                        .iter()
+                        .filter(|(_, files)| files.iter().any(|(_, expired)| *expired))
+                        .map(|(id, _)| *id),
+                );
+            }
+            Err(reason) => {
+                eprintln!(
+                    "Quarantine cleanup deferred in {}: {reason}",
+                    root.display()
+                );
+                markers.clear();
+            }
+        }
+    }
+    if let Err(error) = clean_capture_tree(root, 0, &mut sweep) {
+        log_cleanup_error(root, &error);
+        sweep.missed_branch = true;
+    }
+    for (id, files) in markers {
+        let adopted = sweep.adopted.contains(&id);
+        let safe_to_expire =
+            !(sweep.deferred.contains(&id) || sweep.missed_branch && sweep.orphans.contains(&id));
+        for (file, expired) in files {
+            if (adopted || expired && safe_to_expire)
+                && let Err(error) = remove(&file)
+            {
+                log_cleanup_error(&file, &error);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct QuarantineSweep<'a> {
+    root: &'a Path,
+    deadline: Option<Instant>,
+    orphans: BTreeSet<CaptureId>,
+    expired: BTreeSet<CaptureId>,
+    adopted: BTreeSet<CaptureId>,
+    deferred: BTreeSet<CaptureId>,
+    missed_branch: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum JournalId {
+    Verified,
+    Partial,
+}
+
+fn journal_mentions(
+    text: &str,
+    candidates: &BTreeSet<CaptureId>,
+) -> Result<BTreeMap<CaptureId, JournalId>, String> {
+    use journal::LineError;
+
+    if let Some(first) = text.lines().find(|line| !line.trim().is_empty())
+        && journal::replay(first).newer_than_known
+    {
+        return Err("the journal uses a newer format".into());
+    }
+    let mut mentioned = BTreeMap::new();
+    for (index, raw) in text.split_inclusive('\n').enumerate() {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let id_field = line.split('\t').nth(1).unwrap_or_default();
+        let id = CaptureId::parse(id_field);
+        match journal::decode_line(line) {
+            Err(LineError::NotARecord) => continue,
+            Ok(_) | Err(LineError::UnknownKind(_) | LineError::Field(_) | LineError::Escape(_))
+                if id.is_some() => {}
+            Err(LineError::NoChecksum | LineError::BadChecksum)
+                if torn_record(line, !raw.ends_with('\n'))
+                    && (id.is_some() || capture_id_prefix(id_field)) =>
+            {
+                // A partial id can still name a candidate. Keep any matching directory.
+                if !id_field.is_empty() {
+                    for candidate in candidates
+                        .iter()
+                        .filter(|c| id.as_ref() == Some(*c) || c.to_text().starts_with(id_field))
+                    {
+                        mentioned.entry(*candidate).or_insert(JournalId::Partial);
+                    }
+                }
+                continue;
+            }
+            _ => {
+                return Err(format!(
+                    "the capture id on journal line {} cannot be verified",
+                    index + 1
+                ));
+            }
+        }
+        if let Some(id) = id.filter(|id| candidates.contains(id)) {
+            mentioned.insert(id, JournalId::Verified);
+        }
+    }
+    Ok(mentioned)
+}
+
+fn capture_id_prefix(field: &str) -> bool {
+    field.len() <= 37
+        && field.bytes().enumerate().all(|(i, byte)| match i {
+            0..20 => byte.is_ascii_digit(),
+            20 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+fn torn_record(line: &str, unterminated: bool) -> bool {
+    // Appending after a crash can leave a truncated record followed by a newline and good data.
+    // These are the minimum payload fields in the model's journal format, before the checksum.
+    let kind = line.split('\t').next().unwrap_or_default();
+    let required = match kind {
+        "created" => 9,
+        "finished" => 4,
+        "used" | "starred" | "annotated" | "exported" => 3,
+        "deleted" => 2,
+        _ => return unterminated && !line.contains('\t'),
+    };
+    let fields = line.split('\t').count();
+    let last = line.rsplit('\t').next().unwrap_or_default();
+    let hex = last.bytes().all(|c| c.is_ascii_hexdigit());
+    !(last.len() == 16 && hex) && (fields <= required || (last.len() < 16 && hex))
+}
+
+fn log_cleanup_error(path: &Path, error: &io::Error) {
+    eprintln!("Library cleanup skipped {}: {error}", path.display());
+}
+
+fn adopt_quarantined(
+    root: &Path,
+    path: &Path,
+    id: CaptureId,
+    dimensions: (u32, u32),
+) -> io::Result<bool> {
+    let creation = adopted_creation(root, path, id, dimensions)?;
+    let _lock = lock(root)?;
+    if root.join("tmp").join(format!("{id}.pending")).exists() {
+        return Ok(false);
+    }
+    let (mut file, bytes) = journal(root)?;
+    let text = String::from_utf8_lossy(&bytes);
+    // Another recovering child may have acted after this scan read the journal.
+    let mentions = journal_mentions(&text, &BTreeSet::from([id])).map_err(io::Error::other)?;
+    if mentions.contains_key(&id) {
+        return Ok(false);
+    }
+    compression_request(root, path, id)?;
+    append(&mut file, &bytes, [creation, unused(id)])?;
+    Ok(true)
+}
+
+fn clean_capture_tree(
+    path: &Path,
+    depth: usize,
+    sweep: &mut QuarantineSweep<'_>,
+) -> io::Result<()> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        if sweep.deadline.is_some_and(|end| Instant::now() >= end) {
+            sweep.missed_branch = true;
+            return Ok(());
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                sweep.missed_branch = true;
+                log_cleanup_error(path, &error);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let id = if depth == 3 {
+            capture_dir_id(name)
+        } else {
+            None
+        };
+        if (depth == 3 && id.is_none())
+            || (depth < 3 && !digits(name, if depth == 0 { 4 } else { 2 }))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let result = (|| {
+            if !entry.file_type()?.is_dir() {
+                return if id.is_some() {
+                    Err(io::Error::other("expected a capture directory"))
+                } else {
+                    Ok(())
+                };
+            }
+            if is_reparse_point(&entry.metadata()?) {
+                return Err(io::Error::other("capture path is a reparse point"));
+            }
+            if let Some(id) = id {
+                if sweep.orphans.contains(&id) && !sweep.adopted.contains(&id) {
+                    match inspect_original(&path)? {
+                        Original::Complete(dimensions) => {
+                            if adopt_quarantined(sweep.root, &path, id, dimensions)? {
+                                sweep.adopted.insert(id);
+                            } else {
+                                sweep.deferred.insert(id);
+                            }
+                        }
+                        original
+                            if sweep.expired.contains(&id)
+                                && old_orphan(&path, CAPTURE_CLEANUP_AGE)? =>
+                        {
+                            return if original == Original::Missing {
+                                remove_orphan(&path)
+                            } else {
+                                move_damaged(sweep.root, &path)
+                            };
+                        }
+                        _ => {
+                            sweep.deferred.insert(id);
+                        }
+                    }
+                }
+                remove_temps(&path, CAPTURE_CLEANUP_AGE)
+            } else {
+                clean_capture_tree(&path, depth + 1, sweep)
+            }
+        })();
+        if let Err(error) = result {
+            log_cleanup_error(&path, &error);
+            if let Some(id) = id {
+                sweep.deferred.insert(id);
+            } else {
+                sweep.missed_branch = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn digits(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn capture_dir_id(name: &str) -> Option<CaptureId> {
+    let (time, id) = name.split_once('-')?;
+    digits(time, 6).then(|| CaptureId::parse(id)).flatten()
+}
+
+fn quarantine_id(name: &str) -> Option<CaptureId> {
+    let (id, suffix) = name.split_once('.')?;
+    (suffix == "quarantine"
+        || suffix
+            .strip_prefix("quarantine-")
+            .is_some_and(|n| n.parse::<u64>().is_ok()))
+    .then(|| CaptureId::parse(id))
+    .flatten()
+}
+
+fn old(metadata: &fs::Metadata, age: Duration) -> io::Result<bool> {
+    Ok(metadata
+        .modified()?
+        .elapsed()
+        .is_ok_and(|elapsed| elapsed >= age))
+}
+
+fn old_orphan(path: &Path, age: Duration) -> io::Result<bool> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.file_type()?.is_file()
+            || !name.to_str().is_some_and(|name| {
+                matches!(name, "original.png" | "pointer.png" | "meta.txt") || is_temp(name)
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected entry {}", entry.path().display()),
+            ));
+        }
+        if !old(&entry.metadata()?, age)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn pending_id(path: &Path) -> Option<CaptureId> {
+    if path.extension()?.to_str()? != "pending" {
+        return None;
+    }
+    CaptureId::parse(path.file_stem()?.to_str()?)
+}
+
+fn quarantine(path: &Path) -> io::Result<()> {
+    let mut rejected = path.with_extension("quarantine");
+    if rejected.exists() {
+        for attempt in 1.. {
+            rejected = path.with_extension(format!("quarantine-{attempt}"));
+            if !rejected.exists() {
+                break;
+            }
+        }
+    }
+    fs::rename(path, rejected)
 }
 
 fn reserved_path(text: &str, id: CaptureId) -> Option<&Path> {
@@ -382,11 +1679,62 @@ fn remove_orphan(path: &Path) -> io::Result<()> {
     if !path.is_dir() {
         return Ok(());
     }
-    for name in ["original.png", "pointer.png", "meta.txt"] {
+    match fs::symlink_metadata(path.join("original.png")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(_) => return Err(io::Error::other("orphan folder still holds original.png")),
+    }
+    for name in ["pointer.png", "meta.txt"] {
         remove(&path.join(name))?;
     }
     remove_temps(path, Duration::ZERO)?;
-    fs::remove_dir(path)
+    match fs::remove_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn move_damaged(root: &Path, directory: &Path) -> io::Result<()> {
+    let damaged = root.join("damaged");
+    fs::create_dir_all(&damaged)?;
+    let metadata = fs::symlink_metadata(&damaged)?;
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        return Err(io::Error::other(
+            "damaged area is not an ordinary directory",
+        ));
+    }
+    let name = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("damaged capture must have a folder name"))?;
+    let destination = {
+        let _lock = lock(root)?;
+        let mut destination = damaged.join(name);
+        let mut suffix = 1;
+        loop {
+            match fs::symlink_metadata(&destination) {
+                Ok(_) => {
+                    destination = damaged.join(format!("{name}-{suffix}"));
+                    suffix += 1;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            }
+        }
+        fs::rename(directory, &destination)?;
+        destination
+    };
+    eprintln!(
+        "Moved damaged capture {} to {}",
+        directory.display(),
+        destination.display()
+    );
+    sync_dir(&damaged)?;
+    sync_dir(root)?;
+    if let Some(parent) = directory.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 fn remove(path: &Path) -> io::Result<()> {
@@ -404,6 +1752,10 @@ fn is_temp(name: &str) -> bool {
 }
 
 fn remove_temps(path: &Path, age: Duration) -> io::Result<()> {
+    remove_matching(path, age, is_temp)
+}
+
+fn remove_matching(path: &Path, age: Duration, matches: fn(&str) -> bool) -> io::Result<()> {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -412,12 +1764,8 @@ fn remove_temps(path: &Path, age: Duration) -> io::Result<()> {
     for entry in entries {
         let entry = entry?;
         if entry.file_type()?.is_file()
-            && entry.file_name().to_str().is_some_and(is_temp)
-            && entry
-                .metadata()?
-                .modified()?
-                .elapsed()
-                .is_ok_and(|elapsed| elapsed >= age)
+            && entry.file_name().to_str().is_some_and(matches)
+            && old(&entry.metadata()?, age)?
         {
             let path = entry.path();
             let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
@@ -449,6 +1797,33 @@ pub fn publish_hdr(stored: &Stored, jxr: &[u8]) -> io::Result<()> {
     sync_dir(&stored.directory)
 }
 
+/// Commits a confirmed live picture and its provenance before any external delivery.
+pub fn commit_live_picture(
+    root: &Path,
+    stored: &Stored,
+    rect: Rect,
+    png: &[u8],
+    picture: &str,
+    provenance: &[String],
+) -> io::Result<()> {
+    publish_exact(stored, png)?;
+    let mut provenance = provenance
+        .iter()
+        .filter(|line| !line.starts_with("picture_file="))
+        .cloned()
+        .collect::<Vec<_>>();
+    provenance.push("picture_file=exact.png".into());
+    finish(
+        root,
+        stored,
+        Some(rect),
+        "confirmed-live",
+        None,
+        picture,
+        &provenance,
+    )
+}
+
 /// Records the selection and outcome together. An absent rectangle means the shot was unused.
 pub fn finish(
     root: &Path,
@@ -457,26 +1832,43 @@ pub fn finish(
     outcome: &str,
     export: Option<&Path>,
     picture: &str,
+    provenance_update: &[String],
 ) -> io::Result<()> {
     let selection = rect.map(rect_text).unwrap_or_default();
-    let mut meta = OpenOptions::new()
-        .append(true)
-        .open(stored.directory.join("meta.txt"))?;
     let picture = clean(picture);
-    writeln!(
-        meta,
-        "selection={selection}\noutcome={}\npicture={picture}",
-        clean(outcome)
-    )?;
-    meta.sync_all()?;
+    let extras: Vec<_> = [
+        format!("selection={selection}"),
+        format!("outcome={}", clean(outcome)),
+        format!("picture={picture}"),
+    ]
+    .into_iter()
+    .chain(provenance_update.iter().cloned())
+    .collect();
+    let path = stored.directory.join("meta.txt");
+    let existing = fs::read_to_string(&path)?;
+    let keys = extras
+        .iter()
+        .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+        .collect::<BTreeSet<_>>();
+    let mut bytes = String::new();
+    for line in existing
+        .lines()
+        .filter(|line| {
+            !line
+                .split_once('=')
+                .is_some_and(|(key, _)| keys.contains(key))
+        })
+        .chain(extras.iter().map(String::as_str))
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(bytes, "{}", clean(line));
+    }
+    replace_small(&path, bytes.as_bytes())?;
+    sync_dir(&stored.directory)?;
     let record = Record::Used {
         id: stored.id,
         used: rect.is_some(),
-        extra: vec![
-            format!("selection={selection}"),
-            format!("outcome={}", clean(outcome)),
-            format!("picture={picture}"),
-        ],
+        extra: extras,
     };
     let exported = export.map(|path| Record::Exported {
         id: stored.id,
@@ -555,6 +1947,20 @@ fn journal(root: &Path) -> io::Result<(File, Vec<u8>)> {
         sync_dir(root)?;
     }
     Ok((file, bytes))
+}
+
+fn journal_tail(root: &Path) -> io::Result<(File, Vec<u8>)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(root.join("journal.txt"))?;
+    let mut tail = Vec::with_capacity(1);
+    if file.metadata()?.len() != 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_to_end(&mut tail)?;
+    }
+    Ok((file, tail))
 }
 
 fn append(
@@ -707,6 +2113,140 @@ pub use paths::{default_folder, local_fields};
 mod tests {
     use super::*;
 
+    #[test]
+    fn last_region_png_keeps_uncaptured_pixels_transparent_after_replay() {
+        use mdcap_model::overlay::RegionDisplay;
+        let root = test_root("repeat-pieces");
+        let bounds = Rect::new(0, 0, 3, 2);
+        let left = RegionDisplay {
+            id: 1,
+            bounds: Rect::new(0, 0, 1, 2),
+            dpi: 96,
+        };
+        let right = RegionDisplay {
+            id: 2,
+            bounds: Rect::new(2, 1, 1, 1),
+            dpi: 96,
+        };
+        let center = RegionDisplay {
+            id: 3,
+            bounds: Rect::new(1, 0, 1, 2),
+            dpi: 96,
+        };
+        let stored = store_fast(&root, &sample(bounds, &[bounds]), &[0; 6]).unwrap();
+        let parts = [left, right]
+            .into_iter()
+            .filter_map(|d| d.record_piece(bounds))
+            .collect::<Vec<_>>();
+        finish(
+            &root,
+            &stored,
+            Some(bounds),
+            "saved",
+            None,
+            "fixture",
+            &parts,
+        )
+        .unwrap();
+        let region = last_region(&root, &[left, center, right]).unwrap().unwrap();
+        let image = picture(&[0x123456; 6], bounds, region.bounds, &region.pieces).unwrap();
+        let encoded = png(&image).unwrap();
+        let file = stored.directory.join("repeat.png");
+        fs::write(&file, encoded).unwrap();
+        verify_image(&file, &image).unwrap();
+        assert_eq!(
+            image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3])
+                .collect::<Vec<_>>(),
+            [255, 0, 0, 255, 0, 255]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_commit_is_readable_and_journaled_before_delivery() {
+        let root = test_root("live-commit");
+        let rect = Rect::new(0, 0, 1, 1);
+        let stored = store_fast(&root, &sample(rect, &[rect]), &[0]).unwrap();
+        let live = Image::new(1, 1, vec![14, 21, 170, 255]).unwrap();
+        let png = png(&live).unwrap();
+        let provenance = ["picture_file=exact.png".into()];
+        let path = stored.directory.join("exact.png");
+        fs::create_dir(&path).unwrap();
+        assert!(commit_live_picture(&root, &stored, rect, &png, "live test", &provenance).is_err());
+        let replay = || journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
+        assert!(!replay().get(stored.id).unwrap().used);
+        fs::remove_dir(&path).unwrap();
+        commit_live_picture(&root, &stored, rect, &png, "live test", &provenance).unwrap();
+        verify_image(&path, &live).unwrap();
+        let state = replay();
+        let entry = state.get(stored.id).unwrap();
+        assert!(entry.used);
+        assert!(entry.extras.used.contains(&provenance[0]));
+        assert!(entry.extras.used.contains(&"outcome=confirmed-live".into()));
+        finish(
+            &root,
+            &stored,
+            Some(rect),
+            "saved",
+            None,
+            "live test",
+            &provenance,
+        )
+        .unwrap();
+        let meta = fs::read_to_string(stored.directory.join("meta.txt")).unwrap();
+        assert_eq!(meta.matches("outcome=").count(), 1);
+        assert!(meta.contains("outcome=saved"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_retries_directory_removal_after_discard_was_journaled() {
+        let root = test_root("discard-retry");
+        let rect = Rect::new(0, 0, 1, 1);
+        let shot = sample(rect, std::slice::from_ref(&rect));
+        let stored = store_fast(&root, &shot, &[0]).unwrap();
+        let kept = store_fast(&root, &shot, &[1]).unwrap();
+        let blocker = stored.directory.join("folder-in-use");
+        fs::create_dir(&blocker).unwrap();
+        assert!(discard(&root, &stored).is_err());
+        assert!(
+            root.join("tmp")
+                .join(format!("{}.discard", stored.id))
+                .is_file()
+        );
+        fs::remove_dir(blocker).unwrap();
+        recover(&root, None).unwrap();
+        assert!(!stored.directory.exists());
+        assert!(
+            !root
+                .join("tmp")
+                .join(format!("{}.discard", stored.id))
+                .exists()
+        );
+        assert!(kept.directory.join("original.png").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_discard_tombstones_the_id_and_removes_the_original() {
+        let root = test_root("discard");
+        let rect = Rect::new(0, 0, 1, 1);
+        let shot = sample(rect, std::slice::from_ref(&rect));
+        let first = store_fast(&root, &shot, &[0]).unwrap();
+        discard(&root, &first).unwrap();
+        assert!(!first.directory.exists());
+        let state = journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
+        assert!(state.captures.is_empty());
+        assert_eq!(state.highest_id, Some(first.id));
+        assert!(store_fast(&root, &shot, &[0]).unwrap().id > first.id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn test_root(label: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -730,11 +2270,379 @@ mod tests {
                 ..Fields::default()
             },
             bounds,
-            pointer: (0, 0),
+            pointer: Some((0, 0)),
             displays: "",
             coverage,
             cursor: None,
         }
+    }
+
+    #[test]
+    fn fast_original_replays_before_compression_and_bad_pending_is_quarantined() {
+        let root = test_root("fast-original");
+        let bounds = Rect::new(-1, 0, 2, 1);
+        let pixels = [0x112233, 0xabcdef];
+        let coverage = [Rect::new(-1, 0, 1, 1)];
+        let shot = sample(bounds, &coverage);
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        let bad = root.join("tmp/00000000000000000001-0000000000000000.pending");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        let stored = store_fast(&root, &shot, &pixels).unwrap();
+        let replay = journal::replay(&std::fs::read_to_string(root.join("journal.txt")).unwrap());
+        assert!(!replay.get(stored.id).unwrap().used);
+        let path = stored.directory.join("original.png");
+        verify(&path, &pixels, bounds, bounds, &coverage).unwrap();
+        let fast = std::fs::read(&path).unwrap();
+        recover(&root, None).unwrap();
+        assert_eq!(
+            std::fs::read(bad.with_extension("quarantine")).unwrap(),
+            [0xff, 0xfe]
+        );
+        assert!(!bad.exists());
+        compress_original(
+            &stored,
+            &picture(&pixels, bounds, bounds, &coverage).unwrap(),
+        )
+        .unwrap();
+        verify(&path, &pixels, bounds, bounds, &coverage).unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), fast);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_provenance_fills_missing_fields_without_duplicate_metadata() {
+        let root = test_root("provenance");
+        let bounds = Rect::new(-1, 0, 2, 1);
+        let coverage = [bounds];
+        let mut shot = sample(bounds, &coverage);
+        shot.fields.app = "Edge".into();
+        shot.pointer = None;
+        let stored = store_fast(&root, &shot, &[0, 0]).unwrap();
+        let path = stored.directory.join("meta.txt");
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(before.contains("source=Edge\n"));
+        assert!(!before.contains("title="));
+        assert!(!before.contains("pointer="));
+        for _ in 0..2 {
+            describe(
+                &stored,
+                "Other",
+                "A page",
+                Some((-1, 0)),
+                "display=-1,0,2,1\n",
+                None,
+            )
+            .unwrap();
+        }
+        let after = fs::read_to_string(&path).unwrap();
+        for line in [
+            "source=Edge",
+            "title=A page",
+            "pointer=-1,0",
+            "display=-1,0,2,1",
+        ] {
+            assert_eq!(
+                after.lines().filter(|old| *old == line).count(),
+                1,
+                "{after}"
+            );
+        }
+        assert!(!after.contains("source=Other"));
+        let update = ["title=A page".into()];
+        finish(&root, &stored, None, "cancelled", None, "unused", &update).unwrap();
+        let state = journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
+        let capture = state.get(stored.id).unwrap();
+        assert_eq!(capture.app, "Edge");
+        assert!(capture.extras.used.contains(&update[0]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compression_cannot_replace_durable_pixels_with_different_coverage() {
+        let root = test_root("different-pixels");
+        let bounds = Rect::new(-1, 0, 2, 1);
+        let coverage = [Rect::new(-1, 0, 1, 1)];
+        let pixels = [0x112233, 0xabcdef];
+        let stored = store_fast(&root, &sample(bounds, &coverage), &pixels).unwrap();
+        let path = stored.directory.join("original.png");
+        let before = fs::read(&path).unwrap();
+        let incorrect = picture(&pixels, bounds, bounds, &[bounds]).unwrap();
+        assert!(
+            compress_original(&stored, &incorrect)
+                .unwrap_err()
+                .to_string()
+                .contains("pixels differ")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_capture_local_temporaries_and_quarantines_are_removed_without_touching_recent_files() {
+        let root = test_root("old-artifacts");
+        let bounds = Rect::new(0, 0, 1, 1);
+        let stored = store_fast(&root, &sample(bounds, &[bounds]), &[0]).unwrap();
+        let quarantine = |suffix| {
+            root.join("tmp")
+                .join(format!("{}.{}", stored.id.to_text(), suffix))
+        };
+        let old = [
+            stored.directory.join(".mdcap-1-4.tmp"),
+            quarantine("quarantine"),
+            quarantine("quarantine-1"),
+        ];
+        let kept = [
+            stored.directory.join(".mdcap-1-5.tmp"),
+            quarantine("quarantine-2"),
+        ];
+        let foreign = [
+            stored.directory.join("custom.tmp"),
+            root.join("tmp/foreign.quarantine"),
+        ];
+        for path in old.iter().chain(&foreign) {
+            File::create(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600))
+                .unwrap();
+        }
+        for path in &kept {
+            fs::write(path, b"recent").unwrap();
+        }
+        recover(&root, None).unwrap();
+        assert!(old.iter().all(|path| !path.exists()));
+        assert!(kept.iter().chain(&foreign).all(|path| path.exists()));
+        assert!(stored.directory.join("original.png").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quarantined_reservations_reap_only_old_unjournaled_capture_folders() {
+        let root = test_root("quarantined-orphans");
+        let bounds = Rect::new(0, 0, 1, 1);
+        let stored = store_fast(&root, &sample(bounds, &[bounds]), &[0]).unwrap();
+        let ancient = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+        let marker = |id: CaptureId| {
+            root.join("tmp")
+                .join(format!("{}.quarantine", id.to_text()))
+        };
+        let old_file = |path: &Path| {
+            fs::write(path, [0xff, 0xfe]).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(ancient)
+                .unwrap();
+        };
+        old_file(&marker(stored.id));
+        File::options()
+            .write(true)
+            .open(stored.directory.join("original.png"))
+            .unwrap()
+            .set_modified(ancient)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(stored.directory.join("meta.txt"))
+            .unwrap()
+            .set_modified(ancient)
+            .unwrap();
+
+        let mut ids = Ids::resume(stored.id);
+        let (orphan_id, recent_id, recent_marker_id) = (ids.next(10), ids.next(10), ids.next(10));
+        let orphan_dir = |id: CaptureId| {
+            stored
+                .directory
+                .with_file_name(format!("000001-{}", id.to_text()))
+        };
+        for id in [orphan_id, recent_id, recent_marker_id] {
+            let dir = orphan_dir(id);
+            fs::create_dir(&dir).unwrap();
+            if id == recent_id {
+                fs::write(dir.join("original.png"), b"recent").unwrap();
+            } else {
+                old_file(&dir.join("original.png"));
+            }
+            if id == recent_marker_id {
+                fs::write(marker(id), b"recent").unwrap();
+            } else {
+                old_file(&marker(id));
+            }
+        }
+        recover(&root, None).unwrap();
+        assert!(!orphan_dir(orphan_id).exists());
+        assert!(!marker(orphan_id).exists());
+        assert!(!marker(stored.id).exists());
+        assert!(stored.directory.join("original.png").is_file());
+        for id in [recent_id, recent_marker_id] {
+            assert!(orphan_dir(id).join("original.png").is_file());
+            assert!(marker(id).is_file());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn expired_quarantine(root: &Path, id: CaptureId) -> (PathBuf, PathBuf) {
+        let dir = root
+            .join("2026/12/04")
+            .join(format!("000001-{}", id.to_text()));
+        let marker = root
+            .join("tmp")
+            .join(format!("{}.quarantine", id.to_text()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        for path in [dir.join("original.png"), marker.clone()] {
+            File::create(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600))
+                .unwrap();
+        }
+        (dir, marker)
+    }
+
+    #[test]
+    fn quarantine_cleanup_accepts_a_torn_tail_and_an_appended_record_but_refuses_unsafe_damage() {
+        let root = test_root("quarantine-torn-tail");
+        let path = root.join("journal.txt");
+        let kept = CaptureId::new(2, 0);
+        let (fragment_dir, fragment_marker) = expired_quarantine(&root, kept);
+        let (orphan, marker) = expired_quarantine(&root, CaptureId::new(3, 0));
+        let fragment = format!("created\t{}\t2", kept.to_text());
+        let text = format!("{}{fragment}", journal::header());
+        fs::write(&path, &text).unwrap();
+        recover(&root, None).unwrap();
+        assert!(!orphan.exists());
+        assert!(!marker.exists());
+        assert!(fragment_marker.is_file());
+
+        let (orphan, marker) = expired_quarantine(&root, CaptureId::new(4, 0));
+        let valid = journal::encode(&Record::Used {
+            id: kept,
+            used: false,
+            extra: vec![],
+        });
+        fs::write(&path, format!("{text}\n{valid}")).unwrap();
+        recover(&root, None).unwrap();
+        assert!(!orphan.exists());
+        assert!(!marker.exists());
+        assert!(!fragment_marker.exists());
+        assert!(fragment_dir.is_dir());
+
+        let (orphan, marker) = expired_quarantine(&root, CaptureId::new(5, 0));
+        let bad_checksum = valid.replacen("\t0\t", "\t1\t", 1);
+        assert_ne!(valid, bad_checksum);
+        fs::write(&path, format!("{text}\n{bad_checksum}")).unwrap();
+        recover(&root, None).unwrap();
+        assert!(orphan.is_dir());
+        assert!(marker.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quarantine_cleanup_skips_an_unexpected_file_and_keeps_sweeping() {
+        let root = test_root("quarantine-folder-error");
+        let (blocked, blocked_marker) = expired_quarantine(&root, CaptureId::new(1, 0));
+        let unexpected = blocked.join("unexpected.txt");
+        fs::write(&unexpected, "unrelated file").unwrap();
+        let (orphan, marker) = expired_quarantine(&root, CaptureId::new(2, 0));
+        #[cfg(windows)]
+        let (locked, locked_marker, lock) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let (locked, marker) = expired_quarantine(&root, CaptureId::new(3, 0));
+            let lock = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(locked.join("original.png"))
+                .unwrap();
+            (locked, marker, lock)
+        };
+        fs::write(root.join("journal.txt"), journal::header()).unwrap();
+        recover(&root, None).unwrap();
+        assert!(unexpected.is_file());
+        assert!(blocked.join("original.png").is_file());
+        assert!(blocked_marker.is_file());
+        assert!(!orphan.exists());
+        assert!(!marker.exists());
+        #[cfg(windows)]
+        {
+            assert!(locked.is_dir());
+            assert!(locked_marker.is_file());
+            drop(lock);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quarantine_adopts_complete_orphans_and_respects_journal_and_metadata_ids() {
+        let root = test_root("quarantine-readable-original");
+        let [adopted, torn, deleted, mismatched] = [1, 2, 3, 4].map(|time| CaptureId::new(time, 0));
+        let (dir, marker) = expired_quarantine(&root, adopted);
+        let (torn_dir, torn_marker) = expired_quarantine(&root, torn);
+        let (deleted_dir, _) = expired_quarantine(&root, deleted);
+        let (mismatch_dir, mismatch_marker) = expired_quarantine(&root, mismatched);
+        let image = Image::new(1, 1, vec![3, 4, 5, 255]).unwrap();
+        let fast = fast_png(&image).unwrap();
+        for directory in [&dir, &torn_dir, &deleted_dir, &mismatch_dir] {
+            fs::write(directory.join("original.png"), &fast).unwrap();
+        }
+        fs::write(&marker, b"invalid reservation").unwrap(); // A fresh marker can be adopted.
+        fs::write(
+            dir.join("meta.txt"),
+            format!("id={adopted}\ntime_ms=42\nsource=Edge\ntitle=A page\n"),
+        )
+        .unwrap();
+        fs::write(mismatch_dir.join("meta.txt"), format!("id={adopted}\n")).unwrap();
+        let journal = root.join("journal.txt");
+        let deletion = journal::encode(&Record::Deleted {
+            id: deleted,
+            extra: vec![],
+        });
+        fs::write(
+            &journal,
+            format!("{}{deletion}created\t{torn}\t2", journal::header()),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            recover(&root, None).unwrap();
+            let replay = journal::replay(&fs::read_to_string(&journal).unwrap());
+            assert_eq!(replay.captures.len(), 1);
+            assert_eq!(replay.duplicates, 0);
+            let found = replay.get(adopted).unwrap();
+            assert_eq!((found.width, found.height, found.time_ms), (1, 1, 42));
+            assert_eq!((&*found.app, &*found.title), ("Edge", "A page"));
+            assert!(!found.used);
+        }
+        assert!(!marker.exists());
+        assert!(torn_marker.is_file());
+        assert!(mismatch_marker.is_file());
+        for directory in [dir, torn_dir, deleted_dir, mismatch_dir] {
+            assert_eq!(fs::read(directory.join("original.png")).unwrap(), fast);
+        }
+        assert!(
+            root.join("tmp")
+                .join(format!("{adopted}.compress"))
+                .is_file()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn date_shaped_files_do_not_hide_branches_from_quarantine_cleanup() {
+        let root = test_root("quarantine-date-files");
+        let (dir, marker) = expired_quarantine(&root, CaptureId::new(1, 0));
+        let other_files = [
+            root.join("2025"),
+            root.join("2026/11"),
+            root.join("2026/12/03"),
+        ];
+        for file in &other_files {
+            fs::write(file, "unrelated file").unwrap();
+        }
+        fs::write(root.join("journal.txt"), journal::header()).unwrap();
+        recover(&root, None).unwrap();
+        assert!(!dir.exists());
+        assert!(!marker.exists());
+        assert!(other_files.iter().all(|file| file.is_file()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -782,7 +2690,7 @@ mod tests {
         let mut shot = sample(bounds, std::slice::from_ref(&bounds));
         let cursor = Image::new(1, 1, vec![2, 3, 4, 255]).unwrap();
         shot.cursor = Some(&cursor);
-        store_with(&root, &shot, &[0x123456], |step| {
+        store_with(&root, &shot, &[0x123456], false, |step| {
             if format!("{step:?}") == stage {
                 std::process::exit(79);
             }
@@ -815,20 +2723,385 @@ mod tests {
                 fs::write(orphan.join(".mdcap-1-7.tmp"), b"partial").unwrap();
             }
             recover(&root, None).unwrap();
-            let committed = stage == Stage::Journal;
-            assert_eq!(orphan.exists(), committed, "{stage:?}");
-            assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0);
+            let preserved = !matches!(stage, Stage::HighWater | Stage::Reserved | Stage::Directory);
+            assert_eq!(orphan.exists(), preserved, "{stage:?}");
+            assert!(
+                !root
+                    .join("tmp")
+                    .join(format!("{original_id}.pending"))
+                    .exists()
+            );
             let replay = journal::replay(&fs::read_to_string(&journal_path).unwrap());
-            assert_eq!(replay.get(original_id).is_some(), committed);
+            assert_eq!(replay.get(original_id).is_some(), preserved);
             assert_eq!(replay.damaged, 0);
+            if preserved {
+                assert!(!replay.get(original_id).unwrap().used);
+                verify(
+                    &orphan.join("original.png"),
+                    &[0x123456],
+                    bounds,
+                    bounds,
+                    &[bounds],
+                )
+                .unwrap();
+            }
             let next = store(&root, &shot, &[0]).unwrap();
             assert!(next.id > original_id);
             assert_eq!(
                 fs::read_dir(day).unwrap().count(),
-                1 + usize::from(committed)
+                1 + usize::from(preserved)
             );
         }
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn every_cut_of_created_adopts_the_same_complete_original_without_duplicates() {
+        let root = test_root("created-byte-cuts");
+        let bounds = Rect::new(-1, 0, 2, 1);
+        let coverage = [bounds];
+        let pixels = [0x123456, 0xfedcba];
+        let mut shot = sample(bounds, &coverage);
+        shot.fields.app = "Édge".into();
+        shot.fields.title = "A page — Köln".into();
+        for fast in [false, true] {
+            let fixture = root.join(format!("fixture-{fast}"));
+            let stored = store_with(&fixture, &shot, &pixels, fast, |_| Ok(())).unwrap();
+            let id = stored.id;
+            let relative = stored.directory.strip_prefix(&fixture).unwrap();
+            let reservation = format!("{id}.pending");
+            let journal_bytes = fs::read(fixture.join("journal.txt")).unwrap();
+            let header = journal::header();
+            let creation = journal_bytes[header.len()..]
+                .split_inclusive(|&byte| byte == b'\n')
+                .next()
+                .unwrap();
+            let source = fs::read(stored.directory.join("original.png")).unwrap();
+            for cut in 0..=creation.len() {
+                let run = root.join(format!("{fast}-{cut}"));
+                let dir = run.join(relative);
+                let pending = run.join("tmp").join(&reservation);
+                fs::create_dir_all(&dir).unwrap();
+                fs::create_dir_all(run.join("tmp")).unwrap();
+                fs::write(&pending, relative.to_string_lossy().as_bytes()).unwrap();
+                fs::copy(stored.directory.join("meta.txt"), dir.join("meta.txt")).unwrap();
+                fs::write(dir.join("original.png"), &source).unwrap();
+                let bytes = [header.as_bytes(), &creation[..cut]].concat();
+                fs::write(run.join("journal.txt"), bytes).unwrap();
+                for _ in 0..2 {
+                    recover(&run, None).unwrap();
+                    let journal_bytes = fs::read(run.join("journal.txt")).unwrap();
+                    let decoded = journal::replay(&String::from_utf8_lossy(&journal_bytes));
+                    assert_eq!(decoded.captures.len(), 1, "fast={fast}, cut={cut}");
+                    assert_eq!(decoded.duplicates, 0, "fast={fast}, cut={cut}");
+                    let found = decoded.get(id).unwrap();
+                    assert!(!found.used);
+                    assert_eq!((found.width, found.height), (2, 1));
+                    assert_eq!(found.time_ms, shot.time_ms);
+                    assert_eq!(found.app, shot.fields.app);
+                    assert_eq!(found.title, shot.fields.title);
+                    assert!(!pending.exists());
+                    assert_eq!(fs::read(dir.join("original.png")).unwrap(), source);
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_torn_id_prevents_deleting_a_pending_folder_without_an_original() {
+        let root = test_root("pending-torn-id");
+        let id = CaptureId::new(11, 21);
+        let (dir, _) = expired_quarantine(&root, id);
+        fs::remove_file(dir.join("original.png")).unwrap();
+        let pending = root.join("tmp").join(format!("{id}.pending"));
+        fs::write(
+            &pending,
+            dir.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .unwrap();
+        let journal = root.join("journal.txt");
+        let key = id.to_text();
+        fs::write(
+            &journal,
+            format!("{}created\t{}", journal::header(), &key[..key.len() - 1]),
+        )
+        .unwrap();
+        recover(&root, None).unwrap();
+        assert!(dir.is_dir());
+        assert!(pending.is_file());
+
+        fs::write(journal, journal::header()).unwrap();
+        recover(&root, None).unwrap();
+        assert!(!dir.exists());
+        assert!(!pending.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_pending_original_moves_intact_without_a_journal_record() {
+        let root = test_root("pending-damaged-original");
+        let id = CaptureId::new(11, 21);
+        let (dir, _) = expired_quarantine(&root, id);
+        let img = Image::new(1, 1, vec![1, 2, 3, 255]).unwrap();
+        let mut truncated = png(&img).unwrap();
+        truncated.truncate(truncated.len() - 12); // IEND has not arrived.
+        fs::write(dir.join("original.png"), &truncated).unwrap();
+        fs::write(dir.join("meta.txt"), b"capture metadata").unwrap();
+        assert_eq!(inspect_original(&dir).unwrap(), Original::Damaged);
+        let pending = root.join("tmp").join(format!("{id}.pending"));
+        fs::write(
+            &pending,
+            dir.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .unwrap();
+        let previously_damaged = root.join("damaged").join(dir.file_name().unwrap());
+        fs::create_dir_all(&previously_damaged).unwrap();
+        fs::write(previously_damaged.join("original.png"), b"previous capture").unwrap();
+        let journal = root.join("journal.txt");
+        let torn = format!("{}created\t{id}", journal::header());
+        fs::write(&journal, &torn).unwrap();
+        recover(&root, None).unwrap();
+        recover(&root, None).unwrap();
+        assert!(!dir.exists());
+        assert!(!pending.exists());
+        assert_eq!(fs::read_to_string(journal).unwrap(), torn);
+        let moved = previously_damaged.with_file_name(format!(
+            "{}-1",
+            previously_damaged.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_eq!(fs::read(moved.join("original.png")).unwrap(), truncated);
+        assert_eq!(
+            fs::read(moved.join("meta.txt")).unwrap(),
+            b"capture metadata"
+        );
+        assert_eq!(
+            fs::read(previously_damaged.join("original.png")).unwrap(),
+            b"previous capture"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn adoption_clears_pending_and_maintenance_compresses_one_original_within_budget() {
+        let root = test_root("adopted-compression-budget");
+        let bounds = Rect::new(0, 0, 256, 64);
+        let coverage = [bounds];
+        let shot = sample(bounds, &coverage);
+        let pixels = vec![0x123456; (bounds.w * bounds.h) as usize];
+        let expected = picture(&pixels, bounds, bounds, &coverage).unwrap();
+        let fast = fast_png(&expected).unwrap();
+        let mut captures = Vec::new();
+        for _ in 0..2 {
+            assert!(
+                store_with(&root, &shot, &pixels, true, |stage| {
+                    if stage == Stage::Flushed {
+                        Err(io::Error::other("interrupted before journal append"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err()
+            );
+            let id =
+                CaptureId::parse(&fs::read_to_string(root.join("id-high-water")).unwrap()).unwrap();
+            let pending = root.join("tmp").join(format!("{id}.pending"));
+            let dir = root.join(fs::read_to_string(&pending).unwrap());
+            captures.push((id, pending, dir));
+        }
+        recover(&root, None).unwrap();
+        let journal = root.join("journal.txt");
+        let replay = journal::replay(&fs::read_to_string(journal).unwrap());
+        assert_eq!(replay.captures.len(), 2);
+        assert_eq!(replay.duplicates, 0);
+        assert!(original_needs_compression(&fast).unwrap());
+        assert!(!original_needs_compression(&png(&expected).unwrap()).unwrap());
+
+        compress_one_adopted(&root, Instant::now() + Duration::from_millis(100)).unwrap();
+        for (id, pending, dir) in &captures {
+            assert!(!pending.exists());
+            assert!(root.join("tmp").join(format!("{id}.compress")).is_file());
+            assert_eq!(fs::read(dir.join("original.png")).unwrap(), fast);
+        }
+        compress_one_adopted(&root, Instant::now() + Duration::from_secs(3)).unwrap();
+        let done: Vec<_> = captures
+            .iter()
+            .filter(|(_, _, dir)| fs::read(dir.join("original.png")).unwrap() != fast)
+            .collect();
+        assert_eq!(done.len(), 1);
+        let (id, _, dir) = done[0];
+        let original = dir.join("original.png");
+        let compressed = fs::read(&original).unwrap();
+        assert!(compressed.len() < fast.len());
+        assert!(
+            png_chunks(&compressed)
+                .any(|(kind, data)| kind == b"tEXt" && data == COMPRESSED_ORIGINAL_TAG)
+        );
+        assert!(!original_needs_compression(&compressed).unwrap());
+        assert_eq!(
+            inspect_original(dir).unwrap(),
+            Original::Complete((256, 64))
+        );
+        let modified = fs::metadata(&original).unwrap().modified().unwrap();
+        compression_request(&root, dir, *id).unwrap(); // Simulate interruption just after publication.
+        for _ in 0..2 {
+            compress_one_adopted(&root, Instant::now() + Duration::from_secs(3)).unwrap();
+        }
+        assert_eq!(
+            fs::metadata(&original).unwrap().modified().unwrap(),
+            modified
+        );
+        for (id, _, dir) in &captures {
+            assert!(!root.join("tmp").join(format!("{id}.compress")).exists());
+            verify_image(&dir.join("original.png"), &expected).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn queued_fast_original(root: &Path) -> (Stored, PathBuf, Vec<u8>) {
+        let bounds = Rect::new(0, 0, 256, 64);
+        let coverage = [bounds];
+        let pixels = vec![0x123456; (bounds.w * bounds.h) as usize];
+        let stored = store_fast(root, &sample(bounds, &coverage), &pixels).unwrap();
+        compression_request(root, &stored.directory, stored.id).unwrap();
+        let pending = root.join("tmp").join(format!("{}.compress", stored.id));
+        let fast = fs::read(stored.directory.join("original.png")).unwrap();
+        (stored, pending, fast)
+    }
+
+    #[test]
+    fn deadline_retries_learn_and_stop_after_two_attempts() {
+        let root = test_root("compression-retry-limit");
+        let timeout = || Err(io::Error::new(io::ErrorKind::TimedOut, "simulated timeout"));
+        for killed in [false, true] {
+            let (stored, request, fast) = queued_fast_original(&root);
+            let original = stored.directory.join("original.png");
+            compress_one_adopted_with(&root, Instant::now() + Duration::from_secs(3), |_, _, _| {
+                std::thread::sleep(Duration::from_millis(300));
+                timeout()
+            })
+            .unwrap();
+            let status = CompressionRequest::read(&mut File::open(&request).unwrap()).unwrap();
+            assert_eq!(status.attempts, 1);
+            assert!(status.measured >= Duration::from_millis(300));
+            assert!(status.in_progress.is_none());
+
+            compress_one_adopted_with(
+                &root,
+                Instant::now() + Duration::from_millis(280),
+                |_, _, _| panic!("the updated estimate must defer this attempt"),
+            )
+            .unwrap();
+            let status = CompressionRequest::read(&mut File::open(&request).unwrap()).unwrap();
+            assert_eq!(status.attempts, 1);
+
+            if killed {
+                let interrupted = std::panic::catch_unwind(|| {
+                    compress_one_adopted_with(
+                        &root,
+                        Instant::now() + Duration::from_secs(3),
+                        |_, _, _| panic!("simulated termination before reporting elapsed time"),
+                    )
+                    .unwrap();
+                });
+                assert!(interrupted.is_err());
+                let status = CompressionRequest::read(&mut File::open(&request).unwrap()).unwrap();
+                assert_eq!(status.attempts, 2);
+                assert!(status.in_progress.is_some());
+            } else {
+                compress_one_adopted_with(
+                    &root,
+                    Instant::now() + Duration::from_secs(3),
+                    |_, _, _| timeout(),
+                )
+                .unwrap();
+                assert!(!request.exists());
+            }
+
+            compress_one_adopted_with(&root, Instant::now() + Duration::from_secs(3), |_, _, _| {
+                panic!("two recorded attempts must prevent a third encode")
+            })
+            .unwrap();
+            assert!(!request.exists());
+            assert_eq!(fs::read(original).unwrap(), fast);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bad_requests_do_not_block_later_compression() {
+        let root = test_root("bad-compression-requests");
+        let (_, unreadable, _) = queued_fast_original(&root);
+        fs::write(&unreadable, [0xff, 0xfe]).unwrap();
+        let (_, invalid, _) = queued_fast_original(&root);
+        fs::write(&invalid, "../wrong-directory").unwrap();
+        let (short_capture, short, _) = queued_fast_original(&root);
+        let short_original = short_capture.directory.join("original.png");
+        fs::write(&short_original, b"short read").unwrap();
+        let (wrong_capture, wrong, _) = queued_fast_original(&root);
+        let wrong_original = wrong_capture.directory.join("original.png");
+        let wrong_image = Image::new(1, 1, vec![0, 1, 2, 255]).unwrap();
+        let wrong_bytes = fast_png(&wrong_image).unwrap();
+        fs::write(&wrong_original, &wrong_bytes).unwrap();
+        let (valid_capture, valid, valid_bytes) = queued_fast_original(&root);
+
+        compress_one_adopted(&root, Instant::now() + Duration::from_secs(3)).unwrap();
+        for request in [unreadable, invalid, short, wrong, valid] {
+            assert!(!request.exists(), "{}", request.display());
+        }
+        assert_eq!(fs::read(short_original).unwrap(), b"short read");
+        assert_eq!(fs::read(wrong_original).unwrap(), wrong_bytes);
+        verify_image(
+            &valid_capture.directory.join("original.png"),
+            &decode_original(&valid_bytes).unwrap(),
+        )
+        .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn requests_for_deleted_and_missing_ids_are_removed() {
+        let root = test_root("stale-compression-requests");
+        let (deleted, deleted_request, fast) = queued_fast_original(&root);
+        {
+            let _lock = lock(&root).unwrap();
+            let (mut file, bytes) = journal(&root).unwrap();
+            append(
+                &mut file,
+                &bytes,
+                [Record::Deleted {
+                    id: deleted.id,
+                    extra: vec![],
+                }],
+            )
+            .unwrap();
+        }
+        let tmp = root.join("tmp");
+        let missing = tmp.join(format!("{}.compress", CaptureId::new(11, 0)));
+        fs::write(&missing, "no matching original").unwrap();
+        let active_id = CaptureId::new(12, 0);
+        let active = tmp.join(format!("{active_id}.compress"));
+        fs::write(&active, "adoption in progress").unwrap();
+        fs::write(tmp.join(format!("{active_id}.pending")), []).unwrap();
+
+        compress_one_adopted_with(&root, Instant::now() + Duration::from_secs(3), |_, _, _| {
+            panic!("none of these requests should start compression")
+        })
+        .unwrap();
+        assert!(!deleted_request.exists());
+        assert!(!missing.exists());
+        assert!(active.exists());
+        assert_eq!(
+            fs::read(deleted.directory.join("original.png")).unwrap(),
+            fast
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -836,7 +3109,7 @@ mod tests {
         let root = test_root("torn-creation");
         let bounds = Rect::new(0, 0, 1, 1);
         let shot = sample(bounds, std::slice::from_ref(&bounds));
-        let result = store_with(&root, &shot, &[12], |stage| {
+        let result = store_with(&root, &shot, &[12], false, |stage| {
             if stage == Stage::Journal {
                 Err(io::Error::other("interrupted"))
             } else {
@@ -863,7 +3136,7 @@ mod tests {
         let root = test_root("live");
         let bounds = Rect::new(0, 0, 1, 1);
         let shot = sample(bounds, std::slice::from_ref(&bounds));
-        let stored = store_with(&root, &shot, &[17], |stage| {
+        let stored = store_with(&root, &shot, &[17], false, |stage| {
             if stage == Stage::Original {
                 recover(&root, None)?;
                 assert_eq!(fs::read_dir(root.join("tmp"))?.count(), 1);
@@ -967,7 +3240,7 @@ mod tests {
                 ..Fields::default()
             },
             bounds,
-            pointer: (0, 0),
+            pointer: Some((0, 0)),
             displays: "",
             coverage: &[bounds],
             cursor: None,
@@ -1020,9 +3293,10 @@ mod tests {
             "saved",
             Some(&export),
             "GDI copy used",
+            &[],
         )
         .unwrap();
-        finish(&path, &b, None, "cancelled", None, "unused").unwrap();
+        finish(&path, &b, None, "cancelled", None, "unused", &[]).unwrap();
         let replay = journal::replay(&fs::read_to_string(path.join("journal.txt")).unwrap());
         assert_eq!(replay.damaged, 1);
         assert_eq!(replay.captures.len(), 2);

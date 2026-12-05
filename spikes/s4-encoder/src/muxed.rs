@@ -6,8 +6,9 @@ use crate::{
 use mdcap_mux::{
     av1, avc,
     entry::{Colour, ColourBoxes},
-    fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample},
+    fragment::{AudioOutcome, Codec, Cutting, FragmentWriter, VideoFormat, VideoSample},
     hevc,
+    sink::{FragmentBatch, FragmentFile},
 };
 use std::{
     fs::File,
@@ -21,7 +22,7 @@ use windows::{core::*, Win32::Media::MediaFoundation::*};
 pub struct Muxed {
     writer: FragmentWriter,
     codec: Codec,
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<FragmentBatch>,
     disk: JoinHandle<std::io::Result<()>>,
     trace: Option<File>,
     path: PathBuf,
@@ -58,12 +59,14 @@ impl Muxed {
         } else {
             None
         };
-        let mut file = File::create_new(path)?;
-        let (tx, rx) = sync_channel::<Vec<u8>>(4);
+        let mut file = FragmentFile::create(path)?;
+        let (tx, rx) = sync_channel::<FragmentBatch>(4);
         let disk = std::thread::spawn(move || {
-            for piece in rx {
-                file.write_all(&piece)?;
-                file.sync_data()?;
+            for batch in rx {
+                let report = file.write_batch(batch)?;
+                if report.failed_patches != 0 || report.patch_sync_failed {
+                    eprintln!("fragment duration edits: {report:?}");
+                }
             }
             Ok(())
         });
@@ -83,10 +86,11 @@ impl Muxed {
                 .then_some(c.offset + i64::from(c.seconds) * 10_000_000),
         })
     }
-    fn piece(&self, bytes: Vec<u8>) -> Result<()> {
-        if !bytes.is_empty() {
+    fn piece(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let batch = FragmentBatch::take(&mut self.writer, bytes);
+        if !batch.is_empty() {
             self.tx
-                .send(bytes)
+                .send(batch)
                 .map_err(|_| fail("fragment disk worker stopped"))?;
         }
         Ok(())
@@ -99,7 +103,9 @@ impl Muxed {
                 if stamp >= until {
                     break;
                 }
-                self.writer.push_audio(frame, stamp);
+                if let AudioOutcome::Dropped(reason) = self.writer.push_audio(frame, stamp) {
+                    eprintln!("dropped AAC packet: {reason:?}");
+                }
                 self.audio_index += 1;
             }
         }
@@ -107,10 +113,13 @@ impl Muxed {
     pub unsafe fn push(&mut self, m: &IMFTransform, s: &IMFSample) -> Result<()> {
         let time = s.GetSampleTime()?;
         let duration = s.GetSampleDuration()?;
-        let dts = s
-            .GetUINT64(&MFSampleExtension_DecodeTimestamp)
-            .map(|n| n as i64)
-            .unwrap_or(time);
+        let dts = match s.GetUINT64(&MFSampleExtension_DecodeTimestamp) {
+            Ok(value) => value as i64,
+            Err(e) if self.trace.is_some() => {
+                return crate::at(Err(e), "MFT output is missing DTS in the matrix trace");
+            }
+            Err(_) => time,
+        };
         let key = s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
         let mut data = tone::bytes(s)?;
         let inband = key

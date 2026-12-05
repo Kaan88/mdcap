@@ -28,19 +28,35 @@ pub fn require(ok: bool, msg: impl AsRef<str>) -> Result<()> {
         Err(fail(msg.as_ref()))
     }
 }
-impl Expected {
-    pub fn load(path: &Path, killed: bool, variable: bool) -> Result<Self> {
-        let trace = fs::read_to_string(path.with_extension("trace"))?;
-        let mut rows = Vec::new();
-        for line in trace.lines() {
+
+fn trace_rows(trace: &str, killed: bool) -> Result<Vec<Vec<i64>>> {
+    let trace = if trace.ends_with('\n') {
+        trace
+    } else {
+        require(killed, "MFT trace is missing its final newline")?;
+        // A kill can interrupt one of the writes made while formatting the last row.
+        // That sample has not reached the muxer yet.
+        trace.rsplit_once('\n').map_or("", |(complete, _)| complete)
+    };
+    trace
+        .lines()
+        .map(|line| {
             let cols = line
                 .split_whitespace()
                 .map(str::parse::<i64>)
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|_| fail("invalid trace integer"))?;
             require(cols.len() == 5, "incomplete MFT trace row")?;
-            rows.push(cols);
-        }
+            require(cols[0] == cols[1], "raw MFT output PTS differs from DTS")?;
+            Ok(cols)
+        })
+        .collect()
+}
+
+impl Expected {
+    pub fn load(path: &Path, killed: bool, variable: bool) -> Result<Self> {
+        let trace = fs::read_to_string(path.with_extension("trace"))?;
+        let rows = trace_rows(&trace, killed)?;
         require(rows.len() > 1 && rows[0][3] == 1, "missing first coded key")?;
         let origin = if variable { 0 } else { rows[0][1] };
         if variable {
@@ -162,5 +178,26 @@ impl Expected {
             out.end += b - a;
         }
         Ok((out, kept))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn killed_trace_ignores_only_the_unterminated_final_row() {
+        assert_eq!(
+            trace_rows("0 0 100 1 1\n100", true).unwrap(),
+            [[0, 0, 100, 1, 1]]
+        );
+        assert_eq!(
+            trace_rows("0 0 100 1 1\n100 100 100 0 0\n", true)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(trace_rows("0 0 100 1 1\n100", false).is_err());
+        assert!(trace_rows("0 0 100 1 1\n100\n200", true).is_err());
     }
 }

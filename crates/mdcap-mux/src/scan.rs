@@ -4,7 +4,8 @@
 //! header, then for the whole `moov` or `moof` when it meets one, and skips each `mdat` by its
 //! size. The caller owns the file and answers each [`Need`] with the bytes asked for. The walk
 //! stops at the first box that is cut short or makes no sense; a fragment counts only when its
-//! `moof` was read and its whole `mdat` is in the file with every sample inside it.
+//! `moof` was read and its whole `mdat` is in the file with every sample inside it. A whole
+//! fragment's explicit decode times bound the preceding samples on the same tracks.
 //!
 //! The result, [`Scanned`], says where the last whole fragment ends (truncate the file there),
 //! how long the video plays, and holds the sample records for [`crate::movie::progressive`].
@@ -68,8 +69,7 @@ pub struct Scan {
     done: bool,
     movie: Option<Movie>,
     trex: Vec<Trex>,
-    pending: Option<Vec<(usize, Sample)>>,
-    pending_times: Vec<u64>,
+    pending: Option<Fragment>,
     times: Vec<u64>,
     whole_end: u64,
     fragments: usize,
@@ -87,7 +87,6 @@ impl Scan {
             movie: None,
             trex: Vec::new(),
             pending: None,
-            pending_times: Vec::new(),
             times: Vec::new(),
             whole_end: 0,
             fragments: 0,
@@ -150,10 +149,7 @@ impl Scan {
                 } else {
                     let (m, trex) = (self.movie.as_ref(), &self.trex);
                     match m.and_then(|m| parse_moof(body, start, m, trex, &self.times)) {
-                        Some((samples, times)) => {
-                            self.pending = Some(samples);
-                            self.pending_times = times;
-                        }
+                        Some(fragment) => self.pending = Some(fragment),
                         None => return self.stop("a fragment header is damaged"),
                     }
                 }
@@ -194,20 +190,43 @@ impl Scan {
                 return;
             }
             b"mdat" => {
-                if let Some(samples) = self.pending.take() {
+                if let Some(fragment) = self.pending.take() {
                     let body = self.pos + hlen as u64;
-                    if samples
+                    if fragment
+                        .samples
                         .iter()
                         .any(|(_, s)| s.offset < body || s.offset + s.size as u64 > end)
                     {
                         return self.stop("a fragment's samples lie outside its media data");
                     }
                     if let Some(m) = self.movie.as_mut() {
-                        for (ti, s) in samples {
+                        if fragment.anchors.iter().any(|&(ti, start)| {
+                            m.tracks[ti]
+                                .samples
+                                .last()
+                                .is_some_and(|last| start <= last.time)
+                        }) {
+                            return self
+                                .stop("a fragment's decode time overlaps a prior sample start");
+                        }
+                        for (ti, start) in fragment.anchors {
+                            let track = &mut m.tracks[ti];
+                            if let Some(last) = track.samples.last_mut() {
+                                let bound = (start - last.time).min(u64::from(u32::MAX)) as u32;
+                                // Video holds until the next boundary. A missing patch can
+                                // leave it short, and an interrupted patch can make it too long.
+                                last.duration = if track.kind == Kind::Video {
+                                    bound
+                                } else {
+                                    last.duration.min(bound)
+                                };
+                            }
+                        }
+                        for (ti, s) in fragment.samples {
                             m.tracks[ti].samples.push(s);
                         }
                     }
-                    self.times = std::mem::take(&mut self.pending_times);
+                    self.times = fragment.times;
                     self.fragments += 1;
                     self.whole_end = end;
                 }
@@ -309,7 +328,11 @@ fn parse_moov(body: &[u8]) -> Option<(Movie, Vec<Trex>)> {
     Some((movie, trex))
 }
 
-type Fragment = (Vec<(usize, Sample)>, Vec<u64>);
+struct Fragment {
+    samples: Vec<(usize, Sample)>,
+    times: Vec<u64>,
+    anchors: Vec<(usize, u64)>,
+}
 
 fn parse_moof(
     body: &[u8],
@@ -319,6 +342,7 @@ fn parse_moof(
     times: &[u64],
 ) -> Option<Fragment> {
     let mut out = Vec::new();
+    let mut anchors = Vec::new();
     let mut times = times.to_vec();
     let mut prev_end: Option<u64> = None;
     for b in children(body) {
@@ -369,6 +393,7 @@ fn parse_moof(
             } else {
                 be32(tfdt, 4)? as u64
             };
+            anchors.push((ti, times[ti]));
         }
         let mut cursor = base;
         for r in children(traf) {
@@ -430,7 +455,11 @@ fn parse_moof(
         }
         prev_end = Some(cursor);
     }
-    Some((out, times))
+    Some(Fragment {
+        samples: out,
+        times,
+        anchors,
+    })
 }
 
 #[cfg(test)]

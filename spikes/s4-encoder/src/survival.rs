@@ -88,6 +88,37 @@ pub unsafe fn verify(path: &Path) -> Result<(u64, f64)> {
     decoded
 }
 
+pub unsafe fn verify_audio(path: &Path) -> Result<u64> {
+    let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+    let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+    reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+    reader.SetStreamSelection(audio, true)?;
+    let pcm = MFCreateMediaType()?;
+    pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+    pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+    reader.SetCurrentMediaType(audio, None, &pcm)?;
+    let align = reader
+        .GetCurrentMediaType(audio)?
+        .GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT)?;
+    if align == 0 {
+        return Err(fail("decoded audio has zero block alignment"));
+    }
+    let mut count = 0;
+    loop {
+        let (mut flags, mut sample) = (0, None);
+        reader.ReadSample(audio, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return Err(fail("source reported an audio decoder error"));
+        }
+        if let Some(s) = sample {
+            count += u64::from(s.GetTotalLength()? / align);
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            return Ok(count);
+        }
+    }
+}
+
 pub unsafe fn kill(args: &[String]) -> Result<()> {
     let mut record_args = Vec::new();
     let mut requested = 5.0;

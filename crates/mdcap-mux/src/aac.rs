@@ -22,10 +22,14 @@ pub struct AudioConfig {
 /// Only AAC-LC (object type 2) with a channel configuration from 1 to 7 is taken; anything else
 /// gives [`Error::BadAudioConfig`].
 pub fn parse_config(asc: &[u8]) -> Result<AudioConfig, Error> {
+    config_and_frame_samples(asc).map(|(config, _)| config)
+}
+
+pub(crate) fn config_and_frame_samples(asc: &[u8]) -> Result<(AudioConfig, u32), Error> {
     read(asc).ok_or(Error::BadAudioConfig)
 }
 
-fn read(asc: &[u8]) -> Option<AudioConfig> {
+fn read(asc: &[u8]) -> Option<(AudioConfig, u32)> {
     let mut b = Bits::new(asc);
     let mut aot = b.bits(5)?;
     if aot == 31 {
@@ -46,10 +50,14 @@ fn read(asc: &[u8]) -> Option<AudioConfig> {
         7 => 8,
         _ => return None,
     };
-    (sample_rate > 0).then_some(AudioConfig {
-        sample_rate,
-        channels,
-    })
+    let samples = if b.bits(1) == Some(1) { 960 } else { 1024 };
+    (sample_rate > 0).then_some((
+        AudioConfig {
+            sample_rate,
+            channels,
+        },
+        samples,
+    ))
 }
 
 fn descriptor(o: &mut Out, tag: u8, body: &[u8]) {
@@ -91,6 +99,12 @@ pub fn esds(asc: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aac_lc_frame_length_flag_selects_the_packet_sample_count() {
+        assert_eq!(config_and_frame_samples(&[0x11, 0x90]).unwrap().1, 1024);
+        assert_eq!(config_and_frame_samples(&[0x11, 0x94]).unwrap().1, 960);
+    }
 
     #[test]
     fn the_usual_configs_read_as_their_rate_and_channels() {

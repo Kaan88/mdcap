@@ -121,6 +121,82 @@ fn two_ranges_close_up_with_no_gap_and_sound_stays_in_step() {
 }
 
 #[test]
+fn legacy_cut_aligns_audio_to_the_key_presentation_time() {
+    let mut m = regular(35, 10);
+    for v in &mut m.tracks[0].samples {
+        v.cto = 100;
+    }
+    let keep = [(SEC + SEC / 10, 2 * SEC + SEC / 10)];
+    let edited = cut(&m, &keep, Snap::Inward).unwrap();
+    assert_eq!(edited.kept, keep);
+    let mut source = vec![0; 1_001_000];
+    source[1_000_200] = 0xde; // Audio at the key's DTS is outside the cut.
+    source[1_000_220] = 0xab; // Audio at the key's PTS begins the cut.
+    let out = edited.rewrite.assemble(&source).unwrap();
+    let video = table_samples(&out, 0);
+    let audio = table_samples(&out, 1);
+    assert_eq!(video.len(), 10);
+    assert_eq!(audio.len(), 20);
+    assert_eq!((video[0].2, audio[0].2), (0, 0));
+    assert!(find(&out, &["moov", "trak", "mdia", "minf", "stbl", "ctts"]).is_empty());
+    assert_eq!(out[audio[0].0 as usize], 0xab);
+    assert_eq!(
+        groups(m.video().unwrap()).last().unwrap().3,
+        (35 + 1) * SEC / 10
+    );
+}
+
+#[test]
+fn legacy_multi_range_cut_closes_both_tracks_on_presentation_boundaries() {
+    let mut m = regular(45, 10);
+    for (i, v) in m.tracks[0].samples.iter_mut().enumerate() {
+        v.cto = if i < 20 {
+            100
+        } else if i == 21 {
+            250
+        } else {
+            200
+        };
+    }
+    let keep = [(SEC / 10, 11 * SEC / 10), (22 * SEC / 10, 32 * SEC / 10)];
+    let edited = cut(&m, &keep, Snap::Inward).unwrap();
+    assert_eq!(edited.kept, keep);
+    let mut source = vec![0; 1_001_000];
+    source[1_000_020] = 0xab;
+    source[1_000_440] = 0xcd;
+    let out = edited.rewrite.assemble(&source).unwrap();
+    let video = table_samples(&out, 0);
+    let audio = table_samples(&out, 1);
+    assert_eq!((video.len(), audio.len()), (20, 40));
+    assert_eq!(
+        (video[0].2, audio[0].2, video[10].2, audio[20].2),
+        (0, 0, 1000, 1000)
+    );
+    assert_eq!(
+        (out[audio[0].0 as usize], out[audio[20].0 as usize]),
+        (0xab, 0xcd)
+    );
+    let ctts = one(
+        &out,
+        None,
+        &["moov", "trak", "mdia", "minf", "stbl", "ctts"],
+    );
+    assert_eq!(rd32(&out, ctts.body + 4), 3);
+    assert_eq!(
+        (rd32(&out, ctts.body + 8), rd32(&out, ctts.body + 12)),
+        (11, 0)
+    );
+    assert_eq!(
+        (rd32(&out, ctts.body + 16), rd32(&out, ctts.body + 20)),
+        (1, 50)
+    );
+    assert_eq!(
+        (rd32(&out, ctts.body + 24), rd32(&out, ctts.body + 28)),
+        (8, 0)
+    );
+}
+
+#[test]
 fn a_cut_of_a_real_recording_keeps_the_key_frame_first_and_the_bytes_right() {
     let fr = frames(Codec::Hevc, 240, 30, 60, false);
     let (file, w, _) = record(Codec::Hevc, &fr, true, Cutting::After(SEC));

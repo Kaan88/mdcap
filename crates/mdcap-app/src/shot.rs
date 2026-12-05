@@ -2,17 +2,20 @@
 
 mod aim;
 mod hdr;
+mod live;
 mod script;
 
 use mdcap_capture::{
-    Capture, ClipboardError, Clock, Event, GpuJob, Notice, Overlay, Snapshot, Tile, Wake,
-    activation_count, display_bounds, foreground, next_event, publish_clipboard,
+    BackgroundThread, Capture, ClipboardError, Clock, Display, EarlyKeys, Event, FrozenPixels,
+    HiddenSurfaces, Notice, Overlay, Snapshot, Tile, Wake, activation_count, display_bounds,
+    foreground, next_event, publish_clipboard,
 };
 use mdcap_clip::{formats::Formats, pixels::Pixels};
-use mdcap_draw::{Bar, Button, Draw, Look};
+use mdcap_draw::{Bar, Button, Draw, Look, Sprite};
 use mdcap_model::{
-    geom::Rect,
+    geom::{Pt, Rect},
     keytable::{After, Mode},
+    overlay::{RegionDisplay, RepeatRegion},
 };
 use mdcap_proto::{FromChild, Outcome, ToChild, exit};
 use std::{
@@ -20,11 +23,12 @@ use std::{
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use aim::{Action, Aim};
@@ -42,11 +46,17 @@ struct Options {
     hdr_copy_test: bool,
     light: bool,
     standby: bool,
+    precreate_overlay: bool,
     inject: Option<Injection>,
 }
 
 #[derive(Clone, Copy)]
 enum Injection {
+    WorkerPanic,
+    Metadata,
+    RebuildPanic,
+    PreviewPanic,
+    Repaint,
     Panic,
     Error,
 }
@@ -92,6 +102,11 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
             Some("--inject") => {
                 options.inject = Some(match value()?.to_str() {
                     Some("panic-in-interact") => Injection::Panic,
+                    Some("panic-in-library") => Injection::WorkerPanic,
+                    Some("metadata-failure") => Injection::Metadata,
+                    Some("panic-in-rebuild") => Injection::RebuildPanic,
+                    Some("panic-in-preview") => Injection::PreviewPanic,
+                    Some("repaint-failure") => Injection::Repaint,
                     Some("error-in-interact") => Injection::Error,
                     _ => return Err("Unrecognised injection".into()),
                 })
@@ -102,6 +117,7 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
             Some("--hdr-copy-test") => options.hdr_copy_test = true,
             Some("--light") => options.light = true,
             Some("--standby") => options.standby = true,
+            Some("--precreate-overlay") => options.precreate_overlay = true,
             _ => return Err(format!("Unknown argument {}", flag.to_string_lossy())),
         }
     }
@@ -112,6 +128,14 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
     }
     if options.hdr_copy_test && (options.script.is_none() || !options.no_clipboard) {
         return Err("The HDR copy test requires --script and --no-clipboard".into());
+    }
+    if options.precreate_overlay
+        && (!options.standby
+            || !options.no_clipboard
+            || options.library.is_none()
+            || options.folder.is_none())
+    {
+        return Err("The hidden-window experiment requires isolated standby test arguments".into());
     }
     Ok(options)
 }
@@ -149,6 +173,19 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
             let _ = send(FromChild::Failed { reason });
             return exit::BAD_ARGUMENTS;
         }
+    };
+    let hidden = if options.precreate_overlay {
+        match display_bounds().and_then(|displays| HiddenSurfaces::prepare(&displays)) {
+            Ok(windows) => Some(windows),
+            Err(error) => {
+                let _ = send(FromChild::Failed {
+                    reason: format!("Pre-create hidden overlay: {error}"),
+                });
+                return exit::FAILED;
+            }
+        }
+    } else {
+        None
     };
     let mut received = None;
     let mut parsed = None;
@@ -189,26 +226,85 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
         None
     };
     let stored = Mutex::new(None);
+    let live_workers = LiveWorkers::default();
+    let recovery_root = options.library.clone();
     // The role owns this process. Report panics after windows and workers have unwound.
     std::panic::set_hook(Box::new(|_| {}));
-    let result = std::panic::catch_unwind(|| take(options, stamp, received, parsed, &stored));
+    let result = std::panic::catch_unwind(|| {
+        take(
+            options,
+            stamp,
+            received,
+            parsed,
+            &stored,
+            hidden,
+            &live_workers,
+        )
+    });
     let reason = match result {
-        Ok(Ok(())) => return exit::OK,
-        Ok(Err(error)) => error.to_string(),
-        Err(panic) => format!(
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(panic) => Some(format!(
             "Capture interrupted: {}",
             panic
                 .downcast_ref::<&str>()
                 .copied()
                 .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("unexpected panic")
-        ),
+        )),
     };
-    let _ = send_line(&failed_line(
-        reason,
-        stored.into_inner().unwrap_or_default().as_deref(),
-    ));
-    exit::FAILED
+    let stored = stored.into_inner().unwrap_or_else(|e| e.into_inner());
+    let status = if let Some(reason) = reason {
+        let _ = send_line(&failed_line(reason, stored.as_deref()));
+        exit::FAILED
+    } else {
+        exit::OK
+    };
+    let joined = join_live_workers(
+        &mut live_workers.lock().unwrap_or_else(|e| e.into_inner()),
+        Instant::now() + LIVE_EXIT_GRACE,
+    );
+    if !joined {
+        let message =
+            "Live capture worker missed the 500 ms shutdown deadline; terminating capture child";
+        eprintln!("{message}");
+        if let (Some(id), Ok(root)) = (
+            stored,
+            recovery_root.map_or_else(mdcap_library::default_root, Ok),
+        ) && let Ok(mut log) = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("log").join(format!("shot-{id}.log")))
+        {
+            let _ = writeln!(log, "\n{message}");
+        }
+        mdcap_capture::terminate_shot_process(status as u32);
+    }
+    status
+}
+
+type LiveWorkers = Arc<Mutex<Vec<thread::JoinHandle<()>>>>;
+
+const LIVE_EXIT_GRACE: Duration = Duration::from_millis(500);
+
+fn join_live_workers(workers: &mut Vec<thread::JoinHandle<()>>, deadline: Instant) -> bool {
+    while let Some(worker) = workers.last() {
+        match mdcap_capture::wait_for_live_worker(
+            worker,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(true) => {
+                if workers.pop().unwrap().join().is_err() {
+                    eprintln!("Live capture worker panicked before shutdown");
+                }
+            }
+            Ok(false) => return false,
+            Err(error) => {
+                eprintln!("Could not wait for live capture worker: {error}");
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn failed_line(reason: String, id: Option<&str>) -> String {
@@ -227,10 +323,16 @@ type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
 struct Pick {
     action: Action,
     rect: Option<Rect>,
+    rounded: Option<mdcap_model::overlay::Rounded>,
+    window: Option<(usize, u32)>,
+    repeat: Option<RepeatRegion>,
+    picture: live::PickedPicture,
 }
 
 enum Request {
     Log(String),
+    Interest(hdr::Interest),
+    Colour(String),
     Pick(Pick, Instant),
 }
 
@@ -268,6 +370,10 @@ fn quiet_pick(rect: Option<Rect>) -> Pick {
             Action::NoWindow
         },
         rect,
+        rounded: None,
+        window: None,
+        repeat: None,
+        picture: live::PickedPicture::Key,
     }
 }
 
@@ -277,6 +383,7 @@ struct Report {
     outcome: Outcome,
     notice: String,
     failure: Option<String>,
+    thumbnail: Option<(mdshared_text::image::Image, PathBuf)>,
 }
 
 struct Trace {
@@ -310,15 +417,16 @@ struct RunTime {
     scripted: bool,
 }
 
-struct Frozen<'a> {
-    pixels: &'a [u32],
+struct Frozen {
+    pixels: FrozenPixels,
     source: mdcap_capture::Source,
     bounds: Rect,
     coverage: Vec<Rect>,
-    pointer: mdcap_model::geom::Pt,
-    time_ms: u64,
+    region_displays: Vec<RegionDisplay>,
+    pointer: Option<Pt>,
     displays: String,
     cursor: Option<mdshared_text::image::Image>,
+    windows: Vec<Rect>,
 }
 
 fn take(
@@ -327,281 +435,547 @@ fn take(
     received: Option<u64>,
     parsed: Option<u64>,
     stored_id: &Mutex<Option<String>>,
+    mut hidden: Option<HiddenSurfaces>,
+    live_workers: &LiveWorkers,
 ) -> ResultBox<()> {
     let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
     if !matches!(
         mode,
-        Mode::Select | Mode::Window | Mode::Display | Mode::AllDisplays
+        Mode::Select | Mode::Window | Mode::Display | Mode::AllDisplays | Mode::LastRegion
     ) {
         return Err(format!("Mode {} is not in M1", mode.to_text()).into());
     }
     let clock = Clock::new()?;
     let start = stamp.unwrap_or_else(|| clock.now());
-    let capture_started = clock.now();
-    let capture = Capture::take(clock)?;
-    let captured = Snapshot::sample()?;
-    let trace = Trace {
-        before: captured.foreground,
-        messages: activation_count(),
-        pixels_ms: clock.ms(start, capture.held),
-    };
-    let quiet = options.after == Some(After::Quiet);
-    let needs_overlay = !options.headless && (!quiet || *mode == Mode::Select);
+    let mut quiet = options.after == Some(After::Quiet);
+    let mut needs_overlay = !options.headless && (!quiet || *mode == Mode::Select);
     let profile = std::env::var_os("MDCAP_PROFILE").is_some() && options.script.is_some();
-    let layouts_begin = clock.now();
-    let layouts = if needs_overlay {
-        display_bounds()?
-    } else {
-        Vec::new()
-    };
-    let preparing = clock.now();
-    let mut prepared = if needs_overlay {
-        Overlay::open(&capture, &layouts, clock).map(Some)
-    } else {
-        Ok(None)
-    };
-    let visible = clock.now();
-    let mut timings = None;
-    let mut key_gap_us = 0;
-    if let Ok(Some(overlay)) = &mut prepared {
-        let input = overlay.enable_input(
-            options.script.is_none() && options.inject.is_none(),
-            profile,
-            clock,
-        );
-        timings = Some(overlay.presentation_us);
-        key_gap_us = clock.us(visible, clock.now());
-        if let Err(error) = input {
-            prepared = Err(error);
-        }
+    let begin_keys = clock.now();
+    let early =
+        EarlyKeys::register(needs_overlay && options.script.is_none() && options.inject.is_none());
+    if profile {
+        EarlyKeys::measure_spare_keys();
     }
-    let flush_us = capture.flush(clock)?;
+    let capture_started = clock.now();
+    let early_keys_us = clock.us(begin_keys, capture_started);
+    let root = options
+        .library
+        .clone()
+        .map_or_else(mdcap_library::default_root, Ok)?;
+    let capture = Capture::take(clock)?;
+    let cleanup_root = root.clone();
+    let cleanup_folder = options.folder.clone();
+    let gpu_flights = Arc::new(Mutex::new(Vec::<hdr::Flight>::new()));
+    let cleanup_flights = Arc::clone(&gpu_flights);
+    let cleanup_live = Arc::clone(live_workers);
+    // Declared outside the writer and input scopes so their work has unwound before recovery.
+    let mut recovery = RecoverOnExit {
+        stored_id,
+        recover: Some(move || {
+            bounded_recovery(
+                move || {
+                    cleanup_flights
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .all(hdr::Flight::is_finished)
+                        && cleanup_live
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .all(thread::JoinHandle::is_finished)
+                },
+                move |deadline| {
+                    let folder = cleanup_folder.map_or_else(mdcap_library::default_folder, Ok);
+                    if let Err(error) = mdcap_library::recover_until(
+                        &cleanup_root,
+                        folder.as_deref().ok(),
+                        deadline,
+                    ) {
+                        eprintln!("Library recovery: {error}");
+                    }
+                },
+            )
+        }),
+    };
     let bounds = capture.rect;
-    let metadata = thread::spawn(move || captured.read(clock, bounds))
-        .join()
-        .map_err(|_| "Desktop metadata worker stopped")??;
-    let capture_log = format!(
-        "profile pipe_us={} dispatch_us={} setup_us={} blit_us={} metadata_us={}",
-        clock.us(start, received.unwrap_or(start)),
-        clock.us(received.unwrap_or(start), capture_started),
-        clock.us(capture_started, capture.blit_started),
-        clock.us(capture.blit_started, capture.held),
-        metadata.metadata_us.into_iter().sum::<u32>()
-    );
-    let first_frame = if profile {
-        timings.map(|[class,image,upload,shade,dim,keys,wheel,show,dwm]| {
+    let mut warnings = Vec::new();
+    let flushed = capture.flush(clock);
+    let flushed = if matches!(options.inject, Some(Injection::Metadata)) {
+        Err("injected GDI flush failure".into())
+    } else {
+        flushed.map_err(|e| e.to_string())
+    };
+    let flush_us = best_effort(flushed, "GDI flush", 0, &mut warnings);
+    let pixels = capture.share();
+    let wake = Wake::current();
+    let origin = (!matches!(options.inject, Some(Injection::Metadata)))
+        .then(|| (foreground(), mdcap_capture::pointer_position()));
+    let result = thread::scope(|early_scope| -> ResultBox<()> {
+        let (stored_tx, stored_rx) = mpsc::channel();
+        let (start_pixels, start_root) = (pixels.clone(), root.clone());
+        let inject_metadata = matches!(options.inject, Some(Injection::Metadata));
+        early_scope.spawn(move || {
+            let result = durable_original(
+                &start_root,
+                start_pixels.as_ref(),
+                bounds,
+                clock,
+                start,
+                inject_metadata,
+                origin,
+            )
+            .map_err(|error| error.to_string());
+            if let Ok(commit) = &result {
+                *stored_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(commit.stored.id.to_text());
+            }
+            let _ = stored_tx.send(result);
+            wake.post();
+        });
+        let captured = if inject_metadata {
+            Err("injected snapshot failure".to_owned())
+        } else {
+            Snapshot::sample().map_err(|e| e.to_string())
+        };
+        let captured = best_effort(captured.map(Some), "snapshot", None, &mut warnings);
+
+        let sampled_pointer = origin
+            .and_then(|(_, pointer)| pointer)
+            .or_else(|| captured.as_ref().map(Snapshot::pointer));
+        let trace = Trace {
+            before: captured
+                .as_ref()
+                .map_or_else(foreground, |snapshot| snapshot.foreground),
+            messages: activation_count(),
+            pixels_ms: clock.ms(start, capture.held),
+        };
+        let layouts_begin = clock.now();
+        let layouts = if needs_overlay {
+            let result = if inject_metadata {
+                Err("injected layout failure".to_owned())
+            } else {
+                display_bounds().map_err(|e| e.to_string())
+            };
+            best_effort(result, "display bounds", vec![bounds], &mut warnings)
+        } else {
+            Vec::new()
+        };
+        let preparing = clock.now();
+        let mut prepared = if needs_overlay {
+            Overlay::open_with_hidden(&capture, &layouts, clock, early, hidden.take()).map(Some)
+        } else {
+            Ok(None)
+        };
+        let mut visible = clock.now();
+        let mut timings = None;
+        let mut key_gap_us = 0;
+        if let Ok(Some(overlay)) = &mut prepared {
+            let input =
+                overlay.enable_input(options.script.is_none() && options.inject.is_none(), clock);
+            timings = Some(overlay.presentation_us);
+            key_gap_us = clock.us(visible, clock.now());
+            if let Err(error) = input {
+                prepared = Err(error);
+            }
+        }
+        let read_metadata = captured.map(|snapshot| {
+            thread::spawn(move || snapshot.read(clock, bounds))
+                .join()
+                .map_err(|_| "Desktop metadata worker stopped".to_owned())
+                .and_then(|result| result.map_err(|e| e.to_string()))
+        });
+        let mut metadata = match read_metadata {
+            Some(result) => {
+                best_effort(result, "metadata", fallback_metadata(bounds), &mut warnings)
+            }
+            None => fallback_metadata(bounds),
+        };
+        if metadata.displays.is_empty() {
+            metadata.displays = fallback_metadata(bounds).displays;
+        }
+        let capture_log = format!(
+            "profile pipe_us={} dispatch_us={} setup_us={} blit_us={} metadata_us={}",
+            clock.us(start, received.unwrap_or(start)),
+            clock.us(received.unwrap_or(start), capture_started),
+            clock.us(capture_started, capture.blit_started),
+            clock.us(capture.blit_started, capture.held),
+            metadata.metadata_us.into_iter().sum::<u32>()
+        );
+        let first_frame = if profile {
+            timings.map(|[class,image,upload,shade,dim,keys,wheel,show,dwm]| {
         let [pointer, displays, windows] = metadata.metadata_us;
-        format!("first_frame parse={} setup={} bitblt={} flush={flush_us} pointer={pointer} displays={displays} windows={windows} prep={} class={class} image={image} upload={upload} shade={shade} dim={dim} keys={keys} key_gap={key_gap_us} wheel={wheel} show={show} dwm={dwm} line_total={}",
+        format!("first_frame parse={} setup={} bitblt={} flush={flush_us} pointer={pointer} displays={displays} windows={windows} prep={} class={class} image={image} upload={upload} shade={shade} dim={dim} early_keys={early_keys_us} keys={keys} key_gap={key_gap_us} wheel={wheel} show={show} dwm={dwm} line_total={}",
             clock.us(received.unwrap_or(start), parsed.unwrap_or(capture_started)), clock.us(capture_started,capture.blit_started),
             clock.us(capture.blit_started,capture.held), clock.us(layouts_begin,preparing), clock.us(received.unwrap_or(start),visible))
     })
-    } else {
-        None
-    };
-    let time = unix_ms()?;
-    let mut aim = Aim::new(
-        capture.rect,
-        metadata.pointer,
-        &metadata.windows,
-        &metadata.displays,
-        mode,
-    );
-    if quiet && *mode == Mode::Window {
-        aim.pick_window();
-    }
-    let root = match &options.library {
-        Some(path) => path.clone(),
-        None => mdcap_library::default_root()?,
-    };
-    let (done, completed) = mpsc::channel();
-    let wake = Wake::current();
-    let pixels = capture.pixels();
-    let source = metadata.source.clone();
-    let mut displays: String = metadata
-        .displays
-        .iter()
-        .map(|d| {
-            format!(
-                "display={},{},{},{},dpi={}\n",
-                d.rect.x, d.rect.y, d.rect.w, d.rect.h, d.dpi
-            )
-        })
-        .collect();
-    let cursor = metadata.cursor.as_ref().and_then(|cursor| {
-        use std::fmt::Write;
-        let _ = writeln!(
-            displays,
-            "pointer_hotspot={},{}",
-            cursor.hotspot.x, cursor.hotspot.y
-        );
-        mdshared_text::image::Image::new(cursor.width, cursor.height, cursor.rgba.clone())
-    });
-    let frozen = Frozen {
-        pixels,
-        source,
-        bounds: capture.rect,
-        coverage: metadata.displays.iter().map(|d| d.rect).collect(),
-        pointer: metadata.pointer,
-        time_ms: time,
-        displays,
-        cursor,
-    };
-    let run_gpu = !options.no_gpu
-        && !options.headless
-        && options.inject.is_none()
-        && prepared.is_ok()
-        && (!needs_overlay || !mdcap_capture::close_requested())
-        && (needs_overlay || aim.selection.rect().is_some());
-    let (gpu, cancel) = if run_gpu {
-        let (job, cancel) = GpuJob::start(frozen.coverage.clone());
-        (Some(job), Some(cancel))
-    } else {
-        (None, None)
-    };
-    thread::scope(|scope| -> ResultBox<()> {
-        // Keep cancellation inside this scope so an error drops it before workers are joined.
-        let mut cancel = cancel;
-        let config = &options;
-        let (sender, requests) = mpsc::channel();
-        let request = Requests {
-            sender,
-            trace: &trace,
-            submitted: false,
-        };
-        request.log(capture_log);
-        if let Some(line) = first_frame {
-            request.log(line);
-        }
-        scope.spawn(move || {
-            let result = write_shot(&root, config, frozen, requests, stored_id, gpu)
-                .map_err(|error| error.to_string());
-            let _ = done.send(result);
-            wake.post();
-        });
-        let mut draw = None;
-        let mut visibility = None;
-        let pick = if options.headless {
-            Pick {
-                action: Action::Save,
-                rect: Some(capture.rect),
-            }
-        } else if quiet && (aim.selection.rect().is_some() || *mode == Mode::Window) {
-            quiet_pick(aim.selection.rect())
         } else {
-            let (loaded, scripts) = mpsc::channel();
-            if let Some(path) = options.script.as_ref() {
-                scope.spawn(move || {
-                    let result = std::fs::read_to_string(path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|text| script::parse(&text));
-                    let _ = loaded.send(result);
-                    wake.post();
-                });
+            None
+        };
+        let mut aim = Aim::new(
+            capture.rect,
+            metadata.pointer,
+            &metadata.windows,
+            &metadata.displays,
+            mode,
+        );
+        let (history_tx, history) = mpsc::channel();
+        let region_displays: Vec<RegionDisplay> =
+            metadata.displays.iter().copied().map(Into::into).collect();
+        if needs_overlay || *mode == Mode::LastRegion {
+            let history_root = root.clone();
+            let history_displays = region_displays.clone();
+            thread::spawn(move || {
+                let _ =
+                    history_tx.send(mdcap_library::last_region(&history_root, &history_displays));
+                wake.post();
+            });
+        }
+        if *mode == Mode::LastRegion && !needs_overlay && !options.headless {
+            aim.last = match history.recv()? {
+                Ok(region) => region,
+                Err(error) => {
+                    warnings.push(format!("Last region: {error}"));
+                    None
+                }
+            };
+            aim.pick_last();
+            if aim.last.is_none() {
+                warnings
+                    .push("No previous region intersects a display; opened aiming overlay".into());
+                needs_overlay = true;
+                quiet = false;
+                aim.wants_last = false;
+                let displays = metadata.displays.iter().map(|d| d.rect).collect::<Vec<_>>();
+                let early =
+                    EarlyKeys::register(options.script.is_none() && options.inject.is_none());
+                prepared =
+                    Overlay::open_with_hidden(&capture, &displays, clock, early, hidden.take())
+                        .and_then(|mut overlay| {
+                            visible = clock.now();
+                            overlay.enable_input(
+                                options.script.is_none() && options.inject.is_none(),
+                                clock,
+                            )?;
+                            Ok(Some(overlay))
+                        });
             }
-            let outcome = (|| -> ResultBox<Pick> {
-                let mut overlay = prepared?.ok_or("No prepared overlay")?;
-                let message = FromChild::Visible {
-                    pixels_ms: clock.ms(start, capture.held),
-                    visible_ms: clock.ms(start, visible),
+        } else if *mode == Mode::LastRegion {
+            aim.wants_last = true;
+        }
+        if quiet && *mode == Mode::Window {
+            aim.pick_window();
+        }
+        let (done, completed) = mpsc::channel();
+        let source = metadata.source.clone();
+        let mut displays: String = metadata
+            .displays
+            .iter()
+            .map(|d| {
+                format!(
+                    "display={},{},{},{},dpi={}\n",
+                    d.rect.x, d.rect.y, d.rect.w, d.rect.h, d.dpi
+                )
+            })
+            .collect();
+        let cursor = metadata.cursor.as_ref().and_then(|cursor| {
+            use std::fmt::Write;
+            let _ = writeln!(
+                displays,
+                "pointer_hotspot={},{}",
+                cursor.hotspot.x, cursor.hotspot.y
+            );
+            mdshared_text::image::Image::new(cursor.width, cursor.height, cursor.rgba.clone())
+        });
+        let frozen = Frozen {
+            pixels,
+            source,
+            bounds: capture.rect,
+            coverage: metadata.displays.iter().map(|d| d.rect).collect(),
+            region_displays,
+            pointer: sampled_pointer,
+            displays,
+            cursor,
+            windows: metadata.windows.iter().map(|w| w.rect).collect(),
+        };
+        let run_gpu = !options.no_gpu
+            && !options.headless
+            && !matches!(
+                options.inject,
+                Some(
+                    Injection::Panic
+                        | Injection::Error
+                        | Injection::WorkerPanic
+                        | Injection::Metadata
+                )
+            )
+            && prepared.is_ok()
+            && (!needs_overlay || !mdcap_capture::close_requested())
+            && (needs_overlay || aim.selection.rect().is_some());
+        thread::scope(|scope| -> ResultBox<()> {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel = CancelOnDrop(Arc::clone(&cancelled));
+            let preview_cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+            let worker_preview_cancel = Arc::clone(&preview_cancel.0);
+            let confirm_state = Arc::new(Mutex::new(None));
+            let worker_confirm_state = Arc::clone(&confirm_state);
+            let (preview, previews) = mpsc::channel();
+            let (delivery, deliveries) = mpsc::channel();
+            let initial_interest = display_interest(&aim, &frozen.coverage);
+            let config = &options;
+            let (released, maintenance_start) = mpsc::channel();
+            let (sender, requests) = mpsc::channel();
+            let request = Requests {
+                sender,
+                trace: &trace,
+                submitted: false,
+            };
+            request.log(capture_log);
+            for warning in warnings {
+                request.log(warning);
+            }
+            if let Some(line) = first_frame {
+                request.log(line);
+            }
+            let worker_root = &root;
+            scope.spawn(move || {
+                let _wake = WakeOnDrop(wake);
+                let done = done;
+                let workers = Worker {
+                    requests,
+                    preview,
+                    delivery,
+                    wake,
+                    cancelled,
+                    run_gpu,
+                    initial_interest,
+                    preview_cancel: worker_preview_cancel,
+                    confirm_state: worker_confirm_state,
+                    gpu_flights,
+                    clock,
+                    key: start,
                 };
-                let (out, written) = mpsc::channel();
-                visibility = Some(written);
-                scope.spawn(move || {
-                    let _ = out.send(send(message));
-                    wake.post();
-                });
-                let draw = draw.insert(Draw::new(!options.light));
-                for warning in overlay.take_key_warnings() {
-                    request.log(warning);
+                let result = stored_rx
+                    .recv()
+                    .map_err(|_| "Original writer stopped".to_owned())
+                    .and_then(|r| r)
+                    .map(|commit| {
+                        let result = write_shot(worker_root, config, &frozen, workers, &commit)
+                            .map_err(|error| error.to_string());
+                        let discard = result
+                            .as_ref()
+                            .is_ok_and(|r| r.outcome == Outcome::Discarded);
+                        let _ = done.send(result);
+                        wake.post();
+                        if !discard {
+                            let _ = maintenance_start.recv();
+                            let _background = background();
+                            maintain(worker_root, &frozen, &commit);
+                        }
+                    });
+                if let Err(reason) = result {
+                    let _ = done.send(Err(reason));
                 }
-                match options.inject {
-                    Some(Injection::Panic) => panic!("Injected panic in interaction"),
-                    Some(Injection::Error) => return Err("Injected error in interaction".into()),
-                    None => {}
+            });
+            let mut draw = None;
+            let mut visibility = None;
+            let pick = if options.headless {
+                Pick {
+                    action: Action::Save,
+                    rect: Some(capture.rect),
+                    rounded: None,
+                    window: None,
+                    repeat: None,
+                    picture: live::PickedPicture::Key,
                 }
-                let action = interact(
-                    &mut overlay,
-                    &mut aim,
-                    draw,
-                    RunTime {
-                        clock,
-                        visible,
-                        quiet,
-                        scripted: options.script.is_some(),
-                    },
-                    scripts,
-                    &completed,
-                )?;
-                overlay.hide();
-                request.log(format!("overlay_ms={}", clock.ms(visible, clock.now())));
-                Ok(Pick {
-                    action,
-                    rect: if !action.uses_selection() {
-                        None
-                    } else {
-                        aim.selection.rect()
-                    },
-                })
-            })();
-            outcome?
-        };
-        if pick.rect.is_none() {
-            drop(cancel.take());
-        }
-        request.submit(pick);
-        let report = loop {
-            match completed.try_recv() {
-                Ok(result) => break result?,
-                Err(mpsc::TryRecvError::Empty) => {
-                    next_event(None)?;
+            } else if quiet && (aim.selection.rect().is_some() || *mode == Mode::Window) {
+                let mut pick = quiet_pick(aim.selection.rect());
+                pick.rounded = aim.rounded;
+                pick.window = aim.window;
+                pick.repeat = aim.repeat.clone();
+                pick
+            } else {
+                let (loaded, scripts) = mpsc::channel();
+                if let Some(path) = options.script.as_ref() {
+                    scope.spawn(move || {
+                        let result = std::fs::read_to_string(path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| script::parse(&text));
+                        let _ = loaded.send(result);
+                        wake.post();
+                    });
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err("The library worker stopped".into());
-                }
+                let outcome = (|| -> ResultBox<Pick> {
+                    let mut overlay = prepared?.ok_or("No prepared overlay")?;
+                    let message = FromChild::Visible {
+                        pixels_ms: clock.ms(start, capture.held),
+                        visible_ms: clock.ms(start, visible),
+                    };
+                    let (out, written) = mpsc::channel();
+                    visibility = Some(written);
+                    scope.spawn(move || {
+                        let _ = out.send(send(message));
+                        wake.post();
+                    });
+                    let draw = draw.insert(Draw::new(!options.light));
+                    for warning in overlay.take_key_warnings() {
+                        request.log(warning);
+                    }
+                    match options.inject {
+                        Some(Injection::Panic) => panic!("Injected panic in interaction"),
+                        Some(Injection::Error) => {
+                            return Err("Injected error in interaction".into());
+                        }
+                        _ => {}
+                    }
+                    let picked = interact(
+                        &mut overlay,
+                        &mut aim,
+                        draw,
+                        RunTime {
+                            clock,
+                            visible,
+                            quiet,
+                            scripted: options.script.is_some(),
+                        },
+                        scripts,
+                        Interaction {
+                            completed: &completed,
+                            previews: &previews,
+                            deliveries: &deliveries,
+                            request: &request,
+                            key: start,
+                            script_from_key: options.hdr_copy_test,
+                            repaint_failure: matches!(options.inject, Some(Injection::Repaint)),
+                            history: &history,
+                            stored_id,
+                            live_workers,
+                            live_enabled: !options.no_gpu,
+                        },
+                    )?;
+                    overlay.hide();
+                    request.log(format!("overlay_ms={}", clock.ms(visible, clock.now())));
+                    Ok(picked)
+                })();
+                outcome?
+            };
+            if pick.rect.is_none() {
+                cancel.0.store(true, Ordering::Release);
             }
-        };
-        if let Some(visibility) = visibility {
-            // The overlay is already gone. Preserve line order even if the pipe writer ran late.
-            visibility.recv()??;
-        }
-        let mut announce = || {
-            if !options.headless && !report.notice.is_empty() {
+            preview_cancel.0.store(true, Ordering::Release);
+            *confirm_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            request.submit(pick);
+            let mut live_notice = None;
+            let report = loop {
+                if let Ok((message, confirmed)) = deliveries.try_recv() {
+                    let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
+                    live_notice =
+                        show_notice(draw, &aim, &message, options.script.is_some(), confirmed)
+                            .ok()
+                            .flatten();
+                }
+                match completed.try_recv() {
+                    Ok(result) => break result?,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        next_event(None)?;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err("The library worker stopped".into());
+                    }
+                }
+            };
+            if let Some(visibility) = visibility {
+                // The overlay is already gone. Preserve line order even if the pipe writer ran late.
+                visibility.recv()??;
+            }
+            let fade = |draw: &mut Option<Draw>, mut live: Option<LiveNotice>| {
+                if !options.headless
+                    && !report.notice.is_empty()
+                    && (live.is_none() || report.failure.is_some())
+                {
+                    let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
+                    live = show_notice(
+                        draw,
+                        &aim,
+                        &report.notice,
+                        options.script.is_some(),
+                        report.confirmed,
+                    )
+                    .ok()
+                    .flatten();
+                }
+                if let Some(live) = live {
+                    let _ = live.fade(clock, options.script.is_some());
+                }
+            };
+            let delivered = (|| -> ResultBox<()> {
+                if let Some(reason) = &report.failure {
+                    return Err(reason.clone().into());
+                }
+                let done = FromChild::Done {
+                    id: report.id.clone(),
+                    outcome: report.outcome,
+                };
+                if options.after == Some(After::OpenEditor) {
+                    let encoded = done.encode();
+                    let mut stdout = io::stdout().lock();
+                    writeln!(
+                        stdout,
+                        "{}\tUsing the capture toolbar. Open editor is unavailable in M1.",
+                        encoded.trim_end_matches('\n')
+                    )?;
+                    stdout.flush()?;
+                } else {
+                    send(done)?;
+                }
+                if options.script.is_some() {
+                    eprintln!("done_before_fade=true");
+                }
+                Ok(())
+            })();
+            let _ = released.send(());
+            let _background = background();
+            if delivered.is_ok()
+                && let Some((image, path)) = &report.thumbnail
+            {
+                drop(live_notice);
                 let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
-                if let Err(error) = notice(
+                if let Err(error) = quiet_thumbnail(
                     draw,
                     &aim,
-                    clock,
-                    &report.notice,
+                    image,
+                    path,
+                    &report.id,
                     options.script.is_some(),
-                    report.confirmed,
+                    clock,
                 ) {
-                    eprintln!("Could not show notice: {error}");
+                    eprintln!("Quiet thumbnail: {error}");
                 }
+            } else {
+                fade(&mut draw, live_notice);
             }
-        };
-        if let Some(reason) = report.failure {
-            announce();
-            return Err(reason.into());
-        }
-        let done = FromChild::Done {
-            id: report.id,
-            outcome: report.outcome,
-        };
-        if options.after == Some(After::OpenEditor) {
-            let encoded = done.encode();
-            let mut stdout = io::stdout().lock();
-            writeln!(
-                stdout,
-                "{}\tUsing the capture toolbar. Open editor is unavailable in M1.",
-                encoded.trim_end_matches('\n')
-            )?;
-            stdout.flush()?;
-        } else {
-            send(done)?;
-        }
-        announce();
-        Ok(())
-    })
+            recovery.run();
+            delivered
+        })
+    });
+    if result.is_ok() {
+        maintain_adopted(root);
+    }
+    result
+}
+
+struct Interaction<'a> {
+    completed: &'a Receiver<Result<Report, String>>,
+    previews: &'a Receiver<hdr::Preview>,
+    deliveries: &'a Receiver<(String, Instant)>,
+    request: &'a Requests<'a>,
+    key: u64,
+    script_from_key: bool,
+    repaint_failure: bool,
+    history: &'a Receiver<io::Result<Option<RepeatRegion>>>,
+    stored_id: &'a Mutex<Option<String>>,
+    live_workers: &'a Mutex<Vec<thread::JoinHandle<()>>>,
+    live_enabled: bool,
 }
 
 fn interact(
@@ -615,18 +989,87 @@ fn interact(
         scripted,
     }: RunTime,
     scripts: Receiver<Result<script::Script, String>>,
-    completed: &Receiver<Result<Report, String>>,
-) -> ResultBox<Action> {
+    Interaction {
+        completed,
+        previews,
+        deliveries,
+        request,
+        key,
+        script_from_key,
+        repaint_failure,
+        history,
+        stored_id,
+        live_workers,
+        live_enabled,
+    }: Interaction<'_>,
+) -> ResultBox<Pick> {
     let mut events = None;
     let mut pressed = None;
     let mut hint_until = None;
-    paint(overlay, aim, draw, quiet, pressed)?;
+    let mut picture = hdr::Pictures::new();
+    let mut live = live::LiveAim::default();
+    let mut last_tab = None::<Instant>;
+    let wake = Wake::current();
+    let outputs: Vec<_> = aim.displays.iter().map(|d| d.rect).collect();
+    let mut interest = hdr::DisplayInterest::new(display_interest(aim, &outputs));
+    if repaint_failure && let Some(display) = aim.displays.first() {
+        let invalid = [(display.rect, Vec::new())];
+        request.log(repaint_log(
+            overlay.repaint_displays(&invalid).map_err(Into::into),
+            clock.ms(key, clock.now()),
+        ));
+    }
+    paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+    overlay.install_wheel()?;
+    let mut last_pump = clock.now();
+    let mut max_pump_us = 0;
     loop {
-        if let Ok(result) = completed.try_recv() {
-            return Err(result
-                .err()
-                .unwrap_or_else(|| "The library worker finished before the selection".into())
-                .into());
+        if let Ok(preview) = previews.try_recv()
+            && !preview.control.is_cancelled()
+            && live.accepts_key_preview()
+        {
+            match preview.pictures {
+                Ok(pictures) => {
+                    let result = repaint(overlay, &pictures);
+                    let repainted = result.is_ok();
+                    request.log(repaint_log(result, clock.ms(key, clock.now())));
+                    if repainted {
+                        for (display, bytes) in pictures {
+                            picture.retain(|(r, _)| *r != display);
+                            picture.push((display, bytes));
+                        }
+                    }
+                    paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                }
+                Err(reason) => request.log(format!("preview skipped: {reason}")),
+            }
+        }
+        if let Ok(result) = history.try_recv() {
+            match result {
+                Ok(region) => aim.last = region,
+                Err(error) => request.log(format!("Last region: {error}")),
+            }
+            if aim.wants_last && aim.last.is_some() {
+                aim.pick_last();
+                aim.hint = None;
+                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+            } else if aim.wants_last {
+                aim.wants_last = false;
+                aim.hint = Some("No previous region");
+                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+            }
+        }
+        match completed.try_recv() {
+            Ok(result) => {
+                return Err(result
+                    .err()
+                    .unwrap_or_else(|| "The library worker finished before the selection".into())
+                    .into());
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err("The library worker stopped".into());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
         if scripted && events.is_none() {
             match scripts.try_recv() {
@@ -637,11 +1080,59 @@ fn interact(
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let elapsed = clock.ms(visible, clock.now());
+        let epoch = if script_from_key { key } else { visible };
+        let elapsed = clock.ms(epoch, clock.now());
+        if let Ok((message, _)) = deliveries.try_recv() {
+            aim.hint = Some(if message == "Colour copy failed" {
+                "Colour copy failed"
+            } else {
+                "Colour copied"
+            });
+            hint_until = Some(elapsed.saturating_add(850));
+            paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+        }
+        if live_enabled {
+            let durable = stored_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            match live.advance(overlay, &outputs, durable, live_workers, wake) {
+                Ok(true) => {
+                    if live.transparent() {
+                        request.log(format!(
+                            "Live capture active at {elapsed} ms from the first frame"
+                        ));
+                        if let (Some(tab), Some(frame)) = (last_tab, live.first_frame()) {
+                            request.log(format!(
+                                "tab_to_first_live_us={}",
+                                frame.saturating_duration_since(tab).as_micros()
+                            ));
+                        }
+                    }
+                    aim.hint = None;
+                    paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                }
+                Err(error) => {
+                    request.log(format!("Live capture: {error}"));
+                    aim.hint = Some("Live capture unavailable");
+                    hint_until = Some(elapsed.saturating_add(850));
+                    paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                }
+                Ok(false) => {}
+            }
+        }
+        let next_interest = if live.accepts_key_preview() {
+            display_interest(aim, &outputs)
+        } else {
+            hdr::Interest::Selection(Vec::new())
+        };
+        if let Some(target) = interest.update(next_interest, aim.dragging(), elapsed) {
+            let _ = request.sender.send(Request::Interest(target));
+        }
         if hint_until.is_some_and(|until| elapsed >= until) {
             hint_until = None;
             aim.hint = None;
-            paint(overlay, aim, draw, quiet, pressed)?;
+            paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
         }
         let (event, from_script) = if let Some((_, event)) = events.as_mut().and_then(|events| {
             if events.front().is_some_and(|(ms, _)| *ms <= elapsed) {
@@ -664,8 +1155,17 @@ fn interact(
                     .map_or(750, |(ms, _)| *ms)
                     .saturating_sub(elapsed)
             });
-            let deadline = deadline.or_else(|| hint_until.map(|until| until - elapsed));
+            let deadline = [
+                deadline,
+                hint_until.map(|until| until - elapsed),
+                interest.wait_ms(elapsed),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            max_pump_us = max_pump_us.max(clock.us(last_pump, clock.now()));
             let event = next_event(deadline)?;
+            last_pump = clock.now();
             if scripted && !matches!(event, Event::Close) {
                 continue;
             }
@@ -703,11 +1203,38 @@ fn interact(
             hint_until = Some(elapsed.saturating_add(850));
         }
         if let Some(action) = action {
-            return Ok(if quiet && action.uses_selection() {
+            if action == Action::Colour {
+                if !live.transparent()
+                    && let Some(colour) = visible_pixel(overlay, aim, &picture, &live, aim.pointer)
+                {
+                    let _ = request
+                        .sender
+                        .send(Request::Colour(format!("#{colour:06X}")));
+                }
+                continue;
+            }
+            if action == Action::Live {
+                if live_enabled {
+                    last_tab = Some(Instant::now());
+                    live.toggle(&outputs);
+                    aim.hint = None;
+                } else {
+                    aim.hint = Some("Live capture unavailable");
+                }
+                hint_until = Some(elapsed.saturating_add(850));
+                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                continue;
+            }
+            request.log(format!(
+                "max_active_pump_gap_us={}",
+                max_pump_us.max(clock.us(last_pump, clock.now()))
+            ));
+            let action = if quiet && action.uses_selection() {
                 Action::Quiet
             } else {
                 action
-            });
+            };
+            return Ok(picked(action, aim, &live, &outputs));
         }
         if quiet
             && aim.selection.rect().is_some()
@@ -716,9 +1243,33 @@ fn interact(
                 Event::Up(..) | Event::Key(mdcap_capture::Key::Window | mdcap_capture::Key::Full)
             ) || scripted && events.as_ref().is_some_and(|e| e.is_empty()))
         {
-            return Ok(Action::Quiet);
+            return Ok(picked(Action::Quiet, aim, &live, &outputs));
         }
-        paint(overlay, aim, draw, quiet, pressed)?;
+        paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+    }
+}
+
+fn picked(action: Action, aim: &Aim<'_>, live: &live::LiveAim, outputs: &[Rect]) -> Pick {
+    let rect = if action.uses_selection() {
+        aim.selection.rect()
+    } else {
+        None
+    };
+    let repeat = rect.and(aim.repeat.clone());
+    let picture = live.pick(
+        repeat
+            .as_ref()
+            .map_or(rect.as_slice(), |region| &region.pieces),
+        aim.window.is_some(),
+        outputs,
+    );
+    Pick {
+        action,
+        rect,
+        rounded: aim.rounded,
+        window: aim.window,
+        repeat,
+        picture,
     }
 }
 
@@ -766,34 +1317,65 @@ fn paint(
     draw: &mut Draw,
     quiet: bool,
     pressed: Option<Button>,
+    picture: &hdr::Pictures,
+    live: &live::LiveAim,
 ) -> ResultBox<()> {
     let selected = aim.selection.rect();
-    let proposed = (selected.is_none() && !aim.dragging())
+    let proposed = (selected.is_none() && !aim.dragging() && !live.transparent())
         .then(|| aim.hover().map(|window| window.rect))
         .flatten();
-    overlay.selection(selected.or(proposed))?;
-    let bar = toolbar(aim, quiet);
+    let rounded = if selected.is_some() {
+        aim.rounded
+    } else {
+        aim.hover().and_then(|w| w.rounded)
+    };
+    let pieces = aim.repeat.as_ref().map(|region| region.pieces.as_slice());
+    if !live.transparent() {
+        overlay.selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
+    }
+    let bar = toolbar(aim, quiet || live.transparent());
     let label_display = selected.or(proposed).and_then(|r| aim.control_display(r));
-    let hint = aim.hint.map(|_| "Not built yet");
-    let sprites: Vec<_> = aim
+    let hint = aim.hint.map(|hint| match hint {
+        "No previous region"
+        | "Live capture unavailable"
+        | "Colour copy failed"
+        | "Colour copied" => hint,
+        _ => "Not built yet",
+    });
+    let mut sprites: Vec<_> = aim
         .displays
         .iter()
         .flat_map(|d| {
             let owns_controls = label_display == Some(*d);
-            draw.aim(&Look {
-                bounds: d.rect,
-                dpi: d.dpi,
-                pointer: aim.pointer,
-                selected,
-                proposed,
-                bar: if owns_controls { bar } else { None },
-                size_label: owns_controls,
-                hint,
-                pressed,
-                size: &aim.size,
-            })
+            draw.aim_pieces(
+                &Look {
+                    bounds: d.rect,
+                    dpi: d.dpi,
+                    pointer: aim.pointer,
+                    selected,
+                    proposed,
+                    rounded,
+                    bar: if owns_controls { bar } else { None },
+                    size_label: owns_controls && !live.transparent(),
+                    frame_only: live.transparent(),
+                    hint,
+                    pressed,
+                    size: &aim.size,
+                },
+                pieces,
+            )
         })
         .collect();
+    if selected.is_none()
+        && !aim.dragging()
+        && !live.transparent()
+        && let Some(display) = aim.displays.iter().find(|d| d.rect.contains(aim.pointer))
+    {
+        let samples = mdcap_model::overlay::loupe_pixels(aim.pointer, |pt| {
+            visible_pixel(overlay, aim, picture, live, pt)
+        });
+        sprites.extend(draw.loupe(display.rect, aim.pointer, display.dpi, &samples));
+    }
     let tiles: Vec<_> = sprites
         .iter()
         .map(|sprite| Tile {
@@ -805,43 +1387,210 @@ fn paint(
     Ok(())
 }
 
-fn notice(
+fn visible_pixel(
+    overlay: &Overlay<'_>,
+    aim: &Aim<'_>,
+    picture: &hdr::Pictures,
+    live: &live::LiveAim,
+    at: Pt,
+) -> Option<u32> {
+    if !aim.displays.iter().any(|d| d.rect.contains(at)) {
+        return None;
+    }
+    if let Some(frames) = live.frames() {
+        return frames
+            .iter()
+            .find_map(|frame| sample_pixel(frame.bounds, &frame.bgra, at));
+    }
+    rebuilt_pixel(picture, at).or_else(|| overlay.original_pixel(at).map(|v| v & 0xff_ffff))
+}
+
+fn rebuilt_pixel(picture: &hdr::Pictures, at: Pt) -> Option<u32> {
+    picture
+        .iter()
+        .find_map(|(r, bytes)| sample_pixel(*r, bytes, at))
+}
+
+fn sample_pixel(r: Rect, bytes: &[u8], at: Pt) -> Option<u32> {
+    r.contains(at).then_some(())?;
+    let i = ((at.y - r.y) as usize * r.w as usize + (at.x - r.x) as usize) * 4;
+    Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?) & 0xff_ffff)
+}
+
+struct LiveNotice {
+    window: Notice,
+    sprite: Sprite,
+}
+
+impl LiveNotice {
+    fn fade(self, clock: Clock, scripted: bool) -> ResultBox<()> {
+        let tile = Tile {
+            rect: self.sprite.rect,
+            bgra: &self.sprite.bgra,
+        };
+        let start = clock.now();
+        let (hold, fade) = if scripted { (25, 55) } else { (650, 220) };
+        loop {
+            let elapsed = clock.ms(start, clock.now());
+            if elapsed >= hold + fade {
+                break;
+            }
+            if elapsed >= hold {
+                self.window
+                    .opacity(&tile, (255 * (hold + fade - elapsed) / fade) as u8)?;
+            }
+            next_event(Some(if elapsed < hold { hold - elapsed } else { 16 }))?;
+        }
+        Ok(())
+    }
+}
+
+fn show_notice(
     draw: &mut Draw,
     aim: &Aim<'_>,
-    clock: Clock,
     message: &str,
     scripted: bool,
     confirmed: Instant,
-) -> ResultBox<()> {
+) -> ResultBox<Option<LiveNotice>> {
     let Some(display) = aim.displays.iter().find(|d| d.rect.contains(aim.pointer)) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(sprite) = draw.notice(display.rect, aim.pointer, display.dpi, message) else {
+        return Ok(None);
+    };
+    let window = Notice::new(&Tile {
+        rect: sprite.rect,
+        bgra: &sprite.bgra,
+    })?;
+    if scripted {
+        eprintln!("notice_ready_ms={}", confirmed.elapsed().as_millis());
+    }
+    Ok(Some(LiveNotice { window, sprite }))
+}
+
+fn quiet_thumbnail(
+    draw: &mut Draw,
+    aim: &Aim<'_>,
+    picture: &mdshared_text::image::Image,
+    path: &Path,
+    id: &str,
+    scripted: bool,
+    clock: Clock,
+) -> ResultBox<()> {
+    use mdcap_model::overlay::{ThumbnailAction, ThumbnailGesture};
+    let Some(display) = aim
+        .displays
+        .iter()
+        .find(|d| d.rect.contains(aim.pointer))
+        .or_else(|| aim.displays.first())
+    else {
+        return Ok(());
+    };
+    let bounds = mdcap_capture::work_area(display.rect);
+    let Some(sprite) = draw.thumbnail(bounds, display.dpi, picture) else {
         return Ok(());
     };
     let tile = Tile {
         rect: sprite.rect,
         bgra: &sprite.bgra,
     };
-    let notice = Notice::new(&tile)?;
-    let notice_ready_ms = confirmed.elapsed().as_millis();
+    let window = if scripted {
+        Notice::new(&tile)?
+    } else {
+        Notice::interactive(&tile)?
+    };
+    if scripted {
+        eprintln!("thumbnail_ready=true");
+    }
     let start = clock.now();
-    let (hold, fade) = if scripted { (25, 55) } else { (650, 220) };
+    let timeout: u32 = if scripted && std::env::var_os("MDCAP_STANDBY_SPACING_MS").is_none() {
+        80
+    } else {
+        3000
+    };
+    let mut gesture = ThumbnailGesture::default();
     loop {
-        let elapsed = clock.ms(start, clock.now());
-        if elapsed >= hold + fade {
+        let remaining = timeout.saturating_sub(clock.ms(start, clock.now()));
+        if remaining == 0 {
             break;
         }
-        if elapsed >= hold {
-            notice.opacity(&tile, (255 * (hold + fade - elapsed) / fade) as u8)?;
+        let event = next_event(Some(remaining.min(32)))?;
+        if event_closed(event) {
+            break;
         }
-        next_event(Some(if elapsed < hold { hold - elapsed } else { 16 }))?;
-    }
-    drop(notice);
-    if scripted {
-        eprintln!("notice_ready_ms={notice_ready_ms}");
+        if scripted {
+            continue;
+        }
+        let action = match event {
+            Event::Down(at, _) => {
+                gesture.down(sprite.rect, at);
+                if sprite.rect.contains(at) {
+                    window.capture_pointer(true);
+                }
+                None
+            }
+            Event::Move(at, _, held) => gesture.moved(at, held),
+            Event::Up(at, _) => {
+                window.capture_pointer(false);
+                gesture.up(sprite.rect, at)
+            }
+            _ => None,
+        };
+        if let Some(action) = action {
+            window.capture_pointer(false);
+            match action {
+                ThumbnailAction::Edit => {
+                    use std::os::windows::process::CommandExt;
+                    let exe = std::env::current_exe()?;
+                    std::process::Command::new(exe)
+                        .args(["ui", "--open", id])
+                        .creation_flags(0x0800_0000)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()?;
+                }
+                ThumbnailAction::Drag => {
+                    let path = path.to_owned();
+                    let (finished, wait) = mpsc::channel();
+                    let wake = Wake::current();
+                    drop(window);
+                    thread::spawn(move || {
+                        let result = mdcap_capture::drag_file(&path);
+                        let _ = finished.send(result);
+                        wake.post();
+                    });
+                    let until = Instant::now() + Duration::from_secs(7);
+                    while Instant::now() < until {
+                        if let Ok(result) = wait.try_recv() {
+                            result?;
+                            break;
+                        }
+                        next_event(Some(30))?;
+                    }
+                    return Ok(());
+                }
+            }
+            break;
+        }
     }
     Ok(())
+}
+
+fn event_closed(event: Event) -> bool {
+    matches!(event, Event::Close | Event::Key(mdcap_capture::Key::Escape))
+}
+
+fn repaint(overlay: &Overlay<'_>, pictures: &hdr::Pictures) -> ResultBox<()> {
+    overlay.repaint_displays(pictures)?;
+    Ok(())
+}
+
+fn repaint_log(result: ResultBox<()>, elapsed: u32) -> String {
+    match result {
+        Ok(()) => format!("repaint_ms={elapsed}"),
+        Err(error) => format!("repaint skipped: {error}"),
+    }
 }
 
 fn unix_ms() -> ResultBox<u64> {
@@ -851,133 +1600,533 @@ fn unix_ms() -> ResultBox<u64> {
         .try_into()?)
 }
 
-fn write_shot(
-    root: &Path,
-    options: &Options,
-    Frozen {
-        pixels,
-        source,
-        bounds,
-        coverage,
-        pointer,
-        time_ms,
-        displays,
-        cursor,
-    }: Frozen<'_>,
+struct WakeOnDrop(Wake);
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.post();
+    }
+}
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct Worker {
     requests: Receiver<Request>,
-    stored_id: &Mutex<Option<String>>,
-    gpu: Option<GpuJob>,
-) -> ResultBox<Report> {
-    let folder = options
-        .folder
-        .clone()
-        .map_or_else(mdcap_library::default_folder, Ok);
-    mdcap_library::recover(root, folder.as_deref().ok())?;
-    let mut fields = mdcap_library::local_fields(time_ms)?;
-    fields.app.clone_from(&source.app);
-    fields.title.clone_from(&source.title);
+    preview: mpsc::Sender<hdr::Preview>,
+    delivery: mpsc::Sender<(String, Instant)>,
+    wake: Wake,
+    cancelled: Arc<AtomicBool>,
+    run_gpu: bool,
+    initial_interest: hdr::Interest,
+    preview_cancel: Arc<AtomicBool>,
+    confirm_state: Arc<Mutex<Option<Instant>>>,
+    gpu_flights: Arc<Mutex<Vec<hdr::Flight>>>,
+    clock: Clock,
+    key: u64,
+}
+
+fn display_interest(aim: &Aim<'_>, displays: &[Rect]) -> hdr::Interest {
+    match &aim.repeat {
+        Some(region) => hdr::Interest::Selection(covered_displays(displays, &region.pieces)),
+        None => hdr::Interest::new(displays, aim.selection.rect(), aim.pointer),
+    }
+}
+
+fn covered_displays(displays: &[Rect], pieces: &[Rect]) -> Vec<Rect> {
+    displays
+        .iter()
+        .copied()
+        .filter(|d| pieces.iter().any(|part| part.intersect(*d).is_some()))
+        .collect()
+}
+
+struct Commit {
+    stored: mdcap_library::Stored,
+    fields: mdcap_model::names::Fields,
+    durable_at: Instant,
+    durable_ms: u32,
+    coverage: Vec<Rect>,
+    warnings: Vec<String>,
+}
+
+fn best_effort<T>(
+    result: Result<T, impl std::fmt::Display>,
+    step: &str,
+    fallback: T,
+    warnings: &mut Vec<String>,
+) -> T {
+    result.unwrap_or_else(|error| {
+        warnings.push(format!("{step}: {error}"));
+        fallback
+    })
+}
+
+fn fallback_metadata(bounds: Rect) -> mdcap_capture::Metadata {
+    mdcap_capture::Metadata {
+        pointer: Pt::new(bounds.x, bounds.y),
+        cursor: None,
+        displays: vec![Display {
+            id: 0,
+            rect: bounds,
+            dpi: 96,
+        }],
+        windows: Vec::new(),
+        source: Default::default(),
+        metadata_us: [0; 3],
+    }
+}
+
+fn durable_original(
+    root: &Path,
+    pixels: &[u32],
+    bounds: Rect,
+    clock: Clock,
+    key: u64,
+    inject: bool,
+    origin: Option<(usize, Option<Pt>)>,
+) -> ResultBox<Commit> {
+    let mut warnings = Vec::new();
+    let time = if inject {
+        Err("injected time failure".into())
+    } else {
+        unix_ms()
+    };
+    let time_ms = best_effort(time, "time", 0, &mut warnings);
+    let fields = if inject {
+        Err(io::Error::other("injected local date failure"))
+    } else {
+        mdcap_library::local_fields(time_ms)
+    };
+    let mut fields = best_effort(
+        fields,
+        "local date",
+        mdcap_model::names::Fields {
+            year: 1970,
+            month: 1,
+            day: 1,
+            ..Default::default()
+        },
+        &mut warnings,
+    );
+    let mut coverage = best_effort(
+        display_bounds(),
+        "original display bounds",
+        vec![bounds],
+        &mut warnings,
+    );
+    if coverage.is_empty() {
+        coverage.push(bounds);
+    }
+    let pointer = origin.and_then(|(handle, pointer)| {
+        let source = mdcap_capture::foreground_source(handle);
+        fields.app = source.app;
+        fields.title = source.title;
+        pointer.map(|pt| (pt.x, pt.y))
+    });
     let shot = mdcap_library::Shot {
         time_ms,
         fields: fields.clone(),
         bounds,
-        pointer: (pointer.x, pointer.y),
-        displays: &displays,
+        pointer,
+        displays: "",
         coverage: &coverage,
-        cursor: cursor.as_ref(),
+        cursor: None,
     };
-    let stored = mdcap_library::store(root, &shot, pixels)?;
-    *stored_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(stored.id.to_text());
-    if options.script.is_some() {
-        mdcap_library::verify(
-            &stored.directory.join("original.png"),
-            pixels,
-            bounds,
-            bounds,
-            &coverage,
-        )?;
+    let stored = mdcap_library::store_fast(root, &shot, pixels)?;
+    Ok(Commit {
+        stored,
+        fields,
+        durable_at: Instant::now(),
+        durable_ms: clock.ms(key, clock.now()),
+        coverage,
+        warnings,
+    })
+}
+
+const CLEANUP_GRACE: Duration = Duration::from_millis(50);
+const ADOPTED_MAINTENANCE: Duration = Duration::from_secs(3);
+
+struct RecoverOnExit<'a, F: FnOnce()> {
+    stored_id: &'a Mutex<Option<String>>,
+    recover: Option<F>,
+}
+
+impl<F: FnOnce()> RecoverOnExit<'_, F> {
+    fn run(&mut self) {
+        let durable = self
+            .stored_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if durable && let Some(recover) = self.recover.take() {
+            recover();
+        }
     }
-    let mut logs = Vec::new();
-    let (pick, confirmed) = loop {
-        match requests.recv() {
-            Ok(Request::Log(line)) => logs.push(line),
-            Ok(Request::Pick(pick, confirmed)) => break (pick, confirmed),
-            Err(_) => {
+}
+
+impl<F: FnOnce()> Drop for RecoverOnExit<'_, F> {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+fn bounded_recovery(
+    is_idle: impl Fn() -> bool + Send + 'static,
+    clean: impl FnOnce(Instant) + Send + 'static,
+) {
+    let deadline = Instant::now() + CLEANUP_GRACE;
+    match start_recovery(deadline, is_idle, clean) {
+        Ok(result) => {
+            let _ = result.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        Err(error) => eprintln!("Library recovery worker: {error}"),
+    }
+}
+
+fn start_recovery(
+    deadline: Instant,
+    is_idle: impl Fn() -> bool + Send + 'static,
+    clean: impl FnOnce(Instant) + Send + 'static,
+) -> io::Result<Receiver<()>> {
+    let (finished, result) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        let _background = background();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            if is_idle() {
+                break;
+            }
+            thread::sleep(left.min(Duration::from_millis(5)));
+        }
+        clean(deadline);
+        let _ = finished.send(());
+    })?;
+    Ok(result)
+}
+
+fn maintain_adopted(root: PathBuf) {
+    let deadline = Instant::now() + ADOPTED_MAINTENANCE;
+    let (finished, result) = mpsc::channel();
+    match thread::Builder::new().spawn(move || {
+        let _background = background();
+        if let Err(error) = mdcap_library::compress_one_adopted(&root, deadline) {
+            eprintln!("Adopted original maintenance: {error}");
+        }
+        let _ = finished.send(());
+    }) {
+        Ok(_) => {
+            let _ = result.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        Err(error) => eprintln!("Adopted original maintenance worker: {error}"),
+    }
+}
+
+fn background() -> Option<BackgroundThread> {
+    BackgroundThread::enter()
+        .map_err(|error| eprintln!("Could not lower maintenance priority: {error}"))
+        .ok()
+}
+
+fn maintain(root: &Path, frozen: &Frozen, commit: &Commit) {
+    let stored = &commit.stored;
+    if let Err(error) = mdcap_library::describe(
+        stored,
+        &frozen.source.app,
+        &frozen.source.title,
+        frozen.pointer.map(|pt| (pt.x, pt.y)),
+        &frozen.displays,
+        frozen.cursor.as_ref(),
+    ) {
+        eprintln!("Capture description: {error}");
+    }
+    let image = mdcap_library::picture(
+        frozen.pixels.as_ref(),
+        frozen.bounds,
+        frozen.bounds,
+        &commit.coverage,
+    );
+    if let Err(error) = image.and_then(|img| mdcap_library::compress_original(stored, &img)) {
+        eprintln!("Kept fast original: {error}");
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .open(
+                root.join("log")
+                    .join(format!("shot-{}.log", stored.id.to_text())),
+            )
+            .and_then(|mut log| writeln!(log, "\nKept fast original: {error}"));
+    }
+}
+
+fn fallback_after_live<T>(
+    live: Result<Option<T>, String>,
+    frozen: impl FnOnce() -> (Option<hdr::ExactPicture>, String, Option<u32>),
+) -> Result<T, (Option<hdr::ExactPicture>, String, Option<u32>)> {
+    match live {
+        Ok(Some(picture)) => Ok(picture),
+        other => {
+            let (picture, recorded, time) = frozen();
+            let info = match other {
+                Err(error) => format!("Live sample failed ({error}); {recorded}"),
+                _ => recorded,
+            };
+            Err((picture, info, time))
+        }
+    }
+}
+
+fn write_shot(
+    root: &Path,
+    options: &Options,
+    frozen: &Frozen,
+    worker: Worker,
+    commit: &Commit,
+) -> ResultBox<Report> {
+    let Frozen {
+        pixels,
+        source,
+        bounds,
+        coverage,
+        windows,
+        ..
+    } = frozen;
+    let bounds = *bounds;
+    let Commit {
+        stored,
+        fields,
+        durable_at,
+        durable_ms,
+        warnings,
+        ..
+    } = commit;
+    let mut fields = fields.clone();
+    let mut provenance_update = Vec::new();
+    for (key, frozen, late) in [
+        ("app", &mut fields.app, &source.app),
+        ("title", &mut fields.title, &source.title),
+    ] {
+        if frozen.is_empty() && !late.is_empty() {
+            frozen.clone_from(late);
+            provenance_update.push(format!("{key}={late}"));
+        }
+    }
+    let mut gpu = hdr::Jobs::new(&worker, frozen, *durable_at, options);
+    let mut interest = worker.initial_interest.clone();
+    let delivery = &worker.delivery;
+    let wake = worker.wake;
+    let folder = options
+        .folder
+        .clone()
+        .map_or_else(mdcap_library::default_folder, Ok);
+    let maintenance = warnings.clone();
+    let pixels = pixels.as_ref();
+    let mut logs = maintenance;
+    let [reserve, encode, files, journal] = stored.commit_us;
+    logs.push(format!("durability durable_ms={durable_ms} commit_us reserve={reserve} encode={encode} files={files} journal={journal}"));
+    let mut next = worker.requests.try_recv().ok();
+    let (pick, confirmed) = 'input: loop {
+        while let Some(request) = next {
+            match request {
+                Request::Log(line) => logs.push(line),
+                Request::Interest(target) => interest = target,
+                Request::Colour(colour) => {
+                    if !options.no_clipboard {
+                        match publish_clipboard(&Formats::text(&colour)) {
+                            Ok(()) => {
+                                let _ = delivery.send((format!("Copied {colour}"), Instant::now()));
+                            }
+                            Err(error) => {
+                                logs.push(format!("Colour clipboard: {error}"));
+                                let _ =
+                                    delivery.send(("Colour copy failed".into(), Instant::now()));
+                            }
+                        }
+                        wake.post();
+                    }
+                }
+                Request::Pick(pick, confirmed) => break 'input (pick, confirmed),
+            }
+            next = worker.requests.try_recv().ok();
+        }
+        let waiting = gpu.update(
+            &interest,
+            *worker
+                .confirm_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let received = if waiting {
+            worker.requests.recv_timeout(Duration::from_millis(5))
+        } else {
+            worker
+                .requests
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        match received {
+            Ok(request) => next = Some(request),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 break (
                     Pick {
                         action: Action::Cancel,
                         rect: None,
+                        rounded: None,
+                        window: None,
+                        repeat: None,
+                        picture: live::PickedPicture::Key,
                     },
                     Instant::now(),
                 );
             }
         }
     };
+    if pick.rect.is_none() {
+        gpu.cancel();
+    }
+    if matches!(options.inject, Some(Injection::WorkerPanic)) {
+        panic!("Injected panic in library worker");
+    }
     let mut export = None;
     let mut outcome = Outcome::Cancelled;
     let mut notice = String::new();
     let mut failure = None;
+    let mut thumbnail = None;
     match pick.action {
         Action::DisplaysChanged => notice = "The displays changed".into(),
         Action::NoWindow => {
             notice = "No window under the pointer".into();
             failure = Some(notice.clone());
         }
+        Action::Discard => {
+            outcome = Outcome::Discarded;
+            if let Err(error) = mdcap_library::discard(root, stored) {
+                failure = Some(format!("Discard failed: {error}"));
+                notice = "Discard failed".into();
+            }
+        }
         _ => {}
     }
     let mut picture_source = String::from("unused");
-    if let Some(rect) = pick.rect {
+    let mut final_rect = pick.rect;
+    if let Some(mut rect) = pick.rect {
         outcome = Outcome::Saved;
         notice = "Saved".into();
         let copy_test = options.hdr_copy_test && pick.action == Action::Copy;
         let saving = (matches!(pick.action, Action::Save | Action::Quiet | Action::CopyFile)
             || copy_test)
             && !options.headless;
-        let (exact, information) =
-            hdr::choose(&stored, gpu, confirmed, rect, pixels, bounds, &coverage);
-        picture_source = information;
-        if options.script.is_some()
-            && let Some((image, _)) = &exact
-        {
-            mdcap_library::verify_image(&stored.directory.join("exact.png"), image)?;
+        let mut notified = None;
+        let mut live_committed = false;
+        let mut rounded = pick.rounded;
+        let key_rect = rect;
+        let repeat = pick.repeat.as_ref().map(|region| region.pieces.as_slice());
+        let key_pieces = repeat.unwrap_or(std::slice::from_ref(&key_rect));
+        let (mut exact, information, gpu_frame_ms) = match fallback_after_live(
+            live::picture(pick.picture, rect, coverage, confirmed, pick.window, repeat),
+            || {
+                gpu.choose(
+                    covered_displays(coverage, key_pieces),
+                    hdr::Selection {
+                        confirmed,
+                        rect,
+                        pixels,
+                        bounds,
+                        coverage,
+                        pieces: key_pieces,
+                        windows,
+                        panic: matches!(options.inject, Some(Injection::RebuildPanic)),
+                    },
+                )
+            },
+        ) {
+            Ok(live) => {
+                gpu.cancel();
+                live_committed = true;
+                rect = live.rect;
+                final_rect = Some(rect);
+                rounded = live.rounded;
+                (Some(live.picture), live.label.to_owned(), None)
+            }
+            Err(frozen) => frozen,
+        };
+        for display in &frozen.region_displays {
+            provenance_update.extend(
+                repeat
+                    .unwrap_or(std::slice::from_ref(&rect))
+                    .iter()
+                    .filter_map(|&piece| display.record_piece(piece)),
+            );
         }
+        let started = gpu.started_us;
+        picture_source = format!(
+            "{information} durable_ms={durable_ms} gpu_frame_ms={gpu_frame_ms:?} gpu_after_store_us={started:?} confirm_to_decision_ms={}",
+            confirmed.elapsed().as_millis()
+        );
         let copying = matches!(pick.action, Action::Copy | Action::Quiet) && !options.no_clipboard;
         let copying_file = pick.action == Action::CopyFile && !options.no_clipboard;
-        if saving || copying {
+        if saving || copying || exact.is_some() {
             fields.width = rect.w as u32;
             fields.height = rect.h as u32;
-            let (picture, png) = match exact {
-                Some(pair) => pair,
-                None => {
-                    let picture = mdcap_library::picture(pixels, bounds, rect, &coverage)?;
-                    let png = mdcap_library::png(&picture)?;
-                    (picture, png)
+            let fallback;
+            if let Some(exact) = &mut exact
+                && let Some(rounded) = rounded
+            {
+                rounded.apply(rect, &mut exact.image.rgba);
+                if let Some(words) = &mut exact.hdr {
+                    for (rgba, half) in exact
+                        .image
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(words.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        if rgba[3] == 0 {
+                            half.fill(0);
+                        } else if rgba[3] != 255 {
+                            half[3] = mdcap_capture::half_opacity(rgba[3]);
+                        }
+                    }
                 }
+            }
+            let picture = if let Some(exact) = &exact {
+                &exact.image
+            } else {
+                let mut image =
+                    mdcap_library::picture(pixels, bounds, rect, repeat.unwrap_or(coverage))?;
+                if let Some(rounded) = rounded {
+                    rounded.apply(rect, &mut image.rgba);
+                }
+                fallback = image;
+                &fallback
             };
-            if saving {
-                let saved =
-                    folder.and_then(|folder| mdcap_library::save(root, &folder, &fields, &png));
-                match saved {
-                    Ok(path) => {
-                        if options.script.is_some() {
-                            mdcap_library::verify_image(&path, &picture)?;
-                        }
-                        export = Some(path);
-                        if copy_test {
-                            notice = "Copy ready (test)".into();
-                        }
-                    }
-                    Err(error) => {
-                        notice = "Folder save failed".into();
-                        failure =
-                            Some(format!("Saved to the library. Folder copy failed: {error}"));
-                    }
-                }
+            let png = mdcap_library::png(picture)?;
+            if live_committed {
+                provenance_update.push("picture_file=exact.png".into());
+                mdcap_library::commit_live_picture(
+                    root,
+                    stored,
+                    rect,
+                    &png,
+                    &picture_source,
+                    &provenance_update,
+                )
+                .map_err(|error| format!("Could not store the confirmed live picture: {error}"))?;
             }
             if copying {
                 let pixels = Pixels::new(picture.width, picture.height, &picture.rgba)
                     .ok_or("Invalid clipboard pixels")?;
-                match publish_clipboard(&Formats::picture_with_png(&pixels, png)) {
+                match publish_clipboard(&Formats::picture_with_png(&pixels, png.clone())) {
                     Ok(()) => {
+                        let _ =
+                            delivery.send((format!("Copied {} × {}", rect.w, rect.h), confirmed));
+                        notified = Some(confirmed.elapsed().as_micros());
+                        wake.post();
                         if failure.is_none() {
                             notice = format!("Copied {} × {}", rect.w, rect.h);
                         }
@@ -1001,6 +2150,39 @@ fn write_shot(
                     }
                 }
             }
+            if saving {
+                let saved =
+                    folder.and_then(|folder| mdcap_library::save(root, &folder, &fields, &png));
+                match saved {
+                    Ok(path) => {
+                        if options.script.is_some() {
+                            mdcap_library::verify_image(&path, picture)?;
+                        }
+                        export = Some(path);
+                        if pick.action == Action::Quiet
+                            && let Some(image) = picture.scaled_to_fit(308, 171)
+                        {
+                            thumbnail = Some((image, export.as_ref().unwrap().clone()));
+                        }
+                        if outcome == Outcome::Copied {
+                            outcome = Outcome::CopiedAndSaved;
+                        }
+                        if copy_test {
+                            notice = "Copy ready (test)".into();
+                        }
+                    }
+                    Err(error) => {
+                        notice = "Folder save failed".into();
+                        failure =
+                            Some(format!("Saved to the library. Folder copy failed: {error}"));
+                    }
+                }
+            }
+            if copy_test && export.is_some() {
+                let _ = delivery.send((notice.clone(), confirmed));
+                notified = Some(confirmed.elapsed().as_micros());
+                wake.post();
+            }
             if copying_file && let Some(path) = export.as_ref() {
                 let path = std::path::absolute(path)?;
                 let names = [path
@@ -1019,22 +2201,41 @@ fn write_shot(
                     }
                 }
             }
+            if let Some(exact) = &exact {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    picture_source,
+                    " delivery_us={notified:?} enhancement_start_us={} ",
+                    confirmed.elapsed().as_micros()
+                );
+                picture_source.push_str(&hdr::publish(stored, &png, exact, live_committed));
+                if options.script.is_some() && stored.directory.join("exact.png").is_file() {
+                    mdcap_library::verify_image(&stored.directory.join("exact.png"), picture)?;
+                }
+            }
         }
     }
-    mdcap_library::finish(
-        root,
-        &stored,
-        pick.rect,
-        outcome.to_text(),
-        export.as_deref(),
-        &picture_source,
-    )?;
+    if outcome != Outcome::Discarded {
+        mdcap_library::finish(
+            root,
+            stored,
+            final_rect,
+            outcome.to_text(),
+            export.as_deref(),
+            &picture_source,
+            &provenance_update,
+        )?;
+    }
     logs.push(format!("picture={picture_source}"));
     if options.script.is_some() {
-        for line in logs
-            .iter()
-            .filter(|line| line.starts_with("profile ") || line.starts_with("first_frame "))
-        {
+        for line in logs.iter().filter(|line| {
+            line.starts_with("profile ")
+                || line.starts_with("durability ")
+                || line.starts_with("first_frame ")
+                || line.starts_with("repaint")
+                || line.starts_with("preview skipped")
+                || line.starts_with("max_active_pump_gap_us=")
+        }) {
             eprintln!("{line}");
         }
     }
@@ -1067,12 +2268,225 @@ fn write_shot(
         outcome,
         notice,
         failure,
+        thumbnail,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_worker_shutdown_is_bounded_and_joins_after_the_worker_releases() {
+        let (release, wait) = mpsc::channel();
+        let (entered, running) = mpsc::channel();
+        let mut workers = vec![thread::spawn(move || {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+        })];
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!join_live_workers(
+            &mut workers,
+            Instant::now() + Duration::from_millis(5)
+        ));
+        assert_eq!(workers.len(), 1);
+        release.send(()).unwrap();
+        assert!(join_live_workers(
+            &mut workers,
+            Instant::now() + Duration::from_secs(5)
+        ));
+        assert!(workers.is_empty());
+    }
+
+    #[test]
+    fn precreated_overlay_is_opt_in_and_requires_isolated_standby() {
+        let args = |flags: &[&str]| flags.iter().map(OsString::from).collect();
+        assert!(!parse(args(&["--standby"])).unwrap().precreate_overlay);
+        assert!(parse(args(&["--precreate-overlay", "--standby"])).is_err());
+        assert!(
+            parse(args(&[
+                "--precreate-overlay",
+                "--standby",
+                "--no-clipboard",
+                "--library",
+                "test-library",
+                "--folder",
+                "test-export"
+            ]))
+            .unwrap()
+            .precreate_overlay
+        );
+    }
+
+    #[test]
+    fn failed_live_sample_delivers_the_frozen_picture_and_records_why() {
+        let (reply, sample) = mpsc::channel();
+        reply.send(Err("Injected device loss".into())).unwrap();
+        let bounds = Rect::new(0, 0, 1, 1);
+        let live = live::picture(
+            live::PickedPicture::Live(sample),
+            bounds,
+            &[bounds],
+            Instant::now(),
+            None,
+            None,
+        );
+        let selected = fallback_after_live(live, || {
+            (
+                Some(hdr::ExactPicture {
+                    image: mdshared_text::image::Image::new(1, 1, vec![1, 2, 3, 255]).unwrap(),
+                    hdr: None,
+                }),
+                "GPU rebuild used".into(),
+                Some(4),
+            )
+        });
+        let Err((picture, reason, time)) = selected else {
+            panic!("unexpected live picture")
+        };
+        assert!(reason.contains("Injected device loss"));
+        assert!(reason.contains("GPU rebuild used"));
+        assert_eq!(picture.unwrap().image.rgba, [1, 2, 3, 255]);
+        assert_eq!(time, Some(4));
+        let Err((None, reason, _)) = fallback_after_live::<()>(Err("missing".into()), || {
+            (None, "hotkey GDI used".into(), None)
+        }) else {
+            panic!("unexpected exact picture")
+        };
+        assert!(reason.contains("hotkey GDI used"));
+    }
+
+    #[test]
+    fn loupe_reads_the_rebuilt_bgra_sample_in_device_coordinates() {
+        let point = Pt::new(-15, 9);
+        let picture = vec![(Rect::new(-16, 9, 2, 1), vec![9, 9, 9, 255, 99, 81, 65, 255])];
+        assert_eq!(rebuilt_pixel(&picture, point), Some(0x415163));
+        assert_eq!(rebuilt_pixel(&picture, Pt::new(-14, 9)), None);
+    }
+
+    #[test]
+    fn post_delivery_cleanup_waits_for_gpu_and_does_not_join_the_walk() {
+        let idle = Arc::new(AtomicBool::new(false));
+        let worker_idle = Arc::clone(&idle);
+        let (checking_tx, checking_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let wait = Duration::from_secs(10);
+        let done = start_recovery(
+            Instant::now() + wait,
+            move || {
+                let ready = worker_idle.load(Ordering::Acquire);
+                if !ready {
+                    let _ = checking_tx.send(());
+                }
+                ready
+            },
+            move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(wait).unwrap();
+            },
+        )
+        .unwrap();
+        checking_rx.recv_timeout(wait).unwrap();
+        assert_eq!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        idle.store(true, Ordering::Release);
+        entered_rx.recv_timeout(wait).unwrap();
+        assert_eq!(
+            done.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release_tx.send(()).unwrap();
+        done.recv_timeout(wait).unwrap();
+    }
+
+    #[test]
+    fn cleanup_worker_started_past_the_deadline_defers_without_walking() {
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let done =
+            start_recovery(Instant::now(), || true, move |_| ran_tx.send(()).unwrap()).unwrap();
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(ran_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn early_capture_errors_and_panics_recover_only_after_the_original_is_durable() {
+        for reason in [
+            "Clipboard busy",
+            "Folder save failed",
+            "No window under the pointer",
+            "Overlay open failed",
+            "The library worker stopped",
+            "Visibility pipe closed",
+        ] {
+            let stored_id = Mutex::new(None);
+            let (ran, recovered) = mpsc::channel();
+            let result: Result<(), &str> = {
+                let _guard = RecoverOnExit {
+                    stored_id: &stored_id,
+                    recover: Some(|| ran.send(()).unwrap()),
+                };
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        *stored_id.lock().unwrap() = Some("stored".into());
+                    });
+                    Err(reason)?;
+                    Ok(())
+                })
+            };
+            assert_eq!(result, Err(reason));
+            recovered.try_recv().unwrap();
+            assert!(recovered.try_recv().is_err());
+        }
+        let stored_id = Mutex::new(None);
+        drop(RecoverOnExit {
+            stored_id: &stored_id,
+            recover: Some(|| panic!("No durable original")),
+        });
+        *stored_id.lock().unwrap() = Some("stored".into());
+        let (ran, recovered) = mpsc::channel();
+        let interrupted = std::panic::catch_unwind(|| {
+            let _guard = RecoverOnExit {
+                stored_id: &stored_id,
+                recover: Some(|| ran.send(()).unwrap()),
+            };
+            panic!("capture interrupted");
+        });
+        assert!(interrupted.is_err());
+        recovered.try_recv().unwrap();
+    }
+
+    #[test]
+    fn repaint_failure_is_a_diagnostic_even_when_no_window_can_repaint() {
+        assert_eq!(
+            repaint_log(Err("native upload failed".into()), 125),
+            "repaint skipped: native upload failed"
+        );
+        assert_eq!(repaint_log(Ok(()), 125), "repaint_ms=125");
+    }
+
+    #[test]
+    fn gpu_candidates_follow_the_selection_across_negative_origins() {
+        let monitors = [Rect::new(-100, 40, 100, 100), Rect::new(0, 0, 200, 300)];
+        assert_eq!(
+            covered_displays(&monitors, &[Rect::new(-40, 0, 100, 30)]),
+            vec![monitors[1]]
+        );
+        assert_eq!(
+            covered_displays(&monitors, &[Rect::new(-40, 70, 100, 30)]),
+            monitors
+        );
+        assert_eq!(
+            hdr::Interest::new(&monitors, None, Pt::new(monitors[0].x, monitors[0].y)),
+            hdr::Interest::Pointer(Some(monitors[0]))
+        );
+        assert_eq!(
+            hdr::Interest::new(&monitors, None, Pt::new(10_000, 10_000)),
+            hdr::Interest::Pointer(None)
+        );
+    }
 
     #[test]
     fn a_quiet_window_miss_uses_the_explicit_failure_action() {
@@ -1090,12 +2504,13 @@ mod tests {
         use mdcap_model::geom::Pt;
         let bounds = Rect::new(0, 0, 800, 600);
         let displays = [Display {
+            id: 0,
             rect: bounds,
             dpi: 96,
         }];
         let mut aim = Aim::new(bounds, Pt::new(100, 100), &[], &displays, &Mode::Select);
         aim.selection.set_rect(Some(Rect::new(100, 100, 240, 150)));
-        let save = Pt::new(190, 264);
+        let save = Pt::new(150, 264);
         let copy = Pt::new(120, 264);
         let mut pressed = None;
         let mods = Modifiers::default();

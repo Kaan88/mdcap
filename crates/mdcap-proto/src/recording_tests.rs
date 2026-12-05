@@ -1,0 +1,1085 @@
+use super::*;
+use crate::{FromChild, Outcome, ToChild};
+use mdcap_model::{
+    keytable::{After, Mode},
+    recording::WorkerEvent,
+};
+
+const REQUEST: RequestId = RequestId {
+    client: 17,
+    session_nonce: u128::MAX,
+    sequence: u64::MAX,
+};
+const SESSION: SessionToken = SessionToken(u128::MAX);
+const SELECTION: Selection = Selection {
+    attempt: AttemptId(27),
+    generation: 42,
+};
+const PROCESS: ProcessIdentity = ProcessIdentity {
+    pid: u32::MAX,
+    created_at: u64::MAX,
+};
+
+fn request(command: Command) -> Request {
+    Request {
+        session: Some(SESSION),
+        id: REQUEST,
+        command,
+    }
+}
+
+fn request_round_trip(message: Request) {
+    let line = encode_request(&message).unwrap();
+    assert!(line.starts_with("v1\trecord-command\t"));
+    assert_eq!(line.matches('\n').count(), 1);
+    assert_eq!(decode_request(&line), Ok(message.clone()));
+    assert_eq!(decode_request(&line.replace('\n', "\r\n")), Ok(message));
+}
+
+fn response_round_trip(message: FromRecorder) {
+    let line = message.encode().unwrap();
+    assert!(line.starts_with("v1\trecord-"));
+    assert_eq!(line.matches('\n').count(), 1);
+    assert_eq!(FromRecorder::decode(&line), Ok(message.clone()));
+    assert_eq!(
+        FromRecorder::decode(&line.replace('\n', "\r\n")),
+        Ok(message)
+    );
+}
+
+fn exchange_request(recorder: &mut Recorder, frame: &[u8]) -> (FromRecorder, Option<Effect>) {
+    let (response, effect) = handle_request(recorder, frame);
+    let encoded = response.encode().unwrap();
+    (FromRecorder::decode(&encoded).unwrap(), effect)
+}
+
+fn populated_status(phase: Phase) -> Status {
+    Status {
+        session: SESSION,
+        sequence: u64::MAX,
+        selection: Some(SELECTION),
+        phase,
+        desired: Some(DesiredState::Stopped),
+        capture_id: Some(CaptureId::new(u64::MAX, u64::MAX)),
+        elapsed_100ns: u64::MAX,
+        durable: DurableProgress {
+            end_100ns: u64::MAX - 1,
+            bytes: u64::MAX,
+            fragments: 15,
+        },
+        dropped_frames: u64::MAX,
+        discard_confirmation: Some(77),
+        reason: Some(Reason::Diagnostic {
+            operation: "yaz\t\r\n\\".into(),
+            detail: "ディスク\tfull\r\nC:\\recording".into(),
+            code: Some(i32::MIN),
+        }),
+    }
+}
+
+#[test]
+fn every_recorder_command_round_trips() {
+    request_round_trip(Request {
+        session: None,
+        ..request(Command::Snapshot)
+    });
+    for command in [
+        Command::Unsupported,
+        Command::Malformed,
+        Command::Snapshot,
+        Command::Arm {
+            attempt: SELECTION.attempt,
+            monitor: u64::MAX,
+        },
+        Command::Cancel {
+            attempt: SELECTION.attempt,
+        },
+        Command::RequestDiscard {
+            selection: SELECTION,
+        },
+        Command::AnswerDiscard {
+            selection: SELECTION,
+            confirmation: u64::MAX,
+            confirm: true,
+        },
+        Command::AnswerDiscard {
+            selection: SELECTION,
+            confirmation: 0,
+            confirm: false,
+        },
+    ] {
+        request_round_trip(request(command));
+    }
+    for target in [
+        Target::Display(u64::MAX),
+        Target::Region {
+            display: 31,
+            rect: Rect::new(-3400, 23, 3439, 1439),
+        },
+        Target::Window {
+            handle: u64::MAX,
+            process: PROCESS,
+        },
+    ] {
+        request_round_trip(request(Command::Retarget {
+            selection: SELECTION,
+            target,
+        }));
+    }
+    for desired in [
+        DesiredState::Running,
+        DesiredState::Paused,
+        DesiredState::Stopped,
+    ] {
+        request_round_trip(request(Command::SetDesired {
+            selection: SELECTION,
+            desired,
+        }));
+    }
+    for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
+        for frame_rate in [
+            FrameRate::Fps30,
+            FrameRate::Fps60,
+            FrameRate::Fps120,
+            FrameRate::Display,
+        ] {
+            for sound in [Sound::Off, Sound::System, Sound::Application(PROCESS)] {
+                for flag in [false, true] {
+                    let options = Options {
+                        codec,
+                        frame_rate,
+                        constant_frame_rate: flag,
+                        keep_hdr: !flag,
+                        cursor: flag,
+                        countdown: !flag,
+                        sound,
+                    };
+                    request_round_trip(request(Command::Accept {
+                        selection: SELECTION,
+                        options,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_status_and_acknowledgement_round_trips() {
+    response_round_trip(FromRecorder::Status(
+        Recorder::new(SESSION).status().clone(),
+    ));
+    for phase in [
+        Phase::Idle,
+        Phase::Arming,
+        Phase::Armed,
+        Phase::Starting,
+        Phase::Running,
+        Phase::Paused,
+        Phase::Stopping,
+        Phase::Finalizing,
+        Phase::Finished,
+        Phase::Cancelled,
+        Phase::Discarding,
+        Phase::Discarded,
+        Phase::Failed,
+        Phase::Unknown,
+    ] {
+        response_round_trip(FromRecorder::Status(populated_status(phase)));
+    }
+    for result in [
+        Ok(()),
+        Err(ControlError::Unsupported),
+        Err(ControlError::MalformedRequest),
+        Err(ControlError::WrongSession),
+        Err(ControlError::StaleSelection),
+        Err(ControlError::StaleRequest),
+        Err(ControlError::ConflictingRequest),
+        Err(ControlError::IllegalTransition),
+        Err(ControlError::InvalidTarget),
+        Err(ControlError::InvalidOptions),
+        Err(ControlError::InvalidProgress),
+        Err(ControlError::ConfirmationMismatch),
+    ] {
+        response_round_trip(FromRecorder::Reply(Reply {
+            request: REQUEST,
+            result,
+            status: populated_status(Phase::Failed),
+        }));
+    }
+    let mut status = populated_status(Phase::Paused);
+    let Some(Reason::Diagnostic { code, .. }) = &mut status.reason else {
+        panic!("expected a diagnostic");
+    };
+    *code = None;
+    let line = FromRecorder::Status(status.clone()).encode().unwrap();
+    assert!(line.contains("yaz\\t\\r\\n\\\\\tディスク\\tfull\\r\\nC:\\\\recording"));
+    assert!(!line.contains('\r'));
+    assert_eq!(
+        FromRecorder::decode(&line),
+        Ok(FromRecorder::Status(status))
+    );
+}
+
+#[test]
+fn recording_v1_examples_have_stable_fields() {
+    let discovery = Request {
+        session: None,
+        id: RequestId {
+            client: 7,
+            session_nonce: 9,
+            sequence: 1,
+        },
+        command: Command::Snapshot,
+    };
+    assert_eq!(
+        encode_request(&discovery).unwrap(),
+        "v1\trecord-command\t-\t7\t9\t1\tsnapshot\n"
+    );
+    let status = Recorder::new(SessionToken(12)).status().clone();
+    let response = FromRecorder::Reply(Reply {
+        request: discovery.id,
+        result: Ok(()),
+        status,
+    });
+    let line = "v1\trecord-reply\t7\t9\t1\tok\t12\t0\t-\tidle\t-\t-\t0\t0\t0\t0\t0\t-\t-\n";
+    assert_eq!(response.encode().unwrap(), line);
+    assert_eq!(FromRecorder::decode(line), Ok(response));
+}
+
+#[test]
+fn frame_limit_counts_utf8_escapes_and_the_line_ending() {
+    let mut status = populated_status(Phase::Failed);
+    let Some(Reason::Diagnostic { detail, .. }) = &mut status.reason else {
+        panic!("expected a diagnostic");
+    };
+    detail.clear();
+    let baseline = FromRecorder::Status(status.clone()).encode().unwrap().len();
+    let remaining = MAX_FRAME_BYTES - baseline;
+    let detail = format!(
+        "{}{}",
+        "é\n".repeat(remaining / 4),
+        "X".repeat(remaining % 4)
+    );
+    let Some(Reason::Diagnostic {
+        detail: reason_detail,
+        ..
+    }) = &mut status.reason
+    else {
+        panic!("expected a diagnostic");
+    };
+    *reason_detail = detail;
+    let response = FromRecorder::Status(status.clone());
+    let line = response.encode().unwrap();
+    assert_eq!(line.len(), MAX_FRAME_BYTES);
+    assert_eq!(FromRecorder::decode(&line), Ok(response));
+    let Some(Reason::Diagnostic { detail, .. }) = &mut status.reason else {
+        panic!("expected a diagnostic");
+    };
+    detail.push('\t');
+    assert_eq!(FromRecorder::Status(status).encode().unwrap(), line);
+    assert_eq!(
+        FromRecorder::decode(&line.replace('\n', "\r\n")),
+        Err(FrameError::TooLong)
+    );
+
+    let mut command = encode_request(&request(Command::Snapshot)).unwrap();
+    command.pop();
+    command.push('\t');
+    command.push_str(&"X".repeat(MAX_FRAME_BYTES - command.len() - 1));
+    command.push('\n');
+    assert_eq!(command.len(), MAX_FRAME_BYTES);
+    assert_eq!(decode_request(&command), Ok(request(Command::Snapshot)));
+    command.push('\n');
+    assert_eq!(
+        decode_request(&command),
+        Err(RequestDecodeError::Uncorrelated(FrameError::TooLong))
+    );
+}
+
+#[test]
+fn recorder_frames_reject_bad_versions_fields_escapes_and_embedded_lines() {
+    let wrong_version = FrameError::Protocol(ProtoError::WrongVersion("v2".into()));
+    assert_eq!(
+        decode_request("v2\trecord-command\t-\t1\t9\t1\tsnapshot\n"),
+        Err(RequestDecodeError::Uncorrelated(wrong_version.clone()))
+    );
+    assert_eq!(
+        FromRecorder::decode("v2\trecord-status\n"),
+        Err(wrong_version)
+    );
+    assert_eq!(
+        decode_request("v1\trecord-command\t-\t1\t9\t1\tsnapshot\ntrailing\n"),
+        Err(RequestDecodeError::Uncorrelated(FrameError::MultipleLines))
+    );
+    let status = FromRecorder::Status(populated_status(Phase::Failed))
+        .encode()
+        .unwrap();
+    assert!(matches!(
+        FromRecorder::decode(&status.replace("yaz", "bad\\q")),
+        Err(FrameError::Protocol(ProtoError::BadField {
+            field: "operation",
+            ..
+        }))
+    ));
+    assert_eq!(
+        FromRecorder::decode(&status.replace("yaz", "bad\rline")),
+        Err(FrameError::MultipleLines)
+    );
+    assert_eq!(
+        FromRecorder::decode(&status.replace('\n', "\tfuture\r\n")),
+        FromRecorder::decode(&status)
+    );
+}
+
+#[test]
+fn mixed_version_screenshot_peers_keep_the_legacy_v1_wire_contract() {
+    // Lines from the original resident and standby child, in both directions. Decode old bytes
+    // with the current codec and also require the new encoder to emit exactly those old bytes.
+    let requests = [
+        (
+            ToChild::Shot {
+                mode: Mode::Preset("Wide\tTall\\".into()),
+                after: After::Quiet,
+                hotkey_qpc: 987,
+            },
+            "v1\tshot\tpreset:Wide\\tTall\\\\\tquiet\t987\n",
+        ),
+        (ToChild::Quit, "v1\tquit\n"),
+    ];
+    let responses = [
+        (FromChild::Ready, "v1\tready\n"),
+        (
+            FromChild::Visible {
+                pixels_ms: 29,
+                visible_ms: 54,
+            },
+            "v1\tvisible\t29\t54\n",
+        ),
+        (
+            FromChild::Done {
+                id: "c-1".into(),
+                outcome: Outcome::CopiedAndSaved,
+            },
+            "v1\tdone\tc-1\tcopied-and-saved\n",
+        ),
+        (
+            FromChild::Failed {
+                reason: "busy\nclipboard".into(),
+            },
+            "v1\tfailed\tbusy\\nclipboard\n",
+        ),
+    ];
+    for (message, original) in requests {
+        assert_eq!(message.encode(), original);
+        assert_eq!(ToChild::decode(original), Ok(message));
+        assert!(matches!(
+            decode_request(original),
+            Err(RequestDecodeError::Uncorrelated(FrameError::Protocol(
+                ProtoError::UnknownMessage(_)
+            )))
+        ));
+    }
+    for (message, original) in responses {
+        assert_eq!(message.encode(), original);
+        assert_eq!(FromChild::decode(original), Ok(message));
+        assert!(matches!(
+            FromRecorder::decode(original),
+            Err(FrameError::Protocol(ProtoError::UnknownMessage(_)))
+        ));
+    }
+    assert!(matches!(
+        ToChild::decode(&encode_request(&request(Command::Snapshot)).unwrap()),
+        Err(ProtoError::UnknownMessage(_))
+    ));
+    let response = FromRecorder::Status(populated_status(Phase::Failed))
+        .encode()
+        .unwrap();
+    assert!(matches!(
+        FromChild::decode(&response),
+        Err(ProtoError::UnknownMessage(_))
+    ));
+}
+
+#[test]
+fn recorder_acceptance_and_reconnect_work_through_the_codec() {
+    let mut recorder = Recorder::new(SESSION);
+    let arm = Request {
+        id: RequestId {
+            sequence: 1,
+            ..REQUEST
+        },
+        ..request(Command::Arm {
+            attempt: SELECTION.attempt,
+            monitor: 8,
+        })
+    };
+    let accept = request(Command::Accept {
+        selection: Selection {
+            generation: 1,
+            ..SELECTION
+        },
+        options: Options::default(),
+    });
+    let query = Request {
+        session: None,
+        id: RequestId {
+            client: 31,
+            session_nonce: 53,
+            sequence: 1,
+        },
+        command: Command::Snapshot,
+    };
+    for (message, expected, has_effect) in [
+        (arm, Phase::Arming, true),
+        (accept.clone(), Phase::Starting, true),
+        (accept, Phase::Starting, false),
+        (query, Phase::Starting, false),
+    ] {
+        let (reply, effect) =
+            recorder.request(decode_request(&encode_request(&message).unwrap()).unwrap());
+        assert_eq!(effect.is_some(), has_effect);
+        let line = FromRecorder::Reply(reply).encode().unwrap();
+        let FromRecorder::Reply(received) = FromRecorder::decode(&line).unwrap() else {
+            panic!("expected a reply")
+        };
+        assert_eq!(received.request, message.id);
+        assert_eq!(received.result, Ok(()));
+        assert_eq!(received.status.session, SESSION);
+        assert_eq!(received.status.phase, expected);
+    }
+}
+
+#[test]
+fn oversized_reasons_keep_replies_and_statuses_decodable() {
+    for operation in ["write".into(), "🥚\\".repeat(MAX_FRAME_BYTES)] {
+        let mut original = populated_status(Phase::Failed);
+        let detail = "é\t\n\r\\λ".repeat(MAX_FRAME_BYTES);
+        original.reason = Some(Reason::Diagnostic {
+            operation: operation.clone(),
+            detail: detail.clone(),
+            code: Some(i32::MIN),
+        });
+        for encode_reply in [false, true] {
+            let message = if encode_reply {
+                FromRecorder::Reply(Reply {
+                    request: REQUEST,
+                    result: Ok(()),
+                    status: original.clone(),
+                })
+            } else {
+                FromRecorder::Status(original.clone())
+            };
+            let line = message.encode().unwrap();
+            assert!(line.len() <= MAX_FRAME_BYTES);
+            assert_eq!(line.matches('\n').count(), 1);
+            let decoded = FromRecorder::decode(&line).unwrap();
+            let mut decoded_status = match decoded {
+                FromRecorder::Reply(reply) if encode_reply => {
+                    assert_eq!(reply.request, REQUEST);
+                    assert_eq!(reply.result, Ok(()));
+                    reply.status
+                }
+                FromRecorder::Status(status) if !encode_reply => status,
+                _ => panic!("wrong frame kind"),
+            };
+            let Some(Reason::Diagnostic {
+                operation: decoded_operation,
+                detail: decoded_detail,
+                code,
+            }) = &decoded_status.reason
+            else {
+                panic!("expected a diagnostic");
+            };
+            assert!(operation.starts_with(decoded_operation));
+            assert!(detail.starts_with(decoded_detail));
+            assert_eq!(*code, Some(i32::MIN));
+            if operation == "write" {
+                assert_eq!(decoded_operation, "write");
+                assert!(decoded_detail.starts_with("é\t\n\r\\λ"));
+            } else {
+                assert!(decoded_operation.starts_with("🥚\\"));
+            }
+            decoded_status.reason = original.reason.clone();
+            assert_eq!(decoded_status, original);
+        }
+    }
+}
+
+#[test]
+fn unterminated_numeric_fields_are_rejected() {
+    let arm = request(Command::Arm {
+        attempt: SELECTION.attempt,
+        monitor: 123,
+    });
+    let line = encode_request(&arm).unwrap();
+    assert!(line.ends_with("123\n"));
+    assert_eq!(
+        decode_request(line.strip_suffix("3\n").unwrap()),
+        Err(RequestDecodeError::Uncorrelated(
+            FrameError::MissingTerminator
+        ))
+    );
+    assert_eq!(
+        decode_request(line.trim_end_matches('\n')),
+        Err(RequestDecodeError::Uncorrelated(
+            FrameError::MissingTerminator
+        ))
+    );
+    assert_eq!(
+        decode_request(&line.replace('\n', "\r")),
+        Err(RequestDecodeError::Uncorrelated(
+            FrameError::MissingTerminator
+        ))
+    );
+    for message in [
+        FromRecorder::Status(populated_status(Phase::Failed)),
+        FromRecorder::Reply(Reply {
+            request: REQUEST,
+            result: Ok(()),
+            status: populated_status(Phase::Failed),
+        }),
+    ] {
+        let line = message.encode().unwrap();
+        assert!(line.ends_with("-2147483648\n"));
+        assert_eq!(
+            FromRecorder::decode(line.strip_suffix("8\n").unwrap()),
+            Err(FrameError::MissingTerminator)
+        );
+    }
+}
+
+#[test]
+fn unsupported_requests_keep_their_correlation_ids() {
+    let mut recorder = Recorder::new(SessionToken(12));
+    for (session, payload) in [
+        ("-", "discover-ex\tmore"),
+        ("12", "arm-ex\tnew-payload"),
+        ("12", "retarget\t3\t4\tvirtual-display\tnew-payload"),
+        (
+            "12",
+            "accept\t3\t4\tav1\t60\t0\t0\t1\t1\tmultitrack\tnew-payload",
+        ),
+        ("12", "accept\t3\t4\tnew-codec"),
+        ("12", "accept\t3\t4\tav1\tnew-rate"),
+        ("12", "set-desired\t3\t4\tcheckpoint"),
+    ] {
+        let line = format!("v1\trecord-command\t{session}\t1\t2\t3\t{payload}\n");
+        let request = decode_request(&line).unwrap();
+        assert_eq!(request.command, Command::Unsupported);
+        let (reply, effect) = recorder.request(request);
+        assert_eq!(effect, None);
+        assert_eq!(
+            reply.request,
+            RequestId {
+                client: 1,
+                session_nonce: 2,
+                sequence: 3
+            }
+        );
+        assert_eq!(reply.result, Err(ControlError::Unsupported));
+        assert_eq!(reply.status.phase, Phase::Idle);
+        response_round_trip(FromRecorder::Reply(reply));
+    }
+}
+
+#[test]
+fn recorder_reply_words_round_trip_with_only_defined_none_markers() {
+    let line = |result, desired, reason| {
+        format!(
+            "v1\trecord-reply\t1\t2\t3\t{result}\t12\t0\t-\tidle\t{desired}\t-\t0\t0\t0\t0\t0\t-\t{reason}\n"
+        )
+    };
+    for (result, desired, reason) in [
+        ("ok", "-", "-"),
+        ("unsupported", "stopped", "-"),
+        ("retry-later", "checkpointing", "retention-policy"),
+    ] {
+        let wire = line(result, desired, reason);
+        let decoded = FromRecorder::decode(&wire).unwrap();
+        assert_eq!(decoded.encode().unwrap(), wire);
+    }
+    for (field, result, desired, reason) in [
+        ("result", "", "-", "-"),
+        ("result", "-", "-", "-"),
+        ("desired", "ok", "", "-"),
+        ("reason_kind", "ok", "-", ""),
+    ] {
+        assert_eq!(
+            FromRecorder::decode(&line(result, desired, reason)),
+            Err(FrameError::Protocol(unrecognized(field)))
+        );
+    }
+}
+
+#[test]
+fn unknown_phases_preserve_identity_and_progress() {
+    let status = populated_status(Phase::Paused);
+    let unknown = Status {
+        phase: Phase::Unknown,
+        ..status.clone()
+    };
+    let reply = |status| {
+        FromRecorder::Reply(Reply {
+            request: REQUEST,
+            result: Ok(()),
+            status,
+        })
+    };
+    for (before, after) in [
+        (
+            FromRecorder::Status(status.clone()),
+            FromRecorder::Status(unknown.clone()),
+        ),
+        (reply(status), reply(unknown)),
+    ] {
+        let line = before
+            .encode()
+            .unwrap()
+            .replace("\tpaused\t", "\tcheckpointing\t");
+        assert_eq!(FromRecorder::decode(&line), Ok(after));
+    }
+}
+
+#[test]
+fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
+    // Fixed v1 lines from a peer whose vocabulary is newer than this decoder's.
+    let status = Status {
+        session: SessionToken(12),
+        sequence: 17,
+        selection: Some(Selection {
+            attempt: AttemptId(4),
+            generation: 2,
+        }),
+        phase: Phase::Running,
+        desired: Some(DesiredState::Running),
+        capture_id: None,
+        elapsed_100ns: 102,
+        durable: DurableProgress {
+            end_100ns: 100,
+            bytes: 2048,
+            fragments: 2,
+        },
+        dropped_frames: 6,
+        discard_confirmation: Some(77),
+        reason: Some(Reason::Diagnostic {
+            operation: "write".into(),
+            detail: "disk\tbusy".into(),
+            code: Some(-1),
+        }),
+    };
+    for (line, expected) in [
+        (
+            "v1\trecord-reply\t7\t9\t3\tretry-later\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n",
+            FromRecorder::Reply(Reply {
+                request: RequestId {
+                    client: 7,
+                    session_nonce: 9,
+                    sequence: 3,
+                },
+                result: Err(ControlError::Unknown("retry-later".into())),
+                status: status.clone(),
+            }),
+        ),
+        (
+            "v1\trecord-status\t12\t17\t4\t2\trunning\tcheckpointing\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n",
+            FromRecorder::Status(Status {
+                desired: Some(DesiredState::Unknown("checkpointing".into())),
+                ..status.clone()
+            }),
+        ),
+        (
+            "v1\trecord-status\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\tretention-policy\tnew-payload\t42\n",
+            FromRecorder::Status(Status {
+                reason: Some(Reason::Unknown {
+                    kind: "retention-policy".into(),
+                    fields: vec!["new-payload".into(), "42".into()],
+                }),
+                ..status
+            }),
+        ),
+    ] {
+        let decoded = FromRecorder::decode(line).unwrap();
+        assert_eq!(decoded, expected);
+        response_round_trip(decoded);
+    }
+}
+
+#[test]
+fn unknown_recorder_words_respect_frame_boundaries_on_encode() {
+    let status = populated_status(Phase::Running);
+    let oversized = FromRecorder::Reply(Reply {
+        request: REQUEST,
+        result: Err(ControlError::Unknown("x".repeat(MAX_FRAME_BYTES))),
+        status: status.clone(),
+    });
+    assert_eq!(oversized.encode(), Err(FrameError::TooLong));
+
+    let embedded_separator = FromRecorder::Status(Status {
+        desired: Some(DesiredState::Unknown("future\tvalue".into())),
+        ..status
+    });
+    assert!(matches!(
+        embedded_separator.encode(),
+        Err(FrameError::Protocol(ProtoError::BadField {
+            field: "desired",
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn unknown_reply_error_words_cannot_collide_with_known_or_reserved_words() {
+    let status = populated_status(Phase::Running);
+    for raw in [
+        "",
+        "-",
+        "ok",
+        "unsupported",
+        "malformed-request",
+        "wrong-session",
+        "stale-selection",
+        "stale-request",
+        "conflicting-request",
+        "illegal-transition",
+        "invalid-target",
+        "invalid-options",
+        "invalid-progress",
+        "confirmation-mismatch",
+    ] {
+        let reply = FromRecorder::Reply(Reply {
+            request: REQUEST,
+            result: Err(ControlError::Unknown(raw.into())),
+            status: status.clone(),
+        });
+        assert!(
+            matches!(
+                reply.encode(),
+                Err(FrameError::Protocol(ProtoError::BadField {
+                    field: "result",
+                    ..
+                }))
+            ),
+            "{raw:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_desired_words_cannot_collide_in_requests_or_statuses() {
+    let status = populated_status(Phase::Running);
+    for raw in ["", "-", "running", "paused", "stopped"] {
+        let desired = DesiredState::Unknown(raw.into());
+        let request = request(Command::SetDesired {
+            selection: SELECTION,
+            desired: desired.clone(),
+        });
+        let message = FromRecorder::Status(Status {
+            desired: Some(desired),
+            ..status.clone()
+        });
+        for encoded in [encode_request(&request), message.encode()] {
+            assert!(
+                matches!(
+                    encoded,
+                    Err(FrameError::Protocol(ProtoError::BadField {
+                        field: "desired",
+                        ..
+                    }))
+                ),
+                "{raw:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_reason_kinds_cannot_collide_with_known_or_reserved_words() {
+    let status = populated_status(Phase::Running);
+    for raw in ["", "-", "reason"] {
+        let message = FromRecorder::Status(Status {
+            reason: Some(Reason::Unknown {
+                kind: raw.into(),
+                fields: Vec::new(),
+            }),
+            ..status.clone()
+        });
+        assert!(
+            matches!(
+                message.encode(),
+                Err(FrameError::Protocol(ProtoError::BadField {
+                    field: "reason_kind",
+                    ..
+                }))
+            ),
+            "{raw:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_reason_payload_round_trips_raw_fields_within_the_frame_limit() {
+    let prefix = "v1\trecord-status\t12\t0\t-\tidle\t-\t-\t0\t0\t0\t0\t0\t-\tfuture-reason";
+    let wire = format!("{prefix}\ta\\q\t\té\\t\t\n");
+    let decoded = FromRecorder::decode(&wire).unwrap();
+    let FromRecorder::Status(status) = &decoded else {
+        panic!("expected a status")
+    };
+    assert_eq!(
+        status.reason,
+        Some(Reason::Unknown {
+            kind: "future-reason".into(),
+            fields: vec!["a\\q".into(), "".into(), "é\\t".into(), "".into()],
+        })
+    );
+    assert_eq!(decoded.encode().unwrap(), wire);
+
+    let at_limit = format!(
+        "{prefix}\t{}\n",
+        "x".repeat(MAX_FRAME_BYTES - prefix.len() - 2)
+    );
+    assert_eq!(at_limit.len(), MAX_FRAME_BYTES);
+    assert_eq!(
+        FromRecorder::decode(&at_limit).unwrap().encode().unwrap(),
+        at_limit
+    );
+    let FromRecorder::Status(mut status) = FromRecorder::decode(&at_limit).unwrap() else {
+        panic!("expected a status");
+    };
+    let Some(Reason::Unknown { fields, .. }) = &mut status.reason else {
+        panic!("expected an unknown reason");
+    };
+    fields[0].push('x');
+    assert_eq!(
+        FromRecorder::Status(status).encode(),
+        Err(FrameError::TooLong)
+    );
+}
+
+fn running_recorder() -> Recorder {
+    let mut recorder = Recorder::new(SessionToken(12));
+    let selection = Selection {
+        attempt: AttemptId(4),
+        generation: 1,
+    };
+    for line in [
+        "v1\trecord-command\t12\t2\t9\t1\tarm\t4\t8\n",
+        "v1\trecord-command\t12\t2\t9\t2\taccept\t4\t1\tav1\t60\t0\t0\t1\t0\toff\n",
+    ] {
+        let (reply, _) = recorder.request(decode_request(line).unwrap());
+        assert_eq!(reply.result, Ok(()));
+    }
+    for event in [
+        WorkerEvent::TargetReady,
+        WorkerEvent::Reserved(CaptureId::new(5, 6)),
+        WorkerEvent::StartReady,
+        WorkerEvent::Flushed(DurableProgress {
+            end_100ns: 100,
+            bytes: 2048,
+            fragments: 1,
+        }),
+    ] {
+        recorder.worker(selection, event).unwrap();
+    }
+    assert_eq!(recorder.status().phase, Phase::Running);
+    recorder
+}
+
+#[test]
+fn malformed_discard_answers_get_correlated_errors_without_discarding() {
+    let mut recorder = running_recorder();
+    let ask = "v1\trecord-command\t12\t2\t9\t3\trequest-discard\t4\t1\n";
+    let (reply, _) = recorder.request(decode_request(ask).unwrap());
+    assert_eq!(reply.result, Ok(()));
+    let before = reply.status;
+    assert_eq!(before.phase, Phase::Running);
+    let confirmation = before.discard_confirmation.unwrap();
+    for (sequence, payload) in (4..).zip([
+        String::new(),
+        format!("\tbad\t1\t{confirmation}\t1"),
+        format!("\t4\tbad\t{confirmation}\t1"),
+        "\t4\t1\tbad\t1".into(),
+        format!("\t4\t1\t{confirmation}"),
+        format!("\t4\t1\t{confirmation}\t2"),
+    ]) {
+        let line = format!("v1\trecord-command\t12\t2\t9\t{sequence}\tanswer-discard{payload}\n");
+        let (response, effect) = exchange_request(&mut recorder, line.as_bytes());
+        assert_eq!(effect, None);
+        assert_eq!(
+            response,
+            FromRecorder::Reply(Reply {
+                request: RequestId {
+                    client: 2,
+                    session_nonce: 9,
+                    sequence,
+                },
+                result: Err(ControlError::MalformedRequest),
+                status: before.clone(),
+            })
+        );
+    }
+    assert_eq!(recorder.status(), &before);
+    let valid =
+        format!("v1\trecord-command\t12\t2\t9\t4\tanswer-discard\t4\t1\t{confirmation}\t1\n");
+    let (reply, effect) = recorder.request(decode_request(&valid).unwrap());
+    assert_eq!(reply.result, Ok(()));
+    assert_eq!(effect, Some(Effect::Discard));
+}
+
+#[test]
+fn bad_session_tokens_get_correlated_malformed_replies() {
+    let mut recorder = Recorder::new(SessionToken(12));
+    let id = RequestId {
+        client: 2,
+        session_nonce: 9,
+        sequence: 3,
+    };
+    let before = recorder.status().clone();
+    for session in ["bad", "", "340282366920938463463374607431768211456"] {
+        let line = format!("v1\trecord-command\t{session}\t2\t9\t3\tarm\t4\t8\n");
+        assert_eq!(
+            decode_request(&line),
+            Err(RequestDecodeError::InvalidSession(id))
+        );
+        assert_eq!(
+            exchange_request(&mut recorder, line.as_bytes()),
+            (
+                FromRecorder::Reply(Reply {
+                    request: id,
+                    result: Err(ControlError::MalformedRequest),
+                    status: before.clone(),
+                }),
+                None
+            )
+        );
+    }
+    assert_eq!(recorder.status(), &before);
+}
+
+#[test]
+fn command_field_errors_get_correlated_malformed_replies() {
+    let mut recorder = Recorder::new(SessionToken(12));
+    let before = recorder.status().clone();
+    for payload in [
+        "",
+        "\t",
+        "\tarm\t4\tbad",
+        "\tretarget\t4\t5\twindow\t6\t7",
+        "\tset-desired\t4\t5",
+        "\tset-desired\t4\t5\t",
+        "\tset-desired\t4\t5\t-",
+        "\taccept\t4\t5",
+        "\taccept\t4\t5\tav1\t60\t0\t0\t1\t2\toff",
+    ] {
+        let line = format!("v1\trecord-command\t12\t2\t9\t3{payload}\n");
+        assert_eq!(
+            exchange_request(&mut recorder, line.as_bytes()),
+            (
+                FromRecorder::Reply(Reply {
+                    request: RequestId {
+                        client: 2,
+                        session_nonce: 9,
+                        sequence: 3
+                    },
+                    result: Err(ControlError::MalformedRequest),
+                    status: before.clone(),
+                }),
+                None
+            ),
+        );
+    }
+    assert_eq!(recorder.status(), &before);
+}
+
+#[test]
+fn unreadable_request_ids_get_protocol_errors_without_ids() {
+    let mut recorder = Recorder::new(SessionToken(12));
+    let before = recorder.status().clone();
+    for (frame, field) in [
+        (
+            "v1\trecord-command\tbad-session\tbad-client\t9\t3\tsnapshot\n",
+            "client",
+        ),
+        (
+            "v1\trecord-command\t12\t2\tbad\t3\tsnapshot\n",
+            "client_session_nonce",
+        ),
+        ("v1\trecord-command\t12\t2\t9\tbad\tsnapshot\n", "request"),
+    ] {
+        let detail = format!("the {field} field is not a whole number");
+        let (response, effect) = handle_request(&mut recorder, frame.as_bytes());
+        assert_eq!(effect, None);
+        let encoded = response.encode().unwrap();
+        assert_eq!(encoded, format!("v1\trecord-protocol-error\t{detail}\n"));
+        assert_eq!(
+            FromRecorder::decode(&encoded),
+            Ok(FromRecorder::ProtocolError(detail))
+        );
+    }
+    assert_eq!(recorder.status(), &before);
+}
+
+#[test]
+fn unreadable_frames_get_protocol_errors_without_ids() {
+    let mut recorder = Recorder::new(SessionToken(12));
+    let before = recorder.status().clone();
+    let too_long = "x".repeat(MAX_FRAME_BYTES + 1);
+    for (frame, error) in [
+        (
+            b"v1\trecord-command\t12\t2\t9\t3\tsnapshot".as_slice(),
+            FrameError::MissingTerminator,
+        ),
+        (
+            b"v1\trecord-command\t12\t2\t9\t3\tsnapshot\nmore\n",
+            FrameError::MultipleLines,
+        ),
+        (
+            b"v2\trecord-command\t12\t2\t9\t3\tsnapshot\n",
+            FrameError::Protocol(ProtoError::WrongVersion("v2".into())),
+        ),
+        (
+            b"v1\trecord-command\t12\t2\t9\t3\t\xff\n",
+            FrameError::InvalidUtf8,
+        ),
+        (too_long.as_bytes(), FrameError::TooLong),
+    ] {
+        assert_eq!(
+            exchange_request(&mut recorder, frame),
+            (FromRecorder::ProtocolError(error.to_string()), None)
+        );
+    }
+    let long_version = format!("{}x\n", "\\".repeat(MAX_FRAME_BYTES - 2));
+    let (response, effect) = handle_request(&mut recorder, long_version.as_bytes());
+    assert_eq!(effect, None);
+    let encoded = response.encode().unwrap();
+    assert!(encoded.len() <= MAX_FRAME_BYTES);
+    assert!(matches!(
+        FromRecorder::decode(&encoded),
+        Ok(FromRecorder::ProtocolError(detail))
+            if detail.starts_with("the line starts with protocol version")
+    ));
+    assert_eq!(recorder.status(), &before);
+}
+
+#[test]
+fn unknown_desired_state_on_the_wire_leaves_a_running_recording_untouched() {
+    let mut recorder = running_recorder();
+    let before = recorder.status().clone();
+    let frame = b"v1\trecord-command\t12\t2\t9\t3\tset-desired\t4\t1\tcheckpointing\n";
+    assert_eq!(
+        exchange_request(&mut recorder, frame),
+        (
+            FromRecorder::Reply(Reply {
+                request: RequestId {
+                    client: 2,
+                    session_nonce: 9,
+                    sequence: 3
+                },
+                result: Err(ControlError::Unsupported),
+                status: before.clone(),
+            }),
+            None
+        )
+    );
+    assert_eq!(recorder.status(), &before);
+}

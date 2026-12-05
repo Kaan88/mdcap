@@ -14,6 +14,59 @@ use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Threading::*};
 use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 use windows::core::{Error, PCWSTR, Result, w};
 
+/// Returns the desktop work area for a display in device pixels.
+pub fn work_area(display: Rect) -> Rect {
+    // SAFETY: The monitor query only writes to this initialized local buffer.
+    unsafe {
+        let monitor = MonitorFromPoint(
+            POINT {
+                x: display.x,
+                y: display.y,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            crate::desktop::physical(info.rcWork)
+                .intersect(display)
+                .unwrap_or(display)
+        } else {
+            display
+        }
+    }
+}
+
+/// Offers an existing file to the shell's drag loop. Call on a dedicated thread.
+pub fn drag_file(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        System::{
+            Com::{IBindCtx, IDataObject},
+            Ole::{DROPEFFECT_COPY, IDropSource, OleInitialize, OleUninitialize},
+        },
+        UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop},
+    };
+    let path =
+        std::path::absolute(path).map_err(|error| Error::new(E_INVALIDARG, error.to_string()))?;
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: The shell objects and apartment belong to this dedicated worker.
+    unsafe {
+        OleInitialize(None)?;
+        let result = (|| {
+            let item: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None::<&IBindCtx>)?;
+            let data: IDataObject = item.BindToHandler(None::<&IBindCtx>, &BHID_DataObject)?;
+            SHDoDragDrop(None, &data, None::<&IDropSource>, DROPEFFECT_COPY)?;
+            Ok(())
+        })();
+        OleUninitialize();
+        result
+    }
+}
+
 const IMAGE: PCWSTR = w!("mdcap frozen display");
 const SHADE: PCWSTR = w!("mdcap selection shade");
 const TILE: PCWSTR = w!("mdcap drawn control");
@@ -41,6 +94,14 @@ pub enum Key {
     Escape,
     /// Close without stepping back through the selection.
     Close,
+    /// Explicitly throw away the capture.
+    Discard,
+    /// Repeat the last region.
+    LastRegion,
+    /// Copy the loupe's centre colour.
+    Colour,
+    /// Switch between the frozen picture and the live desktop.
+    Live,
     /// A registered key that is only used as a held modifier.
     Swallow,
     /// A shortcut reserved for a future feature.
@@ -140,6 +201,33 @@ struct Surface {
     rect: Rect,
     image: Hwnd,
     shade: Hwnd,
+    live_input: Option<Hwnd>,
+}
+
+/// Hidden image and shade windows reserved for the standby timing experiment.
+pub struct HiddenSurfaces(Vec<Surface>);
+
+impl HiddenSurfaces {
+    /// Creates the display windows on this thread without uploading pixels or showing them.
+    pub fn prepare(displays: &[Rect]) -> Result<Self> {
+        // SAFETY: Registration uses this executable's module and static class names.
+        unsafe { classes()? };
+        CLOSE_REQUESTED.set(false);
+        // SAFETY: These HWNDs are created hidden on their owning interface thread.
+        let surfaces = displays
+            .iter()
+            .copied()
+            .map(|rect| unsafe {
+                Ok(Surface {
+                    rect,
+                    image: make(IMAGE, rect, WS_EX_LAYERED)?,
+                    shade: make(SHADE, rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?,
+                    live_input: None,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self(surfaces))
+    }
 }
 
 /// A click-through notification window, independent of the capture overlay.
@@ -148,10 +236,23 @@ pub struct Notice(Hwnd);
 impl Notice {
     /// Opens the pill at the supplied device-pixel rectangle without taking focus.
     pub fn new(tile: &Tile<'_>) -> Result<Self> {
+        Self::open(tile, true)
+    }
+
+    /// Shows a thumbnail that can receive pointer events without activating.
+    pub fn interactive(tile: &Tile<'_>) -> Result<Self> {
+        Self::open(tile, false)
+    }
+
+    fn open(tile: &Tile<'_>, click_through: bool) -> Result<Self> {
         // SAFETY: Called on the interface thread. `present` copies the supplied pixels.
         unsafe {
             classes()?;
-            let window = make(TILE, tile.rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?;
+            let mut style = WS_EX_LAYERED;
+            if click_through {
+                style |= WS_EX_TRANSPARENT;
+            }
+            let window = make(TILE, tile.rect, style)?;
             present(window.0, tile, 255)?;
             Ok(Self(window))
         }
@@ -161,6 +262,18 @@ impl Notice {
     pub fn opacity(&self, tile: &Tile<'_>, opacity: u8) -> Result<()> {
         // SAFETY: The HWND is live; `present` does not retain the supplied buffer.
         unsafe { present(self.0.0, tile, opacity) }
+    }
+
+    /// Tracks a press on the thumbnail until release or the start of the shell's drag.
+    pub fn capture_pointer(&self, pressed: bool) {
+        // SAFETY: This belongs to the interface thread. Capture never activates the window.
+        unsafe {
+            if pressed {
+                let _ = SetCapture(self.0.0);
+            } else if GetCapture() == self.0.0 {
+                let _ = ReleaseCapture();
+            }
+        }
     }
 }
 
@@ -213,6 +326,37 @@ impl Witness {
                 },
                 255,
             )
+        }
+    }
+}
+
+/// Scope guard for the small key set installed before capture.
+pub struct EarlyKeys(Option<Keys>);
+
+impl EarlyKeys {
+    /// Reserves Esc, Enter, and the four Space combinations before taking the bitmap.
+    pub fn register(enabled: bool) -> Self {
+        // SAFETY: The caller is the owner of the hotkey queue.
+        Self(enabled.then(|| unsafe { register(true) }))
+    }
+
+    /// Times six registration calls using only the two keys reserved for automation.
+    pub fn measure_spare_keys() {
+        // SAFETY: Each successful reservation is local to this thread and released immediately.
+        unsafe {
+            for i in 0..6 {
+                let vk = if i % 2 == 0 { VK_F10 } else { VK_F11 };
+                if RegisterHotKey(
+                    None,
+                    999,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    u32::from(vk.0),
+                )
+                .is_ok()
+                {
+                    let _ = UnregisterHotKey(None, 999);
+                }
+            }
         }
     }
 }
@@ -288,7 +432,9 @@ unsafe extern "system" fn wheel_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 pub struct Overlay<'a> {
     surfaces: Vec<Surface>,
     controls: Vec<Hwnd>,
+    early: EarlyKeys,
     keys: Option<Keys>,
+    wheel_enabled: bool,
     wheel: Option<Wheel>,
     _capture: &'a Capture,
     /// Class, image window, upload, shade window, shade setup, keys, wheel, show and DWM costs in microseconds.
@@ -297,7 +443,23 @@ pub struct Overlay<'a> {
 
 impl<'a> Overlay<'a> {
     /// Shows each frozen display and its dimming plane together without activation.
-    pub fn open(capture: &'a Capture, displays: &[Rect], clock: Clock) -> Result<Self> {
+    pub fn open(
+        capture: &'a Capture,
+        displays: &[Rect],
+        clock: Clock,
+        early: EarlyKeys,
+    ) -> Result<Self> {
+        Self::open_with_hidden(capture, displays, clock, early, None)
+    }
+
+    /// Presents supplied hidden window pairs when their physical bounds still match.
+    pub fn open_with_hidden(
+        capture: &'a Capture,
+        displays: &[Rect],
+        clock: Clock,
+        early: EarlyKeys,
+        hidden: Option<HiddenSurfaces>,
+    ) -> Result<Self> {
         // SAFETY: The windows borrow a live capture DC, and none are made visible until the batch.
         unsafe {
             let mut timings = [0; 9];
@@ -307,12 +469,25 @@ impl<'a> Overlay<'a> {
                 timings[slot] += clock.us(mark, now);
                 mark = now;
             };
-            classes()?;
+            let mut hidden = match hidden {
+                Some(hidden) => hidden.0,
+                None => {
+                    classes()?;
+                    Vec::new()
+                }
+            };
             lap(0);
             CLOSE_REQUESTED.set(false);
             let mut surfaces = Vec::new();
             for &rect in displays {
-                let image = make(IMAGE, rect, WS_EX_LAYERED)?;
+                let pair = hidden
+                    .iter()
+                    .position(|surface| surface.rect == rect)
+                    .map(|index| hidden.swap_remove(index));
+                let (image, shade) = match pair {
+                    Some(Surface { image, shade, .. }) => (image, Some(shade)),
+                    None => (make(IMAGE, rect, WS_EX_LAYERED)?, None),
+                };
                 lap(1);
                 // Give USER the opaque pixels while the image window is still hidden.
                 UpdateLayeredWindow(
@@ -342,11 +517,19 @@ impl<'a> Overlay<'a> {
                     ));
                 }
                 lap(2);
-                let shade = make(SHADE, rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?;
+                let shade = match shade {
+                    Some(shade) => shade,
+                    None => make(SHADE, rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?,
+                };
                 lap(3);
                 SetLayeredWindowAttributes(shade.0, COLORREF(0), 82, LWA_ALPHA)?;
                 lap(4);
-                surfaces.push(Surface { rect, image, shade });
+                surfaces.push(Surface {
+                    rect,
+                    image,
+                    shade,
+                    live_input: None,
+                });
             }
             if surfaces.is_empty() {
                 return Err(Error::new(E_FAIL, "No active display for the overlay"));
@@ -373,7 +556,9 @@ impl<'a> Overlay<'a> {
             Ok(Self {
                 surfaces,
                 controls: Vec::new(),
+                early,
                 keys: None,
+                wheel_enabled: false,
                 wheel: None,
                 _capture: capture,
                 presentation_us: timings,
@@ -382,39 +567,198 @@ impl<'a> Overlay<'a> {
     }
 
     /// Installs temporary hotkeys and wheel routing after the first frame is presented.
-    pub fn enable_input(&mut self, real_keys: bool, sample_keys: bool, clock: Clock) -> Result<()> {
+    pub fn enable_input(&mut self, real_keys: bool, clock: Clock) -> Result<()> {
         let start = clock.now();
         // SAFETY: Registrations are tied to the owner thread and removed by Keys.
-        let keys = (real_keys || sample_keys).then(|| unsafe { register() });
+        let keys = real_keys.then(|| unsafe { register(false) });
         self.presentation_us[5] = clock.us(start, clock.now());
         self.keys = keys.filter(|_| real_keys);
-        let start = clock.now();
-        self.wheel = real_keys
+        self.wheel_enabled = real_keys;
+        if !real_keys {
+            self.early.0 = None;
+        }
+        Ok(())
+    }
+
+    /// Starts wheel capture immediately before entering the message loop.
+    pub fn install_wheel(&mut self) -> Result<()> {
+        self.wheel = self
+            .wheel_enabled
             .then(|| Wheel::install(self.surfaces.iter().map(|s| (s.rect, s.image.0)).collect()))
             .transpose()?;
-        self.presentation_us[6] = clock.us(start, clock.now());
         Ok(())
     }
 
     /// Takes hotkey registration warnings for the library log.
     pub fn take_key_warnings(&mut self) -> Vec<String> {
-        self.keys
-            .as_mut()
-            .map_or_else(Vec::new, |keys| std::mem::take(&mut keys.warnings))
+        self.early
+            .0
+            .iter_mut()
+            .chain(self.keys.iter_mut())
+            .flat_map(|keys| std::mem::take(&mut keys.warnings))
+            .collect()
+    }
+
+    /// Replaces the frozen pixels in their existing windows without hiding or reordering them.
+    pub fn repaint(&self, bounds: Rect, displays: &[Rect], bgra: &[u8]) -> Result<()> {
+        // SAFETY: The helper copies a validated bitmap and these windows are still alive.
+        unsafe {
+            with_bitmap(&Tile { rect: bounds, bgra }, |dc| {
+                for surface in &self.surfaces {
+                    let r = surface.rect;
+                    if !displays.contains(&r) || r.intersect(bounds) != Some(r) {
+                        continue;
+                    }
+                    UpdateLayeredWindow(
+                        surface.image.0,
+                        None,
+                        None,
+                        Some(&SIZE { cx: r.w, cy: r.h }),
+                        Some(dc),
+                        Some(&POINT {
+                            x: r.x - bounds.x,
+                            y: r.y - bounds.y,
+                        }),
+                        COLORREF(0),
+                        None,
+                        ULW_OPAQUE,
+                    )?;
+                }
+                DwmFlush()
+            })
+        }
+    }
+
+    /// Applies the reconstructed frame to each display, leaving unrelated surfaces unchanged.
+    pub fn repaint_displays(&self, pictures: &[(Rect, Vec<u8>)]) -> Result<()> {
+        self.repaint_frames(
+            &pictures
+                .iter()
+                .map(|(rect, bytes)| (*rect, bytes.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Applies replacement display bitmaps from borrowed BGRA buffers.
+    pub fn repaint_frames(&self, pictures: &[(Rect, &[u8])]) -> Result<()> {
+        let upload = |surface: &Surface, dc: HDC, bounds: Rect| {
+            let r = surface.rect;
+            // SAFETY: The DC and live window belong to the owner thread.
+            unsafe {
+                UpdateLayeredWindow(
+                    surface.image.0,
+                    None,
+                    None,
+                    Some(&SIZE { cx: r.w, cy: r.h }),
+                    Some(dc),
+                    Some(&POINT {
+                        x: r.x - bounds.x,
+                        y: r.y - bounds.y,
+                    }),
+                    COLORREF(0),
+                    None,
+                    ULW_OPAQUE,
+                )
+            }
+        };
+        let operation = (|| {
+            for surface in &self.surfaces {
+                if let Some((rect, pixels)) =
+                    pictures.iter().find(|(rect, _)| *rect == surface.rect)
+                {
+                    // SAFETY: The bitmap is validated and borrowed synchronously.
+                    unsafe {
+                        with_bitmap(
+                            &Tile {
+                                rect: *rect,
+                                bgra: pixels,
+                            },
+                            |dc| upload(surface, dc, *rect),
+                        )?;
+                    }
+                }
+            }
+            // Upload submits the update. Do not wait for a refresh in the hook owner’s pump.
+            Ok(())
+        })();
+        if operation.is_err() {
+            for surface in &self.surfaces {
+                if pictures.iter().any(|(rect, _)| *rect == surface.rect) {
+                    let _ = upload(surface, self._capture.dc, self._capture.rect);
+                }
+            }
+        }
+        operation
     }
 
     /// Cuts a bright rectangle out of the shade on every display it intersects.
     pub fn selection(&self, rect: Option<Rect>) -> Result<()> {
+        self.selection_rounded(rect, None)
+    }
+
+    /// Cuts a window-shaped hole out of the shade.
+    pub fn selection_rounded(
+        &self,
+        rect: Option<Rect>,
+        rounded: Option<mdcap_model::overlay::Rounded>,
+    ) -> Result<()> {
+        self.selection_pieces(rect.as_slice(), rounded)
+    }
+
+    /// Cuts the selected display pieces out of the shade.
+    pub fn selection_pieces(
+        &self,
+        pieces: &[Rect],
+        rounded: Option<mdcap_model::overlay::Rounded>,
+    ) -> Result<()> {
         for surface in &self.surfaces {
-            let local = rect
-                .and_then(|r| r.intersect(surface.rect))
+            let local = pieces
+                .iter()
+                .filter_map(|r| r.intersect(surface.rect))
                 .map(|r| r.translate(-surface.rect.x, -surface.rect.y));
             // SAFETY: Regions remain local to this thread, or transfer to the HWND on success.
             unsafe {
-                shade_region(surface, local)?;
+                shade_region(surface, local, rounded)?;
             }
         }
         Ok(())
+    }
+
+    /// Exchanges the image and shade planes for invisible pointer targets in live mode.
+    pub fn set_live(&mut self, live: bool) -> Result<()> {
+        // SAFETY: These windows all belong to the interface thread and use no activation.
+        unsafe {
+            if live {
+                for surface in &mut self.surfaces {
+                    if surface.live_input.is_none() {
+                        surface.live_input =
+                            Some(make(IMAGE, surface.rect, WS_EX_NOREDIRECTIONBITMAP)?);
+                    }
+                }
+            }
+            for surface in &self.surfaces {
+                let _ = ShowWindow(
+                    surface.image.0,
+                    if live { SW_HIDE } else { SW_SHOWNOACTIVATE },
+                );
+                let _ = ShowWindow(
+                    surface.shade.0,
+                    if live { SW_HIDE } else { SW_SHOWNOACTIVATE },
+                );
+                if let Some(input) = &surface.live_input {
+                    let _ = ShowWindow(input.0, if live { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a pixel from the original bitmap in physical desktop coordinates.
+    pub fn original_pixel(&self, at: Pt) -> Option<u32> {
+        let r = self._capture.rect;
+        r.contains(at).then(|| {
+            self._capture.pixels()[(at.y - r.y) as usize * r.w as usize + (at.x - r.x) as usize]
+        })
     }
 
     /// Shows small click-through control images in order and hides any old unused ones.
@@ -442,11 +786,15 @@ impl<'a> Overlay<'a> {
             for surface in &self.surfaces {
                 let _ = ShowWindow(surface.shade.0, SW_HIDE);
                 let _ = ShowWindow(surface.image.0, SW_HIDE);
+                if let Some(input) = &surface.live_input {
+                    let _ = ShowWindow(input.0, SW_HIDE);
+                }
             }
             for hwnd in &self.controls {
                 let _ = ShowWindow(hwnd.0, SW_HIDE);
             }
         }
+        self.early.0 = None;
         self.keys = None;
         self.wheel = None;
     }
@@ -578,15 +926,31 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
 }
 
-unsafe fn shade_region(surface: &Surface, hole: Option<Rect>) -> Result<()> {
+unsafe fn shade_region(
+    surface: &Surface,
+    holes: impl Iterator<Item = Rect>,
+    rounded: Option<mdcap_model::overlay::Rounded>,
+) -> Result<()> {
     // SAFETY: Created regions are checked before use. USER owns the outer region only on success.
     unsafe {
         let outer = CreateRectRgn(0, 0, surface.rect.w, surface.rect.h);
         if outer.is_invalid() {
             return Err(Error::from_thread());
         }
-        if let Some(hole) = hole {
-            let inner = CreateRectRgn(hole.x, hole.y, hole.right(), hole.bottom());
+        for hole in holes {
+            let inner = if let Some(rounded) = rounded {
+                let r = rounded.frame.translate(-surface.rect.x, -surface.rect.y);
+                CreateRoundRectRgn(
+                    r.x,
+                    r.y,
+                    r.right() + 1,
+                    r.bottom() + 1,
+                    2 * rounded.radius,
+                    2 * rounded.radius,
+                )
+            } else {
+                CreateRectRgn(hole.x, hole.y, hole.right(), hole.bottom())
+            };
             if inner.is_invalid() {
                 let _ = DeleteObject(outer.into());
                 return Err(Error::from_thread());
@@ -606,7 +970,7 @@ unsafe fn shade_region(surface: &Surface, hole: Option<Rect>) -> Result<()> {
     Ok(())
 }
 
-unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
+unsafe fn with_bitmap(image: &Tile<'_>, paint: impl FnOnce(HDC) -> Result<()>) -> Result<()> {
     let r = image.rect;
     if r.is_empty()
         || (r.w as usize)
@@ -643,13 +1007,28 @@ unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
                 return Err(Error::from_thread());
             }
             ptr::copy_nonoverlapping(image.bgra.as_ptr(), bits.cast(), image.bgra.len());
+            let result = paint(dc);
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            result
+        })();
+        let _ = DeleteDC(dc);
+        result
+    }
+}
+
+unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
+    let r = image.rect;
+    // SAFETY: This copies the temporary DIB into the owner thread's live layered window.
+    unsafe {
+        with_bitmap(image, |dc| {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
                 SourceConstantAlpha: alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let result = UpdateLayeredWindow(
+            UpdateLayeredWindow(
                 hwnd,
                 None,
                 Some(&POINT { x: r.x, y: r.y }),
@@ -659,16 +1038,11 @@ unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
-            SelectObject(dc, old);
-            let _ = DeleteObject(bitmap.into());
-            result?;
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            Ok(())
-        })();
-        let _ = DeleteDC(dc);
-        result
+            )
+        })?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
+    Ok(())
 }
 
 const BINDINGS: &[(u16, u32, Key)] = &[
@@ -717,14 +1091,14 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_SPACE.0, MOD_CONTROL.0, Key::Swallow),
     (VK_SPACE.0, MOD_SHIFT.0 | MOD_CONTROL.0, Key::Swallow),
     (VK_F4.0, MOD_ALT.0, Key::Close),
-    (VK_ESCAPE.0, MOD_SHIFT.0, Key::Unavailable("Discard")),
-    (VK_TAB.0, 0, Key::Unavailable("Live capture")),
-    (VK_L.0, 0, Key::Unavailable("Last region")),
+    (VK_ESCAPE.0, MOD_SHIFT.0, Key::Discard),
+    (VK_TAB.0, 0, Key::Live),
+    (VK_L.0, 0, Key::LastRegion),
     (VK_O.0, 0, Key::Unavailable("Freeform")),
     (VK_S.0, 0, Key::Unavailable("Scrolling")),
     (VK_P.0, 0, Key::Unavailable("Pointer layer")),
     (VK_A.0, 0, Key::Unavailable("Window alone and arrow")),
-    (VK_C.0, 0, Key::Unavailable("Copy colour")),
+    (VK_C.0, 0, Key::Colour),
     (VK_R.0, 0, Key::Unavailable("Rectangle annotation")),
     (VK_E.0, 0, Key::Unavailable("Ellipse")),
     (VK_D.0, 0, Key::Unavailable("Pen")),
@@ -770,12 +1144,19 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_9.0, 0, Key::Size('9')),
 ];
 
-unsafe fn register() -> Keys {
+fn is_early(key: Key) -> bool {
+    matches!(key, Key::Escape | Key::Enter | Key::Swallow)
+}
+
+unsafe fn register(early: bool) -> Keys {
     let mut result = Keys {
         ids: Vec::new(),
         warnings: Vec::new(),
     };
     for (i, &(vk, mods, key)) in BINDINGS.iter().enumerate() {
+        if is_early(key) != early {
+            continue;
+        }
         let no_repeat = if matches!(key, Key::Nudge(..)) {
             0
         } else {
@@ -804,6 +1185,20 @@ unsafe fn register() -> Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_keys_cover_the_essentials_and_no_others() {
+        let keys = BINDINGS
+            .iter()
+            .filter(|(_, _, key)| is_early(*key))
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 6);
+        assert_eq!(
+            keys.iter().filter(|(vk, _, _)| *vk == VK_SPACE.0).count(),
+            4
+        );
+        assert!(!is_early(Key::Copy));
+    }
 
     #[test]
     fn pending_sent_closes_become_model_events_without_relying_on_posted_windows_messages() {
@@ -842,15 +1237,17 @@ mod tests {
         };
         assert_eq!(key(VK_SPACE, 0), Some(Key::Swallow));
         assert_eq!(key(VK_F4, MOD_ALT.0), Some(Key::Close));
-        for vk in [VK_TAB, VK_L, VK_O, VK_S, VK_P, VK_A, VK_C, VK_DELETE] {
+        assert_eq!(key(VK_TAB, 0), Some(Key::Live));
+        assert_eq!(key(VK_L, 0), Some(Key::LastRegion));
+        assert_eq!(key(VK_C, 0), Some(Key::Colour));
+        assert_eq!(key(VK_ESCAPE, MOD_SHIFT.0), Some(Key::Discard));
+        for vk in [VK_O, VK_S, VK_P, VK_A, VK_DELETE] {
             assert!(matches!(key(vk, 0), Some(Key::Unavailable(_))));
         }
         for vk in [VK_P, VK_T, VK_E, VK_Z, VK_Y] {
             assert!(matches!(key(vk, MOD_CONTROL.0), Some(Key::Unavailable(_))));
         }
-        for vk in [VK_F, VK_ESCAPE] {
-            assert!(matches!(key(vk, MOD_SHIFT.0), Some(Key::Unavailable(_))));
-        }
+        assert!(matches!(key(VK_F, MOD_SHIFT.0), Some(Key::Unavailable(_))));
         assert!(matches!(
             key(VK_S, MOD_CONTROL.0 | MOD_SHIFT.0),
             Some(Key::Unavailable(_))

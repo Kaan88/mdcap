@@ -258,6 +258,38 @@ pub fn cut(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn print_screen_repeat_row_keeps_last_region_and_quiet_in_the_protocol() {
+        use mdcap_model::keytable::{After, KeyTable, Mode};
+        use mdcap_proto::ToChild;
+        let (rows, _) = super::plan(&KeyTable::defaults());
+        let row = rows
+            .iter()
+            .find(|state| state.row.mode == Mode::LastRegion)
+            .unwrap();
+        let (modifiers, key) = super::hotkey_numbers(&row.row.key);
+        assert_eq!(
+            modifiers,
+            super::MOD_CONTROL | super::MOD_SHIFT | super::MOD_NOREPEAT
+        );
+        assert_eq!(
+            key,
+            super::virtual_key(mdcap_model::keytable::KeyCode::PrintScreen)
+        );
+        let capture = ToChild::Shot {
+            mode: row.row.mode.clone(),
+            after: row.row.after,
+            hotkey_qpc: 42,
+        };
+        assert_eq!(
+            ToChild::decode(&capture.encode()),
+            Ok(ToChild::Shot {
+                mode: Mode::LastRegion,
+                after: After::Quiet,
+                hotkey_qpc: 42,
+            })
+        );
+    }
     use super::*;
 
     fn row(text: &str) -> Row {

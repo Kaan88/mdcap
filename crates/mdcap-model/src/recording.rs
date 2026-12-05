@@ -1,0 +1,809 @@
+//! Recorder control state. The owner serializes requests and worker events and acts on the
+//! returned effects. The model does no work on its own and reads no clocks or files.
+
+use std::collections::BTreeMap;
+
+use crate::{geom::Rect, ids::CaptureId};
+
+/// The caller supplies a fresh token for each recorder lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionToken(pub u128);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttemptId(pub u64);
+
+/// Identifies the picker attempt and its target. Arm assigns generation 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub attempt: AttemptId,
+    pub generation: u64,
+}
+
+/// A process must be identified by both its PID and its creation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub created_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Display(u64),
+    /// Physical pixels relative to the selected display.
+    Region {
+        display: u64,
+        rect: Rect,
+    },
+    Window {
+        handle: u64,
+        process: ProcessIdentity,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Codec {
+    #[default]
+    Av1,
+    Hevc,
+    H264,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameRate {
+    Fps30,
+    #[default]
+    Fps60,
+    Fps120,
+    Display,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sound {
+    #[default]
+    Off,
+    System,
+    Application(ProcessIdentity),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub codec: Codec,
+    pub frame_rate: FrameRate,
+    pub constant_frame_rate: bool,
+    pub keep_hdr: bool,
+    pub cursor: bool,
+    pub countdown: bool,
+    pub sound: Sound,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            codec: Codec::Av1,
+            frame_rate: FrameRate::Fps60,
+            constant_frame_rate: false,
+            keep_hdr: false,
+            cursor: true,
+            countdown: true,
+            sound: Sound::Off,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesiredState {
+    Running,
+    Paused,
+    Stopped,
+    /// A desired state reported by a newer recorder.
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// A recognized request envelope carrying a command or choice this version cannot execute.
+    Unsupported,
+    /// A request whose session and ID were readable but whose command was malformed.
+    Malformed,
+    Snapshot,
+    Arm {
+        attempt: AttemptId,
+        monitor: u64,
+    },
+    Retarget {
+        selection: Selection,
+        target: Target,
+    },
+    Accept {
+        selection: Selection,
+        options: Options,
+    },
+    Cancel {
+        attempt: AttemptId,
+    },
+    SetDesired {
+        selection: Selection,
+        desired: DesiredState,
+    },
+    RequestDiscard {
+        selection: Selection,
+    },
+    AnswerDiscard {
+        selection: Selection,
+        confirmation: u64,
+        confirm: bool,
+    },
+}
+
+/// Sequence numbers order mutations only within a client incarnation. A reconnect keeps the
+/// nonce for retries. A restarted client chooses a fresh nonce and may start again at sequence 1.
+/// Snapshot queries have correlation IDs and never advance the mutation sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestId {
+    pub client: u64,
+    pub session_nonce: u128,
+    pub sequence: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// Discovery queries may omit the session token. Sessionless unsupported requests get an
+    /// error. The transport authenticates the peer before handing the request to the model.
+    pub session: Option<SessionToken>,
+    pub id: RequestId,
+    pub command: Command,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Arming,
+    Armed,
+    Starting,
+    Running,
+    Paused,
+    Stopping,
+    Finalizing,
+    Finished,
+    Cancelled,
+    Discarding,
+    Discarded,
+    Failed,
+    /// A phase reported by a newer recorder. The local state machine never enters it.
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Diagnostic {
+        operation: String,
+        detail: String,
+        /// The platform error code, when available (for example a signed HRESULT).
+        code: Option<i32>,
+    },
+    /// The reason kind and raw payload fields reported by a newer recorder.
+    Unknown { kind: String, fields: Vec<String> },
+}
+
+/// Absolute progress acknowledged by the file worker after flush. An init-only file has zero
+/// fragments and zero recoverable duration, even when its byte count is nonzero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DurableProgress {
+    pub end_100ns: u64,
+    pub bytes: u64,
+    pub fragments: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub session: SessionToken,
+    pub sequence: u64,
+    pub selection: Option<Selection>,
+    pub phase: Phase,
+    pub desired: Option<DesiredState>,
+    pub capture_id: Option<CaptureId>,
+    pub elapsed_100ns: u64,
+    pub durable: DurableProgress,
+    pub dropped_frames: u64,
+    pub discard_confirmation: Option<u64>,
+    pub reason: Option<Reason>,
+}
+
+impl Status {
+    /// Whether this update should replace the last snapshot for the attached session. A client
+    /// adopts a different session explicitly using its discovery reply.
+    pub fn is_newer_than(&self, last: &Self) -> bool {
+        self.session == last.session && self.sequence > last.sequence
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlError {
+    Unsupported,
+    MalformedRequest,
+    WrongSession,
+    StaleSelection,
+    StaleRequest,
+    ConflictingRequest,
+    IllegalTransition,
+    InvalidTarget,
+    InvalidOptions,
+    InvalidProgress,
+    ConfirmationMismatch,
+    /// An error code returned by a newer recorder.
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub request: RequestId,
+    pub result: Result<(), ControlError>,
+    pub status: Status,
+}
+
+/// Work the owner should schedule once, using the current `Status::selection` to tag events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    PrepareTarget(Target),
+    CancelTarget,
+    Reserve {
+        target: Target,
+        options: Options,
+    },
+    PrepareMedia(Options),
+    /// Latch the first common gate and start admitting media for the selected target.
+    StartAdmission,
+    /// Reopen admission on the active timeline after a pause boundary.
+    ResumeAdmission,
+    /// Close the admission gate at the pause boundary and flush admitted media.
+    CloseAdmission,
+    /// Close both inputs and drain any admitted data. Settle any outstanding reservation too.
+    Stop,
+    Finalize,
+    /// Quiesce workers, settle any reservation, and delete through the durable discard path.
+    Discard,
+    /// Quiesce workers and settle any reservation. Delete only after verifying on disk that no
+    /// media fragment was written. Report a failure preserving the take if it contains media.
+    DiscardEmpty,
+    /// End work while preserving the acknowledged prefix and any reservation.
+    Quiesce,
+    /// Exit after the verified picker loss leaves a failed, unaccepted attempt without an owner.
+    Exit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerEvent {
+    TargetReady,
+    /// The recording reservation and creation event have been flushed.
+    Reserved(CaptureId),
+    ReservationFailed(Reason),
+    /// Setup and countdown are complete. Admission is still closed until `StartAdmission`.
+    StartReady,
+    Progress {
+        elapsed_100ns: u64,
+        dropped_frames: u64,
+    },
+    Flushed(DurableProgress),
+    /// Both inputs have drained and the last fragment has been flushed, if there was any media.
+    /// The corresponding `Flushed` progress message may still be in transit.
+    Drained,
+    /// A playable final file was verified and published. Report `Failed` for an empty take.
+    Published,
+    /// The discard transaction completed. The `Reserved` notification might still be in transit.
+    Discarded,
+    Warning(Option<Reason>),
+    Failed(Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Client {
+    Tray,
+    /// The caller has verified picker exit by its process identity.
+    Picker(AttemptId),
+}
+
+#[derive(Clone, Copy)]
+enum Completion {
+    Drained,
+    Discarded,
+}
+
+/// One attempt in one recorder lifetime. Only the latest mutation per client incarnation is
+/// retained. The owner applies commands from different clients in arrival order.
+pub struct Recorder {
+    status: Status,
+    initial_monitor: Option<u64>,
+    target: Option<Target>,
+    options: Option<Options>,
+    target_ready: bool,
+    admission_started: bool,
+    picker_exited: bool,
+    reservation_pending: bool,
+    pending_completion: Option<Completion>,
+    requests: BTreeMap<(u64, u128), (Request, Result<(), ControlError>)>,
+}
+
+impl Recorder {
+    pub fn new(session: SessionToken) -> Self {
+        Self {
+            status: Status {
+                session,
+                sequence: 0,
+                selection: None,
+                phase: Phase::Idle,
+                desired: None,
+                capture_id: None,
+                elapsed_100ns: 0,
+                durable: DurableProgress::default(),
+                dropped_frames: 0,
+                discard_confirmation: None,
+                reason: None,
+            },
+            initial_monitor: None,
+            target: None,
+            options: None,
+            target_ready: false,
+            admission_started: false,
+            picker_exited: false,
+            reservation_pending: false,
+            pending_completion: None,
+            requests: BTreeMap::new(),
+        }
+    }
+
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// Replay the latest mutation's result with a fresh snapshot. Older mutations are refused so
+    /// a delayed pause retry cannot undo a subsequent resume. Retries have no effect to dispatch.
+    pub fn request(&mut self, request: Request) -> (Reply, Option<Effect>) {
+        let id = request.id;
+        let (result, effect) = self.apply_request(request);
+        (
+            Reply {
+                request: id,
+                result,
+                status: self.status.clone(),
+            },
+            effect,
+        )
+    }
+
+    fn apply_request(&mut self, request: Request) -> (Result<(), ControlError>, Option<Effect>) {
+        if request.session.is_none() && request.command == Command::Unsupported {
+            return (Err(ControlError::Unsupported), None);
+        }
+        if request.session != Some(self.status.session)
+            && !(request.session.is_none() && request.command == Command::Snapshot)
+        {
+            return (Err(ControlError::WrongSession), None);
+        }
+        if request.command == Command::Snapshot {
+            return (Ok(()), None);
+        }
+        let client_session = (request.id.client, request.id.session_nonce);
+        let last = self.requests.get(&client_session);
+        if last.is_some_and(|(previous, _)| request.id.sequence < previous.id.sequence) {
+            return (Err(ControlError::StaleRequest), None);
+        }
+        match request.command {
+            Command::Unsupported => return (Err(ControlError::Unsupported), None),
+            Command::Malformed => return (Err(ControlError::MalformedRequest), None),
+            _ => {}
+        }
+        if let Some((previous, result)) = last
+            && request.id.sequence == previous.id.sequence
+        {
+            return if request == *previous {
+                (result.clone(), None)
+            } else {
+                (Err(ControlError::ConflictingRequest), None)
+            };
+        }
+        let previous = self.status.clone();
+        let (result, effect) = match self.command(request.command.clone()) {
+            Ok(effect) => (Ok(()), effect),
+            Err(error) => (Err(error), None),
+        };
+        self.sequence_after(previous);
+        self.requests
+            .insert(client_session, (request, result.clone()));
+        (result, effect)
+    }
+
+    /// A transport disconnect alone should never be passed as verified picker exit.
+    pub fn client_lost(&mut self, client: Client) -> Option<Effect> {
+        let Client::Picker(attempt) = client else {
+            return None;
+        };
+        if self.status.selection.map(|selection| selection.attempt) != Some(attempt)
+            || self.picker_exited
+        {
+            return None;
+        }
+        self.picker_exited = true;
+        match self.status.phase {
+            Phase::Arming | Phase::Armed => {
+                self.status.phase = Phase::Cancelled;
+                self.status.sequence += 1;
+                Some(Effect::CancelTarget)
+            }
+            Phase::Failed if self.options.is_none() => Some(Effect::Exit),
+            _ => None,
+        }
+    }
+
+    pub fn worker(
+        &mut self,
+        selection: Selection,
+        event: WorkerEvent,
+    ) -> Result<Option<Effect>, ControlError> {
+        self.check_selection(selection)?;
+        let previous = self.status.clone();
+        let transition = self.worker_event(event);
+        self.sequence_after(previous);
+        transition
+    }
+
+    fn sequence_after(&mut self, previous: Status) {
+        if self.status != previous {
+            self.status.sequence += 1;
+        }
+    }
+
+    fn check_selection(&self, selection: Selection) -> Result<(), ControlError> {
+        if self.status.selection == Some(selection) {
+            Ok(())
+        } else {
+            Err(ControlError::StaleSelection)
+        }
+    }
+
+    fn command(&mut self, command: Command) -> Result<Option<Effect>, ControlError> {
+        use Command::*;
+        use ControlError::{
+            ConfirmationMismatch, IllegalTransition, InvalidOptions, InvalidTarget, StaleSelection,
+        };
+        use Phase::*;
+
+        match command {
+            Unsupported => Err(ControlError::Unsupported),
+            Malformed => Err(ControlError::MalformedRequest),
+            Snapshot => Ok(None),
+            Arm { attempt, monitor } => {
+                if self
+                    .status
+                    .selection
+                    .is_some_and(|selection| selection.attempt == attempt)
+                    && self.initial_monitor == Some(monitor)
+                {
+                    return Ok(None);
+                }
+                if self.status.phase != Idle {
+                    return Err(IllegalTransition);
+                }
+                if monitor == 0 {
+                    return Err(InvalidTarget);
+                }
+                self.initial_monitor = Some(monitor);
+                Ok(Some(self.select(
+                    Selection {
+                        attempt,
+                        generation: 1,
+                    },
+                    Target::Display(monitor),
+                )))
+            }
+            Retarget { selection, target } => {
+                let current = self.status.selection.ok_or(IllegalTransition)?;
+                if selection.attempt != current.attempt || selection.generation < current.generation
+                {
+                    return Err(StaleSelection);
+                }
+                if selection == current && self.target == Some(target) {
+                    return Ok(None);
+                }
+                if selection == current || !matches!(self.status.phase, Arming | Armed) {
+                    return Err(IllegalTransition);
+                }
+                let valid = match target {
+                    Target::Display(display) => display != 0,
+                    Target::Region { display, rect } => display != 0 && !rect.is_empty(),
+                    Target::Window { handle, process } => handle != 0 && process.pid != 0,
+                };
+                if !valid {
+                    return Err(InvalidTarget);
+                }
+                Ok(Some(self.select(selection, target)))
+            }
+            Accept { selection, options } => {
+                self.check_selection(selection)?;
+                if self.options == Some(options) {
+                    return Ok(None);
+                }
+                if !matches!(self.status.phase, Arming | Armed) {
+                    return Err(IllegalTransition);
+                }
+                if (options.keep_hdr && options.codec == Codec::H264)
+                    || matches!(options.sound, Sound::Application(process) if process.pid == 0)
+                {
+                    return Err(InvalidOptions);
+                }
+                self.options = Some(options);
+                self.reservation_pending = true;
+                self.status.phase = Starting;
+                self.status.desired = Some(DesiredState::Running);
+                Ok(Some(Effect::Reserve {
+                    target: self.target.expect("selected target"),
+                    options,
+                }))
+            }
+            Cancel { attempt } => {
+                if self.status.selection.map(|selection| selection.attempt) != Some(attempt) {
+                    return Err(StaleSelection);
+                }
+                match self.status.phase {
+                    Arming | Armed => {
+                        self.status.phase = Cancelled;
+                        Ok(Some(Effect::CancelTarget))
+                    }
+                    Starting if self.status.durable.fragments == 0 => {
+                        Ok(Some(self.begin_discard(Effect::DiscardEmpty)))
+                    }
+                    Cancelled => Ok(None),
+                    _ => Err(IllegalTransition),
+                }
+            }
+            SetDesired { selection, desired } => {
+                self.check_selection(selection)?;
+                self.set_desired(desired)
+            }
+            RequestDiscard { selection } => {
+                self.check_selection(selection)?;
+                match self.status.phase {
+                    Starting | Running | Paused | Stopping | Finalizing => {}
+                    Failed if self.status.capture_id.is_some() => {}
+                    _ => return Err(IllegalTransition),
+                }
+                self.status
+                    .discard_confirmation
+                    .get_or_insert(self.status.sequence + 1);
+                Ok(None)
+            }
+            AnswerDiscard {
+                selection,
+                confirmation,
+                confirm,
+            } => {
+                self.check_selection(selection)?;
+                if self.status.discard_confirmation != Some(confirmation) {
+                    return Err(ConfirmationMismatch);
+                }
+                if confirm {
+                    return Ok(Some(self.begin_discard(Effect::Discard)));
+                }
+                self.status.discard_confirmation = None;
+                Ok(None)
+            }
+        }
+    }
+
+    fn select(&mut self, selection: Selection, target: Target) -> Effect {
+        self.status.selection = Some(selection);
+        self.status.phase = Phase::Arming;
+        self.target = Some(target);
+        self.target_ready = false;
+        Effect::PrepareTarget(target)
+    }
+
+    fn set_desired(&mut self, desired: DesiredState) -> Result<Option<Effect>, ControlError> {
+        use DesiredState::*;
+
+        let effect = match (self.status.phase, &desired) {
+            (_, Unknown(_)) => return Err(ControlError::Unsupported),
+            (Phase::Starting | Phase::Running | Phase::Paused, Stopped) => {
+                self.status.phase = Phase::Stopping;
+                Some(Effect::Stop)
+            }
+            (Phase::Starting, Running | Paused)
+            | (Phase::Running, Running)
+            | (Phase::Paused, Paused)
+            | (Phase::Stopping | Phase::Finalizing | Phase::Finished, Stopped) => None,
+            (Phase::Failed, Stopped) if self.options.is_some() => None,
+            (Phase::Running, Paused) => {
+                self.status.phase = Phase::Paused;
+                Some(Effect::CloseAdmission)
+            }
+            (Phase::Paused, Running) => Some(self.open_admission()),
+            _ => return Err(ControlError::IllegalTransition),
+        };
+        self.status.desired = Some(desired);
+        Ok(effect)
+    }
+
+    fn open_admission(&mut self) -> Effect {
+        self.status.phase = Phase::Running;
+        if self.admission_started {
+            Effect::ResumeAdmission
+        } else {
+            self.admission_started = true;
+            Effect::StartAdmission
+        }
+    }
+
+    fn begin_discard(&mut self, effect: Effect) -> Effect {
+        self.pending_completion = None;
+        self.status.discard_confirmation = None;
+        self.status.phase = Phase::Discarding;
+        self.status.desired = Some(DesiredState::Stopped);
+        effect
+    }
+
+    fn worker_event(&mut self, event: WorkerEvent) -> Result<Option<Effect>, ControlError> {
+        use ControlError::{IllegalTransition, InvalidProgress};
+        use WorkerEvent::*;
+
+        let phase = self.status.phase;
+        match event {
+            TargetReady if matches!(phase, Phase::Arming | Phase::Armed | Phase::Starting) => {
+                if self.target_ready {
+                    return Ok(None);
+                }
+                self.target_ready = true;
+                if phase == Phase::Arming {
+                    self.status.phase = Phase::Armed;
+                }
+                Ok(self.prepare_media())
+            }
+            Reserved(id) if self.reservation_pending => {
+                self.reservation_pending = false;
+                self.status.capture_id = Some(id);
+                if let Some(completion) = self.pending_completion.take() {
+                    return Ok(self.complete(completion));
+                }
+                Ok(self.prepare_media())
+            }
+            ReservationFailed(reason) if self.reservation_pending => {
+                self.reservation_pending = false;
+                if matches!(phase, Phase::Discarding | Phase::Failed) {
+                    self.status.reason.get_or_insert(reason);
+                    let completion = self.pending_completion.take();
+                    return Ok(completion.and_then(|completion| self.complete(completion)));
+                }
+                Ok(Some(self.fail(reason)))
+            }
+            StartReady
+                if phase == Phase::Starting
+                    && self.target_ready
+                    && self.status.capture_id.is_some() =>
+            {
+                if self.status.desired == Some(DesiredState::Paused) {
+                    self.status.phase = Phase::Paused;
+                    return Ok(None);
+                }
+                Ok(Some(self.open_admission()))
+            }
+            Progress {
+                elapsed_100ns,
+                dropped_frames,
+            } if matches!(
+                phase,
+                Phase::Running
+                    | Phase::Paused
+                    | Phase::Stopping
+                    | Phase::Finalizing
+                    | Phase::Finished
+            ) && self.status.capture_id.is_some() =>
+            {
+                self.status.elapsed_100ns = self.status.elapsed_100ns.max(elapsed_100ns);
+                self.status.dropped_frames = self.status.dropped_frames.max(dropped_frames);
+                Ok(None)
+            }
+            Flushed(progress)
+                if matches!(
+                    phase,
+                    Phase::Starting
+                        | Phase::Running
+                        | Phase::Paused
+                        | Phase::Stopping
+                        | Phase::Finalizing
+                        | Phase::Finished
+                        | Phase::Discarding
+                        | Phase::Failed
+                ) && self.status.capture_id.is_some() =>
+            {
+                let previous = self.status.durable;
+                if progress.end_100ns < previous.end_100ns
+                    || progress.bytes < previous.bytes
+                    || progress.fragments < previous.fragments
+                    || (progress.fragments == 0 && progress.end_100ns != 0)
+                    || (progress.fragments > previous.fragments && progress.bytes == previous.bytes)
+                    || (progress.end_100ns > previous.end_100ns
+                        && progress.fragments == previous.fragments)
+                {
+                    return Err(InvalidProgress);
+                }
+                self.status.durable = progress;
+                self.status.elapsed_100ns = self.status.elapsed_100ns.max(progress.end_100ns);
+                Ok(None)
+            }
+            Drained if phase == Phase::Stopping => Ok(self.complete(Completion::Drained)),
+            Published if phase == Phase::Finalizing => {
+                self.status.phase = Phase::Finished;
+                self.status.discard_confirmation = None;
+                Ok(None)
+            }
+            Discarded if phase == Phase::Discarding => Ok(self.complete(Completion::Discarded)),
+            Warning(reason)
+                if matches!(
+                    phase,
+                    Phase::Starting
+                        | Phase::Running
+                        | Phase::Paused
+                        | Phase::Stopping
+                        | Phase::Finalizing
+                ) =>
+            {
+                self.status.reason = reason;
+                Ok(None)
+            }
+            Failed(reason)
+                if matches!(
+                    phase,
+                    Phase::Arming
+                        | Phase::Armed
+                        | Phase::Starting
+                        | Phase::Running
+                        | Phase::Paused
+                        | Phase::Stopping
+                        | Phase::Finalizing
+                        | Phase::Discarding
+                ) =>
+            {
+                Ok(Some(self.fail(reason)))
+            }
+            _ => Err(IllegalTransition),
+        }
+    }
+
+    fn complete(&mut self, completion: Completion) -> Option<Effect> {
+        if self.reservation_pending {
+            self.pending_completion = Some(completion);
+            return None;
+        }
+        match completion {
+            Completion::Drained => {
+                self.status.phase = Phase::Finalizing;
+                Some(Effect::Finalize)
+            }
+            Completion::Discarded => {
+                self.status.phase = Phase::Discarded;
+                None
+            }
+        }
+    }
+
+    fn prepare_media(&self) -> Option<Effect> {
+        if self.status.phase == Phase::Starting
+            && self.target_ready
+            && self.status.capture_id.is_some()
+        {
+            return self.options.map(Effect::PrepareMedia);
+        }
+        None
+    }
+
+    fn fail(&mut self, reason: Reason) -> Effect {
+        self.pending_completion = None;
+        self.status.phase = Phase::Failed;
+        self.status.reason = Some(reason);
+        self.status.desired = self.options.map(|_| DesiredState::Stopped);
+        self.status.discard_confirmation = None;
+        Effect::Quiesce
+    }
+}
+
+#[cfg(test)]
+#[path = "recording_tests.rs"]
+mod tests;

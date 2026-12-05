@@ -31,7 +31,7 @@ struct Stats {
     send_bitrate: f32,
 }
 
-pub unsafe fn play(file: &Path) -> Result<String> {
+pub unsafe fn play(file: &Path, require_audio: bool) -> Result<String> {
     // Load the installed release from its absolute path, including its sibling libvlccore.dll.
     let dll = LoadLibraryExW(
         w!(r"C:\Program Files\VideoLAN\VLC\libvlc.dll"),
@@ -124,7 +124,7 @@ pub unsafe fn play(file: &Path) -> Result<String> {
                 }
                 let player_state = state(p);
                 match player_state {
-                    6 if video > 0 && audio > 0 && corrupt == 0 => {
+                    6 if video > 0 && (!require_audio || audio > 0) && corrupt == 0 => {
                         break Ok(format!(
                             "VLC EOF decoded_video={video} decoded_audio={audio} corrupt={corrupt}"
                         ));

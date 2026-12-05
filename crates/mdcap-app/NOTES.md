@@ -56,7 +56,7 @@ Both medians miss the 30/60 ms budgets. BitBlt and GdiFlush account for nearly a
 
 The resident’s own selftest hardcodes its fake child and does not forward --app or --keys to that test. I ran an isolated real resident with --app, a test table containing only Ctrl+Alt+F10 and Ctrl+Alt+F11, and MDCAP_TEST_ARGS pointing both outputs into the app crate’s target. I posted WM_HOTKEY to that test resident’s HWND. F10 produced a saved selection, logged by the resident at 39 ms to pixels and 70 ms to visible. F11 produced a quiet full-desktop save at 33 ms to pixels from the child log. It had no aiming overlay or Visible line. Both originals and exports existed, both captures had unchanged foreground and zero activation messages, and the resident started fresh standby children before it quit. [Integration output](target/review-resident.log)
 
-## First-frame timing and deferred HDR
+## Prior first-frame timing and HDR baseline
 
 ### First frame
 
@@ -130,3 +130,201 @@ Run --hdr-selftest for the three short GPU cases and --gdi-bench for the GDI rep
 - Exercise real keys and wheel routing over a normal and an elevated application. Keep an open menu and the acrylic frost sample on screen. Check the first physical refresh.
 - Check mixed-DPI, negative-origin and offset displays with a real mouse, and unplug a display during a shot. Exercise the secure desktop, locked session and a real second export volume.
 - Paste the real picture into Paint, a browser and Word or equivalent. Copy as file into Explorer. Exercise the clipboard busy notice while the owner is ready to share the clipboard.
+
+## Prior per-colour reconstruction and warm capture experiment
+
+### Picture rule
+
+The late sample no longer chooses a whole picture based on the first changed pixel. The two GDI copies decide which pixels retain the key-time colour. Unchanged pixels use float conversion. For changed pixels the rebuild tries the same 64-pixel tile, adjacent tiles in the same frontmost window, that window’s unoccluded samples, and then the selected region. A colour with conflicting recovered values at a table level is ambiguous at that level. Identity and other regions keep unseen GDI colours. The HDR-presenting model fits an sRGB transfer with SDR white applied in linear light. It inverses unclipped channels and estimates clipped channels from nearby unchanged values. A completely changed region with no calibration retains the GDI values. Equal clipped GDI values can hide a change that both copies clipped to the same byte.
+
+The format remains sRGB8 with per-channel clipping above SDR white. For deciding whether to keep a JPEG XR, the comparison tolerates one half-float ULP above the half-float rounding of reference white. On mixed captures the SDR portions are encoded at the first selected HDR display’s reference white in the JPEG XR. Unchanged HDR data retains its absolute scRGB. Changed pixels in the JPEG XR are inferred from the rebuilt SDR values and cannot recover lost HDR highlights. The original GDI PNG remains durable and exact.png is published beside it. Pixel counts and window classifications are recorded in the shot log, meta.txt and Used.extra in the journal.
+
+The library now signals GPU work after the original and journal commit. A single-display selection can start after the commit. With multiple displays the first stable selection determines which displays to read back. A confirmed selection that reaches a different display is sampled again subject to the confirmation deadline. Quiet shots start after the same commit. The interface repaints the existing image windows when the rebuild is ready, with one opaque upload per necessary display and one DwmFlush. The wheel hook is installed after initial controls are ready, immediately before pumping. In the tests, the reported gap measures time running code between waits. Scripted runs leave the hook disabled. Esc, Enter and four Space combinations are registered before the blit in the product. The test sampled only the two authorized spare hotkeys, registering and unregistering them six times per capture.
+
+### Native HDR and hover checks
+
+The FP16 witness presented known scRGB values at 240 nits (3× reference). The ordinary SDR witness was a separate GDI layered swatch. The late float conversion matched all 24,576 expected fixture pixels. The rebuilt picture had 23,168 exact pixels and 704 correct changed pixels from the table. The 704 changed saturated pixels were ambiguous and counted as guesses. Those were the only errors. The ordinary swatch changed by zero levels. An in-place repaint of that 256 × 96 image took 4.836 ms through DwmFlush. Capture to repaint took 47 ms on the pre-opened fixture device. No eye test was used to judge flicker.
+
+| RGB expected | Key-time GDI |
+| --- | --- |
+| 51,51,51 | 89,89,89 |
+| 65,81,99 | 111,136,165 |
+| 120,72,117 | 198,122,193 |
+| 235,235,235 | 255,255,255 |
+
+The full desktop product selftest kept the overlay up for 450 ms. It closed before the durable-first repaint became available. The selected still export matched the rebuilt exact.png, with all 54,400 pixels unchanged between the two GDI samples. Of those, 6,691 differed between the hotkey GDI copy and the float conversion. The moving 64 × 64 square was the only changed area (4,096 pixels kept at their key-time colours). Test notice times after Enter were 212 ms still, 159 ms changed and 20 ms with GPU disabled. The test wrote to the export folder with the clipboard disabled. Full original durability took 458, 396 and 392 ms respectively. The GPU step added 205 and 210 ms in those successful cases. On an earlier loaded run the still shot reached the 300 ms confirmation deadline and correctly fell back. The measured active pump gaps in the successful full-desktop scripted cases were at most 25.329 ms, and the preceding loaded run reached 34.974 ms. [FP16 fixture](../../target/work/measure/fp16-final.log), [Product HDR run](../../target/work/measure/hdr-final.log), [Loaded product HDR run](../../target/work/measure/hdr-rebuild.log)
+
+The native hover witness was placed under the current stationary pointer. With the normal cover the last hover was at 89 ms, the cover went up at 112 ms, and WM_MOUSELEAVE arrived at 122 ms. The cover closed at 247 ms. Windows sent WM_MOUSEMOVE at 253 ms and a fresh WM_MOUSEHOVER at 330 ms with the pointer still in place. The layered click-through cover retained the underlying native hit, and sent no leave during its 112–249 ms cover interval. The production overlay still receives pointer interaction in its own image window. The experiment changed no product window styles. The filter now skips WS_EX_TRANSPARENT by style only when combined with WS_EX_LAYERED. [Hover log](../../target/work/measure/hover.log)
+
+### Warm option
+
+Private memory and working set are from windowless test children before their first HWND. At 30 s and 300 s the standby samples were as follows. CPU elapsed is the Windows process accounting delta from Ready.
+
+| Standby mode | Private bytes 30 s / 300 s | Working set bytes 30 s / 300 s | Idle child CPU ms 60 s / 300 s |
+| --- | ---: | ---: | ---: |
+| A, no GPU held | 1,462,272 / 1,495,040 | 9,379,840 / 8,589,312 | 0.0000 / 0.0000 |
+| B1, device and duplication | 55,689,216 / 55,603,200 | 41,975,808 / 42,151,936 | 15.6250 / 171.8750 |
+| B2, device alone | 56,455,168 / 56,422,400 | 41,549,824 / 41,771,008 | 46.8750 / 265.6250 |
+
+| Design | Resident + standby private / working set after 300 s, MiB | Standby CPU 60 s / 300 s, ms | Key → pixels, min / median / max ms | Key → visible, min / median / max ms | Picture |
+| --- | ---: | ---: | ---: | ---: | --- |
+| A, durable original then rebuild | 3.99 / 16.23 | 0 / 0 | 25 / 34 / 53 | 55 / 73.5 / 101 | Exact on unchanged pixels, changed pixels inferred |
+| B1, held duplication | 55.59 / 48.24 | 15.625 / 171.875 | 0 / 0 / 1 | 10 / 15.5 / 23 | Compositor GPU frame |
+| B2, device only | 56.38 / 47.88 | 46.875 / 265.625 | 9 / 10 / 54 | 22 / 23 / 68 | Compositor GPU frame |
+
+The totals add one read-only sample of the owner’s resident (2,691,072 private bytes and 8,429,568 working-set bytes). The A latency run used 30 fresh scripted children. B1 and B2 each used 20 captures in their own already-initialized process. Native B latency marks completion of a texture copy and DwmFlush on a direct GPU flip chain. “0 ms” is the millisecond counter’s truncation to below 1 ms. The GPU path takes DXGI’s first available desktop frame. Its exact present time relative to the key was not measured. A and B ran consecutively while other work was active, and their measurements have different amounts of window initialization and DWM wait. The six early key registrations on the spare-key proxy cost 18 / 26 / 78 µs including immediate unregister.
+
+| 60 samples per condition | DWM CPU, percent of one core | DWM sum of engine percentages | Test child sum of engine percentages |
+| --- | ---: | ---: | ---: |
+| A, no open device | 10.430 | 0.965 | 0 |
+| B2, open device only | 13.037 | 1.939 | 0 |
+| B1, open duplication | 13.929 | 2.188 | 0 |
+
+PDH read GPU Engine Utilization Percentage grouped by PID and Process % Processor Time for dwm. The 60-second samples ran in order A, B2, B1 on the same desktop. Previously started children remained windowless and idle during later conditions. DWM activity was higher during the warm conditions, but desktop activity and the other jobs varied, so these runs do not isolate a duplication-induced increase. No nonzero client GPU sample was observed. No mode change or lock happened during the tests, and every final GPU acquisition returned while the display was awake. [Warm trace](../../target/work/measure/warm.log), [A timing trace](../../target/work/measure/profiles.log)
+
+Windowless warm test children use anonymous stdin/stdout pipes and create no resident mutex, library, clipboard output, or resident log. Other capture tests used separate throwaway directories under the app crate’s ignored target directory. All builds and executables used target/work. The fixture and warm presentation used windows owned by the experiment and never synthesized input. The owner’s running executables and processes were not changed.
+
+Across a real desktop or display-mode switch AcquireNextFrame can return DXGI_ERROR_ACCESS_LOST. The experiment drops an invalid duplication and attempts a new open on the following key. A mode or adapter change also calls for fresh output enumeration and possibly a fresh device in a production variant. The device-only variant opens a fresh duplication at every key, while the device may still become invalid on reset. Sleep can yield timeouts even when the duplication opens. I did not induce a mode change, lock, unlock or sleep. [Microsoft AcquireNextFrame documentation](https://learn.microsoft.com/en-us/windows/desktop/api/DXGI1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe)
+
+### Failure and race coverage
+
+The library worker wakes the interface on all exits, including panic after the pick. It drops the result sender before the wake to avoid a missed close. The clipboard path encodes the selected PNG, publishes the formats and signals the notice before writing exact.png or invoking WIC. The real clipboard was not accessed by any test. The same test output validates PNG bytes with a folder copy. The release and package checks below apply to the four owned crates only.
+
+The worker panic test exited with FAILED in 513 ms, included the stored id and left a replayable unused original. The final publication-order run queued GPU work 8 and 6 µs after the original commit, and queued the copy-test notice before enhancement writes in both cases. Notices came 200 / 200 / 19 ms after Enter. The still and changed GPU steps took 240 and 225 ms after 402 and 418 ms to durable original. Release and Clippy passed, with 14 app, 24 capture, 6 draw, and 10 library tests passing. [Publication-order log](../../target/work/measure/hdr-order.log), [Worker-panic log](../../target/work/measure/worker-panic.log) Pure coverage includes SDR, ×3/clipped HDR, sub-two-level blended samples, exact matches, caret moves, a new highlight colour, contradictory table entries, a fully changed video patch, mixed displays, white at 244 nits and the early key registration set.
+
+## Whole-tile reconstruction and early durable capture
+
+Learned samples stay within one top-level window or the desktop background, separately on each display. Each channel collects its own 256 entries from GDI agreement and excludes input 255. The table rejects large disagreements at the same input and nonmonotone samples beyond a two-level tolerance. Interpolation is monotone. Neutral or too-sparse evidence cannot activate HDR calibration, and near-identity blends keep A on changed tiles. The report marks window bounds with an HDR-presenting table. The 64-pixel tiles follow the display origin. A changed pixel, or a clipped channel in an HDR-calibrated window, keeps A for the entire tile. Its regions may be calibrated independently. “Clipped kept” counts channels, and a corrected tile uses a table in at least one region. Export records each intersecting tile only once.
+
+The reconstruction has a 150 ms budget and exits through the original on expiration or a Rust unwind. The preview does not own a scoped join. Confirm stops its pending work, and a completed calibration can be cropped without rebuilding. All overlay displays are repainted together when the late reconstruction succeeds. A missing or SDR image uses the corresponding original DIB. A failed upload is diagnostic and restores the original frames where possible. The preview submits without waiting for a compositor refresh in the message pump. Harmful display changes are still handled by the ordinary overlay close path.
+
+Above-white conversion scales RGB by the maximum channel before applying sRGB, preserving hue above the tolerated white boundary. The JPEG XR normalizes SDR and every HDR display to the first selected HDR display’s reference white. It preserves source half words on eligible pixels from that reference display, and normalizes others in linear light. There was no physical multi-display test. The native hover probe confirmed that the test WS_EX_TRANSPARENT window with no layered style was itself the WindowFromPoint hit, so the product still allows it.
+
+The original writer starts after BitBlt and the GDI batch flush, before sampling or setting up overlay windows. It holds a read-only reference to the DIB and commits a valid sRGB original.png in a fast uncompressed form, next to the journal record. The usual compressed PNG atomically replaces it after Done. If compression fails, the fast PNG remains readable. Metadata is best-effort and appended after the capture. Invalid pending files are quarantined, and maintenance is after delivery. The normal commit replays the journal once for the next ID, and uses its last byte for appending. Recovery reads the journal only if there are valid abandoned reservations and reuses its replay for the pass. The fallback for a missing local date is 1970-01-01, which is logged.
+
+GPU startup still waits for the original commit. Quiet capture allows 300 ms from readiness to start the GPU step. A known interactive confirmation with less than 130 ms left skips starting the device. An already running worker may only yield after its current native call. Done is flushed before notification fading, including when the clipboard-ready notice was shown earlier. All tests disabled clipboard writes.
+
+The final FP16 card had 24,576 pixels. The result matched 18,688 exactly, with all 5,888 differences at clipped channels retained from A. There were zero errors on unclipped pixels, zero changed levels in the ordinary SDR swatch, and zero errors in the late float conversion alone. At 240 nits, GDI gave 89/89/89 for 51/51/51 and 111/136/165 for 65/81/99. The small native fixture reached repaint in 68 ms and spent 5.611 ms uploading and flushing. One full-desktop preview in the earlier instrumented run completed 478 ms after the key. [FP16 fixture](../../target/work/measure/verified-fp16.log), [Native hit test](../../target/work/measure/tile-hover-final.log)
+
+| Ready standby with GPU enabled, n=20 | Min / median / max ms from key |
+| --- | ---: |
+| Pixels held | 22 / 24.5 / 29 |
+| First visible | 50 / 54 / 63 |
+| Original durable | 102 / 106.5 / 120 |
+| GPU readback available | 319 / 345.5 / 424 |
+
+All 20 timing shots saved the rebuilt picture. The app started each shot with a fresh ready process and no other test or build running from this task. A fallback idle timer incorrectly reported sleep even while the fixture could acquire FP16, so the final scripted test passed MDCAP_GPU_VERIFIED_AWAKE=1 only after a successful real FP16 capture. This verification hook requires a clipboard-disabled script. The first-frame trace and the GPU outcome are collected in the same run. [GPU-on timing](../../target/work/measure/verified-visible.log)
+
+| Scripted confirm after first visible | Rebuilt export, out of three |
+| --- | ---: |
+| 150 ms | 3/3 |
+| 300 ms | 3/3 |
+| 450 ms | 1/3 |
+
+The two 450 ms fallbacks coincided with durable-original outliers of 242 and 512 ms. One quiet display shot took 115 ms to durability and 354 ms to GPU availability, with no aiming window. Its full-desktop export used the rebuilt frame. Injecting a reconstruction panic produced a successful GDI export. An invalid layered upload logged a repaint failure and still returned Done with a saved GDI export. Metadata, layout, date and flush diagnostic injections still produced originals and exports. The closer-to-key schedule is supported by the HDR selftest. Its final replay stopped at the awake fixture gate when FP16 acquisition timed out at 400 ms, so the matrix above is relative to first visible. The arithmetic, cancellation, preview wrapping and multi-output coverage tests ran without a real GPU dependency. [Confirmation tests](../../target/work/measure/verified-hdr.log), [Quiet test](../../target/work/measure/verified-quiet.log), [Final awake check](../../target/work/measure/key-clock-fp16.log)
+
+A crash-isolated GPU helper would likely add roughly 20–35 ms of launch and handoff on this PC, based on the earlier 18–30 ms replacement-to-ready sample plus an allowance for shared-memory setup. A windowless process adds roughly 1–2 MiB of baseline private memory. The existing roughly 53 MiB GPU footprint moves to the helper. Map the 38 MiB FP16 and 19 MiB comparison image into both processes instead of making second private copies. These are estimates and no helper was built.
+
+The four relevant suites passed 17 app, 28 capture, 6 draw and 11 library tests. One draw specimen remains ignored. Clippy and release build passed under target/work. No production tray process, clipboard format, registry value, display setting or root release binary was changed.
+
+## Follow-up review
+
+The rebuild now accepts saturated GDI channels in a still HDR tile when the corresponding converted GPU channels reach the inverse white threshold. Changed tiles keep the existing rule for clipped channels, and unseen non-clipped channels interpolate toward the threshold. The synthetic white-page fixture recovered every #E0E0E0 and #0066CC pixel at 240 and 244 nits. The tail regression maps a changed GDI level of 240 to 147 when the highest observed entry was 200 → 122. The native FP16 fixture now includes 960 pixels of white, light grey, and link blue in a still tile.
+
+The original records the sampled foreground application, caption, and pointer when available. The description fills missing metadata by key. The existing journal format carries any late app or title in the final Used record’s extras. The fast and compressed PNGs share the same saved display coverage, and the candidate is decoded and compared against the durable file before publication. A mismatch preserves the durable file and is logged. Capture-local temporary files and quarantined reservations have a 24-hour grace period. The scan runs during shot startup once the original is durable, and again during post-capture maintenance.
+
+GPU work starts with the pointed display or the initial selection. Selection movement adds new displays as needed. Individual acquire failures leave those displays on the GDI image, including in mixed selections. The capture skips new work when a known confirmation deadline leaves less than 240 ms, based on the previously measured 205–240 ms cold path. Cancel and deadline fallback release each outstanding job’s guard. The guard is checked before device creation, between acquisition calls, and through readback. A driver call already in progress runs to its next checkpoint.
+
+### Measurements
+
+The FP16 fixture reached its 400 ms acquisition timeout on the interactive desktop. In the 20 ready-standby shots, GPU work was enabled, but Windows reported about 31 minutes of idle time against a five-minute display-idle limit, and every shot used GDI. No new native FP16 accuracy or awake-GPU timing was obtained. The scripts used anonymous pipes, spare keys for registration timing, throwaway library and folder paths, and disabled the clipboard. [FP16 trace](../../target/work/measure/re-review-fp16.log), [Standby trace](../../target/work/measure/re-review-visible.log)
+
+| Ready-standby run, n = 20 | Min | Median | Max |
+| --- | ---: | ---: | ---: |
+| Key to pixels (ms) | 23 | 31.5 | 40 |
+| Key to visible (ms) | 42 | 55 | 68 |
+| Key to durable original (ms) | 100 | 110.5 | 160 |
+| Library reservation (ms) | 18.3 | 19.0 | 54.4 |
+| Fast PNG conversion and encoding (ms) | 14.6 | 15.5 | 18.2 |
+| File writes, flushes and directory sync (ms) | 34.5 | 35.8 | 48.2 |
+| Journal append and flush (ms) | 6.1 | 6.2 | 6.4 |
+
+In the earlier 450 ms confirmation run, the successful shot committed at 146 ms and got its GPU frame at 399 ms. The misses committed at 242 and 512 ms and produced no timely frame. Those logs timed whole commits, so they cannot attribute the delay to an individual file or flush. The 512 ms case also saw a 268 ms gap between interface message pumps. In the new run, the 160 ms outlier spent 54 ms in reservation and 48 ms in file writes and flushes. A user can see this variation when storage or scheduling is contended. The GDI original remains durable when the rebuild deadline expires. [Earlier confirmation trace](../../target/work/measure/verified-hdr.log)
+
+## Cleanup and display interest
+
+The notice fades after the child sends Done, while outstanding GPU acquisition and preview threads finish. The child then gives worker shutdown and one background library recovery pass a shared 50 ms grace period. A later capture can retry a scan interrupted by process exit.
+
+An aged quarantine marker can identify an orphan even when its contents are unreadable. Recovery removes the folder only when its ID has no journal record or pending reservation and all files in the folder belong to the capture writer and are at least 24 hours old. A recognizable torn record leaves only matching uncertain IDs deferred. Journal damage that makes the ID lookup unsafe is logged and retains the markers. A folder error is logged and the scan continues with its siblings.
+
+The pointed display starts as the only speculative GPU target. A 100 ms dwell on a different display replaces that request. A speculative start waits for retired work on the same display and pauses when two retired jobs are still outstanding. During a drag the selection controls which displays get jobs. Regression tests used synthetic display geometry and cancellation checkpoints. Live GPU handoff and timing were not measured while the display was expected to be asleep.
+
+## Interrupted capture commits
+
+The library recovery pass validates the whole original PNG while holding the pending reservation and leaving the journal unlocked. When the PNG is complete, recovery finishes the interrupted commit under the same ID using the PNG dimensions and the metadata that survived. It flushes the journal and clears the reservation. A separate compression request survives interrupted maintenance. Recovery can also adopt a complete original found by a quarantine marker. It checks the journal again before appending and preserves folders named by torn or deleted records. An undecodable original and the rest of its folder move intact to the library’s damaged area under the existing grace rules.
+
+After Done, maintenance can compress one adopted original within a separate three-second exit budget. The estimate reserves 200 ms for setup and I/O and 100 ms per megapixel for encoding and verification, using the larger of decoded pixel count and file size divided by four. A PNG that already uses compressed blocks or carries the completion tag skips encoding. Maintenance verifies the decoded pixels and atomically publishes the PNG with the completion tag, so an interruption before request removal can be retried without another encode.
+
+Maintenance flushes an attempt record before starting the encoder. A timeout records the observed time for the next estimate. If the child exits before recording elapsed time, the request still carries the attempt and its allocated budget. After two aborts, maintenance logs that it kept the original and removes the request. It also discards unusable requests and requests without a live journal capture, leaving in-flight reservations for recovery.
+
+One exit guard covers successful deliveries, early errors, and panics after the shot becomes durable. The usual recovery starts after the fade. On an early exit, recovery starts after the capture scopes unwind and waits for interrupted GPU work within the same 50 ms grace. Date-shaped files outside the capture folder layout are ignored. Tests cut the Created append at every byte for both the fast and compressed originals, then recovered twice and checked that the pixels and ID survived with one creation record.
+
+## Overlay controls and live aiming
+
+The aiming overlay paints an 11 × 11 loupe with the centre colour in hex and RGB and the pointer's device coordinates. C copies the hex value through the clipboard worker. The loupe moves to a quadrant with room and hides once there is a selection. The three existing actions use the toolkit's icon buttons and retain their tooltips. The light and dark reference sheets at 96 and 144 DPI now include the loupe, rounded edge, icon states and quiet thumbnail.
+
+Window picks apply the DWM corner preference at the window's DPI, using the 8- and 4-pixel Windows 11 radii. The exported PNG and HDR selection share the mask, and a manual edit of the rectangle clears it. Fullscreen, maximized and layered windows use square corners. Frames that meet two work-area edges use square corners as a proxy for snap state. DWM exposes a preference, so custom frames and manually flush windows can differ from the estimate. [Windows 11 geometry](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/geometry), [DWM corner preferences](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-rounded-corners)
+
+Shift+Esc takes the specific discard instruction in the design literally. It appends a deletion record and removes the original, with the ID reserved in the journal. Escape keeps the unused original. The resident's existing Ctrl+Shift+PrtSc row sends LastRegion/Quiet. The child reads the newest used screenshot selection from the journal and clips it to the current virtual desktop. L uses the same rule while aiming. A quiet repeat with no suitable region reports a failure.
+
+The quiet thumbnail appears for three seconds at the lower right of the pointer display's work area. Dragging offers the saved PNG to the shell. Clicking sends the capture ID to the existing editor entry point, which is still a stub. The palette and thumbnail come from the same picture that was saved. Tests exercised the thumbnail with clipboard access disabled.
+
+Tab queues Windows Graphics Capture until the original is durable and the capture device supplies frames. Live aiming uses invisible pointer targets and keeps the selection frame. Confirmation takes a live sample, and Tab again freezes a fresh GPU sample. The hotkey-time original remains in the library and the live selection goes to exact.png, with JPEG XR for above-white samples. Live failure stays on the available picture or reports a failed live confirmation. Window geometry is sampled at the hotkey, including when a window is picked later in live mode. WGC border visibility follows the platform's permission for the borderless request. The live transitions and crop logic were tested headlessly.
+
+With a ready standby child on this PC, 20 GPU-enabled scripted shots measured 29 / 34.5 / 60 ms to pixels and 49 / 56.5 / 86 ms to visible, min / median / max. The previous visible median was 55 ms. The 86 ms shot spent 60 ms in BitBlt. Windows reported roughly 110 minutes of idle time against a five-minute display timeout, so all 20 used the GDI fallback. A native live capture and its border, visual corner matching, editor interaction and dragging into other programs remain unverified. [Standby trace](../../target/work/measure/m1-overlay-standby.log)
+
+Four additional native scripts passed for a window pick, the quiet thumbnail, last-region replay over standby stdin and explicit discard. The quiet runs skipped the aiming overlay. Discard left a journal tombstone and removed the original. The scripts used throwaway folders and left the clipboard alone. [Overlay cases](../../target/work/measure/m1-overlay-cases.log)
+
+## Overlay review follow-up
+
+Live and refrozen confirmation writes and flushes `exact.png` and records it as the confirmed picture before putting any pixels on the clipboard or exporting a folder copy. The hotkey original is retained. A failed commit returns Failed with the capture ID. A failed or late live sample records the reason and uses the available frozen rebuild, falling back to the hotkey pixels. The capture worker maintains the latest WGC frames without sleeping once per display at confirmation. A window crop uses the geometry collected when the latest frame group was retained. Multi-display frame times can still differ by a refresh.
+
+WGC starts with the default on-screen border and reports its first frames before requesting borderless access. Capture continues while the request is pending. A grant switches the running sessions to borderless when Windows permits it, and an explicit refusal restores the previous frozen view. Unavailable access keeps the default border. Microsoft's supported borderless path requires `graphicsCaptureWithoutBorder` in a package manifest and user consent. The standalone Win32 manifest cannot supply that capability. The capture child would need package identity through full MSIX or a signed external-location (sparse) package. Packaged consent was not exercised. A failed DWM corner preference query uses square corners. [Windows borderless capture access](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired), [External-location package identity](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps)
+
+Escape and Shift+Escape restore the selection from before an active drag or resize. Discard leaves a retry marker if directory removal fails. Recovery requires a complete deletion record before following it. Last-region replay uses real monitor intersections and records the monitor interface ID, origin and DPI of the display with the largest share of the selection. Repeat scales logical offsets around that monitor if available. If the physical result intersects no display, quiet repeat opens the normal aiming overlay with a notice. Class filtering keeps windows from earlier mdcap children out of picking and rebuild tables.
+
+After Done, the thumbnail, current and adopted-original maintenance, and bounded recovery run in Windows thread background mode for CPU and I/O. The cadence test gives each child a ready standby handshake, uses one isolated library per cadence, and shows scripted click-through thumbnails for three seconds to exercise post-Done overlap. It disables clipboard access and sends no system input.
+
+| Cadence, 20 shots each | Shots overlapping a prior child | Key to pixels, min / median / max (ms) | Key to visible, min / median / max (ms) |
+| --- | ---: | --- | --- |
+| 1 s | 19 | 34 / 37.5 / 42 | 59 / 66 / 76 |
+| 5 s | 0 | 33 / 38 / 45 | 58 / 67 / 80 |
+
+The visible median exceeded 60 ms at both cadences. The two runs measure the build with background scheduling enabled. The Windows idle timer was over two hours, so all 40 shots used GDI and none exercised native GPU frames. [1 s trace](../../target/work/measure/overlay-review-shared-1000ms.log), [5 s trace](../../target/work/measure/overlay-review-shared-5000ms.log)
+
+The final native smoke run saved a new selection from the regular toolbar after replay was given a wholly off-display region. The same run passed the window, quiet, on-display replay and discard cases. Workspace tests passed 587 with three existing skips. Clippy and the release build passed in `target/work`. No capture processes remained. [Overlay review cases](../../target/work/measure/overlay-review-cases.log)
+
+## Display pieces and hidden standby windows
+
+The cleanup test expected a background worker to start within the production 50 ms deadline. Under load the worker can start after its deadline and drop the sender without walking the library. The receiver can still read a queued message after the sender exits. The test now observes the GPU check with a channel handshake, and a separate test checks that an expired worker defers the walk. The production deadline is unchanged.
+
+The journal stores each captured monitor piece with the monitor ID, original origin and DPI. A repeat relocates and scales each piece on its monitor and clips it there. The union supplies the PNG canvas. SDR, rebuilt and live output leave the rest transparent, even when a different monitor now fills part of that canvas. An ordinary geometry edit replaces the repeated shape with a normal rectangle. Older records supply a physical rectangle and may have one anchor. Those still replay, using that single anchor when available.
+
+The hidden `--precreate-overlay` experiment creates the capture-excluded image and shade windows before Ready. It leaves them hidden and only uploads the capture after the hotkey. It is off by default and requires an isolated standby run with clipboard disabled. The benchmark used 20 shots per arm, interleaved in alternating pair order at five-second intervals. A separate pair of parked children supplied the 30-second private-byte measurements. [Interleaved trace](../../target/work/measure/standby-hidden-ab.log)
+
+| Standby windows | Private bytes at 30 s | Key to pixels, min / median / max (ms) | Key to visible, min / median / max (ms) |
+| --- | ---: | --- | --- |
+| Created at the key | 1,413,120 | 32 / 36 / 48 | 54 / 61.5 / 126 |
+| Pre-created hidden | 58,642,432 | 31 / 36.5 / 44 | 42 / 46 / 58 |
+
+The hidden pair cost 54.58 MiB of private memory. The 126 ms baseline outlier spent 59 ms creating the image window. Both arms took the GDI path because Windows had passed the display idle timeout. The earlier independent timing put the working and HEAD builds within roughly a millisecond at the median.
+
+Ten consecutive full workspace runs each passed 594 tests with three existing skips. Clippy and the release build passed in `target/work`.
+
+## Standalone live capture
+
+The first Tab script produced a live frame and committed it before a native crash. The debugger caught a WGC worker executing `GraphicsCapture.dll` after Windows had unmapped it. The shot process now pins that system module for its lifetime. In the final standalone script, WGC went live 325 ms after the first overlay frame, saved the confirmed live PNG and exited successfully. The overlay was up for 449 ms, with zero activations, no clipboard access and no remaining capture processes. [Native trace](../../target/work/measure/live-trace-20261205034747501/native.log), [Passing script](../../target/work/measure/live-border-verified-20261205034855682/script.log)
+
+The capture child now waits on the native WGC thread handles after sending Done or Failed. All workers share one 500 ms wait budget, including native thread teardown. If a worker misses it, the child logs the timeout and terminates itself with the already-reported exit status. The next standby can start as soon as the resident receives Done.
+
+Ten standalone Tab scripts each saved a live sample and exited normally. Tab to first WGC frame was 205.7 / 218.8 / 230.7 ms (min / median / max). The longest overlay was 460 ms. There were no errors, forced exits, Windows Error Reporting events, activations or capture processes left. The scripts disabled clipboard access and used isolated folders. [Script traces](../../target/work/measure/live-shutdown-10-20261205035612542)

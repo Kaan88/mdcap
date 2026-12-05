@@ -1,0 +1,734 @@
+//! Recording commands, acknowledgements and snapshots for the recorder endpoint.
+//! Each frame is one escaped v1 line. The standby screenshot endpoint has its own messages.
+
+use std::fmt::{self, Display, Write};
+use std::str::FromStr;
+
+use mdcap_model::{
+    geom::Rect,
+    ids::CaptureId,
+    recording::{Effect, Recorder},
+};
+
+pub use mdcap_model::recording::{
+    AttemptId, Codec, Command, ControlError, DesiredState, DurableProgress, FrameRate, Options,
+    Phase, ProcessIdentity, Reason, Reply, Request, RequestId, Selection, SessionToken, Sound,
+    Status, Target,
+};
+
+use super::{
+    ProtoError, VERSION, escape, field_at, open, strip_ending, unescape_field, whole_number, word,
+};
+
+/// Maximum UTF-8 byte length of a recorder frame, including its required line ending.
+/// The transport should apply the same bound while accumulating bytes.
+pub const MAX_FRAME_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    TooLong,
+    MissingTerminator,
+    MultipleLines,
+    InvalidUtf8,
+    Protocol(ProtoError),
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLong => write!(f, "the recorder frame exceeds {MAX_FRAME_BYTES} bytes"),
+            Self::MissingTerminator => f.write_str("the recorder frame must end with a newline"),
+            Self::MultipleLines => {
+                f.write_str("the recorder frame contains an unescaped line break")
+            }
+            Self::InvalidUtf8 => f.write_str("the recorder frame is not valid UTF-8"),
+            Self::Protocol(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Protocol(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<ProtoError> for FrameError {
+    fn from(error: ProtoError) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestDecodeError {
+    Uncorrelated(FrameError),
+    InvalidSession(RequestId),
+}
+
+impl fmt::Display for RequestDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uncorrelated(error) => error.fmt(f),
+            Self::InvalidSession(_) => unrecognized("session").fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RequestDecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Uncorrelated(error) => Some(error),
+            Self::InvalidSession(_) => None,
+        }
+    }
+}
+
+/// Dispatch a request frame and produce a response even when the request cannot be read.
+pub fn handle_request(recorder: &mut Recorder, frame: &[u8]) -> (FromRecorder, Option<Effect>) {
+    let decoded = if frame.len() > MAX_FRAME_BYTES {
+        Err(RequestDecodeError::Uncorrelated(FrameError::TooLong))
+    } else {
+        str::from_utf8(frame)
+            .map_err(|_| RequestDecodeError::Uncorrelated(FrameError::InvalidUtf8))
+            .and_then(decode_request)
+    };
+    match decoded {
+        Ok(request) => {
+            let (reply, effect) = recorder.request(request);
+            (FromRecorder::Reply(reply), effect)
+        }
+        Err(RequestDecodeError::InvalidSession(request)) => (
+            FromRecorder::Reply(Reply {
+                request,
+                result: Err(ControlError::MalformedRequest),
+                status: recorder.status().clone(),
+            }),
+            None,
+        ),
+        Err(RequestDecodeError::Uncorrelated(error)) => {
+            (FromRecorder::ProtocolError(error.to_string()), None)
+        }
+    }
+}
+
+pub fn encode_request(request: &Request) -> Result<String, FrameError> {
+    let mut line = Line::new("record-command");
+    line.optional(request.session.map(|session| session.0));
+    line.request_id(request.id);
+    match request.command {
+        Command::Unsupported => line.field("unsupported"),
+        Command::Malformed => {}
+        Command::Snapshot => line.field("snapshot"),
+        Command::Arm { attempt, monitor } => {
+            line.field("arm");
+            line.field(attempt.0);
+            line.field(monitor);
+        }
+        Command::Retarget { selection, target } => {
+            line.field("retarget");
+            line.selection(selection);
+            line.target(target);
+        }
+        Command::Accept { selection, options } => {
+            line.field("accept");
+            line.selection(selection);
+            line.options(options);
+        }
+        Command::Cancel { attempt } => {
+            line.field("cancel");
+            line.field(attempt.0);
+        }
+        Command::SetDesired {
+            selection,
+            ref desired,
+        } => {
+            line.field("set-desired");
+            line.selection(selection);
+            line.desired(desired)?;
+        }
+        Command::RequestDiscard { selection } => {
+            line.field("request-discard");
+            line.selection(selection);
+        }
+        Command::AnswerDiscard {
+            selection,
+            confirmation,
+            confirm,
+        } => {
+            line.field("answer-discard");
+            line.selection(selection);
+            line.field(confirmation);
+            line.field(u8::from(confirm));
+        }
+    }
+    line.finish()
+}
+
+/// A malformed command with a readable envelope is represented by `Command::Malformed`.
+pub fn decode_request(line: &str) -> Result<Request, RequestDecodeError> {
+    let fields = request_fields(line).map_err(RequestDecodeError::Uncorrelated)?;
+    // Read the ID before interpreting the session token that precedes it on the wire.
+    let mut body = Fields(fields.get(2..).unwrap_or_default());
+    let id = body
+        .request_id()
+        .map_err(|error| RequestDecodeError::Uncorrelated(error.into()))?;
+    let session = Fields(&fields[1..2])
+        .optional("session", str::parse)
+        .map_err(|_| RequestDecodeError::InvalidSession(id))?
+        .map(SessionToken);
+    let command = body.command().unwrap_or(Command::Malformed);
+    Ok(Request {
+        session,
+        id,
+        command,
+    })
+}
+
+fn request_fields(line: &str) -> Result<Vec<&str>, FrameError> {
+    let fields = frame_fields(line)?;
+    match word(&fields)? {
+        "record-command" => Ok(fields),
+        other => Err(ProtoError::UnknownMessage(other.into()).into()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FromRecorder {
+    Reply(Reply),
+    Status(Status),
+    /// A frame rejected before a request ID could be recovered.
+    ProtocolError(String),
+}
+
+impl FromRecorder {
+    pub fn encode(&self) -> Result<String, FrameError> {
+        let (mut line, status) = match self {
+            Self::Reply(reply) => {
+                let mut line = Line::new("record-reply");
+                line.request_id(reply.request);
+                match &reply.result {
+                    Ok(()) => line.field("ok"),
+                    Err(ControlError::Unknown(raw)) => line.unknown_token(
+                        "result",
+                        raw,
+                        raw == "ok" || ControlError::parse(raw).is_some(),
+                    )?,
+                    Err(error) => line.field(error.word()),
+                }
+                (line, &reply.status)
+            }
+            Self::Status(status) => (Line::new("record-status"), status),
+            Self::ProtocolError(detail) => {
+                let mut line = Line::new("record-protocol-error");
+                let (detail, _) = escaped_prefix(detail, MAX_FRAME_BYTES - line.0.len() - 2);
+                line.field(escape(detail));
+                return line.finish();
+            }
+        };
+        line.status(status)?;
+        line.finish()
+    }
+
+    pub fn decode(line: &str) -> Result<Self, FrameError> {
+        let fields = frame_fields(line)?;
+        let message = word(&fields)?;
+        let mut body = Fields(&fields[1..]);
+        match message {
+            "record-reply" => {
+                let request = body.request_id()?;
+                let result = match body.required_word("result")? {
+                    "ok" => Ok(()),
+                    error => Err(ControlError::parse(error)
+                        .unwrap_or_else(|| ControlError::Unknown(error.into()))),
+                };
+                Ok(Self::Reply(Reply {
+                    request,
+                    result,
+                    status: body.status()?,
+                }))
+            }
+            "record-status" => Ok(Self::Status(body.status()?)),
+            "record-protocol-error" => Ok(Self::ProtocolError(body.text("detail")?)),
+            other => Err(ProtoError::UnknownMessage(other.into()).into()),
+        }
+    }
+}
+
+fn frame_fields(line: &str) -> Result<Vec<&str>, FrameError> {
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(FrameError::TooLong);
+    }
+    if !line.ends_with('\n') {
+        return Err(FrameError::MissingTerminator);
+    }
+    if strip_ending(line).contains(['\n', '\r']) {
+        return Err(FrameError::MultipleLines);
+    }
+    Ok(open(line)?)
+}
+
+struct Line(String);
+
+impl Line {
+    fn new(message: &str) -> Self {
+        Self(format!("{VERSION}\t{message}"))
+    }
+
+    fn field(&mut self, value: impl Display) {
+        write!(self.0, "\t{value}").expect("writing to a String");
+    }
+
+    fn token(&mut self, field: &'static str, value: &str) -> Result<(), FrameError> {
+        if self.0.len() + value.len() + 2 > MAX_FRAME_BYTES {
+            return Err(FrameError::TooLong);
+        }
+        if value.contains(['\t', '\r', '\n']) {
+            return Err(ProtoError::BadField {
+                message: "contains a field or line separator",
+                field,
+            }
+            .into());
+        }
+        self.field(value);
+        Ok(())
+    }
+
+    fn unknown_token(
+        &mut self,
+        field: &'static str,
+        value: &str,
+        reserved_or_known: bool,
+    ) -> Result<(), FrameError> {
+        if matches!(value, "" | "-") || reserved_or_known {
+            return Err(ProtoError::BadField {
+                message: "must be an unknown word",
+                field,
+            }
+            .into());
+        }
+        self.token(field, value)
+    }
+
+    fn desired(&mut self, desired: &DesiredState) -> Result<(), FrameError> {
+        match desired {
+            DesiredState::Unknown(raw) => {
+                self.unknown_token("desired", raw, DesiredState::parse(raw).is_some())
+            }
+            _ => {
+                self.field(desired.word());
+                Ok(())
+            }
+        }
+    }
+
+    fn optional(&mut self, value: Option<impl Display>) {
+        match value {
+            Some(value) => self.field(value),
+            None => self.field("-"),
+        }
+    }
+
+    fn request_id(&mut self, id: RequestId) {
+        self.field(id.client);
+        self.field(id.session_nonce);
+        self.field(id.sequence);
+    }
+
+    fn selection(&mut self, selection: Selection) {
+        self.field(selection.attempt.0);
+        self.field(selection.generation);
+    }
+
+    fn process(&mut self, process: ProcessIdentity) {
+        self.field(process.pid);
+        self.field(process.created_at);
+    }
+
+    fn target(&mut self, target: Target) {
+        match target {
+            Target::Display(display) => {
+                self.field("display");
+                self.field(display);
+            }
+            Target::Region { display, rect } => {
+                self.field("region");
+                self.field(display);
+                for value in [rect.x, rect.y, rect.w, rect.h] {
+                    self.field(value);
+                }
+            }
+            Target::Window { handle, process } => {
+                self.field("window");
+                self.field(handle);
+                self.process(process);
+            }
+        }
+    }
+
+    fn options(&mut self, options: Options) {
+        self.field(options.codec.word());
+        self.field(options.frame_rate.word());
+        for flag in [
+            options.constant_frame_rate,
+            options.keep_hdr,
+            options.cursor,
+            options.countdown,
+        ] {
+            self.field(u8::from(flag));
+        }
+        match options.sound {
+            Sound::Off => self.field("off"),
+            Sound::System => self.field("system"),
+            Sound::Application(process) => {
+                self.field("application");
+                self.process(process);
+            }
+        }
+    }
+
+    fn status(&mut self, status: &Status) -> Result<(), FrameError> {
+        self.field(status.session.0);
+        self.field(status.sequence);
+        match status.selection {
+            Some(selection) => self.selection(selection),
+            None => self.field("-"),
+        }
+        self.field(status.phase.word());
+        match &status.desired {
+            Some(desired) => self.desired(desired)?,
+            None => self.field("-"),
+        }
+        self.optional(status.capture_id.map(CaptureId::to_text));
+        self.field(status.elapsed_100ns);
+        self.field(status.durable.end_100ns);
+        self.field(status.durable.bytes);
+        self.field(status.durable.fragments);
+        self.field(status.dropped_frames);
+        self.optional(status.discard_confirmation);
+        match &status.reason {
+            Some(Reason::Diagnostic {
+                operation,
+                detail,
+                code,
+            }) => {
+                self.field("reason");
+                let code = code.map_or_else(|| "-".to_owned(), |code| code.to_string());
+                // Reserve the three field separators, error code and newline before adding text.
+                let budget = MAX_FRAME_BYTES
+                    .checked_sub(self.0.len() + code.len() + 4)
+                    .ok_or(FrameError::TooLong)?;
+                let (operation, used) = escaped_prefix(operation, budget);
+                let (detail, _) = escaped_prefix(detail, budget - used);
+                self.field(escape(operation));
+                self.field(escape(detail));
+                self.field(code);
+            }
+            Some(Reason::Unknown { kind, fields }) => {
+                self.unknown_token("reason_kind", kind, kind == "reason")?;
+                for field in fields {
+                    self.token("reason_payload", field)?;
+                }
+            }
+            None => self.field("-"),
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<String, FrameError> {
+        self.0.push('\n');
+        if self.0.len() > MAX_FRAME_BYTES {
+            return Err(FrameError::TooLong);
+        }
+        Ok(self.0)
+    }
+}
+
+/// The longest character-aligned prefix whose escaped representation fits the byte budget.
+fn escaped_prefix(text: &str, budget: usize) -> (&str, usize) {
+    let mut escaped_bytes = 0;
+    for (index, character) in text.char_indices() {
+        let width = match character {
+            '\t' | '\r' | '\n' | '\\' => 2,
+            _ => character.len_utf8(),
+        };
+        if escaped_bytes + width > budget {
+            return (&text[..index], escaped_bytes);
+        }
+        escaped_bytes += width;
+    }
+    (text, escaped_bytes)
+}
+
+struct Fields<'a, 'line>(&'a [&'line str]);
+
+impl<'line> Fields<'_, 'line> {
+    fn next<T>(
+        &mut self,
+        read: impl FnOnce(&[&'line str]) -> Result<T, ProtoError>,
+    ) -> Result<T, ProtoError> {
+        let value = read(self.0)?;
+        self.0 = &self.0[1..];
+        Ok(value)
+    }
+
+    fn take(&mut self, name: &'static str) -> Result<&'line str, ProtoError> {
+        self.next(|fields| field_at(fields, 0, name))
+    }
+
+    fn optional_word(&mut self, name: &'static str) -> Result<Option<&'line str>, ProtoError> {
+        match self.take(name)? {
+            "" => Err(unrecognized(name)),
+            "-" => Ok(None),
+            value => Ok(Some(value)),
+        }
+    }
+
+    fn required_word(&mut self, name: &'static str) -> Result<&'line str, ProtoError> {
+        self.optional_word(name)?.ok_or_else(|| unrecognized(name))
+    }
+
+    fn number<T: FromStr>(&mut self, name: &'static str) -> Result<T, ProtoError> {
+        self.next(|fields| whole_number(fields, 0, name))
+    }
+
+    fn text(&mut self, name: &'static str) -> Result<String, ProtoError> {
+        self.next(|fields| unescape_field(fields, 0, name))
+    }
+
+    fn choice<T>(
+        &mut self,
+        name: &'static str,
+        parse: impl FnOnce(&str) -> Option<T>,
+    ) -> Result<T, ProtoError> {
+        parse(self.take(name)?).ok_or_else(|| unrecognized(name))
+    }
+
+    fn optional<T, E>(
+        &mut self,
+        name: &'static str,
+        parse: impl FnOnce(&str) -> Result<T, E>,
+    ) -> Result<Option<T>, ProtoError> {
+        let value = self.take(name)?;
+        if value == "-" {
+            return Ok(None);
+        }
+        parse(value).map(Some).map_err(|_| unrecognized(name))
+    }
+
+    fn boolean(&mut self, name: &'static str) -> Result<bool, ProtoError> {
+        self.choice(name, |value| match value {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        })
+    }
+
+    fn request_id(&mut self) -> Result<RequestId, ProtoError> {
+        Ok(RequestId {
+            client: self.number("client")?,
+            session_nonce: self.number("client_session_nonce")?,
+            sequence: self.number("request")?,
+        })
+    }
+
+    fn selection(&mut self) -> Result<Selection, ProtoError> {
+        Ok(Selection {
+            attempt: AttemptId(self.number("attempt")?),
+            generation: self.number("generation")?,
+        })
+    }
+
+    fn command(&mut self) -> Result<Command, ProtoError> {
+        Ok(match self.required_word("command")? {
+            "snapshot" => Command::Snapshot,
+            "arm" => Command::Arm {
+                attempt: AttemptId(self.number("attempt")?),
+                monitor: self.number("monitor")?,
+            },
+            "retarget" => {
+                let selection = self.selection()?;
+                self.target()?
+                    .map_or(Command::Unsupported, |target| Command::Retarget {
+                        selection,
+                        target,
+                    })
+            }
+            "accept" => {
+                let selection = self.selection()?;
+                self.options()?
+                    .map_or(Command::Unsupported, |options| Command::Accept {
+                        selection,
+                        options,
+                    })
+            }
+            "cancel" => Command::Cancel {
+                attempt: AttemptId(self.number("attempt")?),
+            },
+            "set-desired" => {
+                let selection = self.selection()?;
+                DesiredState::parse(self.required_word("desired")?).map_or(
+                    Command::Unsupported,
+                    |desired| Command::SetDesired { selection, desired },
+                )
+            }
+            "request-discard" => Command::RequestDiscard {
+                selection: self.selection()?,
+            },
+            "answer-discard" => Command::AnswerDiscard {
+                selection: self.selection()?,
+                confirmation: self.number("confirmation")?,
+                confirm: self.boolean("confirm")?,
+            },
+            _ => Command::Unsupported,
+        })
+    }
+
+    fn process(&mut self) -> Result<ProcessIdentity, ProtoError> {
+        Ok(ProcessIdentity {
+            pid: self.number("pid")?,
+            created_at: self.number("process_created_at")?,
+        })
+    }
+
+    fn target(&mut self) -> Result<Option<Target>, ProtoError> {
+        let target = match self.required_word("target")? {
+            "display" => Target::Display(self.number("display")?),
+            "region" => {
+                let display = self.number("display")?;
+                let rect = Rect {
+                    x: self.number("x")?,
+                    y: self.number("y")?,
+                    w: self.number("width")?,
+                    h: self.number("height")?,
+                };
+                Target::Region { display, rect }
+            }
+            "window" => Target::Window {
+                handle: self.number("window")?,
+                process: self.process()?,
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(target))
+    }
+
+    fn options(&mut self) -> Result<Option<Options>, ProtoError> {
+        let Some(codec) = Codec::parse(self.required_word("codec")?) else {
+            return Ok(None);
+        };
+        let Some(frame_rate) = FrameRate::parse(self.required_word("frame_rate")?) else {
+            return Ok(None);
+        };
+        Ok(Some(Options {
+            codec,
+            frame_rate,
+            constant_frame_rate: self.boolean("constant_frame_rate")?,
+            keep_hdr: self.boolean("keep_hdr")?,
+            cursor: self.boolean("cursor")?,
+            countdown: self.boolean("countdown")?,
+            sound: match self.required_word("sound")? {
+                "off" => Sound::Off,
+                "system" => Sound::System,
+                "application" => Sound::Application(self.process()?),
+                _ => return Ok(None),
+            },
+        }))
+    }
+
+    fn status(&mut self) -> Result<Status, ProtoError> {
+        let session = SessionToken(self.number("session")?);
+        let sequence = self.number("status_sequence")?;
+        let selection = match self.optional("attempt", str::parse)? {
+            Some(attempt) => Some(Selection {
+                attempt: AttemptId(attempt),
+                generation: self.number("generation")?,
+            }),
+            None => None,
+        };
+        Ok(Status {
+            session,
+            sequence,
+            selection,
+            phase: Phase::parse(self.take("phase")?).unwrap_or(Phase::Unknown),
+            desired: self.optional_word("desired")?.map(|value| {
+                DesiredState::parse(value).unwrap_or_else(|| DesiredState::Unknown(value.into()))
+            }),
+            capture_id: self.optional("capture_id", |value| CaptureId::parse(value).ok_or(()))?,
+            elapsed_100ns: self.number("elapsed_100ns")?,
+            durable: DurableProgress {
+                end_100ns: self.number("durable_end_100ns")?,
+                bytes: self.number("durable_bytes")?,
+                fragments: self.number("durable_fragments")?,
+            },
+            dropped_frames: self.number("dropped_frames")?,
+            discard_confirmation: self.optional("confirmation", str::parse)?,
+            reason: match self.optional_word("reason_kind")? {
+                None => None,
+                Some("reason") => Some(Reason::Diagnostic {
+                    operation: self.text("operation")?,
+                    detail: self.text("reason")?,
+                    code: self.optional("error_code", str::parse)?,
+                }),
+                Some(kind) => Some(Reason::Unknown {
+                    kind: kind.into(),
+                    fields: self.0.iter().map(|&field| field.into()).collect(),
+                }),
+            },
+        })
+    }
+}
+
+fn unrecognized(field: &'static str) -> ProtoError {
+    ProtoError::BadField {
+        message: "has a value this version does not recognize",
+        field,
+    }
+}
+
+/// Keep the two directions of each word mapping together. These implementations are local to
+/// the wire format, so the model doesn't depend on protocol spellings.
+macro_rules! wire_words {
+    ($kind:ident, $($variant:ident => $word:literal),+ $(,)? $(; $unknown:ident)?) => {
+        impl WireWord for $kind {
+            fn word(&self) -> &str {
+                match self {
+                    $(Self::$variant => $word,)+
+                    $(Self::$unknown(raw) => raw,)?
+                }
+            }
+            fn parse(word: &str) -> Option<Self> {
+                match word { $($word => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    };
+}
+
+trait WireWord: Sized {
+    fn word(&self) -> &str;
+    fn parse(word: &str) -> Option<Self>;
+}
+
+wire_words!(DesiredState, Running => "running", Paused => "paused", Stopped => "stopped"; Unknown);
+wire_words!(Codec, Av1 => "av1", Hevc => "hevc", H264 => "h264");
+wire_words!(FrameRate, Fps30 => "30", Fps60 => "60", Fps120 => "120", Display => "display");
+wire_words!(Phase,
+    Idle => "idle", Arming => "arming", Armed => "armed", Starting => "starting",
+    Running => "running", Paused => "paused", Stopping => "stopping", Finalizing => "finalizing",
+    Finished => "finished", Cancelled => "cancelled", Discarding => "discarding",
+    Discarded => "discarded", Failed => "failed", Unknown => "unknown",
+);
+wire_words!(ControlError,
+    Unsupported => "unsupported", MalformedRequest => "malformed-request",
+    WrongSession => "wrong-session", StaleSelection => "stale-selection",
+    StaleRequest => "stale-request", ConflictingRequest => "conflicting-request",
+    IllegalTransition => "illegal-transition", InvalidTarget => "invalid-target",
+    InvalidOptions => "invalid-options", InvalidProgress => "invalid-progress",
+    ConfirmationMismatch => "confirmation-mismatch"; Unknown
+);
+
+#[cfg(test)]
+#[path = "recording_tests.rs"]
+mod tests;

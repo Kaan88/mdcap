@@ -1,3 +1,4 @@
+mod aac_pause;
 mod capture;
 mod encoder;
 mod gpu;
@@ -35,6 +36,13 @@ pub fn fail(s: &str) -> Error {
 pub fn at<T>(r: Result<T>, label: &str) -> Result<T> {
     r.map_err(|e| Error::new(e.code(), format!("{label}: {e}")))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlStage {
+    BeforeOutput,
+    AfterOutput,
+    AfterInput,
+}
+
 pub struct Config {
     codec_index: usize,
     fps: u32,
@@ -46,6 +54,9 @@ pub struct Config {
     offset: i64,
     tone: bool,
     level: Option<u32>,
+    h264_profile: u32,
+    probe_controls: Option<ControlStage>,
+    low_latency: bool,
 }
 impl Config {
     fn codec(&self) -> GUID {
@@ -63,6 +74,9 @@ impl Config {
             offset: 0,
             tone: false,
             level: None,
+            h264_profile: eAVEncH264VProfile_High.0 as u32,
+            probe_controls: None,
+            low_latency: true,
         };
         let mut args = args.iter();
         while let Some(key) = args.next() {
@@ -92,6 +106,30 @@ impl Config {
                 "--fps" => c.fps = num()?,
                 "--seconds" => c.seconds = num()?,
                 "--level" => c.level = Some(num()?),
+                "--h264-profile" => {
+                    c.h264_profile = match value.as_str() {
+                        "main" => eAVEncH264VProfile_Main.0 as u32,
+                        "high" => eAVEncH264VProfile_High.0 as u32,
+                        _ => return Err(fail("expected H.264 profile main or high")),
+                    }
+                }
+                "--probe-controls" => {
+                    c.probe_controls = Some(match value.as_str() {
+                        "before-output" => ControlStage::BeforeOutput,
+                        "after-output" => ControlStage::AfterOutput,
+                        "after-input" => ControlStage::AfterInput,
+                        _ => {
+                            return Err(fail("expected before-output, after-output or after-input"))
+                        }
+                    })
+                }
+                "--low-latency" => {
+                    c.low_latency = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(fail("expected low-latency on or off")),
+                    }
+                }
                 "--region" => {
                     let (w, h) = value.split_once('x').ok_or_else(|| fail("expected WxH"))?;
                     c.size = (
@@ -151,7 +189,11 @@ unsafe fn record(mut c: Config) -> Result<()> {
             (rect.bottom - rect.top) as u32,
         );
     }
-    if c.size.0 % 2 != 0 || c.size.1 % 2 != 0 || c.size.0 > 16384 || c.size.1 > 16384 {
+    if !c.size.0.is_multiple_of(2)
+        || !c.size.1.is_multiple_of(2)
+        || c.size.0 > 16384
+        || c.size.1 > 16384
+    {
         return Err(fail("NV12 dimensions must be even and at most 16384"));
     }
     let codec = inventory::CODECS[c.codec_index].0;
@@ -317,6 +359,7 @@ unsafe fn record(mut c: Config) -> Result<()> {
         }
         drop(cap);
         enc.drain(&mut writer, &mut stats)?;
+        enc.check_timestamp_probe()?;
         writer.finish()
     })();
     let elapsed = wall.elapsed().as_secs_f64();
@@ -345,8 +388,34 @@ unsafe fn record(mut c: Config) -> Result<()> {
 }
 unsafe fn dispatch() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    const USAGE: &str = "list | verify NAME.mp4 | mux-test [--check RUN] | record or kill-test [--codec av1|hevc|h264] [--fps N] [--seconds S] [--synthetic] [--region WxH] [--level 60] [--mux mdcap] [--tone] [--variable] [--offset-ms N]";
+    const USAGE: &str = "list | verify NAME.mp4 | verify-paused PATH audio|silent | aac-pause-probe DIR | mux-test [--check RUN] | record or kill-test [--codec av1|hevc|h264] [--fps N] [--seconds S] [--synthetic] [--region WxH] [--level 60] [--mux mdcap] [--tone] [--variable] [--offset-ms N] [--h264-profile main|high] [--probe-controls before-output|after-output|after-input] [--low-latency on|off]";
     match args.first().map(String::as_str) {
+        Some("aac-pause-probe") if args.len() == 2 => aac_pause::run(Path::new(&args[1])),
+        Some("verify-paused") if args.len() == 3 => {
+            let require_audio = match args[2].as_str() {
+                "audio" => true,
+                "silent" => false,
+                _ => return Err(fail("verify-paused PATH audio|silent")),
+            };
+            let path = Path::new(&args[1]);
+            let mf_video = survival::verify(path);
+            println!("Media Foundation decoded video (frames, end seconds): {mf_video:?}");
+            let mf_audio = if require_audio {
+                Some(survival::verify_audio(path))
+            } else {
+                None
+            };
+            if let Some(result) = &mf_audio {
+                println!("Media Foundation decoded audio (samples per channel): {result:?}");
+            }
+            let vlc = vlc::play(path, require_audio);
+            println!("{vlc:?}");
+            if mf_video?.0 == 0 || mf_audio.transpose()?.is_some_and(|n| n == 0) {
+                return Err(fail("empty Media Foundation decode"));
+            }
+            vlc?;
+            Ok(())
+        }
         Some("mux-test") => mux_test::run(&args[1..]),
         Some("list") => inventory::list(),
         Some("record") => record(Config::parse(&args[1..])?),

@@ -270,7 +270,7 @@ unsafe fn checks(dir: &Path, codec: &str, w: u32, h: u32, variable: bool) -> Res
             "outward.mp4",
             "inward.mp4",
         ] {
-            let result = crate::vlc::play(&dir.join(name));
+            let result = crate::vlc::play(&dir.join(name), true);
             let message = match &result {
                 Ok(s) => format!("{name} PASS {s}"),
                 Err(e) => format!("{name} FAIL VLC {e}"),

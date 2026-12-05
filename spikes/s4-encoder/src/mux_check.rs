@@ -11,7 +11,7 @@ use std::{
 };
 use windows::core::*;
 type Fields = HashMap<String, String>;
-fn tool(name: &str) -> PathBuf {
+pub(crate) fn tool(name: &str) -> PathBuf {
     let exe = format!("{name}.exe");
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|p| p.join(&exe))

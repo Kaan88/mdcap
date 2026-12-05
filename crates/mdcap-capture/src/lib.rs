@@ -5,22 +5,34 @@
 
 mod clipboard;
 mod desktop;
+mod flip;
 mod gdi_bench;
 mod gpu;
 mod hdr;
+mod hover;
 mod jxr;
+mod live;
 mod overlay;
+mod rebuild;
+mod warm;
 
 pub use clipboard::{ClipboardError, publish_clipboard};
 pub use desktop::{
-    Capture, Clock, Cursor, Display, Snapshot, Source, Window, display_bounds, foreground,
-    process_usage,
+    BackgroundThread, Capture, Clock, Cursor, Display, FrozenPixels, Metadata, Snapshot, Source,
+    Window, display_bounds, foreground, foreground_source, pointer_position, process_usage,
 };
 pub use gdi_bench::benchmark_gdi;
 pub use gpu::{GpuCancel, GpuJob, display_idle_ms};
-pub use hdr::{Exact, FrameDecision, LateFrame};
+pub use hdr::{Exact, FrameDecision, LateFrame, PrepareError, Reconstruction};
+pub use hover::hover_probe;
 pub use jxr::encode_jxr;
-pub use overlay::{
-    Event, Key, Modifiers, Notice, Overlay, Tile, Wake, Witness, activation_count, close_requested,
-    next_event,
+pub use live::{
+    LiveCapture, LiveFrame, LiveNotice, LiveSample, half_opacity, live_hdr, terminate_shot_process,
+    wait_for_live_worker,
 };
+pub use overlay::{
+    EarlyKeys, Event, HiddenSurfaces, Key, Modifiers, Notice, Overlay, Tile, Wake, Witness,
+    activation_count, close_requested, drag_file, next_event, work_area,
+};
+pub use rebuild::{Counts, Distortion, Rebuilt, rebuild};
+pub use warm::{Warm, fp16_fixture};

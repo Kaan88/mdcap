@@ -1,11 +1,9 @@
 //! Cuts without re-encoding: the kept time ranges of a recording snap to key frames, and the
 //! kept samples become a new ordinary MP4 with the gaps closed up.
 //!
-//! The video is cut in whole groups of pictures (a key frame and the frames up to the next key
-//! frame), so every kept frame can be decoded and no B-frame loses its reference. [`Snap`] says
-//! which way a cut moves to reach a key frame. The sound keeps the samples that start inside a
-//! kept group, each placed at the same distance from the group's start as in the recording, so
-//! sound and picture stay in step across every cut.
+//! Cuts select whole groups in presentation time, using the sync samples marked in the source.
+//! [`Snap`] controls how kept ranges reach those boundaries. Video samples are copied in decode
+//! order, and sound is placed relative to the same presentation boundary.
 //!
 //! The result is a [`Rewrite`] over the old file, as for the normal stop: the caller writes the
 //! header and copies the ranges, which are the kept samples' bytes.
@@ -35,7 +33,8 @@ pub struct Cut {
 }
 
 /// The groups of pictures of a video track: for each, its first and one-past-last sample index
-/// and its start and end in 100 ns units. Samples before the first key frame belong to no group.
+/// and its presentation start and end in 100 ns units. Samples before the first key frame
+/// belong to no group.
 pub fn groups(video: &Track) -> Vec<(usize, usize, i64, i64)> {
     let s = &video.samples;
     let keys: Vec<usize> = (0..s.len()).filter(|&i| s[i].key).collect();
@@ -44,15 +43,32 @@ pub fn groups(video: &Track) -> Vec<(usize, usize, i64, i64)> {
         .enumerate()
         .map(|(k, &i)| {
             let j = keys.get(k + 1).copied().unwrap_or(s.len());
-            let end = if j < s.len() { s[j].time } else { video.end() };
+            let end = if j < s.len() {
+                presentation_time(&s[j])
+            } else {
+                s[i..j]
+                    .iter()
+                    .map(|sample| {
+                        sample
+                            .time
+                            .saturating_add(u64::from(sample.duration))
+                            .saturating_add_signed(i64::from(sample.cto))
+                    })
+                    .max()
+                    .unwrap_or(0)
+            };
             (
                 i,
                 j,
-                movie::to_100ns(s[i].time, ts),
+                movie::to_100ns(presentation_time(&s[i]), ts),
                 movie::to_100ns(end, ts),
             )
         })
         .collect()
+}
+
+fn presentation_time(sample: &Sample) -> u64 {
+    sample.time.saturating_add_signed(i64::from(sample.cto))
 }
 
 /// Cuts a movie down to the given ranges (start and end in 100 ns units of the recording's
@@ -97,25 +113,36 @@ pub fn cut(m: &Movie, keep: &[(i64, i64)], snap: Snap) -> Result<Cut, Error> {
     }
     let mut out = Movie::default();
     for t in &m.tracks {
-        let mut samples = Vec::new();
+        let mut samples: Vec<Sample> = Vec::new();
+        let legacy_cto = t.kind == Kind::Video && t.samples.iter().any(|s| s.cto != 0);
         let mut new_start = 0i64;
         for &(i, j, s, e) in &runs {
             if t.kind == Kind::Video && std::ptr::eq(t, video) {
-                let base = t.samples[i].time;
+                let base = &t.samples[i];
                 let at = movie::from_100ns(new_start, t.timescale);
-                samples.extend(t.samples[i..j].iter().map(|x| Sample {
-                    time: at + (x.time - base),
-                    ..*x
-                }));
+                let decode_at = if legacy_cto {
+                    samples.last().map_or(0, |x| x.time + u64::from(x.duration))
+                } else {
+                    at
+                };
+                for x in &t.samples[i..j] {
+                    let time = decode_at + (x.time - base.time);
+                    let cto = i128::from(at) - i128::from(decode_at) + i128::from(x.cto)
+                        - i128::from(base.cto);
+                    let cto = i32::try_from(cto).map_err(|_| {
+                        Error::Malformed("cut composition offset exceeds MP4 range")
+                    })?;
+                    samples.push(Sample { time, cto, ..*x });
+                }
             } else if t.kind == Kind::Audio {
                 for x in &t.samples {
-                    let src = movie::to_100ns(x.time, t.timescale);
+                    let src = movie::to_100ns(presentation_time(x), t.timescale);
                     if src < s || src >= e {
                         continue;
                     }
                     let time = movie::from_100ns(new_start + (src - s), t.timescale);
                     if samples.last().is_none_or(|p: &Sample| p.time < time) {
-                        samples.push(Sample { time, ..*x });
+                        samples.push(Sample { time, cto: 0, ..*x });
                     }
                 }
             }

@@ -31,7 +31,8 @@
 //! settings file, the tray menu and this protocol say the same things the same way.
 //!
 //! Deliberately not here: writing or reading the lines, starting the processes, and any time or
-//! memory measurement. This crate only turns messages into lines and lines into messages.
+//! memory measurement. This crate only turns messages into lines and lines into messages. The
+//! separate recorder endpoint uses the same line encoding with its own messages in [`recording`].
 //!
 //! ```
 //! use mdcap_proto::ToChild;
@@ -47,6 +48,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use mdcap_model::keytable::{After, Mode};
+
+pub mod recording;
 
 /// The protocol version token that starts every line.
 ///

@@ -21,7 +21,7 @@ pub unsafe fn bytes(s: &IMFSample) -> Result<Vec<u8>> {
     b.Unlock()?;
     Ok(data)
 }
-unsafe fn media(sub: GUID) -> Result<IMFMediaType> {
+pub(crate) unsafe fn media(sub: GUID) -> Result<IMFMediaType> {
     let t = MFCreateMediaType()?;
     t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     t.SetGUID(&MF_MT_SUBTYPE, &sub)?;

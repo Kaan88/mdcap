@@ -1,4 +1,4 @@
-use crate::{at, fail, gpu::Gpu, inventory, stats::Stats, Config};
+use crate::{at, fail, gpu::Gpu, inventory, stats::Stats, Config, ControlStage};
 use std::{
     collections::HashMap,
     mem::ManuallyDrop,
@@ -28,6 +28,51 @@ unsafe fn control(api: &ICodecAPI, key: &GUID, name: &str, value: VARIANT) -> Re
     println!("control {name} set={r:?} readback={back:?}");
     at(r, name)
 }
+
+unsafe fn latency_controls(api: &ICodecAPI, c: &Config, stage: ControlStage) -> Result<()> {
+    if c.probe_controls.unwrap_or(ControlStage::BeforeOutput) != stage {
+        return Ok(());
+    }
+    let key = &CODECAPI_AVEncMPVDefaultBPictureCount;
+    if c.probe_controls.is_some() {
+        let supported = (api.vtable().IsSupported)(api.as_raw(), key);
+        let modifiable = api.IsModifiable(key);
+        let (mut min, mut max, mut step) =
+            (VARIANT::default(), VARIANT::default(), VARIANT::default());
+        let range = api.GetParameterRange(key, &mut min, &mut max, &mut step);
+        let values = range
+            .as_ref()
+            .ok()
+            .map(|_| [&min, &max, &step].map(|v| u32::try_from(v).ok()));
+        println!(
+            "B-picture probe stage={stage:?} h264_profile={} supported={supported:?} modifiable={modifiable:?} range={range:?} values={values:?}",
+            c.h264_profile,
+        );
+    }
+    let low_latency = control(
+        api,
+        &CODECAPI_AVLowLatencyMode,
+        "low latency",
+        c.low_latency.into(),
+    );
+    let _ = control(api, key, "B pictures 0", 0u32.into());
+    if c.probe_controls.is_some() {
+        // A rejected setter remains visible in the probe log. Its output is still measured.
+        Ok(())
+    } else {
+        low_latency
+    }
+}
+
+#[derive(Default)]
+struct TimestampProbe {
+    previous_pts: Option<i64>,
+    explicit_dts: u64,
+    mismatches: u64,
+    nonincreasing_pts: u64,
+    unmatched_pts: u64,
+}
+
 pub struct Encoder {
     mft: IMFTransform,
     act: IMFActivate,
@@ -39,6 +84,7 @@ pub struct Encoder {
     pub submitted: u64,
     pub encoded: u64,
     pub drained: bool,
+    probe: Option<TimestampProbe>,
 }
 impl Encoder {
     pub unsafe fn new(c: &Config, g: &Gpu) -> Result<Self> {
@@ -72,25 +118,32 @@ impl Encoder {
             "ceiling 32 Mbit/s",
             32_000_000u32.into(),
         )?;
-        control(&api, &CODECAPI_AVLowLatencyMode, "low latency", true.into())?;
-        let _ = control(
-            &api,
-            &CODECAPI_AVEncMPVDefaultBPictureCount,
-            "B pictures 0",
-            0u32.into(),
-        );
+        latency_controls(&api, c, ControlStage::BeforeOutput)?;
         control(&api, &CODECAPI_AVEncMPVGOPSize, "GOP frames", c.fps.into())?;
         let out = video_type(c, c.codec())?;
         out.SetUINT32(&MF_MT_AVG_BITRATE, 16_000_000)?;
         if c.codec() == MFVideoFormat_H264 {
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?;
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, c.h264_profile)?;
             if let Some(level) = c.level {
                 out.SetUINT32(&MF_MT_MPEG2_LEVEL, level)?;
             }
         }
         at(mft.SetOutputType(0, &out, 0), "MFT SetOutputType")?;
+        latency_controls(&api, c, ControlStage::AfterOutput)?;
         let input = video_type(c, MFVideoFormat_NV12)?;
         at(mft.SetInputType(0, &input, 0), "MFT SetInputType NV12")?;
+        latency_controls(&api, c, ControlStage::AfterInput)?;
+        if c.probe_controls.is_some() {
+            for (key, name) in [
+                (CODECAPI_AVEncMPVDefaultBPictureCount, "B-picture count"),
+                (CODECAPI_AVLowLatencyMode, "low latency"),
+            ] {
+                println!(
+                    "negotiated {name}={:?}",
+                    api.GetValue(&key).and_then(|v| u32::try_from(&v))
+                );
+            }
+        }
         let events = mft.cast()?;
         Ok(Self {
             mft,
@@ -103,6 +156,7 @@ impl Encoder {
             submitted: 0,
             encoded: 0,
             drained: false,
+            probe: c.probe_controls.map(|_| TimestampProbe::default()),
         })
     }
     pub unsafe fn start(&self) -> Result<()> {
@@ -172,13 +226,46 @@ impl Encoder {
         at(result, "MFT ProcessOutput")?;
         if let Some(s) = sample {
             stats.output.push(t.elapsed());
-            if let Some(start) = self.flight.remove(&s.GetSampleTime()?) {
+            let pts = s.GetSampleTime()?;
+            let submitted = self.flight.remove(&pts);
+            if let Some(start) = submitted {
                 stats.latency.push(start.elapsed());
+            }
+            if let Some(probe) = &mut self.probe {
+                if let Ok(dts) = s.GetUINT64(&MFSampleExtension_DecodeTimestamp) {
+                    probe.explicit_dts += 1;
+                    probe.mismatches += u64::from(dts as i64 != pts);
+                }
+                probe.nonincreasing_pts +=
+                    u64::from(probe.previous_pts.is_some_and(|last| pts <= last));
+                probe.unmatched_pts += u64::from(submitted.is_none());
+                probe.previous_pts = Some(pts);
             }
             self.encoded += 1;
             let t = Instant::now();
             writer.sample(&self.mft, &s)?;
             stats.mux.push(t.elapsed());
+        }
+        Ok(())
+    }
+    pub fn check_timestamp_probe(&self) -> Result<()> {
+        let Some(probe) = &self.probe else {
+            return Ok(());
+        };
+        println!(
+            "timestamp probe submitted={} output={} explicit_dts={} unequal_pts_dts={} nonincreasing_output_pts={} unmatched_pts={}",
+            self.submitted, self.encoded, probe.explicit_dts, probe.mismatches, probe.nonincreasing_pts, probe.unmatched_pts,
+        );
+        if self.encoded == 0
+            || self.encoded != self.submitted
+            || probe.explicit_dts != self.encoded
+            || probe.mismatches != 0
+            || probe.nonincreasing_pts != 0
+            || probe.unmatched_pts != 0
+        {
+            return Err(fail(
+                "encoder output failed the no-reordering timestamp probe",
+            ));
         }
         Ok(())
     }

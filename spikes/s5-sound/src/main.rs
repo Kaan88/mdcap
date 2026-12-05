@@ -1,4 +1,7 @@
 extern crate self as windows_core;
+mod recording;
+mod timeline;
+use recording::Recording;
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
@@ -6,9 +9,10 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use timeline::Packet;
 pub use windows::core::*;
 use windows::Win32::{
-    Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0},
+    Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Media::Audio::*,
     System::{
         Com::{
@@ -51,8 +55,12 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Completion_Impl {
 fn device() -> AppResult<IAudioClient> {
     unsafe {
         let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        Ok(e.GetDefaultAudioEndpoint(eRender, eConsole)?
-            .Activate(CLSCTX_ALL, None)?)
+        let endpoint = e.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let id = endpoint.GetId()?;
+        let label = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        println!("render endpoint {}", label?);
+        Ok(endpoint.Activate(CLSCTX_ALL, None)?)
     }
 }
 fn process(pid: u32, exclude: bool) -> AppResult<IAudioClient> {
@@ -128,25 +136,19 @@ fn cpu() -> u64 {
         n(c) + n(d)
     }
 }
-fn wav(path: &str, data: &[u8]) -> AppResult<()> {
-    let mut f = BufWriter::new(File::create(path)?);
-    let len = data.len() as u32;
-    f.write_all(b"RIFF")?;
-    f.write_all(&(36 + len).to_le_bytes())?;
-    f.write_all(b"WAVEfmt ")?;
-    f.write_all(&16u32.to_le_bytes())?;
-    f.write_all(&1u16.to_le_bytes())?;
-    f.write_all(&2u16.to_le_bytes())?;
-    f.write_all(&48000u32.to_le_bytes())?;
-    f.write_all(&192000u32.to_le_bytes())?;
-    f.write_all(&4u16.to_le_bytes())?;
-    f.write_all(&16u16.to_le_bytes())?;
-    f.write_all(b"data")?;
-    f.write_all(&len.to_le_bytes())?;
-    f.write_all(data)?;
-    Ok(())
+#[derive(Clone, Copy, Default)]
+struct CaptureOptions {
+    poll: bool,
+    buffer_ms: u32,
+    trace: bool,
 }
-fn capture(pid: Option<u32>, exclude: bool, seconds: f64) -> AppResult<()> {
+
+fn capture(
+    pid: Option<u32>,
+    exclude: bool,
+    seconds: f64,
+    options: CaptureOptions,
+) -> AppResult<()> {
     unsafe {
         let before = cpu();
         let c = match pid {
@@ -179,82 +181,39 @@ fn capture(pid: Option<u32>, exclude: bool, seconds: f64) -> AppResult<()> {
         c.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | if options.poll {
+                    0
+                } else {
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                }
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            0,
+            i64::from(options.buffer_ms) * 10_000,
             0,
             &fmt,
             None,
         )?;
-        let event = CreateEventW(None, false, false, PCWSTR::null())?;
-        c.SetEventHandle(event)?;
-        let cap: IAudioCaptureClient = c.GetService()?;
-        let (mut ticks, mut frequency) = (0i64, 0i64);
-        QueryPerformanceFrequency(&mut frequency)?;
-        QueryPerformanceCounter(&mut ticks)?;
-        let base = ((ticks as i128 * 10_000_000) / frequency as i128) as u64;
-        c.Start()?;
-        let start = Instant::now();
-        let mut out = Vec::new();
-        let (mut packets, mut gaps, mut disc, mut errors, mut overlaps) =
-            (0u64, 0u64, 0u64, 0u64, 0u64);
-        let mut first = None;
-        while start.elapsed().as_secs_f64() < seconds {
-            let remaining = (seconds - start.elapsed().as_secs_f64()).max(0.0);
-            if WaitForSingleObject(event, (remaining * 1000.0).ceil().min(1000.0) as u32)
-                != WAIT_OBJECT_0
-            {
-                continue;
-            }
-            while cap.GetNextPacketSize()? > 0 {
-                let (mut data, mut n, mut flags, mut pos, mut qpc) =
-                    (std::ptr::null_mut(), 0, 0, 0, 0);
-                cap.GetBuffer(
-                    &mut data,
-                    &mut n,
-                    &mut flags,
-                    Some(&mut pos),
-                    Some(&mut qpc),
-                )?;
-                packets += 1;
-                if flags & 1 != 0 {
-                    disc += 1
-                }
-                if flags & 4 != 0 {
-                    errors += 1
-                }
-                let mut skip = 0usize;
-                if flags & 4 == 0 {
-                    first.get_or_insert(qpc);
-                    let target = ((qpc.saturating_sub(base) as u128 * 48000 + 5_000_000)
-                        / 10_000_000) as usize;
-                    let current = out.len() / 4;
-                    if target > current {
-                        if target > ((seconds + 2.0) * 48000.0) as usize {
-                            cap.ReleaseBuffer(n)?;
-                            return Err("packet timestamp outside recording window".into());
-                        }
-                        gaps += (target - current) as u64;
-                        out.resize(target * 4, 0);
-                    } else {
-                        skip = (current - target).min(n as usize);
-                        overlaps += skip as u64;
-                    }
-                }
-                let len = (n as usize - skip) * 4;
-                if flags & 2 != 0 {
-                    out.resize(out.len() + len, 0)
-                } else {
-                    out.extend_from_slice(std::slice::from_raw_parts(data.add(skip * 4), len))
-                }
-                cap.ReleaseBuffer(n)?;
-            }
+        let mut period = 100_000;
+        if pid.is_none() {
+            c.GetDevicePeriod(Some(&mut period), None)?;
+            println!(
+                "system poll={} period_100ns={period} buffer_frames={}",
+                options.poll,
+                c.GetBufferSize()?
+            );
         }
-        c.Stop()?;
-        CloseHandle(event)?;
-        let wall_seconds = start.elapsed().as_secs_f64();
-        out.resize((seconds * 48000.0).round() as usize * 4, 0);
+        let event = if options.poll {
+            None
+        } else {
+            let event = Owned::new(CreateEventW(None, false, false, PCWSTR::null())?);
+            c.SetEventHandle(*event)?;
+            Some(event)
+        };
+        let period = Duration::from_nanos(period.max(1) as u64 * 100);
+        let poll_interval = period / 2;
+        let mut trace = Vec::new();
+        let cap: IAudioCaptureClient = c.GetService()?;
+        let frames = (seconds * 48000.0).round() as usize;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("out");
         fs::create_dir_all(&dir)?;
         let path = dir.join(if pid.is_some() {
@@ -262,12 +221,124 @@ fn capture(pid: Option<u32>, exclude: bool, seconds: f64) -> AppResult<()> {
         } else {
             "system.wav"
         });
-        wav(path.to_str().ok_or("output path is not Unicode")?, &out)?;
-        fs::write(
-            path.with_extension("meta"),
-            format!("{base} {wall_seconds:.9} {packets} {gaps} {disc} {errors} {overlaps}\n"),
-        )?;
-        println!("{}: PCM 48000 Hz stereo 16-bit; packets={packets}, gap_frames={gaps}, discontinuities={disc}, timestamp_errors={errors}, first_qpc_100ns={first:?}, origin_qpc_100ns={base}, overlaps={overlaps}, wall={wall_seconds:.6}s, CPU {:.3} ms",path.display(), (cpu()-before) as f64/10000.0);
+        let file = Recording::open_wav(&path)?;
+        let mut meta = File::create(path.with_extension("meta"))?;
+        let (mut ticks, mut frequency) = (0i64, 0i64);
+        QueryPerformanceFrequency(&mut frequency)?;
+        QueryPerformanceCounter(&mut ticks)?;
+        let base = ((ticks as i128 * 10_000_000) / frequency as i128) as u64;
+        let mut recording = Recording::new(file, base, frames, pid.is_some());
+        c.Start()?;
+        let start = Instant::now();
+        let (mut packets, mut disc, mut errors) = (0u64, 0u64, 0u64);
+        let mut first = None;
+        let mut startup_flag = 0;
+        let mut last_delivery = start;
+        let capture_result = (|| -> AppResult<()> {
+            while start.elapsed().as_secs_f64() < seconds {
+                let remaining = (seconds - start.elapsed().as_secs_f64()).max(0.0);
+                if let Some(event) = &event {
+                    match WaitForSingleObject(
+                        **event,
+                        (remaining * 1000.0).ceil().min(1000.0) as u32,
+                    ) {
+                        WAIT_OBJECT_0 | WAIT_TIMEOUT => (),
+                        _ => return Err(windows::core::Error::from_thread().into()),
+                    }
+                } else {
+                    std::thread::sleep(poll_interval.min(Duration::from_secs_f64(remaining)));
+                }
+                while cap.GetNextPacketSize()? > 0 {
+                    let (mut data, mut n, mut flags, mut pos, mut qpc) =
+                        (std::ptr::null_mut(), 0, 0, 0, 0);
+                    cap.GetBuffer(
+                        &mut data,
+                        &mut n,
+                        &mut flags,
+                        Some(&mut pos),
+                        Some(&mut qpc),
+                    )?;
+                    if n == 0 {
+                        break;
+                    }
+                    if options.trace {
+                        trace.push((pos, qpc, n, flags));
+                    }
+                    packets += 1;
+                    let flagged = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
+                    if flagged {
+                        disc += 1;
+                        if packets == 1 {
+                            startup_flag = 1;
+                        }
+                    }
+                    let stamp = if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
+                        errors += 1;
+                        None
+                    } else {
+                        first.get_or_insert(qpc);
+                        Some((pos, qpc))
+                    };
+                    let pcm = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 {
+                        std::slice::from_raw_parts(data, n as usize * 4).to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let release = cap.ReleaseBuffer(n);
+                    let now = Instant::now();
+                    recording.push(Packet {
+                        frames: n,
+                        after_break: flagged || now.duration_since(last_delivery) > 2 * period,
+                        stamp,
+                        pcm,
+                    })?;
+                    last_delivery = now;
+                    release?;
+                }
+            }
+            Ok(())
+        })();
+        let stopped = c.Stop().map_err(Into::into);
+        let wall_seconds = start.elapsed().as_secs_f64();
+        let finished = recording.finish(capture_result.and(stopped));
+        let (gaps, overlaps, unobserved, reanchors, leading) = (
+            recording.gaps,
+            recording.overlaps,
+            recording.unobserved,
+            recording.reanchors,
+            recording.leading,
+        );
+        let later_flags = disc - startup_flag;
+        if options.trace {
+            let mut log = BufWriter::new(File::create(dir.join(if pid.is_some() {
+                "process-packets.csv"
+            } else {
+                "system-packets.csv"
+            }))?);
+            writeln!(log, "device_frame,qpc_100ns,frames,flags")?;
+            for (pos, qpc, n, flags) in trace {
+                writeln!(log, "{pos},{qpc},{n},{flags}")?;
+            }
+            log.flush()?;
+        }
+        let trailing = match finished {
+            Ok(trailing) => trailing,
+            Err(error) => {
+                writeln!(
+                    meta,
+                    "partial origin_qpc_100ns={base} frames={} packets={packets} error={error}",
+                    recording.cursor
+                )?;
+                return Err(format!(
+                    "{} (partial WAV: {} frames): {error}",
+                    path.display(),
+                    recording.cursor
+                )
+                .into());
+            }
+        };
+        writeln!(meta, "{base} {wall_seconds:.9} {packets} {gaps} {disc} {errors} {overlaps} {startup_flag} {unobserved} {leading} {trailing} {reanchors}")?;
+        println!("{}: PCM 48000 Hz stereo 16-bit; packets={packets}, gap_frames={gaps}, overlaps={overlaps}, startup_flag={startup_flag}, later_flags={later_flags}, timestamp_errors={errors}, leading_frames={leading}, trailing_frames={trailing}, reanchors={reanchors}, unobserved_frames={unobserved}, first_qpc_100ns={first:?}, origin_qpc_100ns={base}, wall={wall_seconds:.6}s, CPU {:.3} ms",path.display(), (cpu()-before) as f64/10000.0);
         Ok(())
     }
 }
@@ -285,7 +356,20 @@ fn run() -> AppResult<()> {
     if !seconds.is_finite() || !(0.1..=3600.0).contains(&seconds) {
         return Err("seconds must be between 0.1 and 3600".into());
     }
-    match args.get(1).map(String::as_str) { Some("system")=>capture(None,false,seconds),Some("process")=>capture(Some(value("--pid").ok_or("missing --pid")?.parse()?),args.iter().any(|s|s=="--exclude"),seconds), Some("tone") => tone(value("--hz").unwrap_or("440").parse()?, seconds, value("--volume").unwrap_or("0.05").parse()?), Some("selftest") => selftest(), _=>Err("Usage: system --seconds S | process --pid P --seconds S [--exclude] | tone --hz F --seconds S --volume V | selftest".into()) }
+    let system_options = CaptureOptions {
+        poll: args.iter().any(|s| s == "--poll"),
+        buffer_ms: value("--buffer-ms").unwrap_or("0").parse()?,
+        trace: args.iter().any(|s| s == "--trace"),
+    };
+    match args.get(1).map(String::as_str) {
+        Some("system") => capture(None, false, seconds, system_options),
+        Some("process") => capture(Some(value("--pid").ok_or("missing --pid")?.parse()?),
+            args.iter().any(|s| s == "--exclude"), seconds, CaptureOptions { trace: system_options.trace, ..Default::default() }),
+        Some("tone") => tone(value("--hz").unwrap_or("440").parse()?, seconds,
+            value("--volume").unwrap_or("0.05").parse()?),
+        Some("selftest") => selftest(system_options),
+        _ => Err("Usage: system --seconds S | process --pid P --seconds S [--exclude] | tone --hz F --seconds S --volume V | selftest (system/selftest options: --poll --buffer-ms N --trace)".into()),
+    }
 }
 fn main() {
     if let Err(e) = run() {
@@ -411,7 +495,7 @@ fn level(samples: &[f64], hz: f64) -> f64 {
     let amplitude = 2.0 * (a * a + b * b - coeff * a * b).max(0.0).sqrt() / samples.len() as f64;
     20.0 * amplitude.max(1e-15).log10()
 }
-fn selftest() -> AppResult<()> {
+fn selftest(system_options: CaptureOptions) -> AppResult<()> {
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe()?;
     let launch = |hz: &str| -> AppResult<std::process::Child> {
@@ -431,7 +515,16 @@ fn selftest() -> AppResult<()> {
                 .ok()
                 .map_err(|e| e.to_string())?;
         }
-        capture(Some(pid), false, 4.0).map_err(|e| e.to_string())
+        capture(
+            Some(pid),
+            false,
+            4.0,
+            CaptureOptions {
+                trace: system_options.trace,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())
     });
     let s = std::thread::spawn(move || -> std::result::Result<(), String> {
         unsafe {
@@ -439,7 +532,7 @@ fn selftest() -> AppResult<()> {
                 .ok()
                 .map_err(|e| e.to_string())?;
         }
-        capture(None, false, 4.0).map_err(|e| e.to_string())
+        capture(None, false, 4.0, system_options).map_err(|e| e.to_string())
     });
     let pr = p.join().map_err(|_| "process capture thread panicked")?;
     let sr = s.join().map_err(|_| "system capture thread panicked")?;
@@ -522,15 +615,22 @@ fn selftest() -> AppResult<()> {
     let check_meta = |name: &str, frames: usize| -> AppResult<bool> {
         let m = fs::read_to_string(outdir.join(name))?;
         let fields: Vec<_> = m.split_whitespace().collect();
-        let wall: f64 = fields[1].parse()?;
-        let packets: u64 = fields[2].parse()?;
-        let errors: u64 = fields[5].parse()?;
+        let [_, wall, packets, gaps, flags, errors, overlaps, startup, _, _, _, reanchors] =
+            fields.as_slice()
+        else {
+            return Err(format!("invalid metadata in {name}").into());
+        };
+        let wall: f64 = wall.parse()?;
+        let packets: u64 = packets.parse()?;
+        let errors: u64 = errors.parse()?;
         let duration = frames as f64 / 48000.0;
         println!(
             "{name}: WAV={duration:.6}s wall={wall:.6}s difference_ms={:.3}",
             (wall - duration) * 1000.0
         );
-        Ok(packets > 0 && errors == 0 && (wall - duration).abs() < 0.020)
+        // Both tone children are already playing throughout the system recording.
+        let contiguous = *gaps == "0" && *overlaps == "0" && flags == startup && *reanchors == "0";
+        Ok(contiguous && packets > 0 && errors == 0 && (wall - duration).abs() < 0.020)
     };
     let valid_process = check_meta("process.meta", proc.len())?;
     let valid_system = check_meta("system.meta", sys.len())?;
