@@ -11,8 +11,11 @@
 //! checked against it). The encoder delays sound by [`PRIMING_SAMPLES`], so
 //! `AacPacket::time_100ns` is `n * 1024 - PRIMING_SAMPLES` in 100 ns units: a decoder that
 //! plays the packets from that time reproduces each input sample at its input time. The first
-//! packets therefore get negative times; `push_audio` counts those as expected trims (the
-//! muxer treats a time below its origin as trimmed). The recorder adds the audio origin.
+//! packets would get negative times. Independently, the first packet always starts at
+//! [`PRE_ROLL_SAMPLES`] before sample 0 (a silent lead-in block fed by `new()`, because the
+//! encoder mutes its first ~500 samples), so its time is negative: `push_audio` counts it as
+//! an expected trim (a time below the muxer's origin is trimmed). The recorder adds the audio
+//! origin.
 //! PCM is handed to the MFT only in whole 1,024-sample blocks.
 //!
 //! Pause contract (mdcap-mux NOTES.md): [`AacEncoder::pause`] stops feeding at the end of a
@@ -33,16 +36,20 @@ pub const AAC_BLOCK: usize = 1024;
 /// Encoder delay in samples, measured with `tests::priming_is_measured` (impulse delay of
 /// encode then Media Foundation decode).
 pub const PRIMING_SAMPLES: i64 = 0;
+/// The encoder mutes roughly its first 500 input samples (measured: a burst at sample 100 is
+/// gone, one at 500 survives). `new()` therefore feeds one block of silence first; the packet
+/// that carries it starts at user sample -1024, so its time is negative and the muxer trims it.
+pub const PRE_ROLL_SAMPLES: i64 = 1024;
 const CH: usize = 2;
 
 /// One raw AAC access unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AacPacket {
     pub data: Vec<u8>,
-    /// Start sample on the encoder's counter (a multiple of 1,024).
-    pub start_sample: u64,
+    /// Start sample on the user's counter (a multiple of 1,024; -1,024 for the first packet).
+    pub start_sample: i64,
     /// Presentation time in 100 ns units on the encoder's clock, priming removed (see the
-    /// module doc); negative for the first packets.
+    /// module doc); would be negative for the first packets if priming were not 0.
     pub time_100ns: i64,
 }
 
@@ -78,15 +85,22 @@ pub struct AacEncoder {
     /// Packets taken out of the MFT.
     emitted: u64,
     finished: bool,
+    /// Packets already produced by the lead-in block, returned by the first call.
+    backlog: Vec<AacPacket>,
+    /// A terminal error happened; later calls return an error.
+    failed: bool,
     // Dropped in this order after `mft`: MF shutdown, then COM.
     _mf: MfGuard,
     _com: ComGuard,
 }
 
-struct ComGuard;
+/// Balances a successful `CoInitializeEx`; absent when the thread already had another mode.
+struct ComGuard(bool);
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() }
+        if self.0 {
+            unsafe { CoUninitialize() }
+        }
     }
 }
 
@@ -122,8 +136,14 @@ fn media(sub: GUID) -> windows::core::Result<IMFMediaType> {
 impl AacEncoder {
     pub fn new() -> AudioResult<Self> {
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-            let com = ComGuard;
+            // An STA thread answers RPC_E_CHANGED_MODE: MF works there too, nothing to undo.
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com = if hr == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+                ComGuard(false)
+            } else {
+                hr.ok()?;
+                ComGuard(true)
+            };
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
             let mf = MfGuard;
             let mft: IMFTransform = CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER)?;
@@ -141,7 +161,7 @@ impl AacEncoder {
             let out_cap = mft.GetOutputStreamInfo(0)?.cbSize.max(8192);
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Self {
+            let mut enc = Self {
                 mft,
                 out_cap,
                 asc,
@@ -149,9 +169,15 @@ impl AacEncoder {
                 fed: 0,
                 emitted: 0,
                 finished: false,
+                failed: false,
+                backlog: Vec::new(),
                 _mf: mf,
                 _com: com,
-            })
+            };
+            let mut backlog = Vec::new();
+            enc.feed_block(&vec![0.0; AAC_BLOCK * CH], &mut backlog)?;
+            enc.backlog = backlog;
+            Ok(enc)
         }
     }
 
@@ -162,18 +188,21 @@ impl AacEncoder {
 
     /// Whole-block end on the counter: where [`pause`](Self::pause) would stop.
     pub fn block_end(&self) -> u64 {
-        self.fed
+        self.fed - PRE_ROLL_SAMPLES as u64
     }
 
     /// Feeds interleaved stereo f32. A trailing odd sample is ignored. Returns the packets
     /// the MFT has ready (none until its first 64 ms or so of input).
     pub fn push(&mut self, pcm: &[f32]) -> AudioResult<Vec<AacPacket>> {
         // Interleaved stereo at 48 kHz is the caller's contract (R10 output).
+        if self.failed {
+            return Err("AAC encoder failed earlier".into());
+        }
         if self.finished {
             return Err("AAC encoder already finished".into());
         }
         self.pending.extend_from_slice(&pcm[..pcm.len() & !1]);
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.backlog);
         while self.pending.len() >= AAC_BLOCK * CH {
             let block: Vec<f32> = self.pending.drain(..AAC_BLOCK * CH).collect();
             self.feed_block(&block, &mut out)?;
@@ -187,8 +216,8 @@ impl AacEncoder {
         let discarded = self.pending.len() / CH;
         self.pending.clear();
         PauseBlock {
-            end_sample: self.fed,
-            end_100ns: samples_to_100ns(self.fed as i64),
+            end_sample: self.block_end(),
+            end_100ns: samples_to_100ns(self.block_end() as i64),
             discarded_samples: discarded,
         }
     }
@@ -196,10 +225,13 @@ impl AacEncoder {
     /// Stop: zero-pads a pending partial block, drains once and returns the remaining
     /// packets. Works the same while paused. The encoder cannot be used afterwards.
     pub fn finish(&mut self) -> AudioResult<Vec<AacPacket>> {
+        if self.failed {
+            return Err("AAC encoder failed earlier".into());
+        }
         if self.finished {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.backlog);
         if !self.pending.is_empty() {
             let mut block = std::mem::take(&mut self.pending);
             block.resize(AAC_BLOCK * CH, 0.0);
@@ -237,6 +269,7 @@ impl AacEncoder {
             )?;
             if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
                 self.finished = true;
+                self.failed = true;
                 return Err(e.into());
             }
         }
@@ -268,12 +301,14 @@ impl AacEncoder {
                 buf.Lock(&mut ptr, None, Some(&mut len))?;
                 let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
                 buf.Unlock()?;
-                let start_sample = self.emitted * AAC_BLOCK as u64;
+                let stream_sample = self.emitted * AAC_BLOCK as u64;
+                let start_sample = stream_sample as i64 - PRE_ROLL_SAMPLES;
                 let mft_sample = hns_to_samples(sample.GetSampleTime()?);
-                if mft_sample != start_sample {
+                if mft_sample != stream_sample {
                     self.finished = true;
+                    self.failed = true;
                     return Err(format!(
-                        "AAC packet {} is stamped at sample {mft_sample}, expected {start_sample}",
+                        "AAC packet {} is stamped at sample {mft_sample}, expected {stream_sample}",
                         self.emitted
                     )
                     .into());
@@ -282,7 +317,7 @@ impl AacEncoder {
                 out.push(AacPacket {
                     data,
                     start_sample,
-                    time_100ns: samples_to_100ns(start_sample as i64 - PRIMING_SAMPLES),
+                    time_100ns: samples_to_100ns(start_sample - PRIMING_SAMPLES),
                 });
             }
         }
@@ -336,7 +371,7 @@ mod tests {
         for (i, w) in p.windows(2).enumerate() {
             assert_eq!(
                 w[1].start_sample,
-                w[0].start_sample + AAC_BLOCK as u64,
+                w[0].start_sample + AAC_BLOCK as i64,
                 "gap at {i}"
             );
         }
@@ -364,7 +399,7 @@ mod tests {
         for p in &all {
             assert_eq!(
                 p.time_100ns,
-                samples_to_100ns(p.start_sample as i64 - PRIMING_SAMPLES)
+                samples_to_100ns(p.start_sample - PRIMING_SAMPLES)
             );
         }
     }
@@ -374,9 +409,10 @@ mod tests {
     /// resume, and in the last samples before stop.
     #[test]
     fn priming_is_measured() {
-        let near = |l: (usize, f32), what: &str| {
+        let near = |l: (i64, f32), what: &str| {
+            assert!(l.1 > 0.6, "{what}: weak match {:?}", l);
             assert!(
-                (l.0 as i64 - PRIMING_SAMPLES).abs() <= 1,
+                (l.0 - PRIMING_SAMPLES).abs() <= 1,
                 "{what}: lag {} vs priming {PRIMING_SAMPLES}",
                 l.0
             );
@@ -388,7 +424,10 @@ mod tests {
             let mut p = e.push(&pcm).unwrap();
             p.extend(e.finish().unwrap());
             let (l, _) = decode(&e.output_type(), &p);
-            near(lag_of(&l, &b, at, 4096), "start/mid");
+            near(
+                lag_of(&l, &b, at, 4096),
+                &format!("start/mid at {at} len {}", l.len()),
+            );
         }
         // After a pause: 12 blocks, 500 discarded, resume, burst 700 samples after resume.
         let mut e = AacEncoder::new().unwrap();
@@ -416,16 +455,19 @@ mod tests {
         let mut all = Vec::new();
         let mut pos = 0;
         for n in [700, 5000, 333, 12_000, 1] {
-            all.extend(e.push(&tone(pos, n, 0.5)).unwrap());
+            let mut pcm = tone(pos, n, 0.5);
+            pcm[0] = f32::NAN;
+            all.extend(e.push(&pcm).unwrap());
             pos += n as u64;
         }
         let live = all.len();
         all.extend(e.finish().unwrap());
         check_clock(&all);
-        assert_eq!(all[0].start_sample, 0);
+        assert_eq!(all[0].start_sample, -PRE_ROLL_SAMPLES);
+        assert!(all[0].time_100ns < 0 && all[1].time_100ns == 0);
         assert!(all.len() > live);
         // 18034 samples is 17 whole blocks and a padded 18th.
-        assert_eq!(all.len(), 18);
+        assert_eq!(all.len(), 19);
         assert!(e.finish().unwrap().is_empty());
         assert!(e.push(&[0.0, 0.0]).is_err());
     }
@@ -449,12 +491,12 @@ mod tests {
         );
         let resumed = e.push(&tone(12 * 1024, 12 * 1024, 0.5)).unwrap();
         // The held pre-pause packets come out first, with pre-pause times.
-        assert_eq!(resumed[0].start_sample, before as u64 * 1024);
+        assert_eq!(resumed[0].start_sample, before as i64 * 1024 - 1024);
         assert!(resumed[0].time_100ns < p.end_100ns);
         all.extend(resumed);
         all.extend(e.finish().unwrap());
         check_clock(&all);
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 25);
         assert_eq!(e.block_end(), 24 * 1024);
     }
 
@@ -468,7 +510,7 @@ mod tests {
         let mut all = live;
         all.extend(drained);
         check_clock(&all);
-        assert_eq!(all.len(), 12);
+        assert_eq!(all.len(), 13);
     }
 
     #[test]
@@ -535,15 +577,38 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success());
-        let l: Vec<f32> = out
+        let mut l: Vec<f32> = out
             .stdout
             .as_chunks::<8>()
             .0
             .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        let lag = lag_of(&l, &b, at, 4096).0;
-        println!("ffmpeg decoded {} samples; lag {lag}", l.len());
-        assert!((lag as i64 - PRIMING_SAMPLES).abs() <= 1);
+        l.drain(..PRE_ROLL_SAMPLES as usize);
+        let (lag, score) = lag_of(&l, &b, at, 4096);
+        println!(
+            "ffmpeg decoded {} samples; lag {lag} score {score}",
+            l.len()
+        );
+        assert!(score > 0.6 && (lag - PRIMING_SAMPLES).abs() <= 1);
+    }
+
+    #[test]
+    fn works_on_an_sta_thread_and_failure_is_sticky() {
+        std::thread::spawn(|| {
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+            let mut e = AacEncoder::new().unwrap();
+            let mut p = e.push(&tone(0, 4 * 1024, 0.5)).unwrap();
+            p.extend(e.finish().unwrap());
+            assert_eq!(p.len(), 5);
+            drop(e);
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
+        let mut e = AacEncoder::new().unwrap();
+        e.failed = true;
+        assert!(e.push(&[0.0, 0.0]).is_err());
+        assert!(e.finish().is_err());
     }
 }
