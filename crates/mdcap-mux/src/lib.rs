@@ -1,7 +1,7 @@
 //! `mdcap-mux`: the MP4 files of mdcap's recordings, written and read by hand.
 //!
 //! The writer, scanner and rewriter work in memory or on caller-provided ranges.
-//! [`sink::FragmentFile`] owns the recorder's ordered file writes. There are four jobs:
+//! [`sink::FragmentFile`] owns the recorder's ordered file writes. There are five jobs:
 //!
 //! - **Recording** ([`fragment::FragmentWriter`]): a fragmented MP4 (ISO BMFF) with one video
 //!   track (AV1, HEVC or H.264, from what the encoder gives) and at most one AAC-LC track. The
@@ -14,6 +14,8 @@
 //! - **Recovery** ([`scan::Scan`]): a fragmented file that ends anywhere is read box by box; the
 //!   result says where its last whole fragment ends, how long it plays, and holds the sample
 //!   records for the normal stop.
+//! - **Reading a finished file** ([`reader::Reader`]): the front `moov` of an ordinary MP4
+//!   expands back into a [`movie::Movie`] whose samples point into that file, for trim and export.
 //! - **Cuts without re-encoding** ([`cut::cut`]): kept time ranges snap to key frames and the
 //!   kept samples are written as a new ordinary MP4 with the gaps closed.
 //!
@@ -37,6 +39,7 @@ mod error;
 pub mod fragment;
 pub mod hevc;
 pub mod movie;
+pub mod reader;
 pub mod scan;
 pub mod sink;
 #[cfg(test)]
