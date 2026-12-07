@@ -1263,6 +1263,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdcap-media"
+version = "0.0.0"
+dependencies = [
+ "mdcap-clip",
+ "mdcap-model",
+ "windows",
+ "windows-future",
+]
+
+[[package]]
 name = "mdcap-model"
 version = "0.0.0"
 
