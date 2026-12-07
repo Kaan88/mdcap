@@ -24,24 +24,20 @@ use super::{
 /// The transport should apply the same bound while accumulating bytes.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024;
 
-/// The recorder's per-user singleton object (a mutex in the session's `Local\` namespace). It
-/// marks a live recorder for the tray; it is not the recovery lease (the marker lock is).
-pub fn recorder_mutex_name(instance: Option<&str>) -> String {
-    match instance {
-        Some(instance) => format!(r"Local\mdcap-recorder-{}", name_part(instance)),
-        None => r"Local\mdcap-recorder".to_owned(),
-    }
-}
-
-/// The recorder's control pipe for `user`. Pipe names are machine-wide, so the user is part of
-/// the name; characters outside `[A-Za-z0-9_-]` become `_`.
-pub fn recorder_pipe_name(user: &str, instance: Option<&str>) -> String {
-    let mut name = format!(r"\\.\pipe\mdcap-recorder-{}", name_part(user));
-    if let Some(instance) = instance {
-        name.push('-');
-        name.push_str(&name_part(instance));
-    }
-    name
+/// The recorder's singleton mutex and control pipe names, shared by recorder and tray.
+///
+/// The mutex lives in the session's `Local\` namespace and marks a live recorder; it is not the
+/// recovery lease (the marker lock is). Pipe names are machine-wide, so the pipe carries the
+/// user's SID string and the Windows session id. Characters outside `[A-Za-z0-9_-]` become `_`.
+pub fn recorder_names(user_sid: &str, session: u32, instance: Option<&str>) -> (String, String) {
+    let suffix = instance.map_or_else(String::new, |instance| format!("-{}", name_part(instance)));
+    (
+        format!(r"Local\mdcap-recorder{suffix}"),
+        format!(
+            r"\\.\pipe\mdcap-recorder-{}-{session}{suffix}",
+            name_part(user_sid)
+        ),
+    )
 }
 
 fn name_part(text: &str) -> String {

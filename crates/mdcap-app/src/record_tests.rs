@@ -1,8 +1,9 @@
 use super::*;
 use mdcap_proto::recording::{
     AttemptId, Command, ControlError, DesiredState, Request, RequestId, Selection, Status,
-    encode_request,
+    encode_request, recorder_names,
 };
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -36,7 +37,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-struct Client {
+struct TestClient {
     id: ClientId,
     nonce: u128,
     sequence: u64,
@@ -49,7 +50,7 @@ const SELECTION: Selection = Selection {
     generation: 1,
 };
 
-impl Client {
+impl TestClient {
     fn new(id: ClientId) -> Self {
         Self {
             id,
@@ -81,10 +82,10 @@ impl Client {
     }
 }
 
-/// Send a request and return the reply's result and status, after any pushes.
+/// Send a request and return the reply's result and status, and every output.
 fn send<R: Reserve>(
     host: &mut Host<R>,
-    client: &mut Client,
+    client: &mut TestClient,
     command: Command,
 ) -> (Result<(), ControlError>, Status, Vec<Out>) {
     let line = client.line(command);
@@ -93,7 +94,7 @@ fn send<R: Reserve>(
 
 fn resend<R: Reserve>(
     host: &mut Host<R>,
-    client: &mut Client,
+    client: &mut TestClient,
     line: &str,
 ) -> (Result<(), ControlError>, Status, Vec<Out>) {
     let out = host.frame(client.id, line.as_bytes());
@@ -109,10 +110,17 @@ fn resend<R: Reserve>(
 }
 
 fn host(root: &Path) -> Host<Library> {
-    Host::new(SessionToken(99), Library(root.to_owned()))
+    Host::new(
+        SessionToken(99),
+        Library {
+            root: root.to_owned(),
+            identity: Some((1234, 5678)),
+        },
+        Instant::now(),
+    )
 }
 
-fn arm(host: &mut Host<Library>, client: &mut Client) {
+fn arm(host: &mut Host<Library>, client: &mut TestClient) {
     let _ = send(host, client, Command::Snapshot);
     let (result, status, _) = send(
         host,
@@ -128,7 +136,7 @@ fn arm(host: &mut Host<Library>, client: &mut Client) {
     assert_eq!(host.recorder().status().phase, Phase::Armed);
 }
 
-fn accept(host: &mut Host<Library>, client: &mut Client) -> String {
+fn accept(host: &mut Host<Library>, client: &mut TestClient) -> String {
     let line = client.line(Command::Accept {
         selection: SELECTION,
         options: Options::default(),
@@ -138,29 +146,36 @@ fn accept(host: &mut Host<Library>, client: &mut Client) -> String {
     line
 }
 
+/// The phase in a status push.
+fn pushed_phase(line: &str) -> Phase {
+    let FromRecorder::Status(status) = FromRecorder::decode(line).unwrap() else {
+        panic!("a status push")
+    };
+    status.phase
+}
+
 #[test]
 fn arm_then_cancel_leaves_no_artifact() {
     let root = scratch();
     let mut host = host(&root);
     host.connected();
-    let mut client = Client::new(1);
+    let mut client = TestClient::new(1);
     arm(&mut host, &mut client);
     let (result, _, out) = send(&mut host, &mut client, Command::Cancel { attempt: ATTEMPT });
     assert_eq!(result, Ok(()));
     assert_eq!(host.recorder().status().phase, Phase::Cancelled);
     assert!(host.lease().is_none());
     assert!(files(&root).is_empty(), "{:?}", files(&root));
-    assert_eq!(
-        out.len(),
-        1,
-        "the reply already carries the cancelled status"
+    assert!(
+        matches!(&out[1..], [Out::Others(1, line)] if pushed_phase(line) == Phase::Cancelled),
+        "{out:?}"
     );
     // A duplicate cancel is harmless.
     let (result, _, _) = send(&mut host, &mut client, Command::Cancel { attempt: ATTEMPT });
     assert_eq!(result, Ok(()));
-    assert!(!host.should_exit(false));
-    host.disconnected();
-    assert!(host.should_exit(false));
+    assert!(!host.should_exit(Instant::now()));
+    host.disconnected(Instant::now());
+    assert!(host.should_exit(Instant::now()));
 }
 
 #[test]
@@ -168,7 +183,7 @@ fn accept_reserves_exactly_one_id_and_holds_the_lease() {
     let root = scratch();
     let mut host = host(&root);
     host.connected();
-    let mut client = Client::new(1);
+    let mut client = TestClient::new(1);
     arm(&mut host, &mut client);
     let line = accept(&mut host, &mut client);
     let status = host.recorder().status().clone();
@@ -178,6 +193,19 @@ fn accept_reserves_exactly_one_id_and_holds_the_lease() {
     assert_eq!(lease.id, id);
     assert!(lease.marker.exists());
     let before = files(&root);
+    let meta = before
+        .iter()
+        .find(|path| path.extension().is_some_and(|e| e == "meta" || e == "txt"))
+        .map(|path| std::fs::read_to_string(root.join(path)).unwrap_or_default());
+    let all: String = before
+        .iter()
+        .filter(|path| root.join(path).is_file())
+        .map(|path| std::fs::read_to_string(root.join(path)).unwrap_or_default())
+        .collect();
+    assert!(
+        all.contains("recorder_pid=1234") && all.contains("recorder_created=5678"),
+        "{meta:?}"
+    );
 
     // The same request again replays its result; a new accept with the same options too.
     let (result, _, _) = resend(&mut host, &mut client, &line);
@@ -211,7 +239,7 @@ fn late_cancel_cannot_erase_an_accepted_take() {
     let root = scratch();
     let mut host = host(&root);
     host.connected();
-    let mut client = Client::new(1);
+    let mut client = TestClient::new(1);
     arm(&mut host, &mut client);
     accept(&mut host, &mut client);
     let before = files(&root);
@@ -228,22 +256,24 @@ fn a_new_client_reattaches_with_a_snapshot_and_controls_still_work() {
     let root = scratch();
     let mut host = host(&root);
     host.connected();
-    let mut tray = Client::new(1);
+    let mut tray = TestClient::new(1);
     arm(&mut host, &mut tray);
     accept(&mut host, &mut tray);
     // The tray dies; a new tray connects.
-    host.disconnected();
+    let now = Instant::now();
+    host.disconnected(now);
     assert!(
-        !host.should_exit(true),
+        !host.should_exit(now + IDLE_EXIT + ABANDON),
         "a running recording outlives its tray"
     );
+    assert!(host.tick(now + IDLE_EXIT + ABANDON).is_empty());
     host.connected();
-    let mut again = Client::new(2);
+    let mut again = TestClient::new(2);
     let (result, status, _) = send(&mut host, &mut again, Command::Snapshot);
     assert_eq!(result, Ok(()));
     assert_eq!(status, *host.recorder().status());
     assert_eq!(status.phase, Phase::Running);
-    let (result, _, out) = send(
+    let (result, _, _) = send(
         &mut host,
         &mut again,
         Command::SetDesired {
@@ -253,7 +283,6 @@ fn a_new_client_reattaches_with_a_snapshot_and_controls_still_work() {
     );
     assert_eq!(result, Ok(()));
     assert_eq!(host.recorder().status().phase, Phase::Paused);
-    assert_eq!(out.len(), 1);
     // Stop: the fake pipeline drains and, having no media, reports a failure; the take and
     // its lease stay for R3a and recovery.
     let (result, _, out) = send(
@@ -266,7 +295,7 @@ fn a_new_client_reattaches_with_a_snapshot_and_controls_still_work() {
     );
     assert_eq!(result, Ok(()));
     assert_eq!(host.recorder().status().phase, Phase::Failed);
-    assert!(matches!(out.last(), Some(Out::All(line)) if line.contains("failed")));
+    assert!(matches!(out.last(), Some(Out::All(line)) if pushed_phase(line) == Phase::Failed));
     assert!(host.lease().is_some());
     // A duplicate stop is accepted.
     let (result, _, _) = send(
@@ -278,6 +307,65 @@ fn a_new_client_reattaches_with_a_snapshot_and_controls_still_work() {
         },
     );
     assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn a_change_by_one_client_is_pushed_to_the_others() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected();
+    host.connected();
+    let mut first = TestClient::new(1);
+    let mut second = TestClient::new(2);
+    arm(&mut host, &mut first);
+    accept(&mut host, &mut first);
+    let _ = send(&mut host, &mut second, Command::Snapshot);
+    let (result, _, out) = send(
+        &mut host,
+        &mut first,
+        Command::SetDesired {
+            selection: SELECTION,
+            desired: DesiredState::Paused,
+        },
+    );
+    assert_eq!(result, Ok(()));
+    // The requester has its reply; everyone else gets the Paused status.
+    assert!(
+        matches!(&out[..], [Out::To(1, _), Out::Others(1, line)] if pushed_phase(line) == Phase::Paused),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn an_abandoned_armed_attempt_is_cancelled_and_the_recorder_exits() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected();
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    let now = Instant::now();
+    host.disconnected(now);
+    assert!(host.tick(now + ABANDON / 2).is_empty());
+    assert!(!host.should_exit(now + ABANDON / 2));
+    let out = host.tick(now + ABANDON);
+    assert!(matches!(&out[..], [Out::All(line)] if pushed_phase(line) == Phase::Cancelled));
+    assert!(host.should_exit(now + ABANDON));
+    assert!(files(&root).is_empty());
+}
+
+#[test]
+fn an_idle_recorder_exits_only_after_the_idle_time() {
+    let start = Instant::now();
+    let host = Host::new(
+        SessionToken(1),
+        Library {
+            root: scratch(),
+            identity: None,
+        },
+        start,
+    );
+    assert!(!host.should_exit(start + IDLE_EXIT / 2));
+    assert!(host.should_exit(start + IDLE_EXIT));
 }
 
 #[test]
@@ -298,13 +386,57 @@ fn framer_splits_lines_and_stops_at_the_limit() {
 }
 
 #[test]
-fn names_are_per_user_and_per_instance() {
-    let pipe = recorder_pipe_name("Kaan K", Some("t1"));
-    assert_eq!(pipe, r"\\.\pipe\mdcap-recorder-Kaan_K-t1");
-    assert_eq!(recorder_mutex_name(None), r"Local\mdcap-recorder");
+fn outbox_coalesces_status_and_bounds_replies() {
+    let outbox = Outbox::default();
+    outbox.status("s1".into());
+    outbox.status("s2".into());
+    assert!(outbox.reply("r1".into()));
+    assert_eq!(outbox.next().as_deref(), Some("r1"));
+    assert_eq!(outbox.next().as_deref(), Some("s2"));
+    for n in 0..MAX_QUEUED {
+        assert!(outbox.reply(n.to_string()));
+    }
+    assert!(!outbox.reply("over".into()), "a stuck client overflows");
+    outbox.close();
+    assert_eq!(outbox.next(), None);
 }
 
-/// The real process edge: singleton, pipe, reattach, and exit when done.
+#[test]
+fn the_accept_loop_survives_errors_and_panics() {
+    let calls = Cell::new(0);
+    let mut delivered = Vec::new();
+    accept_loop(
+        || {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                2 => panic!("accept blew up"),
+                n => Ok(n),
+            }
+        },
+        |n| {
+            if n == 4 {
+                panic!("deliver blew up");
+            }
+            delivered.push(n);
+            n < 6
+        },
+        Duration::ZERO,
+    );
+    assert_eq!(delivered, [3, 5, 6]);
+}
+
+#[test]
+fn names_carry_user_session_and_instance() {
+    let (mutex, pipe) = recorder_names("S-1-5-21-1", 2, Some("t 1"));
+    assert_eq!(pipe, r"\\.\pipe\mdcap-recorder-S-1-5-21-1-2-t_1");
+    assert_eq!(mutex, r"Local\mdcap-recorder-t_1");
+    assert_eq!(recorder_names("S-1", 0, None).0, r"Local\mdcap-recorder");
+}
+
+/// The real process edge: singleton, pipe security, connect/close spam, broadcast to a second
+/// client, reattach, and exit when done. A client of another user (refused at accept, and by
+/// the pipe's DACL before that) cannot be made from a test without a second account.
 #[test]
 fn pipe_end_to_end() {
     use std::io::{BufRead, BufReader, Read};
@@ -322,11 +454,11 @@ fn pipe_end_to_end() {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let (mutex, pipe) = names(Some(&instance));
+    let (mutex, pipe) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
     let server = {
         let root = root.clone();
         let instance = instance.clone();
-        thread::spawn(move || serve(&root, Some(&instance), Duration::from_secs(5)))
+        thread::spawn(move || serve(&root, Some(&instance)))
     };
     let connect = || {
         for _ in 0..100 {
@@ -337,15 +469,18 @@ fn pipe_end_to_end() {
         }
         panic!("no recorder pipe")
     };
+    fn read_message(reader: &mut BufReader<Reader>) -> FromRecorder {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        FromRecorder::decode(&line).unwrap()
+    }
     let exchange = |conn: &mdcap_capture::PipeConn,
                     reader: &mut BufReader<Reader>,
-                    client: &mut Client,
+                    client: &mut TestClient,
                     command: Command| {
         conn.write_all(client.line(command).as_bytes()).unwrap();
         loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if let FromRecorder::Reply(reply) = FromRecorder::decode(&line).unwrap() {
+            if let FromRecorder::Reply(reply) = read_message(reader) {
                 client.session = Some(reply.status.session);
                 return reply;
             }
@@ -357,8 +492,14 @@ fn pipe_end_to_end() {
     // The singleton is taken while the recorder runs.
     assert!(mdcap_capture::claim_recorder(&mutex).unwrap().is_none());
     let mut reader = BufReader::new(Reader(first.clone()));
-    let mut tray = Client::new(1);
+    let mut tray = TestClient::new(1);
     exchange(&first, &mut reader, &mut tray, Command::Snapshot);
+
+    // Connect/close spam does not stop the accept loop.
+    for _ in 0..50 {
+        drop(connect());
+    }
+
     let reply = exchange(
         &first,
         &mut reader,
@@ -375,10 +516,16 @@ fn pipe_end_to_end() {
     // Reattach after the client vanished: the snapshot shows the armed attempt.
     let second = connect();
     let mut reader = BufReader::new(Reader(second.clone()));
-    let mut again = Client::new(2);
+    let mut again = TestClient::new(2);
     let reply = exchange(&second, &mut reader, &mut again, Command::Snapshot);
     assert_eq!(reply.status.selection, Some(SELECTION));
     assert_eq!(reply.status.phase, Phase::Armed);
+
+    // A watcher sees the change another client makes.
+    let watcher = connect();
+    let mut watched = BufReader::new(Reader(watcher.clone()));
+    let mut third = TestClient::new(3);
+    exchange(&watcher, &mut watched, &mut third, Command::Snapshot);
     let reply = exchange(
         &second,
         &mut reader,
@@ -386,6 +533,14 @@ fn pipe_end_to_end() {
         Command::Cancel { attempt: ATTEMPT },
     );
     assert_eq!(reply.result, Ok(()));
+    let phase = loop {
+        if let FromRecorder::Status(status) = read_message(&mut watched) {
+            break status.phase;
+        }
+    };
+    assert_eq!(phase, Phase::Cancelled);
+    drop(watched);
+    drop(watcher);
     drop(reader);
     drop(second);
 

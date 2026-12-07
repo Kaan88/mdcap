@@ -328,3 +328,13 @@ The first Tab script produced a live frame and committed it before a native cras
 The capture child now waits on the native WGC thread handles after sending Done or Failed. All workers share one 500 ms wait budget, including native thread teardown. If a worker misses it, the child logs the timeout and terminates itself with the already-reported exit status. The next standby can start as soon as the resident receives Done.
 
 Ten standalone Tab scripts each saved a live sample and exited normally. Tab to first WGC frame was 205.7 / 218.8 / 230.7 ms (min / median / max). The longest overlay was 460 ms. There were no errors, forced exits, Windows Error Reporting events, activations or capture processes left. The scripts disabled clipboard access and used isolated folders. [Script traces](../../target/work/measure/live-shutdown-10-20261205035612542)
+
+## Recorder (R14a) follow-ups for R14b
+
+- Reserve placeholder bounds: for display and window targets `Library::reserve` records the
+  first display's bounds (or 1x1) as the region, because R1 refuses an empty one. R14b must pass
+  the capture worker's real bounds.
+- The R1 start transaction (with its fsyncs) runs on the control thread inside the fake
+  Reserve worker, so the pipe stalls while it runs. R14b should move it to a worker thread.
+- Until R14c wires the tray, `mdcap-app record` requires `--library`, so the fake Discard never
+  leaves a leased folder in the default library.

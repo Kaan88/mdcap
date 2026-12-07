@@ -3,42 +3,63 @@
 //! The process runs on its own, so a tray crash does not end a recording and a restarted tray
 //! reattaches over the control pipe and gets a snapshot. It holds:
 //!
-//! - the per-user singleton object and pipe name from `mdcap-proto::recording` (for the tray to
-//!   find the recorder; recovery honours the marker lock instead);
+//! - the per-user singleton object and pipe (names from `mdcap-proto::recording::recorder_names`,
+//!   keyed by user SID and session; recovery honours the marker lock instead);
 //! - the state machine (`mdcap-model::recording::Recorder`), fed by the control pipe;
 //! - the workers. In this step they are fakes that answer each effect at once; only the
 //!   reservation is real: Accept runs the R1 start transaction and keeps its
-//!   [`StartedRecording`] (the recovery lease) for the life of the process.
+//!   [`StartedRecording`] (the recovery lease) for the life of the process. The marker's meta
+//!   records the recorder's pid and creation time so a reattaching tray can check it.
 //!
-//! Usage: `mdcap-app record [--library <dir>] [--instance <name>]`.
+//! Lifetime contract for spawners (the tray):
+//!
+//! - With no client, an Idle recorder exits after [`IDLE_EXIT`]; an Arming/Armed one cancels
+//!   the attempt and exits after [`ABANDON`] (nothing is on disk in those phases).
+//! - Once the take reaches a terminal phase (finished, cancelled, discarded, failed) the
+//!   recorder exits as soon as no client is connected. A client that wants the result reads it
+//!   from the reply or status push before it disconnects.
+//! - A spawner that finds the singleton taken connects and asks for a snapshot. If the pipe
+//!   is missing or refuses while the mutex is held, the old recorder is on its way out: retry
+//!   for about two seconds, then start a new recorder.
+//!
+//! Usage: `mdcap-app record --library <dir> [--instance <name>]`. Until R14c wires the tray,
+//! `--library` is required so the fake workers never touch the default library.
 
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::OsString,
     hash::{BuildHasher, RandomState},
     io,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use mdcap_library::{RecordingStart, StartedRecording, start_recording};
 use mdcap_model::{
     geom::Rect,
     ids::CaptureId,
-    recording::{Effect, Recorder, WorkerEvent},
+    recording::{Client, Effect, Recorder, WorkerEvent},
 };
 use mdcap_proto::{
     exit,
     recording::{
-        FromRecorder, MAX_FRAME_BYTES, Options, Phase, Reason, SessionToken, Target,
-        handle_request, recorder_mutex_name, recorder_pipe_name,
+        FromRecorder, MAX_FRAME_BYTES, Options, Phase, Reason, SessionToken, Target, handle_request,
     },
 };
 
 /// How long a recorder with no client and nothing armed waits before it exits.
-const IDLE_EXIT: Duration = Duration::from_secs(60);
+pub const IDLE_EXIT: Duration = Duration::from_secs(60);
+/// How long an armed attempt with no client survives before it is cancelled.
+pub const ABANDON: Duration = Duration::from_secs(30);
+/// How often the control loop looks at the clock when no input arrives.
+const TICK: Duration = Duration::from_millis(500);
+/// Replies queued for one client before it counts as stuck and is dropped.
+pub const MAX_QUEUED: usize = 32;
+/// The pause after a failed accept.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Where Accept reserves the recording. A trait so the tests can count calls.
 pub trait Reserve {
@@ -51,7 +72,11 @@ pub trait Reserve {
 }
 
 /// The real reservation: the R1 start transaction in a library folder.
-pub struct Library(pub PathBuf);
+pub struct Library {
+    pub root: PathBuf,
+    /// This recorder's pid and creation time, written into the marker's meta.
+    pub identity: Option<(u32, u64)>,
+}
 
 impl Reserve for Library {
     type Lease = StartedRecording;
@@ -72,7 +97,7 @@ impl Reserve for Library {
         let fields = mdcap_library::local_fields(time_ms).map_err(diagnostic)?;
         let region = match target {
             Target::Region { rect, .. } => rect,
-            // The real bounds come with the capture worker (R14b).
+            // A placeholder: the real bounds come with the capture worker (R14b).
             Target::Display(_) | Target::Window { .. } => mdcap_capture::display_bounds()
                 .ok()
                 .and_then(|bounds| bounds.first().copied())
@@ -84,14 +109,17 @@ impl Reserve for Library {
                     h: 1,
                 }),
         };
-        let extra = format!(
+        let mut extra = format!(
             "codec={:?}\nframe_rate={:?}\ncursor={}\n",
             options.codec,
             options.frame_rate,
             u8::from(options.cursor)
         );
+        if let Some((pid, created)) = self.identity {
+            extra.push_str(&format!("recorder_pid={pid}\nrecorder_created={created}\n"));
+        }
         let started = start_recording(
-            &self.0,
+            &self.root,
             &RecordingStart {
                 time_ms,
                 fields,
@@ -108,11 +136,15 @@ impl Reserve for Library {
 /// A client connection's number in this process.
 pub type ClientId = u64;
 
-/// One message to send: to one client, or to every client.
+/// One message to send.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Out {
+    /// A reply, to one client.
     To(ClientId, String),
+    /// A status push, to every client.
     All(String),
+    /// A status push, to every client but the one whose reply already carries it.
+    Others(ClientId, String),
 }
 
 /// The recorder's logic without the system: commands in, lines out, fake workers in between.
@@ -122,19 +154,24 @@ pub struct Host<R: Reserve> {
     /// The recovery lease, kept until the process exits (R3a will release it after publishing).
     lease: Option<R::Lease>,
     clients: usize,
+    /// Since when no client has been connected.
+    alone_since: Option<Instant>,
     exit: bool,
     pushed: u64,
 }
 
 impl<R: Reserve> Host<R> {
-    pub fn new(session: SessionToken, reserve: R) -> Self {
+    pub fn new(session: SessionToken, reserve: R, now: Instant) -> Self {
+        let recorder = Recorder::new(session);
+        let pushed = recorder.status().sequence;
         Self {
-            recorder: Recorder::new(session),
+            recorder,
             reserve,
             lease: None,
             clients: 0,
+            alone_since: Some(now),
             exit: false,
-            pushed: 0,
+            pushed,
         }
     }
 
@@ -150,23 +187,57 @@ impl<R: Reserve> Host<R> {
 
     pub fn connected(&mut self) {
         self.clients += 1;
+        self.alone_since = None;
     }
 
-    /// A transport loss is never taken as a verified picker exit (the model's rule).
-    pub fn disconnected(&mut self) {
+    /// A transport loss is never taken as a verified picker exit (the model's rule); only
+    /// [`Host::tick`] gives up on an abandoned attempt.
+    pub fn disconnected(&mut self, now: Instant) {
         self.clients = self.clients.saturating_sub(1);
+        if self.clients == 0 {
+            self.alone_since = Some(now);
+        }
     }
 
-    /// One frame (with its newline) from `client`: its reply, then any status push.
+    /// One frame (with its newline) from `client`: its reply, then any status pushes.
     pub fn frame(&mut self, client: ClientId, frame: &[u8]) -> Vec<Out> {
         let (response, effect) = handle_request(&mut self.recorder, frame);
         let mut out = vec![Out::To(client, encode(&response))];
-        if let FromRecorder::Reply(reply) = &response {
-            self.pushed = self.pushed.max(reply.status.sequence);
+        if let FromRecorder::Reply(reply) = &response
+            && reply.status.sequence != self.pushed
+        {
+            self.pushed = reply.status.sequence;
+            out.push(Out::Others(
+                client,
+                encode(&FromRecorder::Status(reply.status.clone())),
+            ));
         }
         self.run(effect);
         self.push(&mut out);
         out
+    }
+
+    /// The clock: an Arming/Armed attempt alone for [`ABANDON`] is cancelled (client lost).
+    pub fn tick(&mut self, now: Instant) -> Vec<Out> {
+        let status = self.recorder.status();
+        if self.alone_for(now) >= Some(ABANDON)
+            && matches!(status.phase, Phase::Arming | Phase::Armed)
+            && let Some(selection) = status.selection
+        {
+            let effect = self.recorder.client_lost(Client::Picker(selection.attempt));
+            self.run(effect);
+            // Nothing is on disk before Accept; nobody is left to read the result.
+            self.exit = true;
+        }
+        let mut out = Vec::new();
+        self.push(&mut out);
+        out
+    }
+
+    fn alone_for(&self, now: Instant) -> Option<Duration> {
+        self.alone_since
+            .filter(|_| self.clients == 0)
+            .map(|since| now.saturating_duration_since(since))
     }
 
     fn push(&mut self, out: &mut Vec<Out>) {
@@ -222,15 +293,16 @@ impl<R: Reserve> Host<R> {
         }
     }
 
-    /// Whether the process should end: told to, or done with nobody left to read the result.
-    pub fn should_exit(&self, idle_timeout: bool) -> bool {
+    /// Whether the process should end: told to, done with nobody left to read the result, or
+    /// idle and alone for [`IDLE_EXIT`].
+    pub fn should_exit(&self, now: Instant) -> bool {
         let phase = self.recorder.status().phase;
         self.exit
             || (self.clients == 0
                 && (matches!(
                     phase,
                     Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
-                ) || (idle_timeout && phase == Phase::Idle)))
+                ) || (phase == Phase::Idle && self.alone_for(now) >= Some(IDLE_EXIT))))
     }
 }
 
@@ -276,19 +348,120 @@ impl Framer {
     }
 }
 
+/// One client's outgoing lines: replies in order, bounded, and at most one pending status
+/// (a newer status replaces an unsent one, since each is a full snapshot).
+#[derive(Default)]
+pub struct Outbox {
+    state: Mutex<OutState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct OutState {
+    replies: VecDeque<String>,
+    status: Option<String>,
+    closed: bool,
+}
+
+impl Outbox {
+    /// Queue a reply. `false` when the client has [`MAX_QUEUED`] unsent replies: drop it.
+    pub fn reply(&self, line: String) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.replies.len() >= MAX_QUEUED {
+            return false;
+        }
+        state.replies.push_back(line);
+        self.ready.notify_one();
+        true
+    }
+
+    pub fn status(&self, line: String) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.status = Some(line);
+        self.ready.notify_one();
+    }
+
+    pub fn close(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.ready.notify_all();
+    }
+
+    /// The next line to write; `None` once closed.
+    pub fn next(&self) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(line) = state.replies.pop_front().or_else(|| state.status.take()) {
+                return Some(line);
+            }
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Accept clients for ever: an error or a panic in one accept (or in handing the client on)
+/// costs only that attempt; the loop backs off and goes on. Returns when `deliver` says the
+/// control loop is gone.
+pub fn accept_loop<C>(
+    mut accept: impl FnMut() -> io::Result<C>,
+    mut deliver: impl FnMut(C) -> bool,
+    backoff: Duration,
+) {
+    loop {
+        match panic::catch_unwind(AssertUnwindSafe(|| accept().map(&mut deliver))) {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return,
+            Ok(Err(_)) | Err(_) => thread::sleep(backoff),
+        }
+    }
+}
+
 enum Input {
-    Connected(ClientId, mpsc::Sender<String>),
+    Connected(ClientId, Arc<Outbox>, mdcap_capture::PipeConn),
     Frame(ClientId, Vec<u8>),
     Gone(ClientId),
 }
 
-/// The pipe and singleton names for this user and instance.
-pub fn names(instance: Option<&str>) -> (String, String) {
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-    (
-        recorder_mutex_name(instance),
-        recorder_pipe_name(&user, instance),
-    )
+/// Spawn the writer and reader threads of one connection.
+fn attach(id: ClientId, conn: mdcap_capture::PipeConn, inputs: &mpsc::Sender<Input>) -> bool {
+    let outbox = Arc::new(Outbox::default());
+    if inputs
+        .send(Input::Connected(id, outbox.clone(), conn.clone()))
+        .is_err()
+    {
+        return false;
+    }
+    let writer = conn.clone();
+    thread::spawn(move || {
+        while let Some(line) = outbox.next() {
+            if writer.write_all(line.as_bytes()).is_err() {
+                break;
+            }
+        }
+        writer.shutdown();
+    });
+    let inputs = inputs.clone();
+    thread::spawn(move || {
+        let mut framer = Framer::default();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let n = match conn.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let (frames, overflow) = framer.push(&buffer[..n]);
+            for frame in frames {
+                let _ = inputs.send(Input::Frame(id, frame));
+            }
+            if overflow {
+                break;
+            }
+        }
+        let _ = inputs.send(Input::Gone(id));
+    });
+    true
 }
 
 pub fn run(args: Vec<OsString>) -> i32 {
@@ -301,24 +474,28 @@ pub fn run(args: Vec<OsString>) -> i32 {
             (Ok("--library"), Some(value)) => library = Some(PathBuf::from(value)),
             (Ok("--instance"), Some(value)) => instance = Some(value),
             _ => {
-                eprintln!("usage: mdcap-app record [--library <dir>] [--instance <name>]");
+                eprintln!("usage: mdcap-app record --library <dir> [--instance <name>]");
                 return exit::BAD_ARGUMENTS;
             }
         }
     }
-    let library = match library.map_or_else(mdcap_library::default_root, Ok) {
-        Ok(library) => library,
-        Err(error) => {
-            eprintln!("record: no library folder: {error}");
-            return exit::FAILED;
-        }
+    // Required until R14c, so the fake workers never touch the default library.
+    let Some(library) = library else {
+        eprintln!("usage: mdcap-app record --library <dir> [--instance <name>]");
+        return exit::BAD_ARGUMENTS;
     };
-    serve(&library, instance.as_deref(), IDLE_EXIT)
+    serve(&library, instance.as_deref())
 }
 
 /// Run the recorder until it should exit.
-pub fn serve(library: &Path, instance: Option<&str>, idle: Duration) -> i32 {
-    let (mutex, pipe) = names(instance);
+pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
+    let (mutex, pipe) = match mdcap_capture::recorder_names(instance) {
+        Ok(names) => names,
+        Err(error) => {
+            eprintln!("record: no user identity: {error}");
+            return exit::FAILED;
+        }
+    };
     let _singleton = match mdcap_capture::claim_recorder(&mutex) {
         Ok(Some(singleton)) => singleton,
         Ok(None) => {
@@ -338,92 +515,83 @@ pub fn serve(library: &Path, instance: Option<&str>, idle: Duration) -> i32 {
         }
     };
     let (inputs, received) = mpsc::channel();
-    thread::spawn(move || {
-        let mut next: ClientId = 0;
-        while let Ok(conn) = server.accept() {
-            next += 1;
-            let id = next;
-            let (send, outgoing) = mpsc::channel::<String>();
-            if inputs.send(Input::Connected(id, send)).is_err() {
-                return;
-            }
-            let writer = conn.clone();
-            thread::spawn(move || {
-                for line in outgoing {
-                    if writer.write_all(line.as_bytes()).is_err() {
-                        break;
-                    }
-                }
-            });
-            let inputs = inputs.clone();
-            thread::spawn(move || {
-                let mut framer = Framer::default();
-                let mut buffer = [0u8; 4096];
-                loop {
-                    let n = match conn.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    let (frames, overflow) = framer.push(&buffer[..n]);
-                    for frame in frames {
-                        let _ = inputs.send(Input::Frame(id, frame));
-                    }
-                    if overflow {
-                        break;
-                    }
-                }
-                let _ = inputs.send(Input::Gone(id));
-            });
-        }
-    });
+    {
+        let inputs = inputs.clone();
+        thread::spawn(move || {
+            let mut next: ClientId = 0;
+            accept_loop(
+                || server.accept(),
+                |conn| {
+                    next += 1;
+                    attach(next, conn, &inputs)
+                },
+                ACCEPT_BACKOFF,
+            );
+        });
+    }
 
-    let mut host = Host::new(new_session(), Library(library.to_owned()));
-    let mut clients: BTreeMap<ClientId, mpsc::Sender<String>> = BTreeMap::new();
+    let library = Library {
+        root: library.to_owned(),
+        identity: mdcap_capture::process_identity().ok(),
+    };
+    let mut host = Host::new(new_session(), library, Instant::now());
+    let mut clients: BTreeMap<ClientId, (Arc<Outbox>, mdcap_capture::PipeConn)> = BTreeMap::new();
+    let drop_client = |clients: &mut BTreeMap<_, (Arc<Outbox>, mdcap_capture::PipeConn)>,
+                       host: &mut Host<Library>,
+                       id: ClientId| {
+        if let Some((outbox, conn)) = clients.remove(&id) {
+            outbox.close();
+            conn.shutdown();
+            host.disconnected(Instant::now());
+        }
+    };
     loop {
-        let input = match received.recv_timeout(idle) {
-            Ok(input) => input,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if host.should_exit(true) {
-                    break;
-                }
-                continue;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        match input {
-            Input::Connected(id, send) => {
+        // `inputs` is still held here, so the channel never disconnects.
+        let out = match received.recv_timeout(TICK) {
+            Ok(Input::Connected(id, outbox, conn)) => {
                 host.connected();
-                clients.insert(id, send);
+                clients.insert(id, (outbox, conn));
+                Vec::new()
             }
-            Input::Frame(id, frame) => {
-                for out in host.frame(id, &frame) {
-                    match out {
-                        Out::To(id, line) => {
-                            if let Some(send) = clients.get(&id) {
-                                let _ = send.send(line);
-                            }
-                        }
-                        Out::All(line) => {
-                            for send in clients.values() {
-                                let _ = send.send(line.clone());
-                            }
+            Ok(Input::Frame(id, frame)) => host.frame(id, &frame),
+            Ok(Input::Gone(id)) => {
+                drop_client(&mut clients, &mut host, id);
+                Vec::new()
+            }
+            Err(_) => host.tick(Instant::now()),
+        };
+        let mut stuck = Vec::new();
+        for out in out {
+            match out {
+                Out::To(id, line) => {
+                    if let Some((outbox, _)) = clients.get(&id)
+                        && !outbox.reply(line)
+                    {
+                        stuck.push(id);
+                    }
+                }
+                Out::All(line) => {
+                    for (outbox, _) in clients.values() {
+                        outbox.status(line.clone());
+                    }
+                }
+                Out::Others(except, line) => {
+                    for (id, (outbox, _)) in &clients {
+                        if *id != except {
+                            outbox.status(line.clone());
                         }
                     }
                 }
             }
-            Input::Gone(id) => {
-                if clients.remove(&id).is_some() {
-                    host.disconnected();
-                }
-            }
         }
-        if host.should_exit(false) {
-            // Let the writers hand over the last lines before the process ends.
-            drop(clients);
-            thread::sleep(Duration::from_millis(100));
+        for id in stuck {
+            drop_client(&mut clients, &mut host, id);
+        }
+        if host.should_exit(Instant::now()) {
             break;
         }
     }
+    drop(inputs);
     exit::OK
 }
 
