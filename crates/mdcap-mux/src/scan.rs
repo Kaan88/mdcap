@@ -24,6 +24,9 @@ pub const MAX_HEADER_BOX: u64 = 64 << 20;
 /// count in a few bytes; a recorder fragment holds about a second.
 pub const MAX_FRAGMENT_SAMPLES: usize = 1 << 20;
 
+/// The most picture and sound tracks a header may declare (the writer emits two).
+pub const MAX_TRACKS: usize = 8;
+
 /// What the walk wants next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
@@ -78,6 +81,8 @@ pub struct Scan {
     whole_end: u64,
     fragments: usize,
     problem: Option<&'static str>,
+    /// [`crate::reader::MAX_SAMPLES`]; lowered by tests.
+    track_cap: usize,
 }
 
 impl Scan {
@@ -94,6 +99,7 @@ impl Scan {
             times: Vec::new(),
             whole_end: 0,
             fragments: 0,
+            track_cap: crate::reader::MAX_SAMPLES,
             problem: if file_len == 0 {
                 Some("the file is empty")
             } else {
@@ -213,6 +219,17 @@ impl Scan {
                             return self
                                 .stop("a fragment's decode time overlaps a prior sample start");
                         }
+                        let mut added = vec![0usize; m.tracks.len()];
+                        for (ti, _) in &fragment.samples {
+                            added[*ti] += 1;
+                        }
+                        if m.tracks
+                            .iter()
+                            .zip(&added)
+                            .any(|(t, &a)| t.samples.len() + a > self.track_cap)
+                        {
+                            return self.stop("a track has too many samples");
+                        }
                         for (ti, start) in fragment.anchors {
                             let track = &mut m.tracks[ti];
                             if let Some(last) = track.samples.last_mut() {
@@ -225,17 +242,6 @@ impl Scan {
                                     last.duration.min(bound)
                                 };
                             }
-                        }
-                        let mut added = vec![0usize; m.tracks.len()];
-                        for (ti, _) in &fragment.samples {
-                            added[*ti] += 1;
-                        }
-                        if m.tracks
-                            .iter()
-                            .zip(&added)
-                            .any(|(t, &a)| t.samples.len() + a > crate::reader::MAX_SAMPLES)
-                        {
-                            return self.stop("a track has too many samples");
                         }
                         for (ti, s) in fragment.samples {
                             m.tracks[ti].samples.push(s);
@@ -330,7 +336,7 @@ fn parse_moov(body: &[u8]) -> Option<(Movie, Vec<Trex>)> {
         let stsd = child(stbl, b"stsd")?;
         let e = children(stsd.get(8..)?).into_iter().next()?;
         let entry = stsd[8 + e.start..8 + e.end].to_vec();
-        if timescale == 0 {
+        if timescale == 0 || movie.tracks.len() == MAX_TRACKS {
             return None;
         }
         movie.tracks.push(Track {
@@ -469,6 +475,9 @@ fn parse_moof(
                 let size = field(f & 0x200 != 0, def_size)?;
                 let mut sflags = field(f & 0x400 != 0, def_flags)?;
                 let cto = field(f & 0x800 != 0, 0)? as i32;
+                if size == 0 {
+                    return None;
+                }
                 if i == 0 && f & 0x400 == 0 {
                     sflags = first_flags.unwrap_or(sflags);
                 }

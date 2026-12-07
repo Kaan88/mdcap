@@ -48,7 +48,7 @@ fn a_fragmented_clip_reads_like_its_finished_version() {
         let part = dir.path().join("clip.mp4");
         std::fs::write(&part, &file).unwrap();
         let mut pf = File::open(&part).unwrap();
-        let frag = read_fragmented_index(&mut pf).unwrap();
+        let frag = read_fragmented_index(&mut pf).unwrap().movie;
 
         let r = progressive(w.movie()).unwrap();
         let done = dir.path().join("done.mp4");
@@ -83,9 +83,18 @@ fn a_torn_tail_is_ignored() {
     let fr = frames(Codec::H264, 150, 30, 60, false);
     let (file, _, _) = record(Codec::H264, &fr, true, Cutting::After(10_000_000));
     let whole = read_fragmented_index(&mut Cursor::new(&file)).unwrap();
+    assert_eq!((whole.problem, whole.lost_bytes()), (None, 0));
+    let whole = whole.movie;
     for cut_at in [file.len() - 1, file.len() - 500, file.len() * 2 / 3] {
         let torn = &file[..cut_at];
-        let m = read_fragmented_index(&mut Cursor::new(torn)).unwrap();
+        let f = read_fragmented_index(&mut Cursor::new(torn)).unwrap();
+        let sc = scan(torn);
+        assert_eq!(
+            (f.whole_end, f.fragments, f.problem, f.file_len),
+            (sc.whole_end, sc.fragments, sc.problem, cut_at as u64)
+        );
+        assert!(f.problem.is_some() && f.lost_bytes() > 0);
+        let m = f.movie;
         // Exactly what the in-memory scan keeps (small fixture), and a prefix of the whole.
         assert_eq!(Some(&m), scan(torn).movie.as_ref());
         let v = m.video().unwrap();
@@ -170,8 +179,10 @@ fn fragments_past_4_gib_keep_64_bit_offsets_and_the_media_is_never_read() {
         tail: file[moov.end..].to_vec(),
         pos: 0,
     };
-    let m = read_fragmented_index(&mut f).unwrap();
-    let small = read_fragmented_index(&mut Cursor::new(&file)).unwrap();
+    let m = read_fragmented_index(&mut f).unwrap().movie;
+    let small = read_fragmented_index(&mut Cursor::new(&file))
+        .unwrap()
+        .movie;
     same_index(&m, &small);
     for (t, u) in m.tracks.iter().zip(&small.tracks) {
         for (s, us) in t.samples.iter().zip(&u.samples) {
@@ -189,11 +200,61 @@ fn fragments_past_4_gib_keep_64_bit_offsets_and_the_media_is_never_read() {
     assert!(r.copies.iter().all(|c| c.offset > u32::MAX as u64));
 }
 
+/// Sets every track ID 2 in the file's tkhd, trex and tfhd boxes to `to`.
+fn renumber(file: &mut [u8], to: u32) {
+    let mut at = Vec::new();
+    for t in find(file, &["moov", "trak", "tkhd"]) {
+        at.push(t.body + 12);
+    }
+    for t in find(file, &["moov", "mvex", "trex"]) {
+        at.push(t.body + 4);
+    }
+    for t in find(file, &["moof", "traf", "tfhd"]) {
+        at.push(t.body + 4);
+    }
+    for a in at {
+        if rd32(file, a) == 2 {
+            file[a..a + 4].copy_from_slice(&to.to_be_bytes());
+        }
+    }
+}
+
+#[test]
+fn duplicate_track_ids_in_a_file_are_refused() {
+    let fr = frames(Codec::H264, 20, 10, 60, false);
+    let (good, _, _) = record(Codec::H264, &fr, true, Cutting::After(10_000_000));
+    let mut moved = good.clone();
+    renumber(&mut moved, 3);
+    let ok = read_fragmented_index(&mut Cursor::new(&moved)).unwrap();
+    assert_eq!(ok.movie.tracks[1].id, 3);
+    let mut dup = good.clone();
+    renumber(&mut dup, 1);
+    let e = read_fragmented_index(&mut Cursor::new(&dup)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert!(e.to_string().contains("share an ID"), "{e}");
+}
+
+#[test]
+fn damage_mid_file_is_reported_apart_from_a_torn_tail() {
+    let fr = frames(Codec::H264, 150, 30, 60, false);
+    let (mut file, _, _) = record(Codec::H264, &fr, true, Cutting::After(10_000_000));
+    let tfhd = find(&file, &["moof", "traf", "tfhd"])[2];
+    file[tfhd.body + 4..tfhd.body + 8].copy_from_slice(&99u32.to_be_bytes());
+    let f = read_fragmented_index(&mut Cursor::new(&file)).unwrap();
+    assert_eq!(f.problem, Some("a fragment header is damaged"));
+    assert!(f.fragments >= 1);
+    // Most of the file is lost, unlike a torn last box.
+    assert!(f.lost_bytes() > file.len() as u64 / 3, "{}", f.lost_bytes());
+    assert_eq!(f.whole_end + f.lost_bytes(), file.len() as u64);
+}
+
 #[test]
 fn duplicate_track_ids_are_refused() {
     let fr = frames(Codec::H264, 20, 10, 60, false);
     let (file, w, _) = record(Codec::H264, &fr, true, Cutting::After(10_000_000));
-    let mut m = read_fragmented_index(&mut Cursor::new(&file)).unwrap();
+    let mut m = read_fragmented_index(&mut Cursor::new(&file))
+        .unwrap()
+        .movie;
     assert_eq!(&m, w.movie());
     m.tracks[1].id = m.tracks[0].id;
     assert!(crate::reader::validate(&m).is_err());

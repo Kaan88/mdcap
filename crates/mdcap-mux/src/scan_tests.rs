@@ -316,3 +316,106 @@ fn default_sample_fields_and_an_implicit_data_offset_are_read_as_the_spec_says()
     );
     assert_eq!(movie::to_100ns(v.end(), 90_000), 1_500_000);
 }
+
+/// The writer's video-only header, then `n` hand-made fragments of `count` samples of `size`
+/// bytes each on track 1, from a default-filled `tfhd` and a field-less `trun`; each `mdat`
+/// holds `data` bytes.
+fn hand_fragments(n: usize, count: u32, size: u32, data: usize) -> Vec<u8> {
+    let fr = frames(Codec::H264, 1, 1, 60, false);
+    let (file, _, _) = record(Codec::H264, &fr, false, Cutting::Caller);
+    let (header, _) = ends(&file);
+    let mut f = file[..header].to_vec();
+    for k in 0..n {
+        let moof_at = f.len() as u64;
+        let mut o = Out::new();
+        let moof = o.open(b"moof");
+        let b = o.open_full(b"mfhd", 0, 0);
+        o.u32(k as u32 + 1);
+        o.close(b);
+        let traf = o.open(b"traf");
+        let b = o.open_full(b"tfhd", 0, 0x1 | 0x8 | 0x10 | 0x20);
+        o.u32(1);
+        let base_at = o.buf.len();
+        o.u64(0);
+        o.u32(1);
+        o.u32(size);
+        o.u32(0);
+        o.close(b);
+        let b = o.open_full(b"tfdt", 0, 0);
+        o.u32((k as u64 * count as u64 + 1) as u32);
+        o.close(b);
+        let b = o.open_full(b"trun", 0, 0);
+        o.u32(count);
+        o.close(b);
+        o.close(traf);
+        o.close(moof);
+        let data_at = moof_at + o.buf.len() as u64 + 8;
+        o.buf[base_at..base_at + 8].copy_from_slice(&data_at.to_be_bytes());
+        o.u32(8 + data as u32);
+        o.bytes(b"mdat");
+        o.bytes(&vec![7; data]);
+        f.extend_from_slice(&o.buf);
+    }
+    f
+}
+
+#[test]
+fn a_fieldless_trun_claiming_4g_samples_is_refused_without_allocating() {
+    let s = scan(&hand_fragments(1, u32::MAX, 4, 16));
+    assert_eq!(
+        (s.problem, s.fragments),
+        (Some("a fragment header is damaged"), 0)
+    );
+    let ok = scan(&hand_fragments(1, 4, 4, 16));
+    assert_eq!((ok.problem, ok.fragments), (None, 1));
+    let s = scan(&hand_fragments(1, MAX_FRAGMENT_SAMPLES as u32 + 1, 1, 0));
+    assert_eq!(s.problem, Some("a fragment header is damaged"));
+}
+
+#[test]
+fn zero_size_samples_are_refused() {
+    let s = scan(&hand_fragments(1, 3, 0, 0));
+    assert_eq!(
+        (s.problem, s.fragments),
+        (Some("a fragment header is damaged"), 0)
+    );
+}
+
+#[test]
+fn a_track_past_its_sample_cap_stops_the_walk_at_the_last_fragment_that_fits() {
+    let f = hand_fragments(3, 4, 1, 4);
+    let mut s = Scan::new(f.len() as u64);
+    s.track_cap = 9;
+    while let Need::Read { offset, len } = s.need() {
+        let a = offset as usize;
+        s.supply(&f[a..(a + len as usize).min(f.len())]);
+    }
+    let r = s.into_result();
+    assert_eq!(r.problem, Some("a track has too many samples"));
+    assert_eq!(r.fragments, 2);
+    assert_eq!(r.movie.unwrap().tracks[0].samples.len(), 8);
+}
+
+#[test]
+fn a_header_with_more_than_eight_tracks_is_refused() {
+    let fr = frames(Codec::H264, 1, 1, 60, false);
+    let (file, _, _) = record(Codec::H264, &fr, false, Cutting::Caller);
+    let moov = find(&file, &["moov"])[0];
+    let trak = find(&file, &["moov", "trak"])[0];
+    let one = &file[trak.start..trak.end];
+    let build = |n: usize| {
+        let mut body = file[moov.body..moov.end].to_vec();
+        for _ in 1..n {
+            body.extend_from_slice(one);
+        }
+        let mut f = file[..moov.start].to_vec();
+        f.extend(((body.len() + 8) as u32).to_be_bytes());
+        f.extend(b"moov");
+        f.extend(body);
+        f
+    };
+    assert!(scan(&build(8)).movie.is_some());
+    let s = scan(&build(9));
+    assert!(s.movie.is_none());
+    assert_eq!(s.problem, Some("the header has no usable track"));
+}

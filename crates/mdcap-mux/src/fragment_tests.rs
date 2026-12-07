@@ -1591,3 +1591,49 @@ fn ffprobe_reads_the_written_files() {
         }
     }
 }
+
+#[test]
+fn held_samples_stay_far_below_the_scan_fragment_cap() {
+    let fr = frames(Codec::H264, 2, 2, 60, false);
+    let mut w = FragmentWriter::new(
+        VideoFormat {
+            codec: Codec::H264,
+            colour: Default::default(),
+        },
+        Some(&ASC[..]),
+        Cutting::Caller,
+    )
+    .unwrap();
+    let push = |w: &mut FragmentWriter, i: i64, key: bool| {
+        let data = if key { &fr[0].data } else { &fr[1].data };
+        w.push_video(VideoSample {
+            data,
+            time: i * 1000,
+            decode_time: None,
+            key,
+            cut_here: false,
+        })
+    };
+    let mut file = push(&mut w, 0, true).unwrap();
+    let mut i = 1;
+    while w.video.len() < MAX_HELD_SAMPLES {
+        file.extend(push(&mut w, i, false).unwrap());
+        i += 1;
+    }
+    assert!(push(&mut w, i, false).is_err());
+    assert_eq!(
+        w.push_audio(&[1, 2, 3], i * 1000),
+        AudioOutcome::Dropped(AudioDrop::TooManyHeld)
+    );
+    // The next key cuts even though the caller never asked to.
+    i += 1;
+    file.extend(push(&mut w, i, true).unwrap());
+    assert_eq!(w.video.len(), 1);
+    file.extend(w.finish(None));
+    let s = crate::scan::scan(&file);
+    assert_eq!((s.problem, s.fragments), (None, 2));
+    assert_eq!(
+        s.movie.unwrap().video().unwrap().samples.len(),
+        MAX_HELD_SAMPLES + 1
+    );
+}
