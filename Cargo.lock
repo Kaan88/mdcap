@@ -1220,6 +1220,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdcap-audio"
+version = "0.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "mdcap-capture"
 version = "0.0.0"
 dependencies = [
