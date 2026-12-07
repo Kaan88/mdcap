@@ -25,7 +25,9 @@ mod loopback;
 mod ring;
 mod segment;
 
-pub use aac::{AAC_BLOCK, AacEncoder, AacPacket, PRIMING_SAMPLES, PauseBlock, RATE};
+pub use aac::{
+    AAC_BLOCK, AacEncoder, AacPacket, PRE_ROLL_SAMPLES, PRIMING_SAMPLES, PauseBlock, RATE,
+};
 pub use convert::{MixFormat, to_stereo_f32};
 pub use level::Level;
 pub use loopback::{Loopback, Source, clients_created};
