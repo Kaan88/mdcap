@@ -445,7 +445,7 @@ impl Line {
         // The level trails the reason so that older readers, which ignore fields after the
         // known ones, still read the line. It is omitted when absent.
         if let Some(level) = status.sound_level {
-            self.field(level);
+            self.field(level.min(100));
         }
         Ok(())
     }
@@ -703,7 +703,11 @@ impl<'line> Fields<'_, 'line> {
                 }
             },
             // Absent, `-` or unreadable levels (from other versions) read as no level.
-            sound_level: self.0.first().and_then(|field| field.parse().ok()),
+            sound_level: self
+                .0
+                .first()
+                .and_then(|field| field.parse::<u8>().ok())
+                .map(|level| level.min(100)),
         })
     }
 }

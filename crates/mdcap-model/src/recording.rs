@@ -204,6 +204,10 @@ pub enum Reason {
 
 impl Reason {
     /// A typed notice from the worker rather than a diagnostic or an unreadable newer reason.
+    pub fn is_stop_notice(&self) -> bool {
+        matches!(self, Self::DiskLow { .. } | Self::TargetClosed)
+    }
+
     pub fn is_notice(&self) -> bool {
         matches!(
             self,
@@ -326,11 +330,13 @@ pub enum WorkerEvent {
     DiskLow {
         free_bytes: u64,
     },
-    /// The recorded window closed. Stops the recording and keeps the prefix.
+    /// The recorded window closed. Stops the recording and keeps the prefix. The worker sends
+    /// the `Target*` events only for window targets.
     TargetClosed,
     /// The recorded window was minimized. Pauses until the user resumes explicitly.
     TargetMinimized,
-    /// Recent sound level in percent. Values above 100 are clamped.
+    /// Recent sound level in percent. Values above 100 are clamped. The worker rate-limits to a
+    /// few updates per second and the owner coalesces pushes to clients.
     SoundLevel(u8),
 }
 
@@ -487,6 +493,12 @@ impl Recorder {
     }
 
     fn sequence_after(&mut self, previous: Status) {
+        if !matches!(
+            self.status.phase,
+            Phase::Starting | Phase::Running | Phase::Paused
+        ) {
+            self.status.sound_level = None;
+        }
         if self.status != previous {
             self.status.sequence += 1;
         }
@@ -653,14 +665,15 @@ impl Recorder {
                 self.status.phase = Phase::Paused;
                 Some(Effect::CloseAdmission)
             }
-            (Phase::Paused, Running) => {
-                if self.status.reason == Some(Reason::TargetMinimized) {
-                    self.status.reason = None;
-                }
-                Some(self.open_admission())
-            }
+            (Phase::Paused, Running) => Some(self.open_admission()),
             _ => return Err(ControlError::IllegalTransition),
         };
+        // An explicit request that leaves the auto-pause retires its notice.
+        if matches!(desired, Running | Stopped)
+            && self.status.reason == Some(Reason::TargetMinimized)
+        {
+            self.status.reason = None;
+        }
         self.status.desired = Some(desired);
         Ok(effect)
     }
@@ -784,24 +797,35 @@ impl Recorder {
             TargetClosed if is_active(phase) => Ok(Some(self.stop_with(Reason::TargetClosed))),
             TargetMinimized if matches!(phase, Phase::Starting | Phase::Running) => {
                 self.status.desired = Some(DesiredState::Paused);
-                self.status.reason.get_or_insert(Reason::TargetMinimized);
+                // Replaces a diagnostic warning, but never a stop notice.
+                if !self
+                    .status
+                    .reason
+                    .as_ref()
+                    .is_some_and(Reason::is_stop_notice)
+                {
+                    self.status.reason = Some(Reason::TargetMinimized);
+                }
                 if phase == Phase::Running {
                     self.status.phase = Phase::Paused;
                     return Ok(Some(Effect::CloseAdmission));
                 }
                 Ok(None)
             }
-            SoundLevel(level) if matches!(phase, Phase::Running | Phase::Paused) => {
+            SoundLevel(level)
+                if matches!(phase, Phase::Starting | Phase::Running | Phase::Paused)
+                    && self
+                        .options
+                        .is_some_and(|options| options.sound != Sound::Off) =>
+            {
                 self.status.sound_level = Some(level.min(100));
                 Ok(None)
             }
             DiskLow { .. } | TargetClosed | TargetMinimized | SoundLevel(_)
-                if matches!(
-                    phase,
-                    Phase::Paused | Phase::Stopping | Phase::Finalizing | Phase::Finished
-                ) =>
+                if self.options.is_some() =>
             {
-                // Late events racing a stop or an earlier pause change nothing.
+                // Late events racing a stop, a discard, a failure or an earlier pause, and levels
+                // for a recording without sound, change nothing.
                 Ok(None)
             }
             Warning(reason)
@@ -815,7 +839,13 @@ impl Recorder {
                 ) =>
             {
                 // A warning update never erases a typed notice the user has yet to see.
-                if reason.is_some() || !self.status.reason.as_ref().is_some_and(Reason::is_notice) {
+                let current = self.status.reason.as_ref();
+                let keep = if reason.is_some() {
+                    current.is_some_and(Reason::is_stop_notice)
+                } else {
+                    current.is_some_and(Reason::is_notice)
+                };
+                if !keep {
                     self.status.reason = reason;
                 }
                 Ok(None)
