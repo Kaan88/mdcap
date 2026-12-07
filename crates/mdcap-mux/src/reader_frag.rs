@@ -1,0 +1,77 @@
+//! Reading a fragmented clip back into a [`Movie`], for trim and export.
+//!
+//! When space runs low the recorder publishes `clip.mp4` by renaming the fragmented file
+//! instead of finishing it, and a recovered part stays fragmented too. This drives
+//! [`crate::scan::Scan`] over the file by ranges (box headers, the `moov` and each `moof`; the
+//! media data is never read), so memory is bounded by the sample records, not the file.
+//!
+//! The scan checks each fragment's samples against that fragment's own `mdat` when it commits
+//! the fragment, so containment costs one pass over the samples. A torn tail (a cut box, a
+//! fragment without its whole `mdat`, damage) is ignored: the movie holds the whole fragments
+//! before it, exactly what recovery would keep. The movie then passes the same checks as a
+//! finished file's index ([`crate::reader`]) and feeds [`crate::cut::cut`] and
+//! [`crate::movie::progressive`] the same way.
+//!
+//! Deliberately not here: truncating the torn tail (that is recovery), and a header that is
+//! missing or cut short (refused).
+
+use std::io::{self, Read, Seek, SeekFrom};
+
+use crate::Error;
+use crate::movie::Movie;
+use crate::reader::{drive, validate};
+use crate::scan::{Scan, Scanned};
+
+/// A fragmented clip's index and what the scan left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fragmented {
+    /// The tracks and the samples of every whole fragment.
+    pub movie: Movie,
+    /// Where the last whole fragment ends.
+    pub whole_end: u64,
+    /// The file's length; `file_len - whole_end` bytes were left out.
+    pub file_len: u64,
+    /// How many whole fragments the movie holds.
+    pub fragments: usize,
+    /// Why the scan stopped before the end of the file, or `None` when it read it all.
+    pub problem: Option<&'static str>,
+}
+
+impl Fragmented {
+    /// How many bytes at the end of the file the movie does not cover. Trim and export can
+    /// tell a torn last fragment (small) from damage that cut the clip short mid-file (large,
+    /// compared with the fragments' size).
+    pub fn lost_bytes(&self) -> u64 {
+        self.file_len - self.whole_end
+    }
+}
+
+/// The movie of a finished scan over a file of `file_len` bytes, checked like a finished
+/// file's index.
+pub fn movie_of(scanned: Scanned, file_len: u64) -> Result<Fragmented, Error> {
+    let movie = scanned
+        .movie
+        .ok_or(Error::Malformed("no usable header in the fragmented file"))?;
+    validate(&movie)?;
+    Ok(Fragmented {
+        movie,
+        whole_end: scanned.whole_end,
+        file_len,
+        fragments: scanned.fragments,
+        problem: scanned.problem,
+    })
+}
+
+/// Reads the index of a fragmented clip through `file`; see the module doc. Read samples with
+/// [`crate::reader::read_sample`]. A malformed file gives an [`io::ErrorKind::InvalidData`]
+/// error carrying the [`Error`].
+pub fn read_fragmented_index<R: Read + Seek>(file: &mut R) -> io::Result<Fragmented> {
+    let len = file.seek(SeekFrom::End(0))?;
+    let mut s = Scan::new(len);
+    drive(file, &mut s)?;
+    movie_of(s.into_result(), len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+#[path = "reader_frag_tests.rs"]
+mod tests;

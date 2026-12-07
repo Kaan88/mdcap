@@ -1199,3 +1199,282 @@ fn verified_picker_loss_exits_only_a_failed_unaccepted_attempt() {
         assert_eq!(take.status().reason, Some(reason()));
     }
 }
+
+#[test]
+fn default_options_are_h264_and_v1_rejects_unsupported_choices() {
+    assert_eq!(Options::default().codec, Codec::H264);
+    assert!(Options::default().supported_by_v1());
+    let process = ProcessIdentity {
+        pid: 9,
+        created_at: 1,
+    };
+    let rejected = [
+        Options {
+            codec: Codec::Av1,
+            ..Options::default()
+        },
+        Options {
+            codec: Codec::Hevc,
+            ..Options::default()
+        },
+        Options {
+            keep_hdr: true,
+            ..Options::default()
+        },
+        Options {
+            sound: Sound::Application(process),
+            ..Options::default()
+        },
+        Options {
+            constant_frame_rate: true,
+            ..Options::default()
+        },
+    ];
+    for options in rejected {
+        let mut take = Fixture::new();
+        take.arm();
+        let before = take.status().phase;
+        assert_eq!(
+            take.send(Command::Accept {
+                selection: INITIAL,
+                options
+            }),
+            Err(ControlError::InvalidOptions),
+            "{options:?}"
+        );
+        assert_eq!(take.status().phase, before);
+        assert_eq!(take.status().capture_id, None);
+    }
+    let mut take = Fixture::new();
+    take.arm();
+    let system = Options {
+        sound: Sound::System,
+        frame_rate: FrameRate::Fps30,
+        ..Options::default()
+    };
+    assert!(
+        take.send(Command::Accept {
+            selection: INITIAL,
+            options: system
+        })
+        .is_ok()
+    );
+}
+
+#[test]
+fn disk_low_and_target_closed_stop_and_finish_keeping_the_file() {
+    let cases = [
+        (
+            WorkerEvent::DiskLow {
+                free_bytes: 1 << 30,
+            },
+            Reason::DiskLow {
+                free_bytes: 1 << 30,
+            },
+        ),
+        (WorkerEvent::TargetClosed, Reason::TargetClosed),
+    ];
+    for (event, reason) in cases {
+        for pause_first in [false, true] {
+            let mut take = Fixture::new();
+            take.running();
+            if pause_first {
+                take.send(desire(DesiredState::Paused)).unwrap();
+            }
+            assert_eq!(take.worker(event.clone()), Ok(Some(Effect::Stop)));
+            assert_eq!(take.status().phase, Phase::Stopping);
+            assert_eq!(take.status().desired, Some(DesiredState::Stopped));
+            assert_eq!(take.status().reason, Some(reason.clone()));
+            // A repeat while stopping changes nothing.
+            let before = take.status().clone();
+            assert_eq!(take.worker(event.clone()), Ok(None));
+            assert_eq!(take.status(), &before);
+            assert_eq!(
+                take.worker(WorkerEvent::Drained),
+                Ok(Some(Effect::Finalize))
+            );
+            assert_eq!(take.worker(WorkerEvent::Published), Ok(None));
+            assert_eq!(take.status().phase, Phase::Finished);
+            assert_eq!(take.status().reason, Some(reason.clone()));
+            assert_eq!(take.status().discard_confirmation, None);
+        }
+    }
+}
+
+#[test]
+fn worker_requests_are_refused_when_no_recording_is_active() {
+    for event in [
+        WorkerEvent::DiskLow { free_bytes: 5 },
+        WorkerEvent::TargetClosed,
+        WorkerEvent::TargetMinimized,
+        WorkerEvent::SoundLevel(5),
+    ] {
+        let mut take = Fixture::new();
+        take.arm();
+        assert_eq!(
+            take.worker(event.clone()),
+            Err(ControlError::IllegalTransition)
+        );
+        assert_eq!(take.status().reason, None);
+    }
+}
+
+#[test]
+fn minimizing_the_target_pauses_until_an_explicit_resume() {
+    let mut take = Fixture::new();
+    take.running();
+    assert_eq!(
+        take.worker(WorkerEvent::TargetMinimized),
+        Ok(Some(Effect::CloseAdmission))
+    );
+    assert_eq!(take.status().phase, Phase::Paused);
+    assert_eq!(take.status().desired, Some(DesiredState::Paused));
+    assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
+    // A repeat is a no-op, and a warning clear does not erase the notice.
+    assert_eq!(take.worker(WorkerEvent::TargetMinimized), Ok(None));
+    assert_eq!(take.worker(WorkerEvent::Warning(None)), Ok(None));
+    assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
+    assert_eq!(
+        take.send(desire(DesiredState::Running)),
+        Ok(Some(Effect::ResumeAdmission))
+    );
+    assert_eq!(take.status().phase, Phase::Running);
+    assert_eq!(take.status().reason, None);
+    // The user can still stop from the auto-paused state.
+    take.worker(WorkerEvent::TargetMinimized).unwrap();
+    assert_eq!(
+        take.send(desire(DesiredState::Stopped)),
+        Ok(Some(Effect::Stop))
+    );
+}
+
+#[test]
+fn minimizing_during_startup_starts_the_recording_paused() {
+    let mut take = Fixture::new();
+    take.arm();
+    take.worker(WorkerEvent::TargetReady).unwrap();
+    take.accept();
+    take.worker(WorkerEvent::Reserved(ID)).unwrap();
+    assert_eq!(take.worker(WorkerEvent::TargetMinimized), Ok(None));
+    assert_eq!(take.worker(WorkerEvent::StartReady), Ok(None));
+    assert_eq!(take.status().phase, Phase::Paused);
+    assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
+}
+
+fn sound_options() -> Options {
+    Options {
+        sound: Sound::System,
+        ..Options::default()
+    }
+}
+
+fn running_with_sound() -> Fixture {
+    let mut take = Fixture::new();
+    take.arm();
+    take.worker(WorkerEvent::TargetReady).unwrap();
+    take.send(Command::Accept {
+        selection: INITIAL,
+        options: sound_options(),
+    })
+    .unwrap();
+    take.worker(WorkerEvent::Reserved(ID)).unwrap();
+    take
+}
+
+#[test]
+fn sound_level_is_clamped_scoped_to_sound_and_cleared_on_stop() {
+    let mut take = running_with_sound();
+    // Accepted while starting.
+    assert_eq!(take.worker(WorkerEvent::SoundLevel(10)), Ok(None));
+    assert_eq!(take.status().sound_level, Some(10));
+    take.worker(WorkerEvent::StartReady).unwrap();
+    let sequence = take.status().sequence;
+    take.worker(WorkerEvent::SoundLevel(40)).unwrap();
+    assert_eq!(take.status().sound_level, Some(40));
+    assert_eq!(take.status().sequence, sequence + 1);
+    take.worker(WorkerEvent::SoundLevel(250)).unwrap();
+    assert_eq!(take.status().sound_level, Some(100));
+    take.send(desire(DesiredState::Stopped)).unwrap();
+    assert_eq!(take.status().sound_level, None);
+    assert_eq!(take.worker(WorkerEvent::SoundLevel(5)), Ok(None));
+    assert_eq!(take.status().sound_level, None);
+
+    // No level when sound is off.
+    let mut silent = Fixture::new();
+    silent.running();
+    assert_eq!(silent.worker(WorkerEvent::SoundLevel(40)), Ok(None));
+    assert_eq!(silent.status().sound_level, None);
+}
+
+#[test]
+fn stop_notices_are_sticky_and_start_phase_events_stop_the_take() {
+    for event in [
+        WorkerEvent::DiskLow { free_bytes: 7 },
+        WorkerEvent::TargetClosed,
+    ] {
+        let mut take = Fixture::new();
+        take.arm();
+        take.worker(WorkerEvent::TargetReady).unwrap();
+        take.accept();
+        assert_eq!(take.worker(event.clone()), Ok(Some(Effect::Stop)));
+        assert_eq!(take.status().phase, Phase::Stopping);
+        let notice = take.status().reason.clone();
+        assert!(notice.as_ref().is_some_and(Reason::is_stop_notice));
+        assert_eq!(take.worker(WorkerEvent::Warning(Some(reason()))), Ok(None));
+        assert_eq!(take.status().reason, notice);
+        // Only a failure replaces it.
+        take.worker(WorkerEvent::Failed(reason())).unwrap();
+        assert_eq!(take.status().reason, Some(reason()));
+    }
+}
+
+#[test]
+fn late_target_events_are_ignored_after_discard_or_failure() {
+    let mut take = Fixture::new();
+    take.running();
+    take.worker(WorkerEvent::Failed(reason())).unwrap();
+    for event in [
+        WorkerEvent::DiskLow { free_bytes: 1 },
+        WorkerEvent::TargetClosed,
+        WorkerEvent::TargetMinimized,
+        WorkerEvent::SoundLevel(3),
+    ] {
+        let before = take.status().clone();
+        assert_eq!(take.worker(event), Ok(None));
+        assert_eq!(take.status(), &before);
+    }
+}
+
+#[test]
+fn minimize_notice_is_retired_by_any_explicit_leave_and_replaces_warnings() {
+    // Resume while still starting.
+    let mut take = Fixture::new();
+    take.arm();
+    take.worker(WorkerEvent::TargetReady).unwrap();
+    take.accept();
+    take.worker(WorkerEvent::Reserved(ID)).unwrap();
+    take.worker(WorkerEvent::Warning(Some(reason()))).unwrap();
+    take.worker(WorkerEvent::TargetMinimized).unwrap();
+    assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
+    assert_eq!(take.send(desire(DesiredState::Running)), Ok(None));
+    assert_eq!(take.status().reason, None);
+    assert_eq!(
+        take.worker(WorkerEvent::StartReady),
+        Ok(Some(Effect::StartAdmission))
+    );
+
+    // Stop from the auto-pause.
+    let mut take = Fixture::new();
+    take.running();
+    take.worker(WorkerEvent::TargetMinimized).unwrap();
+    take.send(desire(DesiredState::Stopped)).unwrap();
+    assert_eq!(take.status().reason, None);
+
+    // A user pause followed by a minimize still gets the notice and pauses once.
+    let mut take = Fixture::new();
+    take.running();
+    take.send(desire(DesiredState::Paused)).unwrap();
+    assert_eq!(take.worker(WorkerEvent::TargetMinimized), Ok(None));
+    assert_eq!(take.status().phase, Phase::Paused);
+    assert_eq!(take.status().reason, None);
+}
