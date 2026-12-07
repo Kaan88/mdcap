@@ -7,20 +7,25 @@
 //! holds more than its byte or age limit, the answer is no and the drop is counted, so the
 //! backlog stops growing without losing a fragment.
 //!
-//! Every successful write sends a [`RecEvent::Flushed`] ack: the append and its timing
-//! boundaries are synced. The status keeps the end time of the last acked piece. After each
-//! ack the worker checks free space and sends a one-time [`RecEvent::LowDisk`] at
-//! [`LOW_DISK_BYTES`]. Mapping it to a typed stop reason is a later step (R14c). If a write
-//! fails, the worker stops writing and sends [`RecEvent::WriteFailed`]; the file holds
-//! everything up to the last ack and recovery reads it.
+//! Every successful write of a batch with bytes sends a [`RecEvent::Flushed`] ack: the append
+//! and its timing boundaries are synced. Zero-byte batches are written in order and counted
+//! in the status but send no event. The status keeps the end time of the last acked piece
+//! that wrote bytes. After such an ack (at most once a second) the worker checks free space
+//! and sends a one-time [`RecEvent::LowDisk`] at [`LOW_DISK_BYTES`], or when free space
+//! cannot be read several times in a row. If the oldest unacked batch grows older than
+//! several times the age limit, the producer-side check sends a one-time
+//! [`RecEvent::Stalled`]. Mapping these to typed stop reasons is a later step (R14c). If a
+//! write fails or the worker panics, it stops writing and sends [`RecEvent::WriteFailed`];
+//! the file holds everything up to the last ack and recovery reads it.
 
 use std::{
     collections::VecDeque,
     fmt, io,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -28,8 +33,21 @@ use std::{
 
 use mdcap_mux::sink::{FragmentBatch, FragmentFile, WriteReport};
 
-/// Free space at which the low-disk event fires and below which a recording may not start.
+/// Free space below which the low-disk event fires.
 pub const LOW_DISK_BYTES: u64 = 1 << 30;
+
+/// Free space a recording needs to start: more than the stop level, so a fresh recording is
+/// not stopped at once.
+pub const START_FREE_BYTES: u64 = LOW_DISK_BYTES + (LOW_DISK_BYTES >> 1);
+
+/// Consecutive failed free-space reads after which the disk is treated as low.
+const FREE_READ_FAILURES: u32 = 3;
+/// Free space is read at most this often.
+const FREE_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// The oldest unacked batch is stalled at this many times the age limit.
+const STALL_FACTOR: u32 = 4;
+/// How long dropping the handle waits for the queue to drain.
+const DROP_WAIT: Duration = Duration::from_secs(1);
 
 /// Where free space comes from; tests substitute their own.
 pub trait FreeSpace: Send + Sync {
@@ -83,14 +101,14 @@ impl fmt::Display for LowDisk {
 
 impl std::error::Error for LowDisk {}
 
-/// The check before Accept: the volume of `dir` must have at least [`LOW_DISK_BYTES`] free.
+/// The check before Accept: the volume of `dir` must have at least [`START_FREE_BYTES`] free.
 /// Returns the free bytes.
 pub fn ensure_free_space(dir: &Path, space: &dyn FreeSpace) -> Result<u64, LowDisk> {
     match space.free_bytes(dir) {
-        Ok(free) if free >= LOW_DISK_BYTES => Ok(free),
+        Ok(free) if free >= START_FREE_BYTES => Ok(free),
         Ok(free) => Err(LowDisk::Below {
             free,
-            needed: LOW_DISK_BYTES,
+            needed: START_FREE_BYTES,
         }),
         Err(e) => Err(LowDisk::Unknown(e)),
     }
@@ -121,6 +139,8 @@ pub struct Ack {
     pub seq: u64,
     /// Bytes appended by this piece.
     pub bytes: usize,
+    /// Whether this piece wrote bytes, and so moved the durable end to `end_time`.
+    pub durable: bool,
     /// Media end time (100 ns) the producer gave for this piece.
     pub end_time: i64,
     /// Duration edit failures; harmless, the scanner derives the duration.
@@ -132,9 +152,14 @@ pub struct Ack {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecEvent {
     Flushed(Ack),
-    /// Free space fell below [`LOW_DISK_BYTES`]. Sent once.
+    /// Free space fell below [`LOW_DISK_BYTES`], or could not be read repeatedly (then `free`
+    /// is 0). Sent once.
     LowDisk {
         free: u64,
+    },
+    /// The oldest unacked batch is far past the age limit: the disk is stuck. Sent once.
+    Stalled {
+        age: Duration,
     },
     /// A write failed. Nothing more is written. `durable_end` is the last acked end time.
     WriteFailed {
@@ -146,15 +171,21 @@ pub enum RecEvent {
 /// A snapshot of the worker.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecFileStatus {
-    /// End time of the last acked piece (100 ns); 0 before the first.
+    /// End time of the last acked piece that wrote bytes (100 ns); 0 before the first.
     pub durable_end: i64,
     pub acked: u64,
     pub durable_bytes: u64,
+    /// Frames refused because the queue was too full or too old.
     pub dropped_frames: u64,
+    /// Frames refused because the worker had failed.
+    pub refused_after_failure: u64,
     pub failed_patches: u64,
+    /// Run-time free-space reads that failed.
+    pub free_read_errors: u64,
     pub pending_bytes: usize,
     pub pending_batches: usize,
     pub low_disk: bool,
+    pub stalled: bool,
     pub failed: Option<String>,
 }
 
@@ -189,7 +220,26 @@ pub struct RecFileWorker {
     shared: Arc<Mutex<Shared>>,
     limits: QueueLimits,
     next_seq: u64,
+    events: Sender<RecEvent>,
     thread: Option<JoinHandle<()>>,
+    done: Receiver<()>,
+}
+
+/// What [`RecFileWorker::close`] found.
+#[derive(Clone, Debug)]
+pub struct CloseReport {
+    pub status: RecFileStatus,
+    /// False when the worker did not drain before the deadline and was left running.
+    pub finished: bool,
+}
+
+/// Tells the handle the worker is gone, however it ended.
+struct DoneGuard(Sender<()>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -204,9 +254,19 @@ impl RecFileWorker {
         limits: QueueLimits,
         space: Arc<dyn FreeSpace>,
     ) -> io::Result<(Self, Receiver<RecEvent>)> {
+        let dir = part
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "part path has no folder"))?
+            .to_path_buf();
         let sink = FragmentFile::create(part)?;
-        let dir = part.parent().map(Path::to_path_buf).unwrap_or_default();
-        Ok(Self::start_with(Box::new(sink), dir, limits, space))
+        Ok(Self::start_with(
+            Box::new(sink),
+            dir,
+            limits,
+            space,
+            FREE_CHECK_EVERY,
+        ))
     }
 
     fn start_with(
@@ -214,42 +274,70 @@ impl RecFileWorker {
         dir: PathBuf,
         limits: QueueLimits,
         space: Arc<dyn FreeSpace>,
+        check_every: Duration,
     ) -> (Self, Receiver<RecEvent>) {
         let (tx, rx) = mpsc::channel::<Job>();
         let (events, event_rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let worker_shared = Arc::clone(&shared);
-        let thread = thread::spawn(move || run(sink, rx, events, worker_shared, dir, space));
+        let worker_events = events.clone();
+        let thread = thread::spawn(move || {
+            run(
+                sink,
+                rx,
+                worker_events,
+                worker_shared,
+                dir,
+                space,
+                check_every,
+                DoneGuard(done_tx),
+            )
+        });
         (
             Self {
                 tx: Some(tx),
                 shared,
                 limits,
                 next_seq: 0,
+                events,
                 thread: Some(thread),
+                done,
             },
             event_rx,
         )
     }
 
-    /// Whether the producer may feed one more frame to the muxer. A no is counted as a
-    /// dropped frame. Call it per frame; never call it for a fragment.
+    /// Whether the producer may feed one more frame to the muxer. A no is counted: as a
+    /// dropped frame when the queue is too full or old, as a refused frame after a failure.
+    /// Also raises the one-time [`RecEvent::Stalled`]. Call it per frame; never call it for
+    /// a fragment.
     pub fn admit_frame(&self) -> bool {
         let mut s = lock(&self.shared);
-        let over = s.status.failed.is_some()
-            || s.status.pending_bytes >= self.limits.max_bytes
-            || s.pending
-                .front()
-                .is_some_and(|at| at.elapsed() >= self.limits.max_age);
+        if s.status.failed.is_some() {
+            s.status.refused_after_failure += 1;
+            return false;
+        }
+        let age = s.pending.front().map(|at| at.elapsed());
+        if let Some(age) = age
+            && !s.status.stalled
+            && age >= self.limits.max_age.saturating_mul(STALL_FACTOR)
+        {
+            s.status.stalled = true;
+            let _ = self.events.send(RecEvent::Stalled { age });
+        }
+        let over = s.status.pending_bytes >= self.limits.max_bytes
+            || age.is_some_and(|a| a >= self.limits.max_age);
         if over {
             s.status.dropped_frames += 1;
         }
         !over
     }
 
-    /// Queues one batch in order. `end_time` is the media end time (100 ns) the file will
-    /// cover once this batch is written. Never drops. Fails only after the worker has
-    /// stopped on a write error; the batch is then lost but the file is intact to the last ack.
+    /// Queues one batch in order. `end_time` is the media end time (100 ns) the bytes of this
+    /// batch cover; it moves the durable end only if the batch has bytes. Never drops. Fails
+    /// when the worker is no longer running (a write error, a panic or a closed handle); the
+    /// batch is then lost but the file is intact to the last ack.
     pub fn submit(&mut self, batch: FragmentBatch, end_time: i64) -> io::Result<()> {
         let bytes = batch.byte_len();
         {
@@ -268,47 +356,103 @@ impl RecFileWorker {
             end_time,
         };
         self.next_seq += 1;
-        self.tx
-            .as_ref()
-            .ok_or_else(|| io::Error::other("closed"))?
-            .send(job)
-            .map_err(|_| io::Error::other("file worker stopped"))
+        let sent = match self.tx.as_ref() {
+            Some(tx) => tx
+                .send(job)
+                .map_err(|_| io::Error::other("file worker stopped")),
+            None => Err(io::Error::other("closed")),
+        };
+        if sent.is_err() {
+            // Nothing will ever ack this batch: take it back out of the counters.
+            let mut s = lock(&self.shared);
+            s.pending.pop_back();
+            s.status.pending_bytes = s.status.pending_bytes.saturating_sub(bytes);
+            s.status.pending_batches = s.status.pending_batches.saturating_sub(1);
+        }
+        sent
     }
 
     pub fn status(&self) -> RecFileStatus {
         lock(&self.shared).status.clone()
     }
 
-    /// Waits for every queued batch to be written, then returns the final status.
-    pub fn close(mut self) -> RecFileStatus {
-        self.finish();
-        self.status()
+    /// Waits up to `deadline` for every queued batch to be written. If the worker is still
+    /// busy then (a stuck disk), it is left running and the report says so.
+    pub fn close(mut self, deadline: Duration) -> CloseReport {
+        let finished = self.finish(deadline);
+        CloseReport {
+            status: self.status(),
+            finished,
+        }
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, deadline: Duration) -> bool {
         self.tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(thread) = self.thread.take() else {
+            return true;
+        };
+        match self.done.recv_timeout(deadline) {
+            Err(RecvTimeoutError::Timeout) => false, // detach: the handle is dropped
+            _ => {
+                let _ = thread.join();
+                true
+            }
         }
     }
 }
 
 impl Drop for RecFileWorker {
     fn drop(&mut self) {
-        self.finish();
+        self.finish(DROP_WAIT);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
-    mut sink: Box<dyn BatchSink>,
+    sink: Box<dyn BatchSink>,
     rx: Receiver<Job>,
     events: Sender<RecEvent>,
     shared: Arc<Mutex<Shared>>,
     dir: PathBuf,
     space: Arc<dyn FreeSpace>,
+    check_every: Duration,
+    _done: DoneGuard,
+) {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        work(sink, &rx, &events, &shared, &dir, &*space, check_every)
+    }));
+    if let Err(panic) = result {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let error = format!("file worker panicked: {what}");
+        let durable_end = {
+            let mut s = lock(&shared);
+            s.status.failed = Some(error.clone());
+            s.pending.clear();
+            s.status.pending_bytes = 0;
+            s.status.pending_batches = 0;
+            s.status.durable_end
+        };
+        let _ = events.send(RecEvent::WriteFailed { error, durable_end });
+    }
+}
+
+fn work(
+    mut sink: Box<dyn BatchSink>,
+    rx: &Receiver<Job>,
+    events: &Sender<RecEvent>,
+    shared: &Mutex<Shared>,
+    dir: &Path,
+    space: &dyn FreeSpace,
+    check_every: Duration,
 ) {
     let mut low_sent = false;
     let mut dead = false;
+    let mut last_check: Option<Instant> = None;
+    let mut read_failures = 0u32;
     for job in rx {
         let settle = |s: &mut Shared| {
             s.pending.pop_front();
@@ -316,40 +460,59 @@ fn run(
             s.status.pending_batches = s.status.pending_batches.saturating_sub(1);
         };
         if dead {
-            settle(&mut lock(&shared));
+            settle(&mut lock(shared));
             continue;
         }
+        let (bytes, end_time, seq) = (job.bytes, job.end_time, job.seq);
         match sink.write(job.batch) {
             Ok(report) => {
-                let ack = Ack {
-                    seq: job.seq,
-                    bytes: job.bytes,
-                    end_time: job.end_time,
-                    failed_patches: report.failed_patches,
-                    patch_sync_failed: report.patch_sync_failed,
-                };
+                let durable = bytes > 0;
                 {
-                    let mut s = lock(&shared);
+                    let mut s = lock(shared);
                     settle(&mut s);
                     s.status.acked += 1;
-                    s.status.durable_bytes += job.bytes as u64;
-                    s.status.durable_end = s.status.durable_end.max(job.end_time);
+                    s.status.durable_bytes += bytes as u64;
+                    if durable {
+                        s.status.durable_end = s.status.durable_end.max(end_time);
+                    }
                     s.status.failed_patches += report.failed_patches as u64;
                 }
-                let _ = events.send(RecEvent::Flushed(ack));
-                if !low_sent
-                    && let Ok(free) = space.free_bytes(&dir)
-                    && free < LOW_DISK_BYTES
-                {
+                if !durable {
+                    continue;
+                }
+                let _ = events.send(RecEvent::Flushed(Ack {
+                    seq,
+                    bytes,
+                    durable,
+                    end_time,
+                    failed_patches: report.failed_patches,
+                    patch_sync_failed: report.patch_sync_failed,
+                }));
+                if low_sent || last_check.is_some_and(|t| t.elapsed() < check_every) {
+                    continue;
+                }
+                last_check = Some(Instant::now());
+                let low = match space.free_bytes(dir) {
+                    Ok(free) => {
+                        read_failures = 0;
+                        (free < LOW_DISK_BYTES).then_some(free)
+                    }
+                    Err(_) => {
+                        read_failures += 1;
+                        lock(shared).status.free_read_errors += 1;
+                        (read_failures >= FREE_READ_FAILURES).then_some(0)
+                    }
+                };
+                if let Some(free) = low {
                     low_sent = true;
-                    lock(&shared).status.low_disk = true;
+                    lock(shared).status.low_disk = true;
                     let _ = events.send(RecEvent::LowDisk { free });
                 }
             }
             Err(e) => {
                 dead = true;
                 let durable_end = {
-                    let mut s = lock(&shared);
+                    let mut s = lock(shared);
                     settle(&mut s);
                     s.status.failed = Some(e.to_string());
                     s.status.durable_end

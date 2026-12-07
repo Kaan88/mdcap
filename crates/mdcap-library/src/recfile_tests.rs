@@ -50,7 +50,7 @@ fn batches() -> Vec<(FragmentBatch, i64)> {
                 time: i * SECOND,
                 decode_time: None,
                 key: true,
-                cut_here: false,
+                cut_here: i == 1,
             })
             .unwrap();
         out.push((FragmentBatch::take(&mut writer, bytes), i * SECOND));
@@ -112,7 +112,7 @@ fn gated(
         count: 0,
     };
     let dir = path.parent().unwrap().to_path_buf();
-    let (w, rx) = RecFileWorker::start_with(Box::new(sink), dir, limits, space);
+    let (w, rx) = RecFileWorker::start_with(Box::new(sink), dir, limits, space, Duration::ZERO);
     (w, rx, permit_tx)
 }
 
@@ -124,6 +124,31 @@ fn flushed(rx: &Receiver<RecEvent>) -> Ack {
             other => panic!("unexpected {other:?}"),
         }
     }
+}
+
+/// Waits until `n` batches (with or without bytes) are acked.
+fn wait_acked(w: &RecFileWorker, n: u64) {
+    let start = Instant::now();
+    while w.status().acked < n {
+        assert!(start.elapsed() < Duration::from_secs(10), "ack timeout");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+const LONG: Duration = Duration::from_secs(10);
+
+/// The durable end after each batch, as the producer should expect it: the end time of the
+/// last batch with bytes.
+fn expected_ends(all: &[(FragmentBatch, i64)]) -> Vec<i64> {
+    let mut end = 0;
+    all.iter()
+        .map(|(b, e)| {
+            if b.byte_len() > 0 {
+                end = end.max(*e);
+            }
+            end
+        })
+        .collect()
 }
 
 #[test]
@@ -145,16 +170,20 @@ fn queue_order_matches_direct_writes_including_empty_batches() {
     let (mut w, rx) = RecFileWorker::start(&part, limits(), plenty()).unwrap();
     let all = batches();
     let n = all.len();
+    let with_bytes = all.iter().filter(|(b, _)| b.byte_len() > 0).count();
+    let want_end = *expected_ends(&all).last().unwrap();
     for (b, end) in all {
         w.submit(b, end).unwrap();
     }
-    let status = w.close();
+    let report = w.close(LONG);
+    assert!(report.finished);
+    let status = report.status;
     assert_eq!(
         std::fs::read(&part).unwrap(),
         std::fs::read(&direct).unwrap()
     );
     assert_eq!(status.acked, n as u64);
-    assert_eq!(status.durable_end, 3 * SECOND);
+    assert_eq!(status.durable_end, want_end);
     assert_eq!((status.pending_bytes, status.pending_batches), (0, 0));
     let acks: Vec<Ack> = rx
         .try_iter()
@@ -163,22 +192,24 @@ fn queue_order_matches_direct_writes_including_empty_batches() {
             _ => None,
         })
         .collect();
-    assert_eq!(acks.len(), n);
-    assert!(acks.iter().enumerate().all(|(i, a)| a.seq == i as u64));
-    assert!(acks.iter().any(|a| a.bytes == 0));
+    // Zero-byte batches are written and counted but send no event.
+    assert_eq!(acks.len(), with_bytes);
+    assert!(acks.iter().all(|a| a.durable && a.bytes > 0));
+    assert!(acks.windows(2).all(|p| p[0].seq < p[1].seq));
 }
 
 #[test]
-fn every_acked_piece_is_recoverable() {
+fn every_acked_piece_is_recoverable_and_durable_end_is_covered() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
     let (mut w, rx, permit) = gated(&part, limits(), None, plenty());
+    let all = batches();
+    let ends = expected_ends(&all);
     let mut fragments = 0;
-    for (i, (b, end)) in batches().into_iter().enumerate() {
+    for (i, (b, end)) in all.into_iter().enumerate() {
         w.submit(b, end).unwrap();
         permit.send(()).unwrap();
-        let ack = flushed(&rx);
-        assert_eq!(ack.seq, i as u64);
+        wait_acked(&w, i as u64 + 1);
         let bytes = std::fs::read(&part).unwrap();
         let s = scan(&bytes);
         assert_eq!(
@@ -189,24 +220,52 @@ fn every_acked_piece_is_recoverable() {
         assert!(s.problem.is_none());
         assert!(s.fragments >= fragments);
         fragments = s.fragments;
-        assert_eq!(w.status().durable_end, end);
+        let durable_end = w.status().durable_end;
+        assert_eq!(durable_end, ends[i], "ack {i}");
+        assert!(
+            s.duration_100ns >= durable_end,
+            "ack {i}: the file holds {} but the durable end is {durable_end}",
+            s.duration_100ns
+        );
     }
-    assert!(fragments > 0);
+    assert!(fragments > 1, "need several fragments");
+    for e in rx.try_iter() {
+        if let RecEvent::Flushed(a) = e {
+            assert!(a.durable);
+        }
+    }
+}
+
+#[test]
+fn a_zero_byte_batch_never_moves_the_durable_end() {
+    let dir = TestDir::new();
+    let part = dir.0.join("clip.part.mp4");
+    let (mut w, rx, permit) = gated(&part, limits(), None, plenty());
+    let mut all = batches();
+    let at = all.iter().position(|(b, _)| b.byte_len() == 0).unwrap();
+    let (empty, _) = all.remove(at);
+    w.submit(empty, 99 * SECOND).unwrap();
+    permit.send(()).unwrap();
+    wait_acked(&w, 1);
+    assert_eq!(w.status().durable_end, 0);
+    assert!(rx.try_recv().is_err(), "no event for a zero-byte ack");
 }
 
 #[test]
 fn header_only_file_means_zero_frames() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
-    let (mut w, rx, permit) = gated(&part, limits(), None, plenty());
+    let (mut w, _rx, permit) = gated(&part, limits(), None, plenty());
     // Submit until the first batch that carries bytes: the header.
     let mut all = batches().into_iter();
+    let mut n = 0;
     loop {
         let (b, end) = all.next().unwrap();
         let has_bytes = b.byte_len() > 0;
         w.submit(b, end).unwrap();
         permit.send(()).unwrap();
-        flushed(&rx);
+        n += 1;
+        wait_acked(&w, n);
         if has_bytes {
             break;
         }
@@ -215,27 +274,52 @@ fn header_only_file_means_zero_frames() {
     assert!(s.movie.is_some());
     assert_eq!(s.fragments, 0);
     assert_eq!(s.duration_100ns, 0);
+    assert_eq!(w.status().durable_end, 0);
 }
 
 #[test]
-fn cut_at_any_byte_keeps_every_acked_prefix() {
+fn cuts_relate_to_ack_boundaries_across_several_fragments() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
-    let (mut w, _rx) = RecFileWorker::start(&part, limits(), plenty()).unwrap();
-    for (b, end) in batches() {
+    let (mut w, _rx, permit) = gated(&part, limits(), None, plenty());
+    // (file length, durable end) after each ack.
+    let mut boundaries = vec![(0u64, 0i64)];
+    for (i, (b, end)) in batches().into_iter().enumerate() {
         w.submit(b, end).unwrap();
+        permit.send(()).unwrap();
+        wait_acked(&w, i as u64 + 1);
+        let len = std::fs::metadata(&part).unwrap().len();
+        boundaries.push((len, w.status().durable_end));
     }
-    w.close();
+    w.close(LONG);
     let bytes = std::fs::read(&part).unwrap();
+    assert!(
+        boundaries.iter().filter(|b| b.1 > 0).count() >= 2,
+        "need several acked fragments"
+    );
+    let mut cuts: Vec<usize> = (0..=bytes.len()).step_by(7).collect();
+    for (len, _) in &boundaries {
+        let len = *len as usize;
+        cuts.extend([len.saturating_sub(1), len, (len + 1).min(bytes.len())]);
+    }
+    cuts.sort_unstable();
     let mut last = 0;
-    for cut in (0..=bytes.len()).step_by(7).chain([bytes.len()]) {
+    for cut in cuts {
         let s = scan(&bytes[..cut]);
         assert!(s.whole_end <= cut as u64);
-        assert!(
-            s.fragments >= last,
-            "fragments never decrease with more bytes"
-        );
+        assert!(s.fragments >= last, "fragments never decrease");
         last = s.fragments;
+        // Everything acked at or before this cut is recoverable to its durable end.
+        let acked = boundaries
+            .iter()
+            .rfind(|(len, _)| *len <= cut as u64)
+            .unwrap();
+        assert!(
+            s.duration_100ns >= acked.1,
+            "cut {cut}: scan {} < durable end {}",
+            s.duration_100ns,
+            acked.1
+        );
     }
 }
 
@@ -247,7 +331,7 @@ fn full_queue_drops_frames_but_never_fragments() {
         max_bytes: 1,
         max_age: Duration::from_secs(3600),
     };
-    let (mut w, rx, permit) = gated(&part, small, None, plenty());
+    let (mut w, _rx, permit) = gated(&part, small, None, plenty());
     assert!(w.admit_frame(), "empty queue admits");
     let all = batches();
     let n = all.len();
@@ -261,12 +345,11 @@ fn full_queue_drops_frames_but_never_fragments() {
     for _ in 0..n {
         permit.send(()).unwrap();
     }
-    for i in 0..n {
-        assert_eq!(flushed(&rx).seq, i as u64);
-    }
-    let status = w.close();
+    wait_acked(&w, n as u64);
+    let status = w.close(LONG).status;
     assert_eq!(status.acked, n as u64);
     assert_eq!(status.dropped_frames, 2);
+    assert_eq!(status.refused_after_failure, 0);
     let s = scan(&std::fs::read(&part).unwrap());
     assert_eq!(s.duration_100ns, 3 * SECOND);
 }
@@ -279,16 +362,43 @@ fn old_queue_drops_frames_and_recovers() {
         max_bytes: usize::MAX,
         max_age: Duration::from_millis(20),
     };
-    let (mut w, rx, permit) = gated(&part, aged, None, plenty());
+    let (mut w, _rx, permit) = gated(&part, aged, None, plenty());
     let (b, end) = batches().remove(0);
     w.submit(b, end).unwrap();
     assert!(w.admit_frame());
     thread::sleep(Duration::from_millis(60));
     assert!(!w.admit_frame());
     permit.send(()).unwrap();
-    flushed(&rx);
+    wait_acked(&w, 1);
     assert!(w.admit_frame(), "the backlog cleared");
     assert_eq!(w.status().dropped_frames, 1);
+}
+
+#[test]
+fn a_very_old_queue_raises_stalled_once() {
+    let dir = TestDir::new();
+    let part = dir.0.join("clip.part.mp4");
+    let aged = QueueLimits {
+        max_bytes: usize::MAX,
+        max_age: Duration::from_millis(20),
+    };
+    let (mut w, rx, permit) = gated(&part, aged, None, plenty());
+    let (b, end) = batches().remove(0);
+    w.submit(b, end).unwrap();
+    assert!(!w.status().stalled);
+    thread::sleep(Duration::from_millis(30));
+    assert!(!w.admit_frame(), "old, but not yet stalled");
+    assert!(rx.try_recv().is_err());
+    thread::sleep(Duration::from_millis(100));
+    assert!(!w.admit_frame());
+    assert!(!w.admit_frame());
+    match rx.recv_timeout(LONG).unwrap() {
+        RecEvent::Stalled { age } => assert!(age >= Duration::from_millis(80)),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(rx.try_recv().is_err(), "sent once");
+    assert!(w.status().stalled);
+    permit.send(()).unwrap();
 }
 
 #[test]
@@ -297,31 +407,104 @@ fn full_disk_stops_writing_and_reports_last_saved_end() {
     let part = dir.0.join("clip.part.mp4");
     let (mut w, rx, permit) = gated(&part, limits(), Some(3), plenty());
     let all = batches();
+    // Ack 0..3 succeed, the fourth write fails.
+    let first3: Vec<(FragmentBatch, i64)> = batches().into_iter().take(3).collect();
+    let want_end = *expected_ends(&first3).last().unwrap();
+    let byte_acks = first3.iter().filter(|(b, _)| b.byte_len() > 0).count();
+    drop(first3);
     for (b, end) in all {
         w.submit(b, end).unwrap();
         let _ = permit.send(());
     }
-    // Ack 0..3 succeed, the fourth write fails.
-    for _ in 0..3 {
+    for _ in 0..byte_acks {
         flushed(&rx);
     }
-    match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+    match rx.recv_timeout(LONG).unwrap() {
         RecEvent::WriteFailed { durable_end, error } => {
-            assert_eq!(durable_end, 2 * SECOND);
+            assert_eq!(durable_end, want_end);
             assert!(error.contains("disk full"));
         }
         other => panic!("unexpected {other:?}"),
     }
     let status = w.status();
-    assert_eq!(status.durable_end, 2 * SECOND);
+    assert_eq!(status.durable_end, want_end);
     assert!(status.failed.is_some());
+    assert!(!w.admit_frame());
     assert!(!w.admit_frame());
     let late = batches().remove(0);
     assert!(w.submit(late.0, late.1).is_err());
-    let status = w.close();
+    let status = w.close(LONG).status;
     assert_eq!(status.pending_batches, 0);
+    assert_eq!(status.refused_after_failure, 2);
+    assert_eq!(status.dropped_frames, 0);
     let bytes = std::fs::read(&part).unwrap();
     assert_eq!(scan(&bytes).whole_end, bytes.len() as u64);
+}
+
+#[test]
+fn close_gives_up_on_a_stuck_disk_and_drop_never_hangs() {
+    let dir = TestDir::new();
+    let part = dir.0.join("clip.part.mp4");
+    let (mut w, _rx, permit) = gated(&part, limits(), None, plenty());
+    let (b, end) = batches().remove(0);
+    w.submit(b, end).unwrap();
+    // The sink never gets a permit: it is blocked inside a write.
+    let t = Instant::now();
+    let report = w.close(Duration::from_millis(100));
+    assert!(!report.finished);
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert_eq!(report.status.pending_batches, 1);
+
+    let part2 = dir.0.join("b.part.mp4");
+    let (mut w2, _rx2, permit2) = gated(&part2, limits(), None, plenty());
+    let (b, end) = batches().remove(0);
+    w2.submit(b, end).unwrap();
+    let t = Instant::now();
+    drop(w2);
+    assert!(t.elapsed() < Duration::from_secs(5), "drop did not hang");
+    // Let both detached workers finish.
+    drop(permit);
+    drop(permit2);
+}
+
+struct Boom;
+
+impl BatchSink for Boom {
+    fn write(&mut self, _: FragmentBatch) -> io::Result<WriteReport> {
+        panic!("sink exploded");
+    }
+}
+
+#[test]
+fn a_worker_panic_is_a_write_failure() {
+    let dir = TestDir::new();
+    let (mut w, rx) = RecFileWorker::start_with(
+        Box::new(Boom),
+        dir.0.clone(),
+        limits(),
+        plenty(),
+        Duration::ZERO,
+    );
+    for (b, end) in batches().into_iter().take(2) {
+        // The worker may already be gone for the second one.
+        let _ = w.submit(b, end);
+    }
+    match rx.recv_timeout(LONG).unwrap() {
+        RecEvent::WriteFailed { error, .. } => assert!(error.contains("sink exploded")),
+        other => panic!("unexpected {other:?}"),
+    }
+    let status = w.status();
+    assert!(status.failed.as_deref().unwrap().contains("panicked"));
+    assert_eq!((status.pending_bytes, status.pending_batches), (0, 0));
+    assert!(!w.admit_frame());
+    let late = batches().remove(1);
+    assert!(w.submit(late.0, late.1).is_err());
+    let report = w.close(LONG);
+    assert!(report.finished);
+    assert_eq!(
+        (report.status.pending_bytes, report.status.pending_batches),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -333,7 +516,7 @@ fn low_disk_event_fires_once_at_the_threshold() {
     for (b, end) in batches() {
         w.submit(b, end).unwrap();
     }
-    let status = w.close();
+    let status = w.close(LONG).status;
     assert!(status.low_disk);
     let events: Vec<RecEvent> = rx.try_iter().collect();
     let lows = events
@@ -357,15 +540,110 @@ fn low_disk_event_fires_once_at_the_threshold() {
     );
 }
 
+struct Counting(AtomicU32);
+
+impl FreeSpace for Counting {
+    fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(u64::MAX)
+    }
+}
+
+#[test]
+fn free_space_is_read_rarely_and_never_for_empty_batches() {
+    let dir = TestDir::new();
+    let part = dir.0.join("clip.part.mp4");
+    let counting = Arc::new(Counting(AtomicU32::new(0)));
+    let (mut w, _rx) = RecFileWorker::start(&part, limits(), counting.clone()).unwrap();
+    let all = batches();
+    let with_bytes = all.iter().filter(|(b, _)| b.byte_len() > 0).count();
+    assert!(with_bytes >= 2);
+    for (b, end) in all {
+        w.submit(b, end).unwrap();
+    }
+    w.close(LONG);
+    // One read for the first batch with bytes; the rest fall inside the one-second window.
+    assert_eq!(counting.0.load(Ordering::Relaxed), 1);
+
+    let part = dir.0.join("every.part.mp4");
+    let counting = Arc::new(Counting(AtomicU32::new(0)));
+    let sink = FragmentFile::create(&part).unwrap();
+    let (mut w, _rx) = RecFileWorker::start_with(
+        Box::new(sink),
+        dir.0.clone(),
+        limits(),
+        counting.clone(),
+        Duration::ZERO,
+    );
+    for (b, end) in batches() {
+        w.submit(b, end).unwrap();
+    }
+    w.close(LONG);
+    assert_eq!(counting.0.load(Ordering::Relaxed), with_bytes as u32);
+}
+
+#[test]
+fn repeated_free_space_read_failures_count_as_low_disk() {
+    struct Broken;
+    impl FreeSpace for Broken {
+        fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+            Err(io::Error::other("no"))
+        }
+    }
+    let dir = TestDir::new();
+    let part = dir.0.join("clip.part.mp4");
+    let sink = FragmentFile::create(&part).unwrap();
+    let (mut w, rx) = RecFileWorker::start_with(
+        Box::new(sink),
+        dir.0.clone(),
+        limits(),
+        Arc::new(Broken),
+        Duration::ZERO,
+    );
+    let all = batches();
+    let with_bytes: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, (b, _))| b.byte_len() > 0)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(with_bytes.len() >= 3);
+    let mut seen_before = 0;
+    for (i, (b, end)) in all.into_iter().enumerate() {
+        w.submit(b, end).unwrap();
+        if i == with_bytes[1] {
+            // Two failures so far: not yet low.
+            wait_acked(&w, i as u64 + 1);
+            seen_before = w.status().free_read_errors;
+            assert!(!w.status().low_disk);
+        }
+    }
+    let status = w.close(LONG).status;
+    assert_eq!(seen_before, 2);
+    assert!(status.free_read_errors >= 3);
+    assert!(status.low_disk);
+    let lows: Vec<RecEvent> = rx
+        .try_iter()
+        .filter(|e| matches!(e, RecEvent::LowDisk { .. }))
+        .collect();
+    assert_eq!(lows, vec![RecEvent::LowDisk { free: 0 }]);
+}
+
 #[test]
 fn free_space_check_before_accept() {
     let p = Path::new(".");
     assert_eq!(
-        ensure_free_space(p, &FixedSpace(LOW_DISK_BYTES)).unwrap(),
-        LOW_DISK_BYTES
+        ensure_free_space(p, &FixedSpace(START_FREE_BYTES)).unwrap(),
+        START_FREE_BYTES
     );
+    // Enough to keep running, not enough to start.
+    const { assert!(START_FREE_BYTES > LOW_DISK_BYTES) };
     assert!(matches!(
-        ensure_free_space(p, &FixedSpace(LOW_DISK_BYTES - 1)),
+        ensure_free_space(p, &FixedSpace(LOW_DISK_BYTES)),
+        Err(LowDisk::Below { .. })
+    ));
+    assert!(matches!(
+        ensure_free_space(p, &FixedSpace(START_FREE_BYTES - 1)),
         Err(LowDisk::Below { .. })
     ));
     struct Broken;
@@ -388,10 +666,16 @@ fn system_free_space_reads_the_volume() {
 }
 
 #[test]
-fn start_refuses_an_existing_part() {
+fn start_refuses_an_existing_part_and_a_path_without_a_folder() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
     std::fs::write(&part, b"x").unwrap();
     assert!(RecFileWorker::start(&part, limits(), plenty()).is_err());
     assert_eq!(std::fs::read(&part).unwrap(), b"x");
+
+    let err = RecFileWorker::start(Path::new("bare.part.mp4"), limits(), plenty())
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(!Path::new("bare.part.mp4").exists());
 }

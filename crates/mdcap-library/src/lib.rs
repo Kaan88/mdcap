@@ -2111,8 +2111,8 @@ fn rect_text(rect: Rect) -> String {
 
 mod recfile;
 pub use recfile::{
-    FreeSpace, LOW_DISK_BYTES, LowDisk, QueueLimits, RecEvent, RecFileStatus, RecFileWorker,
-    SystemFreeSpace, ensure_free_space,
+    Ack, CloseReport, FreeSpace, LOW_DISK_BYTES, LowDisk, QueueLimits, RecEvent, RecFileStatus,
+    RecFileWorker, START_FREE_BYTES, SystemFreeSpace, ensure_free_space,
 };
 mod recording;
 pub use recording::{
