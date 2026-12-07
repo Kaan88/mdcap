@@ -17,13 +17,15 @@
 //! with sound on, and confirm the level meter moves and the packets carry non-zero samples.
 
 mod aac;
+#[cfg(test)]
+mod aac_decode;
 mod convert;
 mod level;
 mod loopback;
 mod ring;
 mod segment;
 
-pub use aac::{AAC_BLOCK, AacEncoder, AacPacket, PauseBlock, RATE};
+pub use aac::{AAC_BLOCK, AacEncoder, AacPacket, PRIMING_SAMPLES, PauseBlock, RATE};
 pub use convert::{MixFormat, to_stereo_f32};
 pub use level::Level;
 pub use loopback::{Loopback, Source, clients_created};
