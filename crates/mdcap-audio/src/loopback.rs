@@ -41,8 +41,26 @@ pub fn clients_created() -> usize {
     CLIENTS.load(Ordering::SeqCst)
 }
 
-/// About 20 s of sound at 48 kHz; a consumer that lags longer loses the oldest.
-const RING_FRAMES: usize = 1_000_000;
+/// A consumer that lags longer than this loses the oldest sound.
+const RING_SECONDS: usize = 20;
+/// Until the mix rate is known.
+const RING_FRAMES: usize = RING_SECONDS * 48_000;
+
+/// Runs when the capture thread ends by any road, a panic included: records the failure
+/// and closes the ring so the consumer is woken and learns of it.
+struct EndGuard {
+    ring: Ring,
+    failure: Arc<Mutex<Option<String>>>,
+}
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut f = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+            f.get_or_insert_with(|| "the audio thread panicked".to_string());
+        }
+        self.ring.close();
+    }
+}
 
 /// Where a recording's sound comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,12 +100,15 @@ impl Loopback {
             std::thread::Builder::new()
                 .name("mdcap-audio".into())
                 .spawn(move || {
+                    let _guard = EndGuard {
+                        ring: ring.clone(),
+                        failure: failure.clone(),
+                    };
                     let result = capture(&stop, &level, &ring, ready_tx);
                     if let Err(e) = &result {
                         *failure.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(e.to_string());
                     }
-                    ring.close();
                     result
                 })?
         };
@@ -190,21 +211,19 @@ unsafe fn mix_format(p: *const WAVEFORMATEX) -> MixFormat {
             f.nSamplesPerSec,
             f.wBitsPerSample,
         );
-        let float = if tag == 0xFFFE {
+        let (float, channel_mask) = if tag == 0xFFFE {
             // WAVE_FORMAT_EXTENSIBLE: the first GUID field is the format tag (1 PCM, 3 float).
-            p.cast::<WAVEFORMATEXTENSIBLE>()
-                .read_unaligned()
-                .SubFormat
-                .data1
-                == 3
+            let e = p.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned();
+            (e.SubFormat.data1 == 3, e.dwChannelMask)
         } else {
-            tag == 3
+            (tag == 3, 0)
         };
         MixFormat {
             sample_rate: rate,
             channels,
             bits,
             float,
+            channel_mask,
         }
     }
 }
@@ -265,6 +284,7 @@ fn capture(
             return Err(e.into());
         }
     };
+    ring.set_capacity(RING_SECONDS * fmt.sample_rate as usize);
     let mut segmenter = Segmenter::new(origin, fmt.sample_rate);
     if let Err(e) = unsafe { client.Start() } {
         let _ = ready.send(Err(e.to_string()));
@@ -359,7 +379,7 @@ mod tests {
         let ring = loopback.ring();
         let first = ring.wait(Duration::from_millis(400));
         let counters = loopback.stop().unwrap();
-        let mut all = first;
+        let mut all = first.entries;
         all.extend(ring.take());
         let packets = all.iter().filter(|e| matches!(e, Entry::Packet(_))).count() as u64;
         assert_eq!(packets, counters.packets);
@@ -369,6 +389,23 @@ mod tests {
             }
         }
         assert!(ring.is_closed());
+    }
+
+    #[test]
+    fn a_panic_in_the_capture_thread_closes_the_ring_and_sets_the_failure() {
+        let ring = Ring::new(10);
+        let failure = Arc::new(Mutex::new(None));
+        let (r, f) = (ring.clone(), failure.clone());
+        let t = std::thread::spawn(move || {
+            let _guard = EndGuard {
+                ring: r,
+                failure: f,
+            };
+            panic!("boom");
+        });
+        assert!(t.join().is_err());
+        assert!(ring.is_closed());
+        assert!(failure.lock().unwrap().is_some());
     }
 
     #[test]
