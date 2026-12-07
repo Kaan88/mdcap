@@ -2111,7 +2111,8 @@ fn rect_text(rect: Rect) -> String {
 
 mod recording;
 pub use recording::{
-    RecordingStart, StartedRecording, UnfinishedRecording, start_recording, unfinished_recordings,
+    ClaimedRecording, RecordingStart, StartedRecording, UnfinishedRecording, claim_recording,
+    start_recording, unfinished_recordings,
 };
 
 #[cfg(windows)]
