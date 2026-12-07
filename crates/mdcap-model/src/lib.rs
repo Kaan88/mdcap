@@ -19,6 +19,7 @@ pub mod journal;
 pub mod keytable;
 pub mod names;
 pub mod overlay;
+pub mod pacing;
 pub mod recording;
 pub mod retention;
 pub mod select;
