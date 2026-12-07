@@ -791,55 +791,14 @@ fn store_with(
         .join(format!("{:02}", f.month))
         .join(format!("{:02}", f.day));
     fs::create_dir_all(&day)?;
-    let reservation_dir = root.join("tmp");
-    fs::create_dir_all(&reservation_dir)?;
-    let (id, directory, reservation_path, reservation) = {
-        let _lock = lock(root)?;
-        let (_, bytes) = journal(root)?;
-        let folded = journal::replay(&String::from_utf8_lossy(&bytes));
-        if folded.newer_than_known {
-            return Err(io::Error::other(
-                "The capture journal belongs to a newer mdcap",
-            ));
-        }
-        let high = root.join("id-high-water");
-        let reserved = match fs::read_to_string(&high) {
-            Ok(text) => Some(
-                CaptureId::parse(text.trim())
-                    .ok_or_else(|| io::Error::other("Invalid capture id high-water mark"))?,
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let mut ids = folded
-            .highest_id
-            .into_iter()
-            .chain(reserved)
-            .max()
-            .map_or_else(Ids::new, Ids::resume);
-        let id = ids.next(shot.time_ms);
-        let directory = day.join(format!(
-            "{:02}{:02}{:02}-{}",
-            f.hour,
-            f.minute,
-            f.second,
-            id.to_text()
-        ));
-        let relative = directory.strip_prefix(root).map_err(io::Error::other)?;
-        let reservation_path = reservation_dir.join(format!("{}.pending", id.to_text()));
-        replace_small(&high, id.to_text().as_bytes())?;
-        checkpoint(Stage::HighWater)?;
-        let mut reservation = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&reservation_path)?;
-        reservation.lock()?;
-        reservation.write_all(relative.to_string_lossy().as_bytes())?;
-        reservation.sync_all()?;
-        sync_dir(&reservation_dir)?;
-        (id, directory, reservation_path, reservation)
-    };
+    let Reservation {
+        id,
+        directory,
+        marker: reservation_path,
+        file: reservation,
+    } = reserve(root, &day, shot.time_ms, f, "pending", || {
+        checkpoint(Stage::HighWater)
+    })?;
     checkpoint(Stage::Reserved)?;
     fs::create_dir(&directory)?;
     checkpoint(Stage::Directory)?;
@@ -905,6 +864,78 @@ fn store_with(
             (flushed - encoded).as_micros(),
             (journaled - flushed).as_micros(),
         ],
+    })
+}
+
+/// A fresh id with its folder path and its locked, flushed marker in `tmp`.
+pub(crate) struct Reservation {
+    pub(crate) id: CaptureId,
+    pub(crate) directory: PathBuf,
+    pub(crate) marker: PathBuf,
+    pub(crate) file: File,
+}
+
+/// Allocates the next id under the journal lock, shared by screenshots and recordings so ids
+/// never collide, and writes `tmp/<id>.<extension>` naming the folder relative to `root`.
+pub(crate) fn reserve(
+    root: &Path,
+    day: &Path,
+    time_ms: u64,
+    f: &Fields,
+    extension: &str,
+    after_high_water: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Reservation> {
+    let reservation_dir = root.join("tmp");
+    fs::create_dir_all(&reservation_dir)?;
+    let _lock = lock(root)?;
+    let (_, bytes) = journal(root)?;
+    let folded = journal::replay(&String::from_utf8_lossy(&bytes));
+    if folded.newer_than_known {
+        return Err(io::Error::other(
+            "The capture journal belongs to a newer mdcap",
+        ));
+    }
+    let high = root.join("id-high-water");
+    let reserved = match fs::read_to_string(&high) {
+        Ok(text) => Some(
+            CaptureId::parse(text.trim())
+                .ok_or_else(|| io::Error::other("Invalid capture id high-water mark"))?,
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let mut ids = folded
+        .highest_id
+        .into_iter()
+        .chain(reserved)
+        .max()
+        .map_or_else(Ids::new, Ids::resume);
+    let id = ids.next(time_ms);
+    let directory = day.join(format!(
+        "{:02}{:02}{:02}-{}",
+        f.hour,
+        f.minute,
+        f.second,
+        id.to_text()
+    ));
+    let relative = directory.strip_prefix(root).map_err(io::Error::other)?;
+    let marker = reservation_dir.join(format!("{}.{extension}", id.to_text()));
+    replace_small(&high, id.to_text().as_bytes())?;
+    after_high_water()?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&marker)?;
+    file.lock()?;
+    file.write_all(relative.to_string_lossy().as_bytes())?;
+    file.sync_all()?;
+    sync_dir(&reservation_dir)?;
+    Ok(Reservation {
+        id,
+        directory,
+        marker,
+        file,
     })
 }
 
@@ -2077,6 +2108,12 @@ fn clean(value: &str) -> String {
 fn rect_text(rect: Rect) -> String {
     format!("{},{},{},{}", rect.x, rect.y, rect.w, rect.h)
 }
+
+mod recording;
+pub use recording::{
+    ClaimedRecording, RecordingStart, StartedRecording, UnfinishedRecording, claim_recording,
+    start_recording, unfinished_recordings,
+};
 
 #[cfg(windows)]
 mod disk;

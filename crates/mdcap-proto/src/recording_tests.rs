@@ -74,6 +74,7 @@ fn populated_status(phase: Phase) -> Status {
             detail: "ディスク\tfull\r\nC:\\recording".into(),
             code: Some(i32::MIN),
         }),
+        sound_level: None,
     }
 }
 
@@ -667,6 +668,7 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
             detail: "disk\tbusy".into(),
             code: Some(-1),
         }),
+        sound_level: None,
     };
     for (line, expected) in [
         (
@@ -864,7 +866,7 @@ fn running_recorder() -> Recorder {
     };
     for line in [
         "v1\trecord-command\t12\t2\t9\t1\tarm\t4\t8\n",
-        "v1\trecord-command\t12\t2\t9\t2\taccept\t4\t1\tav1\t60\t0\t0\t1\t0\toff\n",
+        "v1\trecord-command\t12\t2\t9\t2\taccept\t4\t1\th264\t60\t0\t0\t1\t0\toff\n",
     ] {
         let (reply, _) = recorder.request(decode_request(line).unwrap());
         assert_eq!(reply.result, Ok(()));
@@ -1082,4 +1084,114 @@ fn unknown_desired_state_on_the_wire_leaves_a_running_recording_untouched() {
         )
     );
     assert_eq!(recorder.status(), &before);
+}
+
+#[test]
+fn typed_reasons_and_sound_level_round_trip_with_stable_fields() {
+    for (reason, tail) in [
+        (None, "-\t55"),
+        (Some(Reason::TargetClosed), "target-closed\t55"),
+        (Some(Reason::TargetMinimized), "target-minimized\t55"),
+        (
+            Some(Reason::DiskLow {
+                free_bytes: 1_000_000_000,
+            }),
+            "disk-low\t1000000000\t55",
+        ),
+    ] {
+        let status = Status {
+            reason,
+            sound_level: Some(55),
+            ..populated_status(Phase::Finished)
+        };
+        let message = FromRecorder::Status(status);
+        let line = message.encode().unwrap();
+        assert!(line.ends_with(&format!("\t{tail}\n")), "{line}");
+        response_round_trip(message);
+    }
+    // No level means no trailing field, so earlier fixtures stay byte-identical.
+    let none = FromRecorder::Status(Status {
+        reason: Some(Reason::TargetClosed),
+        ..populated_status(Phase::Finished)
+    });
+    assert!(none.encode().unwrap().ends_with("\ttarget-closed\n"));
+}
+
+#[test]
+fn older_and_newer_peers_still_read_reasons_and_levels() {
+    let head = "v1\trecord-status\t12\t17\t-\tfinished\tstopped\t-\t1\t1\t1\t1\t0\t-\t";
+    let decode = |tail: &str| {
+        let FromRecorder::Status(status) =
+            FromRecorder::decode(&format!("{head}{tail}\n")).unwrap()
+        else {
+            panic!("expected a status")
+        };
+        status
+    };
+    assert_eq!(decode("target-closed").sound_level, None);
+    assert_eq!(decode("-\t-").sound_level, None);
+    assert_eq!(decode("-\tloud").sound_level, None);
+    assert_eq!(decode("-\t9\tfuture").sound_level, Some(9));
+    assert_eq!(decode("disk-low\t5\t9").sound_level, Some(9));
+    // A malformed disk-low is kept raw instead of rejected.
+    assert_eq!(
+        decode("disk-low\tmuch").reason,
+        Some(Reason::Unknown {
+            kind: "disk-low".into(),
+            fields: vec!["much".into()],
+        })
+    );
+    // A peer that predates these kinds sees them as unknown reasons with raw payloads.
+    assert_eq!(
+        decode("future-kind\tx\t7").reason,
+        Some(Reason::Unknown {
+            kind: "future-kind".into(),
+            fields: vec!["x".into(), "7".into()],
+        })
+    );
+}
+
+#[test]
+fn unknown_reason_kinds_cannot_collide_with_the_typed_reason_words() {
+    for kind in ["disk-low", "target-closed", "target-minimized", "reason"] {
+        let message = FromRecorder::Status(Status {
+            reason: Some(Reason::Unknown {
+                kind: kind.into(),
+                fields: vec![],
+            }),
+            ..populated_status(Phase::Running)
+        });
+        assert!(
+            matches!(
+                message.encode(),
+                Err(FrameError::Protocol(ProtoError::BadField { .. }))
+            ),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn unsupported_options_are_rejected_through_the_codec() {
+    let mut recorder = Recorder::new(SessionToken(12));
+    let (reply, _) = exchange_request(
+        &mut recorder,
+        b"v1\trecord-command\t12\t2\t9\t1\tarm\t4\t8\n",
+    );
+    assert!(matches!(
+        reply,
+        FromRecorder::Reply(Reply { result: Ok(()), .. })
+    ));
+    let (reply, effect) = exchange_request(
+        &mut recorder,
+        b"v1\trecord-command\t12\t2\t9\t2\taccept\t4\t1\tav1\t60\t0\t0\t1\t0\toff\n",
+    );
+    assert!(matches!(
+        reply,
+        FromRecorder::Reply(Reply {
+            result: Err(ControlError::InvalidOptions),
+            ..
+        })
+    ));
+    assert_eq!(effect, None);
 }

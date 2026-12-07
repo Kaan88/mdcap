@@ -42,9 +42,9 @@ pub enum Target {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Codec {
-    #[default]
     Av1,
     Hevc,
+    #[default]
     H264,
 }
 
@@ -76,10 +76,21 @@ pub struct Options {
     pub sound: Sound,
 }
 
+impl Options {
+    /// Version 1 records H.264 SDR with no sound or whole-system sound at a variable frame rate.
+    /// The other choices are part of the vocabulary but are not executable yet.
+    pub fn supported_by_v1(&self) -> bool {
+        self.codec == Codec::H264
+            && !self.keep_hdr
+            && !self.constant_frame_rate
+            && !matches!(self.sound, Sound::Application(_))
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
-            codec: Codec::Av1,
+            codec: Codec::H264,
             frame_rate: FrameRate::Fps60,
             constant_frame_rate: false,
             keep_hdr: false,
@@ -181,8 +192,28 @@ pub enum Reason {
         /// The platform error code, when available (for example a signed HRESULT).
         code: Option<i32>,
     },
+    /// Free space fell below the recorder's floor. The recording ended normally and was kept.
+    DiskLow { free_bytes: u64 },
+    /// The recorded window closed. The recording stopped and its prefix was kept.
+    TargetClosed,
+    /// The recorded window was minimized. The recording is paused until an explicit resume.
+    TargetMinimized,
     /// The reason kind and raw payload fields reported by a newer recorder.
     Unknown { kind: String, fields: Vec<String> },
+}
+
+impl Reason {
+    /// A typed notice from the worker rather than a diagnostic or an unreadable newer reason.
+    pub fn is_stop_notice(&self) -> bool {
+        matches!(self, Self::DiskLow { .. } | Self::TargetClosed)
+    }
+
+    pub fn is_notice(&self) -> bool {
+        matches!(
+            self,
+            Self::DiskLow { .. } | Self::TargetClosed | Self::TargetMinimized
+        )
+    }
 }
 
 /// Absolute progress acknowledged by the file worker after flush. An init-only file has zero
@@ -207,6 +238,8 @@ pub struct Status {
     pub dropped_frames: u64,
     pub discard_confirmation: Option<u64>,
     pub reason: Option<Reason>,
+    /// Recent sound level in percent (0 to 100), when the recording has sound.
+    pub sound_level: Option<u8>,
 }
 
 impl Status {
@@ -293,6 +326,18 @@ pub enum WorkerEvent {
     Discarded,
     Warning(Option<Reason>),
     Failed(Reason),
+    /// Free space fell below the floor. Ends the recording normally with a notice; file kept.
+    DiskLow {
+        free_bytes: u64,
+    },
+    /// The recorded window closed. Stops the recording and keeps the prefix. The worker sends
+    /// the `Target*` events only for window targets.
+    TargetClosed,
+    /// The recorded window was minimized. Pauses until the user resumes explicitly.
+    TargetMinimized,
+    /// Recent sound level in percent. Values above 100 are clamped. The worker rate-limits to a
+    /// few updates per second and the owner coalesces pushes to clients.
+    SoundLevel(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +383,7 @@ impl Recorder {
                 dropped_frames: 0,
                 discard_confirmation: None,
                 reason: None,
+                sound_level: None,
             },
             initial_monitor: None,
             target: None,
@@ -447,6 +493,12 @@ impl Recorder {
     }
 
     fn sequence_after(&mut self, previous: Status) {
+        if !matches!(
+            self.status.phase,
+            Phase::Starting | Phase::Running | Phase::Paused
+        ) {
+            self.status.sound_level = None;
+        }
         if self.status != previous {
             self.status.sequence += 1;
         }
@@ -525,9 +577,7 @@ impl Recorder {
                 if !matches!(self.status.phase, Arming | Armed) {
                     return Err(IllegalTransition);
                 }
-                if (options.keep_hdr && options.codec == Codec::H264)
-                    || matches!(options.sound, Sound::Application(process) if process.pid == 0)
-                {
+                if !options.supported_by_v1() {
                     return Err(InvalidOptions);
                 }
                 self.options = Some(options);
@@ -618,6 +668,12 @@ impl Recorder {
             (Phase::Paused, Running) => Some(self.open_admission()),
             _ => return Err(ControlError::IllegalTransition),
         };
+        // An explicit request that leaves the auto-pause retires its notice.
+        if matches!(desired, Running | Stopped)
+            && self.status.reason == Some(Reason::TargetMinimized)
+        {
+            self.status.reason = None;
+        }
         self.status.desired = Some(desired);
         Ok(effect)
     }
@@ -735,6 +791,43 @@ impl Recorder {
                 Ok(None)
             }
             Discarded if phase == Phase::Discarding => Ok(self.complete(Completion::Discarded)),
+            DiskLow { free_bytes } if is_active(phase) => {
+                Ok(Some(self.stop_with(Reason::DiskLow { free_bytes })))
+            }
+            TargetClosed if is_active(phase) => Ok(Some(self.stop_with(Reason::TargetClosed))),
+            TargetMinimized if matches!(phase, Phase::Starting | Phase::Running) => {
+                self.status.desired = Some(DesiredState::Paused);
+                // Replaces a diagnostic warning, but never a stop notice.
+                if !self
+                    .status
+                    .reason
+                    .as_ref()
+                    .is_some_and(Reason::is_stop_notice)
+                {
+                    self.status.reason = Some(Reason::TargetMinimized);
+                }
+                if phase == Phase::Running {
+                    self.status.phase = Phase::Paused;
+                    return Ok(Some(Effect::CloseAdmission));
+                }
+                Ok(None)
+            }
+            SoundLevel(level)
+                if matches!(phase, Phase::Starting | Phase::Running | Phase::Paused)
+                    && self
+                        .options
+                        .is_some_and(|options| options.sound != Sound::Off) =>
+            {
+                self.status.sound_level = Some(level.min(100));
+                Ok(None)
+            }
+            DiskLow { .. } | TargetClosed | TargetMinimized | SoundLevel(_)
+                if self.options.is_some() =>
+            {
+                // Late events racing a stop, a discard, a failure or an earlier pause, and levels
+                // for a recording without sound, change nothing.
+                Ok(None)
+            }
             Warning(reason)
                 if matches!(
                     phase,
@@ -745,7 +838,16 @@ impl Recorder {
                         | Phase::Finalizing
                 ) =>
             {
-                self.status.reason = reason;
+                // A warning update never erases a typed notice the user has yet to see.
+                let current = self.status.reason.as_ref();
+                let keep = if reason.is_some() {
+                    current.is_some_and(Reason::is_stop_notice)
+                } else {
+                    current.is_some_and(Reason::is_notice)
+                };
+                if !keep {
+                    self.status.reason = reason;
+                }
                 Ok(None)
             }
             Failed(reason)
@@ -794,6 +896,13 @@ impl Recorder {
         None
     }
 
+    fn stop_with(&mut self, reason: Reason) -> Effect {
+        self.status.reason = Some(reason);
+        self.status.phase = Phase::Stopping;
+        self.status.desired = Some(DesiredState::Stopped);
+        Effect::Stop
+    }
+
     fn fail(&mut self, reason: Reason) -> Effect {
         self.pending_completion = None;
         self.status.phase = Phase::Failed;
@@ -802,6 +911,10 @@ impl Recorder {
         self.status.discard_confirmation = None;
         Effect::Quiesce
     }
+}
+
+fn is_active(phase: Phase) -> bool {
+    matches!(phase, Phase::Starting | Phase::Running | Phase::Paused)
 }
 
 #[cfg(test)]
