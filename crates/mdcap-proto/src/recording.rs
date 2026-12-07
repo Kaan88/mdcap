@@ -426,13 +426,26 @@ impl Line {
                 self.field(escape(detail));
                 self.field(code);
             }
+            Some(Reason::DiskLow { free_bytes }) => {
+                self.field("disk-low");
+                self.field(free_bytes);
+            }
+            Some(Reason::TargetClosed) => self.field("target-closed"),
+            Some(Reason::TargetMinimized) => self.field("target-minimized"),
             Some(Reason::Unknown { kind, fields }) => {
-                self.unknown_token("reason_kind", kind, kind == "reason")?;
+                self.unknown_token("reason_kind", kind, is_known_reason_kind(kind))?;
                 for field in fields {
                     self.token("reason_payload", field)?;
                 }
+                // An unknown reason owns every remaining field, so the level cannot follow it.
+                return Ok(());
             }
             None => self.field("-"),
+        }
+        // The level trails the reason so that older readers, which ignore fields after the
+        // known ones, still read the line. It is omitted when absent.
+        if let Some(level) = status.sound_level {
+            self.field(level.min(100));
         }
         Ok(())
     }
@@ -672,13 +685,38 @@ impl<'line> Fields<'_, 'line> {
                     detail: self.text("reason")?,
                     code: self.optional("error_code", str::parse)?,
                 }),
-                Some(kind) => Some(Reason::Unknown {
-                    kind: kind.into(),
-                    fields: self.0.iter().map(|&field| field.into()).collect(),
-                }),
+                Some("target-closed") => Some(Reason::TargetClosed),
+                Some("target-minimized") => Some(Reason::TargetMinimized),
+                Some("disk-low") if self.0.first().is_some_and(|f| f.parse::<u64>().is_ok()) => {
+                    Some(Reason::DiskLow {
+                        free_bytes: self.number("free_bytes")?,
+                    })
+                }
+                Some(kind) => {
+                    // Includes a malformed `disk-low`, kept raw rather than rejected.
+                    let fields = self.0.iter().map(|&field| field.into()).collect();
+                    self.0 = &[];
+                    Some(Reason::Unknown {
+                        kind: kind.into(),
+                        fields,
+                    })
+                }
             },
+            // Absent, `-` or unreadable levels (from other versions) read as no level.
+            sound_level: self
+                .0
+                .first()
+                .and_then(|field| field.parse::<u8>().ok())
+                .map(|level| level.min(100)),
         })
     }
+}
+
+fn is_known_reason_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "reason" | "disk-low" | "target-closed" | "target-minimized"
+    )
 }
 
 fn unrecognized(field: &'static str) -> ProtoError {
