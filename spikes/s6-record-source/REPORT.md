@@ -2,7 +2,16 @@
 
 5 December 2026, reference desktop. Repository HEAD `3b9fca8`. Windows 11 26H2 build 26300.9974, Intel Core i7-14700KF, GeForce RTX 4070 Ti SUPER with NVIDIA driver 621.14, adapter LUID `0:00016351`. The primary output was 3440 × 1440 at 143975/1000 Hz, HDR active, 10-bit output, with SDR white at 240 nits.
 
-**Recommendation: use WGC for the display, its cropped regions, and followed windows.** Across both passes, WGC missed 12 of 17,098 display IDs and 2 of 17,197 region IDs with presentation evidence. Duplication missed 263 of 16,509 and 230 of 16,924. WGC also retained the requested window when it moved and when another window covered it. A capture drop shown to the user can count recorder-side loss. The API leaves compositor-side losses unobservable in production.
+**Recommendation: Windows.Graphics.Capture is the provisional choice. It is firm for followed windows. For displays and regions it is pending checks of the capture border, the cursor, and exclusion of mdcap's own frame and bar, plus the zero-loss gate.** Across both passes, WGC missed 12 of 17,098 display IDs and 2 of 17,197 region IDs with presentation evidence. Duplication missed 263 of 16,509 and 230 of 16,924. WGC also retained the requested window when it moved and when another window covered it. A capture drop shown to the user can count recorder-side loss. The API leaves compositor-side losses unobservable in production.
+
+## Caveats
+
+- Region matched-picture p99 latency was worse for WGC: 13.698 ms versus 7.077 ms in the first run, and 8.156 ms versus 4.055 ms in the reversed run.
+- The evidence comes from one machine, one display, and a 1280 × 720 test window. Each display and region case had two 60-second runs. The window case ran once and had no reverse order.
+- The reverse run had different producer load: 7,934 eligible pictures for duplication versus 8,465 for WGC, and whole-board GPU averages of 28% for duplication and 36% for WGC.
+- The worst WGC display delivery gap was 135 ms. WGC has no discard counter, so compositor-side losses cannot be observed.
+- The AV1 3440 matrix cell passed only on retry.
+- The raw evidence links point into the gitignored `out/` folder, so they will not resolve in a clone.
 
 ## Recording source
 
