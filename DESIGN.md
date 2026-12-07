@@ -137,8 +137,20 @@ Answers the owner gave on 2026-12-04, in the order asked.
 | Recording controls | A bar on the recorded region's frame; a pill at the top of the screen when the whole screen is recorded |
 | Typing text | The overlay takes the keyboard only while a text annotation is being typed |
 | Recognition engine | The one built into Windows, behind an interface so a better model can replace it in the helper |
-| Recording defaults | AV1, 60 frames a second; 120 and the display's own rate chosen per recording |
+| Recording defaults | H.264, 60 frames a second; 120 and the display's own rate chosen per recording (codec changed from AV1 on 2026-12-05, below) |
 | Window shots | As seen on screen inside the window's outline, corners cut transparent; "window alone" as a toggle |
+
+Answers the owner gave on 2026-12-05. These replace the earlier assumptions and open questions
+named in each row.
+
+| Topic | Decision |
+|---|---|
+| Overlay speed against idle memory | **In progress (being implemented).** The sleeping standby `shot` child keeps the GPU device and the duplication ready by default: about 56 MiB idle for resident and child together, about 15.5 ms from key to visible, and the exact GPU frame at the key. The GPU-frame rebuild stays as the fallback when no held frame is available. Overlay windows created in advance stay off. Closes [open question 23](#open-questions); see [Capture](#capture) and [Idle in the tray](#idle-in-the-tray) |
+| Recording length, size and disk | No length or size cap. When free space on the recording's disk falls to about 1 GB, the recording stops by itself, the file is finished and kept, and a notice says why |
+| Trim preview sound | The trim editor's preview plays the sound, in step with the picture |
+| Default recording quality | High quality, normal colour (4:2:0). Coloured text edges may be slightly soft; accepted |
+| Codec | H.264 by default; AV1 and HEVC offered as choices. No automatic switch between codecs: if a chosen AV1 or HEVC encoder cannot start, mdcap falls back to H.264 and says so; if H.264 cannot start, recording reports an error |
+| Recording source (Windows.Graphics.Capture or duplication) | **Pending:** decided from the step-0 measurements now running |
 
 ## Against Snipping Tool
 
@@ -239,7 +251,8 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
    60 ms target is now met only about half the time. Of that, the GDI copy (`BitBlt`) takes about
    34 ms, creating the picture window about 10 ms and waiting for the compositor (`DwmFlush`)
    about 7 ms. The copy can be as quick as 19 ms on this PC (S1 measured 29 and 54 ms).
-   Creating the overlay windows in advance is [open question 23](#open-questions).
+   Creating the overlay windows in advance stays off (owner, 2026-12-05,
+   [open question 23](#open-questions)).
 5. Only once the original is durable does the child start the GPU step, behind the overlay. It
    reads only the displays it is likely to need. Before there is a selection that is one
    speculative job for the display under the pointer; when the pointer has rested 100 ms on
@@ -427,7 +440,7 @@ keeping a reference in view.
    (the recording then follows that window, even when it moves or is covered) or press `F` for a
    display.
 2. A bar under the selection: sound (off, system, this application), frame rate (30, 60, 120,
-   display), codec (AV1, HEVC, H.264), pointer on or off, and **Record**. The last choices are kept.
+   display), codec (H.264, AV1, HEVC), pointer on or off, and **Record**. The last choices are kept.
    `Enter` starts.
 3. A countdown of three (can be turned off), then the overlay goes away. What stays: a thin frame
    just outside the recorded region and the bar hanging on it. Both are left out of the recording
@@ -442,7 +455,10 @@ keeping a reference in view.
 
 4. `Win+Shift+R` again, or **Stop**: the file is closed and the trim window opens (a setting can
    make stopping silent: saved, path copied, a notice shown). **Pause** stops frames and sound;
-   the file has no gap. **Discard** asks once.
+   the file has no gap. The pause point follows the muxer's pause contract in
+   `crates\mdcap-mux\NOTES.md`: sound stops at the end of a whole 1,024-sample block, which is
+   also the video checkpoint and the resume time; the AAC encoder is not drained at a pause (it
+   keeps running across it), only at stop, including stop while paused. **Discard** asks once.
 5. The tray icon is red with the time while recording.
 
 ### What is recorded
@@ -456,11 +472,20 @@ keeping a reference in view.
 - **Rate:** up to the display's own (143 on the owner's). If the encoder falls behind, frames are
   dropped at the source and counted; the count is shown on the bar and kept in the recording's
   record, so a dropped frame is never a secret.
-- **Codec:** AV1 by default, HEVC and H.264 as the other choices, through Media Foundation's
-  hardware encoders (NVENC on the owner's card), constant quality with a ceiling on the bit rate.
-  If the PC has no hardware encoder for the chosen codec, the others are offered; if it has none,
-  recording says so (the design does not hide a slow software encoder behind the button). See
-  spike S4.
+- **Source:** Windows.Graphics.Capture for a followed window. For a display or a region, the
+  choice between Windows.Graphics.Capture and DXGI duplication is **pending** the step-0
+  measurements now running (2026-12-05).
+- **Codec:** H.264 by default, AV1 and HEVC as the other choices (owner, 2026-12-05), through
+  Media Foundation's hardware encoders (NVENC on the owner's card), constant quality with a
+  ceiling on the bit rate. There is no automatic switch between codecs: if the chosen AV1 or
+  HEVC encoder cannot start, mdcap records in H.264 and says so; if H.264 cannot start,
+  recording reports the error (the design does not hide a slow software encoder behind the
+  button). See spike S4.
+- **Quality:** high by default, normal colour (4:2:0 chroma). Coloured text edges may come out
+  slightly soft; the owner accepted this on 2026-12-05.
+- **Length and disk:** no cap on length or size. When free space on the recording's disk falls
+  to about 1 GB, the recording stops by itself, the file is finished and kept, and a notice says
+  so (owner, 2026-12-05).
 - **Measured in S4** (synthetic 3440 x 1440 source at 143 frames a second, one minute each, with
   other spikes sharing the GPU): AV1 and H.264 held 143.000 with no dropped frame; HEVC held 137
   and dropped 360 frames in the minute, and none in a 15-second repeat. The cause of HEVC's
@@ -523,7 +548,8 @@ proved (see [Crates](#crates)).
 
 A small editor in the main window: the video, a timeline with a strip of frames, handles for the
 start and the end, and cuts in the middle (`I` and `O` mark, `X` cuts, `Ctrl+Z` undoes). Stepping
-frame by frame with the arrows. **Export:**
+frame by frame with the arrows. The preview plays the sound, in step with the picture (owner,
+2026-12-05). **Export:**
 
 - **MP4, exact:** the kept parts are encoded again on the GPU (fast for short clips), in the
   recording's codec or another of the three; H.264 here is the way to make a copy that plays
@@ -694,7 +720,9 @@ picture can be had as well.
     after the confirm (after the original is durable, for a quiet key), then uses A. Measured in
     M1 with confirms 150 and 300 ms after the overlay showed: the rebuilt picture 3 times of 3;
     at 450 ms, once of 3 (the two misses had slow disk writes). Holding a GPU device ready so that
-    the picture is the exact GPU frame at the key is [open question 23](#open-questions).
+    the picture is the exact GPU frame at the key was chosen by the owner on 2026-12-05 and is
+    in progress ([open question 23](#open-questions)); this rebuild stays as the fallback when
+    no held frame is available.
   - **Display asleep.** Duplication gives no frames while the display sleeps, so the GPU step is
     not started when the time since the last input has passed the power plan's display-off time;
     the picture is then the GDI copy and the record says so. This is an estimate of the display's
@@ -857,10 +885,16 @@ until the rebuild repaints it, the faithful picture and the HDR original come la
 rebuilt rather than taken at the key (see [Colour and HDR](#colour-and-hdr)), and live mode waits
 for the device. Keeping a device ready was measured again in M1 ([open question 23](#open-questions)).
 
-The GPU device and the duplication are created by the `shot` child behind the overlay, only after
-the original is durable (frame there 345 ms median after the key, measured in M1), and go when the
-child exits, so an idle mdcap holds no device and no capture session and costs the compositor
-nothing (see [Idle in the tray](#idle-in-the-tray)). If the device or duplication fails (a display
+**Owner's decision of 2026-12-05, in progress (being implemented):** the sleeping standby `shot`
+child keeps the GPU device and the duplication ready by default, so the key gets the exact GPU
+frame and the overlay is visible in about 15.5 ms (measured in M1), at about 56 MiB idle for
+resident and child together. The path described next (GDI copy first, the device and
+duplication created behind the overlay, the GPU-frame rebuild) stays as the fallback whenever no
+held frame is available. Overlay windows created in advance stay off.
+
+In that fallback, the GPU device and the duplication are created by the `shot` child behind the
+overlay, only after the original is durable (frame there 345 ms median after the key, measured
+in M1), and go when the child exits. If the device or duplication fails (a display
 driver without it, a remote session, the secure desktop: S1 saw access denied there), or the
 display seems asleep, the picture is the GDI copy from the key and its record says why.
 
@@ -1038,8 +1072,9 @@ for it:
   (medians, measured in S1) but held 54 to 154 MiB all day. Measured again in M1 with a standby
   child holding a device and duplication: 15.5 ms median to visible and the exact GPU frame, for
   about 56 MiB private (resident and standby together) and processor time while idle. **The
-  design does not keep one**; the GDI copy meets the 60 ms target without it (see
-  [Capture](#capture)). This is the owner's to decide ([open question 23](#open-questions)).
+  owner chose on 2026-12-05 to keep one** in the standby child by default (in progress); the
+  GDI-first path with the rebuild remains the fallback (see [Capture](#capture)). This trades
+  the idle memory and idle processor targets below for speed and the exact frame.
 
 Both are measured, not assumed: a test starts mdcap, leaves it idle for ten minutes and fails if
 the resident or the standby child used any processor time or grew.
@@ -1080,6 +1115,8 @@ GPU is not needed.
 | The library's disk is full | Cleans to the limit first; if still full, captures go to the clipboard only and the tray says so |
 | The helper crashes or stalls | Ended and restarted once; the export is offered again; PNG and JPEG never depend on it |
 | The encoder fails in mid-recording | The file is closed at the last whole piece; the notice says how much was kept |
+| Free space on the recording's disk falls to about 1 GB | The recording stops by itself, the file is finished and kept, and a notice says why (no length or size cap otherwise) |
+| The chosen AV1 or HEVC encoder cannot start | Records in H.264 and says so; if H.264 cannot start either, recording reports the error |
 | mdcap crashes | The toolkit's crash report; at the next start the journal is replayed, unfinished recordings are offered, hotkeys are taken again |
 | mdcap is not running when the key is pressed | Windows' own tool answers if its binding was left on; otherwise nothing. A scheduled task restarts mdcap after a crash (open question 9) |
 | UI Automation does not answer | Windows only, no elements, after 150 ms; asked again in the background |
@@ -1209,4 +1246,8 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
     duplication caused it, and a held duplication must be opened again after a display mode
     change (not tested). Separately: the GPU step runs inside the `shot` child, so a native crash
     in it ends the overlay (the original survives); a separate GPU helper process would contain
-    it, estimated at 20 to 35 ms more and 1 to 2 MiB (not built). Assumed: neither, as now.
+    it, estimated at 20 to 35 ms more and 1 to 2 MiB (not built). **Decided by the owner on
+    2026-12-05 (in progress):** warm, the standby child holding a device and duplication, by
+    default; the GPU-frame rebuild stays as the fallback when no held frame is available; the
+    overlay windows created in advance stay off. The separate GPU helper is not part of the
+    decision.
