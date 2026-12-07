@@ -134,6 +134,7 @@ fn check_hdr() -> ResultBox<()> {
             .args([
                 "shot",
                 "--standby",
+                "--low-memory",
                 "--no-clipboard",
                 "--hdr-copy-test",
                 "--library",
@@ -904,7 +905,13 @@ fn standby_windows_ab(root: &Path) -> ResultBox<()> {
     for precreate in [false, true] {
         let mut command = Command::new(std::env::current_exe()?);
         command
-            .args(["shot", "--standby", "--no-clipboard", "--library"])
+            .args([
+                "shot",
+                "--standby",
+                "--low-memory",
+                "--no-clipboard",
+                "--library",
+            ])
             .arg(root.join("library"))
             .arg("--folder")
             .arg(root.join("exports"))

@@ -35,4 +35,4 @@ pub use overlay::{
     activation_count, close_requested, drag_file, next_event, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, rebuild};
-pub use warm::{Warm, fp16_fixture};
+pub use warm::{KeyFrame, KeyFrameError, Warm, fp16_fixture};

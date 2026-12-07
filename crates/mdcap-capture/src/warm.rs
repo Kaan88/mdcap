@@ -1,9 +1,12 @@
-//! Windowless standby experiment. HWNDs exist only during a timed capture.
+//! Windowless standby devices and desktop duplications.
 
 use crate::{
-    Capture, Clock, desktop,
+    Capture, Clock, LiveFrame, desktop,
     flip::{Flip, frozen_texture, pump},
-    gpu::{Deadline, d3d, image, readback, white_levels},
+    gpu::{
+        Acquired, Deadline, ImageStatus, d3d, image, image_once, readback, readback_bgra,
+        white_levels,
+    },
     hdr, rebuild,
 };
 use mdcap_model::geom::Rect;
@@ -27,6 +30,7 @@ struct Output {
     output: IDXGIOutput6,
     rect: Rect,
     float: bool,
+    rotation: DXGI_MODE_ROTATION,
     duplication: Option<IDXGIOutputDuplication>,
     name: [u16; 32],
 }
@@ -54,7 +58,7 @@ struct Adapter {
     outputs: Vec<Output>,
 }
 
-/// Devices and optional duplications held between experimental captures.
+/// Devices and optional duplications held while the capture child sleeps.
 pub struct Warm {
     factory: IDXGIFactory1,
     adapters: Vec<Adapter>,
@@ -83,15 +87,13 @@ impl Warm {
                     if !desc.AttachedToDesktop.as_bool() {
                         continue;
                     }
-                    if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
-                        return Err("Warm experiment supports unrotated outputs".into());
-                    }
                     let rect = desktop::physical(desc.DesktopCoordinates);
                     outputs.push(Output {
                         output,
                         rect,
                         name: desc.DeviceName,
                         float: desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                        rotation: desc.Rotation,
                         duplication: None,
                     });
                 }
@@ -121,6 +123,51 @@ impl Warm {
         }
     }
 
+    /// Acquires the desktop image already available at the key, without waiting for a new one.
+    /// The one-shot standby is consumed. A replacement child opens fresh devices and duplications.
+    pub fn freeze(self, clock: Clock, key: u64) -> Result<KeyFrame, KeyFrameError> {
+        desktop::check_input_desktop().map_err(KeyFrameError::from_native)?;
+        // SAFETY: The factory is live and used synchronously on this thread.
+        if !unsafe { self.factory.IsCurrent() }.as_bool() {
+            return Err(KeyFrameError::Lost);
+        }
+        let mut outputs = Vec::new();
+        for adapter in self.adapters {
+            for output in adapter.outputs {
+                let duplication = output.duplication.ok_or(KeyFrameError::Lost)?;
+                // SAFETY: The queried output is live. No other thread uses its duplication.
+                let desc =
+                    unsafe { output.output.GetDesc1() }.map_err(KeyFrameError::from_native)?;
+                if !desc.AttachedToDesktop.as_bool()
+                    || desktop::physical(desc.DesktopCoordinates) != output.rect
+                    || desc.Rotation != output.rotation
+                    || (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+                        != output.float
+                {
+                    return Err(KeyFrameError::Lost);
+                }
+                let status = image_once(&duplication, 0).map_err(KeyFrameError::from_native)?;
+                let image = match status {
+                    ImageStatus::Image(frame, presented) => Some((frame, presented)),
+                    ImageStatus::Empty | ImageStatus::PointerOnly => None,
+                };
+                let frame = at_key(image, key)?;
+                outputs.push(KeyOutput {
+                    device: adapter.device.clone(),
+                    context: adapter.context.clone(),
+                    rect: output.rect,
+                    rotation: output.rotation,
+                    hdr_name: output.float.then_some(output.name),
+                    frame,
+                });
+            }
+        }
+        Ok(KeyFrame {
+            outputs,
+            acquired: clock.now(),
+        })
+    }
+
     /// Copies the acquired GPU texture and shows it directly through a flip chain.
     pub fn capture(&mut self, clock: Clock, key: u64) -> Result<(u32, u32), String> {
         let cancel = AtomicBool::new(false);
@@ -131,6 +178,9 @@ impl Warm {
         let mut frozen = Vec::new();
         for adapter in &mut self.adapters {
             for output in &mut adapter.outputs {
+                if output.rotation != DXGI_MODE_ROTATION_IDENTITY {
+                    return Err("The flip experiment requires unrotated outputs".into());
+                }
                 let duplication = match &output.duplication {
                     Some(held) => held.clone(),
                     None => output.open(&adapter.device).map_err(|e| e.to_string())?,
@@ -178,13 +228,135 @@ impl Warm {
     }
 }
 
+/// A complete desktop image acquired from the sleeping child's duplications at the hotkey.
+pub struct KeyFrame {
+    outputs: Vec<KeyOutput>,
+    /// Performance counter when the last output was acquired.
+    pub acquired: u64,
+}
+
+struct KeyOutput {
+    frame: Acquired,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    rect: Rect,
+    rotation: DXGI_MODE_ROTATION,
+    hdr_name: Option<[u16; 32]>,
+}
+
+/// A held duplication could not supply the key image.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyFrameError {
+    /// No desktop image was available at the key.
+    NoFrame,
+    /// The device, duplication or display topology changed.
+    Lost,
+    /// Another acquisition failure.
+    Failed(String),
+}
+
+impl KeyFrameError {
+    fn from_native(error: windows::core::Error) -> Self {
+        match error.code() {
+            DXGI_ERROR_ACCESS_LOST
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_SESSION_DISCONNECTED => Self::Lost,
+            _ => Self::Failed(error.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for KeyFrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoFrame => f.write_str("no desktop image available at the key"),
+            Self::Lost => f.write_str("held duplication or display topology changed"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+fn at_key<T>(image: Option<(T, u64)>, key: u64) -> Result<T, KeyFrameError> {
+    match image {
+        Some((frame, presented)) if presented <= key => Ok(frame),
+        _ => Err(KeyFrameError::NoFrame),
+    }
+}
+
+impl KeyFrame {
+    /// Rejects a partial or obsolete desktop before opening the captured picture.
+    pub fn matches(&self, displays: &[Rect]) -> bool {
+        self.outputs.len() == displays.len()
+            && displays
+                .iter()
+                .all(|rect| self.outputs.iter().any(|output| output.rect == *rect))
+    }
+
+    /// Reads the acquired images without sampling the desktop again. Call after the recovery
+    /// copy is durable. The caller transfers exclusive use of the immediate contexts here.
+    pub fn read(self) -> Result<Vec<LiveFrame>, String> {
+        let cancel = AtomicBool::new(false);
+        let time = Deadline {
+            start: Instant::now(),
+            cancel: &cancel,
+        };
+        let whites = self
+            .outputs
+            .iter()
+            .any(|output| output.hdr_name.is_some())
+            .then(white_levels)
+            .unwrap_or_default();
+        let mut frames = Vec::with_capacity(self.outputs.len());
+        for output in self.outputs {
+            let KeyOutput {
+                frame,
+                device,
+                context,
+                rect,
+                rotation,
+                hdr_name,
+            } = output;
+            if let Some(name) = hdr_name {
+                let white = whites
+                    .iter()
+                    .find(|(display, _)| *display == name)
+                    .map(|(_, white)| *white)
+                    .ok_or("DisplayConfig did not supply the SDR white level")?;
+                let rgba = readback(&device, &context, &frame.texture, rect, rotation, &time)?;
+                frame
+                    .release()
+                    .map_err(|e| KeyFrameError::from_native(e).to_string())?;
+                frames.push(LiveFrame::from_float(rect, rgba, white));
+            } else {
+                let bgra = readback_bgra(&device, &context, &frame.texture, rect, rotation, &time)?;
+                frame
+                    .release()
+                    .map_err(|e| KeyFrameError::from_native(e).to_string())?;
+                frames.push(LiveFrame {
+                    bounds: rect,
+                    bgra,
+                    rgba: Vec::new(),
+                    white: 1.0,
+                });
+            }
+        }
+        Ok(frames)
+    }
+}
+
 /// Measures the native GDI versus FP16 response and a changing patch at known colours.
 pub fn fp16_fixture() -> Result<String, String> {
     let warm = Warm::new(false)?;
     let (adapter, output) = warm
         .adapters
         .iter()
-        .find_map(|a| a.outputs.iter().find(|o| o.float).map(|o| (a, o)))
+        .find_map(|a| {
+            a.outputs
+                .iter()
+                .find(|o| o.float && o.rotation == DXGI_MODE_ROTATION_IDENTITY)
+                .map(|o| (a, o))
+        })
         .ok_or("No unrotated HDR output")?;
     let white = white_levels()
         .into_iter()
@@ -353,4 +525,38 @@ pub fn fp16_fixture() -> Result<String, String> {
         return Err(information);
     }
     Ok(information)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_image_presented_at_or_before_the_key_can_be_used() {
+        assert_eq!(
+            at_key(Some(("already composed", 100)), 100),
+            Ok("already composed")
+        );
+        assert_eq!(at_key(Some(((), 101)), 100), Err(KeyFrameError::NoFrame));
+        assert_eq!(at_key::<()>(None, 100), Err(KeyFrameError::NoFrame));
+    }
+
+    #[test]
+    fn invalidated_duplication_and_device_errors_are_reported_as_loss() {
+        for code in [
+            DXGI_ERROR_ACCESS_LOST,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_SESSION_DISCONNECTED,
+        ] {
+            assert_eq!(
+                KeyFrameError::from_native(windows::core::Error::from_hresult(code)),
+                KeyFrameError::Lost
+            );
+        }
+        assert!(matches!(
+            KeyFrameError::from_native(windows::core::Error::from_hresult(DXGI_ERROR_INVALID_CALL)),
+            KeyFrameError::Failed(_)
+        ));
+    }
 }
