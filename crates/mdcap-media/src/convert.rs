@@ -1,22 +1,32 @@
 //! GPU conversion of captured frames: BGRA to BT.709 limited-range NV12, and FP16 scRGB to SDR
 //! then NV12 (step R7).
 //!
-//! One [`Converter`] serves one output size. [`Converter::convert`] draws two full-screen passes
-//! on the capture device: luma into the Y plane and chroma (the mean of each 2x2 block of the
-//! SDR picture) into the UV plane of a pooled NV12 texture. FP16 scRGB is tone mapped first as in
-//! the S6 spike: divided by the display's SDR white, pixels still above 1 are scaled down by
-//! their largest channel (the hue stays), then sRGB-encoded; so an SDR window on an HDR display
-//! keeps exactly the numbers the application drew.
+//! One [`Converter`] serves one source size. [`Converter::convert`] draws two full-screen passes
+//! on the capture device: luma into the Y plane and chroma (left-sited, filtered 1:2:1 across and
+//! averaged over two rows) into the UV plane of a pooled NV12 texture. FP16 scRGB is tone mapped
+//! first as in the S6 spike: divided by the display's SDR white, pixels still above 1 are scaled
+//! down by their largest channel (the hue stays), then sRGB-encoded; so an SDR window on an HDR
+//! display keeps exactly the numbers the application drew.
+//!
+//! An odd source size (a whole odd-sized display) is padded to even by repeating the edge pixel;
+//! [`Nv12Frame::visible_width`] and `visible_height` keep the true size for the encoder's SPS
+//! crop.
+//!
+//! The work is flushed before `convert` returns, so a source buffer (a WGC pool buffer that goes
+//! back to the system when its [`Frame`] drops) is safe to release at once. The draw sequence runs
+//! inside the device's multithread lock and sets every pipeline state it depends on, so it can
+//! share the device with the capture and encoder threads.
 //!
 //! The output textures come from a fixed pool (render target and shader resource bound, so the
-//! Media Foundation encoder can take them). An [`Nv12Frame`] returns its texture to the pool when
-//! dropped; when all are out [`ConvertError::PoolExhausted`] is returned (the recorder counts it as
-//! a dropped frame).
+//! Media Foundation encoder can take them), reused first-in first-out. An [`Nv12Frame`] returns its
+//! texture to the pool when dropped; when all are out [`ConvertError::PoolExhausted`] is returned
+//! (the recorder counts it as a dropped frame).
 
 use crate::source::Frame;
 use std::{
+    collections::VecDeque,
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use windows::{
     Win32::Graphics::{
@@ -27,32 +37,66 @@ use windows::{
         },
         Direct3D11::{
             D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-            D3D11_BUFFER_DESC, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
-            D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_TEX2D_RTV, D3D11_TEXTURE2D_DESC,
-            D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer, ID3D11ClassLinkage, ID3D11Device,
-            ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-            ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+            D3D11_BUFFER_DESC, D3D11_FORMAT_SUPPORT_RENDER_TARGET, D3D11_RENDER_TARGET_VIEW_DESC,
+            D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_TEX2D_RTV,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer,
+            ID3D11ClassLinkage, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+            ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
+            ID3D11VertexShader,
         },
         Dxgi::Common::{
             DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
             DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
         },
     },
-    core::{PCSTR, s},
+    core::{Interface, PCSTR, s},
 };
 
 const SHADER: &str = include_str!("convert.hlsl");
 
 /// Pictures in the pool by default: the encoder's queue plus the one being drawn.
-pub const DEFAULT_POOL: usize = 6;
+pub const DEFAULT_POOL: usize = 8;
+
+/// A display's SDR white level as the scRGB multiple of 80 nits (1.0 is 80 nits), the way the
+/// screenshot path takes it: the system's `SDRWhiteLevel` divided by 1000.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SdrWhite(f32);
+
+impl SdrWhite {
+    /// The largest multiple accepted (4000 nits), far above any real setting.
+    pub const MAX: f32 = 50.;
+
+    /// From the system's `DISPLAYCONFIG_SDR_WHITE_LEVEL::SDRWhiteLevel` (1000 is 80 nits).
+    pub fn from_level(level: u32) -> Result<Self, ConvertError> {
+        Self::from_scrgb(level as f32 / 1000.)
+    }
+
+    /// From the scRGB multiple directly. Zero, negative, non-finite or absurd values are errors.
+    pub fn from_scrgb(multiple: f32) -> Result<Self, ConvertError> {
+        if multiple.is_finite() && multiple > 0. && multiple <= Self::MAX {
+            Ok(Self(multiple))
+        } else {
+            Err(ConvertError::BadWhite(multiple))
+        }
+    }
+
+    /// The scRGB multiple (1.0 is 80 nits).
+    pub fn scrgb(self) -> f32 {
+        self.0
+    }
+}
 
 /// A conversion failure.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ConvertError {
     /// The frame is not the size or format this converter was made for.
     Mismatch(String),
     /// Every output texture is still held downstream.
     PoolExhausted,
+    /// The SDR white level is not a usable number.
+    BadWhite(f32),
+    /// The device cannot render to NV12 textures.
+    NoNv12(String),
     /// A Direct3D call failed at the named stage.
     Gpu {
         /// The call.
@@ -67,6 +111,8 @@ impl fmt::Display for ConvertError {
         match self {
             ConvertError::Mismatch(m) => write!(f, "frame does not fit the converter: {m}"),
             ConvertError::PoolExhausted => write!(f, "no free NV12 texture in the pool"),
+            ConvertError::BadWhite(v) => write!(f, "unusable SDR white level {v}"),
+            ConvertError::NoNv12(m) => write!(f, "this graphics device cannot draw to NV12: {m}"),
             ConvertError::Gpu { stage, detail } => write!(f, "{stage}: {detail}"),
         }
     }
@@ -88,19 +134,23 @@ struct Slot {
     chroma: ID3D11RenderTargetView,
 }
 
-type Free = Arc<Mutex<Vec<Slot>>>;
+type Free = Arc<Mutex<VecDeque<Slot>>>;
 
 /// One converted picture. Dropping it returns the texture to the pool.
+///
+/// The encoder must keep this value alive until the Media Foundation transform has released the
+/// sample built from [`Nv12Frame::texture`]; dropping it earlier lets the converter overwrite the
+/// texture while the encoder may still read it.
 pub struct Nv12Frame {
     slot: Option<Slot>,
     pool: Free,
-    /// Texture width in pixels (even).
+    /// Texture width in pixels (even; the source width rounded up).
     pub width: u32,
-    /// Texture height in pixels (even).
+    /// Texture height in pixels (even; the source height rounded up).
     pub height: u32,
-    /// Visible width, copied from the source frame (SPS cropping).
+    /// Visible width, from the source frame (SPS cropping).
     pub visible_width: u32,
-    /// Visible height, copied from the source frame.
+    /// Visible height, from the source frame.
     pub visible_height: u32,
     /// The source frame's QPC timestamp.
     pub qpc: i64,
@@ -118,28 +168,35 @@ impl Drop for Nv12Frame {
         if let Some(slot) = self.slot.take()
             && let Ok(mut free) = self.pool.lock()
         {
-            free.push(slot);
+            free.push_back(slot);
         }
     }
 }
 
-/// Converts captured frames of one size to NV12.
-pub struct Converter {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    width: u32,
-    height: u32,
-    vertex: ID3D11VertexShader,
-    luma: ID3D11PixelShader,
-    chroma: ID3D11PixelShader,
-    params: ID3D11Buffer,
-    free: Free,
-    pool_size: usize,
+/// Compiled shader bytecode, shared by every converter in the process.
+struct Blobs {
+    vertex: Vec<u8>,
+    luma: Vec<u8>,
+    chroma: Vec<u8>,
 }
 
-fn compile(entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob, ConvertError> {
+fn blobs() -> Result<&'static Blobs, ConvertError> {
+    static BLOBS: OnceLock<Result<Blobs, ConvertError>> = OnceLock::new();
+    BLOBS
+        .get_or_init(|| {
+            Ok(Blobs {
+                vertex: compile(s!("vertex"), s!("vs_4_0"))?,
+                luma: compile(s!("luma_pass"), s!("ps_4_0"))?,
+                chroma: compile(s!("chroma_pass"), s!("ps_4_0"))?,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn compile(entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>, ConvertError> {
     let mut code = None;
-    let mut errors = None;
+    let mut errors: Option<ID3DBlob> = None;
     // SAFETY: The source slice outlives the call; the blobs are owned by the out parameters.
     let result = unsafe {
         D3DCompile(
@@ -156,78 +213,104 @@ fn compile(entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob, ConvertError> {
             Some(&mut errors),
         )
     };
-    if let Err(e) = result {
-        let text = errors
-            .map(|b: ID3DBlob| {
-                // SAFETY: The blob buffer is valid for its reported size.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-                };
-                String::from_utf8_lossy(bytes).into_owned()
-            })
-            .unwrap_or_default();
-        return Err(ConvertError::Gpu {
+    let text = |b: &ID3DBlob| {
+        // SAFETY: The blob buffer is valid for its reported size while the blob lives.
+        unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) }
+            .to_vec()
+    };
+    match (result, code) {
+        (Ok(()), Some(code)) => Ok(text(&code)),
+        (result, _) => Err(ConvertError::Gpu {
             stage: "D3DCompile",
-            detail: format!("{e} {text}"),
-        });
+            detail: format!(
+                "{} {}",
+                result.err().map(|e| e.to_string()).unwrap_or_default(),
+                errors
+                    .map(|b| String::from_utf8_lossy(&text(&b)).into_owned())
+                    .unwrap_or_default()
+            ),
+        }),
     }
-    code.ok_or(ConvertError::Gpu {
-        stage: "D3DCompile",
-        detail: "no code".into(),
-    })
 }
 
-fn bytes(blob: &ID3DBlob) -> &[u8] {
-    // SAFETY: The blob buffer is valid for its reported size while the blob lives.
-    unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+/// Holds the device's multithread lock for the life of the guard.
+struct Locked<'a>(&'a ID3D11Multithread);
+
+impl<'a> Locked<'a> {
+    fn new(lock: &'a ID3D11Multithread) -> Self {
+        // SAFETY: Enter and Leave are paired by this guard.
+        unsafe { lock.Enter() };
+        Self(lock)
     }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Pairs the Enter in `new`.
+        unsafe { self.0.Leave() };
+    }
+}
+
+/// Converts captured frames of one size to NV12.
+pub struct Converter {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    lock: ID3D11Multithread,
+    /// The source size.
+    source: (u32, u32),
+    /// The NV12 size: the source size rounded up to even.
+    padded: (u32, u32),
+    vertex: ID3D11VertexShader,
+    luma: ID3D11PixelShader,
+    chroma: ID3D11PixelShader,
+    params: ID3D11Buffer,
+    free: Free,
+    pool_size: usize,
+    /// A shader-readable copy target for sources that cannot be bound as shader resources.
+    scratch: Mutex<Option<ID3D11Texture2D>>,
 }
 
 impl Converter {
-    /// Makes a converter for pictures of `width` x `height` (both even) on `device`, with
-    /// `pool` output textures and the display's SDR white level in nits (80 when unknown; only
-    /// FP16 input uses it).
+    /// Makes a converter for sources of `width` x `height` pixels (any size) on `device`, with
+    /// `pool` output textures ([`DEFAULT_POOL`] is a good number).
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         width: u32,
         height: u32,
         pool: usize,
-        sdr_white_nits: f32,
     ) -> Result<Self, ConvertError> {
-        if width == 0
-            || height == 0
-            || !width.is_multiple_of(2)
-            || !height.is_multiple_of(2)
-            || pool == 0
-        {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 || pool == 0 {
             return Err(ConvertError::Mismatch(format!(
                 "{width}x{height} with {pool} textures"
             )));
         }
-        let vs = compile(s!("vertex"), s!("vs_5_0"))?;
-        let ps_luma = compile(s!("luma_pass"), s!("ps_5_0"))?;
-        let ps_chroma = compile(s!("chroma_pass"), s!("ps_5_0"))?;
+        // SAFETY: Format support query on a live device.
+        let support = unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
+            .map_err(|e| ConvertError::NoNv12(e.to_string()))?;
+        if support & D3D11_FORMAT_SUPPORT_RENDER_TARGET.0 as u32 == 0 {
+            return Err(ConvertError::NoNv12(
+                "NV12 is not a render target format on this adapter".into(),
+            ));
+        }
+        let lock: ID3D11Multithread = device.cast().map_err(gpu("Multithread interface"))?;
+        let code = blobs()?;
+        let padded = (width.next_multiple_of(2), height.next_multiple_of(2));
+        let missing = || ConvertError::Gpu {
+            stage: "create",
+            detail: "no object returned".into(),
+        };
         // SAFETY: Plain resource creation on a live device.
         unsafe {
             let (mut vertex, mut luma, mut chroma, mut params) = (None, None, None, None);
             device
-                .CreateVertexShader(bytes(&vs), None::<&ID3D11ClassLinkage>, Some(&mut vertex))
+                .CreateVertexShader(&code.vertex, None::<&ID3D11ClassLinkage>, Some(&mut vertex))
                 .map_err(gpu("CreateVertexShader"))?;
             device
-                .CreatePixelShader(
-                    bytes(&ps_luma),
-                    None::<&ID3D11ClassLinkage>,
-                    Some(&mut luma),
-                )
+                .CreatePixelShader(&code.luma, None::<&ID3D11ClassLinkage>, Some(&mut luma))
                 .map_err(gpu("CreatePixelShader"))?;
             device
-                .CreatePixelShader(
-                    bytes(&ps_chroma),
-                    None::<&ID3D11ClassLinkage>,
-                    Some(&mut chroma),
-                )
+                .CreatePixelShader(&code.chroma, None::<&ID3D11ClassLinkage>, Some(&mut chroma))
                 .map_err(gpu("CreatePixelShader"))?;
             device
                 .CreateBuffer(
@@ -241,28 +324,24 @@ impl Converter {
                     Some(&mut params),
                 )
                 .map_err(gpu("CreateBuffer"))?;
-            let missing = || ConvertError::Gpu {
-                stage: "create",
-                detail: "no object returned".into(),
-            };
-            let mut free = Vec::with_capacity(pool);
+            let mut free = VecDeque::with_capacity(pool);
             for _ in 0..pool {
-                free.push(make_slot(device, width, height)?);
+                free.push_back(make_slot(device, padded.0, padded.1)?);
             }
-            let this = Self {
+            Ok(Self {
                 device: device.clone(),
                 context: context.clone(),
-                width,
-                height,
+                lock,
+                source: (width, height),
+                padded,
                 vertex: vertex.ok_or_else(missing)?,
                 luma: luma.ok_or_else(missing)?,
                 chroma: chroma.ok_or_else(missing)?,
                 params: params.ok_or_else(missing)?,
                 free: Arc::new(Mutex::new(free)),
                 pool_size: pool,
-            };
-            this.set_sdr_white(sdr_white_nits, false);
-            Ok(this)
+                scratch: Mutex::new(None),
+            })
         }
     }
 
@@ -281,34 +360,15 @@ impl Converter {
         &self.device
     }
 
-    fn set_sdr_white(&self, nits: f32, hdr: bool) {
-        let white = (if nits > 0. { nits } else { 80. }) / 80.;
-        let data = [
-            1. / white,
-            if hdr { 1. } else { 0. },
-            self.width as f32,
-            self.height as f32,
-        ];
-        // SAFETY: `data` is 16 bytes, the buffer's size.
-        unsafe {
-            self.context
-                .UpdateSubresource(&self.params, 0, None, data.as_ptr().cast(), 0, 0);
-        }
-    }
-
-    /// Converts `frame` to NV12. Queues GPU work on the context and returns without waiting;
-    /// the encoder's reads are ordered after it on the same device. `sdr_white_nits` is the
-    /// display's SDR white level for this frame (used for FP16 input only).
-    pub fn convert(
-        &self,
-        frame: &Frame<'_>,
-        sdr_white_nits: f32,
-    ) -> Result<Nv12Frame, ConvertError> {
+    /// Converts `frame` to NV12. The GPU work is submitted (flushed) before this returns, so the
+    /// frame's buffer may be released at once; the encoder's reads are ordered after it on the
+    /// same device. `white` is the display's SDR white level for this frame (FP16 input only).
+    pub fn convert(&self, frame: &Frame<'_>, white: SdrWhite) -> Result<Nv12Frame, ConvertError> {
         let mut out = self.convert_texture(
             &frame.texture,
             frame.format,
             (frame.width, frame.height),
-            sdr_white_nits,
+            white,
         )?;
         out.visible_width = frame.visible_width;
         out.visible_height = frame.visible_height;
@@ -322,7 +382,7 @@ impl Converter {
         texture: &ID3D11Texture2D,
         format: DXGI_FORMAT,
         size: (u32, u32),
-        sdr_white_nits: f32,
+        white: SdrWhite,
     ) -> Result<Nv12Frame, ConvertError> {
         let hdr = match format {
             DXGI_FORMAT_B8G8R8A8_UNORM => false,
@@ -331,42 +391,61 @@ impl Converter {
                 return Err(ConvertError::Mismatch(format!("pixel format {}", other.0)));
             }
         };
-        if size != (self.width, self.height) {
+        if size != self.source {
             return Err(ConvertError::Mismatch(format!(
                 "frame {}x{}, converter {}x{}",
-                size.0, size.1, self.width, self.height
+                size.0, size.1, self.source.0, self.source.1
             )));
         }
         let slot = self
             .free
             .lock()
             .map_err(|_| ConvertError::PoolExhausted)?
-            .pop()
+            .pop_front()
             .ok_or(ConvertError::PoolExhausted)?;
         let out = Nv12Frame {
             slot: Some(slot.clone()),
             pool: self.free.clone(),
-            width: self.width,
-            height: self.height,
-            visible_width: self.width,
-            visible_height: self.height,
+            width: self.padded.0,
+            height: self.padded.1,
+            visible_width: self.source.0,
+            visible_height: self.source.1,
             qpc: 0,
         };
+        let data = [
+            1. / white.scrgb(),
+            if hdr { 1. } else { 0. },
+            self.source.0 as f32,
+            self.source.1 as f32,
+        ];
+        let _guard = Locked::new(&self.lock);
+        let readable = self.readable(texture)?;
         let mut view: Option<ID3D11ShaderResourceView> = None;
-        // SAFETY: The frame texture and the converter's objects belong to the same device.
+        // SAFETY: The texture and the converter's objects belong to the same device, and the
+        // device's lock is held.
         unsafe {
             self.device
-                .CreateShaderResourceView(texture, None, Some(&mut view))
+                .CreateShaderResourceView(&readable, None, Some(&mut view))
                 .map_err(gpu("CreateShaderResourceView"))?;
-            self.set_sdr_white(sdr_white_nits, hdr);
             let ctx = &self.context;
+            ctx.UpdateSubresource(&self.params, 0, None, data.as_ptr().cast(), 0, 0);
+            ctx.IASetInputLayout(None);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vertex, None);
+            ctx.GSSetShader(None, None);
+            ctx.RSSetState(None);
+            ctx.OMSetBlendState(None, None, 0xffff_ffff);
+            ctx.OMSetDepthStencilState(None, 0);
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
             ctx.PSSetShaderResources(0, Some(&[view]));
             for (shader, target, w, h) in [
-                (&self.luma, &slot.luma, self.width, self.height),
-                (&self.chroma, &slot.chroma, self.width / 2, self.height / 2),
+                (&self.luma, &slot.luma, self.padded.0, self.padded.1),
+                (
+                    &self.chroma,
+                    &slot.chroma,
+                    self.padded.0 / 2,
+                    self.padded.1 / 2,
+                ),
             ] {
                 ctx.PSSetShader(shader, None);
                 ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -380,8 +459,63 @@ impl Converter {
             }
             ctx.OMSetRenderTargets(None, None);
             ctx.PSSetShaderResources(0, Some(&[None]));
+            // The capture buffer goes back to the system when its frame drops.
+            ctx.Flush();
         }
         Ok(out)
+    }
+
+    /// The texture itself when it can be read by a shader, else a copy of it.
+    fn readable(&self, texture: &ID3D11Texture2D) -> Result<ID3D11Texture2D, ConvertError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Reads the description of a live texture.
+        unsafe { texture.GetDesc(&mut desc) };
+        if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 {
+            return Ok(texture.clone());
+        }
+        let mut scratch = self
+            .scratch
+            .lock()
+            .map_err(|_| ConvertError::PoolExhausted)?;
+        let fits = scratch.as_ref().is_some_and(|t| {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: Reads the description of a live texture.
+            unsafe { t.GetDesc(&mut d) };
+            (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format)
+        });
+        if !fits {
+            let mut t = None;
+            // SAFETY: Plain texture creation.
+            unsafe {
+                self.device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: desc.Width,
+                        Height: desc.Height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: desc.Format,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut t),
+                )
+            }
+            .map_err(gpu("CreateTexture2D(scratch)"))?;
+            *scratch = t;
+        }
+        let copy = scratch.clone().ok_or(ConvertError::Gpu {
+            stage: "scratch",
+            detail: "no texture".into(),
+        })?;
+        // SAFETY: Both textures are on this device; the device lock is held by the caller.
+        unsafe { self.context.CopyResource(&copy, texture) };
+        Ok(copy)
     }
 }
 
@@ -441,16 +575,19 @@ fn make_slot(device: &ID3D11Device, width: u32, height: u32) -> Result<Slot, Con
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use crate::source::{CaptureSource, Pixel, SourceOptions, Target, WgcSource};
+    use mdcap_model::geom::Rect;
+    use std::time::{Duration, Instant};
     use windows::Win32::{
-        Foundation::HMODULE,
+        Foundation::{HMODULE, POINT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             Direct3D11::{
                 D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-                D3D11_SDK_VERSION, D3D11_USAGE_STAGING, D3D11CreateDevice,
+                D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_USAGE_STAGING, D3D11CreateDevice,
             },
+            Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
         },
     };
 
@@ -474,15 +611,46 @@ mod tests {
         dev.zip(ctx)
     }
 
+    /// The device, or a printed skip line.
+    fn gpu_or_skip(test: &str) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        let d = device();
+        if d.is_none() {
+            eprintln!("SKIPPED {test}: no hardware Direct3D 11 device");
+        }
+        d
+    }
+
+    fn white(nits: f32) -> SdrWhite {
+        SdrWhite::from_scrgb(nits / 80.).unwrap()
+    }
+
     struct Src(ID3D11Texture2D, DXGI_FORMAT, (u32, u32));
 
-    fn source_frame(
+    /// A source texture; `px(x, y)` gives linear/encoded RGB, written as BGRA8 (0..1 values) or
+    /// FP16 scRGB as given.
+    fn source(
         dev: &ID3D11Device,
         format: DXGI_FORMAT,
         w: u32,
         h: u32,
-        data: Option<&[u8]>,
+        px: impl Fn(u32, u32) -> [f32; 3],
     ) -> Src {
+        let fp16 = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let mut data = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let c = px(x, y);
+                if fp16 {
+                    for v in [c[0], c[1], c[2], 1.] {
+                        data.extend_from_slice(&half(v));
+                    }
+                } else {
+                    for v in [c[2], c[1], c[0], 1.] {
+                        data.push((v * 255. + 0.5) as u8);
+                    }
+                }
+            }
+        }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -497,35 +665,41 @@ mod tests {
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
-        let texel = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            8
-        } else {
-            4
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: w * if fp16 { 8 } else { 4 },
+            SysMemSlicePitch: 0,
         };
-        let init = data.map(
-            |d| windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA {
-                pSysMem: d.as_ptr().cast(),
-                SysMemPitch: w * texel,
-                SysMemSlicePitch: 0,
-            },
-        );
         let mut t = None;
-        // SAFETY: `init` points at `w*h*texel` bytes that outlive the call.
+        // SAFETY: `init` points at the packed pixels, which outlive the call.
         unsafe {
-            dev.CreateTexture2D(&desc, init.as_ref().map(|i| i as *const _), Some(&mut t))
-                .unwrap();
-        }
+            dev.CreateTexture2D(&desc, Some(&init), Some(&mut t))
+                .unwrap()
+        };
         Src(t.unwrap(), format, (w, h))
     }
 
-    /// Reads the NV12 texture back: (Y plane rows, UV plane rows) tightly packed.
-    fn read_back(
-        dev: &ID3D11Device,
-        ctx: &ID3D11DeviceContext,
-        tex: &ID3D11Texture2D,
-        w: u32,
-        h: u32,
-    ) -> (Vec<u8>, Vec<u8>) {
+    struct Planes {
+        w: usize,
+        y: Vec<u8>,
+        uv: Vec<u8>,
+    }
+
+    impl Planes {
+        fn y(&self, x: usize, y: usize) -> u8 {
+            self.y[y * self.w + x]
+        }
+        fn cb(&self, x: usize, y: usize) -> u8 {
+            self.uv[y * self.w + 2 * x]
+        }
+        fn cr(&self, x: usize, y: usize) -> u8 {
+            self.uv[y * self.w + 2 * x + 1]
+        }
+    }
+
+    /// Reads the NV12 texture back through a staging copy.
+    fn read_back(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, out: &Nv12Frame) -> Planes {
+        let (w, h) = (out.width, out.height);
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -545,7 +719,7 @@ mod tests {
         unsafe {
             dev.CreateTexture2D(&desc, None, Some(&mut stage)).unwrap();
             let stage = stage.unwrap();
-            ctx.CopyResource(&stage, tex);
+            ctx.CopyResource(&stage, out.texture());
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
             let base = m.pData.cast::<u8>();
@@ -560,17 +734,17 @@ mod tests {
                 uv.extend_from_slice(std::slice::from_raw_parts(base.add((h + r) * pitch), w));
             }
             ctx.Unmap(&stage, 0);
-            (y, uv)
+            Planes { w, y, uv }
         }
     }
 
     /// CPU reference: sRGB-encoded 0..1 RGB to limited-range BT.709 (Y, Cb, Cr).
-    fn reference(r: f32, g: f32, b: f32) -> [f32; 3] {
-        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    fn reference(c: [f32; 3]) -> [f32; 3] {
+        let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
         [
             16. + 219. * y,
-            128. + 224. * (b - y) / 1.8556,
-            128. + 224. * (r - y) / 1.5748,
+            128. + 224. * (c[2] - y) / 1.8556,
+            128. + 224. * (c[0] - y) / 1.5748,
         ]
     }
 
@@ -583,8 +757,7 @@ mod tests {
         let sign = ((bits >> 16) & 0x8000) as u16;
         let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
         let mant = ((bits >> 13) & 0x3ff) as u16;
-        let h = sign | ((exp as u16) << 10) | mant;
-        h.to_le_bytes()
+        (sign | ((exp as u16) << 10) | mant).to_le_bytes()
     }
 
     fn srgb_encode(v: f32) -> f32 {
@@ -613,165 +786,264 @@ mod tests {
         );
     }
 
+    fn check(p: &Planes, x: usize, y: usize, rgb: [f32; 3], tol: f32, what: &str) {
+        let want = reference(rgb);
+        near(p.y(x, y), want[0], tol, &format!("Y {what}"));
+        near(p.cb(x / 2, y / 2), want[1], tol, &format!("Cb {what}"));
+        near(p.cr(x / 2, y / 2), want[2], tol, &format!("Cr {what}"));
+    }
+
+    #[test]
+    fn white_levels_are_checked() {
+        assert_eq!(SdrWhite::from_level(1000).unwrap().scrgb(), 1.);
+        assert_eq!(SdrWhite::from_level(3000).unwrap().scrgb(), 3.);
+        for bad in [0., -1., f32::NAN, f32::INFINITY, 51.] {
+            assert!(SdrWhite::from_scrgb(bad).is_err(), "{bad}");
+        }
+        assert!(SdrWhite::from_level(0).is_err());
+    }
+
     #[test]
     fn sdr_colours_match_reference() {
-        let Some((dev, ctx)) = device() else {
-            eprintln!("no GPU, skipped");
+        let Some((dev, ctx)) = gpu_or_skip("sdr_colours_match_reference") else {
             return;
         };
-        let (w, h) = (64u32, 64u32);
-        let conv = Converter::new(&dev, &ctx, w, h, 2, 80.).expect("converter");
+        let conv = Converter::new(&dev, &ctx, 64, 64, 2).expect("converter");
         for c in COLOURS {
-            let px = [
-                (c[2] * 255. + 0.5) as u8,
-                (c[1] * 255. + 0.5) as u8,
-                (c[0] * 255. + 0.5) as u8,
-                255,
-            ];
-            let data: Vec<u8> = px
-                .iter()
-                .copied()
-                .cycle()
-                .take((w * h * 4) as usize)
-                .collect();
-            let frame = source_frame(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, w, h, Some(&data));
-            let out = conv
-                .convert_texture(&frame.0, frame.1, frame.2, 80.)
-                .expect("convert");
-            let (y, uv) = read_back(&dev, &ctx, out.texture(), w, h);
-            let want = reference(
-                f32::from(px[2]) / 255.,
-                f32::from(px[1]) / 255.,
-                f32::from(px[0]) / 255.,
-            );
-            let i = (w * 10 + 10) as usize;
-            near(y[i], want[0], 1.5, &format!("Y {c:?}"));
-            near(
-                uv[2 * 5 + 5 * w as usize],
-                want[1],
+            let s = source(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 64, 64, |_, _| c);
+            let out = conv.convert_texture(&s.0, s.1, s.2, white(80.)).unwrap();
+            let p = read_back(&dev, &ctx, &out);
+            check(
+                &p,
+                10,
+                10,
+                c.map(|v| (v * 255. + 0.5).floor() / 255.),
                 1.5,
-                &format!("Cb {c:?}"),
-            );
-            near(
-                uv[2 * 5 + 5 * w as usize + 1],
-                want[2],
-                1.5,
-                &format!("Cr {c:?}"),
+                &format!("{c:?}"),
             );
         }
     }
 
     #[test]
     fn hdr_colours_tone_map_at_two_white_levels() {
-        let Some((dev, ctx)) = device() else {
-            eprintln!("no GPU, skipped");
+        let Some((dev, ctx)) = gpu_or_skip("hdr_colours_tone_map_at_two_white_levels") else {
             return;
         };
-        let (w, h) = (64u32, 64u32);
-        let conv = Converter::new(&dev, &ctx, w, h, 2, 80.).expect("converter");
-        for white_nits in [80f32, 240.] {
-            let white = white_nits / 80.;
+        let conv = Converter::new(&dev, &ctx, 64, 64, 2).expect("converter");
+        for nits in [80f32, 240.] {
+            let w = nits / 80.;
             // Linear scRGB: SDR colours at the white level, plus one highlight above it.
-            let mut cases: Vec<[f32; 3]> = COLOURS.iter().map(|c| c.map(|v| v * white)).collect();
-            cases.push([white * 2., white * 0.5, 0.]);
+            let mut cases: Vec<[f32; 3]> = COLOURS.iter().map(|c| c.map(|v| v * w)).collect();
+            cases.push([w * 2., w * 0.5, 0.]);
             for lin in cases {
-                let mut data = Vec::new();
-                for _ in 0..w * h {
-                    for v in [lin[0], lin[1], lin[2], 1.] {
-                        data.extend_from_slice(&half(v));
-                    }
-                }
-                let frame = source_frame(&dev, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, Some(&data));
-                let out = conv
-                    .convert_texture(&frame.0, frame.1, frame.2, white_nits)
-                    .expect("convert");
-                let (y, uv) = read_back(&dev, &ctx, out.texture(), w, h);
-                let mut n = lin.map(|v| v / white);
+                let s = source(&dev, DXGI_FORMAT_R16G16B16A16_FLOAT, 64, 64, |_, _| lin);
+                let out = conv.convert_texture(&s.0, s.1, s.2, white(nits)).unwrap();
+                let p = read_back(&dev, &ctx, &out);
+                let mut n = lin.map(|v| v / w);
                 let peak = n.iter().copied().fold(0., f32::max);
                 if peak > 1.000977 {
                     n = n.map(|v| v / peak);
                 }
-                let e = n.map(srgb_encode);
-                let want = reference(e[0], e[1], e[2]);
-                let tag = format!("{lin:?} white {white_nits}");
-                near(y[(w * 10 + 10) as usize], want[0], 2., &format!("Y {tag}"));
-                near(
-                    uv[2 * 5 + 5 * w as usize],
-                    want[1],
+                check(
+                    &p,
+                    10,
+                    10,
+                    n.map(srgb_encode),
                     2.,
-                    &format!("Cb {tag}"),
-                );
-                near(
-                    uv[2 * 5 + 5 * w as usize + 1],
-                    want[2],
-                    2.,
-                    &format!("Cr {tag}"),
+                    &format!("{lin:?} white {nits}"),
                 );
             }
         }
     }
 
     #[test]
-    fn pool_recycles_and_exhausts() {
-        let Some((dev, ctx)) = device() else {
+    fn quadrants_land_in_the_right_places_in_both_planes() {
+        let Some((dev, ctx)) = gpu_or_skip("quadrants") else {
             return;
         };
-        let conv = Converter::new(&dev, &ctx, 16, 16, 2, 80.).expect("converter");
-        let frame = source_frame(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 16, 16, None);
-        let a = conv
-            .convert_texture(&frame.0, frame.1, frame.2, 80.)
-            .unwrap();
-        let b = conv
-            .convert_texture(&frame.0, frame.1, frame.2, 80.)
-            .unwrap();
-        assert_eq!(
-            conv.convert_texture(&frame.0, frame.1, frame.2, 80.).err(),
-            Some(ConvertError::PoolExhausted)
-        );
+        let quad = [
+            [1., 0., 0.], // top left
+            [0., 1., 0.], // top right
+            [0., 0., 1.], // bottom left
+            [1., 1., 1.], // bottom right
+        ];
+        let conv = Converter::new(&dev, &ctx, 32, 16, 1).expect("converter");
+        let s = source(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 32, 16, |x, y| {
+            quad[usize::from(x >= 16) + 2 * usize::from(y >= 8)]
+        });
+        let out = conv.convert_texture(&s.0, s.1, s.2, white(80.)).unwrap();
+        let p = read_back(&dev, &ctx, &out);
+        for (i, (x, y)) in [(4, 4), (24, 4), (4, 12), (24, 12)].into_iter().enumerate() {
+            check(&p, x, y, quad[i], 1.5, &format!("quadrant {i}"));
+        }
+    }
+
+    #[test]
+    fn chroma_is_left_sited_with_edge_clamp() {
+        let Some((dev, ctx)) = gpu_or_skip("chroma_is_left_sited") else {
+            return;
+        };
+        let conv = Converter::new(&dev, &ctx, 64, 8, 3).expect("converter");
+        // Black left of column 8, blue from column 8: the chroma sample at luma column 8 sees
+        // columns 7, 8, 9 weighted 1:2:1, so three quarters blue; a centre-sited filter would
+        // see only blue there and none at all one sample to the left.
+        let s = source(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 64, 8, |x, _| {
+            if x >= 8 { [0., 0., 1.] } else { [0., 0., 0.] }
+        });
+        let out = conv.convert_texture(&s.0, s.1, s.2, white(80.)).unwrap();
+        let p = read_back(&dev, &ctx, &out);
+        let cb = |b: f32| reference([0., 0., b])[1];
+        near(p.cb(4, 0), cb(0.75), 1.5, "Cb at the edge sample");
+        near(p.cb(3, 0), cb(0.), 1.5, "Cb one sample left of the edge");
+        near(p.cb(5, 0), cb(1.), 1.5, "Cb right of the edge");
+        // Only column 0 blue: the sample at column 0 reads column -1 as column 0 (clamp).
+        let s = source(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 64, 8, |x, _| {
+            if x == 0 { [0., 0., 1.] } else { [0., 0., 0.] }
+        });
+        let out = conv.convert_texture(&s.0, s.1, s.2, white(80.)).unwrap();
+        let p = read_back(&dev, &ctx, &out);
+        near(p.cb(0, 0), cb(0.75), 1.5, "Cb at the clamped left edge");
+        // Only the last column blue: the last sample reads columns 61, 62, 63.
+        let s = source(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 64, 8, |x, _| {
+            if x == 63 { [0., 0., 1.] } else { [0., 0., 0.] }
+        });
+        let out = conv.convert_texture(&s.0, s.1, s.2, white(80.)).unwrap();
+        let p = read_back(&dev, &ctx, &out);
+        near(p.cb(31, 0), cb(0.25), 1.5, "Cb at the right edge");
+    }
+
+    #[test]
+    fn odd_size_is_padded_by_repeating_the_edge() {
+        let Some((dev, ctx)) = gpu_or_skip("odd_size") else {
+            return;
+        };
+        let conv = Converter::new(&dev, &ctx, 63, 33, 1).expect("converter");
+        let s = source(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 63, 33, |x, y| {
+            if x == 62 || y == 32 {
+                [1., 1., 1.]
+            } else {
+                [0., 0., 0.]
+            }
+        });
+        let out = conv.convert_texture(&s.0, s.1, s.2, white(80.)).unwrap();
+        assert_eq!((out.width, out.height), (64, 34));
+        assert_eq!((out.visible_width, out.visible_height), (63, 33));
+        let p = read_back(&dev, &ctx, &out);
+        near(p.y(63, 10), 235., 1.5, "padded column repeats the edge");
+        near(p.y(10, 33), 235., 1.5, "padded row repeats the edge");
+        near(p.y(10, 10), 16., 1.5, "interior");
+    }
+
+    #[test]
+    fn pool_is_first_in_first_out_and_exhausts() {
+        let Some((dev, ctx)) = gpu_or_skip("pool") else {
+            return;
+        };
+        let conv = Converter::new(&dev, &ctx, 16, 16, 2).expect("converter");
+        let s = source(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 16, 16, |_, _| [0.; 3]);
+        let go = || conv.convert_texture(&s.0, s.1, s.2, white(80.));
+        let a = go().unwrap();
+        let b = go().unwrap();
+        assert_eq!(go().err(), Some(ConvertError::PoolExhausted));
+        let (ta, tb) = (a.texture().clone(), b.texture().clone());
         drop(a);
-        assert_eq!(conv.free_count(), 1);
-        let _c = conv
-            .convert_texture(&frame.0, frame.1, frame.2, 80.)
-            .unwrap();
         drop(b);
-        let wrong = source_frame(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 32, 16, None);
+        assert_eq!(conv.free_count(), 2);
+        // Reuse is first in, first out: a was returned first, so it comes out first.
+        let x = go().unwrap();
+        let y = go().unwrap();
+        assert_eq!(x.texture().as_raw(), ta.as_raw());
+        assert_eq!(y.texture().as_raw(), tb.as_raw());
+        let wrong = source(&dev, DXGI_FORMAT_B8G8R8A8_UNORM, 32, 16, |_, _| [0.; 3]);
         assert!(
-            conv.convert_texture(&wrong.0, wrong.1, wrong.2, 80.)
+            conv.convert_texture(&wrong.0, wrong.1, wrong.2, white(80.))
                 .is_err()
         );
     }
 
+    fn primary_display() -> Rect {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Queries the primary monitor into a correctly sized struct.
+        unsafe {
+            let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let _ = GetMonitorInfoW(m, &mut info);
+        }
+        let r = info.rcMonitor;
+        Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    }
+
     #[test]
+    fn a_real_wgc_display_frame_converts() {
+        for pixel in [Pixel::Bgra8, Pixel::Fp16] {
+            let opened = WgcSource::open(SourceOptions {
+                target: Target::Display(primary_display()),
+                pointer: false,
+                pixel,
+                hide_border: false,
+            });
+            let mut source = match opened {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("SKIPPED real WGC frame ({pixel:?}): {e}");
+                    return;
+                }
+            };
+            let (dev, ctx) = (source.device().clone(), source.context().clone());
+            let got = source.next_frame(Duration::from_secs(3)).ok().flatten();
+            let Some(frame) = got else {
+                eprintln!("SKIPPED real WGC frame ({pixel:?}): no frame arrived");
+                return;
+            };
+            let conv = Converter::new(&dev, &ctx, frame.width, frame.height, 2).expect("converter");
+            let out = conv.convert(&frame, white(80.)).expect("convert");
+            let size = (frame.width, frame.height);
+            drop(frame);
+            assert_eq!((out.visible_width, out.visible_height), size);
+            let p = read_back(&dev, &ctx, &out);
+            let mean = p.y.iter().map(|&v| u64::from(v)).sum::<u64>() / p.y.len() as u64;
+            assert!((16..=235).contains(&mean), "{pixel:?} mean luma {mean}");
+            assert!(
+                p.y.iter().all(|&v| (16..=235).contains(&v) || v == 0),
+                "{pixel:?} out of range"
+            );
+            eprintln!(
+                "real WGC frame {pixel:?} {}x{}: mean luma {mean}",
+                size.0, size.1
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "timing, run with --ignored --nocapture"]
     fn time_per_frame_at_3440x1440() {
-        let Some((dev, ctx)) = device() else {
+        let Some((dev, ctx)) = gpu_or_skip("timing") else {
             return;
         };
         let (w, h) = (3440u32, 1440u32);
-        let conv = Converter::new(&dev, &ctx, w, h, 2, 240.).expect("converter");
+        let conv = Converter::new(&dev, &ctx, w, h, 2).expect("converter");
         for (format, name) in [
             (DXGI_FORMAT_B8G8R8A8_UNORM, "bgra8"),
             (DXGI_FORMAT_R16G16B16A16_FLOAT, "fp16"),
         ] {
-            let frame = source_frame(&dev, format, w, h, None);
+            let s = source(&dev, format, w, h, |x, y| {
+                [(x % 7) as f32 / 7., (y % 5) as f32 / 5., 0.3]
+            });
             let run = |n: u32| {
                 for _ in 0..n {
-                    drop(
-                        conv.convert_texture(&frame.0, frame.1, frame.2, 240.)
-                            .unwrap(),
-                    );
+                    drop(conv.convert_texture(&s.0, s.1, s.2, white(240.)).unwrap());
                 }
-                // Reading one frame back waits for the queued work.
-                let last = conv
-                    .convert_texture(&frame.0, frame.1, frame.2, 240.)
-                    .unwrap();
-                let _ = read_back(&dev, &ctx, last.texture(), w, h);
+                let last = conv.convert_texture(&s.0, s.1, s.2, white(240.)).unwrap();
+                let _ = read_back(&dev, &ctx, &last);
             };
             run(5);
             let n = 100;
             let start = Instant::now();
             run(n);
             let ms = start.elapsed().as_secs_f64() * 1000. / f64::from(n + 1);
-            println!("convert {name} {w}x{h}: {ms:.3} ms per frame (includes one readback share)");
+            println!("convert {name} {w}x{h}: {ms:.3} ms per frame (includes one readback)");
             assert!(ms < 12., "{name} too slow: {ms} ms");
         }
     }
