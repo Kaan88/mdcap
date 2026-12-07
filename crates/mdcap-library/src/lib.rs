@@ -2114,6 +2114,8 @@ pub use recfile::{
     Ack, CloseReport, FreeSpace, LOW_DISK_BYTES, LowDisk, QueueLimits, RecEvent, RecFileStatus,
     RecFileWorker, START_FREE_BYTES, SystemFreeSpace, ensure_free_space,
 };
+mod finish;
+pub use finish::{CLIP_FILE, Finish, Published, SCRATCH_MARGIN, finish_recording};
 mod recording;
 pub use recording::{
     ClaimedRecording, RecordingStart, StartedRecording, UnfinishedRecording, claim_recording,

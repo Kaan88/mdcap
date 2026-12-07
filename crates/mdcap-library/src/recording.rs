@@ -81,6 +81,18 @@ impl StartedRecording {
     pub fn release(self) {
         drop(self.lease);
     }
+
+    /// After `Finished` is journaled: releases the lease and removes the marker, so nothing
+    /// lists the recording as unfinished. A failure leaves a marker whose recording is
+    /// finished; recovery (R3b) sees the journal line and only retires it.
+    pub(crate) fn retire(self) -> io::Result<()> {
+        drop(self.lease);
+        crate::remove(&self.marker)?;
+        match self.marker.parent() {
+            Some(tmp) => crate::sync_dir(tmp),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Keys this module writes itself; `extra_meta` may not repeat them.
