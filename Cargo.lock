@@ -1268,6 +1268,7 @@ version = "0.0.0"
 dependencies = [
  "mdcap-clip",
  "mdcap-model",
+ "mdcap-mux",
  "windows",
  "windows-future",
 ]

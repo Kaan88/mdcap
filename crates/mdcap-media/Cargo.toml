@@ -22,8 +22,13 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
@@ -33,6 +38,7 @@ windows = { workspace = true, features = [
 # The R5 gate program: a standalone exe that checks border, pointer and exclusion on the desktop.
 [dev-dependencies]
 mdcap-clip = { path = "../mdcap-clip" }
+mdcap-mux = { path = "../mdcap-mux" }
 
 [target.'cfg(windows)'.dev-dependencies.windows]
 workspace = true
