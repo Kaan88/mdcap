@@ -1,0 +1,383 @@
+use crate::{
+    AudioResult, CHANNELS, Counters, Entry, Level, MixFormat, Packet, Ring, Segmenter,
+    to_stereo_f32,
+};
+use std::{
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Media::Audio::{
+            AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+            AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient,
+            IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+            WAVEFORMATEXTENSIBLE, eConsole, eRender,
+        },
+        System::{
+            Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+                CoUninitialize,
+            },
+            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
+    },
+    core::{Owned, PCWSTR},
+};
+
+static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many audio clients this process has created. Tests use it to show that "Off" opens
+/// nothing.
+pub fn clients_created() -> usize {
+    CLIENTS.load(Ordering::SeqCst)
+}
+
+/// About 20 s of sound at 48 kHz; a consumer that lags longer loses the oldest.
+const RING_FRAMES: usize = 1_000_000;
+
+/// Where a recording's sound comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// No sound track: no thread, no audio client, no meter.
+    Off,
+    /// The mix of everything the default output plays.
+    System,
+}
+
+/// A running capture. Entries arrive in `ring()` as stereo f32 at `sample_rate()` (the
+/// endpoint's mix rate, not resampled); frame 0 of the device clock was at `origin_qpc()`.
+pub struct Loopback {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<AudioResult<Counters>>>,
+    failure: Arc<Mutex<Option<String>>>,
+    level: Arc<Level>,
+    ring: Ring,
+    origin: u64,
+    rate: u32,
+}
+
+impl Loopback {
+    /// `Ok(None)` for `Source::Off`, without touching the audio system.
+    pub fn start(source: Source) -> AudioResult<Option<Loopback>> {
+        if source == Source::Off {
+            return Ok(None);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(Level::default());
+        let failure = Arc::new(Mutex::new(None));
+        let ring = Ring::new(RING_FRAMES);
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u64, u32), String>>();
+        let thread = {
+            let (stop, level, ring, failure) =
+                (stop.clone(), level.clone(), ring.clone(), failure.clone());
+            std::thread::Builder::new()
+                .name("mdcap-audio".into())
+                .spawn(move || {
+                    let result = capture(&stop, &level, &ring, ready_tx);
+                    if let Err(e) = &result {
+                        *failure.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(e.to_string());
+                    }
+                    ring.close();
+                    result
+                })?
+        };
+        match ready_rx.recv() {
+            Ok(Ok((origin, rate))) => Ok(Some(Loopback {
+                stop,
+                thread: Some(thread),
+                failure,
+                level,
+                ring,
+                origin,
+                rate,
+            })),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e.into())
+            }
+            Err(_) => Err(match thread.join() {
+                Ok(Err(e)) => e,
+                _ => "the audio thread ended before it started".into(),
+            }),
+        }
+    }
+
+    /// QPC (100 ns units) read just before the device started.
+    pub fn origin_qpc(&self) -> u64 {
+        self.origin
+    }
+
+    /// The sample rate of every packet: the endpoint's mix rate.
+    pub fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+
+    pub fn level(&self) -> Arc<Level> {
+        self.level.clone()
+    }
+
+    pub fn ring(&self) -> Ring {
+        self.ring.clone()
+    }
+
+    /// True once the capture thread has ended, whether stopped or failed (device
+    /// invalidated, for one). The ring is closed at the same moment, which wakes `wait`.
+    pub fn is_finished(&self) -> bool {
+        self.ring.is_closed()
+    }
+
+    /// Why the capture ended, if it failed.
+    pub fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Stops, leaves what was captured in the ring (also after a failure, whose error is
+    /// then returned) and reports the counters.
+    pub fn stop(mut self) -> AudioResult<Counters> {
+        self.stop.store(true, Ordering::SeqCst);
+        match self.thread.take() {
+            Some(t) => t.join().map_err(|_| "the audio thread panicked")?,
+            None => Err("already stopped".into()),
+        }
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn qpc_100ns() -> windows::core::Result<u64> {
+    unsafe {
+        let (mut ticks, mut frequency) = (0i64, 0i64);
+        QueryPerformanceFrequency(&mut frequency)?;
+        QueryPerformanceCounter(&mut ticks)?;
+        Ok(((ticks as i128 * 10_000_000) / frequency as i128) as u64)
+    }
+}
+
+struct ComGuard;
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
+/// Reads the endpoint's mix format (WAVEFORMATEX or WAVEFORMATEXTENSIBLE).
+unsafe fn mix_format(p: *const WAVEFORMATEX) -> MixFormat {
+    unsafe {
+        let f = p.read_unaligned();
+        let (tag, channels, rate, bits) = (
+            f.wFormatTag,
+            f.nChannels,
+            f.nSamplesPerSec,
+            f.wBitsPerSample,
+        );
+        let float = if tag == 0xFFFE {
+            // WAVE_FORMAT_EXTENSIBLE: the first GUID field is the format tag (1 PCM, 3 float).
+            p.cast::<WAVEFORMATEXTENSIBLE>()
+                .read_unaligned()
+                .SubFormat
+                .data1
+                == 3
+        } else {
+            tag == 3
+        };
+        MixFormat {
+            sample_rate: rate,
+            channels,
+            bits,
+            float,
+        }
+    }
+}
+
+fn capture(
+    stop: &AtomicBool,
+    level: &Level,
+    ring: &Ring,
+    ready: mpsc::Sender<Result<(u64, u32), String>>,
+) -> AudioResult<Counters> {
+    let setup = || -> AudioResult<_> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let guard = ComGuard;
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let endpoint = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
+            CLIENTS.fetch_add(1, Ordering::SeqCst);
+            // The mix format is used as it is: no conversion by the engine.
+            let wf = client.GetMixFormat()?;
+            let fmt = mix_format(wf);
+            let init = client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                2_000_000, // 200 ms
+                0,
+                wf,
+                None,
+            );
+            CoTaskMemFree(Some(wf.cast()));
+            init?;
+            if !fmt.supported() {
+                return Err(format!("unsupported mix format {fmt:?}").into());
+            }
+            let mut period = 0i64;
+            client.GetDevicePeriod(Some(&mut period), None)?;
+            let event = Owned::new(CreateEventW(None, false, false, PCWSTR::null())?);
+            client.SetEventHandle(*event)?;
+            let cap: IAudioCaptureClient = client.GetService()?;
+            Ok((guard, client, cap, event, period, fmt))
+        }
+    };
+    let (_guard, client, cap, event, period, fmt) = match setup() {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = ready.send(Err(e.to_string()));
+            return Err(e);
+        }
+    };
+    let period = Duration::from_nanos(period.max(1) as u64 * 100);
+
+    // The device clock's frame 0 is the QPC reading just before Start.
+    let origin = match qpc_100ns() {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = ready.send(Err(e.to_string()));
+            return Err(e.into());
+        }
+    };
+    let mut segmenter = Segmenter::new(origin, fmt.sample_rate);
+    if let Err(e) = unsafe { client.Start() } {
+        let _ = ready.send(Err(e.to_string()));
+        return Err(e.into());
+    }
+    let _ = ready.send(Ok((origin, fmt.sample_rate)));
+
+    let run = (|| -> AudioResult<()> {
+        let mut last_delivery = Instant::now();
+        unsafe {
+            while !stop.load(Ordering::SeqCst) {
+                match WaitForSingleObject(*event, 100) {
+                    WAIT_OBJECT_0 | WAIT_TIMEOUT => (),
+                    _ => return Err(windows::core::Error::from_thread().into()),
+                }
+                while cap.GetNextPacketSize()? > 0 {
+                    let (mut data, mut n, mut flags, mut pos, mut qpc) =
+                        (std::ptr::null_mut(), 0, 0, 0u64, 0u64);
+                    cap.GetBuffer(
+                        &mut data,
+                        &mut n,
+                        &mut flags,
+                        Some(&mut pos),
+                        Some(&mut qpc),
+                    )?;
+                    if n == 0 {
+                        break;
+                    }
+                    let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                    let samples = if silent {
+                        vec![0.0; n as usize * CHANNELS]
+                    } else {
+                        let bytes =
+                            std::slice::from_raw_parts(data, n as usize * fmt.frame_bytes());
+                        to_stereo_f32(bytes, &fmt)
+                    };
+                    let release = cap.ReleaseBuffer(n);
+                    level.feed(&samples);
+                    let now = Instant::now();
+                    let late = now.duration_since(last_delivery) > 2 * period;
+                    last_delivery = now;
+                    let mut packet = Packet {
+                        frames: n,
+                        device_frame: pos,
+                        qpc: (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
+                            .then_some(qpc),
+                        discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
+                        silent,
+                        samples,
+                    };
+                    if let Some(reason) = segmenter.classify(&mut packet, late) {
+                        ring.push(Entry::Break(reason));
+                    }
+                    ring.push(Entry::Packet(packet));
+                    release?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let stopped = unsafe { client.Stop() }.map_err(Into::into);
+    run.and(stopped)?;
+    let mut counters = segmenter.counters.clone();
+    counters.dropped_frames = ring.dropped_frames();
+    Ok(counters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn off_creates_no_client_and_no_thread() {
+        let before = clients_created();
+        assert!(Loopback::start(Source::Off).unwrap().is_none());
+        assert_eq!(clients_created(), before);
+    }
+
+    /// Opens the real loopback for a moment. Nothing is played and no setting is changed.
+    /// A machine without an output device is skipped. Only things that hold on any
+    /// hardware are asserted. Capturing a real tone is a manual check (see the crate docs).
+    #[test]
+    fn system_loopback_starts_and_stops_quietly() {
+        let Ok(Some(loopback)) = Loopback::start(Source::System) else {
+            eprintln!("no output device; skipped");
+            return;
+        };
+        assert!(clients_created() >= 1);
+        assert!(loopback.origin_qpc() > 0);
+        assert!(loopback.sample_rate() >= 8_000);
+        assert!(!loopback.is_finished());
+        let ring = loopback.ring();
+        let first = ring.wait(Duration::from_millis(400));
+        let counters = loopback.stop().unwrap();
+        let mut all = first;
+        all.extend(ring.take());
+        let packets = all.iter().filter(|e| matches!(e, Entry::Packet(_))).count() as u64;
+        assert_eq!(packets, counters.packets);
+        for e in &all {
+            if let Entry::Packet(p) = e {
+                assert_eq!(p.samples.len(), p.frames as usize * CHANNELS);
+            }
+        }
+        assert!(ring.is_closed());
+    }
+
+    #[test]
+    fn dropping_a_running_capture_stops_it() {
+        let Ok(Some(loopback)) = Loopback::start(Source::System) else {
+            return;
+        };
+        let ring = loopback.ring();
+        drop(loopback);
+        assert!(ring.is_closed());
+    }
+}

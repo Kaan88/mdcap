@@ -1,0 +1,160 @@
+use crate::Entry;
+use crate::segment::BreakReason;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+/// The packets (and segment breaks) waiting for their consumer. Bounded in frames: if the
+/// consumer falls behind, the oldest entries are dropped and counted, and an
+/// `Entry::Break(Overflow)` stands where they were. `wait` is the wakeup for the consumer.
+#[derive(Clone)]
+pub struct Ring(Arc<Shared>);
+
+struct Shared {
+    inner: Mutex<Inner>,
+    ready: Condvar,
+}
+
+struct Inner {
+    queue: VecDeque<Entry>,
+    frames: usize,
+    capacity: usize,
+    dropped: u64,
+    closed: bool,
+}
+
+impl Ring {
+    pub fn new(capacity_frames: usize) -> Self {
+        Ring(Arc::new(Shared {
+            inner: Mutex::new(Inner {
+                queue: VecDeque::new(),
+                frames: 0,
+                capacity: capacity_frames.max(1),
+                dropped: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }))
+    }
+
+    // A panic elsewhere must not take the consumer down with it.
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.0.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn push(&self, entry: Entry) {
+        let mut g = self.lock();
+        if let Entry::Packet(p) = &entry {
+            g.frames += p.frames as usize;
+        }
+        g.queue.push_back(entry);
+        let mut overflowed = false;
+        while g.frames > g.capacity && g.queue.len() > 1 {
+            if let Some(Entry::Packet(p)) = g.queue.pop_front() {
+                g.frames -= p.frames as usize;
+                g.dropped += u64::from(p.frames);
+            }
+            overflowed = true;
+        }
+        if overflowed && !matches!(g.queue.front(), Some(Entry::Break(_))) {
+            g.queue.push_front(Entry::Break(BreakReason::Overflow));
+        }
+        drop(g);
+        self.0.ready.notify_one();
+    }
+
+    /// Everything waiting now (possibly nothing).
+    pub fn take(&self) -> Vec<Entry> {
+        let mut g = self.lock();
+        g.frames = 0;
+        g.queue.drain(..).collect()
+    }
+
+    /// Waits until something is waiting, the capture has ended, or the time is up, then
+    /// takes everything.
+    pub fn wait(&self, timeout: Duration) -> Vec<Entry> {
+        let g = self.lock();
+        let (mut g, _) = self
+            .0
+            .ready
+            .wait_timeout_while(g, timeout, |i| i.queue.is_empty() && !i.closed)
+            .unwrap_or_else(PoisonError::into_inner);
+        g.frames = 0;
+        g.queue.drain(..).collect()
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.lock().dropped
+    }
+
+    /// The capture has ended; waiting consumers wake up.
+    pub fn close(&self) {
+        self.lock().closed = true;
+        self.0.ready.notify_all();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Packet;
+
+    fn packet(frames: u32) -> Entry {
+        Entry::Packet(Packet {
+            frames,
+            device_frame: 0,
+            qpc: None,
+            discontinuity: false,
+            silent: false,
+            samples: vec![0.0; frames as usize * 2],
+        })
+    }
+
+    #[test]
+    fn drops_the_oldest_and_marks_where() {
+        let ring = Ring::new(100);
+        ring.push(packet(60));
+        ring.push(packet(60));
+        assert_eq!(ring.dropped_frames(), 60);
+        let got = ring.take();
+        assert_eq!(got.len(), 2);
+        assert!(matches!(got[0], Entry::Break(BreakReason::Overflow)));
+        assert!(ring.take().is_empty());
+    }
+
+    #[test]
+    fn wait_wakes_on_push_close_and_timeout() {
+        let ring = Ring::new(100);
+        assert!(ring.wait(Duration::from_millis(5)).is_empty());
+        let r = ring.clone();
+        let t = std::thread::spawn(move || r.wait(Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(20));
+        ring.push(packet(10));
+        assert_eq!(t.join().unwrap().len(), 1);
+        let r = ring.clone();
+        let t = std::thread::spawn(move || r.wait(Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(20));
+        ring.close();
+        assert!(t.join().unwrap().is_empty());
+        assert!(ring.is_closed());
+    }
+
+    #[test]
+    fn a_poisoned_lock_does_not_panic_the_consumer() {
+        let ring = Ring::new(100);
+        let r = ring.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = r.0.inner.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        ring.push(packet(5));
+        assert_eq!(ring.take().len(), 1);
+    }
+}
