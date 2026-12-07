@@ -89,6 +89,9 @@ pub fn decide(
                 .max_by_key(|d| (area(d), std::cmp::Reverse(d.bounds.x)))
                 .filter(|d| area(d) > 0)
                 .ok_or(Reject::NoDisplay)?;
+            if display.id == 0 {
+                return Err(Reject::NoDisplay);
+            }
             if display.bounds.intersect(rect) != Some(rect) {
                 return Err(Reject::SpansDisplays);
             }
@@ -279,6 +282,21 @@ mod tests {
             decide(Picked::Region(Rect::new(10, 10, 100, 100)), &[], o),
             Err(Reject::NoDisplay)
         );
+    }
+
+    #[test]
+    fn a_display_without_an_identity_is_refused() {
+        let unknown = [RegionDisplay {
+            id: 0,
+            bounds: Rect::new(0, 0, 800, 600),
+            dpi: 96,
+        }];
+        for rect in [Rect::new(0, 0, 800, 600), Rect::new(10, 10, 100, 100)] {
+            assert_eq!(
+                decide(Picked::Region(rect), &unknown, Options::default()),
+                Err(Reject::NoDisplay)
+            );
+        }
     }
 
     #[test]

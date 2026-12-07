@@ -443,10 +443,8 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
         &mut pick::Unconnected,
     )?;
     match outcome {
-        pick::Outcome::Cancelled => Ok(()),
-        pick::Outcome::Decision(decision) => {
-            Err(format!("Recording is not built yet (picked {:?})", decision.target).into())
-        }
+        pick::Outcome::Cancelled => Ok(send(FromChild::record_cancelled())?),
+        pick::Outcome::Decision(_) => Err("Recording is not built yet".into()),
     }
 }
 

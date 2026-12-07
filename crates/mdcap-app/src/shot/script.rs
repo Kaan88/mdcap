@@ -70,6 +70,10 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
                 "save" => Key::Save,
                 "f" => Key::Full,
                 "w" => Key::Window,
+                "s" => Key::Unavailable(mdcap_capture::HINT_SOUND),
+                "r" => Key::Unavailable(mdcap_capture::HINT_RATE),
+                "p" => Key::Unavailable(mdcap_capture::HINT_POINTER),
+                "t" => Key::Unavailable(mdcap_capture::HINT_COUNTDOWN),
                 "backspace" => Key::Backspace,
                 single
                     if single.len() == 1

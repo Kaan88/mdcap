@@ -22,7 +22,7 @@ pub enum Command {
     CaptureScreen,
     /// Capture a region after five seconds.
     CaptureDelayed,
-    /// Open the recording picker.
+    /// Record (not built yet; the item is disabled).
     Record,
     /// Open the main window (not built yet; the item is disabled).
     Open,
@@ -80,7 +80,6 @@ impl Command {
             Command::CaptureWindow => Some((Mode::Window, After::AsSetting)),
             Command::CaptureScreen => Some((Mode::Display, After::AsSetting)),
             Command::CaptureDelayed => Some((Mode::SelectAfterDelay(5), After::AsSetting)),
-            Command::Record => Some((Mode::Record, After::AsSetting)),
             _ => None,
         }
     }
@@ -175,7 +174,7 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
             false,
         ),
         Item::Separator,
-        entry(Command::Record, "Record", true, false),
+        entry(Command::Record, "Record\tnot built yet", false, false),
         entry(Command::Open, "Open mdcap\tnot built yet", false, false),
         Item::Separator,
         entry(Command::PauseHotkeys, "Pause hotkeys", true, state.paused),
@@ -257,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_has_the_designs_order_with_record_enabled_and_open_disabled() {
+    fn the_menu_has_the_designs_order_with_record_and_open_disabled() {
         let (rows, _) = plan(&KeyTable::defaults());
         let items = build(&MenuState {
             rows: &rows,
@@ -271,7 +270,7 @@ mod tests {
         );
         assert!(matches!(
             find(&items, Command::Record),
-            Item::Entry { enabled: true, .. }
+            Item::Entry { enabled: false, .. }
         ));
         assert!(matches!(
             find(&items, Command::Open),

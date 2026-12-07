@@ -36,8 +36,7 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, INFINITE};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
-    SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
@@ -392,10 +391,7 @@ impl App {
     }
 
     fn child(&mut self, id: ChildId) -> Option<&mut Child> {
-        self.children
-            .iter_mut()
-            .find(|(c, _)| *c == id)
-            .map(|(_, c)| c)
+        self.children.iter_mut().find(|(c, _)| *c == id).map(|(_, c)| c)
     }
 
     /// Give the machine an event and carry out what it says, including the events that carrying
@@ -628,6 +624,14 @@ impl App {
 
     /// A capture asked for by a key, the tray or `--capture`; `qpc` was read first.
     fn capture(&mut self, shot: Shot, source: &str) {
+        if matches!(
+            shot.mode,
+            mdcap_model::keytable::Mode::Record | mdcap_model::keytable::Mode::RecordLastRegion
+        ) {
+            self.log
+                .line(&format!("{source}: recording is not built yet; ignored"));
+            return;
+        }
         let mode = shot.mode.to_text();
         self.feed(Event::Hotkey(shot));
         self.log.line(&format!("{source}: capture {mode}"));

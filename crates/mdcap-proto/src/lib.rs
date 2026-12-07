@@ -199,6 +199,15 @@ impl ToChild {
 }
 
 impl FromChild {
+    /// The clean ending of a recording pick that was cancelled: no capture exists, so the id is
+    /// a dash. The resident counts it like any finished capture and sees no failure.
+    pub fn record_cancelled() -> FromChild {
+        FromChild::Done {
+            id: String::from("-"),
+            outcome: Outcome::Cancelled,
+        }
+    }
+
     /// The message as one line ending in `\n`.
     ///
     /// The id and the reason are escaped, so they cannot split the line or be misread as escapes.

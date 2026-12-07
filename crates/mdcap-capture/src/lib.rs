@@ -32,8 +32,9 @@ pub use live::{
     wait_for_live_worker,
 };
 pub use overlay::{
-    EarlyKeys, Event, HiddenSurfaces, Key, Modifiers, Notice, Overlay, Tile, Wake, Witness,
-    activation_count, close_requested, drag_file, next_event, work_area,
+    EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, HiddenSurfaces, Key,
+    Modifiers, Notice, Overlay, Tile, Wake, Witness, activation_count, close_requested, drag_file,
+    next_event, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, rebuild};
 pub use warm::{Warm, fp16_fixture};

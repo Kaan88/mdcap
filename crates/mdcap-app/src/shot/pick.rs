@@ -11,8 +11,8 @@ use super::{
     script,
 };
 use mdcap_capture::{
-    Capture, Clock, EarlyKeys, Event, Key, Overlay, Snapshot, Tile, Wake, display_bounds,
-    next_event, window_process_created,
+    Capture, Clock, EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, Key,
+    Overlay, Snapshot, Tile, Wake, display_bounds, next_event, window_process_created,
 };
 use mdcap_draw::{Cell, Draw, Look, RecordBar};
 use mdcap_model::{
@@ -73,6 +73,7 @@ pub(super) struct Session {
     phase: Phase,
     pressed: Option<Cell>,
     sent: Option<Target>,
+    dirty: bool,
 }
 
 pub(super) fn bar_for(aim: &Aim<'_>, selected: bool) -> Option<RecordBar> {
@@ -91,7 +92,13 @@ impl Session {
             phase: Phase::Choosing,
             pressed: None,
             sent: None,
+            dirty: false,
         }
+    }
+
+    /// Whether a timer-driven change (not an event) needs a repaint; reading clears it.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
     }
 
     pub fn counting(&self) -> bool {
@@ -211,6 +218,9 @@ impl Session {
                 _ => None,
             };
         }
+        if !matches!(event, Event::Wake | Event::Key(Key::Swallow)) {
+            aim.hint = None;
+        }
         let bar = bar_for(aim, true);
         let hit = |at| bar.as_ref().and_then(|b| b.hit(at));
         let outcome = match event {
@@ -233,19 +243,19 @@ impl Session {
             }
             // Keys the screenshot table reserves for other features carry the recording choices
             // here: S sound, R rate, P pointer, T countdown.
-            Event::Key(Key::Unavailable("Scrolling")) => {
+            Event::Key(Key::Unavailable(HINT_SOUND)) => {
                 self.options.sound = toggle_sound(self.options.sound);
                 None
             }
-            Event::Key(Key::Unavailable("Rectangle annotation")) => {
+            Event::Key(Key::Unavailable(HINT_RATE)) => {
                 self.options.frame_rate = next_frame_rate(self.options.frame_rate);
                 None
             }
-            Event::Key(Key::Unavailable("Pointer layer")) => {
+            Event::Key(Key::Unavailable(HINT_POINTER)) => {
                 self.options.cursor = !self.options.cursor;
                 None
             }
-            Event::Key(Key::Unavailable("Text annotation")) => {
+            Event::Key(Key::Unavailable(HINT_COUNTDOWN)) => {
                 self.options.countdown = !self.options.countdown;
                 None
             }
@@ -267,7 +277,7 @@ impl Session {
         outcome
     }
 
-    fn retarget(&mut self, aim: &Aim<'_>, probe: Probe<'_>, link: &mut dyn RecorderLink) {
+    pub fn retarget(&mut self, aim: &Aim<'_>, probe: Probe<'_>, link: &mut dyn RecorderLink) {
         let target = Self::pick(aim, probe)
             .and_then(|p| decide(p, &regions(aim), self.options))
             .ok()
@@ -300,6 +310,8 @@ impl Session {
         {
             self.phase = Phase::Choosing;
             aim.hint = Some(Reject::WindowGone.hint());
+            self.dirty = true;
+            self.retarget(aim, probe, link);
             return None;
         }
         self.finish(decision, link)
@@ -354,12 +366,39 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     let capture = Capture::take(clock)?;
     let bounds = capture.rect;
     let _ = capture.flush(clock);
-    let snapshot = Snapshot::sample()?;
+    let before = mdcap_capture::foreground();
+    let messages = mdcap_capture::activation_count();
+    let pixels_ms = clock.ms(start, capture.held);
+    let _trace = super::Trace {
+        before,
+        messages,
+        pixels_ms,
+    };
+    // Like the screenshot path, a failed sample or metadata read falls back instead of failing.
+    let snapshot = Snapshot::sample()
+        .map_err(|e| eprintln!("snapshot: {e}"))
+        .ok();
     let layouts = display_bounds().unwrap_or_else(|_| vec![bounds]);
     let mut overlay = Overlay::open_with_hidden(&capture, &layouts, clock, early, None)?;
     let visible = clock.now();
     overlay.enable_input(!scripted, clock)?;
-    let mut metadata = snapshot.read(clock, bounds)?;
+    for warning in overlay.take_key_warnings() {
+        eprintln!("key warning: {warning}");
+    }
+    let sampled = snapshot.as_ref().map(Snapshot::pointer);
+    let mut metadata = snapshot
+        .and_then(|s| {
+            s.read(clock, bounds)
+                .map_err(|e| eprintln!("metadata: {e}"))
+                .ok()
+        })
+        .unwrap_or_else(|| {
+            let mut fallback = super::fallback_metadata(bounds);
+            if let Some(pointer) = sampled {
+                fallback.pointer = pointer;
+            }
+            fallback
+        });
     if metadata.displays.is_empty() {
         metadata.displays = super::fallback_metadata(bounds).displays;
     }
@@ -384,6 +423,12 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     });
     aim.wants_last = options.mode == Mode::RecordLastRegion;
     let mut session = Session::new(load_choices(&root));
+    // From here every exit, error or panic reaches the recorder as a cancel unless accepted.
+    let mut guarded = Guarded {
+        inner: link,
+        armed: false,
+    };
+    let link = &mut guarded;
     session.start(&aim, link);
     let mut draw = Draw::recording(!options.light);
     let probe = |hwnd: usize, pid: u32| window_process_created(hwnd, pid);
@@ -392,18 +437,26 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     paint(&mut overlay, &aim, &mut draw, &session, 0)?;
     let outcome = loop {
         let now = u64::from(clock.ms(visible, clock.now()));
+        let mut repaint = false;
         if let Ok(result) = history.try_recv() {
             aim.last = result.unwrap_or(None);
             if aim.wants_last && aim.last.is_some() {
                 aim.pick_last();
                 aim.hint = None;
+                session.retarget(&aim, &probe, link);
+                repaint = true;
             } else if aim.wants_last {
                 aim.wants_last = false;
                 aim.hint = Some("No previous region");
+                repaint = true;
             }
         }
         if let Some(out) = session.tick(&mut aim, now, &probe, link) {
             break out;
+        }
+        repaint |= session.take_dirty();
+        if repaint {
+            paint(&mut overlay, &aim, &mut draw, &session, now)?;
         }
         let from_script = script.as_mut().and_then(|events| match events.front() {
             Some((ms, _)) if u64::from(*ms) <= now => events.pop_front().map(|(_, e)| e),
@@ -463,6 +516,58 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     Ok(outcome)
 }
 
+/// The hints the picker shows as they are; any other feature hint from the shared aiming state
+/// reads "Not built yet", as in the screenshot overlay.
+fn shown_hint(hint: &'static str) -> &'static str {
+    const OWN: [&str; 7] = [
+        "No previous region",
+        "Not for recording",
+        "Option not available yet",
+        "Selection too small",
+        "Selection is off screen",
+        "One display at a time",
+        "Window is gone",
+    ];
+    if OWN.contains(&hint) {
+        hint
+    } else {
+        "Not built yet"
+    }
+}
+
+/// Forwards to the recorder link and cancels on drop (error exit or panic) unless the pick was
+/// accepted or cancelled already.
+struct Guarded<'a> {
+    inner: &'a mut dyn RecorderLink,
+    armed: bool,
+}
+
+impl RecorderLink for Guarded<'_> {
+    fn arm(&mut self, monitor: u64) {
+        self.inner.arm(monitor);
+        self.armed = true;
+    }
+    fn retarget(&mut self, target: Target) {
+        self.inner.retarget(target);
+    }
+    fn accept(&mut self, decision: &Decision) {
+        self.armed = false;
+        self.inner.accept(decision);
+    }
+    fn cancel(&mut self) {
+        self.armed = false;
+        self.inner.cancel();
+    }
+}
+
+impl Drop for Guarded<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.cancel();
+        }
+    }
+}
+
 fn paint(
     overlay: &mut Overlay<'_>,
     aim: &Aim<'_>,
@@ -491,6 +596,16 @@ fn paint(
     } else {
         aim.pointer
     };
+    // Hints show on the display holding the selection (so a refused Record click is seen even
+    // when the pointer is elsewhere), else under the pointer.
+    let hint_display = owner
+        .or_else(|| {
+            aim.displays
+                .iter()
+                .copied()
+                .find(|d| d.rect.contains(aim.pointer))
+        })
+        .or_else(|| aim.displays.first().copied());
     let mut sprites = Vec::new();
     for d in aim.displays {
         let owns = owner == Some(*d);
@@ -505,12 +620,23 @@ fn paint(
                 bar: None,
                 size_label: owns && !counting,
                 frame_only: counting,
-                hint: aim.hint,
+                hint: None,
                 pressed: None,
                 size: &aim.size,
             },
             pieces,
         ));
+        if hint_display == Some(*d)
+            && let Some(hint) = aim.hint
+        {
+            let anchor = if d.rect.contains(aim.pointer) {
+                aim.pointer
+            } else {
+                let r = bar.as_ref().map_or(d.rect, RecordBar::rect);
+                Pt::new(r.x + r.w / 2, r.y)
+            };
+            sprites.extend(draw.notice(d.rect, anchor, d.dpi, shown_hint(hint)));
+        }
         if owns {
             if let Some(bar) = &bar {
                 sprites.extend(draw.record_bar(
@@ -736,13 +862,13 @@ mod tests {
                 &mut Fake::default(),
             );
         };
-        key(&mut s, &mut aim, "Scrolling");
+        key(&mut s, &mut aim, HINT_SOUND);
         assert_eq!(s.options.sound, Sound::System);
-        key(&mut s, &mut aim, "Rectangle annotation");
+        key(&mut s, &mut aim, HINT_RATE);
         assert_eq!(s.options.frame_rate, FrameRate::Fps120);
-        key(&mut s, &mut aim, "Pointer layer");
+        key(&mut s, &mut aim, HINT_POINTER);
         assert!(!s.options.cursor);
-        key(&mut s, &mut aim, "Text annotation");
+        key(&mut s, &mut aim, HINT_COUNTDOWN);
         assert!(!s.options.countdown);
         assert_eq!(s.options.codec, Codec::H264);
         assert!(s.options.supported_by_v1());
@@ -829,6 +955,118 @@ mod tests {
     }
 
     #[test]
+    fn the_guard_cancels_on_error_exit_and_on_panic_but_not_after_accept() {
+        let mut fake = Fake::default();
+        {
+            let mut g = Guarded {
+                inner: &mut fake,
+                armed: false,
+            };
+            g.arm(1);
+        }
+        assert_eq!(fake.0, ["arm 1", "cancel"]);
+        let mut fake = Fake::default();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g = Guarded {
+                inner: &mut fake,
+                armed: false,
+            };
+            g.arm(1);
+            panic!("boom");
+        }));
+        assert_eq!(fake.0.last().unwrap(), "cancel");
+        let mut fake = Fake::default();
+        {
+            let mut g = Guarded {
+                inner: &mut fake,
+                armed: false,
+            };
+            g.arm(1);
+            g.accept(&Decision {
+                target: Target::Display(1),
+                options: Options::default(),
+            });
+        }
+        assert_eq!(fake.0.len(), 2);
+        // Never armed: nothing to cancel.
+        let mut fake = Fake::default();
+        drop(Guarded {
+            inner: &mut fake,
+            armed: false,
+        });
+        assert!(fake.0.is_empty());
+    }
+
+    #[test]
+    fn feature_hints_of_the_shared_overlay_read_not_built_yet() {
+        assert_eq!(shown_hint("Freeform"), "Not built yet");
+        assert_eq!(shown_hint("Colour picker"), "Not built yet");
+        assert_eq!(shown_hint("Selection too small"), "Selection too small");
+        assert_eq!(shown_hint("No previous region"), "No previous region");
+    }
+
+    #[test]
+    fn choice_keys_and_bar_clicks_clear_an_old_hint() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        aim.hint = Some("Selection too small");
+        s.event(
+            &mut aim,
+            Event::Key(Key::Unavailable(HINT_SOUND)),
+            0,
+            &alive,
+            &mut link,
+        );
+        assert_eq!(aim.hint, None);
+    }
+
+    #[test]
+    fn a_window_lost_in_the_countdown_repaints_and_retargets() {
+        let d = displays();
+        let windows = [Window {
+            identity: (77, 5),
+            rect: Rect::new(200, 200, 600, 400),
+            rounded: None,
+            pass_through: None,
+        }];
+        let mut aim = setup(&windows, &d);
+        aim.pointer = Pt::new(300, 300);
+        aim.pick_window();
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        assert!(link.0.iter().any(|l| l.starts_with("retarget")));
+        let before = link.0.len();
+        assert!(!s.take_dirty());
+        s.tick(&mut aim, 3000, &gone, &mut link);
+        assert!(s.take_dirty());
+        assert!(!s.take_dirty());
+        // The window pick no longer decides, so the recorder's target is dropped.
+        assert_eq!(s.sent, None);
+        assert!(link.0.len() >= before);
+    }
+
+    #[test]
+    fn a_repeated_region_is_retargeted_when_it_arrives_late() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        aim.last = Some(mdcap_model::overlay::RepeatRegion {
+            pieces: vec![Rect::new(100, 100, 300, 200)],
+            bounds: Rect::new(100, 100, 300, 200),
+        });
+        aim.pick_last();
+        s.retarget(&aim, &alive, &mut link);
+        assert_eq!(
+            link.0.iter().filter(|l| l.starts_with("retarget")).count(),
+            1
+        );
+    }
+
+    #[test]
     fn retarget_is_sent_only_when_the_target_changes() {
         let d = displays();
         let mut aim = setup(&[], &d);
@@ -843,7 +1081,7 @@ mod tests {
         );
         s.event(
             &mut aim,
-            Event::Key(Key::Unavailable("Pointer layer")),
+            Event::Key(Key::Unavailable(HINT_POINTER)),
             0,
             &alive,
             &mut link,
