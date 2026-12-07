@@ -14,6 +14,7 @@ mod jxr;
 mod live;
 mod overlay;
 mod rebuild;
+mod recorder_pipe;
 mod warm;
 
 pub use clipboard::{ClipboardError, publish_clipboard};
@@ -35,4 +36,7 @@ pub use overlay::{
     activation_count, close_requested, drag_file, next_event, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, rebuild};
+pub use recorder_pipe::{
+    PipeConn, PipeServer, RecorderSingleton, claim_recorder, connect_recorder, process_identity,
+};
 pub use warm::{Warm, fp16_fixture};
