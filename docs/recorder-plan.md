@@ -4,6 +4,8 @@ Slim version of the 37-step plan. Scope of v1: H.264 only, whole-system sound on
 
 Done: step 0 (measurements; S6 report: WGC provisional for display/region, firm for windows), step 1 (state machine `mdcap-model/recording.rs`, protocol `mdcap-proto/recording.rs`), step 3a (muxer `mdcap-mux`: pause/checkpoint contract in its NOTES.md, `sink::FragmentFile`, scan, progressive rewrite, keyframe cut).
 
+R5 result (7 December 2026, branch worktree-agent-a111710856d9b3150): GO on all three gate items with a standalone exe on the reference desktop. No yellow border on screen or in frames (borderless request answered Allowed; 0 yellow edge pixels against 9,967 in the control; one machine, possible earlier grant). Pointer on: 144 of 1,600 pixels around the hotspot differ from the fill, off: 0. A `WDA_EXCLUDEFROMCAPTURE` window: 0 pixels in region and display frames, the control window present. R5b is not needed. Evidence is in `crates/mdcap-media/NOTES.md`.
+
 Risk tag: **S** = clear, Sonnet builder. **O** = tricky logic, Opus builder. Hours are builder estimates (target 1 h). Every step ends with `cargo test` for its crates plus the named check. Fixtures and fakes stand in for what does not exist yet. `Cargo.lock` is regenerated at merge time, not by parallel builders.
 
 New crates: `mdcap-media` (Windows video edge), `mdcap-audio` (WASAPI, AAC; Windows), `mdcap-dsp` (pure: resampler, clock fit).
