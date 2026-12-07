@@ -17,6 +17,7 @@ pub struct GpuTimer {
     busy: VecDeque<Pair>,
     ticks: Vec<u64>,
     skipped: u64,
+    high_water: usize,
 }
 impl GpuTimer {
     pub unsafe fn new(g: &Gpu) -> Result<Self> {
@@ -45,6 +46,7 @@ impl GpuTimer {
             busy: VecDeque::new(),
             ticks: Vec::new(),
             skipped: 0,
+            high_water: 0,
         })
     }
     unsafe fn read<T: Default>(&self, q: &ID3D11Query) -> Result<Option<T>> {
@@ -90,6 +92,7 @@ impl GpuTimer {
         if let Some((_, b)) = &p {
             self.ctx.End(b);
             self.busy.push_back(p.unwrap());
+            self.high_water = self.high_water.max(self.busy.len());
         }
     }
     pub unsafe fn finish(&mut self) -> Result<Vec<Duration>> {
@@ -100,9 +103,10 @@ impl GpuTimer {
             if let Some(q) = self.read::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(&self.disjoint)? {
                 self.reap()?;
                 println!(
-                    "GPU timestamps disjoint={} missing={}",
+                    "GPU timestamps disjoint={} missing={} query_queue_high_water={}",
                     q.Disjoint.as_bool(),
-                    self.skipped + self.busy.len() as u64
+                    self.skipped + self.busy.len() as u64,
+                    self.high_water
                 );
                 if q.Disjoint.as_bool() || q.Frequency == 0 {
                     return Ok(Vec::new());

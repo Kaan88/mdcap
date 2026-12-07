@@ -85,6 +85,7 @@ pub struct Encoder {
     pub encoded: u64,
     pub drained: bool,
     probe: Option<TimestampProbe>,
+    keys: Option<crate::key_probe::Keys>,
 }
 impl Encoder {
     pub unsafe fn new(c: &Config, g: &Gpu) -> Result<Self> {
@@ -119,7 +120,12 @@ impl Encoder {
             32_000_000u32.into(),
         )?;
         latency_controls(&api, c, ControlStage::BeforeOutput)?;
-        control(&api, &CODECAPI_AVEncMPVGOPSize, "GOP frames", c.fps.into())?;
+        let gop = if c.force_keys {
+            c.fps.saturating_mul(10)
+        } else {
+            c.fps
+        };
+        control(&api, &CODECAPI_AVEncMPVGOPSize, "GOP frames", gop.into())?;
         let out = video_type(c, c.codec())?;
         out.SetUINT32(&MF_MT_AVG_BITRATE, 16_000_000)?;
         if c.codec() == MFVideoFormat_H264 {
@@ -157,6 +163,7 @@ impl Encoder {
             encoded: 0,
             drained: false,
             probe: c.probe_controls.map(|_| TimestampProbe::default()),
+            keys: c.force_keys.then(|| crate::key_probe::Keys::new(api, gop)),
         })
     }
     pub unsafe fn start(&self) -> Result<()> {
@@ -187,6 +194,9 @@ impl Encoder {
         Ok(())
     }
     unsafe fn submit(&mut self, s: &IMFSample, pts: i64, stats: &mut Stats) -> Result<()> {
+        if let Some(keys) = &mut self.keys {
+            keys.before_input(pts, self.submitted)?;
+        }
         let t = Instant::now();
         let cpu = crate::stats::cpu(true)?;
         self.mft.ProcessInput(0, s, 0)?;
@@ -242,12 +252,21 @@ impl Encoder {
                 probe.previous_pts = Some(pts);
             }
             self.encoded += 1;
+            if let Some(keys) = &mut self.keys {
+                keys.output(&s)?;
+            }
             let t = Instant::now();
             writer.sample(&self.mft, &s)?;
             stats.mux.push(t.elapsed());
         }
         Ok(())
     }
+    pub fn finish_key_probe(&self) {
+        if let Some(keys) = &self.keys {
+            keys.finish();
+        }
+    }
+
     pub fn check_timestamp_probe(&self) -> Result<()> {
         let Some(probe) = &self.probe else {
             return Ok(());
