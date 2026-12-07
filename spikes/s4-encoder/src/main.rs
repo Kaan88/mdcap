@@ -4,6 +4,7 @@ mod encoder;
 mod gpu;
 mod hevc;
 mod inventory;
+mod key_probe;
 mod mux_boxes;
 mod mux_check;
 mod mux_oracle;
@@ -57,6 +58,10 @@ pub struct Config {
     h264_profile: u32,
     probe_controls: Option<ControlStage>,
     low_latency: bool,
+    force_keys: bool,
+    arm_ms: Option<u32>,
+    countdown_ms: u32,
+    audio_delay_ms: u32,
 }
 impl Config {
     fn codec(&self) -> GUID {
@@ -77,6 +82,10 @@ impl Config {
             h264_profile: eAVEncH264VProfile_High.0 as u32,
             probe_controls: None,
             low_latency: true,
+            force_keys: false,
+            arm_ms: None,
+            countdown_ms: 0,
+            audio_delay_ms: 0,
         };
         let mut args = args.iter();
         while let Some(key) = args.next() {
@@ -92,6 +101,10 @@ impl Config {
                 c.tone = true;
                 continue;
             }
+            if key == "--force-keys" {
+                c.force_keys = true;
+                continue;
+            }
             let value = args.next().ok_or_else(|| fail("option needs a value"))?;
             let num = || value.parse::<u32>().map_err(|_| fail("invalid integer"));
             match key.as_str() {
@@ -105,6 +118,9 @@ impl Config {
                 "--offset-ms" => c.offset = num()? as i64 * 10_000,
                 "--fps" => c.fps = num()?,
                 "--seconds" => c.seconds = num()?,
+                "--arm-ms" => c.arm_ms = Some(num()?),
+                "--countdown-ms" => c.countdown_ms = num()?,
+                "--audio-delay-ms" => c.audio_delay_ms = num()?,
                 "--level" => c.level = Some(num()?),
                 "--h264-profile" => {
                     c.h264_profile = match value.as_str() {
@@ -151,6 +167,16 @@ impl Config {
                 "--variable requires --synthetic and --tone requires --mux mdcap",
             ));
         }
+        if c.force_keys && !c.mdcap {
+            return Err(fail("--force-keys requires --mux mdcap"));
+        }
+        if c.arm_ms.is_some() && c.synthetic
+            || (c.arm_ms.is_some() || c.countdown_ms != 0 || c.audio_delay_ms != 0) && !c.force_keys
+        {
+            return Err(fail(
+                "start timing options require --force-keys; --arm-ms uses live WGC",
+            ));
+        }
         Ok(c)
     }
 }
@@ -181,7 +207,17 @@ fn cleanup(p: &Path) -> Result<()> {
     Ok(())
 }
 unsafe fn record(mut c: Config) -> Result<()> {
-    let g = Gpu::new()?;
+    let mut requested = Instant::now();
+    let mark = |label| -> Result<()> {
+        if c.force_keys {
+            println!("{label}_qpc_hns={}", stats::qpc_hns()?);
+        }
+        Ok(())
+    };
+    if c.arm_ms.is_none() {
+        mark("start_request")?;
+    }
+    let g = at(Gpu::new(), "D3D11/Media Foundation device setup")?;
     let rect = g.display.DesktopCoordinates;
     if c.size == (0, 0) {
         c.size = (
@@ -215,6 +251,24 @@ unsafe fn record(mut c: Config) -> Result<()> {
         "codec={codec} source={source} size={}x{} fps={} seconds={} level={:?}",
         c.size.0, c.size.1, c.fps, c.seconds, c.level
     );
+    let mut cap = None;
+    if let Some(ms) = c.arm_ms {
+        let armed = at(Capture::new(&g, c.size), "armed WGC setup")?;
+        mark("source_armed")?;
+        let until = Instant::now() + Duration::from_millis(u64::from(ms));
+        while Instant::now() < until {
+            drop(
+                armed.next(
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(20)),
+                )?,
+            );
+        }
+        cap = Some(armed);
+        requested = Instant::now();
+        mark("start_request")?;
+    }
     let mut enc = at(Encoder::new(&c, &g), "encoder setup")?;
     let cv = at(
         Converter::new(&g, &c, &enc.input),
@@ -222,11 +276,10 @@ unsafe fn record(mut c: Config) -> Result<()> {
     )?;
     let mut writer = Writer::new(&path, &c)?;
     at(enc.start(), "MFT streaming start")?;
-    let cap = if c.synthetic {
-        None
-    } else {
-        Some(at(Capture::new(&g, c.size), "WGC setup")?)
-    };
+    if !c.synthetic && cap.is_none() {
+        cap = Some(at(Capture::new(&g, c.size), "WGC setup")?);
+        mark("source_armed")?;
+    }
     let mut stats = Stats::default();
     let init = Instant::now();
     while !enc.ready() {
@@ -235,6 +288,23 @@ unsafe fn record(mut c: Config) -> Result<()> {
             return Err(fail("first NeedInput timeout"));
         }
         std::thread::sleep(Duration::from_millis(1));
+    }
+    mark("first_input_credit")?;
+    let countdown = requested + Duration::from_millis(u64::from(c.countdown_ms));
+    while Instant::now() < countdown {
+        let left = countdown.saturating_duration_since(Instant::now());
+        if let Some(cap) = &cap {
+            drop(cap.next(left.min(Duration::from_millis(20)))?);
+        } else {
+            std::thread::sleep(left);
+        }
+    }
+    let gate = if c.force_keys { stats::qpc_hns()? } else { 0 };
+    if c.force_keys {
+        println!(
+            "admission_gate_qpc_hns={gate} countdown_ms={}",
+            c.countdown_ms
+        );
     }
     let total = c.seconds as u64 * c.fps as u64;
     let tick = |n: u64| ((n as u128 * 10_000_000) / c.fps as u128) as i64;
@@ -269,8 +339,14 @@ unsafe fn record(mut c: Config) -> Result<()> {
                     continue;
                 };
                 let t = Instant::now();
-                stats.delivered += 1;
                 let raw = f.SystemRelativeTime()?.Duration;
+                if raw < gate {
+                    continue;
+                }
+                stats.delivered += 1;
+                if first_pts.is_none() {
+                    mark("first_capture")?;
+                }
                 let stamp = raw - *first_pts.get_or_insert(raw);
                 let age = stats::qpc_hns()? - raw;
                 if age >= 0 {
@@ -316,11 +392,17 @@ unsafe fn record(mut c: Config) -> Result<()> {
                 if slot >= total {
                     break;
                 }
-                if c.variable && slot % 3 == 2 {
+                let key_probe_hold = c.force_keys
+                    && slot >= u64::from(c.fps) * 7 / 4
+                    && slot < u64::from(c.fps) * 9 / 4;
+                if key_probe_hold || c.variable && slot % 3 == 2 {
                     slot += 1;
                     continue;
                 }
                 let t = Instant::now();
+                if stats.delivered == 0 {
+                    mark("first_capture")?;
+                }
                 cv.draw(&g, slot);
                 stats.source.push(t.elapsed());
                 stats.delivered += 1;
@@ -359,6 +441,7 @@ unsafe fn record(mut c: Config) -> Result<()> {
         }
         drop(cap);
         enc.drain(&mut writer, &mut stats)?;
+        enc.finish_key_probe();
         enc.check_timestamp_probe()?;
         writer.finish()
     })();
@@ -388,7 +471,7 @@ unsafe fn record(mut c: Config) -> Result<()> {
 }
 unsafe fn dispatch() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    const USAGE: &str = "list | verify NAME.mp4 | verify-paused PATH audio|silent | aac-pause-probe DIR | mux-test [--check RUN] | record or kill-test [--codec av1|hevc|h264] [--fps N] [--seconds S] [--synthetic] [--region WxH] [--level 60] [--mux mdcap] [--tone] [--variable] [--offset-ms N] [--h264-profile main|high] [--probe-controls before-output|after-output|after-input] [--low-latency on|off]";
+    const USAGE: &str = "list | verify NAME.mp4 | verify-paused PATH audio|silent | aac-pause-probe DIR | mux-test [--check RUN | --case CASE] | record or kill-test [--codec av1|hevc|h264] [--fps N] [--seconds S] [--synthetic] [--region WxH] [--level 60] [--mux mdcap] [--tone] [--variable] [--offset-ms N] [--h264-profile main|high] [--probe-controls before-output|after-output|after-input] [--low-latency on|off] [--force-keys] [--arm-ms N] [--countdown-ms N] [--audio-delay-ms N]";
     match args.first().map(String::as_str) {
         Some("aac-pause-probe") if args.len() == 2 => aac_pause::run(Path::new(&args[1])),
         Some("verify-paused") if args.len() == 3 => {
@@ -433,6 +516,10 @@ unsafe fn dispatch() -> Result<()> {
     }
 }
 fn main() {
+    if std::env::args().any(|arg| arg == "--force-keys") {
+        let launch = unsafe { stats::qpc_hns() };
+        println!("process_entry_qpc_hns={launch:?}");
+    }
     let result = unsafe {
         (|| -> Result<()> {
             RoInitialize(RO_INIT_MULTITHREADED)?;

@@ -61,9 +61,31 @@ impl Muxed {
         };
         let mut file = FragmentFile::create(path)?;
         let (tx, rx) = sync_channel::<FragmentBatch>(4);
+        let probe_file = c.force_keys.then(|| File::open(path)).transpose()?;
+        let audio_delay = std::time::Duration::from_millis(u64::from(c.audio_delay_ms));
         let disk = std::thread::spawn(move || {
+            let mut previous_len = 0;
+            let mut append = 0;
+            let mut simulated_audio_late = !audio_delay.is_zero();
             for batch in rx {
+                // For the start probe only, charge the first media batch the proposed
+                // audio-watermark wait. No AAC is produced by this simulation.
+                if append == 1 && simulated_audio_late {
+                    std::thread::sleep(audio_delay);
+                    simulated_audio_late = false;
+                }
                 let report = file.write_batch(batch)?;
+                if let Some(handle) = &probe_file {
+                    let len = handle.metadata()?.len();
+                    if len > previous_len {
+                        append += 1;
+                        println!(
+                            "disk_append={append} flushed_qpc_hns={:?} bytes={len}",
+                            crate::stats::qpc_hns()
+                        );
+                        previous_len = len;
+                    }
+                }
                 if report.failed_patches != 0 || report.patch_sync_failed {
                     eprintln!("fragment duration edits: {report:?}");
                 }
