@@ -58,6 +58,8 @@ pub const ABANDON: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(500);
 /// Replies queued for one client before it counts as stuck and is dropped.
 pub const MAX_QUEUED: usize = 32;
+/// How long the exiting recorder waits for writers to send their last lines.
+const FLUSH: Duration = Duration::from_millis(500);
 /// The pause after a failed accept.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
@@ -361,6 +363,7 @@ struct OutState {
     replies: VecDeque<String>,
     status: Option<String>,
     closed: bool,
+    drained: bool,
 }
 
 impl Outbox {
@@ -386,15 +389,39 @@ impl Outbox {
         self.ready.notify_all();
     }
 
-    /// The next line to write; `None` once closed.
+    /// The writer is done (sent everything, or its pipe failed).
+    pub fn finish(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).drained = true;
+        self.ready.notify_all();
+    }
+
+    /// Wait until the writer has sent what was queued before [`Outbox::close`], or `deadline`.
+    pub fn wait_drained(&self, deadline: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.drained {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            state = self
+                .ready
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    /// The next line to write; once closed, what is left and then `None`.
     pub fn next(&self) -> Option<String> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if state.closed {
-                return None;
-            }
             if let Some(line) = state.replies.pop_front().or_else(|| state.status.take()) {
                 return Some(line);
+            }
+            if state.closed {
+                state.drained = true;
+                self.ready.notify_all();
+                return None;
             }
             state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -440,6 +467,7 @@ fn attach(id: ClientId, conn: mdcap_capture::PipeConn, inputs: &mpsc::Sender<Inp
                 break;
             }
         }
+        outbox.finish();
         writer.shutdown();
     });
     let inputs = inputs.clone();
@@ -590,6 +618,15 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
         if host.should_exit(Instant::now()) {
             break;
         }
+    }
+    // Flush: let each writer send the final reply and status, for at most FLUSH.
+    let deadline = Instant::now() + FLUSH;
+    for (outbox, _) in clients.values() {
+        outbox.close();
+    }
+    for (outbox, conn) in clients.values() {
+        outbox.wait_drained(deadline);
+        conn.shutdown();
     }
     drop(inputs);
     exit::OK

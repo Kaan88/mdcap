@@ -397,8 +397,32 @@ fn outbox_coalesces_status_and_bounds_replies() {
         assert!(outbox.reply(n.to_string()));
     }
     assert!(!outbox.reply("over".into()), "a stuck client overflows");
+}
+
+#[test]
+fn closing_flushes_the_final_reply_to_the_client() {
+    let outbox = Arc::new(Outbox::default());
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let writer = {
+        let (outbox, received) = (outbox.clone(), received.clone());
+        thread::spawn(move || {
+            while let Some(line) = outbox.next() {
+                thread::sleep(Duration::from_millis(20));
+                received.lock().unwrap().push(line);
+            }
+            outbox.finish();
+        })
+    };
+    assert!(outbox.reply("final reply".into()));
+    outbox.status("final status".into());
     outbox.close();
-    assert_eq!(outbox.next(), None);
+    assert!(outbox.wait_drained(Instant::now() + Duration::from_millis(500)));
+    assert_eq!(*received.lock().unwrap(), ["final reply", "final status"]);
+    writer.join().unwrap();
+    // A writer that never finishes costs at most the deadline.
+    let stuck = Outbox::default();
+    stuck.close();
+    assert!(!stuck.wait_drained(Instant::now() + Duration::from_millis(50)));
 }
 
 #[test]
