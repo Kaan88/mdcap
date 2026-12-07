@@ -205,6 +205,8 @@ struct Shared {
     status: RecFileStatus,
     /// Enqueue time of every batch not yet acked, in order.
     pending: VecDeque<Instant>,
+    /// Set when close or drop gave up: the worker discards all jobs it has not started.
+    abandoned: bool,
 }
 
 struct Job {
@@ -229,7 +231,10 @@ pub struct RecFileWorker {
 #[derive(Clone, Debug)]
 pub struct CloseReport {
     pub status: RecFileStatus,
-    /// False when the worker did not drain before the deadline and was left running.
+    /// False when the worker did not drain before the deadline. The worker is then abandoned:
+    /// it discards every batch it has not started and may still write the one in flight.
+    /// This process must NOT finalize, rename or publish the part file then; leave it for
+    /// recovery.
     pub finished: bool,
 }
 
@@ -248,7 +253,9 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 impl RecFileWorker {
     /// Creates `part` (it must not exist) and starts the worker. The volume of its folder is
-    /// checked after each ack. Events arrive on the receiver.
+    /// checked after acks of batches with bytes, at most once a second. Events arrive on the
+    /// receiver; the channel may never disconnect (the handle keeps a sender), so consumers
+    /// must poll it with `recv_timeout` or `try_recv`.
     pub fn start(
         part: &Path,
         limits: QueueLimits,
@@ -310,22 +317,15 @@ impl RecFileWorker {
 
     /// Whether the producer may feed one more frame to the muxer. A no is counted: as a
     /// dropped frame when the queue is too full or old, as a refused frame after a failure.
-    /// Also raises the one-time [`RecEvent::Stalled`]. Call it per frame; never call it for
-    /// a fragment.
+    /// Also raises [`RecEvent::Stalled`] (see [`Self::status`]). Call it per frame; never
+    /// call it for a fragment.
     pub fn admit_frame(&self) -> bool {
         let mut s = lock(&self.shared);
         if s.status.failed.is_some() {
             s.status.refused_after_failure += 1;
             return false;
         }
-        let age = s.pending.front().map(|at| at.elapsed());
-        if let Some(age) = age
-            && !s.status.stalled
-            && age >= self.limits.max_age.saturating_mul(STALL_FACTOR)
-        {
-            s.status.stalled = true;
-            let _ = self.events.send(RecEvent::Stalled { age });
-        }
+        let age = self.check_stall(&mut s);
         let over = s.status.pending_bytes >= self.limits.max_bytes
             || age.is_some_and(|a| a >= self.limits.max_age);
         if over {
@@ -372,8 +372,29 @@ impl RecFileWorker {
         sent
     }
 
+    /// Raises [`RecEvent::Stalled`] if the oldest unacked batch is `STALL_FACTOR` times older
+    /// than the age limit and the flag is not already set; returns that batch's age.
+    fn check_stall(&self, s: &mut Shared) -> Option<Duration> {
+        let age = s.pending.front().map(|at| at.elapsed());
+        if let Some(age) = age
+            && !s.status.stalled
+            && age >= self.limits.max_age.saturating_mul(STALL_FACTOR)
+        {
+            s.status.stalled = true;
+            let _ = self.events.send(RecEvent::Stalled { age });
+        }
+        age
+    }
+
+    /// A snapshot. Also raises [`RecEvent::Stalled`] when due, so a caller that polls the
+    /// status on a timer sees a stuck disk even when no frames arrive. The flag clears (and
+    /// the event can fire again) once the disk makes progress.
     pub fn status(&self) -> RecFileStatus {
-        lock(&self.shared).status.clone()
+        let mut s = lock(&self.shared);
+        if s.status.failed.is_none() {
+            self.check_stall(&mut s);
+        }
+        s.status.clone()
     }
 
     /// Waits up to `deadline` for every queued batch to be written. If the worker is still
@@ -392,7 +413,11 @@ impl RecFileWorker {
             return true;
         };
         match self.done.recv_timeout(deadline) {
-            Err(RecvTimeoutError::Timeout) => false, // detach: the handle is dropped
+            Err(RecvTimeoutError::Timeout) => {
+                // Detach, and tell the worker to write nothing it has not already started.
+                lock(&self.shared).abandoned = true;
+                false
+            }
             _ => {
                 let _ = thread.join();
                 true
@@ -401,6 +426,8 @@ impl RecFileWorker {
     }
 }
 
+/// Dropping waits only [`DROP_WAIT`] and then abandons the worker, so a backlog can be lost.
+/// The Stop path must call [`RecFileWorker::close`] with a real deadline instead.
 impl Drop for RecFileWorker {
     fn drop(&mut self) {
         self.finish(DROP_WAIT);
@@ -459,7 +486,7 @@ fn work(
             s.status.pending_bytes = s.status.pending_bytes.saturating_sub(job.bytes);
             s.status.pending_batches = s.status.pending_batches.saturating_sub(1);
         };
-        if dead {
+        if dead || lock(shared).abandoned {
             settle(&mut lock(shared));
             continue;
         }
@@ -471,6 +498,7 @@ fn work(
                     let mut s = lock(shared);
                     settle(&mut s);
                     s.status.acked += 1;
+                    s.status.stalled = false;
                     s.status.durable_bytes += bytes as u64;
                     if durable {
                         s.status.durable_end = s.status.durable_end.max(end_time);

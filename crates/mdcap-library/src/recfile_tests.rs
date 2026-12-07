@@ -360,13 +360,13 @@ fn old_queue_drops_frames_and_recovers() {
     let part = dir.0.join("clip.part.mp4");
     let aged = QueueLimits {
         max_bytes: usize::MAX,
-        max_age: Duration::from_millis(20),
+        max_age: Duration::from_millis(500),
     };
     let (mut w, _rx, permit) = gated(&part, aged, None, plenty());
     let (b, end) = batches().remove(0);
     w.submit(b, end).unwrap();
     assert!(w.admit_frame());
-    thread::sleep(Duration::from_millis(60));
+    thread::sleep(Duration::from_millis(800));
     assert!(!w.admit_frame());
     permit.send(()).unwrap();
     wait_acked(&w, 1);
@@ -375,30 +375,62 @@ fn old_queue_drops_frames_and_recovers() {
 }
 
 #[test]
-fn a_very_old_queue_raises_stalled_once() {
+fn a_very_old_queue_raises_stalled_once_and_clears_on_recovery() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
     let aged = QueueLimits {
         max_bytes: usize::MAX,
-        max_age: Duration::from_millis(20),
+        max_age: Duration::from_millis(300),
     };
     let (mut w, rx, permit) = gated(&part, aged, None, plenty());
-    let (b, end) = batches().remove(0);
+    let mut all = batches().into_iter();
+    let (b, end) = all.next().unwrap();
     w.submit(b, end).unwrap();
-    assert!(!w.status().stalled);
-    thread::sleep(Duration::from_millis(30));
-    assert!(!w.admit_frame(), "old, but not yet stalled");
+    thread::sleep(Duration::from_millis(500));
+    assert!(!w.admit_frame(), "old, but well short of stalled (1.2 s)");
     assert!(rx.try_recv().is_err());
-    thread::sleep(Duration::from_millis(100));
-    assert!(!w.admit_frame());
-    assert!(!w.admit_frame());
+    // No frames arrive: a status poll alone raises the event.
+    let start = Instant::now();
+    while !w.status().stalled {
+        assert!(start.elapsed() < LONG, "never stalled");
+        thread::sleep(Duration::from_millis(50));
+    }
     match rx.recv_timeout(LONG).unwrap() {
-        RecEvent::Stalled { age } => assert!(age >= Duration::from_millis(80)),
+        RecEvent::Stalled { age } => assert!(age >= Duration::from_millis(1200)),
         other => panic!("unexpected {other:?}"),
     }
+    assert!(!w.admit_frame());
+    assert!(!w.admit_frame());
     assert!(rx.try_recv().is_err(), "sent once");
-    assert!(w.status().stalled);
+    // The disk recovers.
     permit.send(()).unwrap();
+    wait_acked(&w, 1);
+    assert!(!w.status().stalled, "cleared by progress");
+}
+
+#[test]
+fn an_abandoned_worker_writes_at_most_the_batch_in_flight() {
+    let dir = TestDir::new();
+    let part = dir.0.join("clip.part.mp4");
+    let (mut w, _rx, permit) = gated(&part, limits(), None, plenty());
+    let all = batches();
+    let first_len = all[0].0.byte_len() as u64;
+    for (b, end) in all {
+        w.submit(b, end).unwrap();
+    }
+    // The sink is blocked inside the first write.
+    let report = w.close(Duration::from_millis(100));
+    assert!(!report.finished);
+    for _ in 0..4 {
+        let _ = permit.send(());
+    }
+    let start = Instant::now();
+    while std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) < first_len {
+        assert!(start.elapsed() < LONG, "in-flight batch never landed");
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), first_len);
 }
 
 #[test]
