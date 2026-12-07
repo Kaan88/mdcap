@@ -288,12 +288,7 @@ pub(crate) fn d3d(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11Device
             adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
-            if std::env::var_os("MDCAP_D3D_PREVENT_THREADING").is_some() {
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT
-                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
-            } else {
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT
-            },
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             None,
             D3D11_SDK_VERSION,
             Some(&mut dev),

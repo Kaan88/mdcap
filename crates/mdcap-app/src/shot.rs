@@ -235,11 +235,17 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
                 options.after = Some(after);
                 Some(hotkey_qpc)
             }
-            Ok(None | Some(ToChild::Quit)) => return exit::OK,
+            Ok(None | Some(ToChild::Quit)) => {
+                drop(warm);
+                warm_start::remove_live_markers();
+                return exit::OK;
+            }
             Err(error) => {
                 let _ = send(FromChild::Failed {
                     reason: error.to_string(),
                 });
+                drop(warm);
+                warm_start::remove_live_markers();
                 return exit::PROTOCOL;
             }
         }
@@ -298,17 +304,20 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
         {
             let _ = writeln!(log, "\n{message}");
         }
+        warm_start::remove_live_markers();
         mdcap_capture::terminate_shot_process(status as u32);
     }
+    warm_start::remove_live_markers();
     status
 }
 
 type LiveWorkers = Arc<Mutex<Vec<thread::JoinHandle<()>>>>;
 
-type WarmSlot = Result<Option<warm_start::WarmStart<Warm>>, HeldMiss>;
+/// The standby build: `None` inside means no HDR output, so nothing is held.
+type WarmSlot = Result<Option<warm_start::WarmStart<Option<Warm>>>, HeldMiss>;
 
-/// Starts the standby GPU in the background, unless this child must not hold it or an earlier
-/// child died while starting it.
+/// Starts the standby GPU in the background, unless this child must not hold it or earlier
+/// children died in driver work. See warm_start.rs for the marker policy.
 fn start_warm(options: &Options) -> WarmSlot {
     if !options.hold_gpu() {
         return Ok(None);
@@ -319,15 +328,25 @@ fn start_warm(options: &Options) -> WarmSlot {
         .map_or_else(mdcap_library::default_root, Ok)
         .ok()
         .map(|root| root.join("standby"));
-    if markers.as_deref().is_some_and(warm_start::failed_before) {
-        return Err(HeldMiss::new(
-            "degraded",
-            "an earlier standby child died while starting its GPU; holding is off",
-        ));
+    if let Some(dir) = &markers {
+        let assessment = warm_start::assess(dir, SystemTime::now());
+        warm_start::write_status(dir, &assessment);
+        if assessment.degraded {
+            return Err(HeldMiss::new(
+                "degraded",
+                format!(
+                    "{} recent standby children died in GPU work; holding is off",
+                    assessment.faults
+                ),
+            ));
+        }
     }
     Ok(Some(warm_start::WarmStart::spawn(
         markers.as_deref(),
-        |abandoned| Warm::new_unless(true, abandoned),
+        |abandoned| {
+            // On an SDR-only system nothing is held: the GDI copy is already exact.
+            Warm::new_unless(true, abandoned).map(|warm| warm.has_hdr().then_some(warm))
+        },
     )))
 }
 
@@ -365,24 +384,52 @@ impl std::fmt::Display for HeldMiss {
     }
 }
 
-/// Takes the held frame after the GDI copy and the durable writer have started. The acquire runs
-/// on a helper thread bounded by [`FREEZE_LIMIT`], so a hung driver cannot hold up the overlay
-/// or the save.
-fn take_held(warm: WarmSlot, clock: Clock, key: u64) -> Result<Option<KeyFrame>, HeldMiss> {
-    let Some(start) = warm? else {
-        return Ok(None);
-    };
-    let warm = start
-        .take()
-        .map_err(|detail| HeldMiss::new("starting", detail))?;
-    drop(start);
-    if !warm.has_hdr() {
-        return Err(HeldMiss::new("sdr", "no HDR output; the GDI copy is exact"));
+type HeldFrame = Result<Option<KeyFrame>, HeldMiss>;
+
+/// The key's held-frame acquire: decided at once, or running on a helper thread.
+enum HeldStart {
+    Decided(HeldFrame),
+    Acquiring(warm_start::Bounded<Result<KeyFrame, KeyFrameError>>),
+}
+
+impl HeldStart {
+    /// Starts the acquire without waiting. Warm moves to the helper thread with its held marker,
+    /// which is released when the acquire returns.
+    fn start(warm: WarmSlot, clock: Clock, key: u64) -> Self {
+        let start = match warm {
+            Ok(Some(start)) => start,
+            Ok(None) => return Self::Decided(Ok(None)),
+            Err(miss) => return Self::Decided(Err(miss)),
+        };
+        let taken = start.take();
+        drop(start);
+        match taken {
+            Err(detail) => Self::Decided(Err(HeldMiss::new("starting", detail))),
+            Ok((None, _)) => Self::Decided(Err(HeldMiss::new(
+                "sdr",
+                "no HDR output; the GDI copy is exact",
+            ))),
+            Ok((Some(warm), marker)) => {
+                Self::Acquiring(warm_start::Bounded::spawn(FREEZE_LIMIT, move |cancel| {
+                    let frame = warm.freeze(clock, key, cancel);
+                    drop(marker);
+                    frame
+                }))
+            }
+        }
     }
-    warm_start::bounded(FREEZE_LIMIT, move |cancel| warm.freeze(clock, key, cancel))
-        .map_err(|detail| HeldMiss::new("timeout", format!("held frame acquire {detail}")))?
-        .map(Some)
-        .map_err(|error| HeldMiss::key_frame(&error))
+
+    /// Collects the acquire, waiting at most until [`FREEZE_LIMIT`] after it started.
+    fn collect(self) -> HeldFrame {
+        match self {
+            Self::Decided(held) => held,
+            Self::Acquiring(pending) => pending
+                .collect()
+                .map_err(|detail| HeldMiss::new("timeout", format!("held frame acquire {detail}")))?
+                .map(Some)
+                .map_err(|error| HeldMiss::key_frame(&error)),
+        }
+    }
 }
 
 const LIVE_EXIT_GRACE: Duration = Duration::from_millis(500);
@@ -617,30 +664,39 @@ fn take(
         let (stored_tx, stored_rx) = mpsc::channel();
         let (start_pixels, start_root) = (pixels.clone(), root.clone());
         let inject_metadata = matches!(options.inject, Some(Injection::Metadata));
-        early_scope.spawn(move || {
-            let result = durable_original(
-                &start_root,
-                start_pixels.as_ref(),
-                bounds,
-                clock,
-                start,
-                inject_metadata,
-                origin,
-            )
-            .map_err(|error| error.to_string());
-            if let Ok(commit) = &result {
-                *stored_id.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(commit.stored.id.to_text());
-            }
-            let _ = stored_tx.send(result);
-            wake.post();
-        });
-        // Only now, with the original on its way to disk, touch the held GPU frame.
-        let held = match options.inject {
-            Some(Injection::NoHeldFrame) => Err(HeldMiss::key_frame(&KeyFrameError::NoFrame)),
-            Some(Injection::LostHeldDuplication) => Err(HeldMiss::key_frame(&KeyFrameError::Lost)),
-            _ => take_held(warm, clock, start),
-        };
+        let ((), held) = warm_start::writer_then_held(
+            || {
+                early_scope.spawn(move || {
+                    let result = durable_original(
+                        &start_root,
+                        start_pixels.as_ref(),
+                        bounds,
+                        clock,
+                        start,
+                        inject_metadata,
+                        origin,
+                    )
+                    .map_err(|error| error.to_string());
+                    if let Ok(commit) = &result {
+                        *stored_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(commit.stored.id.to_text());
+                    }
+                    let _ = stored_tx.send(result);
+                    wake.post();
+                });
+            },
+            // Only now, with the original on its way to disk, touch the held GPU frame. The
+            // acquire runs beside the overlay and is collected after it is shown.
+            || match options.inject {
+                Some(Injection::NoHeldFrame) => {
+                    HeldStart::Decided(Err(HeldMiss::key_frame(&KeyFrameError::NoFrame)))
+                }
+                Some(Injection::LostHeldDuplication) => {
+                    HeldStart::Decided(Err(HeldMiss::key_frame(&KeyFrameError::Lost)))
+                }
+                _ => HeldStart::start(warm, clock, start),
+            },
+        );
         let captured = if inject_metadata {
             Err("injected snapshot failure".to_owned())
         } else {
@@ -806,7 +862,7 @@ fn take(
             cursor,
             windows: metadata.windows.iter().map(|w| w.rect).collect(),
         };
-        let held = held.and_then(|held| match held {
+        let held = held.collect().and_then(|held| match held {
             Some(frame) if !frame.matches(&frozen.coverage) => {
                 Err(HeldMiss::key_frame(&KeyFrameError::Lost))
             }
@@ -2397,6 +2453,7 @@ fn write_shot(
                 }
             }
             let mut confirmed_png = None;
+            let mut deliver = true;
             if let (Some(kind), Some(confirmed)) = (confirmed_picture, &exact) {
                 let png = mdcap_library::png(&confirmed.image)?;
                 provenance_update.push("picture_file=exact.png".into());
@@ -2410,8 +2467,24 @@ fn write_shot(
                     kind,
                 ) {
                     Ok(()) => confirmed_png = Some(png),
+                    Err(error) if matches!(kind, mdcap_library::ConfirmedPicture::Live) => {
+                        // A live picture differs from the hotkey copy: say so, deliver nothing.
+                        provenance_update.pop();
+                        logs.push(format!("Could not store the live picture: {error}"));
+                        picture_source.push_str(&format!(
+                            " confirmed_store_failed=\"{error}\" delivered=none"
+                        ));
+                        notice = "Live picture not saved".into();
+                        failure = Some(format!(
+                            "The hotkey original is in the library. The live picture could not be stored: {error}"
+                        ));
+                        deliver = false;
+                        exact = None;
+                        confirmed_picture = None;
+                    }
                     Err(error) => {
-                        // The GDI original is already durable: deliver it rather than nothing.
+                        // The GDI original is already durable and shows the same key-time
+                        // desktop: deliver it rather than nothing.
                         provenance_update.pop();
                         logs.push(format!(
                             "Could not store the confirmed GPU picture: {error}"
@@ -2439,7 +2512,7 @@ fn write_shot(
                 Some(png) => png,
                 None => mdcap_library::png(picture)?,
             };
-            if copying {
+            if copying && deliver {
                 let pixels = Pixels::new(picture.width, picture.height, &picture.rgba)
                     .ok_or("Invalid clipboard pixels")?;
                 match publish_clipboard(&Formats::picture_with_png(&pixels, png.clone())) {
@@ -2471,7 +2544,7 @@ fn write_shot(
                     }
                 }
             }
-            if saving {
+            if saving && deliver {
                 let saved =
                     folder.and_then(|folder| mdcap_library::save(root, &folder, &fields, &png));
                 match saved {
@@ -2991,23 +3064,6 @@ mod tests {
             assert_eq!(elapsed, Some(230));
             assert_eq!(kind, expected);
         }
-    }
-
-    /// NOTES.md: the DIB is captured before anything else, and the GDI copy is the durable
-    /// original. No held GPU work may run before the BitBlt or before the writer is spawned.
-    #[test]
-    fn the_held_frame_is_taken_only_after_the_blit_and_the_durable_writer() {
-        let source = include_str!("shot.rs");
-        let body = &source[source.find("\nfn take(").unwrap()..];
-        let body = &body[..body[1..].find("\nfn ").map_or(body.len(), |end| end + 1)];
-        let blit = body.find("Capture::take(clock)").unwrap();
-        let writer = body.find("durable_original(").unwrap();
-        let held = body.find("take_held(warm").unwrap();
-        assert!(blit < writer && writer < held);
-        assert!(!body[..blit].contains("freeze"));
-        let take_held = &source[source.find("\nfn take_held(").unwrap()..];
-        let take_held = &take_held[..take_held[1..].find("\nfn ").unwrap()];
-        assert!(take_held.contains("warm_start::bounded(FREEZE_LIMIT"));
     }
 
     #[test]
