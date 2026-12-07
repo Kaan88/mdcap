@@ -14,7 +14,7 @@
 //! first sync sample rather than assume `samples[0]` is one. The `mdat` check is linear in the
 //! number of `mdat` boxes per sample; finished files have one, so that is left for later.
 //!
-//! Deliberately not here: fragmented files (that is `scan`), more than one sample description
+//! Deliberately not here: fragmented files (that is [`crate::reader_frag`]), more than one sample description
 //! per track, edit lists other than an empty edit followed by one edit of the whole media at
 //! normal rate, and tracks that are neither picture nor sound (they are skipped).
 
@@ -151,11 +151,57 @@ impl Reader {
             .as_deref()
             .ok_or(Error::Malformed("no moov in the file"))?;
         let movie = parse_moov(moov, &self.mdats)?;
-        if movie.video().is_none_or(|v| v.samples.is_empty()) {
-            return Err(Error::NoVideo);
-        }
+        validate(&movie)?;
         Ok(movie)
     }
+}
+
+/// A walk over a file's boxes that asks for byte ranges: [`Reader`] or [`crate::scan::Scan`].
+pub(crate) trait Walk {
+    fn need(&self) -> Need;
+    fn supply(&mut self, bytes: &[u8]);
+}
+
+impl Walk for Reader {
+    fn need(&self) -> Need {
+        Reader::need(self)
+    }
+    fn supply(&mut self, bytes: &[u8]) {
+        Reader::supply(self, bytes)
+    }
+}
+
+/// Answers every [`Need`] of `walk` from `file`. Each read is one box header or one header
+/// box, so it is bounded by the walk's own caps.
+pub(crate) fn drive<R: Read + Seek, W: Walk>(file: &mut R, walk: &mut W) -> io::Result<()> {
+    let mut buf = Vec::new();
+    while let Need::Read { offset, len } = walk.need() {
+        file.seek(SeekFrom::Start(offset))?;
+        buf.clear();
+        file.by_ref().take(len).read_to_end(&mut buf)?;
+        walk.supply(&buf);
+    }
+    Ok(())
+}
+
+/// The checks every movie read from a file must pass before trim and export use it: usable
+/// and distinct track IDs, at most [`MAX_SAMPLES`] per track, and a video track with samples.
+pub(crate) fn validate(movie: &Movie) -> Result<(), Error> {
+    for (i, t) in movie.tracks.iter().enumerate() {
+        if t.id == 0 || t.id == u32::MAX {
+            return Err(Error::Malformed("a track ID of 0 or u32::MAX"));
+        }
+        if movie.tracks[..i].iter().any(|o| o.id == t.id) {
+            return Err(Error::Malformed("two tracks share an ID"));
+        }
+        if t.samples.len() > MAX_SAMPLES {
+            return Err(Error::Malformed("a track has too many samples"));
+        }
+    }
+    if movie.video().is_none_or(|v| v.samples.is_empty()) {
+        return Err(Error::NoVideo);
+    }
+    Ok(())
 }
 
 /// Reads the index of a finished file through `file`, reading only box headers and the `moov`.
@@ -163,14 +209,7 @@ impl Reader {
 pub fn read_index<R: Read + Seek>(file: &mut R) -> io::Result<Movie> {
     let len = file.seek(SeekFrom::End(0))?;
     let mut r = Reader::new(len);
-    let mut buf = Vec::new();
-    while let Need::Read { offset, len } = r.need() {
-        file.seek(SeekFrom::Start(offset))?;
-        buf.clear();
-        file.by_ref().take(len).read_to_end(&mut buf)?;
-        r.supply(&buf);
-    }
-    drop(buf); // the reader holds its own copy of the moov
+    drive(file, &mut r)?;
     r.result()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
