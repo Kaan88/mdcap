@@ -27,10 +27,13 @@ pub struct Packet {
 pub enum BreakReason {
     /// The position went backwards or reset.
     DeviceReset,
-    /// The position is not where the previous packet ended.
-    PositionGap,
+    /// The position is not where the previous packet ended. When `phase_consistent` the QPC
+    /// stamps still agree with the old segment (the clock did not move), so this is just a
+    /// hole of dropped device frames: R11/R15 should treat it as a silent hole of
+    /// `device_frame - expected` frames and keep the drift fit across it, not reset the fit.
+    PositionGap { phase_consistent: bool },
     /// After a delivery break or flag (or a very long pause) the QPC-to-device offset
-    /// stepped by more than 2 ms: the clock moved or the machine slept.
+    /// stepped by more than 4 ms from the segment's recent median: the clock moved or the machine slept.
     PhaseStep,
     /// The stamp was outside any possible range and was dropped.
     BadStamp,
@@ -66,7 +69,8 @@ pub struct Segmenter {
     raw_position: Option<u64>,
     start: u64,
     expected: Option<u64>,
-    phase: Option<i128>,
+    /// The last few phases of this segment (QPC frames minus device frame), for the median.
+    phases: Vec<i128>,
     pub counters: Counters,
 }
 
@@ -82,7 +86,7 @@ impl Segmenter {
             raw_position: None,
             start: 0,
             expected: None,
-            phase: None,
+            phases: Vec::new(),
             counters: Counters::default(),
         }
     }
@@ -117,13 +121,19 @@ impl Segmenter {
         self.counters.stamp_errors += u64::from(p.qpc.is_none());
 
         let phase = p.qpc.map(|q| self.phase(p.device_frame, q));
-        let limit = i128::from(self.rate / 500);
+        // 4 ms: above the jitter of late packets. Compared with the median of the segment's
+        // last few phases, so one odd packet moves nothing.
+        let limit = i128::from(self.rate / 250);
+        let median = median(&self.phases);
+        let consistent = matches!((phase, median), (Some(n), Some(m)) if (n - m).abs() <= limit);
         let reason = match self.expected {
             None => None,
             Some(_) if bad => Some(BreakReason::BadStamp),
             Some(_) if p.device_frame < self.start => Some(BreakReason::DeviceReset),
-            Some(exp) if p.device_frame != exp => Some(BreakReason::PositionGap),
-            Some(_) => match (phase, self.phase) {
+            Some(exp) if p.device_frame != exp => Some(BreakReason::PositionGap {
+                phase_consistent: consistent,
+            }),
+            Some(_) => match (phase, median) {
                 (Some(now), Some(before)) => {
                     let step = (now - before).abs();
                     ((late || p.discontinuity) && step > limit || step > i128::from(self.rate))
@@ -135,11 +145,23 @@ impl Segmenter {
         self.counters.breaks += u64::from(reason.is_some());
         self.start = p.device_frame;
         self.expected = Some(p.device_frame.saturating_add(u64::from(p.frames)));
-        if phase.is_some() || reason.is_some() {
-            self.phase = phase;
+        if reason.is_some() {
+            self.phases.clear();
+        }
+        if let Some(ph) = phase {
+            if self.phases.len() == 5 {
+                self.phases.remove(0);
+            }
+            self.phases.push(ph);
         }
         reason
     }
+}
+
+fn median(v: &[i128]) -> Option<i128> {
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    s.get(s.len() / 2).copied()
 }
 
 #[cfg(test)]
@@ -202,7 +224,39 @@ mod tests {
         ]);
         assert_eq!(r[2], Some(BreakReason::DeviceReset));
         let r = run(&[(0, 0, false), (480, 100_000, false), (1440, 200_000, false)]);
-        assert_eq!(r[2], Some(BreakReason::PositionGap));
+        assert_eq!(
+            r[2],
+            Some(BreakReason::PositionGap {
+                phase_consistent: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_hole_with_a_consistent_clock_says_so() {
+        // Device frame 1440 at 300_000 ticks (30 ms) agrees with the old phase.
+        let r = run(&[(0, 0, false), (480, 100_000, false), (1440, 300_000, false)]);
+        assert_eq!(
+            r[2],
+            Some(BreakReason::PositionGap {
+                phase_consistent: true
+            })
+        );
+    }
+
+    #[test]
+    fn jitter_of_forty_frames_on_late_packets_does_not_break() {
+        let rows: Vec<_> = (0..300u64)
+            .map(|i| {
+                let jitter = [0i64, 8_333, -8_333, 4_000, -8_000][(i % 5) as usize]; // up to 40 frames
+                (
+                    i * 480,
+                    (i as i64 * 100_000 + 50_000 + jitter) as u64,
+                    i % 2 == 0,
+                )
+            })
+            .collect();
+        assert!(run(&rows).iter().all(Option::is_none));
     }
 
     #[test]

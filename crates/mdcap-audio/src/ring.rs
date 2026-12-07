@@ -9,6 +9,15 @@ use std::{
 /// The packets (and segment breaks) waiting for their consumer. Bounded in frames: if the
 /// consumer falls behind, the oldest entries are dropped and counted, and an
 /// `Entry::Break(Overflow)` stands where they were. `wait` is the wakeup for the consumer.
+/// What `Ring::wait` returns. `closed` means the capture has ended and `entries` is the
+/// last of it: the ring is drained for good, so a consumer loops until it sees `closed`
+/// (an empty batch with `closed` false is only a timeout).
+#[derive(Debug)]
+pub struct Batch {
+    pub entries: Vec<Entry>,
+    pub closed: bool,
+}
+
 #[derive(Clone)]
 pub struct Ring(Arc<Shared>);
 
@@ -73,8 +82,8 @@ impl Ring {
     }
 
     /// Waits until something is waiting, the capture has ended, or the time is up, then
-    /// takes everything.
-    pub fn wait(&self, timeout: Duration) -> Vec<Entry> {
+    /// takes everything. Never returns at once forever: after `closed` there is nothing more.
+    pub fn wait(&self, timeout: Duration) -> Batch {
         let g = self.lock();
         let (mut g, _) = self
             .0
@@ -82,7 +91,15 @@ impl Ring {
             .wait_timeout_while(g, timeout, |i| i.queue.is_empty() && !i.closed)
             .unwrap_or_else(PoisonError::into_inner);
         g.frames = 0;
-        g.queue.drain(..).collect()
+        Batch {
+            entries: g.queue.drain(..).collect(),
+            closed: g.closed,
+        }
+    }
+
+    /// Changes the bound (in frames); used once the mix rate is known.
+    pub fn set_capacity(&self, frames: usize) {
+        self.lock().capacity = frames.max(1);
     }
 
     pub fn dropped_frames(&self) -> u64 {
@@ -131,18 +148,20 @@ mod tests {
     #[test]
     fn wait_wakes_on_push_close_and_timeout() {
         let ring = Ring::new(100);
-        assert!(ring.wait(Duration::from_millis(5)).is_empty());
+        let b = ring.wait(Duration::from_millis(5));
+        assert!(b.entries.is_empty() && !b.closed);
         let r = ring.clone();
         let t = std::thread::spawn(move || r.wait(Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(20));
         ring.push(packet(10));
-        assert_eq!(t.join().unwrap().len(), 1);
+        assert_eq!(t.join().unwrap().entries.len(), 1);
         let r = ring.clone();
         let t = std::thread::spawn(move || r.wait(Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(20));
         ring.close();
-        assert!(t.join().unwrap().is_empty());
-        assert!(ring.is_closed());
+        let b = t.join().unwrap();
+        assert!(b.entries.is_empty() && b.closed);
+        assert!(ring.wait(Duration::from_secs(10)).closed); // does not block again
     }
 
     #[test]
