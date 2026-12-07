@@ -12,6 +12,6 @@ pub mod source;
 pub mod window;
 
 pub use source::{
-    BorderOutcome, CaptureSource, Crop, Frame, Pixel, SourceError, SourceOptions, Target,
-    WgcSource, plan_crop, qpc_ticks,
+    BorderOutcome, CaptureSource, Crop, Frame, Pixel, SourceError, SourceOptions, SourceStats,
+    Target, WgcSource, plan_crop, qpc_ticks,
 };

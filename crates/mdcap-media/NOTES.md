@@ -17,7 +17,9 @@ and a GDI screen grab. Evidence images are written to the output folder.
   Off: 0 of 1,600.
 - `WDA_EXCLUDEFROMCAPTURE`: GO. 0 magenta pixels of the excluded window in region and display
   frames; the ordinary green window beside it is present (99.9 to 100 percent).
-- Region: odd 903x335 selection comes out 904x336, padding black; the crop is display-local so
+- Region: odd 903x335 selection comes out 904x336 (the box widened by one real pixel, or the edge repeated at a display edge; the visible size is reported for SPS cropping); the crop is display-local so
   negative origins work (unit-tested, not exercised on a second display).
+
+FP16 smoke: a 3440x1440 R16G16B16A16_FLOAT frame arrives.
 
 Not covered: a second display, HDR FP16 content (R7), drops under load (S6 covers loss).
