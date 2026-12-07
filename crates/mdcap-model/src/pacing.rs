@@ -43,8 +43,21 @@ pub struct Counters {
     pub same_tick: u64,
     /// Skipped because its pts is earlier than the last emitted pts (stale capture time).
     pub non_monotonic: u64,
+    /// Skipped because it was captured before a pending resume point.
+    pub before_resume: u64,
+    /// Captured before a maintenance frame's pts and encoded at the last pts plus one tick.
+    pub restamped: u64,
+    /// Ceiling-skipped last frames flushed by `tick` after the screen held.
+    pub trailing: u64,
     pub maintenance: u64,
     pub dropped_queue: u64,
+}
+
+/// A frame `tick` asks the recorder to encode: its newest captured picture at `pts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Emit {
+    pub pts: u64,
+    pub key: bool,
 }
 
 /// Converts 100 ns to 90 kHz, rounding to nearest.
@@ -79,6 +92,10 @@ pub struct Pacer {
     last_offer: Option<u64>,
     pending_key: bool,
     resume_at: Option<u64>,
+    /// Capture time of a ceiling-skipped frame not yet covered by a later encode.
+    trailing: Option<u64>,
+    /// Active time of the last maintenance frame, until a real frame is encoded.
+    last_repeat: Option<u64>,
     last_flush: Option<u64>,
     counters: Counters,
 }
@@ -100,6 +117,8 @@ impl Pacer {
             last_offer: None,
             pending_key: false,
             resume_at: None,
+            trailing: None,
+            last_repeat: None,
             last_flush: None,
             counters: Counters::default(),
         })
@@ -146,14 +165,35 @@ impl Pacer {
     /// Offer the newest captured frame at active time `t`.
     pub fn offer(&mut self, t: u64) -> Decision {
         self.last_offer = Some(self.last_offer.map_or(t, |l| l.max(t)));
+        if self.resume_at.is_some_and(|r| t < r) {
+            // The muxer rejects a key before the checkpoint end.
+            self.counters.before_resume += 1;
+            return Decision::Skip;
+        }
         let first = self.last_pts.is_none();
-        let resuming = self.resume_at.is_some_and(|r| t >= r);
+        let resuming = self.resume_at.is_some();
+        if !resuming
+            && let (Some(m), Some(last)) = (self.last_repeat, self.last_pts)
+            && t <= m
+        {
+            // Slow content: captured before the repeat went out; show it just after.
+            let pts = last + 1;
+            self.last_pts = Some(pts);
+            self.last_repeat = None;
+            self.trailing = None;
+            let key = self.pending_key;
+            self.pending_key = false;
+            self.counters.restamped += 1;
+            self.counters.encoded += 1;
+            return Decision::Encode { pts, key };
+        }
         if let Ceiling::Fps(fps) = self.ceiling
             && !first
             && !resuming
             && Self::slot_time(fps, self.next_slot) > t
         {
             self.counters.skipped_ceiling += 1;
+            self.trailing = Some(t);
             return Decision::Skip;
         }
         let pts = match self.emit(t) {
@@ -169,31 +209,61 @@ impl Pacer {
         };
         let key = self.key_due(t) | first | self.pending_key | resuming;
         self.pending_key = false;
-        if resuming {
-            self.resume_at = None;
-        }
+        self.resume_at = None;
+        self.trailing = None;
+        self.last_repeat = None;
         self.counters.encoded += 1;
         Decision::Encode { pts, key }
     }
 
-    /// Called on a timer with the current active time. Returns a maintenance frame (repeat the
-    /// last picture as a key at the returned pts) when a checkpoint is due and the screen has
-    /// been held at least the hold time, or at once when a resume is due and no frame came.
-    pub fn tick(&mut self, now: u64) -> Option<u64> {
+    /// Called on a timer with the current active time; the recorder encodes its newest captured
+    /// picture at the returned pts. Nothing is returned while frames keep arriving (within the
+    /// hold time). After the hold, in order:
+    /// - a pending resume at `r` returns a key stamped at `r` (R16 must tick promptly after the
+    ///   hold so the key lands within a nominal frame of the checkpoint);
+    /// - a ceiling-skipped last frame whose next slot deadline has passed returns that frame at
+    ///   its capture time, keyed only if a checkpoint is due;
+    /// - a due checkpoint returns a maintenance key (a repeat) at `now`.
+    pub fn tick(&mut self, now: u64) -> Option<Emit> {
         let last = self.last_offer?;
         self.last_pts?;
-        let resume_due = self.resume_at.is_some_and(|r| now >= r);
-        if !resume_due
-            && (now < checkpoint_at(self.next_checkpoint) || now.saturating_sub(last) < self.hold)
+        if let Some(r) = self.resume_at {
+            if now < r.max(last) + self.hold {
+                return None;
+            }
+            let pts = self.emit(r).ok()?;
+            self.key_due(r);
+            self.pending_key = false;
+            self.resume_at = None;
+            self.trailing = None;
+            self.last_repeat = Some(r);
+            self.counters.maintenance += 1;
+            return Some(Emit { pts, key: true });
+        }
+        if now.saturating_sub(last) < self.hold {
+            return None;
+        }
+        if let (Some(s), Ceiling::Fps(fps)) = (self.trailing, self.ceiling)
+            && now >= Self::slot_time(fps, self.next_slot)
         {
+            self.trailing = None;
+            let pts = self.emit(s).ok()?;
+            let key = self.key_due(s) | self.pending_key;
+            self.pending_key = false;
+            self.next_slot = Self::slot_after(fps, now);
+            self.counters.trailing += 1;
+            self.counters.encoded += 1;
+            return Some(Emit { pts, key });
+        }
+        if now < checkpoint_at(self.next_checkpoint) {
             return None;
         }
         let pts = self.emit(now).ok()?;
         self.key_due(now);
         self.pending_key = false;
-        self.resume_at = None;
+        self.last_repeat = Some(now);
         self.counters.maintenance += 1;
-        Some(pts)
+        Some(Emit { pts, key: true })
     }
 
     /// The next encoded frame is a key (for example, a dropped key's flag carried forward).
@@ -202,7 +272,8 @@ impl Pacer {
     }
 
     /// After a pause: the next frame offered at or after `t` is encoded as a key, bypassing the
-    /// ceiling; if none comes, the next `tick` at or after `t` emits a maintenance key.
+    /// ceiling, and earlier frames are skipped; if none comes within the hold, `tick` emits a
+    /// key stamped at `t`.
     pub fn resume(&mut self, t: u64) {
         self.resume_at = Some(t);
     }
@@ -427,8 +498,9 @@ mod tests {
         assert!(matches!(p.offer(0), Decision::Encode { key: true, .. }));
         let mut m = vec![];
         for ms in (0..5000u64).step_by(16) {
-            if let Some(pts) = p.tick(ms * 10_000) {
-                m.push(pts);
+            if let Some(e) = p.tick(ms * 10_000) {
+                assert!(e.key);
+                m.push(e.pts);
             }
         }
         assert_eq!(m.len(), 6); // 0.25, 0.5, 1, 2, 3, 4 s
@@ -445,21 +517,92 @@ mod tests {
         let mut p = pacer(Ceiling::Display);
         p.offer(0);
         assert_eq!(p.offer(50), Decision::Skip); // same 90 kHz tick
-        assert!(p.tick(2_500_000).is_some());
-        assert_eq!(p.offer(1_000_000), Decision::Skip); // stale capture time
+        p.offer(1_000_000);
+        assert_eq!(p.offer(900_000), Decision::Skip); // stale capture time
         let c = p.counters();
         assert_eq!((c.same_tick, c.non_monotonic, c.skipped_ceiling), (1, 1, 0));
     }
 
     #[test]
-    fn resume_on_a_static_screen_keys_at_once() {
+    fn a_frame_captured_before_a_repeat_is_restamped_after_it() {
+        let mut p = pacer(Ceiling::Fps(60));
+        p.offer(0);
+        let e = p.tick(2_500_000).unwrap();
+        assert_eq!(
+            p.offer(2_400_000),
+            Decision::Encode {
+                pts: e.pts + 1,
+                key: false
+            }
+        );
+        assert_eq!(p.counters().restamped, 1);
+        // A later frame is paced normally again.
+        assert!(matches!(p.offer(2_700_000), Decision::Encode { .. }));
+    }
+
+    #[test]
+    fn a_skipped_last_frame_is_flushed_after_a_hold() {
+        let mut p = pacer(Ceiling::Fps(30));
+        p.offer(0);
+        assert_eq!(p.offer(100_000), Decision::Skip);
+        let mut got = vec![];
+        for ms in 0..200u64 {
+            if let Some(e) = p.tick(ms * 10_000) {
+                got.push((ms, e));
+            }
+        }
+        // Slot 1 is at 33.3 ms; the hold after the 10 ms offer ends at 76.7 ms.
+        let emit = Emit {
+            pts: to_timescale(100_000),
+            key: false,
+        };
+        assert_eq!(got, vec![(77, emit)]);
+        assert_eq!(p.counters().trailing, 1);
+    }
+
+    #[test]
+    fn frames_before_a_pending_resume_are_skipped() {
+        let mut p = pacer(Ceiling::Display);
+        p.offer(0);
+        p.resume(10_000_000);
+        assert_eq!(p.offer(9_000_000), Decision::Skip);
+        assert_eq!(p.counters().before_resume, 1);
+        assert!(matches!(
+            p.offer(10_000_000),
+            Decision::Encode { key: true, .. }
+        ));
+    }
+
+    #[test]
+    fn resume_on_a_static_screen_keys_at_the_resume_point() {
         let mut p = pacer(Ceiling::Fps(60));
         p.offer(0);
         p.offer(1_000_000);
         p.resume(1_100_000);
-        assert_eq!(p.tick(1_050_000), None);
-        assert_eq!(p.tick(1_100_000), Some(to_timescale(1_100_000)));
-        assert_eq!(p.tick(1_200_000), None);
+        let hold = 500_000;
+        assert_eq!(p.tick(1_100_000), None);
+        assert_eq!(p.tick(1_100_000 + hold - 1), None);
+        let emit = Emit {
+            pts: to_timescale(1_100_000),
+            key: true,
+        };
+        assert_eq!(p.tick(1_100_000 + hold), Some(emit));
+        assert_eq!(p.tick(1_100_000 + hold + 10_000), None);
+    }
+
+    #[test]
+    fn a_resumed_frame_in_motion_takes_the_key_not_the_tick() {
+        let mut p = pacer(Ceiling::Fps(60));
+        p.offer(0);
+        p.resume(1_000_000);
+        for ms in 100..200u64 {
+            let now = ms * 10_000;
+            if ms == 105 {
+                assert!(matches!(p.offer(now), Decision::Encode { key: true, .. }));
+            }
+            assert_eq!(p.tick(now), None);
+        }
+        assert_eq!(p.counters().maintenance, 0);
     }
 
     #[test]
