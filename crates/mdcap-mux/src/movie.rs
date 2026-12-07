@@ -140,7 +140,7 @@ pub fn to_100ns(ticks: u64, timescale: u32) -> i64 {
     v.min(i64::MAX as u128) as i64
 }
 
-fn rescale(v: u64, from: u32, to: u32) -> u64 {
+pub(crate) fn rescale(v: u64, from: u32, to: u32) -> u64 {
     if from == 0 {
         return 0;
     }
