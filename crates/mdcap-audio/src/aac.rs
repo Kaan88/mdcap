@@ -498,4 +498,52 @@ mod tests {
             assert!(energy(loud) > 100.0 * energy(quiet).max(1e-9));
         }
     }
+
+    /// Manual cross-check against FFmpeg: ADTS dump of the packets, decoded to f32 stereo.
+    /// `cargo test -p mdcap-audio ffmpeg_lag -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs Shutter Encoder ffmpeg.exe"]
+    fn ffmpeg_lag() {
+        let ffmpeg = "C:/Program Files/Shutter Encoder/app/Library/ffmpeg.exe";
+        let at = 10_000;
+        let (pcm, b) = click(at, 20 * 1024);
+        let mut e = AacEncoder::new().unwrap();
+        let mut p = e.push(&pcm).unwrap();
+        p.extend(e.finish().unwrap());
+        let mut adts = Vec::new();
+        for pk in &p {
+            let len = pk.data.len() + 7;
+            adts.extend([
+                0xff,
+                0xf1,
+                0x4c,
+                0x80 | (len >> 11) as u8,
+                (len >> 3) as u8,
+                ((len & 7) << 5) as u8 | 0x1f,
+                0xfc,
+            ]);
+            adts.extend(&pk.data);
+        }
+        let dir = std::env::temp_dir().join("mdcap-aac-lag");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.aac");
+        std::fs::write(&f, adts).unwrap();
+        let out = std::process::Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(&f)
+            .args(["-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let l: Vec<f32> = out
+            .stdout
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let lag = lag_of(&l, &b, at, 4096).0;
+        println!("ffmpeg decoded {} samples; lag {lag}", l.len());
+        assert!((lag as i64 - PRIMING_SAMPLES).abs() <= 1);
+    }
 }
