@@ -16,6 +16,7 @@
 //!   records for the normal stop.
 //! - **Reading a finished file** ([`reader::Reader`]): the front `moov` of an ordinary MP4
 //!   expands back into a [`movie::Movie`] whose samples point into that file, for trim and export.
+//!   [`reader_frag::read_fragmented_index`] does the same for a fragmented clip by streaming scan.
 //! - **Cuts without re-encoding** ([`cut::cut`]): kept time ranges snap to key frames and the
 //!   kept samples are written as a new ordinary MP4 with the gaps closed.
 //!
@@ -40,6 +41,7 @@ pub mod fragment;
 pub mod hevc;
 pub mod movie;
 pub mod reader;
+pub mod reader_frag;
 pub mod scan;
 pub mod sink;
 #[cfg(test)]
