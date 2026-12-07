@@ -1242,6 +1242,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdcap-dsp"
+version = "0.0.0"
+
+[[package]]
 name = "mdcap-library"
 version = "0.0.0"
 dependencies = [
