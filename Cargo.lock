@@ -1250,6 +1250,7 @@ name = "mdcap-library"
 version = "0.0.0"
 dependencies = [
  "mdcap-model",
+ "mdcap-mux",
  "mdshared-text",
  "png",
  "windows",

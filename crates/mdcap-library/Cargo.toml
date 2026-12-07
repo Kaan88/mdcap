@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 mdcap-model = { path = "../mdcap-model" }
+mdcap-mux = { path = "../mdcap-mux" }
 mdshared-text.workspace = true
 png = "=0.18.1"
 
