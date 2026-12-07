@@ -25,7 +25,10 @@ pub struct StepOutOfRange;
 
 impl std::fmt::Display for StepOutOfRange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the resampler step is not within 1% of its nominal value")
+        write!(
+            f,
+            "the resampler step is not within 1% of its nominal value"
+        )
     }
 }
 
@@ -66,7 +69,10 @@ fn kernel(x: f64, cutoff: f64, half: usize) -> f64 {
 /// The number of taps and the cutoff (of the input Nyquist) for a nominal step.
 fn design(nominal_step: f64) -> (usize, f64) {
     let scale = ((nominal_step - 1e-3).ceil() as usize).max(1);
-    (BASE_TAPS * scale, CUTOFF_MARGIN * (1.0 / nominal_step).min(1.0))
+    (
+        BASE_TAPS * scale,
+        CUTOFF_MARGIN * (1.0 / nominal_step).min(1.0),
+    )
 }
 
 /// A streaming resampler for interleaved `f32` frames.
@@ -172,7 +178,8 @@ impl Resampler {
     /// Ends the stream (consuming the resampler): outputs the remaining frames whose position
     /// is inside the input received.
     pub fn finish(mut self, out: &mut Vec<f32>) {
-        self.buf.extend(std::iter::repeat_n(0.0, (self.half + 1) * self.channels));
+        self.buf
+            .extend(std::iter::repeat_n(0.0, (self.half + 1) * self.channels));
         let avail = self.base + (self.buf.len() / self.channels) as i64;
         self.run(avail, true, out);
     }
@@ -372,7 +379,10 @@ mod tests {
         r.set_step(s1, ramp).unwrap();
         let mut out = Vec::new();
         r.process(&sine(60000, 440.0, 48000.0), &mut out);
-        let max_jump = out[200..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        let max_jump = out[200..]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0f32, f32::max);
         let slope = 2.0 * std::f32::consts::PI * 440.0 / 48000.0;
         assert!(max_jump < slope * 1.01, "{max_jump} vs {slope}");
         assert_eq!(r.step(), s1);
@@ -381,7 +391,11 @@ mod tests {
         let (rf, slew) = (ramp as f64, (s1 - s0) / ramp as f64);
         let expect = rf * s0 + slew * rf * (rf - 1.0) / 2.0 + (n - rf) * s1 + 0.0;
         // The ramp's last step already equals s1 at k = ramp, so sum over k < ramp is exact.
-        assert!((r.position() - expect).abs() < 1e-6, "{} vs {expect}", r.position());
+        assert!(
+            (r.position() - expect).abs() < 1e-6,
+            "{} vs {expect}",
+            r.position()
+        );
     }
 
     #[test]
