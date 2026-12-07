@@ -288,7 +288,12 @@ pub(crate) fn d3d(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11Device
             adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            if std::env::var_os("MDCAP_D3D_PREVENT_THREADING").is_some() {
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
+            } else {
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT
+            },
             None,
             D3D11_SDK_VERSION,
             Some(&mut dev),
@@ -332,9 +337,25 @@ pub(crate) enum ImageStatus {
     Empty,
 }
 
+/// Whether an acquired frame carries a desktop image. A duplication's first frame is the whole
+/// desktop even when nothing has presented since it opened, which DXGI reports as a zero
+/// LastPresentTime on a static desktop.
+pub(crate) fn carries_image(last_present: i64, first: bool) -> bool {
+    last_present != 0 || first
+}
+
 pub(crate) fn image_once(
     dup: &IDXGIOutputDuplication,
     timeout: u32,
+) -> windows::core::Result<ImageStatus> {
+    image_once_as(dup, timeout, false)
+}
+
+/// Like [`image_once`], for the first acquisition after the duplication opened.
+pub(crate) fn image_once_as(
+    dup: &IDXGIOutputDuplication,
+    timeout: u32,
+    first: bool,
 ) -> windows::core::Result<ImageStatus> {
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut resource = None;
@@ -345,7 +366,7 @@ pub(crate) fn image_once(
             Err(e) => return Err(e),
             Ok(()) => {}
         }
-        if info.LastPresentTime == 0 {
+        if !carries_image(info.LastPresentTime, first) {
             dup.ReleaseFrame()?;
             return Ok(ImageStatus::PointerOnly);
         }
@@ -414,25 +435,6 @@ pub(crate) fn readback(
     )
 }
 
-pub(crate) fn readback_bgra(
-    dev: &ID3D11Device,
-    ctx: &ID3D11DeviceContext,
-    tex: &ID3D11Texture2D,
-    rect: Rect,
-    rotation: DXGI_MODE_ROTATION,
-    deadline: &Deadline<'_>,
-) -> Result<Vec<u8>, String> {
-    readback_as(
-        dev,
-        ctx,
-        tex,
-        rect,
-        rotation,
-        deadline,
-        DXGI_FORMAT_B8G8R8A8_UNORM,
-    )
-}
-
 fn readback_as<T: Copy + Default>(
     dev: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
@@ -446,19 +448,28 @@ fn readback_as<T: Copy + Default>(
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
-        let turns = match rotation {
-            DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => 0,
-            DXGI_MODE_ROTATION_ROTATE90 => 1,
-            DXGI_MODE_ROTATION_ROTATE180 => 2,
-            DXGI_MODE_ROTATION_ROTATE270 => 3,
-            _ => return Err("Unexpected output rotation".into()),
-        };
+        let turns = turns(rotation)?;
         let (w, h) = (desc.Width as usize, desc.Height as usize);
         let (out_w, out_h) = if turns % 2 == 0 { (w, h) } else { (h, w) };
         if desc.Format != format || (out_w, out_h) != (rect.w as usize, rect.h as usize) {
             return Err("GPU texture format or dimensions did not match the display".into());
         }
         deadline.remaining()?;
+        let staging = stage(dev, ctx, tex).map_err(context("Create staging texture"))?;
+        map_staging(ctx, &staging, rotation, deadline)
+    }
+}
+
+/// Queues a copy of `tex` into a new CPU-readable texture, so the source can be released at once.
+pub(crate) fn stage(
+    dev: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+) -> windows::core::Result<ID3D11Texture2D> {
+    // SAFETY: The source texture is live while the copy is queued.
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
         let desc = D3D11_TEXTURE2D_DESC {
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
@@ -467,23 +478,40 @@ fn readback_as<T: Copy + Default>(
             ..desc
         };
         let mut staging = None;
-        dev.CreateTexture2D(&desc, None, Some(&mut staging))
-            .map_err(context("Create staging texture"))?;
-        let staging: ID3D11Texture2D = staging.ok_or("No staging texture")?;
+        dev.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging: ID3D11Texture2D = staging.ok_or_else(|| {
+            windows::core::Error::new(DXGI_ERROR_INVALID_CALL, "No staging texture")
+        })?;
+        ctx.CopyResource(&staging, tex);
+        ctx.Flush();
+        Ok(staging)
+    }
+}
+
+/// Reads a staging texture filled by [`stage`], checking the deadline while the copy drains.
+pub(crate) fn map_staging<T: Copy + Default>(
+    ctx: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    rotation: DXGI_MODE_ROTATION,
+    deadline: &Deadline<'_>,
+) -> Result<Vec<T>, String> {
+    // SAFETY: The staging texture is CPU-readable. Map is paired with Unmap.
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        staging.GetDesc(&mut desc);
+        let turns = turns(rotation)?;
+        let (w, h) = (desc.Width as usize, desc.Height as usize);
         let mut result = vec![
             T::default();
             w.checked_mul(h)
                 .and_then(|n| n.checked_mul(4))
                 .ok_or("Oversized display")?
         ];
-        deadline.remaining()?;
-        ctx.CopyResource(&staging, tex);
-        ctx.Flush();
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         loop {
             deadline.remaining()?;
             match ctx.Map(
-                &staging,
+                staging,
                 0,
                 D3D11_MAP_READ,
                 D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
@@ -500,7 +528,7 @@ fn readback_as<T: Copy + Default>(
             if y % 32 == 0
                 && let Err(error) = deadline.remaining()
             {
-                ctx.Unmap(&staging, 0);
+                ctx.Unmap(staging, 0);
                 return Err(error);
             }
             ptr::copy_nonoverlapping(
@@ -509,10 +537,42 @@ fn readback_as<T: Copy + Default>(
                 std::mem::size_of_val(row),
             );
         }
-        ctx.Unmap(&staging, 0);
+        ctx.Unmap(staging, 0);
         deadline.remaining()?;
         Ok(rotate(result, w, h, turns))
     }
+}
+
+fn turns(rotation: DXGI_MODE_ROTATION) -> Result<u8, String> {
+    Ok(match rotation {
+        DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => 0,
+        DXGI_MODE_ROTATION_ROTATE90 => 1,
+        DXGI_MODE_ROTATION_ROTATE180 => 2,
+        DXGI_MODE_ROTATION_ROTATE270 => 3,
+        _ => return Err("Unexpected output rotation".into()),
+    })
+}
+
+/// Checks an acquired texture against the display before it is staged.
+pub(crate) fn matches_display(
+    tex: &ID3D11Texture2D,
+    rect: Rect,
+    rotation: DXGI_MODE_ROTATION,
+    format: DXGI_FORMAT,
+) -> Result<(), String> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: The texture is live and GetDesc writes the local descriptor.
+    unsafe { tex.GetDesc(&mut desc) };
+    let (w, h) = (desc.Width as usize, desc.Height as usize);
+    let (out_w, out_h) = if turns(rotation)? % 2 == 0 {
+        (w, h)
+    } else {
+        (h, w)
+    };
+    if desc.Format != format || (out_w, out_h) != (rect.w as usize, rect.h as usize) {
+        return Err("GPU texture format or dimensions did not match the display".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn white_levels() -> Vec<([u16; 32], f64)> {
@@ -569,6 +629,15 @@ pub(crate) fn white_levels() -> Vec<([u16; 32], f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_frame_with_no_present_time_still_carries_the_desktop() {
+        assert!(carries_image(0, true));
+        assert!(carries_image(42, true));
+        assert!(carries_image(42, false));
+        // Later, a zero present time means only the pointer moved.
+        assert!(!carries_image(0, false));
+    }
 
     #[test]
     fn cancellation_and_elapsed_budget_stop_new_gpu_commands() {

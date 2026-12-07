@@ -326,6 +326,11 @@ impl<'a> Jobs<'a> {
         self.retired.push(job);
     }
 
+    /// The held frame failed after durability, so the rebuild's time budget starts now.
+    pub(super) fn rebuild_available_now(&mut self) {
+        self.rebuild_available = Instant::now();
+    }
+
     pub(super) fn cancel(&mut self) {
         while !self.pending.is_empty() {
             self.retire(self.pending.len() - 1);
