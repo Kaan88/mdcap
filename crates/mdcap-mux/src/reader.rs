@@ -10,6 +10,10 @@
 //! the first sample's decode time, which is how [`crate::movie::progressive`] writes a delayed
 //! track. Every sample must lie inside one `mdat` of the file.
 //!
+//! The first video sample need not be a key frame: callers that decode (R22) must look for the
+//! first sync sample rather than assume `samples[0]` is one. The `mdat` check is linear in the
+//! number of `mdat` boxes per sample; finished files have one, so that is left for later.
+//!
 //! Deliberately not here: fragmented files (that is `scan`), more than one sample description
 //! per track, edit lists other than an empty edit followed by one edit of the whole media at
 //! normal rate, and tracks that are neither picture nor sound (they are skipped).
@@ -19,7 +23,16 @@ use std::io::{self, Read, Seek, SeekFrom};
 use crate::Error;
 use crate::boxes::{be32, be64, child, children, header};
 use crate::movie::{Kind, Movie, Sample, Track, rescale};
-use crate::scan::{MAX_HEADER_BOX, Need};
+use crate::scan::Need;
+
+/// The largest `moov` the reader accepts. A finished file's index grows with its length (about
+/// 1.6 MiB per hour at 143 fps with sound), so this is far above the fragment cap of
+/// [`crate::scan::MAX_HEADER_BOX`]: about 90 hours at 143 fps still fits.
+pub const MAX_MOOV: u64 = 512 << 20;
+
+/// The most samples one track may hold (about 130 hours at 143 fps), checked before any table
+/// is expanded.
+pub const MAX_SAMPLES: usize = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -100,7 +113,7 @@ impl Reader {
                         if self.moov.is_some() {
                             return self.fail("more than one moov");
                         }
-                        if end - body > MAX_HEADER_BOX {
+                        if end - body > MAX_MOOV {
                             return self.fail("the moov is too large");
                         }
                         self.step = Step::Moov { start: body, end };
@@ -157,6 +170,7 @@ pub fn read_index<R: Read + Seek>(file: &mut R) -> io::Result<Movie> {
         file.by_ref().take(len).read_to_end(&mut buf)?;
         r.supply(&buf);
     }
+    drop(buf); // the reader holds its own copy of the moov
     r.result()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
@@ -212,21 +226,25 @@ fn parse_moov(body: &[u8], mdats: &[(u64, u64)]) -> Result<Movie, Error> {
 
 fn parse_trak(trak: &[u8], movie_ts: u32, mdats: &[(u64, u64)]) -> Result<Option<Track>, Error> {
     let bad = Error::Malformed("a track header is missing or cut short");
-    let tkhd = child(trak, b"tkhd").ok_or(bad.clone())?;
-    let id = be32(tkhd, if tkhd.first() == Some(&1) { 20 } else { 12 }).ok_or(bad.clone())?;
-    let n = tkhd.len();
-    let width = be32(tkhd, n.checked_sub(8).ok_or(bad.clone())?).ok_or(bad.clone())? >> 16;
-    let height = be32(tkhd, n - 4).ok_or(bad.clone())? >> 16;
     let mdia = child(trak, b"mdia").ok_or(bad.clone())?;
-    let mdhd = child(mdia, b"mdhd").ok_or(bad.clone())?;
-    let timescale =
-        be32(mdhd, if mdhd.first() == Some(&1) { 20 } else { 12 }).ok_or(bad.clone())?;
+    // Foreign tracks are skipped before anything else of theirs is checked.
     let kind = match child(mdia, b"hdlr").and_then(|h| h.get(8..12)) {
         Some(b"vide") => Kind::Video,
         Some(b"soun") => Kind::Audio,
         Some(_) => return Ok(None),
         None => return Err(bad),
     };
+    let tkhd = child(trak, b"tkhd").ok_or(bad.clone())?;
+    let id = be32(tkhd, if tkhd.first() == Some(&1) { 20 } else { 12 }).ok_or(bad.clone())?;
+    let n = tkhd.len();
+    let width = be32(tkhd, n.checked_sub(8).ok_or(bad.clone())?).ok_or(bad.clone())? >> 16;
+    let height = be32(tkhd, n - 4).ok_or(bad.clone())? >> 16;
+    if id == 0 || id == u32::MAX {
+        return Err(Error::Malformed("a track ID of 0 or u32::MAX"));
+    }
+    let mdhd = child(mdia, b"mdhd").ok_or(bad.clone())?;
+    let timescale =
+        be32(mdhd, if mdhd.first() == Some(&1) { 20 } else { 12 }).ok_or(bad.clone())?;
     if timescale == 0 {
         return Err(Error::Malformed("a track's timescale is zero"));
     }
@@ -296,8 +314,14 @@ fn expand(stbl: &[u8], start: u64, mdats: &[(u64, u64)]) -> Result<Vec<Sample>, 
     let stsz = child(stbl, b"stsz").ok_or(missing.clone())?;
     let fixed = be32(stsz, 4).ok_or(M)?;
     let count = be32(stsz, 8).ok_or(M)? as usize;
+    if count > MAX_SAMPLES {
+        return Err(Error::Malformed("a track has too many samples"));
+    }
     let sizes: Vec<u32> = if fixed == 0 {
         let (n, first) = table(stsz, 4, 4)?;
+        if n > MAX_SAMPLES {
+            return Err(Error::Malformed("a track has too many samples"));
+        }
         (0..n)
             .map(|i| be32(stsz, first + 4 * i).ok_or(M))
             .collect::<Result<_, _>>()?
@@ -338,6 +362,8 @@ fn expand(stbl: &[u8], start: u64, mdats: &[(u64, u64)]) -> Result<Vec<Sample>, 
         let mut k = 0usize;
         for i in 0..entries {
             let c = be32(ctts, first + 8 * i).ok_or(M)? as usize;
+            // Version 0 is unsigned on paper, but offsets above i32::MAX make no sense; reading
+            // both versions as signed matches common practice (and the writer's v0 values).
             let v = be32(ctts, first + 8 * i + 4).ok_or(M)? as i32;
             if c > n - k {
                 return Err(Error::Malformed("ctts counts more samples than stsz"));

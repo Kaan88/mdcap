@@ -241,7 +241,15 @@ fn write_moov(movie: &Movie, chunks: Option<&[Chunks]>, wide_offsets: bool) -> V
     o.zeros(10);
     MATRIX.iter().for_each(|&m| o.u32(m));
     o.zeros(24);
-    o.u32(movie.tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1);
+    o.u32(
+        movie
+            .tracks
+            .iter()
+            .map(|t| t.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
     o.close(b);
     for (i, t) in movie.tracks.iter().enumerate() {
         write_trak(
