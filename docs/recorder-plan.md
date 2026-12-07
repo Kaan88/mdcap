@@ -1,100 +1,122 @@
 # Recorder plan, first version
 
-Slim version of the 37-step plan. Scope of v1: H.264 only, whole-system sound only, WGC source for display, region and window, HDR display recorded as SDR (BT.709 limited NV12, 4:2:0), simple trim (cut start and end, sound in the preview, keyframe export), no length cap (auto-stop at about 1 GB free), crash-safe file and recovery in full.
+Slim version of the 37-step plan. Scope of v1: H.264 only, whole-system sound only, WGC source for display, region and window (provisional for display/region until R5's gate passes), HDR display recorded as SDR (BT.709 limited NV12, 4:2:0), simple trim (cut start and end, sound in the preview, keyframe export), no length cap (auto-stop at about 1 GB free), crash-safe file and recovery in full.
 
-Done: step 0 (WGC chosen, H.264 143 fps, HDR to SDR fast), step 1 (state machine in `mdcap-model/recording.rs`, protocol in `mdcap-proto/recording.rs`), step 3a (muxer `mdcap-mux`, with pause/checkpoint contract in its NOTES.md, `sink::FragmentFile`, scan, progressive rewrite, keyframe cut).
+Done: step 0 (measurements; S6 report: WGC provisional for display/region, firm for windows), step 1 (state machine `mdcap-model/recording.rs`, protocol `mdcap-proto/recording.rs`), step 3a (muxer `mdcap-mux`: pause/checkpoint contract in its NOTES.md, `sink::FragmentFile`, scan, progressive rewrite, keyframe cut).
 
-Risk tag: **S** = clear, Sonnet builder. **O** = tricky logic, Opus builder. Hours are builder estimates (target 1 h). Every step ends with `cargo test` for its crates plus the named check. Fixtures and fakes stand in for what does not exist yet.
+Risk tag: **S** = clear, Sonnet builder. **O** = tricky logic, Opus builder. Hours are builder estimates (target 1 h). Every step ends with `cargo test` for its crates plus the named check. Fixtures and fakes stand in for what does not exist yet. `Cargo.lock` is regenerated at merge time, not by parallel builders.
 
-New crates: `mdcap-media` (Windows video edge: D3D11, WGC, GPU convert, H.264 MFT), `mdcap-audio` (WASAPI, AAC MFT, Windows), `mdcap-dsp` (pure: resampler, clock fit; no Windows APIs).
+New crates: `mdcap-media` (Windows video edge), `mdcap-audio` (WASAPI, AAC; Windows), `mdcap-dsp` (pure: resampler, clock fit).
+
+Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(&[u8])` on a real clip. Finish, recovery, the index reader and export read and write by ranges in bounded chunks (64-bit offsets throughout).
 
 ## Steps
 
-### Library and files (no capture needed)
+### Library and files
 
 | # | Goal | Touches | Deps | Test | Risk |
 |---|---|---|---|---|---|
-| R1 (1 h) | Recording start transaction: after Accept the recorder reserves its own ID, writes `meta.txt`, an empty `clip.part.mp4` and a typed recording marker, flushes, then appends `Created(kind=Recording)`. Arm and Cancel write nothing. | `mdcap-library`, `mdcap-model/journal.rs` | none | Interrupt at each publication point, replay twice, race a screenshot against a new clip: unique IDs, one logical entry, no adoption by screenshot recovery. | O |
-| R2 (1 h) | File worker: ordered queue from `FragmentBatch` to `sink::FragmentFile`, bounded by time and bytes, one flush ack per piece, durable end time in status. Free-space check before Accept and at every ack; at about 1 GB free it reports "stop now" (the stop itself is R14). | `mdcap-library` (new `recfile.rs`), uses `mdcap-mux::sink` | R1 | Real compressed fixtures; cut the write at init, `moof`, `mdat`; every acked piece recoverable; header-only file means zero frames; fake slow and full disk shows last saved end. | S |
-| R3 (1.5 h) | Finish and recovery: stop drains, writes the last fragment, `progressive` into a sibling temp, validate, atomic publish to `clip.mp4`, dir sync, `Finished`. Startup recovery by scan: replay unfinished IDs, honour `Deleted` and live leases, rewrite the validated prefix, keep the part until verified. | `mdcap-library`, `mdcap-mux` (calls only) | R2 | Kill at final write, rename, journal append, part retirement; reopen twice; one discoverable capture; torn last fragment; stale temp; low scratch space offers the prefix. | O |
-| R4 (1 h) | Index reader for finished progressive MP4: expand `stsc/stsz/stco/co64/stts/ctts/stss/elst` into a `Movie` from the front `moov`, range reads, bounds-check every offset. Needed by trim and export. | `mdcap-mux` (new `reader.rs`) | none | Rebuild the index of a freshly reopened file; compare timestamps, payload hashes, GOP boundaries with the writer's own index; a `co64` case. | O |
+| R1 (1 h) | Start transaction: after Accept the recorder reserves its own ID, writes `meta.txt` and a typed recording marker, flushes, then appends `Created(kind=Recording)`. It does NOT create `clip.part.mp4` (`FragmentFile` creates it, R2). Arm and Cancel write nothing. New code in new modules (e.g. `recording.rs`, `recfile.rs`) to avoid conflicts with screenshot code. | `mdcap-library`, `mdcap-model/journal.rs` | none | Interrupt at each publication point, replay twice, race a screenshot against a new clip: unique IDs, one logical entry, no adoption by screenshot recovery. | O |
+| R2 (1 h) | File worker: ordered queue of every `FragmentBatch` (including zero-byte and duration-edit-only batches) into `FragmentFile`, which creates the part. The queue is bounded by time and bytes and applies backpressure upstream (counted frame drops); fragments are never dropped. One flush ack per piece, durable end time in status. Free-space check before Accept and at each ack; at about 1 GB free it emits a typed low-disk event (the stop is R14c). | `mdcap-library` (`recfile.rs`), `mdcap-mux::sink` | R1 | Real compressed fixtures; cut the write at init, `moof`, `mdat`; every acked piece recoverable; header-only file means zero frames; fake slow and full disk shows last saved end; full queue yields counted drops, no lost fragment. | S |
+| R3a (1.5 h) | Finish: stop drains, last fragment, streaming `progressive` into a sibling temp in bounded chunks, validate, atomic publish `clip.mp4`, dir sync, `Finished`. If scratch space is short, publish the fragmented file itself as `clip.mp4` by atomic rename (it still plays and still scans); never delete the part without a verified replacement. | `mdcap-library` (calls `mdcap-mux`) | R2 | Kill at final write, rename, journal append, part retirement; low-space fixture publishes the fragmented file; one discoverable capture; payload hashes equal; a large-offset (sparse or synthetic, over 4 GiB) end-to-end finish. | O |
+| R3b (1.5 h) | Recovery logic (a library function, not yet wired): replay unfinished IDs, honour `Deleted` and live leases, range-read scan of the part, rewrite the validated prefix by streaming, keep the part until verified, converge when run twice or concurrently. | `mdcap-library` | R3a | Torn last fragment, missing init, header only, stale temp, recovery itself killed and rerun, lease held by a live recorder; over 4 GiB sparse case. | O |
+| R4 (1 h) | Index reader for finished progressive MP4: expand `stsc/stsz/stco/co64/stts/ctts/stss/elst` into a `Movie` from the front `moov`, range reads, bounds-check every offset. | `mdcap-mux` (`reader.rs`) | none | Rebuild the index of a freshly reopened file; compare timestamps, payload hashes, GOP boundaries; a `co64` case. | O |
+
+### Protocol additions
+
+| # | Goal | Touches | Deps | Test | Risk |
+|---|---|---|---|---|---|
+| R13b (1 h) | Worker-requested transitions with typed reasons in the model and protocol: disk low (finish normally, notice), target closed (stop, keep prefix), target minimized (auto-pause). `Options::default` codec H.264. `InvalidOptions` rejection of what v1 does not support: AV1/HEVC, keep_hdr, `Sound::Application`, constant_frame_rate. Sound level in `Status`. | `mdcap-model`, `mdcap-proto` (`recording.rs`) | step 1 | Table tests for each reason and rejected option; round-trip lines; existing standby v1 tests unchanged. | O |
+| R13 (1 h) | Pure pacing and checkpoint logic: default VFR, 30/60/120/display ceiling by rational deadlines, checkpoint keys at about 250 ms, 500 ms, then each second, maintenance frame on a static screen, drop-oldest, per-cause counters, last-flush age. | `mdcap-model` (`pacing.rs`) | none | Replay 59.94 / 119.991 / 143.975 Hz, bursts, held screen, stalls: timestamps within one 90 kHz tick, no catch-up burst, bounded queues. | O |
 
 ### Video pipeline (Windows media edge)
 
 | # | Goal | Touches | Deps | Test | Risk |
 |---|---|---|---|---|---|
-| R5 (1 h) | `mdcap-media` scaffold plus D3D11 device on the chosen adapter and WGC source for display and cropped region (physical-pixel crop, negative origins, odd sizes padded to even, cursor on/off, pool recreate). Frames carry raw QPC converted once to 100 ns. | `mdcap-media` | none | Probe binary on the desktop: numbered-motion window, check corner IDs and crop; negative-origin and odd-size crops. | S |
-| R6 (1 h) | WGC window item: HWND/PID identity check, follow moves, cover, minimize (auto-pause request), close (stop, keep prefix), resize fitted into a fixed coded canvas. | `mdcap-media` | R5 | Move, cover, resize, minimize, close a test window; edges and aspect correct; no foreground change. | O |
-| R7 (1 h) | GPU conversion: BGRA to BT.709 limited NV12; FP16 scRGB to SDR (per-display SDR white, hue-preserving above-white) to NV12. Port from the s6 probe on `step0-measurements`. | `mdcap-media` | R5 | Known SDR card at two white levels against a CPU reference; decoded grey and saturated patches within recorded bounds; ordinary UI not washed out. | S |
-| R8 (1.5 h) | H.264 hardware MFT on the capture adapter: inventory, High profile, level chosen from macroblock rate (6.0 at 3440x1440x143), low-latency, quality 70 / 32 Mbit/s start values, credit queue, async events, forced key on request, SPS/PPS and DTS/PTS out. Port from S4. No other codec; a missing encoder is a visible error. | `mdcap-media` | R5 | 720p60 synthetic NV12: decode finished and killed clips, counts and timestamps match, forced keys land on the requested picture; rejection fixture shows the error. | O |
-| R13 (1 h) | Pure pacing and checkpoint logic: default VFR (newest eligible frame), 30/60/120/display ceiling by rational deadlines, checkpoint keys at about 250 ms, 500 ms, then each second, maintenance frame on a static screen, bounded drop-oldest, per-cause counters, last-flush age. | `mdcap-model` (new `pacing.rs`) | none | Replay 59.94 / 119.991 / 143.975 Hz, bursts, a held screen, an encoder stall: timestamps within one 90 kHz tick, no catch-up burst, queue depths bounded. | O |
+| R5 (1.5 h) | Go/no-go gate for WGC display and region on the real desktop. Scaffold `mdcap-media` with all module files pre-declared (`source`, `window`, `convert`, `encoder`) so R6/R7/R8 only fill them. Capture source behind a small trait so a duplication backend can slot in. D3D11 device, WGC display and cropped region (physical crop, negative origins, odd sizes padded), raw QPC converted once. Reuse `shot/live.rs` / `mdcap-capture/live.rs` borderless request flow and pin `GraphicsCapture.dll`. A standalone exe (no package) must show: no yellow border on screen or in frames; pointer on and off visible in decoded pixels; a `WDA_EXCLUDEFROMCAPTURE` test window absent from frames. | `mdcap-media` | none | Run the standalone exe on the desktop; decode the clip and inspect all three checks; numbered-motion corner IDs for the crop. Result recorded in the plan; failure triggers R5b. | O |
+| R5b (1.5 h, conditional) | Duplication backend for display and region, only if R5's gate fails. Same trait, FP16 on HDR, pointer drawn once, QPC from `LastPresentTime`. | `mdcap-media` | R5 (gate failed) | Same three checks plus the S6 numbered-motion comparison. | O |
+| R6 (1 h) | WGC window item: HWND/PID check, follow moves and cover, resize fitted into a fixed coded canvas, events for minimized and closed (consumed by R14d). | `mdcap-media` (`window.rs`) | R5 | Move, cover, resize, minimize, close a test window; edges and aspect correct; no foreground change. | O |
+| R7 (1 h) | GPU conversion: BGRA to BT.709 limited NV12; FP16 scRGB to SDR (per-display SDR white, hue-preserving) to NV12. Port from the S6 probe. | `mdcap-media` (`convert.rs`) | R5 | Known SDR card at two white levels against a CPU reference; decoded grey and saturated patches within bounds; SDR UI not washed out. | S |
+| R8 (1.5 h) | H.264 hardware MFT on the capture adapter: High profile, level from macroblock rate (6.0 at 3440x1440x143), low latency, quality 70 / 32 Mbit/s start values, credit queue, forced key on request, SPS/PPS and DTS/PTS out. Port from S4. A missing encoder is a visible error. | `mdcap-media` (`encoder.rs`) | R5 | 720p60 synthetic NV12: decode finished and killed clips; counts and timestamps match; forced keys land on the requested picture; rejection fixture shows the error. | O |
 
 ### Sound (system mix only)
 
 | # | Goal | Touches | Deps | Test | Risk |
 |---|---|---|---|---|---|
-| R9 (1 h) | `mdcap-audio`: default-render loopback, event driven, mix format to stereo float, packet ring, level meter, device-frame counting (S5 lesson). Off creates no client. Port from S5. | `mdcap-audio` | none | Replay recorded zero-position and silence-flag packets; on the desktop a tone is captured; Off opens no loopback. | S |
-| R10 (1 h) | Streaming polyphase windowed-sinc resampler (64 taps, 1024 phases, ratio ramp, continuous phase across packets). | `mdcap-dsp` | none | Arbitrary packet splits at 44.1/48/96 kHz equal an offline reference; DC gain, stopband, impulse delay, output count. | S |
-| R11 (1 h) | Clock fit and rate controller: intercept from first valid packets, 20 s rolling fit, slew-limited ratio (plan constants), reset on discontinuity. Not needed: process-loopback ambiguity logic. | `mdcap-dsp` | R10 | S5 traces; +-200 ppm for 10 min each polarity; +-96-frame steps; phase error at most 12 frames after 60 s; no limit cycle; monotonic output. | O |
-| R12 (1 h) | AAC-LC MFT wrapper at 48 kHz stereo: absolute sample counter, partial-unit accumulation, raw access units plus AudioSpecificConfig, one drain at stop, measured priming. | `mdcap-audio` | R9, R10 | Encode a click track; decode with FFmpeg; impulse delay measured; drain exactly once. | S |
+| R9 (1 h) | `mdcap-audio`: default-render loopback, event driven, mix to stereo float, packet ring, level meter, device-frame counting. Off creates no client. | `mdcap-audio` | none | Replay zero-position and silence-flag packets; tone captured; Off opens no loopback. | S |
+| R10 (1 h) | Streaming polyphase windowed-sinc resampler (64 taps, 1024 phases, ratio ramp). | `mdcap-dsp` | none | Arbitrary packet splits at 44.1/48/96 kHz equal an offline reference; DC gain, stopband, impulse delay. | S |
+| R11 (1 h) | Clock fit and rate controller: intercept from first packets, 20 s rolling fit, slew-limited ratio, reset on discontinuity. The fit excludes paused wall time (segments restart at resume). | `mdcap-dsp` | R10 | S5 traces; +-200 ppm for 10 min each polarity; +-96-frame steps; at most 12 frames phase error after 60 s; no limit cycle; a pause gap is not fitted. | O |
+| R12 (1 h) | AAC-LC MFT wrapper, 48 kHz stereo: absolute sample counter, raw access units plus AudioSpecificConfig, one drain at stop, measured priming. Block-aligned stop-feeding API: stop PCM at the end of a whole 1,024-sample block and report that block end. | `mdcap-audio` | R9 | Encode a click track and decode with FFmpeg; impulse delay measured; drain once; block end reported exactly. | S |
 
 ### Recorder process
 
 | # | Goal | Touches | Deps | Test | Risk |
 |---|---|---|---|---|---|
-| R14 (1.5 h) | `mdcap-app record` role, video only: singleton, control pipe (uses `mdcap-proto/recording.rs`), Arm (device and WGC live, no encoder or file), Accept (R1 durable ack, then encoder), start gate, capture to convert to encode to mux to file worker with R13 pacing, Stop to R3 finish, 1 GB auto-stop with notice, encoder fault keeps the flushed prefix. | `mdcap-app`, `mdcap` (role dispatch only) | R1, R2, R3, R5, R7, R8, R13 | Fake-picker script: Cancel leaves no artifact; Accept then Stop yields a playable `clip.mp4`; kill the recorder mid-run and recover; duplicate Start/Stop; reconnect snapshot. | O |
-| R15 (1.5 h) | Add sound to the recorder: system loopback to resampler and clock to AAC to mux, one common QPC start gate, early-audio staging, bounded reorder, both tracks reconciled at stop. | `mdcap-app` (record) | R14, R11, R12 | Flash and click clip: absolute error at most 20 ms live, finished and recovered; sound starting before or after the first frame; video never blocks on audio. | O |
-| R16 (1.5 h) | Pause and resume per the NOTES contract: whole-1024-sample block boundary, checkpoint, fresh key at resume, AAC left running, drain only at stop (also stop while paused), no wall time in either clock. | `mdcap-app` (record) | R15 | Pause mid-GOP and mid-AAC unit, 10 s pause, static screen, silent; `dropped_audio()` stays 0; end equals active duration; kill while paused recovers the prefix. | O |
-| R17 (1 h) | Audio device change: endpoint invalidation or default-device change reopens, new clock segment, measured silence, warning; video continues. No process-tree path. | `mdcap-audio`, `mdcap-app` | R15 | Inject unplug and a 44.1 kHz endpoint: one stereo track continues, gap counted once. | O |
+| R14a (1 h) | Process shell for `mdcap-app record`: singleton, control pipe on `mdcap-proto/recording.rs`, state machine driving fake workers, Arm/Accept (R1 ack)/Cancel/Stop/reconnect snapshot, role dispatch in `mdcap`. | `mdcap-app`, `mdcap` (dispatch) | R1, R13b | Fake picker: Cancel leaves no artifact; Accept creates one ID; duplicate Start/Stop; kill client, reattach; late Cancel cannot erase an accepted take. | O |
+| R14b (1.5 h) | Real video pipeline: capture, convert, encode, mux, file worker with R13 pacing; start gate; Stop goes to R3a finish. | `mdcap-app` (record) | R14a, R2, R3a, R5, R7, R8, R13 | Accept then Stop gives a playable `clip.mp4`; kill mid-run leaves a prefix; checkpoint keys visible in the file. | O |
+| R14c (1 h) | Failure and discard paths: auto-stop at about 1 GB free with notice (Finished, kept), encoder fault keeps the flushed prefix, write error after a good check, durable Discard and DiscardEmpty (intent, `Deleted`, remove only recorder-owned files; a broken pipe never implies discard). | `mdcap-app` (record), `mdcap-library` | R14b, R13b | Injected low disk, encoder fault, ENOSPC: prefix kept, notice raised; discard survives a crash between intent and delete. | O |
+| R14d (1 h) | Window target wiring: R6 source into the recorder; closed means stop and keep prefix, minimized means auto-pause with explicit resume (R13b events). | `mdcap-app` (record) | R14b, R6, R13b | Close and minimize a recorded window; resize mid-record; clip valid. | O |
+| R14e (1 h) | Startup recovery wiring: after hotkeys register, an on-demand worker runs R3b, the resident offers an unfinished recording, guarded by the live-recorder lease and pipe so a running take is never "recovered". | `mdcap` (resident), `mdcap-app` | R3b, R14a | Kill recorder, restart tray: offered once; with a live recorder: not offered; recovery twice converges. | O |
+| R15 (1.5 h) | Sound in the recorder: loopback to resampler and clock to AAC to mux, one common QPC start gate, early-audio staging, bounded reorder, both tracks reconciled at stop. | `mdcap-app` (record) | R14b, R11, R12 | Flash and click clip, display target and a region target: at most 20 ms error live, finished and recovered; sound before or after the first frame; video never blocks on audio. | O |
+| R16 (1.5 h) | Pause and resume, full NOTES contract: pause at the end of a whole 1,024-sample block; that block end is the video checkpoint AND the first resumed key's timestamp; PCM resumes stamped continuously from it; late pre-pause AAC packets are still submitted; AAC encoder left running; drain only at stop (also stop while paused) with drained packets submitted before `finish`; no wall time in either clock. | `mdcap-app` (record) | R15 | Pause mid-GOP and mid-AAC unit, 10 s pause, static screen, silent; decoded end equals active duration; `late_resumes()==0` and `dropped_audio()==0`; kill while paused recovers the prefix. | O |
+| R17 (1 h) | Audio device change: invalidation or default-device change reopens, new clock segment, measured silence, warning; video continues. | `mdcap-audio`, `mdcap-app` | R15 | Inject unplug and a 44.1 kHz endpoint: one stereo track continues, gap counted once. | O |
 
 ### Aiming and live controls
 
 | # | Goal | Touches | Deps | Test | Risk |
 |---|---|---|---|---|---|
-| R18 (1.5 h) | Record picker: enable `Win+Shift+R` and menu entry, reuse the frozen GDI-first overlay in recording colours, region drag, window click, `F` display, repeat region, `P` pointer, sound on/off, Enter, optional 3-2-1 countdown; sends Arm, retarget, Accept or Cancel to the recorder (a fake recorder until R14 lands). | `mdcap-app/shot`, `mdcap` (resident, menu) | step 1 | Scripted negative-origin and odd selections, double Enter, Esc, vanished HWND; order copy, show, arm, accept; keys released; foreground unchanged. | S |
-| R19 (1.5 h) | Live controls: capture-excluded frame and bar (region/window) or top pill (display), Stop, Pause, Discard with one confirm, red tray with time, level, size, drops, last-saved time, second `Win+Shift+R` stops, notices (auto-stop, errors). | `mdcap-app` (record UI), `mdcap` (tray) | R14, R18 | Stop races, discard confirm and cancel, tray killed then local Stop still works, indicator excluded from decoded pixels, no focus steal. | S |
-| R20 (1 h) | Completion: final metadata and thumbnail, copy to `Videos\Screen Recordings` with name template (stage, never overwrite, failure keeps the original), `Exported` event, launch `ui --open ID`. | `mdcap-library`, `mdcap-app` | R3, R19 | Folder denied, duplicate name, repeated completion exports once, ID resolves after replay. | S |
+| R18a (1.5 h) | Picker UI and keys: `Win+Shift+R` and menu enabled, frozen GDI-first overlay in recording colours, region drag, window click, `F` display, repeat region, `P` pointer, sound on/off, frame-rate choice 30/60/120/display (per DESIGN), Enter, optional 3-2-1 countdown. Produces a decision struct only. Touches `keytable.rs` and `overlay.rs` (shared with screenshots: keep diffs small). | `mdcap-app/shot`, `mdcap` (resident, menu), `mdcap-model` (`keytable.rs`, `overlay.rs`) | step 1, R13b | Scripted negative-origin and odd selections, double Enter, Esc, vanished HWND; keys released; foreground unchanged; the decision rejects v1-unsupported options. | S |
+| R18b (1 h) | Protocol client: picker sends Arm (on overlay visible), retarget, Accept or Cancel to the recorder; tested against a fake recorder, real one in R14a. | `mdcap-app/shot` | R18a, R14a | Order copy, show, arm, accept; cancel before accept leaves nothing; recorder death before Accept returns to idle. | S |
+| R19a (1 h) | Tray: red icon with elapsed time (at most 1 update/s), status from the recorder, second `Win+Shift+R` stops, notices (auto-stop, errors). | `mdcap` (tray, resident) | R14a, R13b | Tray killed and restarted reattaches; stop hotkey race; notice shown for low-disk. | S |
+| R19b (1.5 h) | Frame and bar: capture-excluded no-activate frame and bar (region/window) or top pill (display); Stop, Pause, Discard with one confirm, level, size, drops, last-saved time. | `mdcap-app` (record UI) | R14b, R13b | Tray killed and local Stop still works; indicator absent from decoded pixels; no focus steal; discard confirm and cancel. | S |
+| R20 (1 h) | Completion: final metadata and thumbnail, copy to `Videos\Screen Recordings` with name template (staged, never overwrite; skipped or staged for later when space is short; failure keeps the original), `Exported` event, launch `ui --open ID`. | `mdcap-library`, `mdcap-app` | R3a, R19a | Folder denied, low space, duplicate name, repeated completion exports once. | S |
 
 ### Trim and export
 
 | # | Goal | Touches | Deps | Test | Risk |
 |---|---|---|---|---|---|
-| R21 (1 h) | `ui --open ID` window shell: clip lookup, toolkit host, error states, clean close; also opens a recovered clip. | `mdcap-app` (ui) | R20 | Open two IDs in turn, missing ID, close while another take records. | S |
-| R22 (1.5 h) | Video decode, present and seek (async MF, H.264, seek from the previous clean point, cancel by generation); missing decoder keeps the UI responsive. | `mdcap-app`/`mdcap-media` | R4, R21 | Seek forward and back, displayed PTS against an external reference. | O |
-| R23 (1 h) | Simple trim UI: start and end handles, `I`/`O` marks, arrow-key frame stepping by real PTS, one kept range saved atomically to `cuts.txt`, undo. Strip thumbnail on a cancellable worker. | `mdcap-app` (ui) | R22 | Trim both ends, undo, reopen: same range; delayed-first-frame VFR clip steps correctly; source hash unchanged. | S |
-| R24 (1 h) | Preview sound: decode AAC, render against the preview clock, flush on seek, mute at the kept-range edge. | `mdcap-app` (ui) | R12, R22 | Scrub a flash and click clip: no stale audio, at most 20 ms error. | O |
-| R25 (1 h) | Keyframe export: feed R4's index and the kept range to `cut::cut`, preview the actual snapped bounds, stream to a new file, publish atomically. Cut keys every second make snapping at most about 1 s. | `mdcap-app`, `mdcap-mux` (calls only) | R4, R23 | Export from a reopened MP4: packet hashes and A/V offset equal the kept span; original hash identical. | S |
+| R21 (1 h) | `ui --open ID` shell: clip lookup, toolkit host, error states, clean close; opens recovered clips too. | `mdcap-app` (ui) | R3a | Open two IDs in turn, missing ID, a recovered clip. | S |
+| R22 (1.5 h) | Video decode, present and seek (async MF, H.264, seek from the previous clean point, cancel by generation); missing decoder keeps the UI responsive. | `mdcap-app`/`mdcap-media` | R4, R21 | Seek forward and back; displayed PTS against an external reference. | O |
+| R23 (1 h) | Simple trim UI: start and end handles, `I`/`O`, frame stepping by real PTS, one kept range in `cuts.txt` (atomic), undo, lazy strip thumbnail. | `mdcap-app` (ui) | R22 | Trim both ends, undo, reopen: same range; VFR clip steps correctly; source hash unchanged. | S |
+| R24 (1 h) | Preview sound: MF AAC decode (no dependency on the encoder wrapper), render against the preview clock, flush on seek, mute outside the kept range. | `mdcap-app` (ui) | R22 | Scrub a flash and click clip: no stale audio, at most 20 ms. | O |
+| R25 (1 h) | Keyframe export: R4's index and the kept range into `cut::cut`, streamed (no whole-file buffers), preview of the actual snapped bounds, atomic publish. | `mdcap-app`, `mdcap-mux` (calls) | R4, R23 | Reopened MP4: packet hashes and A/V offset equal the kept span; original hash unchanged; a large-offset (over 4 GiB sparse) case. | S |
 
 ### Gate
 
 | # | Goal | Touches | Deps | Test | Risk |
 |---|---|---|---|---|---|
-| R26 (1.5 h) | Evidence run in release: 10 min at 3440x1440/143, CPU and memory slopes, first-flush and steady durable lag (about 1.5 s p95), kill at first two flushes / steady / paused, two recoveries, ENOSPC and 1 GB auto-stop, idle regression, WMP and one browser play the output. | tests, scripts | all | Compare against the budgets in DESIGN.md; report misses with stage. | O |
+| R26 (1.5 h) | Evidence run, release build: 10 min at 3440x1440/143, CPU and memory slopes, first-flush and steady durable lag (about 1.5 s p95), kills at first two flushes / steady / paused, two recoveries, a recovered clip opens in trim, a window-target run, an HDR-display run, ENOSPC run including the short-scratch fragmented-publish path and 1 GB auto-stop, idle regression, WMP and one browser play the output. | tests, scripts | all | Compare with DESIGN.md budgets; report misses with the stage. | O |
 
-26 steps.
+Count: R1, R2, R3a, R3b, R4, R5, R5b (conditional), R6, R7, R8, R9, R10, R11, R12, R13, R13b, R14a to R14e (5), R15, R16, R17, R18a, R18b, R19a, R19b, R20, R21 to R25 (5), R26 = 38 steps (37 without the conditional R5b).
 
 ## Parallel groups
 
-Steps in one wave touch different crates and need nothing from each other; later waves need their dependencies merged.
+Same wave means different crates or files and no dependency. Builders in the same crate agree on `lib.rs` mod lines (R5 pre-declares them).
 
-- **Wave 1** (no deps): R1 (library), R4 (mux), R5 (media), R9 (audio), R10 (dsp), R13 (model), R18 (app shot + resident).
-- **Wave 2**: R2 (needs R1); R6, R7, R8 (need R5; same crate, so run in parallel only if builders agree on `lib.rs` mod lines, otherwise serial); R11 (needs R10); R12 (needs R9, R10).
-- **Wave 3**: R3 (needs R2); R14 waits for R1 to R3, R5, R7, R8, R13.
-- **Wave 4**: R15 (R14, R11, R12); R19 (R14, R18); then R20 (R3, R19).
-- **Wave 5**: R16, then R17 (both in record, so serial); R21 can start after R20, in parallel with R16/R17 (different files).
-- **Wave 6**: R22 (R4, R21); then R23 and R24 in parallel (same crate, different files), then R25 (R23).
+- **Wave 1** (no deps): R1 (library), R4 (mux), R5 (media), R9 (audio), R10 (dsp), R13 (model `pacing.rs`), R13b (model/proto `recording.rs`; start before R18a).
+- **Wave 2**: R2 (R1), R3a after R2, R14a (R1, R13b), R6/R7/R8 (R5; same files split by module), R11 (R10), R12 (R9), R18a (R13b), R21 (needs R3a, so late in this wave).
+- **Wave 3**: R3b (R3a), R14b (R14a, R2, R3a, R5, R7, R8, R13), R18b (R18a, R14a), R19a (R14a), R22 (R4, R21).
+- **Wave 4**: R14c, R14d (R6), R15 (R11, R12), R19b (R14b), R14e (R3b), R20 (R3a, R19a), R23 and R24 (R22).
+- **Wave 5**: R16 then R17 (both in record, serial), R25 (R23).
 - **Last**: R26.
 
-Critical path: R1, R2, R3, R14, R15, R16, R26; trim path R14, R19, R20, R21, R22, R23, R25.
+Critical path: R1, R2, R3a, R14b, R15, R16, R26. Trim path: R3a, R21, R22, R23, R25 (independent of the recorder once a clip exists).
+
+## v1 scope vs DESIGN.md (owner sign-off needed)
+
+v1 omits these items that DESIGN.md or FEATURES.md list for M3; each needs the owner's acceptance:
+- Codec choice UI (AV1, HEVC); v1 is H.264 only, and `Options` rejects others.
+- Middle cuts, exact (re-encoded) export, single-frame export and animated WebP (v1: one kept range, keyframe export).
+- Per-application sound (v1: whole system mix; `Sound::Application` rejected).
+- Keep-HDR (HDR10) recording.
 
 ## Later (deferred)
 
-- HEVC and AV1 codecs, codec choice UI, level-6.0 fallbacks, the no-cross-codec-fallback rule UI.
-- HDR10 (Keep HDR, P010, PQ/BT.2020 colour boxes).
+- HEVC and AV1, codec choice UI, level-6.0 fallbacks.
+- HDR10 (P010, PQ/BT.2020 colour boxes).
 - Per-app sound (process loopback), app picker, browser isolation check.
-- Multi-range trim (middle cuts with `X`), exact (re-encoded) export, exact audio splices, single-frame export, animated WebP.
-- Forced CFR, fps choices beyond 30/60/120/display, rate fallback offers.
-- Duplication source (only if WGC proves short), compositor-drop evidence.
-- Build-22000 floor matrix, hardware power-cut tests, files over 4 GiB on disk, physical device-change test.
-- Minimize/lock/suspend policy beyond auto-pause (D4), quit-while-recording choice.
+- Multi-range trim, exact export, exact audio splices, single-frame export, animated WebP.
+- Forced CFR, rate fallback offers.
+- Compositor-drop evidence, build-22000 floor matrix, hardware power-cut tests, physical device-change test.
+- Lock/suspend policy beyond auto-pause (D4), quit-while-recording choice.
 - Quality tuning (D11) and bitrate presets.
