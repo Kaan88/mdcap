@@ -110,9 +110,17 @@ pub enum AudioOutcome {
     Dropped(AudioDrop),
 }
 
+/// The most samples (video and sound together) the writer holds for one fragment: a quarter
+/// of [`crate::scan::MAX_FRAGMENT_SAMPLES`], so every fragment it writes scans back. From half
+/// of it, the next key frame starts a new fragment whatever the cutting rule; at the limit, a
+/// non-key picture is refused (and the writer waits for a key) and sound is dropped.
+pub const MAX_HELD_SAMPLES: usize = crate::scan::MAX_FRAGMENT_SAMPLES / 4;
+
 /// Why an AAC packet was discarded. The reported timestamps are audio track ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioDrop {
+    /// The writer already holds [`MAX_HELD_SAMPLES`] samples waiting for a video key frame.
+    TooManyHeld,
     Overlap {
         packet_start: u64,
         previous_end: u64,
@@ -286,6 +294,11 @@ impl FragmentWriter {
             self.skipped += 1;
             return Ok(Vec::new());
         }
+        if !s.key && self.held() >= MAX_HELD_SAMPLES {
+            return Err(Error::Malformed(
+                "too many samples held without a key frame",
+            ));
+        }
         let dts = s.decode_time.unwrap_or(s.time);
         if dts != s.time
             || self
@@ -369,10 +382,11 @@ impl FragmentWriter {
         }
         let cut = s.key
             && !self.video.is_empty()
-            && match self.cutting {
-                Cutting::Caller => s.cut_here,
-                Cutting::After(len) => t100.saturating_sub(self.fragment_start_100ns) >= len,
-            };
+            && (self.held() >= MAX_HELD_SAMPLES / 2
+                || match self.cutting {
+                    Cutting::Caller => s.cut_here,
+                    Cutting::After(len) => t100.saturating_sub(self.fragment_start_100ns) >= len,
+                });
         if cut {
             out.extend_from_slice(&self.emit(None, |a, _| a.t100 < t100));
         }
@@ -404,6 +418,9 @@ impl FragmentWriter {
         if !self.started || self.finished || t100 < 0 {
             self.trimmed_audio += 1;
             return AudioOutcome::Trimmed;
+        }
+        if self.held() >= MAX_HELD_SAMPLES {
+            return self.drop_audio(AudioDrop::TooManyHeld);
         }
         let requested = movie::from_100ns(t100, self.audio_rate);
         let frames = u64::from(self.audio_frame_samples);
@@ -444,6 +461,10 @@ impl FragmentWriter {
             key: true,
         });
         AudioOutcome::Accepted
+    }
+
+    fn held(&self) -> usize {
+        self.video.len() + self.audio.len()
     }
 
     fn drop_audio(&mut self, reason: AudioDrop) -> AudioOutcome {

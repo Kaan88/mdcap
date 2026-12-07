@@ -140,7 +140,7 @@ pub fn to_100ns(ticks: u64, timescale: u32) -> i64 {
     v.min(i64::MAX as u128) as i64
 }
 
-fn rescale(v: u64, from: u32, to: u32) -> u64 {
+pub(crate) fn rescale(v: u64, from: u32, to: u32) -> u64 {
     if from == 0 {
         return 0;
     }
@@ -241,7 +241,15 @@ fn write_moov(movie: &Movie, chunks: Option<&[Chunks]>, wide_offsets: bool) -> V
     o.zeros(10);
     MATRIX.iter().for_each(|&m| o.u32(m));
     o.zeros(24);
-    o.u32(movie.tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1);
+    o.u32(
+        movie
+            .tracks
+            .iter()
+            .map(|t| t.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
     o.close(b);
     for (i, t) in movie.tracks.iter().enumerate() {
         write_trak(
