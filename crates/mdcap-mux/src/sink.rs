@@ -22,6 +22,11 @@ impl FragmentBatch {
         }
     }
 
+    /// The bytes this batch appends (not counting its edits).
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty() && self.patches.is_empty()
     }

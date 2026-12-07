@@ -2109,6 +2109,11 @@ fn rect_text(rect: Rect) -> String {
     format!("{},{},{},{}", rect.x, rect.y, rect.w, rect.h)
 }
 
+mod recfile;
+pub use recfile::{
+    Ack, CloseReport, FreeSpace, LOW_DISK_BYTES, LowDisk, QueueLimits, RecEvent, RecFileStatus,
+    RecFileWorker, START_FREE_BYTES, SystemFreeSpace, ensure_free_space,
+};
 mod recording;
 pub use recording::{
     ClaimedRecording, RecordingStart, StartedRecording, UnfinishedRecording, claim_recording,
