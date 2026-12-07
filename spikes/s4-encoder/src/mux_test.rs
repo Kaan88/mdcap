@@ -53,10 +53,24 @@ unsafe fn capture(dir: &Path, codec: &str, w: u32, h: u32, fps: u32, variable: b
     Ok(())
 }
 pub unsafe fn run(args: &[String]) -> Result<()> {
-    let reused = args.first().map(String::as_str) == Some("--check");
-    if !(args.is_empty() || reused && args.len() == 2) {
-        return Err(fail("mux-test [--check RUN]"));
-    }
+    let (reused, selected) = match args {
+        [] => (false, None),
+        [option, _] if option == "--check" => (true, None),
+        [option, case] if option == "--case" => {
+            if !CASES.iter().any(|&(codec, width, _, _, variable)| {
+                let timing = if variable { "VFR" } else { "CFR" };
+                *case == format!("{codec}-{width}-{timing}")
+            }) {
+                return Err(fail("unknown matrix case"));
+            }
+            (false, Some(case.as_str()))
+        }
+        _ => {
+            return Err(fail(
+                "mux-test [--check RUN | --case CODEC-WIDTH-CFR_or_VFR]",
+            ))
+        }
+    };
     let dir = if reused {
         let name = args
             .get(1)
@@ -81,7 +95,11 @@ pub unsafe fn run(args: &[String]) -> Result<()> {
     let mut rows = Vec::new();
     for (codec, w, h, fps, variable) in CASES {
         let timing = if variable { "VFR" } else { "CFR" };
-        let case = dir.join(format!("{codec}-{w}-{timing}"));
+        let name = format!("{codec}-{w}-{timing}");
+        if selected.is_some_and(|selected| selected != name) {
+            continue;
+        }
+        let case = dir.join(name);
         let result = (|| -> Result<()> {
             if crate::disk_bytes(&out())? > 2_800_000_000 {
                 return Err(fail("insufficient space in 3 GB spike budget"));
