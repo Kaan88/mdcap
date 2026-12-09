@@ -11,6 +11,7 @@
 //! An odd source size (a whole odd-sized display) is padded to even by repeating the edge pixel;
 //! [`Nv12Frame::visible_width`] and `visible_height` keep the true size for the encoder's SPS
 //! crop.
+//! The H.264 stream must signal BT.709 primaries and matrix, limited range, and chroma location 0.
 //!
 //! The work is flushed before `convert` returns, so a source buffer (a WGC pool buffer that goes
 //! back to the system when its [`Frame`] drops) is safe to release at once. The draw sequence runs
@@ -93,6 +94,8 @@ pub enum ConvertError {
     Mismatch(String),
     /// Every output texture is still held downstream.
     PoolExhausted,
+    /// An internal synchronization primitive was poisoned.
+    Internal(&'static str),
     /// The SDR white level is not a usable number.
     BadWhite(f32),
     /// The device cannot render to NV12 textures.
@@ -111,6 +114,7 @@ impl fmt::Display for ConvertError {
         match self {
             ConvertError::Mismatch(m) => write!(f, "frame does not fit the converter: {m}"),
             ConvertError::PoolExhausted => write!(f, "no free NV12 texture in the pool"),
+            ConvertError::Internal(m) => write!(f, "internal converter error: {m}"),
             ConvertError::BadWhite(v) => write!(f, "unusable SDR white level {v}"),
             ConvertError::NoNv12(m) => write!(f, "this graphics device cannot draw to NV12: {m}"),
             ConvertError::Gpu { stage, detail } => write!(f, "{stage}: {detail}"),
@@ -294,6 +298,12 @@ impl Converter {
             ));
         }
         let lock: ID3D11Multithread = device.cast().map_err(gpu("Multithread interface"))?;
+        // SAFETY: This enables synchronization for all users of the device's immediate context.
+        unsafe {
+            if !lock.GetMultithreadProtected().as_bool() {
+                let _ = lock.SetMultithreadProtected(true);
+            }
+        }
         let code = blobs()?;
         let padded = (width.next_multiple_of(2), height.next_multiple_of(2));
         let missing = || ConvertError::Gpu {
@@ -384,6 +394,13 @@ impl Converter {
         size: (u32, u32),
         white: SdrWhite,
     ) -> Result<Nv12Frame, ConvertError> {
+        // SAFETY: The texture is live and GetDevice returns its owning device.
+        let owner = unsafe { texture.GetDevice() }.map_err(gpu("texture GetDevice"))?;
+        if owner != self.device {
+            return Err(ConvertError::Mismatch(
+                "texture belongs to another device".into(),
+            ));
+        }
         let hdr = match format {
             DXGI_FORMAT_B8G8R8A8_UNORM => false,
             DXGI_FORMAT_R16G16B16A16_FLOAT => true,
@@ -400,7 +417,7 @@ impl Converter {
         let slot = self
             .free
             .lock()
-            .map_err(|_| ConvertError::PoolExhausted)?
+            .map_err(|_| ConvertError::Internal("output pool mutex poisoned"))?
             .pop_front()
             .ok_or(ConvertError::PoolExhausted)?;
         let out = Nv12Frame {
@@ -433,6 +450,10 @@ impl Converter {
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vertex, None);
             ctx.GSSetShader(None, None);
+            ctx.HSSetShader(None, None);
+            ctx.DSSetShader(None, None);
+            ctx.SOSetTargets(0, None, None);
+            ctx.SetPredication(None, false);
             ctx.RSSetState(None);
             ctx.OMSetBlendState(None, None, 0xffff_ffff);
             ctx.OMSetDepthStencilState(None, 0);
@@ -476,7 +497,7 @@ impl Converter {
         let mut scratch = self
             .scratch
             .lock()
-            .map_err(|_| ConvertError::PoolExhausted)?;
+            .map_err(|_| ConvertError::Internal("scratch mutex poisoned"))?;
         let fits = scratch.as_ref().is_some_and(|t| {
             let mut d = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: Reads the description of a live texture.
@@ -579,7 +600,8 @@ mod tests {
     use mdcap_model::geom::Rect;
     use std::time::{Duration, Instant};
     use windows::Win32::{
-        Foundation::{HMODULE, POINT},
+        Devices::Display::*,
+        Foundation::{ERROR_SUCCESS, HMODULE, POINT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             Direct3D11::{
@@ -587,7 +609,10 @@ mod tests {
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
                 D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_USAGE_STAGING, D3D11CreateDevice,
             },
-            Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
+            Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
+                MonitorFromPoint,
+            },
         },
     };
 
@@ -961,6 +986,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn converter_enables_protection_and_rejects_foreign_textures() {
+        let Some((dev, ctx)) = gpu_or_skip("foreign texture") else {
+            return;
+        };
+        let Some((other, _)) = gpu_or_skip("second device") else {
+            return;
+        };
+        let conv = Converter::new(&dev, &ctx, 16, 16, 1).expect("converter");
+        let lock: ID3D11Multithread = dev.cast().unwrap();
+        // SAFETY: Queries the live device's multithread interface.
+        assert!(unsafe { lock.GetMultithreadProtected().as_bool() });
+        let s = source(&other, DXGI_FORMAT_B8G8R8A8_UNORM, 16, 16, |_, _| [0.; 3]);
+        assert!(matches!(
+            conv.convert_texture(&s.0, s.1, s.2, white(80.)),
+            Err(ConvertError::Mismatch(_))
+        ));
+        assert_eq!(conv.free_count(), 1);
+    }
+
     fn primary_display() -> Rect {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -975,8 +1020,80 @@ mod tests {
         Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
     }
 
+    // Match the primary monitor's GDI name to an active display path, as capture does.
+    fn primary_hdr_white() -> Option<SdrWhite> {
+        // SAFETY: Each Windows call receives correctly sized, live output buffers.
+        unsafe {
+            let mut monitor = MONITORINFOEXW::default();
+            monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            let handle = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if !GetMonitorInfoW(handle, &mut monitor.monitorInfo).as_bool() {
+                return None;
+            }
+            let (mut count, mut modes) = (0, 0);
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut count, &mut modes)
+                != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); count as usize];
+            let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+            if QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut count,
+                paths.as_mut_ptr(),
+                &mut modes,
+                mode_info.as_mut_ptr(),
+                None,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            for path in paths.iter().take(count as usize) {
+                let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+                src.header.adapterId = path.sourceInfo.adapterId;
+                src.header.id = path.sourceInfo.id;
+                if DisplayConfigGetDeviceInfo(&mut src.header) != 0
+                    || src.viewGdiDeviceName != monitor.szDevice
+                {
+                    continue;
+                }
+                let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+                color.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+                color.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+                color.header.adapterId = path.targetInfo.adapterId;
+                color.header.id = path.targetInfo.id;
+                // Bit 1 is advancedColorEnabled.
+                if DisplayConfigGetDeviceInfo(&mut color.header) != 0
+                    || color.Anonymous.value & 2 == 0
+                {
+                    return None;
+                }
+                let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+                white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+                white.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+                white.header.adapterId = path.targetInfo.adapterId;
+                white.header.id = path.targetInfo.id;
+                if DisplayConfigGetDeviceInfo(&mut white.header) != 0 {
+                    return None;
+                }
+                return SdrWhite::from_level(white.SDRWhiteLevel).ok();
+            }
+            None
+        }
+    }
+
     #[test]
     fn a_real_wgc_display_frame_converts() {
+        let Some(display_white) = primary_hdr_white() else {
+            eprintln!(
+                "SKIPPED real WGC frame comparison: primary display is SDR or its HDR white level is unavailable"
+            );
+            return;
+        };
+        let mut bgra_mean = None;
         for pixel in [Pixel::Bgra8, Pixel::Fp16] {
             let opened = WgcSource::open(SourceOptions {
                 target: Target::Display(primary_display()),
@@ -988,17 +1105,17 @@ mod tests {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("SKIPPED real WGC frame ({pixel:?}): {e}");
-                    return;
+                    continue;
                 }
             };
             let (dev, ctx) = (source.device().clone(), source.context().clone());
             let got = source.next_frame(Duration::from_secs(3)).ok().flatten();
             let Some(frame) = got else {
                 eprintln!("SKIPPED real WGC frame ({pixel:?}): no frame arrived");
-                return;
+                continue;
             };
             let conv = Converter::new(&dev, &ctx, frame.width, frame.height, 2).expect("converter");
-            let out = conv.convert(&frame, white(80.)).expect("convert");
+            let out = conv.convert(&frame, display_white).expect("convert");
             let size = (frame.width, frame.height);
             drop(frame);
             assert_eq!((out.visible_width, out.visible_height), size);
@@ -1006,13 +1123,25 @@ mod tests {
             let mean = p.y.iter().map(|&v| u64::from(v)).sum::<u64>() / p.y.len() as u64;
             assert!((16..=235).contains(&mean), "{pixel:?} mean luma {mean}");
             assert!(
-                p.y.iter().all(|&v| (16..=235).contains(&v) || v == 0),
+                p.y.iter().all(|&v| (16..=235).contains(&v)),
                 "{pixel:?} out of range"
             );
             eprintln!(
-                "real WGC frame {pixel:?} {}x{}: mean luma {mean}",
-                size.0, size.1
+                "real WGC frame {pixel:?} {}x{}: mean luma {mean}, SDR white {:.1} nits",
+                size.0,
+                size.1,
+                display_white.scrgb() * 80.
             );
+            if pixel == Pixel::Bgra8 {
+                bgra_mean = Some(mean);
+            } else if let Some(bgra) = bgra_mean {
+                // Separate captures can include desktop animation and HDR content. Twelve code
+                // values allow small changes, while catching the large 80-vs-240-nit error.
+                assert!(
+                    mean.abs_diff(bgra) <= 12,
+                    "FP16 mean {mean}, BGRA8 mean {bgra}"
+                );
+            }
         }
     }
 
