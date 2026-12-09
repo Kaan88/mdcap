@@ -128,6 +128,12 @@ impl Pacer {
         self.counters
     }
 
+    /// Counts a coalesced capture against the source when the display is uncapped or the
+    /// picture would have passed pacing. Leaves the real deadlines untouched.
+    pub fn counts_coalesced_picture(&self, t: u64) -> bool {
+        self.ceiling == Ceiling::Display || matches!(self.clone().offer(t), Decision::Encode { .. })
+    }
+
     /// Deadline of slot `k` for `fps`: ceil(k * 1e7 / fps), exact rational arithmetic.
     fn slot_time(fps: u32, k: u64) -> u64 {
         (k as u128 * HNS_PER_SEC as u128).div_ceil(fps as u128) as u64
@@ -243,17 +249,13 @@ impl Pacer {
         if now.saturating_sub(last) < self.hold {
             return None;
         }
-        if let (Some(s), Ceiling::Fps(fps)) = (self.trailing, self.ceiling)
+        if self.trailing.is_some()
+            && let Ceiling::Fps(fps) = self.ceiling
             && now >= Self::slot_time(fps, self.next_slot)
         {
-            self.trailing = None;
-            let pts = self.emit(s).ok()?;
-            let key = self.key_due(s) | self.pending_key;
-            self.pending_key = false;
+            let emit = self.finish_trailing()?;
             self.next_slot = Self::slot_after(fps, now);
-            self.counters.trailing += 1;
-            self.counters.encoded += 1;
-            return Some(Emit { pts, key });
+            return Some(emit);
         }
         if now < checkpoint_at(self.next_checkpoint) {
             return None;
@@ -269,6 +271,35 @@ impl Pacer {
     /// The next encoded frame is a key (for example, a dropped key's flag carried forward).
     pub fn force_key(&mut self) {
         self.pending_key = true;
+    }
+
+    /// Retries a requested key with the latest picture, even if the screen is holding.
+    pub fn retry_key(&mut self, now: u64) -> Option<Emit> {
+        if !self.pending_key || self.resume_at.is_some() {
+            return None;
+        }
+        self.last_pts?;
+        if let Some(emit) = self.finish_trailing() {
+            return Some(emit);
+        }
+        let pts = self.emit(now).ok()?;
+        self.key_due(now);
+        self.pending_key = false;
+        self.last_repeat = Some(now);
+        self.counters.maintenance += 1;
+        Some(Emit { pts, key: true })
+    }
+
+    /// At Stop the final ceiling-skipped picture can be shown at its original time
+    /// without waiting for another slot or a hold.
+    pub fn finish_trailing(&mut self) -> Option<Emit> {
+        let time = self.trailing.take()?;
+        let pts = self.emit(time).ok()?;
+        let key = self.key_due(time) | self.pending_key;
+        self.pending_key = false;
+        self.counters.trailing += 1;
+        self.counters.encoded += 1;
+        Some(Emit { pts, key })
     }
 
     /// After a pause: the next frame offered at or after `t` is encoded as a key, bypassing the
@@ -558,6 +589,63 @@ mod tests {
         };
         assert_eq!(got, vec![(77, emit)]);
         assert_eq!(p.counters().trailing, 1);
+    }
+
+    #[test]
+    fn stop_emits_the_last_ceiling_skipped_picture_at_its_capture_time() {
+        let mut p = pacer(Ceiling::Fps(30));
+        p.offer(0);
+        assert_eq!(p.offer(100_000), Decision::Skip);
+        assert_eq!(
+            p.finish_trailing(),
+            Some(Emit {
+                pts: 900,
+                key: false
+            })
+        );
+        assert_eq!(p.finish_trailing(), None);
+        assert_eq!(p.counters().trailing, 1);
+    }
+
+    #[test]
+    fn a_forced_key_is_retried_on_the_next_tick_even_on_a_held_screen() {
+        let mut p = pacer(Ceiling::Fps(30));
+        p.offer(0);
+        p.force_key();
+        assert_eq!(
+            p.retry_key(50_000),
+            Some(Emit {
+                pts: 450,
+                key: true
+            })
+        );
+        assert_eq!(p.retry_key(100_000), None);
+        assert_eq!(p.counters().maintenance, 1);
+
+        assert_eq!(p.offer(110_000), Decision::Skip);
+        p.force_key();
+        assert_eq!(
+            p.retry_key(120_000),
+            Some(Emit {
+                pts: 990,
+                key: true
+            })
+        );
+        assert_eq!(p.finish_trailing(), None);
+    }
+
+    #[test]
+    fn only_a_due_coalesced_picture_counts_against_the_ceiling() {
+        let mut p = pacer(Ceiling::Fps(30));
+        p.offer(0);
+        assert!(!p.counts_coalesced_picture(200_000));
+        assert!(p.counts_coalesced_picture(400_000));
+        assert!(matches!(p.offer(410_000), Decision::Encode { .. }));
+
+        let mut display = pacer(Ceiling::Display);
+        display.offer(0);
+        assert!(display.counts_coalesced_picture(200_000));
+        assert!(display.counts_coalesced_picture(0));
     }
 
     #[test]

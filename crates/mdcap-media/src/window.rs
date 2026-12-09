@@ -610,6 +610,7 @@ impl WindowSource {
             visible_height: self.visible.1,
             format: out.Format,
             qpc,
+            discarded_qpc: None,
             _lease: None,
             _source: PhantomData,
         }))
@@ -774,7 +775,7 @@ impl CaptureSource for WindowSource {
     /// and [`WindowSource::take_event`] has the change. A closed window is
     /// [`SourceError::ItemClosed`].
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, SourceError> {
-        poll_border(&mut self.pending, &mut self.border, &self.session.session)?;
+        poll_border(&mut self.pending, &mut self.border, &self.session.session);
         self.check_alive()?;
         let deadline = Instant::now() + timeout;
         loop {

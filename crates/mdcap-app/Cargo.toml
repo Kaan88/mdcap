@@ -13,4 +13,6 @@ mdcap-capture = { path = "../mdcap-capture" }
 mdcap-clip = { path = "../mdcap-clip" }
 mdcap-draw = { path = "../mdcap-draw" }
 mdcap-library = { path = "../mdcap-library" }
+mdcap-media = { path = "../mdcap-media" }
+mdcap-mux = { path = "../mdcap-mux" }
 mdshared-text.workspace = true

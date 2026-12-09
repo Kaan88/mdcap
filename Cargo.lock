@@ -1214,7 +1214,9 @@ dependencies = [
  "mdcap-clip",
  "mdcap-draw",
  "mdcap-library",
+ "mdcap-media",
  "mdcap-model",
+ "mdcap-mux",
  "mdcap-proto",
  "mdshared-text",
 ]
