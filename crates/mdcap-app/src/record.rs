@@ -13,7 +13,7 @@
 //!
 //! Lifetime contract for spawners (the tray):
 //!
-//! - With no client, an Idle recorder exits after [`IDLE_EXIT`]. An Arming/Armed attempt is
+//! - With no active client, an Idle recorder exits after [`IDLE_EXIT`]; passive watchers do not keep it alive. An Arming/Armed attempt is
 //!   cancelled if its picker disconnects, exits, or reaches [`ABANDON`].
 //! - Once the take reaches a terminal phase (finished, cancelled, discarded, failed) the
 //!   recorder exits as soon as no client is connected. A client that wants the result reads it
@@ -46,8 +46,8 @@ use mdcap_model::{
 use mdcap_proto::{
     exit,
     recording::{
-        AttemptId, FromRecorder, MAX_FRAME_BYTES, Options, Phase, Reason, SessionToken, Target,
-        handle_request,
+        AttemptId, Command, FromRecorder, MAX_FRAME_BYTES, Options, Phase, Reason, SessionToken,
+        Target, decode_request, handle_request,
     },
 };
 
@@ -170,8 +170,9 @@ pub struct Host<R: Reserve> {
     /// The recovery lease, kept until the process exits (R3a will release it after publishing).
     lease: Option<R::Lease>,
     clients: BTreeSet<ClientId>,
+    watchers: BTreeSet<ClientId>,
     picker: Option<Picker>,
-    /// Since when no client has been connected.
+    /// Since when no active (non-watcher) client has been connected.
     alone_since: Option<Instant>,
     exit: bool,
     pushed: u64,
@@ -186,6 +187,7 @@ impl<R: Reserve> Host<R> {
             reserve,
             lease: None,
             clients: BTreeSet::new(),
+            watchers: BTreeSet::new(),
             picker: None,
             alone_since: Some(now),
             exit: false,
@@ -205,11 +207,14 @@ impl<R: Reserve> Host<R> {
 
     pub fn connected(&mut self, client: ClientId) {
         self.clients.insert(client);
-        self.alone_since = None;
     }
 
     pub fn disconnected(&mut self, client: ClientId, now: Instant) -> Vec<Out> {
-        if self.clients.remove(&client) && self.clients.is_empty() {
+        let was_watcher = self.watchers.remove(&client);
+        if self.clients.remove(&client)
+            && self.clients.len() == self.watchers.len()
+            && (!was_watcher || self.alone_since.is_none())
+        {
             self.alone_since = Some(now);
         }
         if self
@@ -234,7 +239,22 @@ impl<R: Reserve> Host<R> {
             return Vec::new();
         }
         let was_idle = self.recorder.status().phase == Phase::Idle;
+        let request = std::str::from_utf8(frame)
+            .ok()
+            .and_then(|line| decode_request(line).ok());
         let (response, effect) = handle_request(&mut self.recorder, frame);
+        if let Some(request) = request
+            && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
+        {
+            if request.command == Command::Watch {
+                self.watchers.insert(client);
+                if self.clients.len() == self.watchers.len() && self.alone_since.is_none() {
+                    self.alone_since = Some(now);
+                }
+            } else if request.command != Command::Snapshot && self.watchers.remove(&client) {
+                self.alone_since = None;
+            }
+        }
         let status = self.recorder.status();
         if was_idle
             && status.phase == Phase::Arming
@@ -356,10 +376,13 @@ impl<R: Reserve> Host<R> {
         let phase = self.recorder.status().phase;
         self.exit
             || (self.clients.is_empty()
-                && (matches!(
+                && matches!(
                     phase,
                     Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
-                ) || (phase == Phase::Idle && self.alone_for(now) >= Some(IDLE_EXIT))))
+                ))
+            || (phase == Phase::Idle
+                && self.clients.len() == self.watchers.len()
+                && self.alone_for(now) >= Some(IDLE_EXIT))
     }
 }
 

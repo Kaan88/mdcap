@@ -148,6 +148,7 @@ pub fn encode_request(request: &Request) -> Result<String, FrameError> {
         Command::Unsupported => line.field("unsupported"),
         Command::Malformed => {}
         Command::Snapshot => line.field("snapshot"),
+        Command::Watch => line.field("watch"),
         Command::Arm { attempt, monitor } => {
             line.field("arm");
             line.field(attempt.0);
@@ -583,6 +584,7 @@ impl<'line> Fields<'_, 'line> {
     fn command(&mut self) -> Result<Command, ProtoError> {
         Ok(match self.required_word("command")? {
             "snapshot" => Command::Snapshot,
+            "watch" => Command::Watch,
             "arm" => Command::Arm {
                 attempt: AttemptId(self.number("attempt")?),
                 monitor: self.number("monitor")?,

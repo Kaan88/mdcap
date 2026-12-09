@@ -117,6 +117,8 @@ pub enum Command {
     /// A request whose session and ID were readable but whose command was malformed.
     Malformed,
     Snapshot,
+    /// Discover and subscribe as a passive watcher.
+    Watch,
     Arm {
         attempt: AttemptId,
         monitor: u64,
@@ -421,11 +423,12 @@ impl Recorder {
             return (Err(ControlError::Unsupported), None);
         }
         if request.session != Some(self.status.session)
-            && !(request.session.is_none() && request.command == Command::Snapshot)
+            && !(request.session.is_none()
+                && matches!(request.command, Command::Snapshot | Command::Watch))
         {
             return (Err(ControlError::WrongSession), None);
         }
-        if request.command == Command::Snapshot {
+        if matches!(request.command, Command::Snapshot | Command::Watch) {
             return (Ok(()), None);
         }
         let client_session = (request.id.client, request.id.session_nonce);
@@ -522,7 +525,7 @@ impl Recorder {
         match command {
             Unsupported => Err(ControlError::Unsupported),
             Malformed => Err(ControlError::MalformedRequest),
-            Snapshot => Ok(None),
+            Snapshot | Watch => Ok(None),
             Arm { attempt, monitor } => {
                 if self
                     .status

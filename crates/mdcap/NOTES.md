@@ -136,8 +136,23 @@ Marked **(owner)** where the owner decided in the review of round 1.
 - **A child that reports `failed` and exits with `exit::FAILED`** did its job and is replaced
   without counting.
 - **Record rows** (`Win+Shift+R` in the defaults) are registered, so the key is held, but a press
-  is logged as "recording is not built yet" and not sent.
+  starts nothing while the recording pipeline is disabled; during a live recording it requests a stop.
 - **Tray click and menu captures** read the counter right after the click or menu returns;
   "Capture region" uses the first `select` row's after-choice, the others `as-setting`.
 - **Explorer restart** (only on the user's Yes): the shell process is ended; Windows normally
   restarts it, and if no shell window is back in 3 s `explorer.exe` is started.
+
+## Recording tray (R19a)
+
+The resident connects as a passive watcher on a worker thread. The pipe client checks the
+server SID; connect, reads and writes are bounded, and a missing recorder is retried about once
+per second. A snapshot restores the red icon and elapsed tooltip after a tray restart. A record
+hotkey sends a session- and selection-scoped stop while a take is active. Terminal snapshots
+release the connection, and typed stop reasons and diagnostics produce tray notices. The
+picker start remains gated by `RECORD_START_ENABLED` until the recording pipeline is complete.
+A passive watcher does not keep a new idle recorder alive. Older recorder builds that do not
+recognize the `watch` command still return a snapshot but may stay alive while watched.
+
+The watcher and its race paths are tested using isolated fake named pipes, without starting a
+tray on the desktop. The actual shell icon, tooltip, balloon presentation and registered hotkey
+were not visually or interactively exercised in this worktree.

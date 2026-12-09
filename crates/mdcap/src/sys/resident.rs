@@ -1,14 +1,11 @@
 //! The resident program: a hidden window, the tray icon, the hotkeys, the notifications, the
 //! standby child, and the one loop that waits for all of them.
 //!
-//! **One thread, asleep while idle.** The loop waits in `MsgWaitForMultipleObjectsEx` on the
-//! message queue plus, while a child exists, the event of the outstanding read on its output and
-//! its process handle (see [`super::child`]). The wait has no time limit unless the standby
-//! machine has a deadline, which it has only while a child is starting (its five-second ready
-//! limit) or during a back-off wait. With a ready standby child, nothing wakes the thread until a
-//! key, a tray click, a notification or a line from the child arrives. There is no timer, no
-//! polling, no file watching and no other thread. (A timer exists for one moment only when a test
-//! asks the menu to close itself, `MDCAP_MENU_CLOSE_MS`; it is killed with the menu.)
+//! **The window thread** waits in `MsgWaitForMultipleObjectsEx` for messages, child
+//! handles and standby deadlines. A separate watcher checks the recorder pipe and posts
+//! snapshots to this thread. It retries a missing recorder about once per second; while a take
+//! is active, a window timer updates the elapsed tooltip no more than once per second.
+//! The pipe and recording journal are never accessed on the window thread.
 //!
 //! **The window** is a zero-sized `WS_OVERLAPPED` top-level window that is never shown: a
 //! message-only window would miss the broadcasts (`TaskbarCreated`, `WM_POWERBROADCAST`), as S1
@@ -36,14 +33,16 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, INFINITE};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
@@ -65,6 +64,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_MENU: u32 = WM_APP + 2;
 /// Posted to serve the queued requests.
 const WM_SERVE: u32 = WM_APP + 3;
+const WM_RECORDING: u32 = WM_APP + 4;
+const RECORDING_TIMER: usize = 78;
 /// The timer that closes the menu in a test.
 const MENU_CLOSE_TIMER: usize = 77;
 /// `PBT_APMSUSPEND`, `PBT_APMRESUMESUSPEND` and `PBT_APMRESUMEAUTOMATIC`.
@@ -100,12 +101,14 @@ pub struct Config {
     pub log: PathBuf,
     /// The hidden window's title, which tells instances apart.
     pub title: String,
+    pub instance: Option<String>,
 }
 
 /// The tray icon's two pictures at one size.
 struct Icons {
     normal: HICON,
     warning: HICON,
+    recording: HICON,
 }
 
 impl Icons {
@@ -114,6 +117,7 @@ impl Icons {
         Icons {
             normal: make_icon(size, false),
             warning: make_icon(size, true),
+            recording: make_recording_icon(size),
         }
     }
 }
@@ -124,6 +128,7 @@ impl Drop for Icons {
         unsafe {
             let _ = DestroyIcon(self.normal);
             let _ = DestroyIcon(self.warning);
+            let _ = DestroyIcon(self.recording);
         }
     }
 }
@@ -141,7 +146,14 @@ fn window_dpi(hwnd: HWND) -> u32 {
 
 /// An icon handle made from the drawn camera, or the system's application icon if that fails.
 fn make_icon(size: u32, warning: bool) -> HICON {
-    let pixels = icon::camera(size, warning);
+    icon_handle(size, icon::camera(size, warning))
+}
+
+fn make_recording_icon(size: u32) -> HICON {
+    icon_handle(size, icon::recording(size))
+}
+
+fn icon_handle(size: u32, pixels: Vec<u8>) -> HICON {
     if let Some(bytes) = icon::resource(size, &pixels) {
         // SAFETY: the bytes are a complete icon resource built by `icon::resource`.
         if let Ok(h) = unsafe {
@@ -175,6 +187,8 @@ struct App {
     icons: Icons,
     icon_added: bool,
     menu_close_ms: Option<u32>,
+    recording: crate::recording::RecordingView,
+    watcher: Option<super::recording::Watcher>,
 }
 
 /// The resident.
@@ -223,6 +237,24 @@ impl Resident {
         let menu_close_ms = std::env::var("MDCAP_MENU_CLOSE_MS")
             .ok()
             .and_then(|v| v.parse().ok());
+        let window_id = hwnd.0 as isize;
+        let watcher = match super::recording::Watcher::start(config.instance, move || {
+            // SAFETY: posts a message with no borrowed data to the resident window.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(window_id as *mut _)),
+                    WM_RECORDING,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                log.line(&format!("recorder watcher: {error}"));
+                None
+            }
+        };
         let app = App {
             hwnd,
             log,
@@ -236,6 +268,8 @@ impl Resident {
             icons: Icons::new(window_dpi(hwnd)),
             icon_added: false,
             menu_close_ms,
+            recording: crate::recording::RecordingView::default(),
+            watcher,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         with_app(|a| {
@@ -391,7 +425,10 @@ impl App {
     }
 
     fn child(&mut self, id: ChildId) -> Option<&mut Child> {
-        self.children.iter_mut().find(|(c, _)| *c == id).map(|(_, c)| c)
+        self.children
+            .iter_mut()
+            .find(|(c, _)| *c == id)
+            .map(|(_, c)| c)
     }
 
     /// Give the machine an event and carry out what it says, including the events that carrying
@@ -561,14 +598,18 @@ impl App {
     /// date.
     fn tray(&mut self, add: bool) {
         let warning = keys::refused(&self.rows) > 0 || self.standby.warned();
-        let tip = keys::tooltip(&self.rows, self.paused, self.standby.word() == "stopped");
+        let tip = self.recording.tip().map(str::to_owned).unwrap_or_else(|| {
+            keys::tooltip(&self.rows, self.paused, self.standby.word() == "stopped")
+        });
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: WM_TRAY,
-            hIcon: if warning {
+            hIcon: if self.recording.active() {
+                self.icons.recording
+            } else if warning {
                 self.icons.warning
             } else {
                 self.icons.normal
@@ -606,6 +647,68 @@ impl App {
         self.icon_added = added;
     }
 
+    fn recorder_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some(watcher) = &self.watcher {
+            while let Ok(event) = watcher.events.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            let was_active = self.recording.active();
+            match event {
+                super::recording::Event::Status(status) => {
+                    if let Some(notice) = self.recording.update(status, now_ms()) {
+                        self.recording_notice(&notice);
+                    }
+                }
+                super::recording::Event::Disconnected => self.recording.disconnect(),
+                super::recording::Event::Error(error) => self.recording_notice(&error),
+            }
+            let active = self.recording.active();
+            if active != was_active {
+                // SAFETY: this timer belongs to our hidden window.
+                unsafe {
+                    if active {
+                        SetTimer(Some(self.hwnd), RECORDING_TIMER, 1000, None);
+                    } else {
+                        let _ = KillTimer(Some(self.hwnd), RECORDING_TIMER);
+                    }
+                }
+            }
+            let changed = self.recording.refresh_tip(now_ms());
+            if changed || active != was_active {
+                self.tray(false);
+            }
+        }
+    }
+
+    fn recording_notice(&mut self, text: &str) {
+        self.log.line(&format!("recording: {text}"));
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_WARNING,
+            ..Default::default()
+        };
+        for (out, unit) in data
+            .szInfoTitle
+            .iter_mut()
+            .zip("mdcap recording".encode_utf16().take(63))
+        {
+            *out = unit;
+        }
+        for (out, unit) in data.szInfo.iter_mut().zip(text.encode_utf16().take(255)) {
+            *out = unit;
+        }
+        // SAFETY: the icon data and its strings live for the duration of the call.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
     /// Resume, unlock or a new taskbar: put the icon back if needed and take the keys again.
     fn recheck(&mut self, why: &str, new_taskbar: bool) {
         if new_taskbar {
@@ -628,9 +731,20 @@ impl App {
             shot.mode,
             mdcap_model::keytable::Mode::Record | mdcap_model::keytable::Mode::RecordLastRegion
         ) {
-            self.log
-                .line(&format!("{source}: recording is not built yet; ignored"));
-            return;
+            if source == "hotkey" && self.recording.active() {
+                if let Some((session, selection)) = self.recording.stop()
+                    && let Some(watcher) = &self.watcher
+                {
+                    watcher.stop(super::recording::Stop { session, selection });
+                    self.log.line("recording: stop requested");
+                }
+                return;
+            }
+            if !crate::recording::RECORD_START_ENABLED {
+                self.log
+                    .line(&format!("{source}: recording is not built yet; ignored"));
+                return;
+            }
         }
         let mode = shot.mode.to_text();
         self.feed(Event::Hotkey(shot));
@@ -954,8 +1068,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             | WM_WTSSESSION_CHANGE
             | WM_SHOW_MENU
             | WM_SERVE
+            | WM_RECORDING
             | WM_DPICHANGED
-    ) || (msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed));
+    ) || (msg == WM_TIMER && wp.0 == RECORDING_TIMER)
+        || (msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed));
     if handled && !app_free() {
         // A message sent to us while the app is busy inside a system call: handle it shortly.
         // SAFETY: posts to our own window.
@@ -1009,6 +1125,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 WM_CONTEXTMENU => Resident::show_menu(hwnd),
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_RECORDING => {
+            with_app(|a| a.recorder_events());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == RECORDING_TIMER => {
+            with_app(|a| {
+                if a.recording.refresh_tip(now_ms()) {
+                    a.tray(false);
+                }
+            });
             LRESULT(0)
         }
         WM_SERVE => {

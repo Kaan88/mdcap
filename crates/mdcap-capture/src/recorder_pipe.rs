@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL,
-    LocalFree, WAIT_OBJECT_0,
+    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -231,7 +231,12 @@ impl PipeConn {
         }))
     }
 
-    fn io(&self, read: Option<&mut [u8]>, write: Option<&[u8]>) -> io::Result<usize> {
+    fn io(
+        &self,
+        read: Option<&mut [u8]>,
+        write: Option<&[u8]>,
+        timeout_ms: u32,
+    ) -> io::Result<usize> {
         // SAFETY: a fresh manual-reset event owned by this call.
         let event = Handle(unsafe { CreateEventW(None, true, false, None) }.map_err(os_error)?);
         let mut overlapped = OVERLAPPED {
@@ -263,20 +268,54 @@ impl PipeConn {
             return Err(os_error(error));
         }
         let mut done = 0u32;
-        // SAFETY: waits for the operation started above on the same handle and OVERLAPPED.
-        unsafe { GetOverlappedResult(handle, &overlapped, &mut done, true) }.map_err(os_error)?;
+        // SAFETY: the event and OVERLAPPED remain alive until the operation settles.
+        let wait = unsafe { WaitForSingleObject(event.0, timeout_ms) };
+        if wait != WAIT_OBJECT_0 {
+            // SAFETY: cancel and settle before the buffer and OVERLAPPED are dropped.
+            let completed = unsafe {
+                let _ = CancelIoEx(handle, Some(&overlapped));
+                GetOverlappedResult(handle, &overlapped, &mut done, true).is_ok()
+            };
+            // Completion can win the race with cancellation. Preserve its bytes.
+            if completed {
+                return Ok(done as usize);
+            }
+            return Err(if wait == WAIT_TIMEOUT {
+                io::ErrorKind::TimedOut.into()
+            } else {
+                io::Error::last_os_error()
+            });
+        }
+        // SAFETY: the event signaled completion for this operation.
+        unsafe { GetOverlappedResult(handle, &overlapped, &mut done, false) }.map_err(os_error)?;
         Ok(done as usize)
     }
 
     /// Read some bytes; `Ok(0)` or an error when the other end has gone.
     pub fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.io(Some(buffer), None)
+        self.io(Some(buffer), None, INFINITE)
+    }
+
+    /// Read with a bounded wait, cancelling and settling on timeout.
+    pub fn read_timeout(&self, buffer: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
+        self.io(Some(buffer), None, timeout_ms)
+    }
+    /// Write with a bounded wait per operation.
+    pub fn write_all_timeout(&self, mut bytes: &[u8], timeout_ms: u32) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let n = self.io(None, Some(bytes), timeout_ms)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[n..];
+        }
+        Ok(())
     }
 
     /// Write all of `bytes`.
     pub fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
-            let n = self.io(None, Some(bytes))?;
+            let n = self.io(None, Some(bytes), INFINITE)?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -575,6 +614,22 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         recorder_names(Some(&instance)).unwrap().1
+    }
+
+    #[test]
+    fn timed_read_cancels_cleanly_and_later_bytes_are_preserved() {
+        let name = pipe_name();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let client = connect_recorder(&name, 0).unwrap();
+        let peer = server.accept().unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            client.read_timeout(&mut buf, 20).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        peer.write_all_timeout(b"ready", 200).unwrap();
+        let count = client.read_timeout(&mut buf, 200).unwrap();
+        assert_eq!(&buf[..count], b"ready");
     }
 
     #[test]

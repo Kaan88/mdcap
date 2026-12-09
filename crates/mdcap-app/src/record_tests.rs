@@ -431,6 +431,31 @@ fn an_idle_recorder_exits_only_after_the_idle_time() {
 }
 
 #[test]
+fn passive_watcher_does_not_keep_an_idle_recorder_alive() {
+    let start = Instant::now();
+    let mut host = Host::new(
+        SessionToken(1),
+        Library {
+            root: scratch(),
+            identity: None,
+        },
+        start,
+    );
+    host.connected(1);
+    let mut watcher = TestClient::new(1);
+    let line = watcher.line(Command::Watch);
+    let out = host.frame(1, line.as_bytes(), start, || None);
+    assert!(matches!(&out[..], [Out::To { .. }]));
+    assert!(!host.should_exit(start + IDLE_EXIT / 2));
+    assert!(host.should_exit(start + IDLE_EXIT));
+    host.connected(2);
+    assert!(!host.should_exit(start + IDLE_EXIT * 2));
+    host.disconnected(2, start + IDLE_EXIT * 2);
+    assert!(!host.should_exit(start + IDLE_EXIT * 2));
+    assert!(host.should_exit(start + IDLE_EXIT * 3));
+}
+
+#[test]
 fn a_bad_frame_gets_a_protocol_error() {
     let mut host = host(&scratch());
     host.connected(3);
