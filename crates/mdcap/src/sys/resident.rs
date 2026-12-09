@@ -475,6 +475,7 @@ impl App {
                 outcome,
             },
             Ok(FromChild::Failed { reason }) => Event::Failed(id, reason),
+            Ok(FromChild::Diagnostic { detail }) => Event::Diagnostic(id, detail),
             Err(e) => Event::BadLine(id, format!("{e}: {:?}", line.trim_end())),
         }
     }
