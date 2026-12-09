@@ -112,6 +112,24 @@ pub fn visual(
     config: &[u8],
     colour: &ColourBoxes,
 ) -> Vec<u8> {
+    visual_with_aperture(
+        kind,
+        (width, height),
+        config_kind,
+        config,
+        colour,
+        (width, height),
+    )
+}
+
+pub(crate) fn visual_with_aperture(
+    kind: &[u8; 4],
+    (width, height): (u32, u32),
+    config_kind: &[u8; 4],
+    config: &[u8],
+    colour: &ColourBoxes,
+    (visible_width, visible_height): (u32, u32),
+) -> Vec<u8> {
     let mut o = Out::new();
     let b = o.open(kind);
     o.zeros(6);
@@ -132,6 +150,19 @@ pub fn visual(
     o.bytes(config);
     o.close(c);
     o.bytes(&colour_boxes(colour));
+    if (width, height) != (visible_width, visible_height) {
+        let clap = o.open(b"clap");
+        o.u32(visible_width);
+        o.u32(1);
+        o.u32(visible_height);
+        o.u32(1);
+        // The crop is anchored at the top left. Offsets are signed, in half pixels.
+        o.u32(visible_width.wrapping_sub(width));
+        o.u32(2);
+        o.u32(visible_height.wrapping_sub(height));
+        o.u32(2);
+        o.close(clap);
+    }
     o.close(b);
     o.buf
 }

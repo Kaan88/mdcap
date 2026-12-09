@@ -134,6 +134,7 @@ pub enum AudioDrop {
 /// Writes a fragmented MP4 from encoded samples; see the module doc.
 pub struct FragmentWriter {
     format: VideoFormat,
+    visible_size: Option<(u32, u32)>,
     audio_config: Option<Vec<u8>>,
     audio_rate: u32,
     audio_frame_samples: u32,
@@ -180,6 +181,7 @@ impl FragmentWriter {
         };
         Ok(FragmentWriter {
             format,
+            visible_size: None,
             audio_config: audio_config.map(|c| c.to_vec()),
             audio_rate,
             audio_frame_samples,
@@ -222,6 +224,13 @@ impl FragmentWriter {
         writer.explicit_origin = true;
         writer.origin = origin;
         Ok(writer)
+    }
+
+    /// Sets the visible size for a source with an optional pixel of right/bottom padding.
+    /// The sample entry and bitstream keep the full coded raster.
+    pub fn with_visible_size(mut self, width: u32, height: u32) -> Self {
+        self.visible_size = Some((width, height));
+        self
     }
 
     /// Sets the nominal video frame duration in 100 ns units. It controls resume tolerance
@@ -334,12 +343,26 @@ impl FragmentWriter {
                         Codec::Hevc => (b"hvc1", b"hvcC"),
                         Codec::H264 => (b"avc1", b"avcC"),
                     };
-                    (
-                        d,
-                        entry::visual(kind, cfg.1, cfg.2, ckind, &cfg.0, &self.format.colour),
-                        cfg.1,
-                        cfg.2,
-                    )
+                    let coded = (cfg.1, cfg.2);
+                    let (w, h) = self.visible_size.unwrap_or(coded);
+                    if w == 0
+                        || h == 0
+                        || !(w..=w.saturating_add(1)).contains(&cfg.1)
+                        || !(h..=h.saturating_add(1)).contains(&cfg.2)
+                    {
+                        return Err(Error::Malformed(
+                            "visible size does not match the codec raster",
+                        ));
+                    }
+                    let entry = entry::visual_with_aperture(
+                        kind,
+                        coded,
+                        ckind,
+                        &cfg.0,
+                        &self.format.colour,
+                        (w, h),
+                    );
+                    (d, entry, w, h)
                 }
                 Ok((_, None)) => return Err(Error::MissingParameterSets),
                 Err(e) => return Err(e),

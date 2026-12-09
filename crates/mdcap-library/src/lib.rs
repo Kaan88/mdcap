@@ -2133,8 +2133,8 @@ mod finish;
 pub use finish::{CLIP_FILE, Finish, Published, SCRATCH_MARGIN, finish_recording};
 mod recording;
 pub use recording::{
-    ClaimedRecording, RecordingStart, StartedRecording, UnfinishedRecording, claim_recording,
-    start_recording, unfinished_recordings,
+    ClaimedRecording, PART_FILE, RecordingStart, StartedRecording, UnfinishedRecording,
+    claim_recording, start_recording, unfinished_recordings,
 };
 
 #[cfg(windows)]

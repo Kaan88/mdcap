@@ -80,6 +80,8 @@ pub enum Target {
     Display(Rect),
     /// A rectangle of the desktop; it is cut from the display it overlaps most.
     Region(Rect),
+    /// A rectangle on a specific display, both in desktop coordinates.
+    DisplayRegion { display: Rect, region: Rect },
 }
 
 /// The pixel format a source delivers.
@@ -325,7 +327,9 @@ pub(crate) fn find_output(target: Target) -> Result<Found, SourceError> {
                 let r = desc.DesktopCoordinates;
                 let bounds = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
                 let score = match target {
-                    Target::Display(want) => i64::from(want == bounds),
+                    Target::Display(want) | Target::DisplayRegion { display: want, .. } => {
+                        i64::from(want == bounds)
+                    }
                     Target::Region(want) => bounds
                         .intersect(want)
                         .map_or(0, |i| i64::from(i.w) * i64::from(i.h)),
@@ -444,6 +448,7 @@ pub struct WgcSource {
     frequency: i64,
     border: BorderOutcome,
     pending: Option<Pending>,
+    hide_border: bool,
     stats: SourceStats,
     _thread: ThreadState,
 }
@@ -452,12 +457,19 @@ impl WgcSource {
     /// Opens the source and starts capturing; the border answer is not waited for. The caller's
     /// thread joins the multithreaded apartment if it has none, for the life of the source.
     pub fn open(options: SourceOptions) -> Result<Self, SourceError> {
+        let mut source = Self::prepare(options)?;
+        source.start()?;
+        Ok(source)
+    }
+
+    /// Allocates the capture session and device without capturing any frames.
+    pub fn prepare(options: SourceOptions) -> Result<Self, SourceError> {
         let thread = ThreadState::enter();
         pin_capture_runtime()?;
         let found = find_output(options.target)?;
         let crop = match options.target {
             Target::Display(_) => None,
-            Target::Region(want) => Some(
+            Target::Region(want) | Target::DisplayRegion { region: want, .. } => Some(
                 plan_crop(found.bounds, want)
                     .ok_or_else(|| other("The region is outside the display"))?,
             ),
@@ -538,11 +550,6 @@ impl WgcSource {
             };
             let mut frequency = 0;
             QueryPerformanceFrequency(&mut frequency).map_err(stage("Counter frequency"))?;
-            guard
-                .session
-                .StartCapture()
-                .map_err(stage("Start capture"))?;
-            let (border, pending) = request_border(options.hide_border);
             Ok(Self {
                 session: guard,
                 device,
@@ -552,12 +559,23 @@ impl WgcSource {
                 item_size: (size.Width as u32, size.Height as u32),
                 crop,
                 frequency,
-                border,
-                pending,
+                border: BorderOutcome::default(),
+                pending: None,
+                hide_border: options.hide_border,
                 stats: SourceStats::default(),
                 _thread: thread,
             })
         }
+    }
+
+    /// Opens admission to the prepared session. Call once on the opening thread.
+    pub fn start(&mut self) -> Result<(), SourceError> {
+        self.session
+            .session
+            .StartCapture()
+            .map_err(stage("Start capture"))?;
+        (self.border, self.pending) = request_border(self.hide_border);
+        Ok(())
     }
 
     fn poll_border(&mut self) -> Result<(), SourceError> {

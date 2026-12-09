@@ -164,6 +164,53 @@ fn every_codec_writes_a_header_then_fragments_that_start_on_key_frames_and_point
 }
 
 #[test]
+fn a_padded_raster_preserves_its_clean_aperture_through_rewrite() {
+    use std::io::Cursor;
+
+    let mut writer = FragmentWriter::new(
+        VideoFormat {
+            codec: Codec::H264,
+            colour: ColourBoxes::default(),
+        },
+        None,
+        Cutting::Caller,
+    )
+    .unwrap()
+    .with_visible_size(1277, 717);
+    let input = frames(Codec::H264, 1, 1, 30, false);
+    let mut bytes = writer
+        .push_video(VideoSample {
+            data: &input[0].data,
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: true,
+        })
+        .unwrap();
+    bytes.extend(writer.finish(Some(333_333)));
+    let scanned = crate::reader_frag::read_fragmented_index(&mut Cursor::new(&bytes)).unwrap();
+    let track = scanned.movie.video().unwrap();
+    assert_eq!((track.width, track.height), (1277, 717));
+    assert_eq!(rd32(&track.entry, 32), (1278 << 16) | 718);
+    let clap = tboxes(&track.entry, 86, track.entry.len())
+        .into_iter()
+        .find(|b| &b.kind == b"clap")
+        .expect("sample entry has a clean aperture");
+    let fields: Vec<_> = (clap.body..clap.end)
+        .step_by(4)
+        .map(|p| rd32(&track.entry, p))
+        .collect();
+    assert_eq!(fields, [1277, 1, 717, 1, u32::MAX, 2, u32::MAX, 2]);
+
+    let rewrite = movie::progressive(&scanned.movie).unwrap();
+    let rewritten = rewrite.assemble(&bytes).unwrap();
+    let indexed = crate::reader::read_index(&mut Cursor::new(rewritten)).unwrap();
+    let progressive = indexed.video().unwrap();
+    assert_eq!((progressive.width, progressive.height), (1277, 717));
+    assert_eq!(progressive.entry, track.entry);
+}
+
+#[test]
 fn irregular_times_become_per_sample_durations_with_no_drift() {
     let fr = frames(Codec::H264, 120, 30, 143, false);
     let (_, w, _) = record(Codec::H264, &fr, false, Cutting::After(10_000_000));

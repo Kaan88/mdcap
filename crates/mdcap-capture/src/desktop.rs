@@ -41,6 +41,11 @@ impl Clock {
     pub fn us(self, start: u64, end: u64) -> u32 {
         ticks_to_units(self.0, start, end, 1_000_000)
     }
+
+    /// Elapsed recording time in 100 ns units on the QPC clock.
+    pub fn hundred_ns(self, start: u64, end: u64) -> u64 {
+        (u128::from(end.saturating_sub(start)) * 10_000_000 / u128::from(self.0)) as u64
+    }
 }
 
 fn ticks_to_units(hz: u64, start: u64, end: u64, units_per_second: u128) -> u32 {
@@ -234,6 +239,47 @@ pub fn display_bounds() -> Result<Vec<Rect>> {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     enumerate(Some(bounds_only))
+}
+
+/// Gets physical monitor bounds and the same stable IDs used by the picker.
+pub fn displays() -> Result<Vec<Display>> {
+    // SAFETY: Only the calling capture thread's coordinate space changes.
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    enumerate(Some(display))
+}
+
+/// The nominal refresh rate and the scRGB SDR-white multiple for a physical display.
+pub fn recording_display_mode(bounds: Rect) -> Result<(u32, f64)> {
+    let rect = RECT {
+        left: bounds.x,
+        top: bounds.y,
+        right: bounds.right(),
+        bottom: bounds.bottom(),
+    };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: The output structures are initialized and szDevice is NUL-terminated.
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+        GetMonitorInfoW(monitor, &mut info.monitorInfo).ok()?;
+        EnumDisplaySettingsW(
+            PCWSTR(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+        .ok()?;
+    }
+    let white = crate::gpu::white_levels()
+        .into_iter()
+        .find(|(name, _)| *name == info.szDevice)
+        .map_or(1.0, |(_, white)| white);
+    Ok((mode.dmDisplayFrequency, white))
 }
 
 fn enumerate<T>(callback: MONITORENUMPROC) -> Result<Vec<T>> {

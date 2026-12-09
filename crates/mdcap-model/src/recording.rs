@@ -404,8 +404,17 @@ impl Recorder {
     /// Replay the latest mutation's result with a fresh snapshot. Older mutations are refused so
     /// a delayed pause retry cannot undo a subsequent resume. Retries have no effect to dispatch.
     pub fn request(&mut self, request: Request) -> (Reply, Option<Effect>) {
+        self.request_with(request, |_, _| Ok(()))
+    }
+
+    /// Applies a host capability check after request identity and replay checks.
+    pub fn request_with(
+        &mut self,
+        request: Request,
+        validate: impl FnOnce(&Command, &Status) -> Result<(), ControlError>,
+    ) -> (Reply, Option<Effect>) {
         let id = request.id;
-        let (result, effect) = self.apply_request(request);
+        let (result, effect) = self.apply_request(request, validate);
         (
             Reply {
                 request: id,
@@ -416,7 +425,11 @@ impl Recorder {
         )
     }
 
-    fn apply_request(&mut self, request: Request) -> (Result<(), ControlError>, Option<Effect>) {
+    fn apply_request(
+        &mut self,
+        request: Request,
+        validate: impl FnOnce(&Command, &Status) -> Result<(), ControlError>,
+    ) -> (Result<(), ControlError>, Option<Effect>) {
         if request.session.is_none() && request.command == Command::Unsupported {
             return (Err(ControlError::Unsupported), None);
         }
@@ -448,7 +461,9 @@ impl Recorder {
             };
         }
         let previous = self.status.clone();
-        let (result, effect) = match self.command(request.command.clone()) {
+        let (result, effect) = match validate(&request.command, &self.status)
+            .and_then(|()| self.command(request.command.clone()))
+        {
             Ok(effect) => (Ok(()), effect),
             Err(error) => (Err(error), None),
         };

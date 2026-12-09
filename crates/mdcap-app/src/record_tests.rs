@@ -1,10 +1,58 @@
 use super::*;
+use mdcap_library::StartedRecording;
+use mdcap_model::{
+    geom::Rect,
+    recording::{Options, Reason},
+};
 use mdcap_proto::recording::{
     AttemptId, Command, ControlError, DesiredState, Request, RequestId, Selection, Status,
     encode_request, recorder_names,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+struct FakeWorker {
+    root: PathBuf,
+    lease: Option<StartedRecording>,
+}
+
+impl Effects for FakeWorker {
+    fn dispatch(&mut self, _: Selection, effect: Effect) -> Dispatch {
+        Dispatch::Done(match effect {
+            Effect::PrepareTarget(_) => Some(WorkerEvent::TargetReady),
+            Effect::Reserve { options, .. } => Some(
+                match video::reserve(
+                    &self.root,
+                    Some((1234, 5678)),
+                    Rect::new(0, 0, 1, 1),
+                    options,
+                ) {
+                    Ok(lease) => {
+                        let id = lease.id;
+                        self.lease = Some(lease);
+                        WorkerEvent::Reserved(id)
+                    }
+                    Err(reason) => WorkerEvent::ReservationFailed(reason),
+                },
+            ),
+            Effect::PrepareMedia(_) => Some(WorkerEvent::StartReady),
+            Effect::Stop => Some(WorkerEvent::Drained),
+            Effect::Finalize => Some(WorkerEvent::Failed(Reason::Diagnostic {
+                operation: "finish".into(),
+                detail: "test worker has no media".into(),
+                code: None,
+            })),
+            Effect::Discard | Effect::DiscardEmpty => Some(WorkerEvent::Discarded),
+            _ => None,
+        })
+    }
+}
+
+impl Host<FakeWorker> {
+    fn lease(&self) -> Option<&StartedRecording> {
+        self.worker.lease.as_ref()
+    }
+}
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -83,8 +131,8 @@ impl TestClient {
 }
 
 /// Send a request and return the reply's result and status, and every output.
-fn send<R: Reserve>(
-    host: &mut Host<R>,
+fn send<W: Effects>(
+    host: &mut Host<W>,
     client: &mut TestClient,
     command: Command,
 ) -> (Result<(), ControlError>, Status, Vec<Out>) {
@@ -92,8 +140,8 @@ fn send<R: Reserve>(
     resend(host, client, &line)
 }
 
-fn resend<R: Reserve>(
-    host: &mut Host<R>,
+fn resend<W: Effects>(
+    host: &mut Host<W>,
     client: &mut TestClient,
     line: &str,
 ) -> (Result<(), ControlError>, Status, Vec<Out>) {
@@ -116,18 +164,18 @@ fn resend<R: Reserve>(
     (reply.result, reply.status, out)
 }
 
-fn host(root: &Path) -> Host<Library> {
+fn host(root: &Path) -> Host<FakeWorker> {
     Host::new(
         SessionToken(99),
-        Library {
+        FakeWorker {
             root: root.to_owned(),
-            identity: Some((1234, 5678)),
+            lease: None,
         },
         Instant::now(),
     )
 }
 
-fn arm(host: &mut Host<Library>, client: &mut TestClient) {
+fn arm(host: &mut Host<FakeWorker>, client: &mut TestClient) {
     let _ = send(host, client, Command::Snapshot);
     let (result, status, _) = send(
         host,
@@ -143,7 +191,7 @@ fn arm(host: &mut Host<Library>, client: &mut TestClient) {
     assert_eq!(host.recorder().status().phase, Phase::Armed);
 }
 
-fn accept(host: &mut Host<Library>, client: &mut TestClient) -> String {
+fn accept(host: &mut Host<FakeWorker>, client: &mut TestClient) -> String {
     let line = client.line(Command::Accept {
         selection: SELECTION,
         options: Options::default(),
@@ -420,14 +468,87 @@ fn an_idle_recorder_exits_only_after_the_idle_time() {
     let start = Instant::now();
     let host = Host::new(
         SessionToken(1),
-        Library {
+        FakeWorker {
             root: scratch(),
-            identity: None,
+            lease: None,
         },
         start,
     );
     assert!(!host.should_exit(start + IDLE_EXIT / 2));
     assert!(host.should_exit(start + IDLE_EXIT));
+}
+
+#[test]
+fn failed_recorder_waits_for_quiesce_after_client_leaves() {
+    #[derive(Default)]
+    struct Deferred(Vec<Effect>);
+    impl Effects for Deferred {
+        fn dispatch(&mut self, _: Selection, effect: Effect) -> Dispatch {
+            self.0.push(effect);
+            Dispatch::Pending
+        }
+    }
+
+    let now = Instant::now();
+    let mut host = Host::new(SessionToken(1), Deferred::default(), now);
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    assert_eq!(send(&mut host, &mut client, Command::Snapshot).0, Ok(()));
+    let (result, _, _) = send(
+        &mut host,
+        &mut client,
+        Command::Arm {
+            attempt: ATTEMPT,
+            monitor: 1,
+        },
+    );
+    assert_eq!(result, Ok(()));
+    let update = |event, settled| WorkerUpdate {
+        selection: SELECTION,
+        event,
+        settled,
+    };
+    host.worker_update(update(Some(WorkerEvent::TargetReady), true));
+    let (result, _, _) = send(
+        &mut host,
+        &mut client,
+        Command::Accept {
+            selection: SELECTION,
+            options: Options::default(),
+        },
+    );
+    assert_eq!(result, Ok(()));
+    host.worker_update(update(
+        Some(WorkerEvent::Reserved(mdcap_model::ids::CaptureId::new(
+            1, 0,
+        ))),
+        true,
+    ));
+    host.worker_update(update(Some(WorkerEvent::StartReady), true));
+    host.worker_update(update(None, true));
+    host.worker_update(update(
+        Some(WorkerEvent::Failed(Reason::Diagnostic {
+            operation: "capture".into(),
+            detail: "injected device loss".into(),
+            code: None,
+        })),
+        false,
+    ));
+    assert_eq!(host.worker.0.last(), Some(&Effect::Quiesce));
+    host.disconnected(1, now);
+    assert_eq!(host.recorder().status().phase, Phase::Failed);
+    assert!(!host.should_exit(now));
+
+    let progress = mdcap_model::recording::DurableProgress {
+        end_100ns: 5_000_000,
+        bytes: 600,
+        fragments: 1,
+    };
+    host.worker_update(update(Some(WorkerEvent::Flushed(progress)), false));
+    assert_eq!(host.recorder().status().durable, progress);
+    assert!(!host.should_exit(now));
+    host.worker_update(update(None, true));
+    assert!(host.should_exit(now));
 }
 
 #[test]
@@ -647,7 +768,14 @@ fn pipe_end_to_end() {
     let server = {
         let root = root.clone();
         let instance = instance.clone();
-        thread::spawn(move || serve(&root, Some(&instance)))
+        thread::spawn(move || {
+            serve_with(&root, Some(&instance), |root, _| {
+                Ok(FakeWorker {
+                    root: root.to_owned(),
+                    lease: None,
+                })
+            })
+        })
     };
     let connect = || {
         for _ in 0..100 {
