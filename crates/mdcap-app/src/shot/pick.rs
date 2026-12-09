@@ -111,7 +111,10 @@ impl Session {
 
     /// The overlay is visible: arm the recorder on the display under the pointer.
     pub fn start(&mut self, aim: &Aim<'_>, link: &mut dyn RecorderLink) {
-        link.arm(arm_monitor(&regions(aim), aim.pointer));
+        let monitor = arm_monitor(&regions(aim), aim.pointer);
+        if monitor != 0 {
+            link.arm(monitor);
+        }
     }
 
     /// The digit on screen, while counting down.
@@ -171,6 +174,7 @@ impl Session {
                 None
             }
             Ok(decision) if self.options.countdown => {
+                self.retarget(aim, probe, link);
                 self.phase = Phase::Counting {
                     began_ms: now_ms,
                     decision,
@@ -278,6 +282,9 @@ impl Session {
     }
 
     pub fn retarget(&mut self, aim: &Aim<'_>, probe: Probe<'_>, link: &mut dyn RecorderLink) {
+        if self.counting() {
+            return;
+        }
         let target = Self::pick(aim, probe)
             .and_then(|p| decide(p, &regions(aim), self.options))
             .ok()
@@ -1180,5 +1187,39 @@ mod tests {
         );
         let n = link.0.iter().filter(|l| l.starts_with("retarget")).count();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn unknown_monitor_is_not_armed() {
+        let mut d = displays();
+        d.iter_mut().for_each(|display| display.id = 0);
+        let aim = setup(&[], &d);
+        let mut link = Fake::default();
+        Session::new(Options::default()).start(&aim, &mut link);
+        assert!(link.0.is_empty());
+    }
+
+    #[test]
+    fn retarget_cannot_change_during_countdown() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut session = Session::new(Options::default());
+        drag(
+            &mut aim,
+            &mut session,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        session.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        assert!(session.counting());
+        let sent = link.0.len();
+        let modifiers = Modifiers::default();
+        aim.event(Event::Down(Pt::new(500, 500), modifiers));
+        aim.event(Event::Move(Pt::new(800, 800), modifiers, true));
+        aim.event(Event::Up(Pt::new(800, 800), modifiers));
+        session.retarget(&aim, &alive, &mut link);
+        assert_eq!(link.0.len(), sent);
     }
 }
