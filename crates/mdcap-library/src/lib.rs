@@ -1785,19 +1785,20 @@ fn is_temp(name: &str) -> bool {
 }
 
 fn remove_temps(path: &Path, age: Duration) -> io::Result<()> {
-    remove_matching(path, age, is_temp)
+    remove_temps_before(path, age, None)
 }
 
-fn remove_matching(path: &Path, age: Duration, matches: fn(&str) -> bool) -> io::Result<()> {
+fn remove_temps_before(path: &Path, age: Duration, deadline: Option<Instant>) -> io::Result<()> {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
     for entry in entries {
+        recording::check_deadline(deadline)?;
         let entry = entry?;
         if entry.file_type()?.is_file()
-            && entry.file_name().to_str().is_some_and(matches)
+            && entry.file_name().to_str().is_some_and(is_temp)
             && old(&entry.metadata()?, age)?
         {
             let path = entry.path();
@@ -2131,6 +2132,8 @@ pub use recfile::{
 };
 mod finish;
 pub use finish::{CLIP_FILE, Finish, Published, SCRATCH_MARGIN, finish_recording};
+mod recovery;
+pub use recovery::{RecordingRecovery, RecoveredRecording, recover_recordings};
 mod recording;
 pub use recording::{
     ClaimedRecording, RecordingStart, StartedRecording, UnfinishedRecording, claim_recording,
