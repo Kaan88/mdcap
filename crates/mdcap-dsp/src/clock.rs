@@ -33,6 +33,7 @@
 //! due at the same instant the video restarts.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use crate::resampler::{Resampler, StepOutOfRange};
 
@@ -62,7 +63,7 @@ const NEW_SEGMENT_DEADBAND: i64 = 48;
 const SILENCE_CHUNK_S: f64 = 0.1;
 /// After a fit restart, splice phase errors above the recorder's 20 ms sync budget.
 const SPLICE_PHASE_S: f64 = 0.020;
-/// Input fade on each side of a splice when sound must be inserted or skipped.
+/// Fade duration at a splice or pause cut.
 const SPLICE_FADE_S: f64 = 0.002;
 /// Phase error time constant (seconds of output).
 const PHASE_TAU_S: f64 = 10.0;
@@ -207,6 +208,9 @@ pub struct DriftController {
     phase_step_pending: bool,
     /// Idle silence was fed ahead of the last accepted packet.
     idle_padded: bool,
+    /// Input interval covered by idle silence, retained until a packet contributes PCM.
+    idle_padding: Option<Range<i64>>,
+    idle_replaced_frames: u64,
     /// The ring reported a phase-consistent position gap before the next packet.
     gap_ok: bool,
     seg: Option<Segment>,
@@ -246,6 +250,8 @@ impl DriftController {
             break_pending: false,
             phase_step_pending: false,
             idle_padded: false,
+            idle_padding: None,
+            idle_replaced_frames: 0,
             gap_ok: false,
             seg: None,
             c_prior: 0.0,
@@ -270,6 +276,11 @@ impl DriftController {
     /// Exclusive resampler input index, including planned feeds and padding.
     pub fn fed(&self) -> u64 {
         self.fed
+    }
+
+    /// Captured input frames skipped because idle padding already covered their positions.
+    pub fn idle_replaced_frames(&self) -> u64 {
+        self.idle_replaced_frames
     }
 
     /// Segments started so far (first one included).
@@ -322,39 +333,44 @@ impl DriftController {
     /// Pause at QPC tick `qpc`: packets stamped from then on are dropped until `resume`, and
     /// the paused span is cut out of the timeline (it is never fitted). Packets stamped before
     /// it that are still queued are fed up to the cut. The caller must cap output at the pause
-    /// boundary.
+    /// boundary. Use [`Self::pause_at_output`] to arm the resampler's block-end fade.
     pub fn pause(&mut self, qpc: i64) {
         if self.paused_at.is_none() {
             self.paused_at = Some(qpc);
         }
     }
 
-    /// Pause at the due time of output frame `k` (the end of a whole AAC block): produce output
-    /// up to `k`, no further, then call `resume` when the recording continues.
-    pub fn pause_at_output(&mut self, k: u64) {
-        self.pause(self.due_qpc(k));
+    /// Pauses at the due time of output frame `k`, the end of a whole AAC block. Fades the
+    /// last 2 ms before `k`, or the remaining output if `next_output` is closer. Produce
+    /// output up to `k`, then call `resume` when the recording continues.
+    pub fn pause_at_output(&mut self, k: u64, r: &mut Resampler, next_output: u64) {
+        if !self.is_paused() {
+            self.pause(self.due_qpc(k));
+            r.fade_out_at_pause(
+                k.saturating_sub(next_output),
+                (SPLICE_FADE_S * self.out_rate).ceil() as u64,
+            );
+        }
     }
 
-    /// Resume at QPC tick `qpc`: the output frame at which the pause was set becomes due at
-    /// `qpc`; the next packet starts a new segment. Call after producing through the pause
-    /// boundary and at or after its tick (`due_qpc(k)` for `pause_at_output(k)`). Buffered
-    /// pre-pause PCM and padding are discarded.
-    ///
-    /// Panics if `qpc` is earlier than the pause tick.
+    /// Resumes at the later of `qpc` and the pause tick. The boundary output frame becomes
+    /// due at that tick and the next packet starts a new segment. Call after producing up to
+    /// the pause boundary. Discards buffered pre-pause PCM and fades in fresh PCM over 2 ms.
     pub fn resume(&mut self, qpc: i64, r: &mut Resampler) {
-        if let Some(pause) = self.paused_at {
-            assert!(qpc >= pause, "resume precedes the pause boundary");
-            self.resume_timeline(qpc, r.cut_input());
+        if self.is_paused() {
+            self.resume_timeline(qpc, r.cut_input(self.input_fade_frames() as i64));
         }
     }
 
     fn resume_timeline(&mut self, qpc: i64, fed: u64) {
         if let Some(p) = self.paused_at.take() {
+            let qpc = qpc.max(p);
             self.paused_ticks += qpc - p;
             self.last_resume = Some(qpc);
             self.break_pending = true;
             self.phase_step_pending = false;
             self.idle_padded = false;
+            self.idle_padding = None;
             self.gap_ok = false;
             self.fed = fed;
             self.pending_skip = 0;
@@ -365,9 +381,10 @@ impl DriftController {
         self.paused_at.is_some()
     }
 
-    /// Pads the input with silence so output can be produced through frame `k` now, when the
-    /// packets that complete it are still queued. Uses the resampler's actual cursor, ramp
-    /// and look-ahead, with a nominal-rate estimate as a lower bound when there is no fit.
+    /// Pads the input with silence so output can reach boundary `k`. Wait until at least the
+    /// delivery latency has elapsed after `due_qpc(k)` and drain arrived pre-pause packets
+    /// before padding. Uses the actual cursor, ramp and look-ahead, with a nominal-rate
+    /// estimate as a lower bound when there is no fit.
     /// Feed the returned silence with [`Resampler::process_up_to`] limited to `k - next_output`.
     /// Any overlap with queued packets comes back as `skip`.
     pub fn pad_for_output(&mut self, k: u64, r: &Resampler, next_output: u64) -> u64 {
@@ -406,9 +423,11 @@ impl DriftController {
         let chunk = (self.in_rate * SILENCE_CHUNK_S) as i64;
         let n = (target.floor() as i64 - self.fed as i64).clamp(0, chunk) as u64;
         if n > 0 {
+            let start = self.fed as i64;
             self.fed += n;
             self.pending_skip += n;
             self.idle_padded = true;
+            self.idle_padding.get_or_insert(start..start).end = self.fed as i64;
         }
         n
     }
@@ -480,14 +499,41 @@ impl DriftController {
                 skip: overlap,
                 fade_frames,
                 ..
-            } => Feed::Frames {
-                silence,
-                skip: skip + overlap,
-                trim,
-                fade_frames,
-            },
+            } => {
+                let fade_frames = if self.recover_from_idle(p, overlap) {
+                    self.input_fade_frames()
+                } else {
+                    fade_frames
+                };
+                Feed::Frames {
+                    silence,
+                    skip: skip + overlap,
+                    trim,
+                    fade_frames,
+                }
+            }
             Feed::Drop => Feed::Drop,
         }
+    }
+
+    /// Accounts only skipped frames that coincide with idle fill, including fully skipped
+    /// packets. The first packet that adds PCM gets the fade.
+    fn recover_from_idle(&mut self, p: PacketStamp, skipped: u64) -> bool {
+        let Some(padding) = &self.idle_padding else {
+            return false;
+        };
+        let s = self.seg.as_ref().expect("segment for accepted packet");
+        let start = s.i0 + (p.device_frame - s.d0) as i64;
+        let end = start + skipped as i64;
+        self.idle_replaced_frames += end
+            .min(padding.end)
+            .saturating_sub(start.max(padding.start))
+            .max(0) as u64;
+        if skipped < u64::from(p.frames) {
+            self.idle_padding = None;
+            return true;
+        }
+        false
     }
 
     fn frame_period(&self) -> f64 {
@@ -648,12 +694,12 @@ impl DriftController {
             silence,
             skip,
             trim: 0,
-            fade_frames: if splice {
-                (SPLICE_FADE_S * self.in_rate).ceil() as u64
-            } else {
-                0
-            },
+            fade_frames: if splice { self.input_fade_frames() } else { 0 },
         }
+    }
+
+    fn input_fade_frames(&self) -> u64 {
+        (SPLICE_FADE_S * self.in_rate).ceil() as u64
     }
 
     /// Accounts a packet fed with `skip` leading frames dropped (a surplus carries to later
@@ -1015,7 +1061,7 @@ mod tests {
 
         fn pause_at_block(&mut self) {
             let b = (self.next_out / 1024 + 2) * 1024;
-            self.ctl.pause_at_output(b);
+            self.ctl.pause(self.ctl.due_qpc(b));
             self.pause_qpc = Some(self.ctl.due_qpc(b));
             self.pause_out = Some(b);
         }
@@ -1450,19 +1496,23 @@ mod tests {
         let overlap = sim.fed - before;
         assert!(overlap > u64::from(PACKET));
         let mut remaining = overlap;
+        let mut recovered = false;
         for _ in 0..10 {
             sim.packet();
             let skip = remaining.min(u64::from(PACKET));
+            let fade = !recovered && skip < u64::from(PACKET);
+            recovered |= fade;
             assert_eq!(
                 sim.last_feed,
                 Feed::Frames {
                     silence: 0,
                     skip,
                     trim: 0,
-                    fade_frames: 0
+                    fade_frames: if fade { 96 } else { 0 }
                 }
             );
             remaining -= skip;
+            assert_eq!(sim.ctl.idle_replaced_frames(), overlap - remaining);
         }
         assert_eq!(remaining, 0);
         assert_eq!(sim.fed, before + 10 * u64::from(PACKET));

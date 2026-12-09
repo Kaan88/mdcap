@@ -92,7 +92,7 @@ fn idle_and_initial_pauses_reach_the_block_end_without_a_fit() {
             assert!(out.len() as f64 >= RATE);
         }
         let b = (out.len() as u64 / BLOCK + 1) * BLOCK;
-        ctl.pause_at_output(b);
+        ctl.pause_at_output(b, &mut r, out.len() as u64);
         assert!(ctl.is_paused());
         assert_eq!(ctl.input_due(b), None);
         pad_to_block(&mut ctl, &mut r, &mut out, b);
@@ -104,12 +104,16 @@ fn idle_and_initial_pauses_reach_the_block_end_without_a_fit() {
 }
 
 #[test]
-#[should_panic(expected = "resume precedes the pause boundary")]
-fn resume_rejects_a_tick_before_the_block_boundary() {
+fn resume_clamps_a_tick_before_the_block_boundary() {
     let mut ctl = DriftController::new(RATE, RATE, TICKS, TICKS);
     let mut r = Resampler::new(1, 1.0);
-    ctl.pause_at_output(BLOCK);
-    ctl.resume(ctl.due_qpc(BLOCK) - 1, &mut r);
+    let mut out = Vec::new();
+    ctl.pause_at_output(BLOCK, &mut r, 0);
+    let boundary = ctl.due_qpc(BLOCK);
+    pad_to_block(&mut ctl, &mut r, &mut out, BLOCK);
+    ctl.resume(boundary - TICKS / 100, &mut r);
+    assert!(!ctl.is_paused());
+    assert_eq!(ctl.due_qpc(BLOCK), boundary);
 }
 
 #[test]
@@ -135,7 +139,7 @@ fn real_resampler_caps_the_block_with_either_phase_error_and_an_active_ramp() {
         r.set_step(ctl.nominal_step() * (1.0 - phase_sign * 0.005), 97)
             .unwrap();
         let b = (next / BLOCK + 1) * BLOCK;
-        ctl.pause_at_output(b);
+        ctl.pause_at_output(b, &mut r, next);
         pad_to_block(&mut ctl, &mut r, &mut out, b);
 
         // Even if the input buffer could produce more output, the cap freezes the cursor at B.
@@ -157,20 +161,25 @@ fn pause_and_resume_split_straddlers_and_resume_with_fresh_pcm() {
     let mut ctl = DriftController::new(RATE, RATE, TICKS, TICKS);
     let mut r = Resampler::new(1, 1.0);
     let mut out = Vec::new();
+    let b = BLOCK as usize;
+    let radians = std::f64::consts::TAU * 440.0 / RATE;
+    let before: Vec<_> = (0..1440)
+        .map(|i| 0.5 * ((i as f64 - (b - 1) as f64) * radians).cos() as f32)
+        .collect();
     feed(
         &mut ctl,
         &mut r,
         stamp(0, TICKS, 960),
-        &[0.6; 960],
+        &before[..960],
         &mut out,
         BLOCK,
     );
-    ctl.pause_at_output(BLOCK);
+    ctl.pause_at_output(BLOCK, &mut r, out.len() as u64);
     let paused = feed(
         &mut ctl,
         &mut r,
         stamp(960, TICKS + 200_000, 480),
-        &[0.6; 480],
+        &before[960..],
         &mut out,
         BLOCK,
     );
@@ -183,7 +192,7 @@ fn pause_and_resume_split_straddlers_and_resume_with_fresh_pcm() {
         }
     ));
     pad_to_block(&mut ctl, &mut r, &mut out, BLOCK);
-    assert!(out[BLOCK as usize - 1] > 0.25);
+    assert!(out[b - 24].abs() <= 0.5 * 24.0 / 96.0);
 
     let resume = 2 * TICKS;
     ctl.resume(resume, &mut r);
@@ -193,8 +202,10 @@ fn pause_and_resume_split_straddlers_and_resume_with_fresh_pcm() {
         ctl.push(stamp(0, TICKS, 480), r.position(), BLOCK),
         Feed::Drop
     );
-    let mut pcm = [-0.6; 480];
-    pcm[..96].fill(0.6);
+    let mut pcm = [0.5; 480];
+    for (i, sample) in pcm[96..].iter_mut().enumerate() {
+        *sample = -0.5 * (i as f64 * radians).cos() as f32;
+    }
     let resumed = feed(
         &mut ctl,
         &mut r,
@@ -212,7 +223,66 @@ fn pause_and_resume_split_straddlers_and_resume_with_fresh_pcm() {
             ..
         }
     ));
-    assert!(out[BLOCK as usize..].iter().all(|&sample| sample < -0.25));
+    let seam = (out[b] - out[b - 1]).abs();
+    let max_jump = out[b - 4..b + 5]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0, f32::max);
+    eprintln!("440 Hz pause seam jump {seam:.8}, maximum within four samples of B {max_jump:.8}");
+    assert!(max_jump <= 1.25 * 0.5 / 96.0, "jump {max_jump}");
+    assert!(out.len() > b + 128);
+    for (i, &sample) in out[b + 128..].iter().enumerate() {
+        assert!((sample - pcm[96 + 128 + i]).abs() < 0.001);
+    }
+}
+
+#[test]
+fn idle_padding_counts_replaced_frames_and_fades_in_the_recovered_pcm() {
+    let mut ctl = DriftController::new(RATE, RATE, TICKS, TICKS);
+    let mut r = Resampler::new(1, 1.0);
+    let mut out = Vec::new();
+    feed(
+        &mut ctl,
+        &mut r,
+        stamp(0, TICKS, 4800),
+        &[0.5; 4800],
+        &mut out,
+        u64::MAX,
+    );
+    let pad = ctl.silence_until(TICKS + TICKS / 8, r.position(), out.len() as u64);
+    assert!(pad > 960 && pad < 1440);
+    r.process(&vec![0.0; pad as usize], &mut out);
+    assert_eq!(ctl.idle_replaced_frames(), 0);
+
+    for i in 0..4 {
+        let plan = feed(
+            &mut ctl,
+            &mut r,
+            stamp(4800 + i * 480, TICKS + 1_000_000 + i as i64 * 100_000, 480),
+            &[0.5; 480],
+            &mut out,
+            u64::MAX,
+        );
+        let before = pad.saturating_sub(i * 480);
+        assert_eq!(
+            plan,
+            Feed::Frames {
+                silence: 0,
+                skip: before.min(480),
+                trim: 0,
+                fade_frames: if (1..480).contains(&before) { 96 } else { 0 },
+            }
+        );
+        assert_eq!(ctl.idle_replaced_frames(), pad.min((i + 1) * 480));
+    }
+    let resumed = 4800 + pad as usize;
+    assert!(
+        out[resumed - 1..resumed + 98]
+            .windows(2)
+            .all(|w| (w[1] - w[0]).abs() < 0.006)
+    );
+    assert!(*out.last().unwrap() > 0.49);
+    assert_eq!(ctl.segments(), 1);
 }
 
 #[test]

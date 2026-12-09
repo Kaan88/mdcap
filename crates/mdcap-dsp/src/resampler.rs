@@ -83,6 +83,8 @@ pub struct Resampler {
     nominal: f64,
     total_in: i64,
     fade_in: Option<(i64, i64)>,
+    // Output frames left until the pause cut, and the fade length in output frames.
+    pause_fade: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -150,6 +152,7 @@ impl Resampler {
             nominal: nominal_step,
             total_in: 0,
             fade_in: None,
+            pause_fade: None,
         }
     }
 
@@ -222,16 +225,29 @@ impl Resampler {
         self.half as u64
     }
 
+    /// Arms a fade ending at the last output frame before the pause cut.
+    pub(crate) fn fade_out_at_pause(&mut self, remaining: u64, fade_frames: u64) {
+        self.pause_fade = Some((remaining, fade_frames.min(remaining).max(1)));
+    }
+
+    fn pause_gain(&mut self) -> f32 {
+        self.pause_fade.as_mut().map_or(1.0, |(remaining, span)| {
+            *remaining = remaining.saturating_sub(1);
+            (*remaining).min(*span) as f32 / *span as f32
+        })
+    }
+
     /// Discards pre-pause PCM and look-ahead while keeping the output cursor and ramp.
-    /// Returns the input index at which fresh PCM can be fed after the cut.
-    pub(crate) fn cut_input(&mut self) -> u64 {
+    /// Returns the input index for fresh PCM and arms its fade-in.
+    pub(crate) fn cut_input(&mut self, fade_frames: i64) -> u64 {
         let cut = self.cursor.ipos + i64::from(self.cursor.frac > 0.0);
         self.base = self.cursor.ipos - (self.half as i64 - 1);
         self.buf.clear();
         self.buf
             .resize((cut - self.base) as usize * self.channels, 0.0);
         self.total_in = cut;
-        self.fade_in = None;
+        self.pause_fade = None;
+        self.fade_in = Some((cut, cut + fade_frames));
         cut as u64
     }
 
@@ -292,6 +308,7 @@ impl Resampler {
             let ph = self.cursor.frac * PHASES as f64;
             let p = ph as usize;
             let w = (ph - p as f64) as f32;
+            let gain = self.pause_gain();
             let a = &self.table[p * taps..(p + 1) * taps];
             let b = &self.table[(p + 1) * taps..(p + 2) * taps];
             let start = (i - (self.half as i64 - 1) - self.base) as usize * ch;
@@ -300,7 +317,7 @@ impl Resampler {
                 for j in 0..taps {
                     acc += (a[j] + (b[j] - a[j]) * w) * self.buf[start + j * ch + c];
                 }
-                out.push(acc);
+                out.push(acc * gain);
             }
             self.cursor.advance();
         }
