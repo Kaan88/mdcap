@@ -3,6 +3,7 @@ use crate::{QueueLimits, RecFileStatus, RecFileWorker, RecordingStart, start_rec
 use mdcap_model::{geom::Rect, journal, names::Fields};
 use mdcap_mux::fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample};
 use mdcap_mux::reader::read_sample;
+use mdcap_mux::reader_frag::read_fragmented_index;
 use mdcap_mux::sink::FragmentBatch;
 use std::{
     sync::{
@@ -16,6 +17,44 @@ use std::{
 const HEADER: &[u8] = include_bytes!("../../mdcap-mux/tests/fixtures/h264-720.header");
 const IDR: &[u8] = include_bytes!("../../mdcap-mux/tests/fixtures/h264-720-idr.annexb");
 const SECOND: i64 = 10_000_000;
+
+#[test]
+fn a_rewrite_io_timeout_can_fall_back_but_a_recovery_deadline_stops_the_copy() {
+    let classify = skip("write the temp");
+    assert!(matches!(
+        classify(io::ErrorKind::TimedOut.into()),
+        Rewrote::Skipped(_)
+    ));
+    let expired = check_deadline(Some(Instant::now())).unwrap_err();
+    assert!(matches!(classify(expired), Rewrote::Stopped(_)));
+}
+
+#[test]
+fn a_rewrite_that_cannot_fit_the_budget_skips_scratch_work() {
+    struct NoScratch;
+    impl FreeSpace for NoScratch {
+        fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+            panic!("the rewrite should have been skipped before checking scratch space");
+        }
+    }
+
+    let bytes =
+        include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-phase-521-56930bc.fragmented.mp4");
+    let mut movie = read_fragmented_index(&mut io::Cursor::new(bytes))
+        .unwrap()
+        .movie;
+    movie.tracks.truncate(1);
+    movie.tracks[0].samples.truncate(1);
+    movie.tracks[0].samples[0].size = 300 << 20;
+    let options = RewriteOptions {
+        space: &NoScratch,
+        deadline: Some(Instant::now() + Duration::from_secs(2)),
+        checkpoint: &|_| Ok(()),
+    };
+    let unused = Path::new("unused");
+    assert!(matches!(rewrite(unused, unused, &movie, &options),
+        Err(Rewrote::Skipped(why)) if why.contains("insufficient time")));
+}
 
 struct Root(PathBuf);
 

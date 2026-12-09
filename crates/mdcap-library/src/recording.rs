@@ -334,12 +334,26 @@ pub(crate) fn lock_journal(root: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[derive(Debug)]
+struct DeadlineElapsed;
+
+impl std::fmt::Display for DeadlineElapsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("recording recovery deadline")
+    }
+}
+
+impl std::error::Error for DeadlineElapsed {}
+
+pub(crate) fn is_deadline(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<DeadlineElapsed>())
+}
+
 pub(crate) fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
     if deadline.is_some_and(|end| Instant::now() >= end) {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "recording recovery deadline",
-        ))
+        Err(io::Error::new(io::ErrorKind::TimedOut, DeadlineElapsed))
     } else {
         Ok(())
     }

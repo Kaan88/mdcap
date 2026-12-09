@@ -47,6 +47,11 @@ pub struct Scanned {
     pub whole_end: u64,
     /// How many whole fragments there are.
     pub fragments: usize,
+    /// Size in bytes of the largest whole `moof` and `mdat` pair.
+    pub largest_fragment: u64,
+    /// The scan reached an incomplete header or media box at physical EOF. A declared box
+    /// size extending past EOF by itself is insufficient evidence of a tear.
+    pub truncated_at_eof: bool,
     /// How long the video of the whole fragments plays, in 100 ns units.
     pub duration_100ns: i64,
     /// Why the walk stopped before the end of the file, or `None` when the file ends cleanly
@@ -80,6 +85,9 @@ pub struct Scan {
     times: Vec<u64>,
     whole_end: u64,
     fragments: usize,
+    largest_fragment: u64,
+    truncated_at_eof: bool,
+    recorder_layout: bool,
     problem: Option<&'static str>,
     /// [`crate::reader::MAX_SAMPLES`]; lowered by tests.
     track_cap: usize,
@@ -99,12 +107,22 @@ impl Scan {
             times: Vec::new(),
             whole_end: 0,
             fragments: 0,
+            largest_fragment: 0,
+            truncated_at_eof: false,
+            recorder_layout: false,
             track_cap: crate::reader::MAX_SAMPLES,
             problem: if file_len == 0 {
                 Some("the file is empty")
             } else {
                 None
             },
+        }
+    }
+
+    pub(crate) fn recording(file_len: u64) -> Self {
+        Self {
+            recorder_layout: true,
+            ..Self::new(file_len)
         }
     }
 
@@ -157,6 +175,12 @@ impl Scan {
                         None => return self.stop("the header has no usable track"),
                     }
                 } else {
+                    if self.recorder_layout
+                        && child(body, b"mfhd").and_then(|h| be32(h, 4)).map(u64::from)
+                            != Some(self.fragments as u64 + 1)
+                    {
+                        return self.stop("a fragment is out of sequence");
+                    }
                     let (m, trex) = (self.movie.as_ref(), &self.trex);
                     match m.and_then(|m| parse_moof(body, start, m, trex, &self.times)) {
                         Some(fragment) => self.pending = Some(fragment),
@@ -166,11 +190,25 @@ impl Scan {
                 self.pos = end;
                 self.step = Step::Header;
                 self.done = self.pos >= self.file_len;
+                if self.done
+                    && let Some(fragment) = &self.pending
+                {
+                    self.truncated_at_eof = fragment.media_follows(self.pos);
+                }
             }
         }
     }
 
     fn on_header(&mut self, bytes: &[u8]) {
+        if (bytes.len() < 8 || (bytes.len() < 16 && be32(bytes, 0) == Some(1)))
+            && bytes.len() as u64 == self.file_len - self.pos
+        {
+            self.truncated_at_eof = self
+                .pending
+                .as_ref()
+                .is_none_or(|fragment| fragment.media_follows(self.pos));
+            return self.stop("the file ends inside a box header");
+        }
         let Some((kind, hlen, size)) = header(bytes) else {
             return self.stop("the file ends inside a box header, or a box header is damaged");
         };
@@ -178,9 +216,25 @@ impl Scan {
             return self.stop("the file ends inside a box header");
         }
         let size = size.unwrap_or(self.file_len - self.pos);
-        let Some(end) = self.pos.checked_add(size).filter(|&e| e <= self.file_len) else {
+        let Some(end) = self.pos.checked_add(size) else {
             return self.stop("the file ends inside a box");
         };
+        if end > self.file_len {
+            // The trun ranges independently determine the recorder's packed mdat size.
+            self.truncated_at_eof = &kind == b"mdat"
+                && self
+                    .pending
+                    .as_ref()
+                    .and_then(|f| f.media_end(self.pos + hlen as u64))
+                    == Some(end);
+            return self.stop("the file ends inside a box");
+        }
+        if self.recorder_layout
+            && ((self.pending.is_some() != (&kind == b"mdat"))
+                || !matches!(&kind, b"ftyp" | b"moov" | b"moof" | b"mdat" | b"free"))
+        {
+            return self.stop("unexpected box in a recording");
+        }
         match &kind {
             b"moov" | b"moof" => {
                 if size > MAX_HEADER_BOX {
@@ -202,6 +256,9 @@ impl Scan {
             b"mdat" => {
                 if let Some(fragment) = self.pending.take() {
                     let body = self.pos + hlen as u64;
+                    if self.recorder_layout && fragment.media_end(body) != Some(end) {
+                        return self.stop("a fragment's media size disagrees with its samples");
+                    }
                     if fragment
                         .samples
                         .iter()
@@ -249,6 +306,7 @@ impl Scan {
                     }
                     self.times = fragment.times;
                     self.fragments += 1;
+                    self.largest_fragment = self.largest_fragment.max(end - fragment.start);
                     self.whole_end = end;
                 }
             }
@@ -285,6 +343,8 @@ impl Scan {
             movie,
             whole_end: self.whole_end,
             fragments: self.fragments,
+            largest_fragment: self.largest_fragment,
+            truncated_at_eof: self.truncated_at_eof,
             duration_100ns,
             problem,
         }
@@ -368,9 +428,30 @@ fn parse_moov(body: &[u8]) -> Option<(Movie, Vec<Trex>)> {
 }
 
 struct Fragment {
+    start: u64,
     samples: Vec<(usize, Sample)>,
     times: Vec<u64>,
     anchors: Vec<(usize, u64)>,
+}
+
+impl Fragment {
+    fn media_follows(&self, moof_end: u64) -> bool {
+        !self.samples.is_empty()
+            && moof_end
+                .checked_add(8)
+                .and_then(|body| self.media_end(body))
+                .is_some()
+    }
+
+    fn media_end(&self, body: u64) -> Option<u64> {
+        self.samples.iter().try_fold(body, |offset, (_, sample)| {
+            if sample.offset == offset {
+                offset.checked_add(u64::from(sample.size))
+            } else {
+                None
+            }
+        })
+    }
 }
 
 fn parse_moof(
@@ -500,6 +581,7 @@ fn parse_moof(
         prev_end = Some(cursor);
     }
     Some(Fragment {
+        start: moof_start,
         samples: out,
         times,
         anchors,

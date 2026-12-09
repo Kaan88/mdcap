@@ -3,7 +3,7 @@
 //! After [`crate::RecFileWorker::close`] reports `finished`, [`finish_recording`] turns
 //! `clip.part.mp4` into `clip.mp4`, in this order, each step durable before the next:
 //!
-//! 1. the part's index is read by a streaming range scan ([`read_fragmented_index`]);
+//! 1. the part's index is read by a streaming range scan ([`scan_recording_part`]);
 //! 2. if the scan covers the whole part and free space allows, [`progressive`] describes the
 //!    ordinary file and it is written to a sibling temp: the header, then each source range
 //!    copied in bounded chunks;
@@ -22,19 +22,19 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use mdcap_model::{ids::CaptureId, journal::Record};
 use mdcap_mux::{
     movie::{Movie, Rewrite, progressive},
     reader::read_index,
-    reader_frag::{Fragmented, read_fragmented_index},
+    reader_frag::{Fragmented, movie_of, scan_recording_part},
 };
 
 use crate::{
     CloseReport, FreeSpace, StartedRecording, append, journal_tail,
-    recording::{check_deadline, lock_journal},
+    recording::{check_deadline, is_deadline, lock_journal},
     sync_dir,
 };
 
@@ -46,6 +46,10 @@ pub const SCRATCH_MARGIN: u64 = 64 << 20;
 
 /// The copy buffer: source ranges are copied in pieces of at most this size.
 const CHUNK: usize = 1 << 20;
+
+// An effective rate for the rewrite and its verification together. The live deadline still
+// stops a rewrite when the volume is slower than the estimate.
+const REWRITE_BYTES_PER_SECOND: u64 = 16 << 20;
 
 /// Which form `clip.mp4` was published in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +112,9 @@ pub(crate) fn finish_with(
     }
     let directory = started.directory.clone();
     let part = started.part_path();
-    let scanned = read_fragmented_index(&mut File::open(&part)?)?;
+    let (scan, len) = scan_recording_part(&mut File::open(&part)?)?;
+    let scanned =
+        movie_of(scan, len).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let options = RewriteOptions {
         space,
         deadline: None,
@@ -191,10 +197,10 @@ pub(crate) fn prepare_part(
     part: &Path,
     directory: &Path,
     scanned: &Fragmented,
-    rewrite_prefix: bool,
+    allow_torn_tail: bool,
     options: &RewriteOptions<'_>,
 ) -> io::Result<PreparedPart> {
-    if !rewrite_prefix && (scanned.problem.is_some() || scanned.whole_end != scanned.file_len) {
+    if !(complete_part(scanned) || allow_torn_tail && small_eof_tear(scanned)) {
         let why = scanned.problem.unwrap_or("unindexed bytes at end of file");
         return Ok(PreparedPart::Fragmented(format!(
             "fragment scan stopped after {} of {} bytes: {why}",
@@ -204,8 +210,19 @@ pub(crate) fn prepare_part(
     match rewrite(part, directory, &scanned.movie, options) {
         Ok(temp) => Ok(PreparedPart::Progressive(temp)),
         Err(Rewrote::Skipped(why)) => Ok(PreparedPart::Fragmented(why)),
+        Err(Rewrote::Stopped(error)) if is_deadline(&error) => Ok(PreparedPart::Fragmented(
+            "the rewrite ran out of time before publication".into(),
+        )),
         Err(Rewrote::Stopped(error)) => Err(error),
     }
+}
+
+pub(crate) fn complete_part(part: &Fragmented) -> bool {
+    part.problem.is_none() && part.lost_bytes() == 0
+}
+
+pub(crate) fn small_eof_tear(part: &Fragmented) -> bool {
+    part.truncated_at_eof && part.lost_bytes() <= part.largest_fragment
 }
 
 pub(crate) fn publish_part(
@@ -261,6 +278,19 @@ fn rewrite(
     let check = || check_deadline(options.deadline).map_err(Rewrote::Stopped);
     check()?;
     let plan = progressive(movie).map_err(|e| Rewrote::Skipped(format!("no rewrite: {e}")))?;
+    let estimate = Duration::from_millis(
+        plan.len()
+            .saturating_mul(1000)
+            .div_ceil(REWRITE_BYTES_PER_SECOND),
+    );
+    if options
+        .deadline
+        .is_some_and(|end| end.saturating_duration_since(Instant::now()) < estimate)
+    {
+        return Err(Rewrote::Skipped(
+            "insufficient time to rewrite and verify the part".into(),
+        ));
+    }
     let needed = plan.len().saturating_add(SCRATCH_MARGIN);
     check()?;
     match options.space.free_bytes(directory) {
@@ -288,13 +318,17 @@ fn rewrite(
     (options.checkpoint)(Step::Written).map_err(Rewrote::Stopped)?;
     verify(&mut src, &temp.0, movie, &plan, options.deadline)?;
     (options.checkpoint)(Step::Verified).map_err(Rewrote::Stopped)?;
+    check()?;
     Ok(temp)
 }
 
 fn skip(what: &'static str) -> impl Fn(io::Error) -> Rewrote {
-    move |e| match e.kind() {
-        io::ErrorKind::TimedOut => Rewrote::Stopped(e),
-        _ => Rewrote::Skipped(format!("could not {what}: {e}")),
+    move |e| {
+        if is_deadline(&e) {
+            Rewrote::Stopped(e)
+        } else {
+            Rewrote::Skipped(format!("could not {what}: {e}"))
+        }
     }
 }
 

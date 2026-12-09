@@ -26,11 +26,13 @@ Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(
 
 | R4b (1 h) | Build a `Movie` from a fragmented `clip.mp4` (the low-space published form, or a recovered part) by streaming range-read scan, no whole-file buffer, so trim and export work on fragmented clips. R4's scope is unchanged. | `mdcap-mux` (`reader_frag.rs`) | R4 | Same file as an ordinary and as a fragmented clip give equal sample tables; torn tail ignored; 64-bit offsets. | O |
 
-R3b publication recovery:
+R3b publication recovery
 
-- If `Finished` is journaled and `clip.mp4` exists, delete any remaining part before retiring the marker.
+- If `Finished` is journaled and `clip.mp4` exists, retire the marker after checking and removing any remaining part.
 - If `clip.mp4` and the part both exist with no `Finished` entry, validate that the clip covers the part's samples, journal `Finished`, then delete the part. A progressive publication or a non-Windows hard-link publication can leave this state.
 - If `clip.mp4` exists with no part and no `Finished` entry, validate the clip and journal `Finished` before retiring the marker. The fragmented rename can leave this state if finishing is interrupted.
+- A progressive rewrite or cleanup of its source can discard a tail only when the scan identifies an EOF tear and the lost bytes fit within the largest whole fragment. Ambiguous damage keeps every source byte, either by publishing the fragmented file or by leaving the part beside an existing clip.
+- Empty takes receive `Deleted`. Parts with missing init or damage before the first playable fragment stay on disk and are reported to the caller. Give R14e's worker a generous deadline for scanning and verification. Recovery reserves time for the journal and fragmented rename if a rewrite would use up the budget.
 
 ### Protocol additions
 

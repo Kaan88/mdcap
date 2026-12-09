@@ -5,7 +5,11 @@ use mdcap_model::{
     journal::{self, Record},
     names::Fields,
 };
-use mdcap_mux::{movie::Movie, reader::read_sample};
+use mdcap_mux::{
+    fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample},
+    movie::Movie,
+    reader::read_sample,
+};
 use std::{
     io::{Seek, SeekFrom, Write},
     path::PathBuf,
@@ -68,6 +72,12 @@ impl Root {
             })
             .collect()
     }
+
+    fn deleted(&self, wanted: CaptureId) -> usize {
+        fs::read_to_string(self.0.join("journal.txt")).unwrap().lines()
+            .filter(|line| matches!(journal::decode_line(line), Ok(Record::Deleted { id, .. }) if id == wanted))
+            .count()
+    }
 }
 
 impl Drop for Root {
@@ -123,7 +133,16 @@ impl Take {
 
     /// Leave R3a's on-disk state at a publication boundary.
     fn interrupted_finish(root: &Root, at: finish::Step, space: &dyn FreeSpace) -> Self {
-        let (take, lease) = Self::new(root, Some(FIXTURE));
+        Self::interrupted_finish_of(root, at, space, FIXTURE)
+    }
+
+    fn interrupted_finish_of(
+        root: &Root,
+        at: finish::Step,
+        space: &dyn FreeSpace,
+        data: &[u8],
+    ) -> Self {
+        let (take, lease) = Self::new(root, Some(data));
         let result = finish::finish_with(
             &root.0,
             lease,
@@ -177,6 +196,53 @@ fn init_end(bytes: &[u8]) -> usize {
     let moov = size(0);
     assert_eq!(&bytes[moov + 4..moov + 8], b"moov");
     moov + size(moov)
+}
+
+fn box_starts(file: &[u8], kind: &[u8; 4]) -> Vec<usize> {
+    let mut at = 0;
+    let mut found = Vec::new();
+    while at < file.len() {
+        if &file[at + 4..at + 8] == kind {
+            found.push(at);
+        }
+        at += u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    }
+    found
+}
+
+fn four_fragments() -> Vec<u8> {
+    let key = [
+        include_bytes!("../../mdcap-mux/tests/fixtures/h264-720.header").as_slice(),
+        include_bytes!("../../mdcap-mux/tests/fixtures/h264-720-idr.annexb").as_slice(),
+    ]
+    .concat();
+    let mut writer = FragmentWriter::new_at(
+        VideoFormat {
+            codec: Codec::H264,
+            colour: Default::default(),
+        },
+        None,
+        Cutting::Caller,
+        0,
+    )
+    .unwrap();
+    let mut file = Vec::new();
+    for index in 0..4 {
+        file.extend(
+            writer
+                .push_video(VideoSample {
+                    data: &key,
+                    time: index * 10_000_000,
+                    decode_time: None,
+                    key: true,
+                    cut_here: index > 0,
+                })
+                .unwrap(),
+        );
+    }
+    file.extend(writer.finish(Some(40_000_000)));
+    assert_eq!(box_starts(&file, b"moof").len(), 4);
+    file
 }
 
 fn samples(mut file: impl io::Read + Seek, movie: &Movie) -> Vec<Vec<Vec<u8>>> {
@@ -339,12 +405,12 @@ fn started_but_unjournaled_metadata_is_reaped() {
 fn created_without_part_converges_without_offering_a_clip() {
     let root = Root::new();
     let take = Take::abandoned(&root, None);
-    let journal = fs::read(root.0.join("journal.txt")).unwrap();
     for _ in 0..2 {
-        assert!(root.pass(&PLENTY).recovered.is_empty());
-        assert!(take.directory.join("meta.txt").exists());
+        let report = root.pass(&PLENTY);
+        assert!(report.recovered.is_empty() && report.unrecoverable.is_empty());
+        assert!(!take.directory.exists());
         assert!(!take.marker.exists() && !take.clip.exists());
-        assert_eq!(fs::read(root.0.join("journal.txt")).unwrap(), journal);
+        assert_eq!(root.deleted(take.id), 1);
     }
 }
 
@@ -356,7 +422,11 @@ fn missing_init_offers_no_clip_and_preserves_the_part() {
     let stale = take.directory.join(".mdcap-1-0.tmp");
     fs::write(&stale, b"abandoned temp").unwrap();
     for _ in 0..2 {
-        assert!(root.pass(&PLENTY).recovered.is_empty());
+        let report = root.pass(&PLENTY);
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.unrecoverable.len(), 1);
+        assert_eq!(report.unrecoverable[0].0, take.id);
+        assert!(report.unrecoverable[0].1.contains("no usable header"));
         assert!(!stale.exists());
         assert_eq!(fs::read(&take.part).unwrap(), data);
         assert!(take.marker.exists() && !take.clip.exists());
@@ -365,18 +435,18 @@ fn missing_init_offers_no_clip_and_preserves_the_part() {
 }
 
 #[test]
-fn header_only_offers_no_clip_and_preserves_the_part() {
-    let root = Root::new();
-    let data = &FIXTURE[..init_end(FIXTURE)];
-    let take = Take::abandoned(&root, Some(data));
-    let stale = take.directory.join(".mdcap-1-0.tmp");
-    fs::write(&stale, b"abandoned temp").unwrap();
-    for _ in 0..2 {
-        assert!(root.pass(&PLENTY).recovered.is_empty());
-        assert!(!stale.exists());
-        assert_eq!(fs::read(&take.part).unwrap(), data);
-        assert!(take.marker.exists() && !take.clip.exists());
-        assert!(root.finished().is_empty());
+fn header_only_with_or_without_a_tiny_torn_tail_retires_the_empty_take() {
+    for tail in [0, 3] {
+        let root = Root::new();
+        let data = &FIXTURE[..init_end(FIXTURE) + tail];
+        let take = Take::abandoned(&root, Some(data));
+        for _ in 0..2 {
+            let report = root.pass(&PLENTY);
+            assert!(report.recovered.is_empty() && report.unrecoverable.is_empty());
+            assert!(!take.part.exists() && !take.marker.exists() && !take.directory.exists());
+            assert_eq!(root.deleted(take.id), 1);
+            assert!(root.finished().is_empty());
+        }
     }
 }
 
@@ -392,6 +462,91 @@ fn torn_last_fragment_rewrites_only_whole_fragments() {
 
     take.assert_offered(&root, root.pass(&PLENTY), Published::Progressive);
     assert_eq!(clip_samples(&take.clip, Published::Progressive), expected);
+}
+
+#[test]
+fn middle_fragment_damage_publishes_every_original_byte() {
+    let good = four_fragments();
+    let moofs = box_starts(&good, b"moof");
+    let mdats = box_starts(&good, b"mdat");
+    let length_through_next_fragment = (moofs[3] - mdats[1]) as u32;
+    for (at, bytes) in [
+        (moofs[1], u32::MAX.to_be_bytes()),
+        (moofs[1] + 4, *b"xxxx"),
+        (mdats[1], u32::MAX.to_be_bytes()),
+        (mdats[1], length_through_next_fragment.to_be_bytes()),
+        (mdats[1], 0u32.to_be_bytes()),
+    ] {
+        let root = Root::new();
+        let mut damaged = good.clone();
+        damaged[at..at + 4].copy_from_slice(&bytes);
+        let (scan, _) = scan_recording_part(&mut io::Cursor::new(&damaged)).unwrap();
+        assert_eq!(scan.fragments, 1);
+        assert!(!scan.truncated_at_eof);
+        let take = Take::abandoned(&root, Some(&damaged));
+
+        take.assert_offered(&root, root.pass(&PLENTY), Published::Fragmented);
+        assert_eq!(fs::read(&take.clip).unwrap(), damaged);
+    }
+}
+
+#[test]
+fn an_existing_prefix_clip_cannot_retire_a_part_with_middle_damage() {
+    let mut damaged = four_fragments();
+    let damaged_at = box_starts(&damaged, b"moof")[1];
+    let prefix = damaged[..damaged_at].to_vec();
+    damaged[damaged_at..damaged_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    for stop in [finish::Step::Published, finish::Step::Journaled] {
+        let root = Root::new();
+        let take = Take::interrupted_finish_of(&root, stop, &PLENTY, &prefix);
+        fs::write(&take.part, &damaged).unwrap();
+        let clip = fs::read(&take.clip).unwrap();
+        let journal = root.finished();
+        for _ in 0..2 {
+            let report = root.pass(&PLENTY);
+            assert!(report.recovered.is_empty());
+            assert_eq!(report.unrecoverable.len(), 1);
+            assert_eq!(report.unrecoverable[0].0, take.id);
+            assert_eq!(fs::read(&take.part).unwrap(), damaged);
+            assert_eq!(fs::read(&take.clip).unwrap(), clip);
+            assert!(take.marker.exists());
+            assert_eq!(root.finished(), journal);
+        }
+    }
+}
+
+#[test]
+fn an_eof_tear_bigger_than_a_whole_fragment_preserves_every_byte() {
+    let torn = &FIXTURE[..FIXTURE.len() - 1];
+    let last = box_starts(FIXTURE, b"moof")[1];
+    let mut large_tail = torn[..last].to_vec();
+    let padding = (FIXTURE.len() - last + 8) as u32;
+    large_tail.extend(padding.to_be_bytes());
+    large_tail.extend(b"free");
+    large_tail.resize(last + padding as usize, 0);
+    large_tail.extend_from_slice(&torn[last..]);
+    let (scan, len) = scan_recording_part(&mut io::Cursor::new(&large_tail)).unwrap();
+    assert!(scan.truncated_at_eof && len - scan.whole_end > scan.largest_fragment);
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(&large_tail));
+    take.assert_offered(&root, root.pass(&PLENTY), Published::Fragmented);
+    assert_eq!(fs::read(&take.clip).unwrap(), large_tail);
+}
+
+#[test]
+fn a_damaged_first_fragment_is_reported_and_preserved() {
+    let root = Root::new();
+    let mut damaged = FIXTURE.to_vec();
+    let first = init_end(&damaged);
+    damaged[first..first + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    let take = Take::abandoned(&root, Some(&damaged));
+    let report = root.pass(&PLENTY);
+    assert!(report.recovered.is_empty());
+    assert_eq!(report.unrecoverable.len(), 1);
+    assert_eq!(report.unrecoverable[0].0, take.id);
+    assert_eq!(fs::read(&take.part).unwrap(), damaged);
+    assert!(take.marker.exists());
+    assert_eq!(root.deleted(take.id), 0);
 }
 
 #[test]
@@ -453,11 +608,105 @@ fn a_deleted_take_is_never_published_or_rejournaled() {
     lease.release();
     let journal = fs::read(root.0.join("journal.txt")).unwrap();
     for _ in 0..2 {
-        assert!(root.pass(&PLENTY).recovered.is_empty());
+        let report = root.pass(&PLENTY);
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.unrecoverable.len(), 1);
+        assert_eq!(report.unrecoverable[0].0, take.id);
+        assert!(report.unrecoverable[0].1.contains("deleted"));
         assert!(take.marker.exists() && !take.clip.exists());
         assert_eq!(fs::read(&take.part).unwrap(), FIXTURE);
         assert_eq!(fs::read(&temp).unwrap(), b"left for discard cleanup");
         assert_eq!(fs::read(root.0.join("journal.txt")).unwrap(), journal);
+    }
+}
+
+#[test]
+fn unjournaled_media_and_finished_without_a_clip_are_visible_and_untouched() {
+    let root = Root::new();
+    let result = crate::recording::start_with(&root.0, &start(), |step| {
+        if step == crate::recording::Step::Flushed {
+            Err(io::Error::other("interrupted start"))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(result.is_err());
+    let entry = crate::unfinished_recordings(&root.0)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let part = entry.directory.as_ref().unwrap().join(PART_FILE);
+    fs::write(&part, FIXTURE).unwrap();
+    let finished = Take::interrupted_finish(&root, finish::Step::Journaled, &PLENTY);
+    fs::remove_file(&finished.clip).unwrap();
+    let journal = fs::read(root.0.join("journal.txt")).unwrap();
+    for _ in 0..2 {
+        let report = root.pass(&PLENTY);
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.unrecoverable.len(), 2);
+        assert!(
+            report
+                .unrecoverable
+                .iter()
+                .any(|(id, why)| *id == entry.id && why.contains("Created"))
+        );
+        assert!(
+            report
+                .unrecoverable
+                .iter()
+                .any(|(id, why)| *id == finished.id && why.contains("missing"))
+        );
+        assert!(entry.marker.exists() && finished.marker.exists());
+        assert_eq!(fs::read(&part).unwrap(), FIXTURE);
+        assert_eq!(fs::read(&finished.part).unwrap(), FIXTURE);
+        assert_eq!(fs::read(root.0.join("journal.txt")).unwrap(), journal);
+    }
+}
+
+#[test]
+fn directory_iteration_errors_keep_prior_results_and_allow_later_recovery() {
+    let root = Root::new();
+    let first = Take::abandoned(&root, Some(FIXTURE));
+    let last = Take::abandoned(&root, Some(FIXTURE));
+    let entries = [
+        Ok(first.marker.clone()),
+        Err(io::Error::other("injected directory iteration error")),
+        Ok(last.marker.clone()),
+    ];
+    let report = recover_entries(
+        &root.0,
+        &PLENTY,
+        Instant::now() + TIMEOUT,
+        &|_| Ok(()),
+        entries.into_iter(),
+    );
+    assert_eq!(
+        report
+            .recovered
+            .iter()
+            .map(|found| found.id)
+            .collect::<Vec<_>>(),
+        [first.id, last.id]
+    );
+    first.assert_clean();
+    last.assert_clean();
+    assert_eq!(root.finished().len(), 2);
+}
+
+#[test]
+fn an_empty_take_tombstones_its_entry_and_preserves_unfamiliar_files() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, None);
+    let unfamiliar = take.directory.join("unfamiliar.txt");
+    fs::write(&unfamiliar, b"keep me").unwrap();
+    for _ in 0..2 {
+        let report = root.pass(&PLENTY);
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.unrecoverable.len(), 1);
+        assert_eq!(report.unrecoverable[0].0, take.id);
+        assert_eq!(root.deleted(take.id), 1);
+        assert!(take.marker.exists() && take.directory.join("meta.txt").exists());
+        assert_eq!(fs::read(&unfamiliar).unwrap(), b"keep me");
     }
 }
 
@@ -547,7 +796,7 @@ fn recovery_yields_at_the_deadline_under_journal_contention() {
 fn recovery_yields_before_publication_when_the_deadline_expires_during_prepare() {
     let root = Root::new();
     let take = Take::abandoned(&root, Some(FIXTURE));
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let report = recover_with(&root.0, &PLENTY, deadline, |step| {
         if step == Step::Finish(finish::Step::Verified) {
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
@@ -557,7 +806,45 @@ fn recovery_yields_before_publication_when_the_deadline_expires_during_prepare()
     .unwrap();
     assert!(report.timed_out && report.recovered.is_empty());
     assert!(take.part.exists() && take.marker.exists() && !take.clip.exists());
-    take.assert_offered(&root, root.pass(&PLENTY), Published::Progressive);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let report = recover_with(&root.0, &PLENTY, deadline, |step| {
+        if step == Step::Finish(finish::Step::Written) {
+            let after_rewrite_deadline = deadline - PUBLISH_MARGIN - Duration::from_millis(100);
+            thread::sleep(after_rewrite_deadline.saturating_duration_since(Instant::now()));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(!report.timed_out);
+    assert!(
+        report.recovered[0]
+            .finish
+            .fallback
+            .as_ref()
+            .unwrap()
+            .contains("ran out of time")
+    );
+    take.assert_offered(&root, report, Published::Fragmented);
+    assert_eq!(fs::read(&take.clip).unwrap(), FIXTURE);
+}
+
+#[test]
+fn recovery_reserves_time_for_publication_before_starting_a_rewrite() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(FIXTURE));
+    let report = recover_recordings(&root.0, &PLENTY, Instant::now() + PUBLISH_MARGIN).unwrap();
+    assert!(report.timed_out && report.recovered.is_empty());
+    assert!(take.part.exists() && !take.clip.exists() && root.finished().is_empty());
+
+    let deadline = Instant::now() + PUBLISH_MARGIN + Duration::from_millis(200);
+    let report = recover_with(&root.0, &PLENTY, deadline, |step| {
+        assert_ne!(step, Step::Finish(finish::Step::Written));
+        Ok(())
+    })
+    .unwrap();
+    assert!(!report.timed_out);
+    take.assert_offered(&root, report, Published::Fragmented);
+    assert_eq!(fs::read(&take.clip).unwrap(), FIXTURE);
 }
 
 const PROGRESSIVE_STOPS: [Step; 8] = [
