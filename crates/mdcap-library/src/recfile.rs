@@ -424,6 +424,19 @@ impl RecFileWorker {
         }
     }
 
+    /// Drains all queued writes and joins the file worker. Call on a worker thread so a slow
+    /// disk cannot block recorder commands or cause an orderly shutdown to abandon writes.
+    pub fn drain(mut self) -> CloseReport {
+        self.tx = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        CloseReport {
+            status: self.status(),
+            finished: true,
+        }
+    }
+
     fn finish(&mut self, deadline: Duration) -> bool {
         self.tx = None;
         let Some(thread) = self.thread.take() else {

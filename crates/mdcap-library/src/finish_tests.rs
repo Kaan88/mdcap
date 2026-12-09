@@ -112,6 +112,70 @@ fn start_fixture(root: &Path) -> StartedRecording {
     .unwrap()
 }
 
+#[test]
+fn discard_empty_removes_the_reservation_and_tombstones_it() {
+    let mut writer = FragmentWriter::new_at(
+        VideoFormat {
+            codec: Codec::H264,
+            colour: Default::default(),
+        },
+        None,
+        Cutting::Caller,
+        0,
+    )
+    .unwrap();
+    let key = [HEADER, IDR].concat();
+    let init = writer
+        .push_video(VideoSample {
+            data: &key,
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: true,
+        })
+        .unwrap();
+    for bytes in [None, Some(&[][..]), Some(init.as_slice())] {
+        let root = Root::new();
+        let started = start_fixture(&root.0);
+        let id = started.id;
+        let directory = started.directory.clone();
+        let marker = started.marker.clone();
+        if let Some(bytes) = bytes {
+            fs::write(started.part_path(), bytes).unwrap();
+        }
+        crate::discard_empty_recording(&root.0, started).unwrap();
+        assert!(!directory.exists());
+        assert!(!marker.exists());
+        let log = fs::read_to_string(root.0.join("journal.txt")).unwrap();
+        assert!(log.lines().any(|line| matches!(journal::decode_line(line),
+            Ok(Record::Deleted { id: deleted, .. }) if deleted == id)));
+    }
+}
+
+#[test]
+fn discard_empty_preserves_video_or_a_damaged_part() {
+    for damaged in [false, true] {
+        let root = Root::new();
+        let started = if damaged {
+            let started = start_fixture(&root.0);
+            fs::write(started.part_path(), b"incomplete").unwrap();
+            started
+        } else {
+            recorded(&root.0)
+        };
+        let part = started.part_path();
+        let marker = started.marker.clone();
+        assert!(crate::discard_empty_recording(&root.0, started).is_err());
+        assert!(part.is_file());
+        assert!(marker.is_file());
+        let log = fs::read_to_string(root.0.join("journal.txt")).unwrap();
+        assert!(
+            !log.lines()
+                .any(|line| matches!(journal::decode_line(line), Ok(Record::Deleted { .. })))
+        );
+    }
+}
+
 /// Every sample's bytes of a file, read through its index.
 fn payloads(path: &Path, fragmented: bool) -> Vec<Vec<Vec<u8>>> {
     let mut f = File::open(path).unwrap();

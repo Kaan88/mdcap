@@ -329,19 +329,29 @@ The capture child now waits on the native WGC thread handles after sending Done 
 
 Ten standalone Tab scripts each saved a live sample and exited normally. Tab to first WGC frame was 205.7 / 218.8 / 230.7 ms (min / median / max). The longest overlay was 460 ms. There were no errors, forced exits, Windows Error Reporting events, activations or capture processes left. The scripts disabled clipboard access and used isolated folders. [Script traces](../../target/work/measure/live-shutdown-10-20261205035612542)
 
-## Recorder (R14a) follow-ups for R14b
+## Recorder R14b
 
-- Reserve placeholder bounds: for display and window targets `Library::reserve` records the
-  first display's bounds (or 1x1) as the region, because R1 refuses an empty one. R14b must pass
-  the capture worker's real bounds.
-- The R1 start transaction (with its fsyncs) runs on the control thread inside the fake
-  Reserve worker, so the pipe stalls while it runs. R14b should move it to a worker thread.
+- The reservation records the selected display bounds or the clamped physical region. The
+  media worker takes both reservation journal locks under a shared five-second deadline, and
+  the control pipe stays responsive while it waits.
+- The process waits for outstanding effects to settle. On failure, Quiesce drains the file
+  queue before the process exits. Stop sends a drained take with no samples through
+  DiscardEmpty, which verifies the part, journals Deleted, and removes the reservation files.
+- The Finished entry records drops by cause. WGC coalesces count at the uncapped display rate
+  or when the discarded picture was due. The encoder has a five-millisecond input-credit wait
+  before a live frame is dropped.
+  A refused borderless request leaves the capture running and emits a warning.
 - Until the tray is wired in R19a, `mdcap-app record` requires an explicit `--library` path.
 
-### Second review follow-ups
+### R14c follow-ups
 
-- R14b must keep the recorder alive until outstanding worker effects settle. A transition to
-  `Failed` issues `Effect::Quiesce`, and the file worker may still need to flush its tail.
+- Decide when ItemClosed, GeometryChanged or DeviceLost should map to TargetClosed, and when
+  Quiesce can finish the mux with the available prefix.
+- Re-read SDR white when the display configuration changes.
+- Complete durable discard and recovery, including interrupted empty-take cleanup after Deleted.
+
+### Other open R14a review items
+
 - Exercise the control-loop exit flush with a connected writer and a pending final reply.
   The existing terminal exit path waits for all connections to go away, so it bypasses that
   flush for those clients.

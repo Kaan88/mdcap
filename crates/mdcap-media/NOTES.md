@@ -18,9 +18,9 @@ and a GDI screen grab. Evidence images are written to the output folder.
   frames; the ordinary green window beside it is present (99.9 to 100 percent).
 - Region: an odd 903x335 selection comes out 904x336. The box widens by one real pixel, or
   repeats the edge at a display edge. H.264 4:2:0 SPS cropping uses two-pixel units, so the
-  one-pixel pad stays coded and the visible size is retained for container-level handling
-  in R14b. The crop is display-local. Negative origins have unit-test coverage, with a
-  second-display run still pending.
+  one-pixel pad stays coded. R14b writes the visible size in MP4 `tkhd` and a `clap` clean
+  aperture anchored at the top left. The crop is display-local. Negative origins have
+  unit-test coverage, with a second-display run still pending.
 
 FP16 smoke: a 3440x1440 R16G16B16A16_FLOAT frame arrives.
 
