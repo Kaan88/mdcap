@@ -37,6 +37,7 @@ impl Read for Reader {
 struct Recorder {
     child: Child,
     root: PathBuf,
+    pipe: String,
     conn: Option<PipeConn>,
     incoming: mpsc::Receiver<FromRecorder>,
     session: SessionToken,
@@ -49,10 +50,10 @@ impl Recorder {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let instance = format!("r14b-{}-{nonce}", std::process::id());
+        let instance = format!("r14c-{}-{nonce}", std::process::id());
         let root = std::env::temp_dir().join(&instance);
         let (_, pipe) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
-        let mut child = Process::new(env!("CARGO_BIN_EXE_mdcap-app"))
+        let child = Process::new(env!("CARGO_BIN_EXE_mdcap-app"))
             .arg("record")
             .arg("--library")
             .arg(&root)
@@ -60,19 +61,32 @@ impl Recorder {
             .arg(&instance)
             .spawn()
             .unwrap();
+        let mut recorder = Self {
+            child,
+            root,
+            pipe,
+            conn: None,
+            incoming: mpsc::channel().1,
+            session: SessionToken(0),
+            sequence: 0,
+        };
+        recorder.connect();
+        recorder
+    }
+
+    fn connect(&mut self) {
         let deadline = Instant::now() + TIMEOUT;
         let conn = loop {
-            if let Ok(conn) = mdcap_capture::connect_recorder(&pipe, 50) {
+            if let Ok(conn) = mdcap_capture::connect_recorder(&self.pipe, 50) {
                 break conn;
             }
-            if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("recorder pipe unavailable");
-            }
+            assert!(
+                Instant::now() < deadline && self.child.try_wait().unwrap().is_none(),
+                "recorder pipe unavailable"
+            );
             thread::sleep(Duration::from_millis(25));
         };
-        assert_eq!(conn.server_process_id().unwrap(), child.id());
+        assert_eq!(conn.server_process_id().unwrap(), self.child.id());
         let (tx, incoming) = mpsc::channel();
         let mut reader = BufReader::new(Reader(conn.clone()));
         thread::spawn(move || {
@@ -84,16 +98,9 @@ impl Recorder {
                 line.clear();
             }
         });
-        let mut recorder = Self {
-            child,
-            root,
-            conn: Some(conn),
-            incoming,
-            session: SessionToken(0),
-            sequence: 0,
-        };
-        recorder.session = recorder.request(Command::Snapshot).session;
-        recorder
+        self.conn = Some(conn);
+        self.incoming = incoming;
+        self.session = self.request(Command::Snapshot).session;
     }
 
     fn request(&mut self, command: Command) -> Status {
@@ -549,4 +556,64 @@ fn live_odd_region_kill_leaves_acked_prefix() {
         track.samples.len(),
         index.whole_end
     );
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn broken_pipe_keeps_recording_until_an_explicit_discard() {
+    let mut recorder = Recorder::spawn();
+    let selection = recorder.start(display_id(), Some(Rect::new(17, 19, 641, 479)));
+    let progress = recorder.until(|s| s.durable.fragments >= 2);
+    let pending = recorder.request(Command::RequestDiscard { selection });
+    let confirmation = pending.discard_confirmation.unwrap();
+    let part = find_file(&recorder.root, PART_FILE).unwrap();
+    let notes = part.with_file_name("notes.txt");
+    fs::write(&notes, b"user-owned").unwrap();
+
+    recorder.disconnect();
+    let before = fs::metadata(&part)
+        .expect("the part must survive a broken pipe")
+        .len();
+    let deadline = Instant::now() + TIMEOUT;
+    while fs::metadata(&part)
+        .expect("the part must survive a broken pipe")
+        .len()
+        <= before
+    {
+        assert!(
+            Instant::now() < deadline,
+            "recording did not advance without a client"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    recorder.connect();
+    let snapshot = recorder.request(Command::Snapshot);
+    assert_eq!(snapshot.phase, Phase::Running);
+    assert_eq!(snapshot.capture_id, progress.capture_id);
+    assert_eq!(snapshot.discard_confirmation, Some(confirmation));
+    assert!(
+        !recorder
+            .records()
+            .iter()
+            .any(|r| matches!(r, Record::Deleted { .. }))
+    );
+
+    recorder.request(Command::AnswerDiscard {
+        selection,
+        confirmation,
+        confirm: true,
+    });
+    recorder.until(|s| s.phase == Phase::Discarded);
+    recorder.disconnect_and_wait();
+    assert!(
+        recorder
+            .records()
+            .iter()
+            .any(|r| matches!(r, Record::Deleted { id, .. }
+        if Some(*id) == progress.capture_id))
+    );
+    assert!(!part.exists());
+    assert!(find_file(&recorder.root, CLIP_FILE).is_none());
+    assert!(unfinished_recordings(&recorder.root).unwrap().is_empty());
+    assert_eq!(fs::read(notes).unwrap(), b"user-owned");
 }

@@ -343,12 +343,23 @@ Ten standalone Tab scripts each saved a live sample and exited normally. Tab to 
   A refused borderless request leaves the capture running and emits a warning.
 - Until the tray is wired in R19a, `mdcap-app record` requires an explicit `--library` path.
 
-### R14c follow-ups
+### Recorder R14c
 
-- Decide when ItemClosed, GeometryChanged or DeviceLost should map to TargetClosed, and when
-  Quiesce can finish the mux with the available prefix.
-- Re-read SDR white when the display configuration changes.
-- Complete durable discard and recovery, including interrupted empty-take cleanup after Deleted.
+- Low disk stops admission and finishes with the DiskLow notice. ItemClosed and
+  GeometryChanged stop with TargetClosed. DeviceLost and encoder errors enter Quiesce.
+  If the disk is still writable, Quiesce tries to drain the encoder and finishes the
+  buffered mux fragment even when encoder drain fails.
+- A failed write publishes only through the file worker's last acknowledged byte boundary.
+  A salvaged clip is journaled as Finished while the control snapshot keeps its Failed notice.
+  If publication cannot complete, the part or clip and recording marker stay available for
+  recovery.
+- The recorder checks the selected display and re-reads its SDR white level once a second.
+  A missing display or a changed capture rectangle stops the take.
+- Confirmed discard writes a separate recording-discard intent while holding the lease.
+  Deleted precedes removal of the part, clip and metadata. Other files in the folder are
+  preserved. Empty discard performs the same transaction after verifying there is no media.
+  The library cleanup replays interrupted intents, and R3b must check intents and Deleted
+  before publishing or offering media. Pipe disconnect does not confirm a discard.
 
 ### Other open R14a review items
 

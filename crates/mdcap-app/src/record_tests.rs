@@ -868,3 +868,165 @@ fn pipe_end_to_end() {
         thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_faults_keep_a_playable_prefix_and_report_the_reason() {
+    use mdcap_model::recording::FrameRate;
+    use video::InjectedFault;
+
+    let display = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id != 0)
+        .unwrap();
+    let region = Rect::new(17, 19, 641, 479);
+    for fault in [
+        InjectedFault::LowDisk,
+        InjectedFault::Encoder,
+        InjectedFault::DiskFull,
+    ] {
+        let root = scratch();
+        let (tx, rx) = mpsc::sync_channel(MAX_INPUTS);
+        let worker = video::Worker::spawn_fault(&root, tx, fault).unwrap();
+        let mut host = Host::new(SessionToken(99), worker, Instant::now());
+        let mut client = TestClient::new(1);
+        host.connected(1);
+        assert_eq!(send(&mut host, &mut client, Command::Snapshot).0, Ok(()));
+        assert_eq!(
+            send(
+                &mut host,
+                &mut client,
+                Command::Arm {
+                    attempt: ATTEMPT,
+                    monitor: display.id
+                }
+            )
+            .0,
+            Ok(())
+        );
+
+        let drive = |host: &mut Host<video::Worker>, ready: fn(&Status, bool) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let status = host.recorder().status();
+                if ready(status, host.pending == 0) {
+                    return status.clone();
+                }
+                let input = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| panic!("{fault:?}: {error}, last status {status:?}"));
+                let Input::Worker(update) = input else {
+                    panic!("a worker update")
+                };
+                host.worker_update(update);
+            }
+        };
+        drive(&mut host, |s, _| s.phase == Phase::Armed);
+        let selection = Selection {
+            generation: 2,
+            ..SELECTION
+        };
+        assert_eq!(
+            send(
+                &mut host,
+                &mut client,
+                Command::Retarget {
+                    selection,
+                    target: mdcap_proto::recording::Target::Region {
+                        display: display.id,
+                        rect: region
+                    },
+                }
+            )
+            .0,
+            Ok(())
+        );
+        assert_eq!(
+            send(
+                &mut host,
+                &mut client,
+                Command::Accept {
+                    selection,
+                    options: Options {
+                        frame_rate: FrameRate::Fps30,
+                        cursor: false,
+                        countdown: false,
+                        ..Options::default()
+                    },
+                }
+            )
+            .0,
+            Ok(())
+        );
+
+        let notice = drive(&mut host, |s, _| {
+            matches!(s.phase, Phase::Stopping | Phase::Failed)
+        });
+        assert!(notice.durable.fragments > 0, "{fault:?}: {notice:?}");
+        match fault {
+            InjectedFault::LowDisk => assert_eq!(
+                notice.reason,
+                Some(Reason::DiskLow {
+                    free_bytes: mdcap_library::LOW_DISK_BYTES - 1,
+                })
+            ),
+            InjectedFault::Encoder => assert!(matches!(&notice.reason, Some(Reason::Diagnostic {
+                operation, detail, ..
+            }) if operation == "poll encoder" && detail.contains("injected"))),
+            InjectedFault::DiskFull => assert!(matches!(
+                notice.reason,
+                Some(Reason::Diagnostic {
+                    code: Some(112),
+                    ..
+                })
+            )),
+        }
+        let done = drive(&mut host, |s, settled| {
+            settled && matches!(s.phase, Phase::Finished | Phase::Failed)
+        });
+        assert_eq!(
+            done.phase,
+            if matches!(fault, InjectedFault::LowDisk) {
+                Phase::Finished
+            } else {
+                Phase::Failed
+            }
+        );
+        assert_eq!(done.reason, notice.reason, "{fault:?}");
+        if matches!(fault, InjectedFault::DiskFull) {
+            assert_eq!(done.durable, notice.durable);
+        } else {
+            assert!(
+                done.durable.end_100ns > notice.durable.end_100ns,
+                "{fault:?}: the recorder must flush the buffered mux tail"
+            );
+        }
+        let clip = files(&root)
+            .into_iter()
+            .find(|path| path.file_name().unwrap() == mdcap_library::CLIP_FILE)
+            .expect("the prefix was published");
+        let movie =
+            mdcap_mux::reader::read_index(&mut std::fs::File::open(root.join(clip)).unwrap())
+                .unwrap();
+        assert_eq!(
+            movie.video().unwrap().end_100ns() as u64,
+            done.durable.end_100ns
+        );
+        host.disconnected(1, Instant::now());
+        assert!(host.should_exit(Instant::now()));
+        drop(host);
+        assert!(
+            mdcap_library::unfinished_recordings(&root)
+                .unwrap()
+                .is_empty()
+        );
+        println!(
+            "{fault:?}: {} fragments, {} frames, {} ms saved",
+            done.durable.fragments,
+            movie.video().unwrap().samples.len(),
+            done.durable.end_100ns / 10_000
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -215,6 +215,68 @@ fn discard_empty_preserves_video_or_a_damaged_part() {
     }
 }
 
+#[test]
+fn publication_retains_the_lease_for_a_confirmed_discard() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let id = started.id;
+    let finish = finish_active_recording(
+        &root.0,
+        &started,
+        &done(),
+        &PLENTY,
+        RecordingDrops::default(),
+    )
+    .unwrap();
+    assert!(finish.path.is_file());
+    assert!(started.marker.is_file());
+    assert!(crate::claim_recording(&root.0, id).unwrap().is_none());
+
+    crate::request_recording_discard(&root.0, &started).unwrap();
+    assert!(!crate::resume_recording_discard(&root.0, id, None).unwrap());
+    assert!(finish.path.is_file());
+    crate::discard_recording(&root.0, started).unwrap();
+    assert!(!finish.path.exists());
+    assert!(!crate::resume_recording_discard(&root.0, id, None).unwrap());
+}
+
+#[test]
+fn write_failure_publishes_only_acknowledged_fragments() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let index = read_fragmented_index(&mut File::open(started.part_path()).unwrap()).unwrap();
+    let track = index.movie.video().unwrap();
+    assert_eq!(track.samples.len(), 4);
+    // Model a sync failure after the later fragments reached the file. Even structurally
+    // valid bytes beyond the durable acknowledgement cannot be part of the saved take.
+    let first = &track.samples[0];
+    let close = CloseReport {
+        finished: true,
+        status: RecFileStatus {
+            durable_bytes: first.offset + u64::from(first.size),
+            durable_end: SECOND,
+            failed: Some("disk full".into()),
+            ..Default::default()
+        },
+    };
+    let finish = finish_active_recording(
+        &root.0,
+        &started,
+        &close,
+        &PLENTY,
+        RecordingDrops::default(),
+    )
+    .unwrap();
+    let saved = read_index(&mut File::open(finish.path).unwrap()).unwrap();
+    assert_eq!(
+        saved.video().unwrap().samples.len(),
+        1,
+        "unacknowledged fragments were published"
+    );
+    assert_eq!(saved.video().unwrap().end_100ns(), SECOND);
+    started.retire_published(&root.0).unwrap();
+}
+
 /// Every sample's bytes of a file, read through its index.
 fn payloads(path: &Path, fragmented: bool) -> Vec<Vec<Vec<u8>>> {
     let mut f = File::open(path).unwrap();

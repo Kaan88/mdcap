@@ -2,9 +2,9 @@
 
 use super::*;
 use mdcap_capture::Clock;
-use mdcap_library::{QueueLimits, RecEvent, RecFileWorker};
+use mdcap_library::{RecEvent, RecFileWorker};
 use mdcap_media::{
-    BorderOutcome, CaptureSource, Pixel, SourceOptions, WgcSource,
+    BorderOutcome, CaptureSource, Pixel, SourceError, SourceOptions, WgcSource,
     convert::{Converter, Nv12Frame, SdrWhite},
     encoder::{EncodedFrame, Encoder, EncoderOptions, Submit},
 };
@@ -24,6 +24,8 @@ const INPUT_CREDIT_WAIT: Duration = Duration::from_millis(5);
 const FINAL_INPUT_WAIT: Duration = Duration::from_millis(100);
 const ENCODER_DRAIN: Duration = Duration::from_secs(2);
 const REPORT_EVERY: u64 = HNS_PER_SEC / 4;
+const DISPLAY_CHECK_EVERY: u64 = HNS_PER_SEC;
+const FILE_DRAIN_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) struct Pipeline {
     // Release converter and encoder before leaving the source thread's COM apartment.
@@ -32,6 +34,9 @@ pub(super) struct Pipeline {
     encoder: Encoder,
     source: WgcSource,
     white: SdrWhite,
+    display: Rect,
+    display_id: u64,
+    display_checked_at: u64,
     pacer: Pacer,
     mux: FragmentWriter,
     file: Option<RecFileWorker>,
@@ -47,6 +52,8 @@ pub(super) struct Pipeline {
     drops: RecordingDrops,
     recovered_credits: u64,
     border_reported: bool,
+    #[cfg(test)]
+    encoder_fault: bool,
 }
 
 impl Pipeline {
@@ -54,6 +61,7 @@ impl Pipeline {
         target: &PreparedTarget,
         options: Options,
         recording: &StartedRecording,
+        hooks: &fail::Hooks,
     ) -> Result<Self, Reason> {
         let (refresh, white) = mdcap_capture::recording_display_mode(target.display)
             .map_err(|e| diagnostic("display mode", e))?;
@@ -100,14 +108,17 @@ impl Pipeline {
         .map_err(|e| diagnostic("prepare MP4", e))?
         .with_visible_size(visible.0, visible.1);
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
-        let (file, events) =
-            RecFileWorker::start(recording, QueueLimits::default(), Arc::new(SystemFreeSpace))
-                .map_err(|e| io_diagnostic("prepare file", e))?;
+        let (file, events) = hooks
+            .start_file(recording)
+            .map_err(|e| io_diagnostic("prepare file", e))?;
         Ok(Self {
             converter,
             encoder,
             source,
             white,
+            display: target.display,
+            display_id: target.display_id,
+            display_checked_at: 0,
             pacer: Pacer::new(ceiling).expect("positive FPS"),
             mux,
             file: Some(file),
@@ -124,6 +135,8 @@ impl Pipeline {
             drops: RecordingDrops::default(),
             recovered_credits: 0,
             border_reported: false,
+            #[cfg(test)]
+            encoder_fault: hooks.encoder_fault(),
         })
     }
 
@@ -135,23 +148,38 @@ impl Pipeline {
             .map_err(|e| diagnostic("start capture", e))
     }
 
-    pub(super) fn step(&mut self, notify: &mut impl FnMut(WorkerEvent)) -> Result<(), Reason> {
-        let Some(gate) = self.gate else { return Ok(()) };
+    /// False once work needs a Stop effect. Faults instead go through Quiesce.
+    pub(super) fn step(&mut self, notify: &mut impl FnMut(WorkerEvent)) -> Result<bool, Reason> {
+        let Some(gate) = self.gate else {
+            return Ok(false);
+        };
+        if self.file_events(notify)? {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if self.encoder_fault && self.durable.fragments > 0 {
+            return Err(diagnostic("poll encoder", "injected encoder fault"));
+        }
         let result = self.encoder.poll(&mut self.outputs);
         self.mux_outputs()?;
         result.map_err(|e| diagnostic("poll encoder", e))?;
-        self.file_events(notify)?;
-
-        if let Some(retry) = self
-            .pacer
-            .retry_key(self.clock.hundred_ns(gate, self.clock.now()))
-        {
+        let now = self.clock.hundred_ns(gate, self.clock.now());
+        if !self.refresh_display(now) {
+            notify(WorkerEvent::TargetClosed);
+            return Ok(false);
+        }
+        if let Some(retry) = self.pacer.retry_key(now) {
             self.submit(retry, INPUT_CREDIT_WAIT)?;
         }
-        let frame = self
-            .source
-            .next_frame(CAPTURE_WAIT)
-            .map_err(|e| diagnostic("capture", e))?;
+        let frame = match self.source.next_frame(CAPTURE_WAIT) {
+            Ok(frame) => frame,
+            Err(SourceError::ItemClosed | SourceError::GeometryChanged) => {
+                notify(WorkerEvent::TargetClosed);
+                return Ok(false);
+            }
+            // DeviceLost and other faults leave the encoder potentially unusable.
+            Err(error) => return Err(diagnostic("capture", error)),
+        };
         let first = self.latest.is_none();
         let emit = if let Some(frame) = frame {
             if let Some(discarded) = frame.discarded_qpc
@@ -161,7 +189,7 @@ impl Pipeline {
                 self.drops.capture += 1;
             }
             let Some(time) = capture_time(self.clock, gate, frame.qpc, first) else {
-                return Ok(());
+                return Ok(true);
             };
             let decision = self.pacer.offer(time);
             // Tick may encode the last ceiling-skipped picture if the screen holds.
@@ -197,7 +225,28 @@ impl Pipeline {
         if now.saturating_sub(self.reported_at) >= REPORT_EVERY {
             self.report(now, notify);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn refresh_display(&mut self, now: u64) -> bool {
+        if now.saturating_sub(self.display_checked_at) < DISPLAY_CHECK_EVERY {
+            return true;
+        }
+        self.display_checked_at = now;
+        if let Ok(displays) = mdcap_capture::displays()
+            && !displays
+                .iter()
+                .any(|display| display.id == self.display_id && display.rect == self.display)
+        {
+            return false;
+        }
+        // HDR/SDR and the SDR white reference can change with the same display geometry.
+        if let Ok((_, white)) = mdcap_capture::recording_display_mode(self.display)
+            && let Ok(white) = SdrWhite::from_scrgb(white as f32)
+        {
+            self.white = white;
+        }
+        true
     }
 
     fn submit(&mut self, emit: Emit, wait: Duration) -> Result<(), Reason> {
@@ -280,8 +329,9 @@ impl Pipeline {
         Ok(())
     }
 
-    fn file_events(&mut self, notify: &mut impl FnMut(WorkerEvent)) -> Result<(), Reason> {
+    fn file_events(&mut self, notify: &mut impl FnMut(WorkerEvent)) -> Result<bool, Reason> {
         let mut error = None;
+        let mut stop = false;
         for event in self.events.try_iter() {
             match event {
                 RecEvent::Flushed(ack) => {
@@ -293,14 +343,32 @@ impl Pipeline {
                     }
                     notify(WorkerEvent::Flushed(self.durable));
                 }
-                RecEvent::WriteFailed { error: detail, .. } => {
-                    error = Some(diagnostic("write recording", detail));
+                RecEvent::WriteFailed {
+                    error: detail,
+                    code,
+                    ..
+                } => {
+                    error = Some(Reason::Diagnostic {
+                        operation: "write recording".into(),
+                        detail,
+                        code,
+                    });
                 }
-                // R14c owns the low-disk and stalled-disk stop policy.
-                RecEvent::LowDisk { .. } | RecEvent::Stalled { .. } => {}
+                RecEvent::LowDisk { free } => {
+                    notify(WorkerEvent::DiskLow { free_bytes: free });
+                    stop = true;
+                }
+                RecEvent::Stalled { age } => {
+                    error.get_or_insert_with(|| {
+                        diagnostic(
+                            "write recording",
+                            format!("Recording disk stalled for {age:?}"),
+                        )
+                    });
+                }
             }
         }
-        error.map_or(Ok(()), Err)
+        error.map_or(Ok(stop), Err)
     }
 
     fn report(&mut self, elapsed: u64, notify: &mut impl FnMut(WorkerEvent)) {
@@ -332,12 +400,7 @@ impl Pipeline {
         let end = self.last_input_pts.map_or(elapsed as i64, |pts| {
             (elapsed as i64).max(to_100ns(pts + 1, VIDEO_TIMESCALE))
         });
-        let tail = self.mux.finish(Some(end));
-        queue(
-            &mut self.mux,
-            self.file.as_mut().expect("file open at stop"),
-            tail,
-        )?;
+        self.finish_mux(Some(end))?;
         self.report(elapsed, notify);
         eprintln!(
             "record: {} source frames, {} submitted, {} checkpoint key misses, pacing {:?}, drops {:?}, {} WGC coalesces, {} recovered credits over {:.3} s",
@@ -353,20 +416,45 @@ impl Pipeline {
         Ok(())
     }
 
-    pub(super) fn close(
-        &mut self,
-        notify: &mut impl FnMut(WorkerEvent),
-    ) -> Result<CloseReport, Reason> {
+    pub(super) fn quiesce(&mut self) -> Result<(), Reason> {
+        let active = self.gate.take().is_some();
+        let status = self.file.as_ref().expect("file open at quiesce").status();
+        if status.failed.is_some() || status.stalled {
+            return Ok(());
+        }
+        if active {
+            // A failed encoder can refuse drain. The mux can still close its buffered
+            // fragment using pictures delivered before the fault.
+            #[cfg(test)]
+            let encoder_available = !self.encoder_fault;
+            #[cfg(not(test))]
+            let encoder_available = true;
+            if encoder_available {
+                let _ = self.encoder.finish(ENCODER_DRAIN, &mut self.outputs);
+            }
+        }
+        let outputs = self.mux_outputs();
+        let tail = self.finish_mux(None);
+        outputs.and(tail)
+    }
+
+    fn finish_mux(&mut self, end: Option<i64>) -> Result<(), Reason> {
+        let tail = self.mux.finish(end);
+        queue(
+            &mut self.mux,
+            self.file.as_mut().expect("file open for mux tail"),
+            tail,
+        )
+    }
+
+    pub(super) fn close(&mut self, notify: &mut impl FnMut(WorkerEvent)) -> CloseReport {
         let report = self
             .file
             .take()
-            .ok_or_else(|| diagnostic("close", "The file worker is closed"))?
-            .drain();
-        self.file_events(notify)?;
-        if let Some(error) = &report.status.failed {
-            return Err(diagnostic("write recording", error));
-        }
-        Ok(report)
+            .expect("file open when closing pipeline")
+            .close(FILE_DRAIN_WAIT);
+        let _ = self.file_events(notify);
+        report
     }
 }
 

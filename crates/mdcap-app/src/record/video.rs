@@ -3,15 +3,20 @@
 use super::*;
 use mdcap_library::{
     CloseReport, RecordingDrops, RecordingStart, StartedRecording, SystemFreeSpace,
-    discard_empty_recording, ensure_free_space, finish_recording_with_drops, start_recording,
+    discard_empty_recording, discard_recording, ensure_free_space, finish_active_recording,
+    request_recording_discard, start_recording,
 };
 use mdcap_model::{
     geom::Rect,
     recording::{DesiredState, Options, Reason, Sound, Target},
 };
 
+#[path = "fail.rs"]
+mod fail;
 #[path = "pipeline.rs"]
 mod pipeline;
+#[cfg(test)]
+pub(super) use fail::InjectedFault;
 use pipeline::Pipeline;
 
 pub(super) struct Worker {
@@ -21,6 +26,23 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn spawn(root: &Path, updates: mpsc::SyncSender<Input>) -> io::Result<Self> {
+        Self::spawn_with(root, updates, fail::Hooks::default())
+    }
+
+    #[cfg(test)]
+    pub(super) fn spawn_fault(
+        root: &Path,
+        updates: mpsc::SyncSender<Input>,
+        fault: InjectedFault,
+    ) -> io::Result<Self> {
+        Self::spawn_with(root, updates, fail::Hooks::inject(fault))
+    }
+
+    fn spawn_with(
+        root: &Path,
+        updates: mpsc::SyncSender<Input>,
+        hooks: fail::Hooks,
+    ) -> io::Result<Self> {
         let (send, effects) = mpsc::channel();
         let root = root.to_owned();
         let thread = thread::Builder::new()
@@ -35,6 +57,9 @@ impl Worker {
                     closed: None,
                     drops: RecordingDrops::default(),
                     running: None,
+                    published: false,
+                    discarding: false,
+                    hooks,
                 }
                 .run(effects, updates);
             })?;
@@ -83,9 +108,7 @@ impl Effects for Worker {
             | Command::SetDesired {
                 desired: DesiredState::Paused,
                 ..
-            }
-            | Command::RequestDiscard { .. }
-            | Command::AnswerDiscard { .. } => Err(ControlError::Unsupported),
+            } => Err(ControlError::Unsupported),
             Command::Accept { options, .. } if options.sound != Sound::Off => {
                 Err(ControlError::InvalidOptions)
             }
@@ -106,6 +129,9 @@ struct Session {
     closed: Option<CloseReport>,
     drops: RecordingDrops,
     running: Option<Selection>,
+    published: bool,
+    discarding: bool,
+    hooks: fail::Hooks,
 }
 
 impl Session {
@@ -142,11 +168,22 @@ impl Session {
                 send(&updates, selection, event, true);
             } else if let (Some(selection), Some(video)) = (self.running, &mut self.pipeline) {
                 let mut notify = |event| send(&updates, selection, Some(event), false);
-                if let Err(reason) = guard(|| video.step(&mut notify)) {
-                    self.running = None;
-                    notify(WorkerEvent::Failed(reason));
+                match guard(|| video.step(&mut notify)) {
+                    Ok(true) => {}
+                    Ok(false) => self.running = None,
+                    Err(reason) => {
+                        self.running = None;
+                        notify(WorkerEvent::Failed(reason));
+                    }
                 }
             }
+        }
+        if self.published
+            && !self.discarding
+            && let Some(recording) = self.recording.take()
+            && let Err(error) = recording.retire_published(&self.root)
+        {
+            eprintln!("record: {error}");
         }
     }
 
@@ -187,7 +224,7 @@ impl Session {
                     .recording
                     .as_ref()
                     .ok_or_else(|| diagnostic("prepare media", "The reservation is missing"))?;
-                self.pipeline = Some(Pipeline::prepare(target, options, recording)?);
+                self.pipeline = Some(Pipeline::prepare(target, options, recording, &self.hooks)?);
                 // The picker completes its countdown before sending Accept.
                 Some(StartReady)
             }
@@ -204,9 +241,9 @@ impl Session {
                 if let Some(pipeline) = &mut self.pipeline {
                     pipeline.stop(notify)?;
                 }
-                if let Some(mut pipeline) = self.pipeline.take() {
-                    self.closed = Some(pipeline.close(notify)?);
-                    self.drops = pipeline.drops();
+                self.close_pipeline(notify);
+                if let Some(reason) = self.closed.as_ref().and_then(fail::file_failure) {
+                    return Err(reason);
                 }
                 Some(
                     if self
@@ -221,54 +258,89 @@ impl Session {
                 )
             }
             Effect::Finalize => {
-                let close = self
-                    .closed
-                    .as_ref()
-                    .filter(|report| report.status.durable_end > 0)
-                    .ok_or_else(|| diagnostic("finish", "The recording has no video samples"))?;
-                let recording = self
-                    .recording
-                    .take()
-                    .ok_or_else(|| diagnostic("finish", "The reservation is missing"))?;
-                let finished = finish_recording_with_drops(
-                    &self.root,
-                    recording,
-                    close,
-                    &SystemFreeSpace,
-                    self.drops,
-                )
-                .map_err(|e| io_diagnostic("finish", e))?;
-                if let Some(finished) = finished {
-                    eprintln!(
-                        "record: published {} bytes ({} ms)",
-                        finished.bytes, finished.duration_ms
-                    );
-                    Some(Published)
-                } else {
-                    Some(Discarded)
-                }
+                self.publish()?;
+                Some(Published)
             }
-            Effect::DiscardEmpty => {
+            Effect::Discard | Effect::DiscardEmpty => {
+                self.running = None;
+                self.discarding = true;
+                if effect == Effect::Discard
+                    && let Some(recording) = &self.recording
+                {
+                    request_recording_discard(&self.root, recording)
+                        .map_err(|e| io_diagnostic("request discard", e))?;
+                }
+                self.close_pipeline(notify);
                 if let Some(recording) = self.recording.take() {
-                    discard_empty_recording(&self.root, recording)
-                        .map_err(|e| io_diagnostic("discard empty recording", e))?;
+                    let discard = if effect == Effect::Discard {
+                        discard_recording
+                    } else {
+                        discard_empty_recording
+                    };
+                    discard(&self.root, recording)
+                        .map_err(|e| io_diagnostic("discard recording", e))?;
                 }
                 Some(Discarded)
             }
             Effect::Quiesce => {
                 self.running = None;
-                if let Some(mut pipeline) = self.pipeline.take() {
-                    pipeline.close(notify)?;
+                // A failed discard keeps its intent for recovery. It must never salvage media.
+                if self.discarding {
+                    self.close_pipeline(notify);
+                    return Ok(None);
                 }
+                if let Some(pipeline) = &mut self.pipeline
+                    && let Err(reason) = pipeline.quiesce()
+                {
+                    eprintln!("record: mux tail during quiesce: {reason:?}");
+                }
+                self.close_pipeline(notify);
+                if self
+                    .closed
+                    .as_ref()
+                    .is_some_and(|close| close.finished && close.status.durable_end > 0)
+                    && let Err(reason) = self.publish()
+                {
+                    eprintln!("record: prefix left for recovery: {reason:?}");
+                }
+                // Keep Failed and its notice visible to clients even when the prefix publishes.
                 None
             }
-            Effect::ResumeAdmission | Effect::CloseAdmission | Effect::Discard | Effect::Exit => {
+            Effect::ResumeAdmission | Effect::CloseAdmission | Effect::Exit => {
                 return Err(diagnostic(
                     "recording control",
                     "This effect is unavailable",
                 ));
             }
         })
+    }
+
+    fn close_pipeline(&mut self, notify: &mut impl FnMut(WorkerEvent)) {
+        if let Some(mut pipeline) = self.pipeline.take() {
+            self.closed = Some(pipeline.close(notify));
+            self.drops = pipeline.drops();
+        }
+    }
+
+    fn publish(&mut self) -> Result<(), Reason> {
+        let close = self
+            .closed
+            .take()
+            .filter(|report| report.status.durable_end > 0)
+            .ok_or_else(|| diagnostic("finish", "The recording has no video samples"))?;
+        let recording = self
+            .recording
+            .as_ref()
+            .ok_or_else(|| diagnostic("finish", "The reservation is missing"))?;
+        let finished =
+            finish_active_recording(&self.root, recording, &close, &SystemFreeSpace, self.drops)
+                .map_err(|e| io_diagnostic("finish", e))?;
+        self.published = true;
+        eprintln!(
+            "record: published {} bytes ({} ms)",
+            finished.bytes, finished.duration_ms
+        );
+        Ok(())
     }
 }
 
@@ -309,6 +381,7 @@ fn io_diagnostic(operation: &str, error: io::Error) -> Reason {
 struct PreparedTarget {
     request: Target,
     display: Rect,
+    display_id: u64,
     source: mdcap_media::Target,
     bounds: Rect,
 }
@@ -348,6 +421,7 @@ impl PreparedTarget {
         Ok(Self {
             request,
             display,
+            display_id: id,
             source,
             bounds,
         })

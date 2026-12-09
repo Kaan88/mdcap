@@ -164,6 +164,7 @@ pub enum RecEvent {
     /// A write failed. Nothing more is written. `durable_end` is the last acked end time.
     WriteFailed {
         error: String,
+        code: Option<i32>,
         durable_end: i64,
     },
 }
@@ -187,10 +188,12 @@ pub struct RecFileStatus {
     pub low_disk: bool,
     pub stalled: bool,
     pub failed: Option<String>,
+    pub failure_code: Option<i32>,
 }
 
 /// The write side of a [`FragmentFile`]; tests replace it with a slow or full disk.
-trait BatchSink: Send {
+pub trait BatchSink: Send {
+    /// Success acknowledges that the complete append and its timing boundary are durable.
     fn write(&mut self, batch: FragmentBatch) -> io::Result<WriteReport>;
 }
 
@@ -261,14 +264,32 @@ impl RecFileWorker {
         limits: QueueLimits,
         space: Arc<dyn FreeSpace>,
     ) -> io::Result<(Self, Receiver<RecEvent>)> {
-        Self::start_part(
-            &recording.part_path(),
-            limits,
-            space,
-            Some(recording.worker_lease()),
-        )
+        Self::start_with_sink(recording, limits, space, |path| {
+            Ok(Box::new(FragmentFile::create(path)?))
+        })
     }
 
+    /// Starts the file worker with a caller-supplied batch sink. The worker still holds the
+    /// real recording lease and applies the same queue, flush and free-space policy.
+    pub fn start_with_sink(
+        recording: &crate::StartedRecording,
+        limits: QueueLimits,
+        space: Arc<dyn FreeSpace>,
+        open: impl FnOnce(&Path) -> io::Result<Box<dyn BatchSink>>,
+    ) -> io::Result<(Self, Receiver<RecEvent>)> {
+        let part = recording.part_path();
+        let sink = open(&part)?;
+        Ok(Self::start_with(
+            sink,
+            recording.directory.clone(),
+            limits,
+            space,
+            FREE_CHECK_EVERY,
+            Some(recording.worker_lease()),
+        ))
+    }
+
+    #[cfg(test)]
     fn start_part(
         part: &Path,
         limits: QueueLimits,
@@ -360,7 +381,10 @@ impl RecFileWorker {
         {
             let mut s = lock(&self.shared);
             if let Some(e) = &s.status.failed {
-                return Err(io::Error::other(e.clone()));
+                return Err(s
+                    .status
+                    .failure_code
+                    .map_or_else(|| io::Error::other(e.clone()), io::Error::from_raw_os_error));
             }
             s.pending.push_back(Instant::now());
             s.status.pending_bytes += bytes;
@@ -493,7 +517,11 @@ fn run(
             s.status.pending_batches = 0;
             s.status.durable_end
         };
-        let _ = events.send(RecEvent::WriteFailed { error, durable_end });
+        let _ = events.send(RecEvent::WriteFailed {
+            error,
+            code: None,
+            durable_end,
+        });
     }
 }
 
@@ -569,14 +597,17 @@ fn work(
             }
             Err(e) => {
                 dead = true;
+                let code = e.raw_os_error();
                 let durable_end = {
                     let mut s = lock(shared);
                     settle(&mut s);
                     s.status.failed = Some(e.to_string());
+                    s.status.failure_code = code;
                     s.status.durable_end
                 };
                 let _ = events.send(RecEvent::WriteFailed {
                     error: e.to_string(),
+                    code,
                     durable_end,
                 });
             }

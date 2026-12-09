@@ -453,7 +453,9 @@ fn full_disk_stops_writing_and_reports_last_saved_end() {
         flushed(&rx);
     }
     match rx.recv_timeout(LONG).unwrap() {
-        RecEvent::WriteFailed { durable_end, error } => {
+        RecEvent::WriteFailed {
+            durable_end, error, ..
+        } => {
             assert_eq!(durable_end, want_end);
             assert!(error.contains("disk full"));
         }
