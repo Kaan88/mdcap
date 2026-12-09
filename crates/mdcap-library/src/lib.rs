@@ -2181,9 +2181,8 @@ use disk::{create_temp, reveal, same_volume, sync_dir};
 #[cfg(windows)]
 pub use paths::{default_folder, local_fields};
 
-/// Finds a journaled recording's published clip. The directory name is local-time based,
-/// so the journal ID is matched within the library's date tree rather than derived from UTC.
-pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>> {
+/// Looks up a live capture and its kind in the journal. Deleted IDs are absent.
+pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::Capture>> {
     let bytes = match fs::read(root.join("journal.txt")) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -2195,10 +2194,12 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
             "The capture journal belongs to a newer mdcap",
         ));
     }
-    if !replay
-        .get(id)
-        .is_some_and(|c| c.kind == CaptureKind::Recording)
-    {
+    Ok(replay.get(id).cloned())
+}
+
+/// Finds a recording's published clip, matching its ID in the local-date tree.
+pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>> {
+    if !capture_by_id(root, id)?.is_some_and(|capture| capture.kind == CaptureKind::Recording) {
         return Ok(None);
     }
     fn find(

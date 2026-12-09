@@ -17,8 +17,9 @@ the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, las
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
 and the picture rebuild described below. **Not built yet:** every annotation tool, size
 presets, freeform, scrolling, "window alone", the pointer layer, Save as, pin, text
-recognition, Record, the main window and editor (the thumbnail's click starts a stub), and pins;
-their keys and menu items say "not built yet". The pure crates are listed under
+recognition, Record, the main window and screenshot editor (the thumbnail click remains a stub).
+The recording editor has a shell but no playback or trim yet. Unbuilt keys and menu items say
+"not built yet". The pure crates are listed under
 [Crates](#crates). Statements about how Windows behaves that the
 spikes measured on the owner's PC say so and give the number; the others are still from
 documentation and experience. The spikes' results and what is left of them are under

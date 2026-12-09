@@ -40,16 +40,11 @@ fn main() {
         }
         #[cfg(windows)]
         Some(mdcap_proto::args::UI) => ui::run(args.collect()),
-        Some(role @ mdcap_proto::args::PIN) => {
+        Some(mdcap_proto::args::PIN) => {
             eprintln!("not built yet");
-            let verb = if role == mdcap_proto::args::UI {
-                "--open"
-            } else {
-                "--add"
-            };
             match (args.next(), args.next(), args.next()) {
                 (Some(flag), Some(id), None)
-                    if flag == verb
+                    if flag == "--add"
                         && id
                             .to_str()
                             .and_then(mdcap_model::ids::CaptureId::parse)
