@@ -112,7 +112,7 @@ impl TestClient {
     fn request(&mut self, command: Command) -> Request {
         self.sequence += 1;
         Request {
-            session: if command == Command::Snapshot {
+            session: if matches!(command, Command::Snapshot | Command::Watch) {
                 None
             } else {
                 self.session
@@ -411,6 +411,157 @@ fn picker_disconnect_cancels_while_the_tray_is_attached() {
 }
 
 #[test]
+fn terminal_recorder_exits_with_only_passive_watchers() {
+    let mut host = host(&scratch());
+    host.connected(1);
+    host.connected(2);
+    let mut picker = TestClient::new(1);
+    let mut watcher = TestClient::new(2);
+    arm(&mut host, &mut picker);
+    let (result, _, _) = send(&mut host, &mut watcher, Command::Watch);
+    assert_eq!(result, Ok(()));
+    let (_, _, out) = send(&mut host, &mut picker, Command::Cancel { attempt: ATTEMPT });
+    assert!(out.iter().any(
+        |item| matches!(item, Out::Others(1, line) if pushed_phase(line) == Phase::Cancelled)
+    ));
+    let now = Instant::now();
+    assert!(!host.should_exit(now));
+    host.disconnected(1, now);
+    assert!(host.should_exit(now));
+}
+
+#[test]
+fn watcher_stop_remains_passive_until_terminal_workers_settle() {
+    let mut host = host(&scratch());
+    host.connected(1);
+    let mut picker = TestClient::new(1);
+    arm(&mut host, &mut picker);
+    accept(&mut host, &mut picker);
+    host.disconnected(1, Instant::now());
+    host.connected(2);
+    let mut watcher = TestClient::new(2);
+    assert_eq!(send(&mut host, &mut watcher, Command::Watch).0, Ok(()));
+    let (result, _, _) = send(
+        &mut host,
+        &mut watcher,
+        Command::SetDesired {
+            selection: SELECTION,
+            desired: DesiredState::Stopped,
+        },
+    );
+    assert_eq!(result, Ok(()));
+    assert!(host.watchers.contains(&2));
+    assert!(matches!(
+        host.recorder().status().phase,
+        Phase::Finished | Phase::Failed
+    ));
+    assert!(host.should_exit(Instant::now()));
+}
+
+#[test]
+fn passive_watcher_waits_for_pending_terminal_worker() {
+    struct DeferredQuiesce(FakeWorker);
+    impl Effects for DeferredQuiesce {
+        fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch {
+            if effect == Effect::Quiesce {
+                Dispatch::Pending
+            } else {
+                self.0.dispatch(selection, effect)
+            }
+        }
+    }
+    let worker = DeferredQuiesce(FakeWorker {
+        root: scratch(),
+        lease: None,
+    });
+    let mut host = Host::new(SessionToken(1), worker, Instant::now());
+    host.connected(1);
+    let mut picker = TestClient::new(1);
+    assert_eq!(send(&mut host, &mut picker, Command::Snapshot).0, Ok(()));
+    assert_eq!(
+        send(
+            &mut host,
+            &mut picker,
+            Command::Arm {
+                attempt: ATTEMPT,
+                monitor: 1
+            }
+        )
+        .0,
+        Ok(())
+    );
+    assert_eq!(
+        send(
+            &mut host,
+            &mut picker,
+            Command::Accept {
+                selection: SELECTION,
+                options: Options::default()
+            }
+        )
+        .0,
+        Ok(())
+    );
+    host.disconnected(1, Instant::now());
+    host.connected(2);
+    let mut watcher = TestClient::new(2);
+    assert_eq!(send(&mut host, &mut watcher, Command::Watch).0, Ok(()));
+    assert_eq!(
+        send(
+            &mut host,
+            &mut watcher,
+            Command::SetDesired {
+                selection: SELECTION,
+                desired: DesiredState::Stopped
+            }
+        )
+        .0,
+        Ok(())
+    );
+    assert_eq!(host.recorder().status().phase, Phase::Failed);
+    assert!(host.watchers.contains(&2));
+    assert_eq!(host.pending, 1);
+    assert!(!host.should_exit(Instant::now()));
+    host.worker_update(WorkerUpdate {
+        selection: SELECTION,
+        event: None,
+        settled: true,
+    });
+    assert_eq!(host.pending, 0);
+    assert!(host.should_exit(Instant::now()));
+}
+
+#[test]
+fn watcher_cancel_is_passive_but_arm_makes_it_active() {
+    let mut host = host(&scratch());
+    host.connected(1);
+    host.connected(2);
+    let mut picker = TestClient::new(1);
+    let mut watcher = TestClient::new(2);
+    arm(&mut host, &mut picker);
+    assert_eq!(send(&mut host, &mut watcher, Command::Watch).0, Ok(()));
+    assert_eq!(
+        send(
+            &mut host,
+            &mut watcher,
+            Command::Cancel { attempt: ATTEMPT }
+        )
+        .0,
+        Ok(())
+    );
+    assert!(host.watchers.contains(&2));
+    host.disconnected(1, Instant::now());
+    assert!(host.should_exit(Instant::now()));
+
+    let mut host = self::host(&scratch());
+    host.connected(3);
+    let mut client = TestClient::new(3);
+    assert_eq!(send(&mut host, &mut client, Command::Watch).0, Ok(()));
+    arm(&mut host, &mut client);
+    assert!(!host.watchers.contains(&3));
+}
+
+#[test]
 fn tick_cancels_if_the_picker_process_exits_with_the_connection_still_open() {
     let mut host = host(&scratch());
     host.connected(1);
@@ -496,6 +647,31 @@ fn an_idle_recorder_exits_only_after_the_idle_time() {
     );
     assert!(!host.should_exit(start + IDLE_EXIT / 2));
     assert!(host.should_exit(start + IDLE_EXIT));
+}
+
+#[test]
+fn passive_watcher_does_not_keep_an_idle_recorder_alive() {
+    let start = Instant::now();
+    let mut host = Host::new(
+        SessionToken(1),
+        FakeWorker {
+            root: scratch(),
+            lease: None,
+        },
+        start,
+    );
+    host.connected(1);
+    let mut watcher = TestClient::new(1);
+    let line = watcher.line(Command::Watch);
+    let out = host.frame(1, line.as_bytes(), start, || None);
+    assert!(matches!(&out[..], [Out::To { .. }]));
+    assert!(!host.should_exit(start + IDLE_EXIT / 2));
+    assert!(host.should_exit(start + IDLE_EXIT));
+    host.connected(2);
+    assert!(!host.should_exit(start + IDLE_EXIT * 2));
+    host.disconnected(2, start + IDLE_EXIT * 2);
+    assert!(!host.should_exit(start + IDLE_EXIT * 2));
+    assert!(host.should_exit(start + IDLE_EXIT * 3));
 }
 
 #[test]
@@ -803,6 +979,68 @@ fn pipe_exchange(
     }
 }
 
+#[test]
+fn recorder_keeps_serving_when_start_signal_creation_fails() {
+    let root = scratch();
+    let instance = format!(
+        "signal-conflict-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let event_name = mdcap_capture::recorder_signal_name(Some(&instance)).unwrap();
+    // A same-name mutex makes Windows reject creation of an event with this name.
+    let _conflict = mdcap_capture::claim_recorder(&event_name).unwrap().unwrap();
+    let pipe = mdcap_capture::recorder_names(Some(&instance)).unwrap().1;
+    let server = {
+        let root = root.clone();
+        let instance = instance.clone();
+        thread::spawn(move || {
+            serve_with(&root, Some(&instance), |root, _| {
+                Ok(FakeWorker {
+                    root: root.to_owned(),
+                    lease: None,
+                })
+            })
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let conn = loop {
+        if let Ok(conn) = mdcap_capture::connect_recorder(&pipe, 0) {
+            break conn;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recorder failed to serve without start signal"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut client = TestClient::new(1);
+    conn.write_all_timeout(client.line(Command::Snapshot).as_bytes(), 200)
+        .unwrap();
+    let mut buf = [0u8; 8192];
+    let n = conn.read_timeout(&mut buf, 1000).unwrap();
+    let FromRecorder::Reply(reply) =
+        FromRecorder::decode(std::str::from_utf8(&buf[..n]).unwrap()).unwrap()
+    else {
+        panic!("snapshot reply");
+    };
+    client.session = Some(reply.status.session);
+    conn.write_all_timeout(
+        client
+            .line(Command::Arm {
+                attempt: ATTEMPT,
+                monitor: 1,
+            })
+            .as_bytes(),
+        200,
+    )
+    .unwrap();
+    // Closing the picker cancels the armed attempt; no artifact is created.
+    drop(conn);
+    assert_eq!(server.join().unwrap(), exit::OK);
+    assert!(files(&root).is_empty());
+}
+
 /// The real process edge: singleton, pipe security, connect/close spam, picker loss with a tray
 /// attached, and exit when done. A client of another user (refused at accept, and by
 /// the pipe's DACL before that) cannot be made from a test without a second account.
@@ -815,6 +1053,10 @@ fn pipe_end_to_end() {
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     let (mutex, pipe) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+    let startup = mdcap_capture::Signal::named(
+        &mdcap_capture::recorder_signal_name(Some(&instance)).unwrap(),
+    )
+    .unwrap();
     let server = {
         let root = root.clone();
         let instance = instance.clone();
@@ -836,6 +1078,7 @@ fn pipe_end_to_end() {
     let mut reader = BufReader::new(PipeReader(first.clone()));
     let mut picker = TestClient::new(1);
     pipe_exchange(&first, &mut reader, &mut picker, Command::Snapshot);
+    assert!(startup.take(), "recorder startup must signal discovery");
 
     // Connect/close spam does not stop the accept loop.
     for _ in 0..50 {
@@ -856,7 +1099,7 @@ fn pipe_end_to_end() {
     let second = connect();
     let mut watched = BufReader::new(PipeReader(second.clone()));
     let mut tray = TestClient::new(2);
-    let reply = pipe_exchange(&second, &mut watched, &mut tray, Command::Snapshot);
+    let reply = pipe_exchange(&second, &mut watched, &mut tray, Command::Watch);
     assert_eq!(reply.status.selection, Some(SELECTION));
     assert_eq!(reply.status.phase, Phase::Armed);
 
@@ -875,9 +1118,8 @@ fn pipe_end_to_end() {
         panic!("expected the cancellation from picker disconnect");
     };
     assert_eq!(cancelled.phase, Phase::Cancelled);
-    drop(second);
-
     assert_eq!(server.join().unwrap(), exit::OK);
+    drop(second);
     assert!(files(&root).is_empty());
     // The name is free again.
     assert!(mdcap_capture::claim_recorder(&mutex).unwrap().is_some());

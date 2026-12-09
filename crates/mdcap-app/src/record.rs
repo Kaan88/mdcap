@@ -10,11 +10,11 @@
 //!
 //! Lifetime contract for spawners (the tray):
 //!
-//! - With no client, an Idle recorder exits after [`IDLE_EXIT`]. An Arming/Armed attempt is
-//!   cancelled if its picker disconnects, exits, or reaches [`ABANDON`].
-//! - In a terminal phase (finished, cancelled, discarded, failed), the recorder exits after
-//!   outstanding work settles and the last client disconnects. A client that wants the result
-//!   reads it from the reply or status push before it disconnects.
+//! - With no active client, an Idle recorder exits after [`IDLE_EXIT`]; passive watchers do not
+//!   keep it alive. An Arming/Armed attempt is cancelled if its picker disconnects, exits,
+//!   or reaches [`ABANDON`].
+//! - In a terminal phase the recorder exits after outstanding work settles and no active client
+//!   remains. The bounded exit flush delivers final status to passive watchers.
 //! - A spawner that finds the singleton taken connects and asks for a snapshot. If the pipe
 //!   is missing or refuses while the mutex is held, the old recorder is on its way out: retry
 //!   for about two seconds, then start a new recorder.
@@ -40,14 +40,15 @@ use mdcap_model::recording::{
 use mdcap_proto::{
     exit,
     recording::{
-        AttemptId, FromRecorder, MAX_FRAME_BYTES, Phase, SessionToken, handle_request_with,
+        AttemptId, FromRecorder, MAX_FRAME_BYTES, Phase, SessionToken, decode_request,
+        handle_request_with,
     },
 };
 
 #[path = "record/video.rs"]
 mod video;
 
-/// How long a recorder with no client and nothing armed waits before it exits.
+/// How long an idle recorder with no active client waits before it exits.
 pub const IDLE_EXIT: Duration = Duration::from_secs(60);
 /// Maximum picker silence while armed. The picker sends periodic snapshots while choosing.
 pub const ABANDON: Duration = Duration::from_secs(30);
@@ -112,8 +113,9 @@ pub(crate) struct Host<W: Effects> {
     worker: W,
     pending: usize,
     clients: BTreeSet<ClientId>,
+    watchers: BTreeSet<ClientId>,
     picker: Option<Picker>,
-    /// Since when no client has been connected.
+    /// Since when no active (non-watcher) client has been connected.
     alone_since: Option<Instant>,
     exit: bool,
     pushed: u64,
@@ -128,6 +130,7 @@ impl<W: Effects> Host<W> {
             worker,
             pending: 0,
             clients: BTreeSet::new(),
+            watchers: BTreeSet::new(),
             picker: None,
             alone_since: Some(now),
             exit: false,
@@ -142,11 +145,14 @@ impl<W: Effects> Host<W> {
 
     pub fn connected(&mut self, client: ClientId) {
         self.clients.insert(client);
-        self.alone_since = None;
     }
 
     pub fn disconnected(&mut self, client: ClientId, now: Instant) -> Vec<Out> {
-        if self.clients.remove(&client) && self.clients.is_empty() {
+        let was_watcher = self.watchers.remove(&client);
+        if self.clients.remove(&client)
+            && self.clients.len() == self.watchers.len()
+            && (!was_watcher || self.alone_since.is_none())
+        {
             self.alone_since = Some(now);
         }
         if self
@@ -171,10 +177,29 @@ impl<W: Effects> Host<W> {
             return Vec::new();
         }
         let was_idle = self.recorder.status().phase == Phase::Idle;
+        let request = std::str::from_utf8(frame)
+            .ok()
+            .and_then(|line| decode_request(line).ok());
         let (response, effect) =
             handle_request_with(&mut self.recorder, frame, |command, status| {
                 self.worker.validate(command, status)
             });
+        if let Some(request) = request
+            && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
+        {
+            if request.command == Command::Watch {
+                self.watchers.insert(client);
+                if self.clients.len() == self.watchers.len() && self.alone_since.is_none() {
+                    self.alone_since = Some(now);
+                }
+            } else if matches!(
+                request.command,
+                Command::Arm { .. } | Command::Retarget { .. } | Command::Accept { .. }
+            ) && self.watchers.remove(&client)
+            {
+                self.alone_since = None;
+            }
+        }
         if let Some(picker) = &mut self.picker
             && picker.client == client
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
@@ -283,17 +308,19 @@ impl<W: Effects> Host<W> {
         out
     }
 
-    /// Whether the process should end: told to, done with nobody left to read the result, or
-    /// idle and alone for [`IDLE_EXIT`].
+    /// Exit only once workers settle and no active clients remain; flush passive watchers.
     pub fn should_exit(&self, now: Instant) -> bool {
         let phase = self.recorder.status().phase;
         self.pending == 0
             && (self.exit
-                || (self.clients.is_empty()
-                    && (matches!(
+                || (self.clients.len() == self.watchers.len()
+                    && matches!(
                         phase,
                         Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
-                    ) || (phase == Phase::Idle && self.alone_for(now) >= Some(IDLE_EXIT)))))
+                    ))
+                || (phase == Phase::Idle
+                    && self.clients.len() == self.watchers.len()
+                    && self.alone_for(now) >= Some(IDLE_EXIT)))
     }
 }
 
@@ -584,6 +611,18 @@ fn serve_with<W: Effects>(
         Err(error) => {
             eprintln!("record: cannot serve {pipe}: {error}");
             return exit::FAILED;
+        }
+    };
+    let _recorder_up = match mdcap_capture::recorder_signal_name(instance)
+        .and_then(|name| mdcap_capture::Signal::named(&name))
+        .and_then(|event| {
+            event.set()?;
+            Ok(event)
+        }) {
+        Ok(event) => Some(event),
+        Err(error) => {
+            eprintln!("record: cannot signal startup: {error}");
+            None
         }
     };
     let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);

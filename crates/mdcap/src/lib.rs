@@ -25,3 +25,5 @@ pub mod takeover;
 
 #[cfg(windows)]
 pub mod sys;
+
+pub mod recording;

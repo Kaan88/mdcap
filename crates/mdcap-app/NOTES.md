@@ -341,7 +341,7 @@ Ten standalone Tab scripts each saved a live sample and exited normally. Tab to 
   or when the discarded picture was due. The encoder has a five-millisecond input-credit wait
   before a live frame is dropped.
   A refused borderless request leaves the capture running and emits a warning.
-- Until the tray is wired in R19a, `mdcap-app record` requires an explicit `--library` path.
+- While tray recording start remains disabled, `mdcap-app record` requires an explicit `--library` path.
 
 ### Recorder R14c
 
@@ -368,8 +368,7 @@ Ten standalone Tab scripts each saved a live sample and exited normally. Tab to 
 ### Other open R14a review items
 
 - Exercise the control-loop exit flush with a connected writer and a pending final reply.
-  The existing terminal exit path waits for all connections to go away, so it bypasses that
-  flush for those clients.
+  Passive watchers now stay connected through the terminal flush.
 - Verify pipe connection and SID checks across normal and elevated tokens for the same user.
 - Deliver the protocol error for an over-long frame before closing its connection.
 - Map `WaitNamedPipeW` failures using the actual Windows error, including a disappearing pipe.
