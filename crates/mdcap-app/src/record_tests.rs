@@ -362,6 +362,26 @@ fn picker_disconnect_cancels_while_the_tray_is_attached() {
 }
 
 #[test]
+fn terminal_recorder_exits_with_only_passive_watchers() {
+    let mut host = host(&scratch());
+    host.connected(1);
+    host.connected(2);
+    let mut picker = TestClient::new(1);
+    let mut watcher = TestClient::new(2);
+    arm(&mut host, &mut picker);
+    let (result, _, _) = send(&mut host, &mut watcher, Command::Watch);
+    assert_eq!(result, Ok(()));
+    let (_, _, out) = send(&mut host, &mut picker, Command::Cancel { attempt: ATTEMPT });
+    assert!(out.iter().any(
+        |item| matches!(item, Out::Others(1, line) if pushed_phase(line) == Phase::Cancelled)
+    ));
+    let now = Instant::now();
+    assert!(!host.should_exit(now));
+    host.disconnected(1, now);
+    assert!(host.should_exit(now));
+}
+
+#[test]
 fn tick_cancels_if_the_picker_process_exits_with_the_connection_still_open() {
     let mut host = host(&scratch());
     host.connected(1);
@@ -669,6 +689,10 @@ fn pipe_end_to_end() {
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     let (mutex, pipe) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+    let startup = mdcap_capture::Signal::named(
+        &mdcap_capture::recorder_signal_name(Some(&instance)).unwrap(),
+    )
+    .unwrap();
     let server = {
         let root = root.clone();
         let instance = instance.clone();
@@ -708,6 +732,7 @@ fn pipe_end_to_end() {
     let mut reader = BufReader::new(Reader(first.clone()));
     let mut picker = TestClient::new(1);
     exchange(&first, &mut reader, &mut picker, Command::Snapshot);
+    assert!(startup.take(), "recorder startup must signal discovery");
 
     // Connect/close spam does not stop the accept loop.
     for _ in 0..50 {
@@ -728,7 +753,7 @@ fn pipe_end_to_end() {
     let second = connect();
     let mut watched = BufReader::new(Reader(second.clone()));
     let mut tray = TestClient::new(2);
-    let reply = exchange(&second, &mut watched, &mut tray, Command::Snapshot);
+    let reply = exchange(&second, &mut watched, &mut tray, Command::Watch);
     assert_eq!(reply.status.selection, Some(SELECTION));
     assert_eq!(reply.status.phase, Phase::Armed);
 
@@ -747,9 +772,8 @@ fn pipe_end_to_end() {
         panic!("expected the cancellation from picker disconnect");
     };
     assert_eq!(cancelled.phase, Phase::Cancelled);
-    drop(second);
-
     assert_eq!(server.join().unwrap(), exit::OK);
+    drop(second);
     assert!(files(&root).is_empty());
     // The name is free again.
     assert!(mdcap_capture::claim_recorder(&mutex).unwrap().is_some());

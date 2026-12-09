@@ -14,6 +14,8 @@
 //!
 //! Pipe handles are overlapped so one thread can wait in a read while another writes.
 
+#![cfg(windows)]
+
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -150,6 +152,76 @@ pub fn recorder_names(instance: Option<&str>) -> io::Result<(String, String)> {
     ))
 }
 
+/// Per-user, per-session recorder start event, including the optional isolated instance.
+pub fn recorder_signal_name(instance: Option<&str>) -> io::Result<String> {
+    let (mutex, _) = recorder_names(instance)?;
+    Ok(format!(
+        "{}-{}",
+        mutex.replacen("mdcap-recorder-", "mdcap-recorder-up-", 1),
+        current_session_id()?
+    ))
+}
+
+/// Auto-reset event shared across threads or processes.
+#[derive(Clone)]
+pub struct Signal(Arc<Handle>);
+
+impl Signal {
+    /// Create a private command event.
+    pub fn new() -> io::Result<Self> {
+        // SAFETY: creates a fresh auto-reset event owned by the returned wrapper.
+        Ok(Self(Arc::new(Handle(
+            unsafe { CreateEventW(None, false, false, None) }.map_err(os_error)?,
+        ))))
+    }
+    /// Create/open a user-only named event using the same DACL and label as the control pipe.
+    pub fn named(name: &str) -> io::Result<Self> {
+        let user = current_user_sid()?;
+        let sddl = wide(&format!("D:P(A;;GA;;;{user})(A;;GA;;;SY)S:(ML;;NW;;;ME)"));
+        let mut raw = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: valid SDDL, descriptor released by wrapper.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut raw,
+                None,
+            )
+        }
+        .map_err(os_error)?;
+        let descriptor = Descriptor(raw);
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0.0,
+            bInheritHandle: false.into(),
+        };
+        let name = wide(name);
+        // SAFETY: attributes and name remain live during creation.
+        let event = unsafe { CreateEventW(Some(&attrs), false, false, PCWSTR(name.as_ptr())) }
+            .map_err(os_error)?;
+        Ok(Self(Arc::new(Handle(event))))
+    }
+    pub fn set(&self) -> io::Result<()> {
+        // SAFETY: event handle remains open through the call.
+        unsafe { SetEvent(self.0.0) }.map_err(os_error)
+    }
+    pub fn take(&self) -> bool {
+        // SAFETY: zero-time wait on an open auto-reset event.
+        unsafe { WaitForSingleObject(self.0.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+/// Sleep until the first or second signal arrives; no polling or timeout.
+pub fn wait_signals(first: &Signal, second: &Signal) -> io::Result<usize> {
+    let handles = [first.0.0, second.0.0];
+    // SAFETY: both event handles remain open for the whole wait.
+    let result = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+    match result.0.checked_sub(WAIT_OBJECT_0.0) {
+        Some(index @ 0..=1) => Ok(index as usize),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// The held singleton. Dropping it (or exiting) frees the name.
 pub struct RecorderSingleton(#[allow(dead_code)] Handle);
 
@@ -236,6 +308,7 @@ impl PipeConn {
         read: Option<&mut [u8]>,
         write: Option<&[u8]>,
         timeout_ms: u32,
+        signal: Option<&Signal>,
     ) -> io::Result<usize> {
         // SAFETY: a fresh manual-reset event owned by this call.
         let event = Handle(unsafe { CreateEventW(None, true, false, None) }.map_err(os_error)?);
@@ -269,7 +342,13 @@ impl PipeConn {
         }
         let mut done = 0u32;
         // SAFETY: the event and OVERLAPPED remain alive until the operation settles.
-        let wait = unsafe { WaitForSingleObject(event.0, timeout_ms) };
+        let wait = if let Some(signal) = signal {
+            // SAFETY: both event handles outlive the wait.
+            unsafe { WaitForMultipleObjects(&[event.0, signal.0.0], false, timeout_ms) }
+        } else {
+            // SAFETY: the operation event remains open during the wait.
+            unsafe { WaitForSingleObject(event.0, timeout_ms) }
+        };
         if wait != WAIT_OBJECT_0 {
             // SAFETY: cancel and settle before the buffer and OVERLAPPED are dropped.
             let completed = unsafe {
@@ -280,7 +359,9 @@ impl PipeConn {
             if completed {
                 return Ok(done as usize);
             }
-            return Err(if wait == WAIT_TIMEOUT {
+            return Err(if signal.is_some() && wait.0 == WAIT_OBJECT_0.0 + 1 {
+                io::ErrorKind::Interrupted.into()
+            } else if wait == WAIT_TIMEOUT {
                 io::ErrorKind::TimedOut.into()
             } else {
                 io::Error::last_os_error()
@@ -293,17 +374,22 @@ impl PipeConn {
 
     /// Read some bytes; `Ok(0)` or an error when the other end has gone.
     pub fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.io(Some(buffer), None, INFINITE)
+        self.io(Some(buffer), None, INFINITE, None)
+    }
+
+    /// Block on a pipe read or a command event; cancellation settles before returning.
+    pub fn read_or_signal(&self, buffer: &mut [u8], signal: &Signal) -> io::Result<usize> {
+        self.io(Some(buffer), None, INFINITE, Some(signal))
     }
 
     /// Read with a bounded wait, cancelling and settling on timeout.
     pub fn read_timeout(&self, buffer: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
-        self.io(Some(buffer), None, timeout_ms)
+        self.io(Some(buffer), None, timeout_ms, None)
     }
     /// Write with a bounded wait per operation.
     pub fn write_all_timeout(&self, mut bytes: &[u8], timeout_ms: u32) -> io::Result<()> {
         while !bytes.is_empty() {
-            let n = self.io(None, Some(bytes), timeout_ms)?;
+            let n = self.io(None, Some(bytes), timeout_ms, None)?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -315,7 +401,7 @@ impl PipeConn {
     /// Write all of `bytes`.
     pub fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
-            let n = self.io(None, Some(bytes), INFINITE)?;
+            let n = self.io(None, Some(bytes), INFINITE, None)?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -614,6 +700,32 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         recorder_names(Some(&instance)).unwrap().1
+    }
+
+    #[test]
+    fn named_signal_wakes_an_interruptible_read_without_losing_later_bytes() {
+        let name = pipe_name();
+        let signal_name = format!(
+            "Local\\mdcap-test-event-{}-{}",
+            std::process::id(),
+            current_session_id().unwrap()
+        );
+        let signal = Signal::named(&signal_name).unwrap();
+        let sender = Signal::named(&signal_name).unwrap();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let client = connect_recorder(&name, 0).unwrap();
+        let peer = server.accept().unwrap();
+        let reader = thread::spawn(move || {
+            let mut bytes = [0; 8];
+            (client.read_or_signal(&mut bytes, &signal), client, bytes)
+        });
+        sender.set().unwrap();
+        let (result, client, _) = reader.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        peer.write_all_timeout(b"next", 200).unwrap();
+        let mut bytes = [0; 8];
+        let n = client.read_timeout(&mut bytes, 200).unwrap();
+        assert_eq!(&bytes[..n], b"next");
     }
 
     #[test]

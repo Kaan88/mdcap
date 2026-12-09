@@ -21,7 +21,7 @@ path = "src/bin/mdcap-fake-app.rs"
 
 [dependencies]
 mdcap-model = { path = "../mdcap-model" }
-mdcap-capture = { path = "../mdcap-capture" }
+mdcap-recorder-ipc = { path = "../mdcap-recorder-ipc" }
 mdcap-proto = { path = "../mdcap-proto" }
 
 # System interfaces only. No graphics feature (Direct3D, DXGI, composition) is named, and the

@@ -16,8 +16,8 @@
 //! - With no active client, an Idle recorder exits after [`IDLE_EXIT`]; passive watchers do not keep it alive. An Arming/Armed attempt is
 //!   cancelled if its picker disconnects, exits, or reaches [`ABANDON`].
 //! - Once the take reaches a terminal phase (finished, cancelled, discarded, failed) the
-//!   recorder exits as soon as no client is connected. A client that wants the result reads it
-//!   from the reply or status push before it disconnects.
+//!   recorder exits as soon as no active client remains. Passive watchers receive the final
+//!   reply or status through the bounded exit flush before their connections close.
 //! - A spawner that finds the singleton taken connects and asks for a snapshot. If the pipe
 //!   is missing or refuses while the mutex is held, the old recorder is on its way out: retry
 //!   for about two seconds, then start a new recorder.
@@ -370,12 +370,12 @@ impl<R: Reserve> Host<R> {
         }
     }
 
-    /// Whether the process should end: told to, done with nobody left to read the result, or
-    /// idle and alone for [`IDLE_EXIT`].
+    /// Whether the process should end: told to, done with no active client, or idle with no
+    /// active client for [`IDLE_EXIT`]. Passive watcher output is sent by the exit flush.
     pub fn should_exit(&self, now: Instant) -> bool {
         let phase = self.recorder.status().phase;
         self.exit
-            || (self.clients.is_empty()
+            || (self.clients.len() == self.watchers.len()
                 && matches!(
                     phase,
                     Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
@@ -663,6 +663,18 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
         Ok(server) => server,
         Err(error) => {
             eprintln!("record: cannot serve {pipe}: {error}");
+            return exit::FAILED;
+        }
+    };
+    let _recorder_up = match mdcap_capture::recorder_signal_name(instance)
+        .and_then(|name| mdcap_capture::Signal::named(&name))
+        .and_then(|event| {
+            event.set()?;
+            Ok(event)
+        }) {
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("record: cannot signal startup: {error}");
             return exit::FAILED;
         }
     };

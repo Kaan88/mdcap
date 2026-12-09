@@ -1,11 +1,10 @@
 //! The resident program: a hidden window, the tray icon, the hotkeys, the notifications, the
 //! standby child, and the one loop that waits for all of them.
 //!
-//! **The window thread** waits in `MsgWaitForMultipleObjectsEx` for messages, child
-//! handles and standby deadlines. A separate watcher checks the recorder pipe and posts
-//! snapshots to this thread. It retries a missing recorder about once per second; while a take
-//! is active, a window timer updates the elapsed tooltip no more than once per second.
-//! The pipe and recording journal are never accessed on the window thread.
+//! **The window thread sleeps while idle.** It waits in `MsgWaitForMultipleObjectsEx` on
+//! the message queue and child handles, with no timer or polling while idle. The recorder
+//! watcher also sleeps on kernel events; pipe I/O and the recording journal never run here.
+//! A one-second timer is present only while recording, to update the elapsed tooltip.
 //!
 //! **The window** is a zero-sized `WS_OVERLAPPED` top-level window that is never shown: a
 //! message-only window would miss the broadcasts (`TaskbarCreated`, `WM_POWERBROADCAST`), as S1
@@ -286,6 +285,21 @@ impl Resident {
         });
         code
     }
+}
+
+/// Construct a timer update without requesting an icon redraw.
+fn recording_tip_data(hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_TIP | NIF_SHOWTIP,
+        ..Default::default()
+    };
+    for (out, unit) in data.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
+        *out = unit;
+    }
+    data
 }
 
 /// Borrow the app for one step; `None` when it is already borrowed or gone.
@@ -647,6 +661,18 @@ impl App {
         self.icon_added = added;
     }
 
+    /// Update only the tooltip on a recording timer tick.
+    fn recording_tip(&mut self) {
+        let Some(tip) = self.recording.tip() else {
+            return;
+        };
+        let data = recording_tip_data(self.hwnd, tip);
+        // SAFETY: updates only this resident's icon tooltip.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
     fn recorder_events(&mut self) {
         let mut events = Vec::new();
         if let Some(watcher) = &self.watcher {
@@ -659,11 +685,16 @@ impl App {
             match event {
                 super::recording::Event::Status(status) => {
                     if let Some(notice) = self.recording.update(status, now_ms()) {
-                        self.recording_notice(&notice);
+                        if let Some(detail) = notice.detail {
+                            self.log.line(&format!("recording failure: {detail}"));
+                        }
+                        self.recording_notice(&notice.text);
                     }
                 }
                 super::recording::Event::Disconnected => self.recording.disconnect(),
-                super::recording::Event::Error(error) => self.recording_notice(&error),
+                super::recording::Event::Error(error) => {
+                    self.log.line(&format!("recording: {error}"))
+                }
             }
             let active = self.recording.active();
             if active != was_active {
@@ -676,8 +707,7 @@ impl App {
                     }
                 }
             }
-            let changed = self.recording.refresh_tip(now_ms());
-            if changed || active != was_active {
+            if active != was_active {
                 self.tray(false);
             }
         }
@@ -731,16 +761,27 @@ impl App {
             shot.mode,
             mdcap_model::keytable::Mode::Record | mdcap_model::keytable::Mode::RecordLastRegion
         ) {
-            if source == "hotkey" && self.recording.active() {
-                if let Some((session, selection)) = self.recording.stop()
-                    && let Some(watcher) = &self.watcher
+            if source == "hotkey" {
+                let connecting = self.watcher.as_ref().is_some_and(|w| w.connecting());
+                match self
+                    .recording
+                    .key_action(connecting, crate::recording::RECORD_START_ENABLED)
                 {
-                    watcher.stop(super::recording::Stop { session, selection });
-                    self.log.line("recording: stop requested");
+                    crate::recording::KeyAction::Stop(session, selection) => {
+                        if let Some(watcher) = &self.watcher {
+                            watcher.stop(super::recording::Stop { session, selection });
+                        }
+                        return;
+                    }
+                    crate::recording::KeyAction::Ignore => return,
+                    crate::recording::KeyAction::Unavailable => {
+                        self.log
+                            .line(&format!("{source}: recording is not built yet; ignored"));
+                        return;
+                    }
+                    crate::recording::KeyAction::Start => {}
                 }
-                return;
-            }
-            if !crate::recording::RECORD_START_ENABLED {
+            } else if !crate::recording::RECORD_START_ENABLED {
                 self.log
                     .line(&format!("{source}: recording is not built yet; ignored"));
                 return;
@@ -936,9 +977,9 @@ impl Resident {
             Command::TakeWindowsKeys => take_keys(hwnd),
             Command::GiveWindowsKeysBack => give_keys_back(hwnd),
             Command::Quit => {
-                // SAFETY: our own window.
+                // SAFETY: request normal shutdown of our own window.
                 unsafe {
-                    let _ = DestroyWindow(hwnd);
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
             _ => {}
@@ -1069,6 +1110,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             | WM_SHOW_MENU
             | WM_SERVE
             | WM_RECORDING
+            | WM_CLOSE
             | WM_DPICHANGED
     ) || (msg == WM_TIMER && wp.0 == RECORDING_TIMER)
         || (msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed));
@@ -1134,7 +1176,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp.0 == RECORDING_TIMER => {
             with_app(|a| {
                 if a.recording.refresh_tip(now_ms()) {
-                    a.tray(false);
+                    a.recording_tip();
                 }
             });
             LRESULT(0)
@@ -1224,6 +1266,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_CLOSE => {
+            with_app(|a| {
+                if let Some(watcher) = &a.watcher {
+                    watcher.shutdown();
+                }
+            });
             // SAFETY: our own window.
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -1259,5 +1306,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         // SAFETY: the default handling of everything else.
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod recording_tip_tests {
+    use super::*;
+    #[test]
+    fn timer_update_contains_only_tooltip_flags() {
+        let data = recording_tip_data(HWND::default(), "00:00:01");
+        assert_eq!(data.uFlags, NIF_TIP | NIF_SHOWTIP);
+        assert_eq!(data.hIcon, HICON::default());
     }
 }

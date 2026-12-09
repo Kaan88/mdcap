@@ -144,14 +144,16 @@ Marked **(owner)** where the owner decided in the review of round 1.
 
 ## Recording tray (R19a)
 
-The resident connects as a passive watcher on a worker thread. The pipe client checks the
-server SID; connect, reads and writes are bounded, and a missing recorder is retried about once
-per second. A snapshot restores the red icon and elapsed tooltip after a tray restart. A record
-hotkey sends a session- and selection-scoped stop while a take is active. Terminal snapshots
-release the connection, and typed stop reasons and diagnostics produce tray notices. The
-picker start remains gated by `RECORD_START_ENABLED` until the recording pipeline is complete.
-A passive watcher does not keep a new idle recorder alive. Older recorder builds that do not
-recognize the `watch` command still return a snapshot but may stay alive while watched.
+The resident connects as a passive watcher on a worker thread. A user- and session-scoped
+named event signals recorder startup; with no recorder the worker sleeps indefinitely after one
+startup connection attempt. While connected it waits on overlapped pipe reads and a command
+event, with no periodic snapshots. The pipe client checks the server SID. A snapshot restores
+the red icon after a tray restart; the one-second recording timer updates its elapsed tooltip.
+The record key stops a running take or cancels an armed attempt. Start remains gated by
+`RECORD_START_ENABLED`. A passive watcher does not keep a terminal or idle recorder alive.
+Older recorders that reject `watch` are disconnected while idle and need a startup event to
+be discovered again. Disk and window auto-stop notices are shown once, and only failed
+recordings display diagnostic error notices; full diagnostic details go to the log.
 
 The watcher and its race paths are tested using isolated fake named pipes, without starting a
 tray on the desktop. The actual shell icon, tooltip, balloon presentation and registered hotkey
