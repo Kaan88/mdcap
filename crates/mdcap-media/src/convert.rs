@@ -9,8 +9,8 @@
 //! display keeps exactly the numbers the application drew.
 //!
 //! An odd source size (a whole odd-sized display) is padded to even by repeating the edge pixel;
-//! [`Nv12Frame::visible_width`] and `visible_height` keep the true size for the encoder's SPS
-//! crop.
+//! [`Nv12Frame::visible_width`] and `visible_height` keep the true size for container-level
+//! handling in R14b. H.264 4:2:0 SPS cropping uses two-pixel units, so a one-pixel pad stays coded.
 //! The H.264 stream must signal BT.709 primaries and matrix, limited range, and chroma location 0.
 //!
 //! The work is flushed before `convert` returns, so a source buffer (a WGC pool buffer that goes
@@ -152,7 +152,7 @@ pub struct Nv12Frame {
     pub width: u32,
     /// Texture height in pixels (even; the source height rounded up).
     pub height: u32,
-    /// Visible width, from the source frame (SPS cropping).
+    /// Visible width, from the source frame, for container-level handling.
     pub visible_width: u32,
     /// Visible height, from the source frame.
     pub visible_height: u32,
