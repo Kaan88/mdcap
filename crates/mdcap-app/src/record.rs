@@ -62,7 +62,7 @@ const FLUSH: Duration = Duration::from_millis(500);
 /// The pause after a failed accept.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-trait Effects {
+pub(crate) trait Effects {
     fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch;
 
     fn validate(&self, _: &Command, _: &Status) -> Result<(), ControlError> {
@@ -70,7 +70,7 @@ trait Effects {
     }
 }
 
-enum Dispatch {
+pub(crate) enum Dispatch {
     Pending,
     Done(Option<WorkerEvent>),
 }
@@ -107,7 +107,7 @@ struct Picker {
 }
 
 /// The recorder serializes client requests and worker updates.
-struct Host<W: Effects> {
+pub(crate) struct Host<W: Effects> {
     recorder: Recorder,
     worker: W,
     pending: usize,
@@ -120,7 +120,7 @@ struct Host<W: Effects> {
 }
 
 impl<W: Effects> Host<W> {
-    fn new(session: SessionToken, worker: W, now: Instant) -> Self {
+    pub(crate) fn new(session: SessionToken, worker: W, now: Instant) -> Self {
         let recorder = Recorder::new(session);
         let pushed = recorder.status().sequence;
         Self {

@@ -41,6 +41,11 @@ pub(super) trait RecorderLink {
     /// The user gave up before accepting.
     fn cancel(&mut self);
     fn no_monitor(&mut self) {}
+    fn ui_tick(&mut self) {}
+    /// Abort a queued Accept, or return false once it has been handed to the recorder.
+    fn abort_pending_accept(&mut self) -> bool {
+        true
+    }
     /// Completion or loss, delivered asynchronously to the overlay thread.
     fn poll(&mut self) -> Option<LinkEvent> {
         None
@@ -535,6 +540,7 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             let mut pending_since: Option<std::time::Instant> = None;
             paint(&mut overlay, &aim, &mut draw, &session, 0)?;
             let outcome = loop {
+                link.ui_tick();
                 if let Some(event) = link.poll() {
                     match resolve_link(event, pending) {
                         Err(reason) => {
@@ -556,6 +562,10 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                 let now = u64::from(clock.ms(visible, clock.now()));
                 if let (Some(outcome), Some(started)) = (pending, pending_since) {
                     if let Some(result) = pending_timeout(outcome, started.elapsed()) {
+                        if matches!(outcome, Outcome::Decision(_)) && !link.abort_pending_accept() {
+                            next_event(Some(50))?;
+                            continue;
+                        }
                         let reason = match result {
                             Ok(outcome) => break outcome,
                             Err(reason) => reason,
@@ -607,7 +617,10 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                             .or(Some(50)),
                         None => None,
                     };
-                    let deadline = [deadline, session.wait_ms(now)].into_iter().flatten().min();
+                    let deadline = [deadline, session.wait_ms(now), Some(1000)]
+                        .into_iter()
+                        .flatten()
+                        .min();
                     let (event, now) = wait_event(
                         || next_event(deadline).map_err(Into::into),
                         || u64::from(clock.ms(visible, clock.now())),
@@ -702,6 +715,12 @@ impl RecorderLink for Guarded<'_> {
     }
     fn no_monitor(&mut self) {
         self.inner.no_monitor();
+    }
+    fn ui_tick(&mut self) {
+        self.inner.ui_tick();
+    }
+    fn abort_pending_accept(&mut self) -> bool {
+        self.inner.abort_pending_accept()
     }
 }
 

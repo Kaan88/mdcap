@@ -367,17 +367,20 @@ after the frozen overlay is visible. Pipe I/O is off the overlay thread. The pic
 the recorder and waits for its reservation status after Accept; cancellation waits for its
 reply. A lost or failed recorder closes the picker with a notice. A zero monitor ID is never
 armed, and a countdown freezes the choice. The scripted self-test uses a separate recorder
-instance and stops its accepted fake take.
+instance and stops its accepted take.
 
 The picker sends a snapshot heartbeat every ten seconds while armed. Successful frames from
 the picker refresh the recorder's 30-second abandonment deadline; a disconnected or dead
 picker is still cancelled. The picker owns the countdown and clears that option in Accept, so
-the recorder must not count down again. Until the real pipeline is enabled, recording requires
+the recorder must not count down again. Until the tray is wired, recording requires
 an explicit `--library` path. The overlay hides immediately on Accept or Cancel and the picker
-waits off-screen for at most ten seconds. Recorder processes break away from the resident's
-kill-on-close job and inherit no handles.
+waits off-screen. A queued Accept expires before the picker deadline; once sent, the picker
+waits for reservation or for a Stop acknowledgement, so a slow reservation cannot leave a
+take running after a timeout notice. Heartbeats stop if the UI stops pumping events. Recorder
+processes break away from the resident's kill-on-close job and inherit no handles.
 
-The recorder in this branch is still the R14a shell with fake media workers: an accepted take
-reserves a library ID, but this step does not produce video. Headless tests exercise the client
-against the recorder host and a private SID-checked pipe. No live overlay or end-to-end media
-capture was exercised for R18b.
+Headless tests exercise the client against the recorder host and a private SID-checked pipe.
+No live overlay or end-to-end media capture was exercised for R18b.
+
+R19 follow-up: a watcher attached to a terminal recorder currently keeps it alive and can
+delay a new picker. The R19a branch changes watchers so they do not keep terminal recorders alive.

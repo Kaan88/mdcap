@@ -39,7 +39,10 @@ use windows::Win32::Storage::FileSystem::{
     SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::JobObjects::IsProcessInJob;
+use windows::Win32::System::JobObjects::{
+    IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject,
+};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -48,9 +51,9 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CreateEventW, CreateMutexW, CreateProcessW,
-    GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
-    SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    GetCurrentProcess, GetProcessTimes, INFINITE, MUTEX_MODIFY_STATE, OpenMutexW, OpenProcess,
+    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    STARTUPINFOW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -64,13 +67,19 @@ fn os_error(error: windows::core::Error) -> io::Error {
 
 struct Handle(HANDLE);
 
-/// A recorder launched without inherited handles and outside the picker's job.
-pub struct RecorderProcess(Handle);
+/// A recorder launched without inherited handles, normally outside the picker's job.
+pub struct RecorderProcess {
+    handle: Handle,
+    fallback: bool,
+}
 
 impl RecorderProcess {
     pub fn has_exited(&self) -> bool {
         // SAFETY: the owned process handle remains open during the wait.
-        unsafe { WaitForSingleObject(self.0.0, 0) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.handle.0, 0) == WAIT_OBJECT_0 }
+    }
+    pub fn used_breakaway_fallback(&self) -> bool {
+        self.fallback
     }
 }
 
@@ -95,7 +104,12 @@ fn quote_arg(arg: &OsStr) -> Vec<u16> {
     out
 }
 
-/// Start a process detached from the current job, without inheriting any handles.
+fn may_retry_without_breakaway(kill_on_close: bool, denied: bool) -> bool {
+    denied && !kill_on_close
+}
+
+/// Start a process without inherited handles, breaking away unless an external non-killing job
+/// forbids it. Never fall back inside a kill-on-close job.
 pub fn start_recorder_process(executable: &Path, args: &[OsString]) -> io::Result<RecorderProcess> {
     let app: Vec<u16> = executable
         .as_os_str()
@@ -120,9 +134,16 @@ pub fn start_recorder_process(executable: &Path, args: &[OsString]) -> io::Resul
         cb: size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
     };
+    let cwd: Vec<u16> = executable
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "executable has no directory"))?
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: strings and startup structures remain live; no handles are inherited.
-    unsafe {
+    let created = unsafe {
         CreateProcessW(
             PCWSTR(app.as_ptr()),
             Some(PWSTR(command.as_mut_ptr())),
@@ -131,14 +152,67 @@ pub fn start_recorder_process(executable: &Path, args: &[OsString]) -> io::Resul
             false,
             flags,
             None,
-            PCWSTR::null(),
+            PCWSTR(cwd.as_ptr()),
             &startup,
             &mut info,
         )
+    };
+    let mut fallback = false;
+    if let Err(error) = created {
+        let error = os_error(error);
+        if !in_job.as_bool() || error.kind() != io::ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: null asks for this process's job; limits is a valid output buffer.
+        unsafe {
+            QueryInformationJobObject(
+                None,
+                JobObjectExtendedLimitInformation,
+                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                None,
+            )
+        }
+        .map_err(os_error)?;
+        if !may_retry_without_breakaway(
+            limits
+                .BasicLimitInformation
+                .LimitFlags
+                .contains(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE),
+            error.kind() == io::ErrorKind::PermissionDenied,
+        ) {
+            return Err(error);
+        }
+        command = quote_arg(executable.as_os_str());
+        for arg in args {
+            command.push(b' ' as u16);
+            command.extend(quote_arg(arg));
+        }
+        command.push(0);
+        // SAFETY: as above; retry only outside a kill-on-close job, with no handle inheritance.
+        unsafe {
+            CreateProcessW(
+                PCWSTR(app.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_NO_WINDOW,
+                None,
+                PCWSTR(cwd.as_ptr()),
+                &startup,
+                &mut info,
+            )
+        }
+        .map_err(os_error)?;
+        fallback = true;
     }
-    .map_err(os_error)?;
     drop(Handle(info.hThread));
-    Ok(RecorderProcess(Handle(info.hProcess)))
+    Ok(RecorderProcess {
+        handle: Handle(info.hProcess),
+        fallback,
+    })
 }
 
 // SAFETY: a kernel handle may be used from any thread; overlapped I/O on it is thread-safe.
@@ -234,6 +308,26 @@ pub fn recorder_names(instance: Option<&str>) -> io::Result<(String, String)> {
 
 /// The held singleton. Dropping it (or exiting) frees the name.
 pub struct RecorderSingleton(#[allow(dead_code)] Handle);
+
+/// Whether a recorder singleton currently exists, without creating one.
+pub fn recorder_exists(mutex_name: &str) -> io::Result<bool> {
+    let name = wide(mutex_name);
+    // SAFETY: the string is terminated and the returned handle is owned locally.
+    match unsafe { OpenMutexW(MUTEX_MODIFY_STATE, false, PCWSTR(name.as_ptr())) } {
+        Ok(handle) => {
+            drop(Handle(handle));
+            Ok(true)
+        }
+        Err(error) => {
+            let error = os_error(error);
+            match error.kind() {
+                io::ErrorKind::NotFound => Ok(false),
+                io::ErrorKind::PermissionDenied => Ok(true),
+                _ => Err(error),
+            }
+        }
+    }
+}
 
 /// Take the recorder's named object. `Ok(None)` when another recorder holds it.
 pub fn claim_recorder(mutex_name: &str) -> io::Result<Option<RecorderSingleton>> {
@@ -650,6 +744,13 @@ mod tests {
     use std::{sync::mpsc, thread};
 
     #[test]
+    fn fallback_only_for_denied_breakaway_outside_kill_on_close_job() {
+        assert!(may_retry_without_breakaway(false, true));
+        assert!(!may_retry_without_breakaway(true, true));
+        assert!(!may_retry_without_breakaway(false, false));
+    }
+
+    #[test]
     fn recorder_breaks_out_of_picker_job_without_inheriting_handles() {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
         use windows::Win32::System::JobObjects::{
@@ -706,6 +807,105 @@ mod tests {
     }
 
     #[test]
+    fn recorder_falls_back_in_an_external_non_killing_job() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        let prefix =
+            std::env::temp_dir().join(format!("mdcap-launch-fallback-{}", std::process::id()));
+        let gate = prefix.with_extension("gate");
+        let result = prefix.with_extension("result");
+        let name = format!("Local\\mdcap-launch-fallback-{}", std::process::id());
+        let wide_name = wide(&name);
+        // SAFETY: the named test job's handle is owned and closed locally.
+        let job = Handle(unsafe { CreateJobObjectW(None, PCWSTR(wide_name.as_ptr())) }.unwrap());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "recorder_pipe::tests::launcher_probe_parent",
+            ])
+            .env("MDCAP_LAUNCH_PREFIX", &prefix)
+            .env("MDCAP_LAUNCH_JOB", &name)
+            .env("MDCAP_LAUNCH_FALLBACK", "yes")
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // SAFETY: std owns the child handle until after the assignment.
+        unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }.unwrap();
+        std::fs::write(&gate, b"go").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "fallback probe timed out");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "fallback probe failed");
+        assert_eq!(std::fs::read_to_string(&result).unwrap(), "inside");
+        std::fs::remove_file(gate).unwrap();
+        std::fs::remove_file(result).unwrap();
+    }
+
+    #[test]
+    fn recorder_never_falls_back_inside_a_kill_on_close_job() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+        };
+        let prefix =
+            std::env::temp_dir().join(format!("mdcap-launch-denied-{}", std::process::id()));
+        let gate = prefix.with_extension("gate");
+        let result = prefix.with_extension("result");
+        let name = format!("Local\\mdcap-launch-denied-{}", std::process::id());
+        let wide_name = wide(&name);
+        // SAFETY: the named job and limits are test-owned.
+        let job = Handle(unsafe { CreateJobObjectW(None, PCWSTR(wide_name.as_ptr())) }.unwrap());
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "recorder_pipe::tests::launcher_probe_parent",
+            ])
+            .env("MDCAP_LAUNCH_PREFIX", &prefix)
+            .env("MDCAP_LAUNCH_JOB", &name)
+            .env("MDCAP_LAUNCH_DENIED", "yes")
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // SAFETY: std owns the child handle through the assignment.
+        unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }.unwrap();
+        std::fs::write(&gate, b"go").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "denied probe timed out");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "denied probe failed");
+        assert_eq!(std::fs::read_to_string(&result).unwrap(), "denied");
+        std::fs::remove_file(gate).unwrap();
+        std::fs::remove_file(result).unwrap();
+    }
+
+    #[test]
     #[ignore = "launched by the recorder process isolation test"]
     fn launcher_probe_parent() {
         use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
@@ -728,7 +928,17 @@ mod tests {
             "--exact".into(),
             "recorder_pipe::tests::launcher_probe_child".into(),
         ];
-        let process = start_recorder_process(&std::env::current_exe().unwrap(), &args).unwrap();
+        let process = start_recorder_process(&std::env::current_exe().unwrap(), &args);
+        if std::env::var_os("MDCAP_LAUNCH_DENIED").is_some() {
+            assert!(process.is_err());
+            std::fs::write(prefix.with_extension("result"), "denied").unwrap();
+            return;
+        }
+        let process = process.unwrap();
+        assert_eq!(
+            process.used_breakaway_fallback(),
+            std::env::var_os("MDCAP_LAUNCH_FALLBACK").is_some()
+        );
         while !process.has_exited() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
@@ -759,7 +969,11 @@ mod tests {
         let prefix = std::path::PathBuf::from(std::env::var_os("MDCAP_LAUNCH_PREFIX").unwrap());
         std::fs::write(
             prefix.with_extension("result"),
-            if inside.as_bool() {
+            if std::env::current_dir().unwrap()
+                != std::env::current_exe().unwrap().parent().unwrap()
+            {
+                "wrong directory"
+            } else if inside.as_bool() {
                 "inside"
             } else {
                 "outside"
@@ -776,6 +990,18 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         recorder_names(Some(&instance)).unwrap().1
+    }
+
+    #[test]
+    fn singleton_probe_does_not_create_a_mutex() {
+        let name = recorder_names(Some(&format!("probe-{}", std::process::id())))
+            .unwrap()
+            .0;
+        assert!(!recorder_exists(&name).unwrap());
+        let singleton = claim_recorder(&name).unwrap().unwrap();
+        assert!(recorder_exists(&name).unwrap());
+        drop(singleton);
+        assert!(!recorder_exists(&name).unwrap());
     }
 
     #[test]

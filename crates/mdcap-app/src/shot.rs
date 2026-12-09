@@ -440,9 +440,10 @@ struct Frozen {
 
 /// The recording picker hands the accepted take to the independent recorder.
 fn record_library(options: &Options) -> ResultBox<PathBuf> {
-    Ok(options.library.clone().ok_or(
-        "Recording requires an explicit --library path until the recording pipeline is ready",
-    )?)
+    Ok(options
+        .library
+        .clone()
+        .ok_or("Recording requires an explicit --library path until tray integration is ready")?)
 }
 
 fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
