@@ -8,7 +8,8 @@
 //! clamped to the display and taken in display-local pixels (so a display at a negative origin
 //! works). NV12 needs even sizes, so an odd region is widened by one real pixel to the right or
 //! bottom where the display has one, and otherwise the edge pixel is repeated. The true size is
-//! reported next to the padded one so the encoder can signal cropping in the SPS.
+//! reported next to the padded one for container-level handling in R14b. H.264 4:2:0 SPS
+//! cropping uses two-pixel units, so it cannot remove the single padded pixel.
 //!
 //! The yellow capture border: the session starts with the system default, the borderless access
 //! request is made without waiting (as the overlay does), and the border is dropped when access
@@ -195,8 +196,8 @@ pub struct Frame<'a> {
     pub width: u32,
     /// Height of `texture` in pixels (even for a region).
     pub height: u32,
-    /// The visible width: what was asked for. Smaller than `width` by at most one pixel; the
-    /// encoder signals the difference as SPS cropping.
+    /// The requested width. It differs from `width` by at most one pixel and is kept for
+    /// container-level handling.
     pub visible_width: u32,
     /// The visible height (see `visible_width`).
     pub visible_height: u32,
