@@ -458,6 +458,79 @@ fn watcher_stop_remains_passive_until_terminal_workers_settle() {
 }
 
 #[test]
+fn passive_watcher_waits_for_pending_terminal_worker() {
+    struct DeferredQuiesce(FakeWorker);
+    impl Effects for DeferredQuiesce {
+        fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch {
+            if effect == Effect::Quiesce {
+                Dispatch::Pending
+            } else {
+                self.0.dispatch(selection, effect)
+            }
+        }
+    }
+    let worker = DeferredQuiesce(FakeWorker {
+        root: scratch(),
+        lease: None,
+    });
+    let mut host = Host::new(SessionToken(1), worker, Instant::now());
+    host.connected(1);
+    let mut picker = TestClient::new(1);
+    assert_eq!(send(&mut host, &mut picker, Command::Snapshot).0, Ok(()));
+    assert_eq!(
+        send(
+            &mut host,
+            &mut picker,
+            Command::Arm {
+                attempt: ATTEMPT,
+                monitor: 1
+            }
+        )
+        .0,
+        Ok(())
+    );
+    assert_eq!(
+        send(
+            &mut host,
+            &mut picker,
+            Command::Accept {
+                selection: SELECTION,
+                options: Options::default()
+            }
+        )
+        .0,
+        Ok(())
+    );
+    host.disconnected(1, Instant::now());
+    host.connected(2);
+    let mut watcher = TestClient::new(2);
+    assert_eq!(send(&mut host, &mut watcher, Command::Watch).0, Ok(()));
+    assert_eq!(
+        send(
+            &mut host,
+            &mut watcher,
+            Command::SetDesired {
+                selection: SELECTION,
+                desired: DesiredState::Stopped
+            }
+        )
+        .0,
+        Ok(())
+    );
+    assert_eq!(host.recorder().status().phase, Phase::Failed);
+    assert!(host.watchers.contains(&2));
+    assert_eq!(host.pending, 1);
+    assert!(!host.should_exit(Instant::now()));
+    host.worker_update(WorkerUpdate {
+        selection: SELECTION,
+        event: None,
+        settled: true,
+    });
+    assert_eq!(host.pending, 0);
+    assert!(host.should_exit(Instant::now()));
+}
+
+#[test]
 fn watcher_cancel_is_passive_but_arm_makes_it_active() {
     let mut host = host(&scratch());
     host.connected(1);

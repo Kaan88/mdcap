@@ -148,7 +148,9 @@ The resident connects as a passive watcher on a worker thread. A user- and sessi
 named event signals recorder startup; with no recorder the worker sleeps indefinitely after one
 startup connection attempt. While connected it waits on overlapped pipe reads and a command
 event, with no periodic snapshots. After a start signal or an unexpected disconnect, bounded
-retries run for about two seconds before the worker returns to its indefinite wait. The pipe
+retries run for about two seconds before the worker returns to its indefinite wait; an idle or
+terminal recorder closing is a normal exit. An unacknowledged stop is retried before a failure
+notice, and a status showing the take already stopping suppresses that notice. The pipe
 client checks the server SID, and the named event owner is verified. A snapshot restores
 the red icon after a tray restart; the one-second recording timer updates its elapsed tooltip.
 The record key stops a running take or cancels an armed attempt. Start remains gated by

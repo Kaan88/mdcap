@@ -122,6 +122,20 @@ fn terminal(phase: Phase) -> bool {
     )
 }
 
+fn may_retry_disconnect(status: Option<&Status>) -> bool {
+    status.is_none_or(|s| s.phase != Phase::Idle && !terminal(s.phase))
+}
+
+fn stop_still_needed(status: &Status, stop: Stop) -> bool {
+    status.session == stop.session
+        && status.selection == Some(stop.selection)
+        && matches!(
+            status.phase,
+            Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused
+        )
+        && status.desired != Some(DesiredState::Stopped)
+}
+
 fn send(conn: &mdcap_recorder_ipc::PipeConn, request: Request) -> io::Result<()> {
     let frame = recording::encode_request(&request).map_err(io::Error::other)?;
     conn.write_all_timeout(frame.as_bytes(), 250)
@@ -176,6 +190,12 @@ fn run(
         }
         if !attempt {
             connecting.store(false, Ordering::Release);
+            if retries == 0 && retrying && pending.take().is_some() {
+                let _ = events.send(Event::StopFailed(
+                    "Stop was not acknowledged after reconnecting".into(),
+                ));
+                wake();
+            }
             let waited = if retries > 0 {
                 wait_signals_timeout(&up, &command, 650)
             } else {
@@ -190,6 +210,10 @@ fn run(
                 Ok(Some(_)) => {
                     while let Ok(stop) = commands.try_recv() {
                         pending = Some(stop);
+                    }
+                    if pending.is_some() && retries == 0 {
+                        retries = 3;
+                        retrying = true;
                     }
                 }
                 Ok(None) => {
@@ -248,7 +272,7 @@ fn run(
         let connected_at = Instant::now();
         let mut retry_disconnect = true;
         let mut latest: Option<Status> = None;
-        let mut stop_id = None;
+        let mut in_flight: Option<(RequestId, Stop)> = None;
         let mut bytes = Vec::new();
         let mut legacy = false;
         'connected: loop {
@@ -256,6 +280,15 @@ fn run(
             if !alive.load(Ordering::Acquire) {
                 conn.shutdown();
                 return;
+            }
+            // A genuinely stable connection earns a fresh recovery budget, but never reset a
+            // budget while a user-requested stop is awaiting delivery or acknowledgement.
+            if connected_at.elapsed() >= Duration::from_secs(2)
+                && pending.is_none()
+                && in_flight.is_none()
+            {
+                retries = 0;
+                retrying = false;
             }
             loop {
                 match commands.try_recv() {
@@ -297,19 +330,16 @@ fn run(
                         .is_err()
                         {
                             pending = Some(stop);
-                            let _ = events
-                                .send(Event::StopFailed("Failed to send stop request".into()));
-                            wake();
                             break;
                         }
-                        stop_id = Some(id);
+                        in_flight = Some((id, stop));
                     }
                 }
             }
             let mut buf = [0u8; 2048];
             match conn.read_or_signal(&mut buf, &command) {
                 Ok(0) => {
-                    retry_disconnect = latest.as_ref().is_none_or(|s| !terminal(s.phase));
+                    retry_disconnect = may_retry_disconnect(latest.as_ref());
                     break;
                 }
                 Ok(n) => {
@@ -325,13 +355,17 @@ fn run(
                                 if reply.request == watch_id && reply.result.is_err() {
                                     legacy = true;
                                 }
-                                if Some(reply.request) == stop_id {
-                                    if let Err(error) = reply.result {
+                                if let Some((request, stop)) = in_flight
+                                    && reply.request == request
+                                {
+                                    if let Err(error) = reply.result
+                                        && stop_still_needed(&reply.status, stop)
+                                    {
                                         let _ =
                                             events.send(Event::StopFailed(format!("{error:?}")));
                                         wake();
                                     }
-                                    stop_id = None;
+                                    in_flight = None;
                                 }
                                 Some(reply.status)
                             }
@@ -345,6 +379,11 @@ fn run(
                             Err(_) => None,
                         };
                         if let Some(status) = status {
+                            if let Some((_, stop)) = in_flight
+                                && !stop_still_needed(&status, stop)
+                            {
+                                in_flight = None;
+                            }
                             connecting.store(false, Ordering::Release);
                             if latest.as_ref().is_none_or(|old| {
                                 old.session != status.session || status.sequence > old.sequence
@@ -370,23 +409,23 @@ fn run(
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
-                    retry_disconnect = latest.as_ref().is_none_or(|s| !terminal(s.phase));
+                    retry_disconnect = may_retry_disconnect(latest.as_ref());
                     break;
                 }
             }
         }
         conn.shutdown();
         connecting.store(false, Ordering::Release);
-        if retry_disconnect && stop_id.is_some() {
-            let _ = events.send(Event::StopFailed(
-                "Connection lost before stop was acknowledged".into(),
-            ));
-            wake();
+        if retry_disconnect && let Some((_, stop)) = in_flight {
+            pending = Some(stop);
+        } else if !retry_disconnect {
+            pending = None;
         }
         if retry_disconnect {
             // Only a stable connection starts a new recovery budget. A peer that accepts,
             // answers, and immediately drops must not turn retries into idle polling.
-            if !retrying || connected_at.elapsed() >= Duration::from_secs(2) {
+            if !retrying || (pending.is_none() && connected_at.elapsed() >= Duration::from_secs(2))
+            {
                 retries = 3;
                 retrying = true;
             }
@@ -442,6 +481,8 @@ mod tests {
         finish_on_stop: Arc<AtomicBool>,
         close_on_stop: Arc<AtomicBool>,
         reject_stop: Arc<AtomicBool>,
+        drop_stops: Arc<AtomicUsize>,
+        accept_before_drop: Arc<AtomicBool>,
         stop: PipeStop,
         thread: Option<thread::JoinHandle<()>>,
     }
@@ -458,6 +499,10 @@ mod tests {
             let finish_on_stop = Arc::new(AtomicBool::new(false));
             let close_on_stop = Arc::new(AtomicBool::new(false));
             let reject_stop = Arc::new(AtomicBool::new(false));
+            let drop_stops = Arc::new(AtomicUsize::new(0));
+            let drop_remaining = drop_stops.clone();
+            let accept_before_drop = Arc::new(AtomicBool::new(false));
+            let accept_drop = accept_before_drop.clone();
             let close = close_on_stop.clone();
             let reject = reject_stop.clone();
             let p = peer.clone();
@@ -487,6 +532,21 @@ mod tests {
                                 Command::SetDesired { .. } | Command::Cancel { .. } => {
                                     stopped.fetch_add(1, Ordering::SeqCst);
                                     observed.lock().unwrap().push(req.command.clone());
+                                    if drop_remaining
+                                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                                            n.checked_sub(1)
+                                        })
+                                        .is_ok()
+                                    {
+                                        if accept_drop.load(Ordering::SeqCst) {
+                                            s.phase = Phase::Stopping;
+                                            s.desired = Some(DesiredState::Stopped);
+                                            s.sequence += 1;
+                                        }
+                                        drop(s);
+                                        conn.shutdown();
+                                        break 'client;
+                                    }
                                     if reject.load(Ordering::SeqCst) {
                                         drop(s);
                                         let reply = FromRecorder::Reply(Reply {
@@ -544,6 +604,8 @@ mod tests {
                 finish_on_stop,
                 close_on_stop,
                 reject_stop,
+                drop_stops,
+                accept_before_drop,
                 stop,
                 thread: Some(thread),
             }
@@ -871,6 +933,149 @@ mod tests {
         drop(watcher);
         drop(fake);
     }
+    #[test]
+    fn idle_server_eof_is_a_normal_exit_without_retries() {
+        let (name, up) = names();
+        let idle = Recorder::new(SessionToken(71)).status().clone();
+        let fake = Fake::new(&name, idle, false);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        assert_eq!(next_status(&watcher).phase, Phase::Idle);
+        fake.disconnect();
+        assert!(matches!(
+            watcher.events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Disconnected
+        ));
+        let count = fake.requests.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(800));
+        assert_eq!(fake.requests.load(Ordering::SeqCst), count);
+        drop(watcher);
+        drop(fake);
+    }
+    #[test]
+    fn rejection_after_finish_or_stop_does_not_show_stop_failure() {
+        for (phase, desired) in [
+            (Phase::Finished, None),
+            (Phase::Running, Some(DesiredState::Stopped)),
+        ] {
+            let (name, up) = names();
+            let fake = Fake::new(&name, running(), false);
+            fake.reject_stop.store(true, Ordering::SeqCst);
+            let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+            let observed = next_status(&watcher);
+            {
+                let mut s = fake.status.lock().unwrap();
+                s.phase = phase;
+                s.desired = desired;
+                s.sequence += 1;
+            }
+            watcher.stop(Stop {
+                session: observed.session,
+                selection: observed.selection.unwrap(),
+            });
+            match watcher.events.recv_timeout(Duration::from_secs(2)).unwrap() {
+                Event::Status(s) => assert_eq!(s.phase, phase),
+                other => panic!("unexpected notice before status: {other:?}"),
+            }
+            assert!(
+                watcher
+                    .events
+                    .recv_timeout(Duration::from_millis(150))
+                    .is_err()
+            );
+            drop(watcher);
+            drop(fake);
+        }
+    }
+    #[test]
+    fn lost_stop_ack_retries_without_a_premature_notice() {
+        let (name, up) = names();
+        let fake = Fake::new(&name, running(), false);
+        fake.drop_stops.store(1, Ordering::SeqCst);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        let observed = next_status(&watcher);
+        watcher.stop(Stop {
+            session: observed.session,
+            selection: observed.selection.unwrap(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            match watcher
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                Event::StopFailed(_) => panic!("notice before retry completed"),
+                Event::Status(s) if s.phase == Phase::Stopping => break,
+                _ => {}
+            }
+        }
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 2);
+        assert!(
+            watcher
+                .events
+                .recv_timeout(Duration::from_millis(150))
+                .is_err()
+        );
+        drop(watcher);
+        drop(fake);
+    }
+    #[test]
+    fn lost_ack_followed_by_stopped_snapshot_does_not_retry_or_warn() {
+        let (name, up) = names();
+        let fake = Fake::new(&name, running(), false);
+        fake.drop_stops.store(1, Ordering::SeqCst);
+        fake.accept_before_drop.store(true, Ordering::SeqCst);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        let observed = next_status(&watcher);
+        watcher.stop(Stop {
+            session: observed.session,
+            selection: observed.selection.unwrap(),
+        });
+        assert_eq!(next_status(&watcher).phase, Phase::Stopping);
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        assert!(
+            watcher
+                .events
+                .recv_timeout(Duration::from_millis(150))
+                .is_err()
+        );
+        drop(watcher);
+        drop(fake);
+    }
+    #[test]
+    fn lost_stop_ack_notifies_once_after_retry_exhaustion() {
+        let (name, up) = names();
+        let fake = Fake::new(&name, running(), false);
+        fake.drop_stops.store(20, Ordering::SeqCst);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        let observed = next_status(&watcher);
+        let started = Instant::now();
+        watcher.stop(Stop {
+            session: observed.session,
+            selection: observed.selection.unwrap(),
+        });
+        let deadline = started + Duration::from_secs(6);
+        loop {
+            if let Event::StopFailed(_) = watcher
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert!(started.elapsed() >= Duration::from_millis(1500));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 4);
+        assert!(
+            watcher
+                .events
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        drop(watcher);
+        drop(fake);
+    }
+
     #[test]
     fn watch_connection_receives_terminal_stop_then_server_closes() {
         let (name, up) = names();
