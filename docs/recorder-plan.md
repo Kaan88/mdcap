@@ -97,6 +97,8 @@ R3b publication recovery
 | R24 (1 h) | Preview sound: MF AAC decode (no dependency on the encoder wrapper), render against the preview clock, flush on seek, mute outside the kept range. | `mdcap-app` (ui) | R22 | Scrub a flash and click clip: no stale audio, at most 20 ms. | O |
 | R25 (1 h) | Keyframe export: R4's index and the kept range into `cut::cut`, streamed (no whole-file buffers), preview of the actual snapped bounds, atomic publish. | `mdcap-app`, `mdcap-mux` (calls) | R4, R23 | Reopened MP4: packet hashes and A/V offset equal the kept span; original hash unchanged; a large-offset (over 4 GiB sparse) case. | S |
 
+R22 and R23 should borrow the indexed `Movie` rather than clone it: a 10-hour, 60 fps index can occupy roughly 125 MB.
+
 ### Gate
 
 | # | Goal | Touches | Deps | Test | Risk |
