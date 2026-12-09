@@ -324,7 +324,8 @@ pub enum WorkerEvent {
     DrainedEmpty,
     /// A playable final file was verified and published.
     Published,
-    /// The discard transaction completed. The `Reserved` notification might still be in transit.
+    /// The discard transaction completed, including an empty take found during finalization.
+    /// The `Reserved` notification might still be in transit.
     Discarded,
     Warning(Option<Reason>),
     Failed(Reason),
@@ -810,7 +811,9 @@ impl Recorder {
                 self.status.discard_confirmation = None;
                 Ok(None)
             }
-            Discarded if phase == Phase::Discarding => Ok(self.complete(Completion::Discarded)),
+            Discarded if matches!(phase, Phase::Discarding | Phase::Finalizing) => {
+                Ok(self.complete(Completion::Discarded))
+            }
             DiskLow { free_bytes } if is_active(phase) => {
                 Ok(Some(self.stop_with(Reason::DiskLow { free_bytes })))
             }
