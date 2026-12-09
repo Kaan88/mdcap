@@ -182,7 +182,7 @@ fn discard_empty_removes_the_reservation_and_tombstones_it() {
         if let Some(bytes) = bytes {
             fs::write(started.part_path(), bytes).unwrap();
         }
-        crate::discard_empty_recording(&root.0, started).unwrap();
+        crate::discard_empty_recording(&root.0, &started).unwrap();
         assert!(!directory.exists());
         assert!(!marker.exists());
         let log = fs::read_to_string(root.0.join("journal.txt")).unwrap();
@@ -204,7 +204,7 @@ fn discard_empty_preserves_video_or_a_damaged_part() {
         };
         let part = started.part_path();
         let marker = started.marker.clone();
-        assert!(crate::discard_empty_recording(&root.0, started).is_err());
+        assert!(crate::discard_empty_recording(&root.0, &started).is_err());
         assert!(part.is_file());
         assert!(marker.is_file());
         let log = fs::read_to_string(root.0.join("journal.txt")).unwrap();
@@ -235,7 +235,7 @@ fn publication_retains_the_lease_for_a_confirmed_discard() {
     crate::request_recording_discard(&root.0, &started).unwrap();
     assert!(!crate::resume_recording_discard(&root.0, id, None).unwrap());
     assert!(finish.path.is_file());
-    crate::discard_recording(&root.0, started).unwrap();
+    crate::discard_recording(&root.0, &started).unwrap();
     assert!(!finish.path.exists());
     assert!(!crate::resume_recording_discard(&root.0, id, None).unwrap());
 }
@@ -530,7 +530,7 @@ fn duration_follows_the_furthest_presentation_end() {
         .movie;
     let video = &mut movie.tracks[0];
     video.samples[2].cto = 2 * video.timescale as i32;
-    assert_eq!(duration_ms(&movie), 5000);
+    assert_eq!(presentation_end(&movie), 50_000_000);
 }
 
 #[test]

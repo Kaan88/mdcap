@@ -424,6 +424,15 @@ impl Line {
     }
 
     fn status(&mut self, status: &Status) -> Result<(), FrameError> {
+        let tail = match (status.sound_level, status.kept_100ns) {
+            (level, Some(end)) => {
+                let level =
+                    level.map_or_else(|| "-".to_owned(), |level| level.min(100).to_string());
+                format!("\t{level}\tkept\t{end}")
+            }
+            (Some(level), None) => format!("\t{}", level.min(100)),
+            (None, None) => String::new(),
+        };
         self.field(status.session.0);
         self.field(status.sequence);
         match status.selection {
@@ -450,9 +459,9 @@ impl Line {
             }) => {
                 self.field("reason");
                 let code = code.map_or_else(|| "-".to_owned(), |code| code.to_string());
-                // Reserve the three field separators, error code and newline before adding text.
+                // Reserve the separators, code, optional tail and newline before adding text.
                 let budget = MAX_FRAME_BYTES
-                    .checked_sub(self.0.len() + code.len() + 4)
+                    .checked_sub(self.0.len() + code.len() + tail.len() + 4)
                     .ok_or(FrameError::TooLong)?;
                 let (operation, used) = escaped_prefix(operation, budget);
                 let (detail, _) = escaped_prefix(detail, budget - used);
@@ -476,11 +485,8 @@ impl Line {
             }
             None => self.field("-"),
         }
-        // The level trails the reason so that older readers, which ignore fields after the
-        // known ones, still read the line. It is omitted when absent.
-        if let Some(level) = status.sound_level {
-            self.field(level.min(100));
-        }
+        // Older readers ignore fields after the sound level.
+        self.0.push_str(&tail);
         Ok(())
     }
 
@@ -742,6 +748,10 @@ impl<'line> Fields<'_, 'line> {
                 .first()
                 .and_then(|field| field.parse::<u8>().ok())
                 .map(|level| level.min(100)),
+            kept_100ns: match self.0 {
+                [_, "kept", duration, ..] => duration.parse().ok().filter(|&end| end > 0),
+                _ => None,
+            },
         })
     }
 }

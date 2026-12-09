@@ -444,54 +444,113 @@ pub(crate) fn readback(
     }
 }
 
-pub(crate) fn white_levels() -> Vec<([u16; 32], f64)> {
-    // SAFETY: DisplayConfig receives the documented buffers and writes into initialized structures.
+fn display_paths() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    // SAFETY: DisplayConfig writes to the initialized buffers of the supplied lengths.
     unsafe {
-        let (mut count, mut modes) = (0, 0);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut count, &mut modes)
+        let (mut path_count, mut mode_count) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
             != ERROR_SUCCESS
         {
-            return Vec::new();
+            return None;
         }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); count as usize];
-        let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
         if QueryDisplayConfig(
             QDC_ONLY_ACTIVE_PATHS,
-            &mut count,
+            &mut path_count,
             paths.as_mut_ptr(),
-            &mut modes,
-            mode_info.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
             None,
         ) != ERROR_SUCCESS
         {
-            return Vec::new();
+            return None;
         }
-        paths.truncate(count as usize);
-        paths
-            .iter()
-            .filter_map(|path| {
-                let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-                src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-                src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-                src.header.adapterId = path.sourceInfo.adapterId;
-                src.header.id = path.sourceInfo.id;
-                if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
-                    return None;
-                }
-                let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
-                white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
-                white.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
-                white.header.adapterId = path.targetInfo.adapterId;
-                white.header.id = path.targetInfo.id;
-                if DisplayConfigGetDeviceInfo(&mut white.header) != 0 || white.SDRWhiteLevel == 0 {
-                    return None;
-                }
-                Some((
-                    src.viewGdiDeviceName,
-                    f64::from(white.SDRWhiteLevel) / 1000.0,
-                ))
-            })
-            .collect()
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        Some((paths, modes))
+    }
+}
+
+fn sdr_white(path: &DISPLAYCONFIG_PATH_INFO) -> Option<f64> {
+    let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+    white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+    white.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+    white.header.adapterId = path.targetInfo.adapterId;
+    white.header.id = path.targetInfo.id;
+    // SAFETY: The header describes the initialized structure the API writes to.
+    (unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0 && white.SDRWhiteLevel != 0)
+        .then_some(f64::from(white.SDRWhiteLevel) / 1000.0)
+}
+
+pub(crate) fn white_levels() -> Vec<([u16; 32], f64)> {
+    let Some((paths, _)) = display_paths() else {
+        return Vec::new();
+    };
+    paths
+        .iter()
+        .filter_map(|path| {
+            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            src.header.adapterId = path.sourceInfo.adapterId;
+            src.header.id = path.sourceInfo.id;
+            // SAFETY: The header describes the initialized structure the API writes to.
+            if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } != 0 {
+                return None;
+            }
+            Some((src.viewGdiDeviceName, sdr_white(path)?))
+        })
+        .collect()
+}
+
+/// A physical rectangle's state in a single active DisplayConfig snapshot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RecordingDisplaySample {
+    Present { white: Option<f64> },
+    Missing,
+    Unavailable,
+}
+
+/// Reads geometry and SDR white without running GDI enumeration or querying nominal refresh.
+pub fn sample_recording_display(bounds: Rect) -> RecordingDisplaySample {
+    use RecordingDisplaySample::*;
+    let Some((paths, modes)) = display_paths() else {
+        return Unavailable;
+    };
+    let mut unknown = false;
+    let mut present = false;
+    for path in paths {
+        // SAFETY: Without QDC_VIRTUAL_MODE_AWARE the source union stores modeInfoIdx.
+        let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+        let Some(mode) = modes
+            .get(index as usize)
+            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        else {
+            unknown = true;
+            continue;
+        };
+        // SAFETY: infoType identifies sourceMode as the active member.
+        let source = unsafe { mode.Anonymous.sourceMode };
+        let rect = Rect::new(
+            source.position.x,
+            source.position.y,
+            source.width as i32,
+            source.height as i32,
+        );
+        if rect == bounds {
+            present = true;
+            if let Some(white) = sdr_white(&path) {
+                return Present { white: Some(white) };
+            }
+        }
+    }
+    if present {
+        Present { white: None }
+    } else if unknown {
+        Unavailable
+    } else {
+        Missing
     }
 }
 

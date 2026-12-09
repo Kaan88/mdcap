@@ -347,19 +347,23 @@ Ten standalone Tab scripts each saved a live sample and exited normally. Tab to 
 
 - Low disk stops admission and finishes with the DiskLow notice. ItemClosed and
   GeometryChanged stop with TargetClosed. DeviceLost and encoder errors enter Quiesce.
-  If the disk is still writable, Quiesce tries to drain the encoder and finishes the
-  buffered mux fragment even when encoder drain fails.
+  Without a discard intent, Quiesce tries to drain an unfinished encoder when the disk
+  is writable and finishes the buffered mux fragment even when encoder drain fails.
+  Stop and Quiesce drain a healthy file queue on the media worker. Only discard and a
+  stalled disk bound the file-worker close.
 - A failed write publishes only through the file worker's last acknowledged byte boundary.
-  A salvaged clip is journaled as Finished while the control snapshot keeps its Failed notice.
-  If publication cannot complete, the part or clip and recording marker stay available for
-  recovery.
-- The recorder checks the selected display and re-reads its SDR white level once a second.
-  A missing display or a changed capture rectangle stops the take.
+  A salvaged clip is journaled as Finished. Its Failed control snapshot carries the
+  measured publication duration in `kept_100ns` for the tray. If publication cannot
+  complete, the part or clip and recording marker stay available for recovery.
+- The display watcher queries DisplayConfig once a second off the media thread. It
+  keeps the previous SDR white on a lookup miss. Two consecutive topology snapshots
+  without the target rectangle stop the take.
 - Confirmed discard writes a separate recording-discard intent while holding the lease.
   Deleted precedes removal of the part, clip and metadata. Other files in the folder are
   preserved. Empty discard performs the same transaction after verifying there is no media.
-  The library cleanup replays interrupted intents, and R3b must check intents and Deleted
-  before publishing or offering media. Pipe disconnect does not confirm a discard.
+  Cleanup retires the recording marker before removing the intent. Recovery replays
+  the intent and checks for Deleted before handling media. A failed discard keeps its
+  lease for retry. Pipe disconnect does not confirm a discard.
 
 ### Other open R14a review items
 

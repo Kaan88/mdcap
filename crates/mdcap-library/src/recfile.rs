@@ -481,7 +481,8 @@ impl RecFileWorker {
 }
 
 /// Dropping waits only [`DROP_WAIT`] and then abandons the worker, so a backlog can be lost.
-/// The Stop path must call [`RecFileWorker::close`] with a real deadline instead.
+/// Orderly shutdown uses [`RecFileWorker::drain`]. Discard and stalled-disk shutdown can
+/// use [`RecFileWorker::close`] to limit how long they wait.
 impl Drop for RecFileWorker {
     fn drop(&mut self) {
         self.finish(DROP_WAIT);

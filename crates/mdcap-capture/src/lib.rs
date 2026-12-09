@@ -24,7 +24,9 @@ pub use desktop::{
     process_usage, recording_display_mode, window_process_created,
 };
 pub use gdi_bench::benchmark_gdi;
-pub use gpu::{GpuCancel, GpuJob, display_idle_ms};
+pub use gpu::{
+    GpuCancel, GpuJob, RecordingDisplaySample, display_idle_ms, sample_recording_display,
+};
 pub use hdr::{Exact, FrameDecision, LateFrame, PrepareError, Reconstruction};
 pub use hover::hover_probe;
 pub use jxr::encode_jxr;

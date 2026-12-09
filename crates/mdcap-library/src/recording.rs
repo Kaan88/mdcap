@@ -101,7 +101,8 @@ impl StartedRecording {
         Arc::strong_count(&self.lease) == 1
     }
 
-    pub(crate) fn discard_requested(&self, root: &Path) -> io::Result<bool> {
+    /// Whether a confirmed discard is already durable for this recording.
+    pub fn discard_requested(&self, root: &Path) -> io::Result<bool> {
         discard::intent_path(root, self.id).try_exists()
     }
 

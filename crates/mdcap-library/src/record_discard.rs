@@ -10,6 +10,7 @@ const EXTENSION: &str = "recording-discard";
 enum Step {
     Intent,
     Deleted,
+    MarkerRemoved,
 }
 
 pub(super) fn intent_path(root: &Path, id: CaptureId) -> PathBuf {
@@ -19,8 +20,16 @@ pub(super) fn intent_path(root: &Path, id: CaptureId) -> PathBuf {
 /// Persists a confirmed discard before closing the file worker. Recovery will finish it
 /// once the recording lease is no longer held.
 pub fn request_recording_discard(root: &Path, started: &StartedRecording) -> io::Result<()> {
+    check_marker_path(root, started)?;
     let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
-    install_intent(root, started, &read_ids(root, None)?)
+    let ids = read_ids(root, None)?;
+    if !ordinary_file(&started.marker)?
+        && ids.recorded.contains(&started.id)
+        && ids.deleted.contains(&started.id)
+    {
+        return Ok(());
+    }
+    install_intent(root, started, &ids)
 }
 
 pub(crate) fn recording_discard_id(path: &Path) -> Option<CaptureId> {
@@ -32,21 +41,22 @@ pub(crate) fn recording_discard_id(path: &Path) -> Option<CaptureId> {
 }
 
 /// Deletes a confirmed take after its file worker has released the recording lease.
-pub fn discard_recording(root: &Path, started: StartedRecording) -> io::Result<()> {
+pub fn discard_recording(root: &Path, started: &StartedRecording) -> io::Result<()> {
     discard_with(root, started, false, |_| Ok(()))
 }
 
 /// Discards a drained take only when its part is absent, empty, or an init segment.
-pub fn discard_empty_recording(root: &Path, started: StartedRecording) -> io::Result<()> {
+pub fn discard_empty_recording(root: &Path, started: &StartedRecording) -> io::Result<()> {
     discard_with(root, started, true, |_| Ok(()))
 }
 
 fn discard_with(
     root: &Path,
-    started: StartedRecording,
+    started: &StartedRecording,
     empty: bool,
     checkpoint: impl Fn(Step) -> io::Result<()>,
 ) -> io::Result<()> {
+    check_marker_path(root, started)?;
     if !started.owns_lease_alone() {
         return Err(io::Error::other(
             "The file worker still holds the recording lease",
@@ -54,12 +64,15 @@ fn discard_with(
     }
     let exists = safe_capture_directory(root, &started.directory)?;
     if empty && exists {
-        verify_empty(&started)?;
+        verify_empty(started)?;
     }
 
     let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
     let ids = read_ids(root, None)?;
-    install_intent(root, &started, &ids)?;
+    if !ordinary_file(&started.marker)? {
+        return finish_intent_without_marker(root, started.id, &ids);
+    }
+    install_intent(root, started, &ids)?;
     checkpoint(Step::Intent)?;
     complete(
         root,
@@ -90,9 +103,7 @@ fn install_intent(root: &Path, started: &StartedRecording, ids: &JournalIds) -> 
         .ok_or_else(|| io::Error::other("Invalid recording discard path"))?;
     let mut lease = started.lease.as_ref();
     lease.rewind()?;
-    if started.marker != tmp.join(format!("{}.{MARKER_EXTENSION}", started.id))
-        || marker_directory(root, &mut lease, started.id)?.as_ref() != Some(&started.directory)
-    {
+    if marker_directory(root, &mut lease, started.id)?.as_ref() != Some(&started.directory) {
         return Err(io::Error::other(
             "The discard does not match its recording lease",
         ));
@@ -106,6 +117,19 @@ fn install_intent(root: &Path, started: &StartedRecording, ids: &JournalIds) -> 
         replace_small(&intent, relative.as_bytes())?;
     }
     sync_dir(&tmp)
+}
+
+fn check_marker_path(root: &Path, started: &StartedRecording) -> io::Result<()> {
+    if started.marker
+        != root
+            .join("tmp")
+            .join(format!("{}.{MARKER_EXTENSION}", started.id))
+    {
+        return Err(io::Error::other(
+            "The discard does not match its recording lease",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_empty(started: &StartedRecording) -> io::Result<()> {
@@ -145,9 +169,8 @@ pub fn resume_recording_discard(
     }
     let marker = tmp.join(format!("{id}.{MARKER_EXTENSION}"));
     if !ordinary_file(&marker)? {
-        return Err(io::Error::other(
-            "The discard is missing its recording marker",
-        ));
+        finish_intent_without_marker(root, id, &read_ids(root, deadline)?)?;
+        return Ok(true);
     }
     let mut lease = OpenOptions::new().read(true).write(true).open(&marker)?;
     match lease.try_lock() {
@@ -171,6 +194,18 @@ pub fn resume_recording_discard(
     }
     complete(root, id, &marker, &directory, &ids, |_| Ok(()))?;
     Ok(true)
+}
+
+fn finish_intent_without_marker(root: &Path, id: CaptureId, ids: &JournalIds) -> io::Result<()> {
+    if !ids.recorded.contains(&id) || !ids.deleted.contains(&id) {
+        return Err(io::Error::other(
+            "The discard is missing its recording marker",
+        ));
+    }
+    // The marker was retired only after syncing the owned-file cleanup.
+    journal_tail(root)?.0.sync_all()?;
+    remove(&intent_path(root, id))?;
+    sync_dir(&root.join("tmp"))
 }
 
 fn read_intent(path: &Path) -> io::Result<String> {
@@ -218,9 +253,10 @@ fn complete(
         }
     }
     let tmp = root.join("tmp");
-    remove(&intent_path(root, id))?;
-    sync_dir(&tmp)?;
     remove(marker)?;
+    sync_dir(&tmp)?;
+    checkpoint(Step::MarkerRemoved)?;
+    remove(&intent_path(root, id))?;
     sync_dir(&tmp)
 }
 
@@ -281,11 +317,11 @@ mod tests {
             )
             .unwrap();
         }
-        discard_with(&root, started, empty, |step| {
-            let stop_at = if point == "deleted" {
-                Step::Deleted
-            } else {
-                Step::Intent
+        discard_with(&root, &started, empty, |step| {
+            let stop_at = match point.as_str() {
+                "deleted" => Step::Deleted,
+                "marker-removed" => Step::MarkerRemoved,
+                _ => Step::Intent,
             };
             if step == stop_at {
                 fs::write(root.join("ready"), id.to_text())?;
@@ -309,7 +345,7 @@ mod tests {
 
     #[test]
     fn interrupted_recording_discard_replays_the_intent_and_preserves_other_files() {
-        for point in ["intent", "deleted", "empty-intent"] {
+        for point in ["intent", "deleted", "marker-removed", "empty-intent"] {
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -346,7 +382,17 @@ mod tests {
                 "the discard intent must survive the crash"
             );
             let capture = root.join(fs::read_to_string(&intent).unwrap());
-            assert!(capture.join(PART_FILE).exists());
+            let marker = root.join("tmp").join(format!("{id}.{MARKER_EXTENSION}"));
+            if point == "marker-removed" {
+                assert!(
+                    !marker.exists(),
+                    "retire the marker before removing the intent"
+                );
+                assert!(!capture.join(PART_FILE).exists());
+            } else {
+                assert!(marker.exists());
+                assert!(capture.join(PART_FILE).exists());
+            }
             assert!(
                 claim_recording(&root, id).unwrap().is_none(),
                 "a discard must block media recovery"
@@ -361,7 +407,7 @@ mod tests {
                     expected
                 );
             };
-            assert_deleted(usize::from(point == "deleted"));
+            assert_deleted(usize::from(matches!(point, "deleted" | "marker-removed")));
             if point != "deleted" {
                 let report = crate::recover_recordings(
                     &root,

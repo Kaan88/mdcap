@@ -868,23 +868,54 @@ fn discard_and_publish_race_retires_the_losing_operation() {
                 take.worker(WorkerEvent::Published),
                 Err(ControlError::IllegalTransition)
             );
-            assert_eq!(
-                take.worker(WorkerEvent::Failed(reason())),
-                Ok(Some(Effect::Quiesce))
-            );
-            assert_eq!(take.status().phase, Phase::Failed);
+            assert_eq!(take.worker(WorkerEvent::Failed(reason())), Ok(None));
+            assert_eq!(take.status().phase, Phase::Discarding);
+            assert_eq!(take.status().reason, Some(reason()));
             assert_eq!(take.status().durable, FLUSHED);
-            assert_eq!(
-                take.send(Command::RequestDiscard { selection: INITIAL }),
-                Ok(None)
-            );
-            assert_ne!(take.status().discard_confirmation, Some(confirmation));
+            assert_eq!(take.worker(WorkerEvent::Discarded), Ok(None));
+            assert_eq!(take.status().phase, Phase::Discarded);
         } else {
             assert_eq!(take.worker(WorkerEvent::Published), Ok(None));
             assert_eq!(take.send(confirm), Err(ControlError::ConfirmationMismatch));
             assert_eq!(take.status().phase, Phase::Finished);
         }
     }
+}
+
+#[test]
+fn kept_duration_requires_publication_and_clears_when_discarding() {
+    let mut take = Fixture::new();
+    take.running();
+    take.worker(WorkerEvent::Flushed(FLUSHED)).unwrap();
+    let kept = WorkerEvent::PrefixKept {
+        end_100ns: FLUSHED.end_100ns,
+    };
+    assert_eq!(
+        take.worker(kept.clone()),
+        Err(ControlError::IllegalTransition)
+    );
+    assert_eq!(
+        take.worker(WorkerEvent::Failed(reason())),
+        Ok(Some(Effect::Quiesce))
+    );
+    assert_eq!(take.status().kept_100ns, None);
+    assert_eq!(take.worker(kept.clone()), Ok(None));
+    assert_eq!(take.status().phase, Phase::Failed);
+    assert_eq!(take.status().reason, Some(reason()));
+    assert_eq!(take.status().kept_100ns, Some(FLUSHED.end_100ns));
+    take.send(Command::RequestDiscard { selection: INITIAL })
+        .unwrap();
+    assert_eq!(take.status().kept_100ns, Some(FLUSHED.end_100ns));
+    let confirmation = take.status().discard_confirmation.unwrap();
+    take.send(Command::AnswerDiscard {
+        selection: INITIAL,
+        confirmation,
+        confirm: true,
+    })
+    .unwrap();
+    assert_eq!(take.worker(kept), Err(ControlError::IllegalTransition));
+    assert_eq!(take.worker(WorkerEvent::Discarded), Ok(None));
+    assert_eq!(take.status().kept_100ns, None);
 }
 
 #[test]

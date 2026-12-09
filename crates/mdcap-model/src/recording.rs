@@ -194,7 +194,7 @@ pub enum Reason {
     },
     /// Free space fell below the recorder's floor. The recording ended normally and was kept.
     DiskLow { free_bytes: u64 },
-    /// The recorded window closed. The recording stopped and its prefix was kept.
+    /// The capture target changed or closed.
     TargetClosed,
     /// The recorded window was minimized. The recording is paused until an explicit resume.
     TargetMinimized,
@@ -238,6 +238,8 @@ pub struct Status {
     pub dropped_frames: u64,
     pub discard_confirmation: Option<u64>,
     pub reason: Option<Reason>,
+    /// Duration of a playable prefix published after a fault, in 100 ns units.
+    pub kept_100ns: Option<u64>,
     /// Recent sound level in percent (0 to 100), when the recording has sound.
     pub sound_level: Option<u8>,
 }
@@ -327,14 +329,19 @@ pub enum WorkerEvent {
     /// The discard transaction completed, including an empty take found during finalization.
     /// The `Reserved` notification might still be in transit.
     Discarded,
+    /// The discard transaction itself failed and may be retried.
+    DiscardFailed(Reason),
+    /// A playable prefix was published after the recorder failed.
+    PrefixKept {
+        end_100ns: u64,
+    },
     Warning(Option<Reason>),
     Failed(Reason),
     /// Free space fell below the floor. Ends the recording normally with a notice; file kept.
     DiskLow {
         free_bytes: u64,
     },
-    /// The recorded window closed. Stops the recording and keeps the prefix. The worker sends
-    /// the `Target*` events only for window targets.
+    /// The capture target changed or closed. Stops the recording and keeps the prefix.
     TargetClosed,
     /// The recorded window was minimized. Pauses until the user resumes explicitly.
     TargetMinimized,
@@ -386,6 +393,7 @@ impl Recorder {
                 dropped_frames: 0,
                 discard_confirmation: None,
                 reason: None,
+                kept_100ns: None,
                 sound_level: None,
             },
             initial_monitor: None,
@@ -709,6 +717,7 @@ impl Recorder {
     fn begin_discard(&mut self, effect: Effect) -> Effect {
         self.pending_completion = None;
         self.status.discard_confirmation = None;
+        self.status.kept_100ns = None;
         self.status.phase = Phase::Discarding;
         self.status.desired = Some(DesiredState::Stopped);
         effect
@@ -806,6 +815,12 @@ impl Recorder {
             DrainedEmpty if phase == Phase::Stopping => {
                 Ok(Some(self.begin_discard(Effect::DiscardEmpty)))
             }
+            PrefixKept { end_100ns }
+                if phase == Phase::Failed && self.status.capture_id.is_some() && end_100ns > 0 =>
+            {
+                self.status.kept_100ns = Some(end_100ns);
+                Ok(None)
+            }
             Published if phase == Phase::Finalizing => {
                 self.status.phase = Phase::Finished;
                 self.status.discard_confirmation = None;
@@ -813,6 +828,12 @@ impl Recorder {
             }
             Discarded if matches!(phase, Phase::Discarding | Phase::Finalizing) => {
                 Ok(self.complete(Completion::Discarded))
+            }
+            DiscardFailed(reason) if phase == Phase::Discarding => Ok(Some(self.fail(reason))),
+            Failed(reason) if phase == Phase::Discarding => {
+                // A queued media failure does not settle the outstanding discard.
+                self.status.reason = Some(reason);
+                Ok(None)
             }
             DiskLow { free_bytes } if is_active(phase) => {
                 Ok(Some(self.stop_with(Reason::DiskLow { free_bytes })))
@@ -883,7 +904,6 @@ impl Recorder {
                         | Phase::Paused
                         | Phase::Stopping
                         | Phase::Finalizing
-                        | Phase::Discarding
                 ) =>
             {
                 Ok(Some(self.fail(reason)))
@@ -904,6 +924,7 @@ impl Recorder {
             }
             Completion::Discarded => {
                 self.status.phase = Phase::Discarded;
+                self.status.kept_100ns = None;
                 None
             }
         }

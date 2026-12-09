@@ -66,6 +66,8 @@ pub struct Finish {
     pub path: PathBuf,
     pub published: Published,
     pub duration_ms: u64,
+    /// Presentation length before rounding to milliseconds.
+    pub duration_100ns: u64,
     pub bytes: u64,
     /// Why the progressive rewrite was skipped or abandoned, when it was.
     pub fallback: Option<String>,
@@ -224,7 +226,7 @@ fn finish_with_extra(
     require_drained(root, &started, close)?;
     let (scan, len) = scan_recording_part(&mut File::open(started.part_path())?)?;
     if len == 0 {
-        discard_empty_recording(root, started)?;
+        discard_empty_recording(root, &started)?;
         return Ok(None);
     }
     let scanned = movie_of(scan, len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -298,10 +300,12 @@ pub(crate) fn finish_details(
     fallback: Option<String>,
 ) -> io::Result<Finish> {
     let bytes = fs::metadata(&path)?.len();
+    let duration_100ns = presentation_end(movie);
     Ok(Finish {
         path,
         published,
-        duration_ms: duration_ms(movie),
+        duration_ms: duration_100ns.div_ceil(10_000),
+        duration_100ns,
         bytes,
         fallback,
     })
@@ -395,15 +399,15 @@ pub(crate) fn publish_part(
     finish_details(clip, movie, Published::Fragmented, Some(fallback))
 }
 
-/// The movie's presentation length, rounded up to a millisecond.
-fn duration_ms(movie: &Movie) -> u64 {
+/// The movie's presentation length in 100 ns units.
+fn presentation_end(movie: &Movie) -> u64 {
     let end = movie
         .tracks
         .iter()
         .map(|t| t.presentation_end_100ns())
         .max()
         .unwrap_or(0);
-    (end.max(0) as u64).div_ceil(10_000)
+    end.max(0) as u64
 }
 
 enum Rewrote {
