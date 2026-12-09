@@ -238,11 +238,15 @@ impl Session {
                     self.drops,
                 )
                 .map_err(|e| io_diagnostic("finish", e))?;
-                eprintln!(
-                    "record: published {} bytes ({} ms)",
-                    finished.bytes, finished.duration_ms
-                );
-                Some(Published)
+                if let Some(finished) = finished {
+                    eprintln!(
+                        "record: published {} bytes ({} ms)",
+                        finished.bytes, finished.duration_ms
+                    );
+                    Some(Published)
+                } else {
+                    Some(Discarded)
+                }
             }
             Effect::DiscardEmpty => {
                 if let Some(recording) = self.recording.take() {

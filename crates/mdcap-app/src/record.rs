@@ -10,8 +10,9 @@
 //!
 //! Lifetime contract for spawners (the tray):
 //!
-//! - With no active client, an Idle recorder exits after [`IDLE_EXIT`]; passive watchers do not keep it alive. An Arming/Armed attempt is
-//!   cancelled if its picker disconnects, exits, or reaches [`ABANDON`].
+//! - With no active client, an Idle recorder exits after [`IDLE_EXIT`]; passive watchers do not
+//!   keep it alive. An Arming/Armed attempt is cancelled if its picker disconnects, exits,
+//!   or reaches [`ABANDON`].
 //! - In a terminal phase the recorder exits after outstanding work settles and no active client
 //!   remains. The bounded exit flush delivers final status to passive watchers.
 //! - A spawner that finds the singleton taken connects and asks for a snapshot. If the pipe
@@ -47,9 +48,9 @@ use mdcap_proto::{
 #[path = "record/video.rs"]
 mod video;
 
-/// How long a recorder with no client and nothing armed waits before it exits.
+/// How long an idle recorder with no active client waits before it exits.
 pub const IDLE_EXIT: Duration = Duration::from_secs(60);
-/// The maximum time between Arm and Accept.
+/// Maximum picker silence while armed. The picker sends periodic snapshots while choosing.
 pub const ABANDON: Duration = Duration::from_secs(30);
 /// How often the control loop looks at the clock when no input arrives.
 const TICK: Duration = Duration::from_millis(500);
@@ -62,7 +63,7 @@ const FLUSH: Duration = Duration::from_millis(500);
 /// The pause after a failed accept.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-trait Effects {
+pub(crate) trait Effects {
     fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch;
 
     fn validate(&self, _: &Command, _: &Status) -> Result<(), ControlError> {
@@ -70,7 +71,7 @@ trait Effects {
     }
 }
 
-enum Dispatch {
+pub(crate) enum Dispatch {
     Pending,
     Done(Option<WorkerEvent>),
 }
@@ -107,7 +108,7 @@ struct Picker {
 }
 
 /// The recorder serializes client requests and worker updates.
-struct Host<W: Effects> {
+pub(crate) struct Host<W: Effects> {
     recorder: Recorder,
     worker: W,
     pending: usize,
@@ -121,7 +122,7 @@ struct Host<W: Effects> {
 }
 
 impl<W: Effects> Host<W> {
-    fn new(session: SessionToken, worker: W, now: Instant) -> Self {
+    pub(crate) fn new(session: SessionToken, worker: W, now: Instant) -> Self {
         let recorder = Recorder::new(session);
         let pushed = recorder.status().sequence;
         Self {
@@ -198,6 +199,12 @@ impl<W: Effects> Host<W> {
             {
                 self.alone_since = None;
             }
+        }
+        if let Some(picker) = &mut self.picker
+            && picker.client == client
+            && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
+        {
+            picker.armed_at = now;
         }
         let status = self.recorder.status();
         if was_idle

@@ -32,9 +32,10 @@ pub use live::{
     wait_for_live_worker,
 };
 pub use mdcap_recorder_ipc::{
-    PipeConn, PipeServer, PipeStop, RecorderSingleton, Signal, claim_recorder, connect_recorder,
-    current_session_id, current_user_sid, process_identity, process_identity_is_alive,
-    process_identity_of, process_user_sid, recorder_names, recorder_signal_name,
+    PipeConn, PipeServer, PipeStop, RecorderProcess, RecorderSingleton, Signal, claim_recorder,
+    connect_recorder, current_session_id, current_user_sid, process_identity,
+    process_identity_is_alive, process_identity_of, process_user_sid, recorder_exists,
+    recorder_names, recorder_signal_name, start_recorder_process,
 };
 pub use overlay::{
     EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, HiddenSurfaces, Key,

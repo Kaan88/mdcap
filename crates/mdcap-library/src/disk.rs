@@ -42,6 +42,24 @@ pub(super) fn same_volume(a: &Path, b: &Path) -> bool {
         .is_some_and(|(a, b)| a == b)
 }
 
+pub(super) fn file_identity(file: &File) -> io::Result<(u64, u128)> {
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: The handle is live and the output buffer is a writable FILE_ID_INFO.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(os_error)?;
+    Ok((
+        info.VolumeSerialNumber,
+        u128::from_le_bytes(info.FileId.Identifier),
+    ))
+}
+
 fn volume(path: &Path) -> io::Result<Vec<u16>> {
     let path = wide(&path.canonicalize()?)?;
     let mut mount = vec![0; 32_768];

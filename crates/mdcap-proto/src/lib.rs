@@ -106,6 +106,8 @@ pub enum FromChild {
         /// arrives as one line.
         reason: String,
     },
+    /// Diagnostic detail for the resident log, without a user-facing failure notice.
+    Diagnostic { detail: String },
 }
 
 /// What happened to a finished capture.
@@ -128,6 +130,8 @@ pub enum Outcome {
     Cancelled,
     /// Thrown away: nothing was copied and nothing was kept.
     Discarded,
+    /// The recorder has reserved the take and owns it now.
+    RecordingStarted,
 }
 
 impl Outcome {
@@ -141,6 +145,7 @@ impl Outcome {
             Outcome::OpenedInEditor => "opened-in-editor",
             Outcome::Cancelled => "cancelled",
             Outcome::Discarded => "discarded",
+            Outcome::RecordingStarted => "recording-started",
         }
     }
 
@@ -156,6 +161,7 @@ impl Outcome {
             "opened-in-editor" => Some(Outcome::OpenedInEditor),
             "cancelled" => Some(Outcome::Cancelled),
             "discarded" => Some(Outcome::Discarded),
+            "recording-started" => Some(Outcome::RecordingStarted),
             _ => None,
         }
     }
@@ -222,6 +228,9 @@ impl FromChild {
                 format!("{VERSION}\tdone\t{}\t{}\n", escape(id), outcome.to_text())
             }
             FromChild::Failed { reason } => format!("{VERSION}\tfailed\t{}\n", escape(reason)),
+            FromChild::Diagnostic { detail } => {
+                format!("{VERSION}\tdiagnostic\t{}\n", escape(detail))
+            }
         }
     }
 
@@ -243,6 +252,9 @@ impl FromChild {
             }),
             "failed" => Ok(FromChild::Failed {
                 reason: unescape_field(&fields, 1, "reason")?,
+            }),
+            "diagnostic" => Ok(FromChild::Diagnostic {
+                detail: unescape_field(&fields, 1, "detail")?,
             }),
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }

@@ -84,6 +84,7 @@ fn a_torn_tail_is_ignored() {
     let (file, _, _) = record(Codec::H264, &fr, true, Cutting::After(10_000_000));
     let whole = read_fragmented_index(&mut Cursor::new(&file)).unwrap();
     assert_eq!((whole.problem, whole.lost_bytes()), (None, 0));
+    assert!(!whole.truncated_at_eof);
     let whole = whole.movie;
     for cut_at in [file.len() - 1, file.len() - 500, file.len() * 2 / 3] {
         let torn = &file[..cut_at];
@@ -94,6 +95,9 @@ fn a_torn_tail_is_ignored() {
             (sc.whole_end, sc.fragments, sc.problem, cut_at as u64)
         );
         assert!(f.problem.is_some() && f.lost_bytes() > 0);
+        if cut_at == file.len() - 1 {
+            assert!(f.truncated_at_eof);
+        }
         let m = f.movie;
         // Exactly what the in-memory scan keeps (small fixture), and a prefix of the whole.
         assert_eq!(Some(&m), scan(torn).movie.as_ref());
@@ -101,6 +105,21 @@ fn a_torn_tail_is_ignored() {
         assert!(v.samples.len() < whole.video().unwrap().samples.len());
         assert!(!v.samples.is_empty());
     }
+}
+
+#[test]
+fn a_torn_fragment_separated_from_the_prefix_is_not_a_discardable_tail() {
+    let fr = frames(Codec::H264, 150, 30, 60, false);
+    let (file, _, _) = record(Codec::H264, &fr, true, Cutting::After(10_000_000));
+    let last = find(&file, &["moof"]).last().unwrap().start;
+    let mut gap = file[..last].to_vec();
+    gap.extend(b"\0\0\0\x08free");
+    gap.extend_from_slice(&file[last..file.len() - 1]);
+
+    let index = read_fragmented_index(&mut Cursor::new(gap)).unwrap();
+    assert_eq!(index.whole_end, last as u64);
+    assert!(index.problem.is_some());
+    assert!(!index.truncated_at_eof);
 }
 
 #[test]
@@ -242,6 +261,7 @@ fn damage_mid_file_is_reported_apart_from_a_torn_tail() {
     file[tfhd.body + 4..tfhd.body + 8].copy_from_slice(&99u32.to_be_bytes());
     let f = read_fragmented_index(&mut Cursor::new(&file)).unwrap();
     assert_eq!(f.problem, Some("a fragment header is damaged"));
+    assert!(!f.truncated_at_eof);
     assert!(f.fragments >= 1);
     // Most of the file is lost, unlike a torn last box.
     assert!(f.lost_bytes() > file.len() as u64 / 3, "{}", f.lost_bytes());
