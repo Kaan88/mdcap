@@ -15,3 +15,7 @@ pub use source::{
     BorderOutcome, CaptureSource, Crop, Frame, Pixel, SourceError, SourceOptions, SourceStats,
     Target, WgcSource, plan_crop, qpc_ticks,
 };
+
+pub use window::{
+    Fit, WindowEvent, WindowOptions, WindowSource, plan_fit, plan_fit_unscaled, reason_for_error,
+};

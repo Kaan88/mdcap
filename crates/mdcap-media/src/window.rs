@@ -12,7 +12,7 @@
 //!   scaled down when it is larger in either direction, never scaled up, centered, with black
 //!   bars. Scaling is done by the D3D11 video processor; if the processor refuses (for example
 //!   for half-float pictures) the content is copied unscaled, centered and cropped.
-//! - **Minimized and closed.** A minimized window delivers no pictures; the source reports
+//! - **Minimized and closed.** A minimized, hidden, or cloaked window delivers no pictures; the source reports
 //!   [`WindowEvent::Minimized`] once (and [`WindowEvent::Restored`] when it comes back) for the
 //!   recorder to map to `Reason::TargetMinimized` (auto-pause). A closed window ends
 //!   [`CaptureSource::next_frame`] with [`SourceError::ItemClosed`], which maps to
@@ -57,6 +57,7 @@ use windows::{
                 ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
                 ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
             },
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Dxgi::Common::DXGI_RATIONAL,
         },
         System::{
@@ -66,7 +67,9 @@ use windows::{
                 Graphics::Capture::IGraphicsCaptureItemInterop,
             },
         },
-        UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow},
+        UI::WindowsAndMessaging::{
+            GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        },
     },
     core::{IInspectable, Interface, factory},
 };
@@ -90,9 +93,9 @@ pub struct WindowOptions {
 /// A change of the followed window the recorder acts on. Edge triggered: each is reported once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowEvent {
-    /// The window was minimized; no pictures come until it is restored.
+    /// The window is minimized, hidden, or cloaked; no pictures come until it is restored.
     Minimized,
-    /// The window came back from minimized.
+    /// The window is visible, uncloaked, and no longer minimized.
     Restored,
 }
 
@@ -195,8 +198,25 @@ fn same_window(hwnd: HWND, pid: u32) -> bool {
 }
 
 fn is_minimized(hwnd: HWND) -> bool {
-    // SAFETY: A plain query.
-    unsafe { IsIconic(hwnd).as_bool() }
+    // SAFETY: Plain queries; on DWM failure retain the visibility and iconic results.
+    unsafe {
+        let mut cloaked = 0u32;
+        let result = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        unavailable(
+            IsIconic(hwnd).as_bool(),
+            IsWindowVisible(hwnd).as_bool(),
+            result.is_ok() && cloaked != 0,
+        )
+    }
+}
+
+fn unavailable(iconic: bool, visible: bool, cloaked: bool) -> bool {
+    iconic || !visible || cloaked
 }
 
 /// The video processor for one content size into the canvas.
@@ -228,8 +248,9 @@ pub struct WindowSource {
     ring: Vec<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     next: usize,
     scaler: Option<Scaler>,
-    /// Set once the video processor refused; the unscaled fallback is used from then on.
+    /// Whether the most recent scaling attempt failed.
     scaler_failed: bool,
+    scaling_error: Option<SourceError>,
     minimized: bool,
     events: Vec<WindowEvent>,
     frequency: i64,
@@ -249,7 +270,7 @@ impl WindowSource {
             return Err(SourceError::ItemClosed);
         }
         if is_minimized(options.hwnd) {
-            return Err(other("The window is minimized"));
+            return Err(SourceError::WindowUnavailable);
         }
         pin_capture_runtime()?;
         let mut r = RECT::default();
@@ -363,6 +384,7 @@ impl WindowSource {
                 next: 0,
                 scaler: None,
                 scaler_failed: false,
+                scaling_error: None,
                 minimized: false,
                 events: Vec::new(),
                 frequency,
@@ -387,6 +409,11 @@ impl WindowSource {
     /// Whether resized content is being fitted unscaled because the video processor refused.
     pub fn scaling_unavailable(&self) -> bool {
         self.scaler_failed
+    }
+
+    /// The most recent scaling failure, if any, since the last successful scaling attempt.
+    pub fn scaling_error(&self) -> Option<&SourceError> {
+        self.scaling_error.as_ref()
     }
 
     fn check_alive(&mut self) -> Result<(), SourceError> {
@@ -419,19 +446,22 @@ impl WindowSource {
     }
 
     /// Builds (or reuses) the video processor for `content` into the canvas; `None` when the
-    /// processor refuses, after which the unscaled fallback is used.
+    /// processor refuses, for which this frame uses the unscaled fallback.
     fn scaler(&mut self, content: (u32, u32)) -> Option<&Scaler> {
-        if self.scaler_failed {
-            return None;
-        }
         if self.scaler.as_ref().is_some_and(|s| s.content != content) {
             self.scaler = None;
         }
         if self.scaler.is_none() {
             match self.build_scaler(content) {
-                Ok(s) => self.scaler = Some(s),
-                Err(_) => {
+                Ok(s) => {
+                    self.scaler = Some(s);
+                    self.scaler_failed = false;
+                    self.scaling_error = None;
+                }
+                Err(error) => {
                     self.scaler_failed = true;
+                    self.scaling_error = Some(error);
+                    self.stats.scaling_failures += 1;
                     return None;
                 }
             }
@@ -440,6 +470,9 @@ impl WindowSource {
     }
 
     fn build_scaler(&self, content: (u32, u32)) -> Result<Scaler, SourceError> {
+        if matches!(self.pixel, Pixel::Fp16) {
+            return Err(SourceError::Fp16ScalingUnsupported);
+        }
         let rate = DXGI_RATIONAL {
             Numerator: 60,
             Denominator: 1,
@@ -584,12 +617,17 @@ impl WindowSource {
                 let input = s.input.clone();
                 let src = one_pixel_box(0, 0, used.0, used.1);
                 context.CopySubresourceRegion(&input, 0, 0, 0, 0, whole, 0, Some(&src));
-                if blit(&context, s, slot, scaled, canvas).is_ok() {
+                let result = blit(&context, s, slot, scaled, canvas);
+                if result.is_ok() {
+                    self.scaler_failed = false;
+                    self.scaling_error = None;
                     context.Flush();
                     return;
                 }
+                self.scaling_error = result.err();
                 self.scaler = None;
                 self.scaler_failed = true;
+                self.stats.scaling_failures += 1;
             }
             if !fit.covers(canvas) {
                 context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
@@ -650,6 +688,13 @@ unsafe fn blit(
     let _ = &s.enumerator;
     // SAFETY: The caller guarantees the device; the rectangles are inside their textures.
     unsafe {
+        // Full-range RGB, BT.709 matrix; RGB_Range and YCbCr_xvYCC are zero.
+        let colorspace = windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: 1 << 2,
+        };
+        vc.VideoProcessorSetStreamAutoProcessingMode(&s.processor, 0, false);
+        vc.VideoProcessorSetStreamColorSpace(&s.processor, 0, &colorspace);
+        vc.VideoProcessorSetOutputColorSpace(&s.processor, &colorspace);
         vc.VideoProcessorSetOutputTargetRect(&s.processor, true, Some(&target));
         vc.VideoProcessorSetOutputBackgroundColor(&s.processor, false, &black);
         vc.VideoProcessorSetStreamFrameFormat(
@@ -774,6 +819,14 @@ mod tests {
         assert_eq!(f.src, Rect::new(100, 0, 800, 500));
         assert_eq!(f.dst, Rect::new(0, 50, 800, 500));
         assert!(f.unscaled());
+    }
+
+    #[test]
+    fn unavailable_window_states() {
+        assert!(!unavailable(false, true, false));
+        assert!(unavailable(true, true, false));
+        assert!(unavailable(false, false, false));
+        assert!(unavailable(false, true, true));
     }
 
     #[test]
@@ -954,6 +1007,13 @@ mod tests {
         assert!(black(at(&s, 50, 150)) && black(at(&s, 200, 50)));
         assert!(red(at(&s, 101, 101)) && red(at(&s, 298, 198)) && red(at(&s, 200, 150)));
 
+        // Hiding a tray-style window follows the same pause and restore path.
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        assert!(settle(&mut src, 300).is_none());
+        assert_eq!(src.take_event(), Some(WindowEvent::Minimized));
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        assert!(settle(&mut src, 600).is_some());
+        assert_eq!(src.take_event(), Some(WindowEvent::Restored));
         // SAFETY: Minimizes the test window without activating anything.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
         settle(&mut src, 400);
