@@ -252,14 +252,28 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 impl RecFileWorker {
-    /// Creates `part` (it must not exist) and starts the worker. The volume of its folder is
-    /// checked after acks of batches with bytes, at most once a second. Events arrive on the
-    /// receiver; the channel may never disconnect (the handle keeps a sender), so consumers
-    /// must poll it with `recv_timeout` or `try_recv`.
+    /// Creates the recording's part and starts the worker, which holds the recording lease
+    /// until it exits. The volume of the part's folder is checked after acks of batches with
+    /// bytes, at most once a second. The event channel may never disconnect (the handle keeps
+    /// a sender), so consumers must poll it with `recv_timeout` or `try_recv`.
     pub fn start(
+        recording: &crate::StartedRecording,
+        limits: QueueLimits,
+        space: Arc<dyn FreeSpace>,
+    ) -> io::Result<(Self, Receiver<RecEvent>)> {
+        Self::start_part(
+            &recording.part_path(),
+            limits,
+            space,
+            Some(recording.worker_lease()),
+        )
+    }
+
+    fn start_part(
         part: &Path,
         limits: QueueLimits,
         space: Arc<dyn FreeSpace>,
+        lease: Option<Arc<std::fs::File>>,
     ) -> io::Result<(Self, Receiver<RecEvent>)> {
         let dir = part
             .parent()
@@ -273,6 +287,7 @@ impl RecFileWorker {
             limits,
             space,
             FREE_CHECK_EVERY,
+            lease,
         ))
     }
 
@@ -282,6 +297,7 @@ impl RecFileWorker {
         limits: QueueLimits,
         space: Arc<dyn FreeSpace>,
         check_every: Duration,
+        lease: Option<Arc<std::fs::File>>,
     ) -> (Self, Receiver<RecEvent>) {
         let (tx, rx) = mpsc::channel::<Job>();
         let (events, event_rx) = mpsc::channel();
@@ -290,6 +306,7 @@ impl RecFileWorker {
         let worker_shared = Arc::clone(&shared);
         let worker_events = events.clone();
         let thread = thread::spawn(move || {
+            let _lease = lease;
             run(
                 sink,
                 rx,

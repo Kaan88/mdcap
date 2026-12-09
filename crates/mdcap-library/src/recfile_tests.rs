@@ -112,7 +112,8 @@ fn gated(
         count: 0,
     };
     let dir = path.parent().unwrap().to_path_buf();
-    let (w, rx) = RecFileWorker::start_with(Box::new(sink), dir, limits, space, Duration::ZERO);
+    let (w, rx) =
+        RecFileWorker::start_with(Box::new(sink), dir, limits, space, Duration::ZERO, None);
     (w, rx, permit_tx)
 }
 
@@ -167,7 +168,7 @@ fn queue_order_matches_direct_writes_including_empty_batches() {
     drop(file);
 
     let part = dir.0.join("clip.part.mp4");
-    let (mut w, rx) = RecFileWorker::start(&part, limits(), plenty()).unwrap();
+    let (mut w, rx) = RecFileWorker::start_part(&part, limits(), plenty(), None).unwrap();
     let all = batches();
     let n = all.len();
     let with_bytes = all.iter().filter(|(b, _)| b.byte_len() > 0).count();
@@ -516,6 +517,7 @@ fn a_worker_panic_is_a_write_failure() {
         limits(),
         plenty(),
         Duration::ZERO,
+        None,
     );
     for (b, end) in batches().into_iter().take(2) {
         // The worker may already be gone for the second one.
@@ -543,8 +545,13 @@ fn a_worker_panic_is_a_write_failure() {
 fn low_disk_event_fires_once_at_the_threshold() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
-    let (mut w, rx) =
-        RecFileWorker::start(&part, limits(), Arc::new(FixedSpace(LOW_DISK_BYTES - 1))).unwrap();
+    let (mut w, rx) = RecFileWorker::start_part(
+        &part,
+        limits(),
+        Arc::new(FixedSpace(LOW_DISK_BYTES - 1)),
+        None,
+    )
+    .unwrap();
     for (b, end) in batches() {
         w.submit(b, end).unwrap();
     }
@@ -559,10 +566,11 @@ fn low_disk_event_fires_once_at_the_threshold() {
     // The recording keeps writing: low disk is a signal, not a stop.
     assert_eq!(status.acked, 4);
 
-    let (w, rx) = RecFileWorker::start(
+    let (w, rx) = RecFileWorker::start_part(
         &dir.0.join("b.mp4"),
         limits(),
         Arc::new(FixedSpace(LOW_DISK_BYTES)),
+        None,
     )
     .unwrap();
     drop(w);
@@ -586,7 +594,7 @@ fn free_space_is_read_rarely_and_never_for_empty_batches() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
     let counting = Arc::new(Counting(AtomicU32::new(0)));
-    let (mut w, _rx) = RecFileWorker::start(&part, limits(), counting.clone()).unwrap();
+    let (mut w, _rx) = RecFileWorker::start_part(&part, limits(), counting.clone(), None).unwrap();
     let all = batches();
     let with_bytes = all.iter().filter(|(b, _)| b.byte_len() > 0).count();
     assert!(with_bytes >= 2);
@@ -606,6 +614,7 @@ fn free_space_is_read_rarely_and_never_for_empty_batches() {
         limits(),
         counting.clone(),
         Duration::ZERO,
+        None,
     );
     for (b, end) in batches() {
         w.submit(b, end).unwrap();
@@ -631,6 +640,7 @@ fn repeated_free_space_read_failures_count_as_low_disk() {
         limits(),
         Arc::new(Broken),
         Duration::ZERO,
+        None,
     );
     let all = batches();
     let with_bytes: Vec<usize> = all
@@ -702,10 +712,10 @@ fn start_refuses_an_existing_part_and_a_path_without_a_folder() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
     std::fs::write(&part, b"x").unwrap();
-    assert!(RecFileWorker::start(&part, limits(), plenty()).is_err());
+    assert!(RecFileWorker::start_part(&part, limits(), plenty(), None).is_err());
     assert_eq!(std::fs::read(&part).unwrap(), b"x");
 
-    let err = RecFileWorker::start(Path::new("bare.part.mp4"), limits(), plenty())
+    let err = RecFileWorker::start_part(Path::new("bare.part.mp4"), limits(), plenty(), None)
         .err()
         .unwrap();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

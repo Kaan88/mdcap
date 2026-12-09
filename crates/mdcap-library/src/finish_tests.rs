@@ -1,0 +1,611 @@
+use super::*;
+use crate::{QueueLimits, RecFileStatus, RecFileWorker, RecordingStart, start_recording};
+use mdcap_model::{geom::Rect, journal, names::Fields};
+use mdcap_mux::fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample};
+use mdcap_mux::reader::read_sample;
+use mdcap_mux::sink::FragmentBatch;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+const HEADER: &[u8] = include_bytes!("../../mdcap-mux/tests/fixtures/h264-720.header");
+const IDR: &[u8] = include_bytes!("../../mdcap-mux/tests/fixtures/h264-720-idr.annexb");
+const SECOND: i64 = 10_000_000;
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "mdcap-finish-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Space(u64);
+
+impl FreeSpace for Space {
+    fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+        Ok(self.0)
+    }
+}
+
+const PLENTY: Space = Space(u64::MAX);
+
+fn done() -> CloseReport {
+    CloseReport {
+        status: RecFileStatus::default(),
+        finished: true,
+    }
+}
+
+/// Starts a recording and writes four real key frames through the file worker.
+fn recorded(root: &Path) -> StartedRecording {
+    let (started, worker) = recording_worker(root, Arc::new(PLENTY));
+    assert!(worker.close(Duration::from_secs(10)).finished);
+    started
+}
+
+fn recording_worker(root: &Path, space: Arc<dyn FreeSpace>) -> (StartedRecording, RecFileWorker) {
+    let started = start_fixture(root);
+    let limits = QueueLimits {
+        max_bytes: usize::MAX,
+        max_age: Duration::from_secs(3600),
+    };
+    let (mut w, _rx) = RecFileWorker::start(&started, limits, space).unwrap();
+    let key = [HEADER, IDR].concat();
+    let format = VideoFormat {
+        codec: Codec::H264,
+        colour: Default::default(),
+    };
+    let mut writer = FragmentWriter::new_at(format, None, Cutting::Caller, 0).unwrap();
+    for i in 0..4 {
+        let sample = VideoSample {
+            data: &key,
+            time: i * SECOND,
+            decode_time: None,
+            key: true,
+            cut_here: i > 0,
+        };
+        let bytes = writer.push_video(sample).unwrap();
+        w.submit(FragmentBatch::take(&mut writer, bytes), i * SECOND)
+            .unwrap();
+    }
+    let bytes = writer.finish(Some(4 * SECOND));
+    w.submit(FragmentBatch::take(&mut writer, bytes), 4 * SECOND)
+        .unwrap();
+    (started, w)
+}
+
+fn start_fixture(root: &Path) -> StartedRecording {
+    start_recording(
+        root,
+        &RecordingStart {
+            time_ms: 10,
+            fields: Fields {
+                year: 2026,
+                month: 12,
+                day: 7,
+                app: "Edge".into(),
+                title: "A page".into(),
+                ..Fields::default()
+            },
+            region: Rect::new(0, 0, 1280, 720),
+            source: "wgc",
+            extra_meta: "codec=h264\n",
+        },
+    )
+    .unwrap()
+}
+
+/// Every sample's bytes of a file, read through its index.
+fn payloads(path: &Path, fragmented: bool) -> Vec<Vec<Vec<u8>>> {
+    let mut f = File::open(path).unwrap();
+    let movie = if fragmented {
+        read_fragmented_index(&mut f).unwrap().movie
+    } else {
+        read_index(&mut f).unwrap()
+    };
+    movie
+        .tracks
+        .iter()
+        .map(|t| {
+            t.samples
+                .iter()
+                .map(|s| read_sample(&mut f, s).unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+fn finished_lines(root: &Path) -> usize {
+    let text = fs::read_to_string(root.join("journal.txt")).unwrap();
+    text.lines()
+        .filter(|l| matches!(journal::decode_line(l), Ok(Record::Finished { .. })))
+        .count()
+}
+
+fn temps(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        })
+        .count()
+}
+
+#[test]
+fn finish_publishes_a_verified_progressive_clip_and_retires_part_and_marker() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let (id, dir, part) = (started.id, started.directory.clone(), started.part_path());
+    let before = payloads(&part, true);
+    assert_eq!(before[0].len(), 4);
+    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    assert_eq!(f.published, Published::Progressive);
+    assert_eq!(f.fallback, None);
+    assert_eq!(f.path, dir.join(CLIP_FILE));
+    assert_eq!(f.duration_ms, 4000);
+    assert_eq!(f.bytes, fs::metadata(&f.path).unwrap().len());
+    assert!(!part.exists());
+    assert_eq!(temps(&dir), 0);
+    assert_eq!(payloads(&f.path, false), before);
+    // One discoverable, finished capture and nothing unfinished.
+    let state = journal::replay(&fs::read_to_string(root.0.join("journal.txt")).unwrap());
+    let c = state.get(id).unwrap();
+    assert_eq!(c.finished, Some(journal::Finished::new(4000, f.bytes)));
+    assert_eq!(finished_lines(&root.0), 1);
+    assert!(crate::unfinished_recordings(&root.0).unwrap().is_empty());
+}
+
+#[test]
+fn finish_verifies_interleaved_video_and_audio() {
+    let root = Root::new();
+    let started = start_fixture(&root.0);
+    let part = started.part_path();
+    fs::write(
+        &part,
+        include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-phase-521-56930bc.fragmented.mp4"),
+    )
+    .unwrap();
+    let before = payloads(&part, true);
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|samples| !samples.is_empty()));
+    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    assert_eq!(f.published, Published::Progressive);
+    assert_eq!(payloads(&f.path, false), before);
+}
+
+#[test]
+fn low_space_publishes_the_fragmented_part_by_rename() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let (dir, part) = (started.directory.clone(), started.part_path());
+    let raw = fs::read(&part).unwrap();
+    let before = payloads(&part, true);
+    let f = finish_recording(&root.0, started, &done(), &Space(SCRATCH_MARGIN)).unwrap();
+    assert_eq!(f.published, Published::Fragmented);
+    assert!(f.fallback.unwrap().contains("needed for the rewrite"));
+    assert!(!part.exists());
+    assert_eq!(fs::read(&f.path).unwrap(), raw);
+    assert_eq!(payloads(&f.path, true), before);
+    assert_eq!(temps(&dir), 0);
+    assert_eq!(finished_lines(&root.0), 1);
+    assert!(crate::unfinished_recordings(&root.0).unwrap().is_empty());
+}
+
+#[test]
+fn a_damaged_middle_moof_preserves_the_entire_part_as_the_clip() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let part = started.part_path();
+    let mut raw = fs::read(&part).unwrap();
+    let mut at = 0;
+    let mut moofs = 0;
+    while at < raw.len() {
+        let size = u32::from_be_bytes(raw[at..at + 4].try_into().unwrap()) as usize;
+        if &raw[at + 4..at + 8] == b"moof" {
+            moofs += 1;
+            if moofs == 2 {
+                // Damage the second moof's size, leaving the later boxes intact.
+                raw[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+                break;
+            }
+        }
+        at += size;
+    }
+    assert_eq!(moofs, 2);
+    fs::write(&part, &raw).unwrap();
+    let scan = read_fragmented_index(&mut File::open(&part).unwrap()).unwrap();
+    assert_eq!(scan.fragments, 1);
+    assert!(scan.whole_end < scan.file_len);
+
+    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    assert_eq!(f.published, Published::Fragmented);
+    assert!(f.fallback.unwrap().contains(scan.problem.unwrap()));
+    assert_eq!(fs::read(&f.path).unwrap(), raw);
+    assert_eq!(f.bytes, raw.len() as u64);
+}
+
+#[test]
+fn a_corrupted_middle_sample_rejects_the_rewrite() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let raw = fs::read(started.part_path()).unwrap();
+    let dir = started.directory.clone();
+    let f = finish_after_editing_temp(&root.0, started, |file| {
+        let movie = read_index(file)?;
+        let offset = movie.tracks[0].samples[1].offset;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut byte = [0];
+        file.read_exact(&mut byte)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&[byte[0] ^ 1])
+    });
+    assert_eq!(f.published, Published::Fragmented);
+    assert!(f.fallback.unwrap().contains("sample bytes"));
+    assert_eq!(fs::read(&f.path).unwrap(), raw);
+    assert_eq!(temps(&dir), 0);
+}
+
+#[test]
+fn swapped_interior_offsets_are_rejected_even_with_identical_sample_bytes() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let raw = fs::read(started.part_path()).unwrap();
+    let f = finish_after_editing_temp(&root.0, started, |file| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let stco = bytes.windows(4).position(|tag| tag == b"stco").unwrap();
+        assert_eq!(
+            u32::from_be_bytes(bytes[stco + 8..stco + 12].try_into().unwrap()),
+            4
+        );
+        // The four source samples are identical. Swapping the middle chunk offsets leaves
+        // every payload and timestamp unchanged but points each sample at the wrong range.
+        bytes[stco + 16..stco + 24].rotate_left(4);
+        file.seek(SeekFrom::Start((stco + 16) as u64))?;
+        file.write_all(&bytes[stco + 16..stco + 24])
+    });
+    assert_eq!(f.published, Published::Fragmented);
+    assert!(f.fallback.unwrap().contains("sample offset"));
+    assert_eq!(fs::read(&f.path).unwrap(), raw);
+}
+
+fn finish_after_editing_temp(
+    root: &Path,
+    started: StartedRecording,
+    edit: impl Fn(&mut File) -> io::Result<()>,
+) -> Finish {
+    let dir = started.directory.clone();
+    finish_with(root, started, &done(), &PLENTY, |step| {
+        if step == Step::Written {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(rewrite_temp(&dir))?;
+            edit(&mut file)?;
+        }
+        Ok(())
+    })
+    .unwrap()
+}
+
+fn rewrite_temp(dir: &Path) -> PathBuf {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+        .unwrap()
+}
+
+#[test]
+fn duration_follows_the_furthest_presentation_end() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let mut movie = read_fragmented_index(&mut File::open(started.part_path()).unwrap())
+        .unwrap()
+        .movie;
+    let video = &mut movie.tracks[0];
+    video.samples[2].cto = 2 * video.timescale as i32;
+    assert_eq!(duration_ms(&movie), 5000);
+}
+
+#[test]
+fn creating_a_rewrite_temp_skips_a_name_owned_by_another_writer() {
+    let root = Root::new();
+    fs::create_dir(&root.0).unwrap();
+    let existing = root.0.join(format!(".mdcap-{}-0.tmp", std::process::id()));
+    fs::write(&existing, b"someone else's temp").unwrap();
+    let counter = AtomicU64::new(0);
+    let (path, _) = crate::create_sibling_temp(&root.0, false, &counter).unwrap();
+    assert_ne!(path, existing);
+    assert_eq!(fs::read(&existing).unwrap(), b"someone else's temp");
+}
+
+struct BlockedSpace {
+    entered: mpsc::Sender<()>,
+    permit: Mutex<mpsc::Receiver<()>>,
+}
+
+impl FreeSpace for BlockedSpace {
+    fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+        self.entered.send(()).unwrap();
+        let _ = self.permit.lock().unwrap().recv();
+        Ok(u64::MAX)
+    }
+}
+
+#[test]
+fn an_undrained_worker_keeps_the_lease_until_it_exits() {
+    let root = Root::new();
+    let (entered, blocked) = mpsc::channel();
+    let (permit, wait) = mpsc::channel();
+    let (started, worker) = recording_worker(
+        &root.0,
+        Arc::new(BlockedSpace {
+            entered,
+            permit: Mutex::new(wait),
+        }),
+    );
+    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+    let id = started.id;
+    let (dir, part) = (started.directory.clone(), started.part_path());
+    let raw = fs::read(&part).unwrap();
+    let close = worker.close(Duration::ZERO);
+    assert!(!close.finished);
+    assert!(finish_recording(&root.0, started, &close, &PLENTY).is_err());
+    assert_eq!(fs::read(&part).unwrap(), raw);
+    assert!(!dir.join(CLIP_FILE).exists());
+    assert_eq!(finished_lines(&root.0), 0);
+    let left = crate::unfinished_recordings(&root.0).unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(left[0].leased);
+    assert!(crate::claim_recording(&root.0, id).unwrap().is_none());
+    drop(permit);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::claim_recording(&root.0, id).unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the writer kept the lease after exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_finished_report_cannot_override_an_outstanding_worker_lease() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let worker_lease = started.worker_lease();
+    let id = started.id;
+    let (dir, part) = (started.directory.clone(), started.part_path());
+    let raw = fs::read(&part).unwrap();
+
+    assert!(
+        finish_with(&root.0, started, &done(), &PLENTY, |step| {
+            panic!("finish reached {step:?} while the worker still held its lease")
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read(&part).unwrap(), raw);
+    assert!(!dir.join(CLIP_FILE).exists());
+    assert_eq!(temps(&dir), 0);
+    assert_eq!(finished_lines(&root.0), 0);
+    assert!(crate::claim_recording(&root.0, id).unwrap().is_none());
+    drop(worker_lease);
+    assert!(crate::claim_recording(&root.0, id).unwrap().is_some());
+}
+
+#[test]
+fn finish_waits_for_the_recording_journal_lock() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let root = &root.0;
+    let journal = lock_journal(root).unwrap();
+    let (published, after_publish) = mpsc::channel();
+    let (finished, after_finish) = mpsc::channel();
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let result = finish_with(root, started, &done(), &PLENTY, |step| {
+                if step == Step::Published {
+                    published.send(()).unwrap();
+                }
+                Ok(())
+            });
+            finished.send(result).unwrap();
+        });
+        let published = after_publish.recv_timeout(Duration::from_secs(10));
+        let early = published
+            .is_ok()
+            .then(|| after_finish.recv_timeout(Duration::from_millis(2250)));
+        drop(journal);
+        published.unwrap();
+        assert!(matches!(early, Some(Err(mpsc::RecvTimeoutError::Timeout))));
+        after_finish
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+    });
+    assert_eq!(finished_lines(root), 1);
+}
+
+#[test]
+fn a_failed_rewrite_publication_can_still_publish_the_part() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let dir = started.directory.clone();
+    let raw = fs::read(started.part_path()).unwrap();
+    let f = finish_with(&root.0, started, &done(), &PLENTY, |step| {
+        if step == Step::Verified {
+            fs::remove_file(rewrite_temp(&dir))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(f.published, Published::Fragmented);
+    assert!(
+        f.fallback
+            .unwrap()
+            .contains("could not publish the rewrite")
+    );
+    assert_eq!(fs::read(f.path).unwrap(), raw);
+    assert_eq!(temps(&dir), 0);
+    assert_eq!(finished_lines(&root.0), 1);
+}
+
+#[test]
+fn an_existing_clip_is_never_overwritten_and_the_part_stays() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let (dir, part) = (started.directory.clone(), started.part_path());
+    fs::write(dir.join(CLIP_FILE), b"someone else's").unwrap();
+    let error = finish_recording(&root.0, started, &done(), &PLENTY).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert!(part.exists());
+    assert_eq!(fs::read(dir.join(CLIP_FILE)).unwrap(), b"someone else's");
+    assert_eq!(temps(&dir), 0);
+    assert_eq!(finished_lines(&root.0), 0);
+}
+
+/// Injects an error after each completed step and checks that the part or published clip
+/// holds every sample.
+#[test]
+fn interrupt_at_each_point_never_loses_the_recording() {
+    for stop in [
+        Step::Written,
+        Step::Verified,
+        Step::Published,
+        Step::Journaled,
+        Step::PartRetired,
+    ] {
+        let root = Root::new();
+        let started = recorded(&root.0);
+        let (dir, part) = (started.directory.clone(), started.part_path());
+        let before = payloads(&part, true);
+        let r = finish_with(&root.0, started, &done(), &PLENTY, |s| {
+            if s == stop {
+                Err(io::Error::other("killed"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r.is_err(), "{stop:?}");
+        let clip = dir.join(CLIP_FILE);
+        let part_ok = part.exists() && payloads(&part, true) == before;
+        let clip_ok = clip.exists() && payloads(&clip, false) == before;
+        assert!(part_ok || clip_ok, "{stop:?}");
+        // The part is deleted only after the verified clip is published and journaled.
+        assert_eq!(part.exists(), stop != Step::PartRetired, "{stop:?}");
+        assert_eq!(clip.exists(), stop >= Step::Published, "{stop:?}");
+        assert_eq!(
+            finished_lines(&root.0),
+            usize::from(stop >= Step::Journaled)
+        );
+        // The marker stays for recovery until the very end.
+        assert_eq!(crate::unfinished_recordings(&root.0).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn interrupted_fragmented_publish_leaves_media_for_recovery() {
+    for stop in [Step::Published, Step::Journaled, Step::PartRetired] {
+        let root = Root::new();
+        let started = recorded(&root.0);
+        let part = started.part_path();
+        let dir = started.directory.clone();
+        let id = started.id;
+        let before = fs::read(&part).unwrap();
+        let result = finish_with(&root.0, started, &done(), &Space(SCRATCH_MARGIN), |step| {
+            if step == stop {
+                Err(io::Error::other("interrupted"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            part.exists(),
+            cfg!(not(windows)) && stop != Step::PartRetired,
+            "{stop:?}"
+        );
+        assert_eq!(fs::read(dir.join(CLIP_FILE)).unwrap(), before);
+        assert_eq!(
+            finished_lines(&root.0),
+            usize::from(stop >= Step::Journaled)
+        );
+        assert!(crate::claim_recording(&root.0, id).unwrap().is_some());
+    }
+}
+
+/// The streaming finish of a part whose fragments lie past 4 GiB. A sparse `free` box after
+/// the header pushes every fragment above the 32-bit range without using the space.
+#[cfg(windows)]
+#[test]
+fn a_part_with_fragments_past_4_gib_finishes() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let part = started.part_path();
+    let small = fs::read(&part).unwrap();
+    let before = payloads(&part, true);
+    // ftyp, then moov: the header ends after the second top-level box.
+    let size = |at: usize| u32::from_be_bytes(small[at..at + 4].try_into().unwrap()) as usize;
+    let head = size(0) + size(size(0));
+    assert_eq!(&small[size(0) + 4..size(0) + 8], b"moov");
+    let gap: u64 = (4 << 30) + 12345;
+    fs::remove_file(&part).unwrap();
+    let mut f = File::create_new(&part).unwrap();
+    let ok = std::process::Command::new("fsutil")
+        .args(["sparse", "setflag"])
+        .arg(&part)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "fsutil sparse setflag failed");
+    f.write_all(&small[..head]).unwrap();
+    f.write_all(&1u32.to_be_bytes()).unwrap();
+    f.write_all(b"free").unwrap();
+    f.write_all(&gap.to_be_bytes()).unwrap();
+    f.seek(SeekFrom::Start(head as u64 + gap)).unwrap();
+    f.write_all(&small[head..]).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let movie = read_fragmented_index(&mut File::open(&part).unwrap())
+        .unwrap()
+        .movie;
+    assert!(
+        movie.tracks[0]
+            .samples
+            .iter()
+            .all(|s| s.offset > u32::MAX as u64)
+    );
+    assert_eq!(payloads(&part, true), before);
+
+    let dir = started.directory.clone();
+    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    assert_eq!(f.published, Published::Progressive);
+    assert!(!part.exists());
+    assert_eq!(payloads(&f.path, false), before);
+    assert!(f.bytes < small.len() as u64 + 4096);
+    assert_eq!(temps(&dir), 0);
+}
