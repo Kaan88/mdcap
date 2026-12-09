@@ -430,7 +430,7 @@ struct Frozen {
     windows: Vec<Rect>,
 }
 
-/// The recording picker. The recorder link is a stub until R18b, so a decision ends in a notice.
+/// The recording picker. The recorder link is a stub until R18b, so a decision emits Failed.
 fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     let outcome = pick::run(
         pick::RunOptions {

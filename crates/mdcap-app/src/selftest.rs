@@ -579,6 +579,7 @@ fn record_picker(root: &Path) -> ResultBox<()> {
         } else {
             mdcap_proto::exit::OK
         };
+        // Scripted mode registers no keys, so the warning check does not verify hotkeys.
         if output.status.code() != Some(expected)
             || !log.contains("activation_messages=0")
             || log.contains("key warning")

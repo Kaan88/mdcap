@@ -322,6 +322,41 @@ fn regions(aim: &Aim<'_>) -> Vec<RegionDisplay> {
     aim.displays.iter().copied().map(Into::into).collect()
 }
 
+fn apply_history(
+    aim: &mut Aim<'_>,
+    session: &mut Session,
+    last: Option<mdcap_model::overlay::RepeatRegion>,
+    probe: Probe<'_>,
+    link: &mut dyn RecorderLink,
+) -> bool {
+    aim.last = last;
+    if session.counting() || !aim.wants_last {
+        return false;
+    }
+    if aim.last.is_some() {
+        aim.pick_last();
+        aim.hint = None;
+        session.retarget(aim, probe, link);
+    } else {
+        aim.wants_last = false;
+        aim.hint = Some("No previous region");
+    }
+    true
+}
+
+// Read the clock after the wait: it may have crossed a countdown digit boundary.
+fn wait_event(
+    wait: impl FnOnce() -> ResultBox<Event>,
+    now: impl FnOnce() -> u64,
+) -> ResultBox<(Event, u64)> {
+    let event = wait()?;
+    Ok((event, now()))
+}
+
+fn event_needs_repaint(event: Event, digit: Option<u32>, last_digit: Option<u32>) -> bool {
+    !matches!(event, Event::Wake) || digit != last_digit
+}
+
 /// What `run` needs from the command line.
 pub(super) struct RunOptions {
     pub mode: Mode,
@@ -439,17 +474,7 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
         let now = u64::from(clock.ms(visible, clock.now()));
         let mut repaint = false;
         if let Ok(result) = history.try_recv() {
-            aim.last = result.unwrap_or(None);
-            if aim.wants_last && aim.last.is_some() {
-                aim.pick_last();
-                aim.hint = None;
-                session.retarget(&aim, &probe, link);
-                repaint = true;
-            } else if aim.wants_last {
-                aim.wants_last = false;
-                aim.hint = Some("No previous region");
-                repaint = true;
-            }
+            repaint |= apply_history(&mut aim, &mut session, result.unwrap_or(None), &probe, link);
         }
         if let Some(out) = session.tick(&mut aim, now, &probe, link) {
             break out;
@@ -462,8 +487,8 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             Some((ms, _)) if u64::from(*ms) <= now => events.pop_front().map(|(_, e)| e),
             _ => None,
         });
-        let event = if let Some(event) = from_script {
-            event
+        let (event, now) = if let Some(event) = from_script {
+            (event, now)
         } else {
             if script.as_ref().is_some_and(|e| e.is_empty()) && !session.counting() && now > 1000 {
                 return Err("Script ended without completing the pick".into());
@@ -476,11 +501,14 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                 None => None,
             };
             let deadline = [deadline, session.wait_ms(now)].into_iter().flatten().min();
-            let event = next_event(deadline)?;
+            let (event, now) = wait_event(
+                || next_event(deadline).map_err(Into::into),
+                || u64::from(clock.ms(visible, clock.now())),
+            )?;
             if scripted && !matches!(event, Event::Close | Event::Wake) {
                 continue;
             }
-            event
+            (event, now)
         };
         let event = match event {
             Event::Down(at, m) | Event::Up(at, m) if at.x == i32::MIN => {
@@ -504,7 +532,7 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
         if let Some(out) = session.event(&mut aim, event, now, &probe, link) {
             break out;
         }
-        if !matches!(event, Event::Wake) || session.digit(now) != last_digit {
+        if event_needs_repaint(event, session.digit(now), last_digit) {
             last_digit = session.digit(now);
             paint(&mut overlay, &aim, &mut draw, &session, now)?;
         }
@@ -519,12 +547,13 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
 /// The hints the picker shows as they are; any other feature hint from the shared aiming state
 /// reads "Not built yet", as in the screenshot overlay.
 fn shown_hint(hint: &'static str) -> &'static str {
-    const OWN: [&str; 7] = [
+    const OWN: [&str; 8] = [
         "No previous region",
         "Not for recording",
         "Option not available yet",
         "Selection too small",
         "Selection is off screen",
+        "Display not available",
         "One display at a time",
         "Window is gone",
     ];
@@ -1002,6 +1031,7 @@ mod tests {
         assert_eq!(shown_hint("Freeform"), "Not built yet");
         assert_eq!(shown_hint("Colour picker"), "Not built yet");
         assert_eq!(shown_hint("Selection too small"), "Selection too small");
+        assert_eq!(shown_hint("Display not available"), "Display not available");
         assert_eq!(shown_hint("No previous region"), "No previous region");
     }
 
@@ -1064,6 +1094,68 @@ mod tests {
             link.0.iter().filter(|l| l.starts_with("retarget")).count(),
             1
         );
+    }
+
+    #[test]
+    fn a_wait_crossing_a_digit_boundary_requests_a_repaint() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        let clock = std::cell::Cell::new(999);
+        let last = s.digit(clock.get());
+        let (event, now) = wait_event(
+            || {
+                clock.set(1000);
+                Ok(Event::Wake)
+            },
+            || clock.get(),
+        )
+        .unwrap();
+        assert_eq!(s.digit(now), Some(2));
+        assert!(event_needs_repaint(event, s.digit(now), last));
+        assert!(!event_needs_repaint(Event::Wake, Some(2), Some(2)));
+    }
+
+    #[test]
+    fn late_history_does_not_change_a_countdown_selection_or_target() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        aim.wants_last = true;
+        s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        let selection = aim.selection.rect();
+        let sent = link.0.len();
+        let last = mdcap_model::overlay::RepeatRegion {
+            pieces: vec![Rect::new(500, 500, 200, 200)],
+            bounds: Rect::new(500, 500, 200, 200),
+        };
+        assert!(!apply_history(
+            &mut aim,
+            &mut s,
+            Some(last),
+            &alive,
+            &mut link
+        ));
+        assert!(aim.last.is_some());
+        assert_eq!(aim.selection.rect(), selection);
+        assert_eq!(link.0.len(), sent);
     }
 
     #[test]

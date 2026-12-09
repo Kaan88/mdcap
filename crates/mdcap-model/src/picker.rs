@@ -41,6 +41,8 @@ pub enum Reject {
     TooSmall,
     /// The region lies on no display.
     NoDisplay,
+    /// The selected display has no usable identity.
+    DisplayUnavailable,
     /// The region crosses a display edge or a gap; one display at a time.
     SpansDisplays,
     /// The window is gone or its handle now belongs to another process.
@@ -53,6 +55,7 @@ impl Reject {
             Reject::Options => "Option not available yet",
             Reject::TooSmall => "Selection too small",
             Reject::NoDisplay => "Selection is off screen",
+            Reject::DisplayUnavailable => "Display not available",
             Reject::SpansDisplays => "One display at a time",
             Reject::WindowGone => "Window is gone",
         }
@@ -90,7 +93,7 @@ pub fn decide(
                 .filter(|d| area(d) > 0)
                 .ok_or(Reject::NoDisplay)?;
             if display.id == 0 {
-                return Err(Reject::NoDisplay);
+                return Err(Reject::DisplayUnavailable);
             }
             if display.bounds.intersect(rect) != Some(rect) {
                 return Err(Reject::SpansDisplays);
@@ -294,9 +297,10 @@ mod tests {
         for rect in [Rect::new(0, 0, 800, 600), Rect::new(10, 10, 100, 100)] {
             assert_eq!(
                 decide(Picked::Region(rect), &unknown, Options::default()),
-                Err(Reject::NoDisplay)
+                Err(Reject::DisplayUnavailable)
             );
         }
+        assert_eq!(Reject::DisplayUnavailable.hint(), "Display not available");
     }
 
     #[test]
