@@ -1,0 +1,289 @@
+//! Tray-side interpretation of recorder snapshots. No I/O or clocks are read here.
+use mdcap_proto::recording::{DesiredState, Phase, Reason, Selection, SessionToken, Status};
+
+/// Flip only when the complete recording start pipeline is wired.
+pub const RECORD_START_ENABLED: bool = false;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub detail: Option<String>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    Stop(SessionToken, Selection),
+    Ignore,
+    Start,
+    Unavailable,
+}
+
+#[derive(Default)]
+pub struct RecordingView {
+    status: Option<Status>,
+    elapsed_at: u64,
+    last_draw_ms: Option<u64>,
+    tip: Option<String>,
+    notices: Vec<(u128, u8)>,
+}
+impl RecordingView {
+    pub fn update(&mut self, status: Status, now_ms: u64) -> Option<Notice> {
+        if let Some(old) = &self.status
+            && old.session == status.session
+            && status.sequence < old.sequence
+        {
+            return None;
+        }
+        if self.status.as_ref().is_none_or(|old| {
+            old.session != status.session
+                || old.elapsed_100ns != status.elapsed_100ns
+                || old.phase != status.phase
+        }) {
+            self.elapsed_at = now_ms;
+        }
+        let notice = match (&status.phase, &status.reason) {
+            (
+                Phase::Failed,
+                Some(Reason::Diagnostic {
+                    operation,
+                    detail,
+                    code,
+                }),
+            ) => Some((
+                3,
+                Notice {
+                    text: format!(
+                        "Recording failed: could not {operation}. Details are in the log."
+                    ),
+                    detail: Some(format!("{operation}: {detail} (code {code:?})")),
+                },
+            )),
+            (Phase::Failed, _) => Some((
+                3,
+                Notice {
+                    text: "Recording failed. Details are in the log.".into(),
+                    detail: Some(format!("{:?}", status.reason)),
+                },
+            )),
+            (_, Some(Reason::DiskLow { .. })) => Some((
+                1,
+                Notice {
+                    text: "Recording stopped: disk space is low.".into(),
+                    detail: None,
+                },
+            )),
+            (_, Some(Reason::TargetClosed)) => Some((
+                2,
+                Notice {
+                    text: "Recording stopped: the window closed.".into(),
+                    detail: None,
+                },
+            )),
+            _ => None,
+        };
+        let notice = notice.and_then(|(kind, notice)| {
+            let key = (status.session.0, kind);
+            if self.notices.contains(&key) {
+                None
+            } else {
+                self.notices.push(key);
+                Some(notice)
+            }
+        });
+        let was_active = self.active();
+        self.status = Some(status);
+        if !self.active() {
+            self.tip = None;
+            self.last_draw_ms = None;
+        } else if !was_active {
+            self.refresh_tip(now_ms);
+        }
+        notice
+    }
+    pub fn disconnect(&mut self) {
+        self.status = None;
+        self.tip = None;
+        self.last_draw_ms = None;
+    }
+    pub fn active(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| {
+            matches!(
+                s.phase,
+                Phase::Starting
+                    | Phase::Running
+                    | Phase::Paused
+                    | Phase::Stopping
+                    | Phase::Finalizing
+            )
+        })
+    }
+    pub fn key_action(&self, connecting: bool, start_enabled: bool) -> KeyAction {
+        if connecting {
+            return KeyAction::Ignore;
+        }
+        if let Some(s) = &self.status
+            && !matches!(
+                s.phase,
+                Phase::Idle | Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
+            )
+        {
+            if matches!(
+                s.phase,
+                Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused
+            ) && s.desired != Some(DesiredState::Stopped)
+                && let Some(selection) = s.selection
+            {
+                return KeyAction::Stop(s.session, selection);
+            }
+            return KeyAction::Ignore;
+        }
+        if start_enabled {
+            KeyAction::Start
+        } else {
+            KeyAction::Unavailable
+        }
+    }
+    /// Called only from the one-second timer, using monotonic milliseconds.
+    pub fn refresh_tip(&mut self, now_ms: u64) -> bool {
+        if !self.active() {
+            let changed = self.tip.take().is_some();
+            return changed;
+        }
+        if self
+            .last_draw_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < 1000)
+        {
+            return false;
+        }
+        let s = self.status.as_ref().unwrap();
+        let extra_ms = if s.phase == Phase::Running {
+            now_ms.saturating_sub(self.elapsed_at)
+        } else {
+            0
+        };
+        let seconds = (s.elapsed_100ns / 10_000).saturating_add(extra_ms) / 1000;
+        self.last_draw_ms = Some(now_ms);
+        let tip = format!(
+            "mdcap: recording {:02}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        );
+        let changed = self.tip.as_ref() != Some(&tip);
+        self.tip = Some(tip);
+        changed
+    }
+    pub fn tip(&self) -> Option<&str> {
+        self.tip.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdcap_model::recording::{AttemptId, Recorder};
+    fn status(phase: Phase) -> Status {
+        let mut s = Recorder::new(SessionToken(1)).status().clone();
+        s.phase = phase;
+        s.selection = Some(Selection {
+            attempt: AttemptId(1),
+            generation: 1,
+        });
+        s
+    }
+    #[test]
+    fn record_key_blocks_start_for_armed_and_connecting() {
+        let mut view = RecordingView::default();
+        assert_eq!(view.key_action(false, true), KeyAction::Start);
+        assert_eq!(view.key_action(false, false), KeyAction::Unavailable);
+        assert_eq!(view.key_action(true, true), KeyAction::Ignore);
+        let s = status(Phase::Armed);
+        view.update(s.clone(), 0);
+        assert_eq!(
+            view.key_action(false, true),
+            KeyAction::Stop(s.session, s.selection.unwrap())
+        );
+        let mut idle = status(Phase::Idle);
+        idle.sequence = 1;
+        view.update(idle, 0);
+        assert_eq!(view.key_action(false, true), KeyAction::Start);
+        assert_eq!(view.key_action(false, false), KeyAction::Unavailable);
+        let mut finish = status(Phase::Finalizing);
+        finish.sequence = 2;
+        view.update(finish, 0);
+        assert_eq!(view.key_action(false, true), KeyAction::Ignore);
+    }
+    #[test]
+    fn low_disk_notice_is_once_and_does_not_claim_completion() {
+        let mut view = RecordingView::default();
+        let mut s = status(Phase::Stopping);
+        s.reason = Some(Reason::DiskLow { free_bytes: 123 });
+        assert_eq!(
+            view.update(s.clone(), 0).unwrap().text,
+            "Recording stopped: disk space is low."
+        );
+        s.sequence += 1;
+        s.reason = Some(Reason::DiskLow { free_bytes: 100 });
+        assert!(view.update(s, 1).is_none());
+    }
+    #[test]
+    fn diagnostics_only_notify_on_failure_and_hide_details() {
+        let mut view = RecordingView::default();
+        let mut s = status(Phase::Running);
+        s.reason = Some(Reason::Diagnostic {
+            operation: "encode".into(),
+            detail: "secret diagnostic".into(),
+            code: Some(7),
+        });
+        assert!(view.update(s.clone(), 0).is_none());
+        s.phase = Phase::Failed;
+        s.sequence += 1;
+        let notice = view.update(s.clone(), 1).unwrap();
+        assert_eq!(
+            notice.text,
+            "Recording failed: could not encode. Details are in the log."
+        );
+        assert!(notice.detail.unwrap().contains("secret diagnostic"));
+        s.sequence += 1;
+        assert!(view.update(s, 2).is_none());
+    }
+    #[test]
+    fn terminal_status_clears_old_recording_tooltip() {
+        let mut view = RecordingView::default();
+        let mut s = status(Phase::Running);
+        view.update(s.clone(), 0);
+        assert!(view.tip().is_some());
+        s.phase = Phase::Finished;
+        s.sequence += 1;
+        view.update(s, 20);
+        assert_eq!(view.tip(), None);
+    }
+
+    #[test]
+    fn newly_active_recording_can_show_elapsed_immediately() {
+        let mut view = RecordingView::default();
+        let mut s = status(Phase::Running);
+        view.update(s.clone(), 100);
+        assert_eq!(view.tip(), Some("mdcap: recording 00:00:00"));
+        s.phase = Phase::Finished;
+        s.sequence += 1;
+        view.update(s.clone(), 200);
+        s.phase = Phase::Running;
+        s.session = SessionToken(2);
+        s.sequence = 0;
+        s.elapsed_100ns = 20_000_000;
+        view.update(s, 250);
+        assert_eq!(view.tip(), Some("mdcap: recording 00:00:02"));
+    }
+
+    #[test]
+    fn elapsed_adds_fractional_status_and_is_throttled() {
+        let mut view = RecordingView::default();
+        let mut s = status(Phase::Running);
+        s.elapsed_100ns = 9_000_000;
+        view.update(s, 0);
+        assert_eq!(view.tip(), Some("mdcap: recording 00:00:00"));
+        assert!(!view.refresh_tip(999));
+        assert!(view.refresh_tip(1100));
+        assert_eq!(view.tip(), Some("mdcap: recording 00:00:02"));
+    }
+}

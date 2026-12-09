@@ -80,6 +80,9 @@ impl Command {
             Command::CaptureWindow => Some((Mode::Window, After::AsSetting)),
             Command::CaptureScreen => Some((Mode::Display, After::AsSetting)),
             Command::CaptureDelayed => Some((Mode::SelectAfterDelay(5), After::AsSetting)),
+            Command::Record if crate::recording::RECORD_START_ENABLED => {
+                Some((Mode::Record, After::AsSetting))
+            }
             _ => None,
         }
     }
@@ -174,7 +177,16 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
             false,
         ),
         Item::Separator,
-        entry(Command::Record, "Record\tnot built yet", false, false),
+        entry(
+            Command::Record,
+            if crate::recording::RECORD_START_ENABLED {
+                "Record"
+            } else {
+                "Record\tnot built yet"
+            },
+            crate::recording::RECORD_START_ENABLED,
+            false,
+        ),
         entry(Command::Open, "Open mdcap\tnot built yet", false, false),
         Item::Separator,
         entry(Command::PauseHotkeys, "Pause hotkeys", true, state.paused),

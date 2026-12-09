@@ -10,6 +10,7 @@
 pub mod child;
 pub mod log;
 pub mod registry;
+pub mod recording;
 pub mod resident;
 pub mod selftest;
 pub mod single;
@@ -245,6 +246,7 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
                 app: options.app.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_app),
                 log: options.log.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_log),
                 title,
+                instance: options.instance,
             }),
             Ok(None) => match single::find(&title, 2_000) {
                 Some(hwnd) if single::send(hwnd, &Request::Menu) => 0,

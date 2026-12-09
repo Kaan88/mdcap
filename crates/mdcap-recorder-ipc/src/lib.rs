@@ -14,6 +14,8 @@
 //!
 //! Pipe handles are overlapped so one thread can wait in a read while another writes.
 
+#![cfg(windows)]
+
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -24,14 +26,15 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL,
-    LocalFree, WAIT_OBJECT_0,
+    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
@@ -306,6 +309,124 @@ pub fn recorder_names(instance: Option<&str>) -> io::Result<(String, String)> {
     ))
 }
 
+/// Per-user, per-session recorder start event, including the optional isolated instance.
+pub fn recorder_signal_name(instance: Option<&str>) -> io::Result<String> {
+    let (mutex, _) = recorder_names(instance)?;
+    Ok(format!(
+        "{}-{}",
+        mutex.replacen("mdcap-recorder-", "mdcap-recorder-up-", 1),
+        current_session_id()?
+    ))
+}
+
+/// Verify the owner of an existing named event before trusting it.
+fn verify_event_owner(handle: HANDLE, expected_user: &str) -> io::Result<()> {
+    let mut owner = PSID::default();
+    let mut raw = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: open event handle and valid out-parameters; returned descriptor owns the SID.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut raw),
+        )
+    };
+    status.ok().map_err(os_error)?;
+    let _descriptor = Descriptor(raw);
+    let mut text = PWSTR::null();
+    // SAFETY: the SID belongs to the live descriptor.
+    unsafe { ConvertSidToStringSidW(owner, &mut text) }.map_err(os_error)?;
+    // SAFETY: a NUL-terminated LocalAlloc string, freed after copying.
+    let actual =
+        unsafe { text.to_string() }.map_err(|_| io::Error::from(io::ErrorKind::InvalidData));
+    unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    if actual? != expected_user {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+/// Auto-reset event shared across threads or processes.
+#[derive(Clone)]
+pub struct Signal(Arc<Handle>);
+
+impl Signal {
+    /// Create a private command event.
+    pub fn new() -> io::Result<Self> {
+        // SAFETY: creates a fresh auto-reset event owned by the returned wrapper.
+        Ok(Self(Arc::new(Handle(
+            unsafe { CreateEventW(None, false, false, None) }.map_err(os_error)?,
+        ))))
+    }
+    /// Create/open a user-only named event using the same DACL and label as the control pipe.
+    pub fn named(name: &str) -> io::Result<Self> {
+        let user = current_user_sid()?;
+        let sddl = wide(&format!(
+            "O:{user}D:P(A;;GA;;;{user})(A;;GA;;;SY)S:(ML;;NW;;;ME)"
+        ));
+        let mut raw = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: valid SDDL, descriptor released by wrapper.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut raw,
+                None,
+            )
+        }
+        .map_err(os_error)?;
+        let descriptor = Descriptor(raw);
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0.0,
+            bInheritHandle: false.into(),
+        };
+        let name = wide(name);
+        // SAFETY: attributes and name remain live during creation.
+        let event = unsafe { CreateEventW(Some(&attrs), false, false, PCWSTR(name.as_ptr())) }
+            .map_err(os_error)?;
+        // SAFETY: read immediately after CreateEventW, before any other Windows call.
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let event = Handle(event);
+        if existed {
+            verify_event_owner(event.0, &user)?;
+        }
+        Ok(Self(Arc::new(event)))
+    }
+    pub fn set(&self) -> io::Result<()> {
+        // SAFETY: event handle remains open through the call.
+        unsafe { SetEvent(self.0.0) }.map_err(os_error)
+    }
+    pub fn take(&self) -> bool {
+        // SAFETY: zero-time wait on an open auto-reset event.
+        unsafe { WaitForSingleObject(self.0.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+/// Sleep until the first or second signal arrives; no polling or timeout.
+pub fn wait_signals(first: &Signal, second: &Signal) -> io::Result<usize> {
+    wait_signals_timeout(first, second, INFINITE)?.ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+/// Wait for a signal during an explicitly bounded retry backoff.
+pub fn wait_signals_timeout(first: &Signal, second: &Signal, ms: u32) -> io::Result<Option<usize>> {
+    let handles = [first.0.0, second.0.0];
+    // SAFETY: both event handles remain open for the whole wait.
+    let result = unsafe { WaitForMultipleObjects(&handles, false, ms) };
+    if result == WAIT_TIMEOUT {
+        return Ok(None);
+    }
+    match result.0.checked_sub(WAIT_OBJECT_0.0) {
+        Some(index @ 0..=1) => Ok(Some(index as usize)),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// The held singleton. Dropping it (or exiting) frees the name.
 pub struct RecorderSingleton(#[allow(dead_code)] Handle);
 
@@ -407,7 +528,13 @@ impl PipeConn {
         }))
     }
 
-    fn io(&self, read: Option<&mut [u8]>, write: Option<&[u8]>) -> io::Result<usize> {
+    fn io(
+        &self,
+        read: Option<&mut [u8]>,
+        write: Option<&[u8]>,
+        timeout_ms: u32,
+        signal: Option<&Signal>,
+    ) -> io::Result<usize> {
         // SAFETY: a fresh manual-reset event owned by this call.
         let event = Handle(unsafe { CreateEventW(None, true, false, None) }.map_err(os_error)?);
         let mut overlapped = OVERLAPPED {
@@ -439,20 +566,67 @@ impl PipeConn {
             return Err(os_error(error));
         }
         let mut done = 0u32;
-        // SAFETY: waits for the operation started above on the same handle and OVERLAPPED.
-        unsafe { GetOverlappedResult(handle, &overlapped, &mut done, true) }.map_err(os_error)?;
+        // SAFETY: the event and OVERLAPPED remain alive until the operation settles.
+        let wait = if let Some(signal) = signal {
+            // SAFETY: both event handles outlive the wait.
+            unsafe { WaitForMultipleObjects(&[event.0, signal.0.0], false, timeout_ms) }
+        } else {
+            // SAFETY: the operation event remains open during the wait.
+            unsafe { WaitForSingleObject(event.0, timeout_ms) }
+        };
+        if wait != WAIT_OBJECT_0 {
+            // SAFETY: cancel and settle before the buffer and OVERLAPPED are dropped.
+            let completed = unsafe {
+                let _ = CancelIoEx(handle, Some(&overlapped));
+                GetOverlappedResult(handle, &overlapped, &mut done, true).is_ok()
+            };
+            // Completion can win the race with cancellation. Preserve its bytes.
+            if completed {
+                return Ok(done as usize);
+            }
+            return Err(if signal.is_some() && wait.0 == WAIT_OBJECT_0.0 + 1 {
+                io::ErrorKind::Interrupted.into()
+            } else if wait == WAIT_TIMEOUT {
+                io::ErrorKind::TimedOut.into()
+            } else {
+                io::Error::last_os_error()
+            });
+        }
+        // SAFETY: the event signaled completion for this operation.
+        unsafe { GetOverlappedResult(handle, &overlapped, &mut done, false) }.map_err(os_error)?;
         Ok(done as usize)
     }
 
     /// Read some bytes; `Ok(0)` or an error when the other end has gone.
     pub fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.io(Some(buffer), None)
+        self.io(Some(buffer), None, INFINITE, None)
+    }
+
+    /// Block on a pipe read or a command event; cancellation settles before returning.
+    pub fn read_or_signal(&self, buffer: &mut [u8], signal: &Signal) -> io::Result<usize> {
+        self.io(Some(buffer), None, INFINITE, Some(signal))
+    }
+
+    /// Read with a bounded wait, cancelling and settling on timeout.
+    pub fn read_timeout(&self, buffer: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
+        self.io(Some(buffer), None, timeout_ms, None)
+    }
+    /// Write with a bounded wait per operation.
+    pub fn write_all_timeout(&self, mut bytes: &[u8], timeout_ms: u32) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let n = self.io(None, Some(bytes), timeout_ms, None)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[n..];
+        }
+        Ok(())
     }
 
     /// Write all of `bytes`.
     pub fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
-            let n = self.io(None, Some(bytes))?;
+            let n = self.io(None, Some(bytes), INFINITE, None)?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -780,7 +954,7 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "recorder_pipe::tests::launcher_probe_parent",
+                "tests::launcher_probe_parent",
             ])
             .env("MDCAP_LAUNCH_PREFIX", &prefix)
             .env("MDCAP_LAUNCH_JOB", &job_name)
@@ -822,7 +996,7 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "recorder_pipe::tests::launcher_probe_parent",
+                "tests::launcher_probe_parent",
             ])
             .env("MDCAP_LAUNCH_PREFIX", &prefix)
             .env("MDCAP_LAUNCH_JOB", &name)
@@ -878,7 +1052,7 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "recorder_pipe::tests::launcher_probe_parent",
+                "tests::launcher_probe_parent",
             ])
             .env("MDCAP_LAUNCH_PREFIX", &prefix)
             .env("MDCAP_LAUNCH_JOB", &name)
@@ -926,7 +1100,7 @@ mod tests {
         let args = [
             "--ignored".into(),
             "--exact".into(),
-            "recorder_pipe::tests::launcher_probe_child".into(),
+            "tests::launcher_probe_child".into(),
         ];
         let process = start_recorder_process(&std::env::current_exe().unwrap(), &args);
         if std::env::var_os("MDCAP_LAUNCH_DENIED").is_some() {
@@ -990,6 +1164,70 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         recorder_names(Some(&instance)).unwrap().1
+    }
+
+    #[test]
+    fn existing_named_event_owner_must_match_the_current_user() {
+        let name = format!(
+            "Local\\mdcap-owner-test-{}-{}",
+            std::process::id(),
+            current_session_id().unwrap()
+        );
+        let first = Signal::named(&name).unwrap();
+        let user = current_user_sid().unwrap();
+        verify_event_owner(first.0.0, &user).unwrap();
+        let foreign = if user == "S-1-5-18" {
+            "S-1-5-19"
+        } else {
+            "S-1-5-18"
+        };
+        assert_eq!(
+            verify_event_owner(first.0.0, foreign).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        Signal::named(&name).unwrap();
+    }
+
+    #[test]
+    fn named_signal_wakes_an_interruptible_read_without_losing_later_bytes() {
+        let name = pipe_name();
+        let signal_name = format!(
+            "Local\\mdcap-test-event-{}-{}",
+            std::process::id(),
+            current_session_id().unwrap()
+        );
+        let signal = Signal::named(&signal_name).unwrap();
+        let sender = Signal::named(&signal_name).unwrap();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let client = connect_recorder(&name, 0).unwrap();
+        let peer = server.accept().unwrap();
+        let reader = thread::spawn(move || {
+            let mut bytes = [0; 8];
+            (client.read_or_signal(&mut bytes, &signal), client, bytes)
+        });
+        sender.set().unwrap();
+        let (result, client, _) = reader.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        peer.write_all_timeout(b"next", 200).unwrap();
+        let mut bytes = [0; 8];
+        let n = client.read_timeout(&mut bytes, 200).unwrap();
+        assert_eq!(&bytes[..n], b"next");
+    }
+
+    #[test]
+    fn timed_read_cancels_cleanly_and_later_bytes_are_preserved() {
+        let name = pipe_name();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let client = connect_recorder(&name, 0).unwrap();
+        let peer = server.accept().unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            client.read_timeout(&mut buf, 20).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        peer.write_all_timeout(b"ready", 200).unwrap();
+        let count = client.read_timeout(&mut buf, 200).unwrap();
+        assert_eq!(&buf[..count], b"ready");
     }
 
     #[test]
@@ -1164,3 +1402,4 @@ mod tests {
         assert!(!process_identity_is_alive(identity));
     }
 }
+
