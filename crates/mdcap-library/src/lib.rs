@@ -796,9 +796,12 @@ fn store_with(
         directory,
         marker: reservation_path,
         file: reservation,
-    } = reserve(root, &day, shot.time_ms, f, "pending", || {
-        checkpoint(Stage::HighWater)
-    })?;
+    } = {
+        let _lock = lock(root)?;
+        reserve(root, &day, shot.time_ms, f, "pending", || {
+            checkpoint(Stage::HighWater)
+        })?
+    };
     checkpoint(Stage::Reserved)?;
     fs::create_dir(&directory)?;
     checkpoint(Stage::Directory)?;
@@ -875,8 +878,8 @@ pub(crate) struct Reservation {
     pub(crate) file: File,
 }
 
-/// Allocates the next id under the journal lock, shared by screenshots and recordings so ids
-/// never collide, and writes `tmp/<id>.<extension>` naming the folder relative to `root`.
+/// Allocates the next id and writes `tmp/<id>.<extension>` naming the folder relative to `root`.
+/// The caller holds the journal lock until the marker has been locked and flushed.
 pub(crate) fn reserve(
     root: &Path,
     day: &Path,
@@ -887,7 +890,6 @@ pub(crate) fn reserve(
 ) -> io::Result<Reservation> {
     let reservation_dir = root.join("tmp");
     fs::create_dir_all(&reservation_dir)?;
-    let _lock = lock(root)?;
     let (_, bytes) = journal(root)?;
     let folded = journal::replay(&String::from_utf8_lossy(&bytes));
     if folded.newer_than_known {
@@ -1940,13 +1942,17 @@ pub fn save(root: &Path, folder: &Path, fields: &Fields, png: &[u8]) -> io::Resu
     }
 }
 
-fn lock(root: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
+fn open_journal_lock(root: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join("journal.lock"))?;
+        .open(root.join("journal.lock"))
+}
+
+fn lock(root: &Path) -> io::Result<File> {
+    let file = open_journal_lock(root)?;
     let start = std::time::Instant::now();
     loop {
         match file.try_lock() {

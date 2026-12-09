@@ -29,8 +29,8 @@ use mdcap_model::{
 };
 
 use crate::{
-    Reservation, append, journal as read_journal, journal_tail, lock, provenance, rect_text,
-    reserve, reserved_path, sync_capture_dirs, write_new,
+    Reservation, append, journal as read_journal, journal_tail, open_journal_lock, provenance,
+    rect_text, reserve, reserved_path, sync_capture_dirs, write_new,
 };
 
 /// The extension of a recording's marker in `tmp`.
@@ -153,9 +153,12 @@ pub(crate) fn start_with(
         directory,
         marker,
         file: lease,
-    } = reserve(root, &day, start.time_ms, f, MARKER_EXTENSION, || {
-        checkpoint(Step::HighWater)
-    })?;
+    } = {
+        let _lock = lock_journal(root)?;
+        reserve(root, &day, start.time_ms, f, MARKER_EXTENSION, || {
+            checkpoint(Step::HighWater)
+        })?
+    };
     checkpoint(Step::Marker)?;
     fs::create_dir(&directory)?;
     checkpoint(Step::Directory)?;
@@ -173,7 +176,7 @@ pub(crate) fn start_with(
     sync_capture_dirs(root, &directory)?;
     checkpoint(Step::Flushed)?;
     {
-        let _lock = lock(root)?;
+        let _lock = lock_journal(root)?;
         let (mut file, tail) = journal_tail(root)?;
         append(
             &mut file,
@@ -254,6 +257,14 @@ struct JournalIds {
     deleted: BTreeSet<CaptureId>,
 }
 
+fn lock_journal(root: &Path) -> io::Result<File> {
+    let file = open_journal_lock(root)?;
+    // Queue behind the current holder. A lister can reacquire the lock between polling
+    // attempts and make a starter time out and drop its lease before appending Created.
+    file.lock()?;
+    Ok(file)
+}
+
 /// Reads the journal; the caller holds the journal lock. Refuses a newer journal.
 fn read_ids(root: &Path) -> io::Result<JournalIds> {
     let bytes = read_journal(root)?.1;
@@ -293,7 +304,7 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
     if !tmp.exists() {
         return Ok(Vec::new());
     }
-    let _lock = lock(root)?;
+    let _lock = lock_journal(root)?;
     let ids = read_ids(root)?;
     let mut list = Vec::new();
     for entry in fs::read_dir(&tmp)? {
@@ -335,7 +346,7 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
 /// `None` when the marker is gone or someone else holds the lease.
 pub fn claim_recording(root: &Path, id: CaptureId) -> io::Result<Option<ClaimedRecording>> {
     let marker = root.join("tmp").join(format!("{id}.{MARKER_EXTENSION}"));
-    let _lock = lock(root)?;
+    let _lock = lock_journal(root)?;
     let ids = read_ids(root)?;
     let mut file = match OpenOptions::new().read(true).write(true).open(&marker) {
         Ok(file) => file,
