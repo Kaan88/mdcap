@@ -326,7 +326,7 @@ fn recover_one(
             finish
         }
     };
-    append_finished(root, id, &finished)?;
+    append_finished(root, id, &finished, vec![])?;
     in_finish(finish::Step::Journaled)?;
     if let Err(error) = retire_published() {
         // The capture is already discoverable. A later pass only needs to finish cleanup.

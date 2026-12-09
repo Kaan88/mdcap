@@ -11,8 +11,9 @@
 //!
 //! It does not create `clip.part.mp4`: the fragment writer does (R2). Arming and cancelling
 //! before Accept write nothing, so they never call this. Screenshot recovery only looks at
-//! `.pending` and `.quarantine` markers, so it never adopts or removes a recording folder;
-//! nothing here deletes anything. Finishing and recovery (R3a, R3b) retire the marker.
+//! `.pending` and `.quarantine` markers. Finishing and recovery (R3a, R3b) retire the
+//! recording marker. An empty take stopped by the recorder is retired by
+//! [`discard_empty_recording`] after a durable tombstone.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,6 +41,7 @@ pub(crate) const MARKER_EXTENSION: &str = "recording";
 
 /// The name of the fragmented file while it is being written (created by R2, not here).
 pub const PART_FILE: &str = "clip.part.mp4";
+const RESERVATION_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// What the recorder knows when a start is accepted.
 pub struct RecordingStart<'a> {
@@ -189,13 +191,14 @@ pub(crate) fn start_with(
         .join(format!("{:02}", f.month))
         .join(format!("{:02}", f.day));
     fs::create_dir_all(&day)?;
+    let deadline = Instant::now() + RESERVATION_LOCK_WAIT;
     let Reservation {
         id,
         directory,
         marker,
         file: lease,
     } = {
-        let _lock = lock_journal(root)?;
+        let _lock = lock_reservation(root, deadline)?;
         reserve(root, &day, start.time_ms, f, MARKER_EXTENSION, || {
             checkpoint(Step::HighWater)
         })?
@@ -217,7 +220,7 @@ pub(crate) fn start_with(
     sync_capture_dirs(root, &directory)?;
     checkpoint(Step::Flushed)?;
     {
-        let _lock = lock_journal(root)?;
+        let _lock = lock_reservation(root, deadline)?;
         let (mut file, tail) = journal_tail(root)?;
         append(
             &mut file,
@@ -242,6 +245,66 @@ pub(crate) fn start_with(
         marker,
         lease: Arc::new(lease),
     })
+}
+
+fn lock_reservation(root: &Path, deadline: Instant) -> io::Result<File> {
+    crate::lock_until(root, deadline).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Timed out waiting for the recording journal lock",
+            )
+        } else {
+            error
+        }
+    })
+}
+
+/// Deletes a drained, empty take while its recorder still holds the marker lease.
+pub fn discard_empty_recording(root: &Path, started: StartedRecording) -> io::Result<()> {
+    if !started.owns_lease_alone() {
+        return Err(io::Error::other(
+            "The file worker still holds the recording lease",
+        ));
+    }
+    if started.directory.join(crate::CLIP_FILE).try_exists()? {
+        return Err(io::Error::other("A published recording cannot be empty"));
+    }
+    let part = started.part_path();
+    match File::open(&part) {
+        Ok(mut file) if file.metadata()?.len() != 0 => {
+            if !mdcap_mux::reader_frag::is_init_only(&mut file)? {
+                return Err(io::Error::other(
+                    "The recording part is not a verified empty file",
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // Journal the tombstone before unlinking. Keep the lease and the lock through marker removal.
+    let _lock = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
+    let (mut journal, tail) = journal_tail(root)?;
+    append(
+        &mut journal,
+        &tail,
+        [Record::Deleted {
+            id: started.id,
+            extra: vec![],
+        }],
+    )?;
+    crate::remove(&part)?;
+    crate::remove(&started.directory.join("meta.txt"))?;
+    fs::remove_dir(&started.directory)?;
+    if let Some(parent) = started.directory.parent() {
+        crate::sync_dir(parent)?;
+    }
+    crate::remove(&started.marker)?;
+    if let Some(tmp) = started.marker.parent() {
+        crate::sync_dir(tmp)?;
+    }
+    Ok(())
 }
 
 /// A recording marker found in `tmp`, as the later recovery step (R3b) needs it.
@@ -328,8 +391,8 @@ impl JournalIds {
 /// an existing marker, so those probes must use nonblocking `try_lock*` calls.
 pub(crate) fn lock_journal(root: &Path) -> io::Result<File> {
     let file = open_journal_lock(root)?;
-    // Queue behind the current holder. A lister can reacquire the lock between polling
-    // attempts and make a starter time out and drop its lease before appending Created.
+    // Finish and recovery queue behind the current holder. A reservation uses the bounded
+    // lock above so the recorder can report a failed start.
     file.lock()?;
     Ok(file)
 }

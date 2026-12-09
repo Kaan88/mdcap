@@ -114,6 +114,14 @@ impl std::error::Error for RequestDecodeError {
 
 /// Dispatch a request frame and produce a response even when the request cannot be read.
 pub fn handle_request(recorder: &mut Recorder, frame: &[u8]) -> (FromRecorder, Option<Effect>) {
+    handle_request_with(recorder, frame, |_, _| Ok(()))
+}
+
+pub fn handle_request_with(
+    recorder: &mut Recorder,
+    frame: &[u8],
+    validate: impl FnOnce(&Command, &Status) -> Result<(), ControlError>,
+) -> (FromRecorder, Option<Effect>) {
     let decoded = if frame.len() > MAX_FRAME_BYTES {
         Err(RequestDecodeError::Uncorrelated(FrameError::TooLong))
     } else {
@@ -123,7 +131,7 @@ pub fn handle_request(recorder: &mut Recorder, frame: &[u8]) -> (FromRecorder, O
     };
     match decoded {
         Ok(request) => {
-            let (reply, effect) = recorder.request(request);
+            let (reply, effect) = recorder.request_with(request, validate);
             (FromRecorder::Reply(reply), effect)
         }
         Err(RequestDecodeError::InvalidSession(request)) => (

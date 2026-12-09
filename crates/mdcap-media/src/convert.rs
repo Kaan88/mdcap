@@ -1093,56 +1093,63 @@ mod tests {
             );
             return;
         };
-        let mut bgra_mean = None;
-        for pixel in [Pixel::Bgra8, Pixel::Fp16] {
-            let opened = WgcSource::open(SourceOptions {
-                target: Target::Display(primary_display()),
-                pointer: false,
-                pixel,
-                hide_border: false,
-            });
-            let mut source = match opened {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("SKIPPED real WGC frame ({pixel:?}): {e}");
-                    continue;
-                }
+        let display = primary_display();
+        for attempt in 1..=4 {
+            let [Some(bgra), Some(fp16)] = [Pixel::Bgra8, Pixel::Fp16]
+                .map(|pixel| real_wgc_luma(display, display_white, pixel))
+            else {
+                return;
             };
-            let (dev, ctx) = (source.device().clone(), source.context().clone());
-            let got = source.next_frame(Duration::from_secs(3)).ok().flatten();
-            let Some(frame) = got else {
-                eprintln!("SKIPPED real WGC frame ({pixel:?}): no frame arrived");
-                continue;
-            };
-            let conv = Converter::new(&dev, &ctx, frame.width, frame.height, 2).expect("converter");
-            let out = conv.convert(&frame, display_white).expect("convert");
-            let size = (frame.width, frame.height);
-            drop(frame);
-            assert_eq!((out.visible_width, out.visible_height), size);
-            let p = read_back(&dev, &ctx, &out);
-            let mean = p.y.iter().map(|&v| u64::from(v)).sum::<u64>() / p.y.len() as u64;
-            assert!((16..=235).contains(&mean), "{pixel:?} mean luma {mean}");
-            assert!(
-                p.y.iter().all(|&v| (16..=235).contains(&v)),
-                "{pixel:?} out of range"
-            );
-            eprintln!(
-                "real WGC frame {pixel:?} {}x{}: mean luma {mean}, SDR white {:.1} nits",
-                size.0,
-                size.1,
-                display_white.scrgb() * 80.
-            );
-            if pixel == Pixel::Bgra8 {
-                bgra_mean = Some(mean);
-            } else if let Some(bgra) = bgra_mean {
-                // Separate captures can include desktop animation and HDR content. Twelve code
-                // values allow small changes, while catching the large 80-vs-240-nit error.
-                assert!(
-                    mean.abs_diff(bgra) <= 12,
-                    "FP16 mean {mean}, BGRA8 mean {bgra}"
-                );
+            if bgra.abs_diff(fp16) <= 12 {
+                return;
             }
+            // The two formats are captured separately. Retry the pair if desktop content moved
+            // between captures, keeping the same tolerance to catch a wrong SDR reference white.
+            assert!(
+                attempt < 4,
+                "FP16 mean {fp16}, BGRA8 mean {bgra} after {attempt} pairs"
+            );
         }
+    }
+
+    fn real_wgc_luma(display: Rect, display_white: SdrWhite, pixel: Pixel) -> Option<u64> {
+        let opened = WgcSource::open(SourceOptions {
+            target: Target::Display(display),
+            pointer: false,
+            pixel,
+            hide_border: false,
+        });
+        let mut source = match opened {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SKIPPED real WGC frame ({pixel:?}): {e}");
+                return None;
+            }
+        };
+        let (dev, ctx) = (source.device().clone(), source.context().clone());
+        let Some(frame) = source.next_frame(Duration::from_secs(3)).ok().flatten() else {
+            eprintln!("SKIPPED real WGC frame ({pixel:?}): no frame arrived");
+            return None;
+        };
+        let conv = Converter::new(&dev, &ctx, frame.width, frame.height, 2).expect("converter");
+        let out = conv.convert(&frame, display_white).expect("convert");
+        let size = (frame.width, frame.height);
+        drop(frame);
+        assert_eq!((out.visible_width, out.visible_height), size);
+        let p = read_back(&dev, &ctx, &out);
+        let mean = p.y.iter().map(|&v| u64::from(v)).sum::<u64>() / p.y.len() as u64;
+        assert!((16..=235).contains(&mean), "{pixel:?} mean luma {mean}");
+        assert!(
+            p.y.iter().all(|&v| (16..=235).contains(&v)),
+            "{pixel:?} out of range"
+        );
+        eprintln!(
+            "real WGC frame {pixel:?} {}x{}: mean luma {mean}, SDR white {:.1} nits",
+            size.0,
+            size.1,
+            display_white.scrgb() * 80.,
+        );
+        Some(mean)
     }
 
     #[test]
