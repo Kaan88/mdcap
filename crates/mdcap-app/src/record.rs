@@ -1,4 +1,4 @@
-//! `mdcap-app record`: the recording process shell (plan step R14a).
+//! `mdcap-app record`: the recording process and control pipe.
 //!
 //! The process runs on its own, so a tray crash does not end a recording and a restarted tray
 //! reattaches over the control pipe and gets a snapshot. It holds:
@@ -6,24 +6,20 @@
 //! - the per-user singleton object and pipe (names from `mdcap-proto::recording::recorder_names`,
 //!   keyed by user SID and session; recovery honours the marker lock instead);
 //! - the state machine (`mdcap-model::recording::Recorder`), fed by the control pipe;
-//! - the workers. In this step they are fakes that answer each effect at once; only the
-//!   reservation is real: Accept runs the R1 start transaction and keeps its
-//!   [`StartedRecording`] (the recovery lease) for the life of the process. The marker's meta
-//!   records the recorder's pid and creation time so a reattaching tray can check it.
+//! - a worker that owns the capture pipeline, reservation and recovery lease.
 //!
 //! Lifetime contract for spawners (the tray):
 //!
 //! - With no active client, an Idle recorder exits after [`IDLE_EXIT`]; passive watchers do not keep it alive. An Arming/Armed attempt is
 //!   cancelled if its picker disconnects, exits, or reaches [`ABANDON`].
-//! - Once the take reaches a terminal phase (finished, cancelled, discarded, failed) the
-//!   recorder exits as soon as no active client remains. Passive watchers receive the final
-//!   reply or status through the bounded exit flush before their connections close.
+//! - In a terminal phase the recorder exits after outstanding work settles and no active client
+//!   remains. The bounded exit flush delivers final status to passive watchers.
 //! - A spawner that finds the singleton taken connects and asks for a snapshot. If the pipe
 //!   is missing or refuses while the mutex is held, the old recorder is on its way out: retry
 //!   for about two seconds, then start a new recorder.
 //!
 //! Usage: `mdcap-app record --library <dir> [--instance <name>]`. Until the tray is wired,
-//! `--library` is required so the fake workers never touch the default library.
+//! `--library` is required.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -37,19 +33,19 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use mdcap_library::{RecordingStart, StartedRecording, start_recording};
-use mdcap_model::{
-    geom::Rect,
-    ids::CaptureId,
-    recording::{Client, Effect, Recorder, WorkerEvent},
+use mdcap_model::recording::{
+    Client, Command, ControlError, Effect, Recorder, Selection, Status, WorkerEvent,
 };
 use mdcap_proto::{
     exit,
     recording::{
-        AttemptId, Command, FromRecorder, MAX_FRAME_BYTES, Options, Phase, Reason, SessionToken,
-        Target, decode_request, handle_request,
+        AttemptId, FromRecorder, MAX_FRAME_BYTES, Phase, SessionToken, decode_request,
+        handle_request_with,
     },
 };
+
+#[path = "record/video.rs"]
+mod video;
 
 /// How long a recorder with no client and nothing armed waits before it exits.
 pub const IDLE_EXIT: Duration = Duration::from_secs(60);
@@ -66,76 +62,23 @@ const FLUSH: Duration = Duration::from_millis(500);
 /// The pause after a failed accept.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Where Accept reserves the recording. A trait so the tests can count calls.
-pub trait Reserve {
-    type Lease;
-    fn reserve(
-        &mut self,
-        target: Target,
-        options: Options,
-    ) -> Result<(CaptureId, Self::Lease), Reason>;
-}
+trait Effects {
+    fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch;
 
-/// The real reservation: the R1 start transaction in a library folder.
-pub struct Library {
-    pub root: PathBuf,
-    /// This recorder's pid and creation time, written into the marker's meta.
-    pub identity: Option<(u32, u64)>,
-}
-
-impl Reserve for Library {
-    type Lease = StartedRecording;
-
-    fn reserve(
-        &mut self,
-        target: Target,
-        options: Options,
-    ) -> Result<(CaptureId, StartedRecording), Reason> {
-        let diagnostic = |error: io::Error| Reason::Diagnostic {
-            operation: "reserve".into(),
-            detail: error.to_string(),
-            code: error.raw_os_error(),
-        };
-        let time_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        let fields = mdcap_library::local_fields(time_ms).map_err(diagnostic)?;
-        let region = match target {
-            Target::Region { rect, .. } => rect,
-            // A placeholder: the real bounds come with the capture worker (R14b).
-            Target::Display(_) | Target::Window { .. } => mdcap_capture::display_bounds()
-                .ok()
-                .and_then(|bounds| bounds.first().copied())
-                .filter(|rect| !rect.is_empty())
-                .unwrap_or(Rect {
-                    x: 0,
-                    y: 0,
-                    w: 1,
-                    h: 1,
-                }),
-        };
-        let mut extra = format!(
-            "codec={:?}\nframe_rate={:?}\ncursor={}\n",
-            options.codec,
-            options.frame_rate,
-            u8::from(options.cursor)
-        );
-        if let Some((pid, created)) = self.identity {
-            extra.push_str(&format!("recorder_pid={pid}\nrecorder_created={created}\n"));
-        }
-        let started = start_recording(
-            &self.root,
-            &RecordingStart {
-                time_ms,
-                fields,
-                region,
-                source: "wgc",
-                extra_meta: &extra,
-            },
-        )
-        .map_err(diagnostic)?;
-        Ok((started.id, started))
+    fn validate(&self, _: &Command, _: &Status) -> Result<(), ControlError> {
+        Ok(())
     }
+}
+
+enum Dispatch {
+    Pending,
+    Done(Option<WorkerEvent>),
+}
+
+struct WorkerUpdate {
+    selection: Selection,
+    event: Option<WorkerEvent>,
+    settled: bool,
 }
 
 /// A client connection's number in this process.
@@ -163,12 +106,11 @@ struct Picker {
     armed_at: Instant,
 }
 
-/// The recorder's logic without the system: commands in, lines out, fake workers in between.
-pub struct Host<R: Reserve> {
+/// The recorder serializes client requests and worker updates.
+struct Host<W: Effects> {
     recorder: Recorder,
-    reserve: R,
-    /// The recovery lease, kept until the process exits (R3a will release it after publishing).
-    lease: Option<R::Lease>,
+    worker: W,
+    pending: usize,
     clients: BTreeSet<ClientId>,
     watchers: BTreeSet<ClientId>,
     picker: Option<Picker>,
@@ -178,14 +120,14 @@ pub struct Host<R: Reserve> {
     pushed: u64,
 }
 
-impl<R: Reserve> Host<R> {
-    pub fn new(session: SessionToken, reserve: R, now: Instant) -> Self {
+impl<W: Effects> Host<W> {
+    fn new(session: SessionToken, worker: W, now: Instant) -> Self {
         let recorder = Recorder::new(session);
         let pushed = recorder.status().sequence;
         Self {
             recorder,
-            reserve,
-            lease: None,
+            worker,
+            pending: 0,
             clients: BTreeSet::new(),
             watchers: BTreeSet::new(),
             picker: None,
@@ -198,11 +140,6 @@ impl<R: Reserve> Host<R> {
     #[cfg(test)]
     pub fn recorder(&self) -> &Recorder {
         &self.recorder
-    }
-
-    #[cfg(test)]
-    pub fn lease(&self) -> Option<&R::Lease> {
-        self.lease.as_ref()
     }
 
     pub fn connected(&mut self, client: ClientId) {
@@ -242,7 +179,10 @@ impl<R: Reserve> Host<R> {
         let request = std::str::from_utf8(frame)
             .ok()
             .and_then(|line| decode_request(line).ok());
-        let (response, effect) = handle_request(&mut self.recorder, frame);
+        let (response, effect) =
+            handle_request_with(&mut self.recorder, frame, |command, status| {
+                self.worker.validate(command, status)
+            });
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
@@ -251,7 +191,11 @@ impl<R: Reserve> Host<R> {
                 if self.clients.len() == self.watchers.len() && self.alone_since.is_none() {
                     self.alone_since = Some(now);
                 }
-            } else if request.command != Command::Snapshot && self.watchers.remove(&client) {
+            } else if matches!(
+                request.command,
+                Command::Arm { .. } | Command::Retarget { .. } | Command::Accept { .. }
+            ) && self.watchers.remove(&client)
+            {
                 self.alone_since = None;
             }
         }
@@ -325,64 +269,51 @@ impl<R: Reserve> Host<R> {
         }
     }
 
-    /// The fake workers: each effect answered at once, until no effect is left.
-    fn run(&mut self, effect: Option<Effect>) {
-        let mut queue: VecDeque<Effect> = effect.into_iter().collect();
-        while let Some(effect) = queue.pop_front() {
+    fn run(&mut self, mut effect: Option<Effect>) {
+        while let Some(next) = effect.take() {
             let Some(selection) = self.recorder.status().selection else {
-                continue;
+                break;
             };
-            let event = match effect {
-                Effect::PrepareTarget(_) => Some(WorkerEvent::TargetReady),
-                Effect::Reserve { target, options } => {
-                    Some(match self.reserve.reserve(target, options) {
-                        Ok((id, lease)) => {
-                            self.lease = Some(lease);
-                            WorkerEvent::Reserved(id)
-                        }
-                        Err(reason) => WorkerEvent::ReservationFailed(reason),
-                    })
+            if next == Effect::Exit {
+                self.exit = true;
+                break;
+            }
+            match self.worker.dispatch(selection, next) {
+                Dispatch::Pending => self.pending += 1,
+                Dispatch::Done(event) => {
+                    effect = event
+                        .and_then(|event| self.recorder.worker(selection, event).ok().flatten());
                 }
-                Effect::PrepareMedia(_) => Some(WorkerEvent::StartReady),
-                Effect::Stop => Some(WorkerEvent::Drained),
-                Effect::Finalize => Some(WorkerEvent::Failed(Reason::Diagnostic {
-                    operation: "finish".into(),
-                    detail: "this recorder build has no media pipeline yet".into(),
-                    code: None,
-                })),
-                // Nothing on disk to delete yet besides the reservation, which stays leased.
-                Effect::Discard | Effect::DiscardEmpty => Some(WorkerEvent::Discarded),
-                Effect::Exit => {
-                    self.exit = true;
-                    None
-                }
-                Effect::CancelTarget
-                | Effect::StartAdmission
-                | Effect::ResumeAdmission
-                | Effect::CloseAdmission
-                | Effect::Quiesce => None,
-            };
-            if let Some(event) = event
-                && let Ok(Some(next)) = self.recorder.worker(selection, event)
-            {
-                queue.push_back(next);
             }
         }
     }
 
-    /// Whether the process should end: told to, done with no active client, or idle with no
-    /// active client for [`IDLE_EXIT`]. Passive watcher output is sent by the exit flush.
+    fn worker_update(&mut self, update: WorkerUpdate) -> Vec<Out> {
+        if update.settled {
+            self.pending -= 1;
+        }
+        let effect = update
+            .event
+            .and_then(|event| self.recorder.worker(update.selection, event).ok().flatten());
+        self.run(effect);
+        let mut out = Vec::new();
+        self.push(&mut out);
+        out
+    }
+
+    /// Exit only once workers settle and no active clients remain; flush passive watchers.
     pub fn should_exit(&self, now: Instant) -> bool {
         let phase = self.recorder.status().phase;
-        self.exit
-            || (self.clients.len() == self.watchers.len()
-                && matches!(
-                    phase,
-                    Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
-                ))
-            || (phase == Phase::Idle
-                && self.clients.len() == self.watchers.len()
-                && self.alone_for(now) >= Some(IDLE_EXIT))
+        self.pending == 0
+            && (self.exit
+                || (self.clients.len() == self.watchers.len()
+                    && matches!(
+                        phase,
+                        Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
+                    ))
+                || (phase == Phase::Idle
+                    && self.clients.len() == self.watchers.len()
+                    && self.alone_for(now) >= Some(IDLE_EXIT)))
     }
 }
 
@@ -540,6 +471,7 @@ enum Input {
     Connected(ClientId, Arc<Outbox>, mdcap_capture::PipeConn),
     Frame(ClientId, Vec<u8>),
     Gone(ClientId),
+    Worker(WorkerUpdate),
 }
 
 /// Start both workers before publishing the connection. The reader waits until Connected
@@ -631,7 +563,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             }
         }
     }
-    // Require an explicit library while using the fake workers.
+    // The tray will supply the library when it starts the recorder.
     let Some(library) = library else {
         eprintln!("usage: mdcap-app record --library <dir> [--instance <name>]");
         return exit::BAD_ARGUMENTS;
@@ -641,6 +573,14 @@ pub fn run(args: Vec<OsString>) -> i32 {
 
 /// Run the recorder until it should exit.
 pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
+    serve_with(library, instance, video::Worker::spawn)
+}
+
+fn serve_with<W: Effects>(
+    library: &Path,
+    instance: Option<&str>,
+    make_worker: impl FnOnce(&Path, mpsc::SyncSender<Input>) -> io::Result<W>,
+) -> i32 {
     let (mutex, pipe) = match mdcap_capture::recorder_names(instance) {
         Ok(names) => names,
         Err(error) => {
@@ -679,6 +619,13 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
         }
     };
     let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
+    let worker = match make_worker(library, inputs.clone()) {
+        Ok(worker) => worker,
+        Err(error) => {
+            eprintln!("record: cannot start the media worker: {error}");
+            return exit::FAILED;
+        }
+    };
     let stop = server.stop_handle();
     let accept = {
         let inputs = inputs.clone();
@@ -704,14 +651,10 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
         }
     };
 
-    let library = Library {
-        root: library.to_owned(),
-        identity: mdcap_capture::process_identity().ok(),
-    };
-    let mut host = Host::new(new_session(), library, Instant::now());
+    let mut host = Host::new(new_session(), worker, Instant::now());
     let mut clients: BTreeMap<ClientId, (Arc<Outbox>, mdcap_capture::PipeConn)> = BTreeMap::new();
     let drop_client = |clients: &mut BTreeMap<_, (Arc<Outbox>, mdcap_capture::PipeConn)>,
-                       host: &mut Host<Library>,
+                       host: &mut Host<W>,
                        id: ClientId| {
         if let Some((outbox, conn)) = clients.remove(&id) {
             outbox.close();
@@ -736,6 +679,7 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
                 let pid = conn.client_process_id().ok()?;
                 mdcap_capture::process_identity_of(pid).ok()
             }),
+            Ok(Input::Worker(update)) => host.worker_update(update),
             Ok(Input::Gone(id)) => drop_client(&mut clients, &mut host, id),
             Err(_) => Vec::new(),
         });

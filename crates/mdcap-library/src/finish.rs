@@ -65,6 +65,41 @@ pub struct Finish {
     pub fallback: Option<String>,
 }
 
+/// Frames the video pipeline could not keep, grouped by the admission stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordingDrops {
+    pub encoder_credit: u64,
+    pub encoder_surface: u64,
+    pub encoder_key_wait: u64,
+    pub disk: u64,
+    pub capture: u64,
+    pub mux: u64,
+}
+
+impl RecordingDrops {
+    pub fn total(self) -> u64 {
+        self.encoder_credit
+            + self.encoder_surface
+            + self.encoder_key_wait
+            + self.disk
+            + self.capture
+            + self.mux
+    }
+
+    fn journal_fields(self) -> Vec<String> {
+        [
+            ("drop_encoder_credit", self.encoder_credit),
+            ("drop_encoder_surface", self.encoder_surface),
+            ("drop_encoder_key_wait", self.encoder_key_wait),
+            ("drop_disk", self.disk),
+            ("drop_capture", self.capture),
+            ("drop_mux", self.mux),
+        ]
+        .map(|(key, value)| format!("{key}={value}"))
+        .into()
+    }
+}
+
 /// The points of the finish where a test can stop it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Step {
@@ -92,11 +127,35 @@ pub fn finish_recording(
     finish_with(root, started, close, space, |_| Ok(()))
 }
 
+/// Finishes and records the video drop counts in the Finished journal entry.
+pub fn finish_recording_with_drops(
+    root: &Path,
+    started: StartedRecording,
+    close: &CloseReport,
+    space: &dyn FreeSpace,
+    drops: RecordingDrops,
+) -> io::Result<Finish> {
+    finish_with_extra(root, started, close, space, drops.journal_fields(), |_| {
+        Ok(())
+    })
+}
+
 pub(crate) fn finish_with(
     root: &Path,
     started: StartedRecording,
     close: &CloseReport,
     space: &dyn FreeSpace,
+    checkpoint: impl Fn(Step) -> io::Result<()>,
+) -> io::Result<Finish> {
+    finish_with_extra(root, started, close, space, Vec::new(), checkpoint)
+}
+
+fn finish_with_extra(
+    root: &Path,
+    started: StartedRecording,
+    close: &CloseReport,
+    space: &dyn FreeSpace,
+    extra: Vec<String>,
     checkpoint: impl Fn(Step) -> io::Result<()>,
 ) -> io::Result<Finish> {
     if !close.finished || !started.owns_lease_alone() {
@@ -155,7 +214,7 @@ pub(crate) fn finish_with(
                 id: started.id,
                 duration_ms,
                 bytes,
-                extra: vec![],
+                extra,
             }],
         )?;
     }

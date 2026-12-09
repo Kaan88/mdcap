@@ -66,10 +66,26 @@ pub fn movie_of(scanned: Scanned, file_len: u64) -> Result<Fragmented, Error> {
 /// [`crate::reader::read_sample`]. A malformed file gives an [`io::ErrorKind::InvalidData`]
 /// error carrying the [`Error`].
 pub fn read_fragmented_index<R: Read + Seek>(file: &mut R) -> io::Result<Fragmented> {
+    let (scanned, len) = scan_file(file)?;
+    movie_of(scanned, len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Whether the whole file is a valid initialization segment with no media fragments.
+pub fn is_init_only<R: Read + Seek>(file: &mut R) -> io::Result<bool> {
+    let (scanned, len) = scan_file(file)?;
+    Ok(scanned.problem.is_none()
+        && scanned.whole_end == len
+        && scanned.fragments == 0
+        && scanned
+            .movie
+            .is_some_and(|movie| movie.tracks.iter().all(|track| track.samples.is_empty())))
+}
+
+fn scan_file<R: Read + Seek>(file: &mut R) -> io::Result<(Scanned, u64)> {
     let len = file.seek(SeekFrom::End(0))?;
     let mut s = Scan::new(len);
     drive(file, &mut s)?;
-    movie_of(s.into_result(), len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    Ok((s.into_result(), len))
 }
 
 #[cfg(test)]

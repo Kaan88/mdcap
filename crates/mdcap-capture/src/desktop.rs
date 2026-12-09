@@ -41,6 +41,11 @@ impl Clock {
     pub fn us(self, start: u64, end: u64) -> u32 {
         ticks_to_units(self.0, start, end, 1_000_000)
     }
+
+    /// Elapsed recording time in 100 ns units on the QPC clock.
+    pub fn hundred_ns(self, start: u64, end: u64) -> u64 {
+        (u128::from(end.saturating_sub(start)) * 10_000_000 / u128::from(self.0)) as u64
+    }
 }
 
 fn ticks_to_units(hz: u64, start: u64, end: u64, units_per_second: u128) -> u32 {
@@ -234,6 +239,64 @@ pub fn display_bounds() -> Result<Vec<Rect>> {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     enumerate(Some(bounds_only))
+}
+
+/// Gets physical monitor bounds and the same stable IDs used by the picker.
+pub fn displays() -> Result<Vec<Display>> {
+    with_physical_display_coordinates(|| enumerate(Some(display)))
+}
+
+fn with_physical_display_coordinates<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(DPI_AWARENESS_CONTEXT);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                // SAFETY: This is the previous context on this same thread.
+                unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
+    }
+    // SAFETY: Only the calling capture thread's coordinate space changes.
+    let _restore = Restore(unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    });
+    operation()
+}
+
+/// The nominal refresh rate and the scRGB SDR-white multiple for a physical display.
+pub fn recording_display_mode(bounds: Rect) -> Result<(u32, f64)> {
+    with_physical_display_coordinates(|| physical_display_mode(bounds))
+}
+
+fn physical_display_mode(bounds: Rect) -> Result<(u32, f64)> {
+    let rect = RECT {
+        left: bounds.x,
+        top: bounds.y,
+        right: bounds.right(),
+        bottom: bounds.bottom(),
+    };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: The output structures are initialized and szDevice is NUL-terminated.
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+        GetMonitorInfoW(monitor, &mut info.monitorInfo).ok()?;
+        EnumDisplaySettingsW(
+            PCWSTR(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+        .ok()?;
+    }
+    let white = crate::gpu::white_levels()
+        .into_iter()
+        .find(|(name, _)| *name == info.szDevice)
+        .map_or(1.0, |(_, white)| white);
+    Ok((mode.dmDisplayFrequency, white))
 }
 
 fn enumerate<T>(callback: MONITORENUMPROC) -> Result<Vec<T>> {
@@ -938,6 +1001,23 @@ pub fn process_usage(pid: u32) -> Result<(usize, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_enumeration_restores_the_calling_threads_dpi_context() {
+        use super::*;
+        // SAFETY: The test changes and restores only its own thread.
+        unsafe {
+            let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+            assert!(!old.0.is_null());
+            let _ = displays();
+            let restored = AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(),
+                DPI_AWARENESS_CONTEXT_UNAWARE,
+            );
+            SetThreadDpiAwarenessContext(old);
+            assert!(restored.as_bool());
+        }
+    }
+
     #[test]
     fn previous_child_controls_and_resident_are_recognized_by_class() {
         use super::mdcap_class;
