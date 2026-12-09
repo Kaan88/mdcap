@@ -14,7 +14,10 @@
 //!
 //! Pipe handles are overlapped so one thread can wait in a read while another writes.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +39,7 @@ use windows::Win32::Storage::FileSystem::{
     SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::JobObjects::IsProcessInJob;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -43,9 +47,10 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess,
-    OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CreateEventW, CreateMutexW, CreateProcessW,
+    GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
+    SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -58,6 +63,83 @@ fn os_error(error: windows::core::Error) -> io::Error {
 }
 
 struct Handle(HANDLE);
+
+/// A recorder launched without inherited handles and outside the picker's job.
+pub struct RecorderProcess(Handle);
+
+impl RecorderProcess {
+    pub fn has_exited(&self) -> bool {
+        // SAFETY: the owned process handle remains open during the wait.
+        unsafe { WaitForSingleObject(self.0.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+fn quote_arg(arg: &OsStr) -> Vec<u16> {
+    let mut out = vec![b'"' as u16];
+    let mut slashes = 0;
+    for c in arg.encode_wide() {
+        if c == b'\\' as u16 {
+            slashes += 1;
+            continue;
+        }
+        if c == b'"' as u16 {
+            out.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2 + 1));
+        } else {
+            out.extend(std::iter::repeat_n(b'\\' as u16, slashes));
+        }
+        slashes = 0;
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
+    out.push(b'"' as u16);
+    out
+}
+
+/// Start a process detached from the current job, without inheriting any handles.
+pub fn start_recorder_process(executable: &Path, args: &[OsString]) -> io::Result<RecorderProcess> {
+    let app: Vec<u16> = executable
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut command = quote_arg(executable.as_os_str());
+    for arg in args {
+        command.push(b' ' as u16);
+        command.extend(quote_arg(arg));
+    }
+    command.push(0);
+    let mut in_job = windows::core::BOOL::default();
+    // SAFETY: the pseudo process handle is valid and the output points to a BOOL.
+    unsafe { IsProcessInJob(GetCurrentProcess(), None, &mut in_job) }.map_err(os_error)?;
+    let flags = if in_job.as_bool() {
+        CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
+    } else {
+        CREATE_NO_WINDOW
+    };
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: strings and startup structures remain live; no handles are inherited.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(app.as_ptr()),
+            Some(PWSTR(command.as_mut_ptr())),
+            None,
+            None,
+            false,
+            flags,
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut info,
+        )
+    }
+    .map_err(os_error)?;
+    drop(Handle(info.hThread));
+    Ok(RecorderProcess(Handle(info.hProcess)))
+}
 
 // SAFETY: a kernel handle may be used from any thread; overlapped I/O on it is thread-safe.
 unsafe impl Send for Handle {}
@@ -566,6 +648,125 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::{sync::mpsc, thread};
+
+    #[test]
+    fn recorder_breaks_out_of_picker_job_without_inheriting_handles() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        let prefix = std::env::temp_dir().join(format!("mdcap-launch-test-{}", std::process::id()));
+        let gate = prefix.with_extension("gate");
+        let result = prefix.with_extension("result");
+        let job_name = format!("Local\\mdcap-launch-test-{}", std::process::id());
+        let job_wide = wide(&job_name);
+        // SAFETY: returned job handle is owned, and the structure and size are valid.
+        let job = Handle(unsafe { CreateJobObjectW(None, PCWSTR(job_wide.as_ptr())) }.unwrap());
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "recorder_pipe::tests::launcher_probe_parent",
+            ])
+            .env("MDCAP_LAUNCH_PREFIX", &prefix)
+            .env("MDCAP_LAUNCH_JOB", &job_name)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // SAFETY: the child process handle stays owned by std until after this assignment.
+        unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }.unwrap();
+        std::fs::write(&gate, b"go").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "launcher probe timed out");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "launcher probe failed");
+        assert_eq!(std::fs::read_to_string(&result).unwrap(), "outside");
+        std::fs::remove_file(gate).unwrap();
+        std::fs::remove_file(result).unwrap();
+    }
+
+    #[test]
+    #[ignore = "launched by the recorder process isolation test"]
+    fn launcher_probe_parent() {
+        use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
+        let prefix = std::path::PathBuf::from(std::env::var_os("MDCAP_LAUNCH_PREFIX").unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !prefix.with_extension("gate").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: event handle is owned; its inherit flag deliberately probes inheritance.
+        let event = Handle(unsafe { CreateEventW(None, true, false, None) }.unwrap());
+        unsafe { SetHandleInformation(event.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+            .unwrap();
+        // SAFETY: this isolated helper runs only one test and launches its child immediately.
+        unsafe {
+            std::env::set_var("MDCAP_LAUNCH_HANDLE", (event.0.0 as usize).to_string());
+        }
+        let args = [
+            "--ignored".into(),
+            "--exact".into(),
+            "recorder_pipe::tests::launcher_probe_child".into(),
+        ];
+        let process = start_recorder_process(&std::env::current_exe().unwrap(), &args).unwrap();
+        while !process.has_exited() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: event is live; it stays unsignaled if the grandchild did not inherit it.
+        assert_eq!(unsafe { WaitForSingleObject(event.0, 0) }, WAIT_TIMEOUT);
+    }
+
+    #[test]
+    #[ignore = "launched by the recorder process isolation test"]
+    fn launcher_probe_child() {
+        use windows::Win32::System::{
+            JobObjects::OpenJobObjectW, SystemServices::JOB_OBJECT_QUERY,
+        };
+        let name = wide(&std::env::var("MDCAP_LAUNCH_JOB").unwrap());
+        // SAFETY: named job belongs to this test; handles are owned below.
+        let job = Handle(
+            unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, false, PCWSTR(name.as_ptr())) }.unwrap(),
+        );
+        let mut inside = windows::core::BOOL::default();
+        unsafe { IsProcessInJob(GetCurrentProcess(), Some(job.0), &mut inside) }.unwrap();
+        let inherited = std::env::var("MDCAP_LAUNCH_HANDLE")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        // SAFETY: probing an integer handle is valid; failure means it was not inherited.
+        let _ = unsafe { SetEvent(HANDLE(inherited as *mut std::ffi::c_void)) };
+        let prefix = std::path::PathBuf::from(std::env::var_os("MDCAP_LAUNCH_PREFIX").unwrap());
+        std::fs::write(
+            prefix.with_extension("result"),
+            if inside.as_bool() {
+                "inside"
+            } else {
+                "outside"
+            },
+        )
+        .unwrap();
+    }
 
     fn pipe_name() -> String {
         static NEXT: AtomicU32 = AtomicU32::new(0);

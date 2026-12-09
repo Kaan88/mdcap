@@ -61,11 +61,34 @@ pub(super) enum Outcome {
 
 fn resolve_link(event: LinkEvent, pending: Option<Outcome>) -> Result<Outcome, String> {
     match (event, pending) {
+        (LinkEvent::Failed(_), Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
         (LinkEvent::Failed(reason), _) => Err(reason),
         (LinkEvent::Accepted(_), Some(outcome @ Outcome::Decision(_))) => Ok(outcome),
         (LinkEvent::Cancelled, Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
         _ => Err("Unexpected recorder response".into()),
     }
+}
+
+fn begin_pending(
+    outcome: Outcome,
+    hide: impl FnOnce(),
+) -> (Option<Outcome>, Option<std::time::Instant>) {
+    hide();
+    (Some(outcome), Some(std::time::Instant::now()))
+}
+
+fn pending_timeout(
+    outcome: Outcome,
+    elapsed: std::time::Duration,
+) -> Option<Result<Outcome, &'static str>> {
+    if elapsed < std::time::Duration::from_secs(10) {
+        return None;
+    }
+    Some(if outcome == Outcome::Cancelled {
+        Ok(outcome)
+    } else {
+        Err("The recorder did not respond in time")
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -410,6 +433,15 @@ fn save_choices(root: &Path, options: &Options) {
     }
 }
 
+/// Copy completes before the presentation callback can create or show any windows.
+fn with_copied<C, R>(
+    copy: impl FnOnce() -> ResultBox<C>,
+    present: impl FnOnce(&C) -> ResultBox<R>,
+) -> ResultBox<R> {
+    let capture = copy()?;
+    present(&capture)
+}
+
 /// Shows the frozen overlay and runs the picker until a decision or a cancel. Writes no library
 /// entry; only the saved choices file.
 pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox<Outcome> {
@@ -425,175 +457,201 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
         None => None,
     };
     let early = EarlyKeys::register(!scripted);
-    let capture = Capture::take(clock)?;
-    let bounds = capture.rect;
-    let _ = capture.flush(clock);
-    let before = mdcap_capture::foreground();
-    let messages = mdcap_capture::activation_count();
-    let pixels_ms = clock.ms(start, capture.held);
-    let _trace = super::Trace {
-        before,
-        messages,
-        pixels_ms,
-    };
-    // Like the screenshot path, a failed sample or metadata read falls back instead of failing.
-    let snapshot = Snapshot::sample()
-        .map_err(|e| eprintln!("snapshot: {e}"))
-        .ok();
-    let layouts = display_bounds().unwrap_or_else(|_| vec![bounds]);
-    let mut overlay = Overlay::open_with_hidden(&capture, &layouts, clock, early, None)?;
-    let visible = clock.now();
-    overlay.enable_input(!scripted, clock)?;
-    for warning in overlay.take_key_warnings() {
-        eprintln!("key warning: {warning}");
-    }
-    let sampled = snapshot.as_ref().map(Snapshot::pointer);
-    let mut metadata = snapshot
-        .and_then(|s| {
-            s.read(clock, bounds)
-                .map_err(|e| eprintln!("metadata: {e}"))
-                .ok()
-        })
-        .unwrap_or_else(|| {
-            let mut fallback = super::fallback_metadata(bounds);
-            if let Some(pointer) = sampled {
-                fallback.pointer = pointer;
-            }
-            fallback
-        });
-    if metadata.displays.is_empty() {
-        metadata.displays = super::fallback_metadata(bounds).displays;
-    }
-    let _ = super::send(FromChild::Visible {
-        pixels_ms: clock.ms(start, capture.held),
-        visible_ms: clock.ms(start, visible),
-    });
-    let mut aim = Aim::new(
-        bounds,
-        metadata.pointer,
-        &metadata.windows,
-        &metadata.displays,
-        &options.mode,
-    );
-    let wake = Wake::current();
-    let (history_tx, history) = mpsc::channel();
-    let history_displays = regions(&aim);
-    let history_root = root.clone();
-    std::thread::spawn(move || {
-        let _ = history_tx.send(mdcap_library::last_region(&history_root, &history_displays));
-        wake.post();
-    });
-    aim.wants_last = options.mode == Mode::RecordLastRegion;
-    let mut session = Session::new(load_choices(&root));
-    // From here every exit, error or panic reaches the recorder as a cancel unless accepted.
-    let mut guarded = Guarded {
-        inner: link,
-        armed: false,
-    };
-    let link = &mut guarded;
-    session.start(&aim, link);
-    let mut draw = Draw::recording(!options.light);
-    let probe = |hwnd: usize, pid: u32| window_process_created(hwnd, pid);
-    overlay.install_wheel()?;
-    let mut last_digit = None;
-    let mut pending = None;
-    paint(&mut overlay, &aim, &mut draw, &session, 0)?;
-    let outcome = loop {
-        if let Some(event) = link.poll() {
-            match resolve_link(event, pending) {
-                Err(reason) => {
-                    overlay.hide();
-                    if let Ok(Some(notice)) = super::show_notice(
-                        &mut draw,
-                        &aim,
-                        &reason,
-                        scripted,
-                        std::time::Instant::now(),
-                    ) {
-                        let _ = notice.fade(clock, scripted);
-                    }
-                    return Err(reason.into());
-                }
-                Ok(outcome) => break outcome,
-            }
-        }
-        let now = u64::from(clock.ms(visible, clock.now()));
-        if pending.is_some() {
-            next_event(Some(50))?;
-            continue;
-        }
-        let mut repaint = false;
-        if let Ok(result) = history.try_recv() {
-            repaint |= apply_history(&mut aim, &mut session, result.unwrap_or(None), &probe, link);
-        }
-        if let Some(out) = session.tick(&mut aim, now, &probe, link) {
-            pending = Some(out);
-            continue;
-        }
-        repaint |= session.take_dirty();
-        if repaint {
-            paint(&mut overlay, &aim, &mut draw, &session, now)?;
-        }
-        let from_script = script.as_mut().and_then(|events| match events.front() {
-            Some((ms, _)) if u64::from(*ms) <= now => events.pop_front().map(|(_, e)| e),
-            _ => None,
-        });
-        let (event, now) = if let Some(event) = from_script {
-            (event, now)
-        } else {
-            if script.as_ref().is_some_and(|e| e.is_empty()) && !session.counting() && now > 1000 {
-                return Err("Script ended without completing the pick".into());
-            }
-            let deadline = match &script {
-                Some(events) => events
-                    .front()
-                    .map(|(ms, _)| ms.saturating_sub(now as u32))
-                    .or(Some(50)),
-                None => None,
+    with_copied(
+        || Capture::take(clock).map_err(Into::into),
+        |capture| {
+            let bounds = capture.rect;
+            let _ = capture.flush(clock);
+            let before = mdcap_capture::foreground();
+            let messages = mdcap_capture::activation_count();
+            let pixels_ms = clock.ms(start, capture.held);
+            let _trace = super::Trace {
+                before,
+                messages,
+                pixels_ms,
             };
-            let deadline = [deadline, session.wait_ms(now)].into_iter().flatten().min();
-            let (event, now) = wait_event(
-                || next_event(deadline).map_err(Into::into),
-                || u64::from(clock.ms(visible, clock.now())),
-            )?;
-            if scripted && !matches!(event, Event::Close | Event::Wake) {
-                continue;
+            // Like the screenshot path, a failed sample or metadata read falls back instead of failing.
+            let snapshot = Snapshot::sample()
+                .map_err(|e| eprintln!("snapshot: {e}"))
+                .ok();
+            let layouts = display_bounds().unwrap_or_else(|_| vec![bounds]);
+            let mut overlay = Overlay::open_with_hidden(capture, &layouts, clock, early, None)?;
+            let visible = clock.now();
+            overlay.enable_input(!scripted, clock)?;
+            for warning in overlay.take_key_warnings() {
+                eprintln!("key warning: {warning}");
             }
-            (event, now)
-        };
-        let event = match event {
-            Event::Down(at, m) | Event::Up(at, m) if at.x == i32::MIN => {
-                let window = aim
-                    .windows
-                    .iter()
-                    .find(|w| w.rect.w >= 120 && w.rect.h >= 80)
-                    .ok_or("No test window on the desktop")?;
-                let at = Pt::new(
-                    window.rect.x + window.rect.w / 2,
-                    window.rect.y + window.rect.h / 2,
-                );
-                if matches!(event, Event::Down(..)) {
-                    Event::Down(at, m)
-                } else {
-                    Event::Up(at, m)
+            let sampled = snapshot.as_ref().map(Snapshot::pointer);
+            let mut metadata = snapshot
+                .and_then(|s| {
+                    s.read(clock, bounds)
+                        .map_err(|e| eprintln!("metadata: {e}"))
+                        .ok()
+                })
+                .unwrap_or_else(|| {
+                    let mut fallback = super::fallback_metadata(bounds);
+                    if let Some(pointer) = sampled {
+                        fallback.pointer = pointer;
+                    }
+                    fallback
+                });
+            if metadata.displays.is_empty() {
+                metadata.displays = super::fallback_metadata(bounds).displays;
+            }
+            let _ = super::send(FromChild::Visible {
+                pixels_ms: clock.ms(start, capture.held),
+                visible_ms: clock.ms(start, visible),
+            });
+            let mut aim = Aim::new(
+                bounds,
+                metadata.pointer,
+                &metadata.windows,
+                &metadata.displays,
+                &options.mode,
+            );
+            let wake = Wake::current();
+            let (history_tx, history) = mpsc::channel();
+            let history_displays = regions(&aim);
+            let history_root = root.clone();
+            std::thread::spawn(move || {
+                let _ =
+                    history_tx.send(mdcap_library::last_region(&history_root, &history_displays));
+                wake.post();
+            });
+            aim.wants_last = options.mode == Mode::RecordLastRegion;
+            let mut session = Session::new(load_choices(&root));
+            // From here every exit, error or panic reaches the recorder as a cancel unless accepted.
+            let mut guarded = Guarded {
+                inner: link,
+                armed: false,
+            };
+            let link = &mut guarded;
+            session.start(&aim, link);
+            let mut draw = Draw::recording(!options.light);
+            let probe = |hwnd: usize, pid: u32| window_process_created(hwnd, pid);
+            overlay.install_wheel()?;
+            let mut last_digit = None;
+            let mut pending = None;
+            let mut pending_since: Option<std::time::Instant> = None;
+            paint(&mut overlay, &aim, &mut draw, &session, 0)?;
+            let outcome = loop {
+                if let Some(event) = link.poll() {
+                    match resolve_link(event, pending) {
+                        Err(reason) => {
+                            overlay.hide();
+                            if let Ok(Some(notice)) = super::show_notice(
+                                &mut draw,
+                                &aim,
+                                &reason,
+                                scripted,
+                                std::time::Instant::now(),
+                            ) {
+                                let _ = notice.fade(clock, scripted);
+                            }
+                            return Err(reason.into());
+                        }
+                        Ok(outcome) => break outcome,
+                    }
                 }
+                let now = u64::from(clock.ms(visible, clock.now()));
+                if let (Some(outcome), Some(started)) = (pending, pending_since) {
+                    if let Some(result) = pending_timeout(outcome, started.elapsed()) {
+                        let reason = match result {
+                            Ok(outcome) => break outcome,
+                            Err(reason) => reason,
+                        };
+                        if let Ok(Some(notice)) = super::show_notice(
+                            &mut draw,
+                            &aim,
+                            reason,
+                            scripted,
+                            std::time::Instant::now(),
+                        ) {
+                            let _ = notice.fade(clock, scripted);
+                        }
+                        return Err(reason.into());
+                    }
+                    next_event(Some(50))?;
+                    continue;
+                }
+                let mut repaint = false;
+                if let Ok(result) = history.try_recv() {
+                    repaint |=
+                        apply_history(&mut aim, &mut session, result.unwrap_or(None), &probe, link);
+                }
+                if let Some(out) = session.tick(&mut aim, now, &probe, link) {
+                    (pending, pending_since) = begin_pending(out, || overlay.hide());
+                    continue;
+                }
+                repaint |= session.take_dirty();
+                if repaint {
+                    paint(&mut overlay, &aim, &mut draw, &session, now)?;
+                }
+                let from_script = script.as_mut().and_then(|events| match events.front() {
+                    Some((ms, _)) if u64::from(*ms) <= now => events.pop_front().map(|(_, e)| e),
+                    _ => None,
+                });
+                let (event, now) = if let Some(event) = from_script {
+                    (event, now)
+                } else {
+                    if script.as_ref().is_some_and(|e| e.is_empty())
+                        && !session.counting()
+                        && now > 1000
+                    {
+                        return Err("Script ended without completing the pick".into());
+                    }
+                    let deadline = match &script {
+                        Some(events) => events
+                            .front()
+                            .map(|(ms, _)| ms.saturating_sub(now as u32))
+                            .or(Some(50)),
+                        None => None,
+                    };
+                    let deadline = [deadline, session.wait_ms(now)].into_iter().flatten().min();
+                    let (event, now) = wait_event(
+                        || next_event(deadline).map_err(Into::into),
+                        || u64::from(clock.ms(visible, clock.now())),
+                    )?;
+                    if scripted && !matches!(event, Event::Close | Event::Wake) {
+                        continue;
+                    }
+                    (event, now)
+                };
+                let event = match event {
+                    Event::Down(at, m) | Event::Up(at, m) if at.x == i32::MIN => {
+                        let window = aim
+                            .windows
+                            .iter()
+                            .find(|w| w.rect.w >= 120 && w.rect.h >= 80)
+                            .ok_or("No test window on the desktop")?;
+                        let at = Pt::new(
+                            window.rect.x + window.rect.w / 2,
+                            window.rect.y + window.rect.h / 2,
+                        );
+                        if matches!(event, Event::Down(..)) {
+                            Event::Down(at, m)
+                        } else {
+                            Event::Up(at, m)
+                        }
+                    }
+                    other => other,
+                };
+                if let Some(out) = session.event(&mut aim, event, now, &probe, link) {
+                    (pending, pending_since) = begin_pending(out, || overlay.hide());
+                    continue;
+                }
+                if event_needs_repaint(event, session.digit(now), last_digit) {
+                    last_digit = session.digit(now);
+                    paint(&mut overlay, &aim, &mut draw, &session, now)?;
+                }
+            };
+            overlay.hide();
+            if let Outcome::Decision(decision) = &outcome {
+                save_choices(&root, &decision.options);
             }
-            other => other,
-        };
-        if let Some(out) = session.event(&mut aim, event, now, &probe, link) {
-            pending = Some(out);
-            continue;
-        }
-        if event_needs_repaint(event, session.digit(now), last_digit) {
-            last_digit = session.digit(now);
-            paint(&mut overlay, &aim, &mut draw, &session, now)?;
-        }
-    };
-    overlay.hide();
-    if let Outcome::Decision(decision) = &outcome {
-        save_choices(&root, &decision.options);
-    }
-    Ok(outcome)
+            Ok(outcome)
+        },
+    )
 }
 
 /// The hints the picker shows as they are; any other feature hint from the shared aiming state
@@ -1251,6 +1309,40 @@ mod tests {
     }
 
     #[test]
+    fn copy_completes_before_show_and_arm() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let result = with_copied(
+            || {
+                order.borrow_mut().push("copy");
+                Ok(())
+            },
+            |_| {
+                order.borrow_mut().push("show");
+                let d = displays();
+                let aim = setup(&[], &d);
+                let mut link = Fake::default();
+                Session::new(Options::default()).start(&aim, &mut link);
+                if link.0 == ["arm 2"] {
+                    order.borrow_mut().push("arm");
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(*order.borrow(), ["copy", "show", "arm"]);
+        let never = std::cell::Cell::new(false);
+        let failed: ResultBox<()> = with_copied(
+            || Err("copy failed".into()),
+            |_: &()| {
+                never.set(true);
+                Ok(())
+            },
+        );
+        assert!(failed.is_err());
+        assert!(!never.get());
+    }
+
+    #[test]
     fn recorder_loss_ends_the_pick_with_the_notice_reason() {
         let reason = "Recorder disconnected";
         assert_eq!(
@@ -1260,6 +1352,35 @@ mod tests {
         assert_eq!(
             resolve_link(LinkEvent::Cancelled, Some(Outcome::Cancelled)),
             Ok(Outcome::Cancelled)
+        );
+        assert_eq!(
+            resolve_link(LinkEvent::Failed("lost".into()), Some(Outcome::Cancelled)),
+            Ok(Outcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn entering_pending_hides_the_overlay_immediately() {
+        let hidden = std::cell::Cell::new(false);
+        let (pending, started) = begin_pending(Outcome::Cancelled, || hidden.set(true));
+        assert!(hidden.get());
+        assert_eq!(pending, Some(Outcome::Cancelled));
+        assert!(started.is_some());
+        assert_eq!(
+            pending_timeout(Outcome::Cancelled, std::time::Duration::from_millis(9999)),
+            None
+        );
+        assert_eq!(
+            pending_timeout(Outcome::Cancelled, std::time::Duration::from_secs(10)),
+            Some(Ok(Outcome::Cancelled))
+        );
+        let decision = Outcome::Decision(Decision {
+            target: Target::Display(1),
+            options: Options::default(),
+        });
+        assert_eq!(
+            pending_timeout(decision, std::time::Duration::from_secs(10)),
+            Some(Err("The recorder did not respond in time"))
         );
     }
 

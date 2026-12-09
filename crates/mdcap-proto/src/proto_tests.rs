@@ -50,6 +50,7 @@ fn outcome_words() -> Vec<&'static str> {
         "opened-in-editor",
         "cancelled",
         "discarded",
+        "recording-started",
     ]
 }
 
@@ -143,6 +144,9 @@ fn every_mode_and_every_after_round_trips() {
 #[test]
 fn every_from_child_variant_round_trips() {
     assert_round_trips_from_child(&FromChild::Ready);
+    assert_round_trips_from_child(&FromChild::Diagnostic {
+        detail: "recorder\tfailed\nmore".into(),
+    });
     assert_round_trips_from_child(&FromChild::Visible {
         pixels_ms: 0,
         visible_ms: 0,

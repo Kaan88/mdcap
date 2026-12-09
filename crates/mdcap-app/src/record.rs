@@ -53,7 +53,7 @@ use mdcap_proto::{
 
 /// How long a recorder with no client and nothing armed waits before it exits.
 pub const IDLE_EXIT: Duration = Duration::from_secs(60);
-/// The maximum time between Arm and Accept.
+/// Maximum picker silence while armed. The picker sends periodic snapshots while choosing.
 pub const ABANDON: Duration = Duration::from_secs(30);
 /// How often the control loop looks at the clock when no input arrives.
 const TICK: Duration = Duration::from_millis(500);
@@ -235,6 +235,12 @@ impl<R: Reserve> Host<R> {
         }
         let was_idle = self.recorder.status().phase == Phase::Idle;
         let (response, effect) = handle_request(&mut self.recorder, frame);
+        if let Some(picker) = &mut self.picker
+            && picker.client == client
+            && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
+        {
+            picker.armed_at = now;
+        }
         let status = self.recorder.status();
         if was_idle
             && status.phase == Phase::Arming

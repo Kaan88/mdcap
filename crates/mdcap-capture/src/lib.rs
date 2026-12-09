@@ -39,8 +39,9 @@ pub use overlay::{
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, rebuild};
 pub use recorder_pipe::{
-    PipeConn, PipeServer, PipeStop, RecorderSingleton, claim_recorder, connect_recorder,
-    current_session_id, current_user_sid, process_identity, process_identity_is_alive,
-    process_identity_of, process_user_sid, recorder_names,
+    PipeConn, PipeServer, PipeStop, RecorderProcess, RecorderSingleton, claim_recorder,
+    connect_recorder, current_session_id, current_user_sid, process_identity,
+    process_identity_is_alive, process_identity_of, process_user_sid, recorder_names,
+    start_recorder_process,
 };
 pub use warm::{Warm, fp16_fixture};

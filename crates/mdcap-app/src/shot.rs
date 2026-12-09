@@ -439,11 +439,14 @@ struct Frozen {
 }
 
 /// The recording picker hands the accepted take to the independent recorder.
+fn record_library(options: &Options) -> ResultBox<PathBuf> {
+    Ok(options.library.clone().ok_or(
+        "Recording requires an explicit --library path until the recording pipeline is ready",
+    )?)
+}
+
 fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
-    let root = options
-        .library
-        .clone()
-        .map_or_else(mdcap_library::default_root, Ok)?;
+    let root = record_library(options)?;
     let mut recorder = recorder_client::Client::new(root, options.recorder_instance.clone());
     let outcome = pick::run(
         pick::RunOptions {
@@ -2585,6 +2588,12 @@ mod tests {
         assert_eq!(plain, failure.encode());
         assert_eq!(FromChild::decode(&saved).unwrap(), failure);
         assert_eq!(saved.trim_end().split('\t').next_back(), Some("an-id"));
+    }
+
+    #[test]
+    fn recording_without_an_explicit_library_stops_before_capture() {
+        let error = record_library(&Options::default()).unwrap_err();
+        assert!(error.to_string().contains("explicit --library"));
     }
 
     #[test]

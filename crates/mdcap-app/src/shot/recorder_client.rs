@@ -1,7 +1,7 @@
 //! Picker-side recorder client. All pipe and process operations stay off the overlay thread.
 
 use super::pick::{LinkEvent, RecorderLink};
-use mdcap_capture::{PipeConn, Wake, connect_recorder, recorder_names};
+use mdcap_capture::{PipeConn, Wake, connect_recorder, recorder_names, start_recorder_process};
 use mdcap_model::{ids::CaptureId, picker::Decision, recording::Target};
 use mdcap_proto::recording::{
     AttemptId, Command, FromRecorder, MAX_FRAME_BYTES, Phase, Request, RequestId, Selection,
@@ -10,10 +10,12 @@ use mdcap_proto::recording::{
 use std::{
     hash::{BuildHasher, RandomState},
     io,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command as ProcessCommand, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -36,6 +38,7 @@ pub(super) struct Client {
     events: Receiver<LinkEvent>,
     notify: Sender<LinkEvent>,
     id: Option<CaptureId>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -48,6 +51,7 @@ impl Client {
             events,
             notify,
             id: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -82,12 +86,27 @@ impl RecorderLink for Client {
         let instance = self.instance.clone();
         let notify = self.notify.clone();
         let wake = Wake::current();
+        let cancelled = self.cancelled.clone();
         thread::spawn(move || {
-            let result = connect_or_start(&root, instance.as_deref()).and_then(|pipe| {
-                let transport = PipeTransport::new(pipe);
-                drive(transport, inputs)
+            let result =
+                connect_or_start(&root, instance.as_deref(), &cancelled).and_then(|protocol| {
+                    match protocol {
+                        Some(protocol) => drive_connected(protocol, inputs, &cancelled),
+                        None => Ok(LinkEvent::Cancelled),
+                    }
+                });
+            let event = result.unwrap_or_else(|detail| {
+                eprintln!("record picker: {detail}");
+                let _ = super::send(mdcap_proto::FromChild::Diagnostic {
+                    detail: format!("record picker: {detail}"),
+                });
+                let message = if detail == "Recorder is already busy" {
+                    "A recording is already in progress"
+                } else {
+                    "The recorder stopped or could not start"
+                };
+                LinkEvent::Failed(message.into())
             });
-            let event = result.unwrap_or_else(LinkEvent::Failed);
             let _ = notify.send(event);
             wake.post();
         });
@@ -100,6 +119,7 @@ impl RecorderLink for Client {
         self.send(Input::Accept(*decision));
     }
     fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         self.send(Input::Cancel);
     }
     fn no_monitor(&mut self) {
@@ -116,40 +136,80 @@ impl RecorderLink for Client {
     }
 }
 
-fn connect_or_start(root: &Path, instance: Option<&str>) -> Result<PipeConn, String> {
+fn connect_or_start(
+    root: &Path,
+    instance: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Result<Option<Protocol<PipeTransport>>, String> {
     let (_, name) = recorder_names(instance).map_err(|e| format!("Recorder identity: {e}"))?;
-    match connect_recorder(&name, 100) {
-        Ok(pipe) => return Ok(pipe),
-        Err(error) if !retryable(&error) => {
-            return Err(format!("Cannot connect to recorder: {error}"));
-        }
-        Err(_) => {}
-    }
     let executable = std::env::current_exe().map_err(|e| format!("Recorder executable: {e}"))?;
-    let mut process = ProcessCommand::new(executable);
-    process.arg("record").arg("--library").arg(root);
+    let mut args = vec![
+        "record".into(),
+        "--library".into(),
+        root.as_os_str().to_owned(),
+    ];
     if let Some(instance) = instance {
-        process.arg("--instance").arg(instance);
+        args.extend(["--instance".into(), instance.into()]);
     }
-    process
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000)
-        .spawn()
-        .map_err(|e| format!("Cannot start recorder: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let began = Instant::now();
+    acquire(
+        cancelled,
+        || match connect_recorder(&name, 100) {
+            Ok(pipe) => {
+                let mut protocol = Protocol::new(PipeTransport::new(pipe));
+                let snapshot = protocol.command(Command::Snapshot)?;
+                protocol.session = Some(snapshot.session);
+                Ok(Some((protocol, snapshot.phase)))
+            }
+            Err(error) if retryable(&error) => Ok(None),
+            Err(error) => Err(format!("Cannot connect to recorder: {error}")),
+        },
+        || {
+            start_recorder_process(&executable, &args)
+                .map_err(|e| format!("Cannot start recorder: {e}"))
+        },
+        mdcap_capture::RecorderProcess::has_exited,
+        || began.elapsed(),
+        || thread::sleep(Duration::from_millis(40)),
+    )
+}
+
+/// Discovery and retry policy, independent of the pipe and clock for headless testing.
+fn acquire<T, P>(
+    cancelled: &AtomicBool,
+    mut connect: impl FnMut() -> Result<Option<(T, Phase)>, String>,
+    mut spawn: impl FnMut() -> Result<P, String>,
+    mut exited: impl FnMut(&P) -> bool,
+    mut now: impl FnMut() -> Duration,
+    mut pause: impl FnMut(),
+) -> Result<Option<T>, String> {
+    let mut child = None;
+    let mut last_spawn: Option<Duration> = None;
     loop {
-        match connect_recorder(&name, 100) {
-            Ok(pipe) => return Ok(pipe),
-            Err(error) if !retryable(&error) => {
-                return Err(format!("Cannot connect to recorder: {error}"));
-            }
-            Err(error) if Instant::now() >= deadline => {
-                return Err(format!("Recorder did not start: {error}"));
-            }
-            Err(_) => thread::sleep(Duration::from_millis(40)),
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
         }
+        match connect()? {
+            Some((connection, Phase::Idle)) => return Ok(Some(connection)),
+            Some((_, Phase::Cancelled | Phase::Finished | Phase::Discarded | Phase::Failed)) => {}
+            Some(_) => return Err("Recorder is already busy".into()),
+            None => {
+                let elapsed = now();
+                if elapsed >= Duration::from_secs(2)
+                    && child.as_ref().is_none_or(&mut exited)
+                    && last_spawn.is_none_or(|last| {
+                        elapsed.saturating_sub(last) >= Duration::from_millis(150)
+                    })
+                {
+                    child = Some(spawn()?);
+                    last_spawn = Some(elapsed);
+                }
+            }
+        }
+        if now() >= Duration::from_secs(8) {
+            return Err("Recorder did not become available".into());
+        }
+        pause();
     }
 }
 
@@ -356,6 +416,7 @@ impl<T: Transport> Protocol<T> {
     }
 }
 
+#[cfg(test)]
 fn drive<T: Transport>(transport: T, inputs: Receiver<Input>) -> Result<LinkEvent, String> {
     let mut protocol = Protocol::new(transport);
     let snapshot = protocol.command(Command::Snapshot)?;
@@ -363,17 +424,39 @@ fn drive<T: Transport>(transport: T, inputs: Receiver<Input>) -> Result<LinkEven
         return Err("Recorder is already busy".into());
     }
     protocol.session = Some(snapshot.session);
+    drive_connected(protocol, inputs, &AtomicBool::new(false))
+}
+
+fn drive_connected<T: Transport>(
+    protocol: Protocol<T>,
+    inputs: Receiver<Input>,
+    cancelled: &AtomicBool,
+) -> Result<LinkEvent, String> {
+    drive_with_heartbeat(protocol, inputs, cancelled, Duration::from_secs(10))
+}
+
+fn drive_with_heartbeat<T: Transport>(
+    mut protocol: Protocol<T>,
+    inputs: Receiver<Input>,
+    cancelled: &AtomicBool,
+    interval: Duration,
+) -> Result<LinkEvent, String> {
     let attempt = AttemptId(protocol.id.client);
     let mut selection = Selection {
         attempt,
         generation: 1,
     };
     let mut target = None;
+    let mut heartbeat = Instant::now();
     loop {
         match inputs.try_recv() {
             Ok(Input::Arm(monitor)) if monitor != 0 && target.is_none() => {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Ok(LinkEvent::Cancelled);
+                }
                 protocol.command(Command::Arm { attempt, monitor })?;
                 target = Some(Target::Display(monitor));
+                heartbeat = Instant::now();
             }
             Ok(Input::Retarget(next)) if target.is_some() => {
                 if target != Some(next) {
@@ -399,10 +482,9 @@ fn drive<T: Transport>(transport: T, inputs: Receiver<Input>) -> Result<LinkEven
                         target: decision.target,
                     })?;
                 }
-                protocol.command(Command::Accept {
-                    selection,
-                    options: decision.options,
-                })?;
+                let mut options = decision.options;
+                options.countdown = false;
+                protocol.command(Command::Accept { selection, options })?;
                 return protocol.wait_reservation().map(LinkEvent::Accepted);
             }
             Ok(Input::Cancel) => {
@@ -414,6 +496,11 @@ fn drive<T: Transport>(transport: T, inputs: Receiver<Input>) -> Result<LinkEven
             Ok(_) => return Err("Recorder has no valid display to arm".into()),
             Err(mpsc::TryRecvError::Disconnected) => return Err("Picker disconnected".into()),
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if target.is_some() && heartbeat.elapsed() >= interval {
+            protocol.command(Command::Snapshot)?;
+            protocol.check_status()?;
+            heartbeat = Instant::now();
         }
         match protocol.transport.receive(POLL)? {
             Some(FromRecorder::Status(status)) => {
@@ -475,6 +562,7 @@ mod tests {
         events: Arc<Mutex<Vec<String>>>,
         reservations: Arc<AtomicUsize>,
         target: Arc<Mutex<Option<Target>>>,
+        options: Arc<Mutex<Option<Options>>>,
         dead: Arc<AtomicBool>,
         fail_reservation: Arc<AtomicBool>,
     }
@@ -485,7 +573,7 @@ mod tests {
         fn reserve(
             &mut self,
             target: Target,
-            _: RecordingOptions,
+            options: RecordingOptions,
         ) -> Result<(CaptureId, ()), Reason> {
             self.0.reservations.fetch_add(1, Ordering::SeqCst);
             if self.0.fail_reservation.load(Ordering::SeqCst) {
@@ -496,6 +584,7 @@ mod tests {
                 });
             }
             *self.0.target.lock().unwrap() = Some(target);
+            *self.0.options.lock().unwrap() = Some(options);
             Ok((CaptureId::new(7, 1), ()))
         }
     }
@@ -663,6 +752,7 @@ mod tests {
         assert!(matches!(result, Some(Outcome::Decision(_))));
         assert!(matches!(event(&link), LinkEvent::Accepted(id) if id == CaptureId::new(7, 1)));
         assert_eq!(shared.reservations.load(Ordering::SeqCst), 1);
+        assert!(!shared.options.lock().unwrap().unwrap().countdown);
         assert_eq!(
             *shared.target.lock().unwrap(),
             Some(Target::Region {
@@ -785,6 +875,115 @@ mod tests {
             matches!(event(&link), LinkEvent::Failed(reason) if reason.contains("test failure"))
         );
         assert_eq!(shared.reservations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn accept_does_not_repeat_the_picker_countdown() {
+        let shared = Shared::default();
+        let mut link = fake(shared.clone());
+        link.arm(8);
+        link.accept(&Decision {
+            target: Target::Display(8),
+            options: Options::default(),
+        });
+        assert!(matches!(event(&link), LinkEvent::Accepted(_)));
+        assert!(!shared.options.lock().unwrap().unwrap().countdown);
+    }
+
+    #[test]
+    fn cancellation_before_arm_does_not_send_arm() {
+        let shared = Shared::default();
+        let mut protocol = Protocol::new(FakeTransport::new(shared.clone()));
+        let snapshot = protocol.command(Command::Snapshot).unwrap();
+        protocol.session = Some(snapshot.session);
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Input::Arm(8)).unwrap();
+        sender.send(Input::Cancel).unwrap();
+        assert!(matches!(
+            drive_connected(protocol, receiver, &AtomicBool::new(true)),
+            Ok(LinkEvent::Cancelled)
+        ));
+        assert_eq!(*shared.events.lock().unwrap(), ["snapshot"]);
+    }
+
+    #[test]
+    fn an_unchanged_pick_sends_heartbeat_snapshots() {
+        let shared = Shared::default();
+        let mut protocol = Protocol::new(FakeTransport::new(shared.clone()));
+        let snapshot = protocol.command(Command::Snapshot).unwrap();
+        protocol.session = Some(snapshot.session);
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            drive_with_heartbeat(
+                protocol,
+                receiver,
+                &AtomicBool::new(false),
+                Duration::from_millis(10),
+            )
+        });
+        sender.send(Input::Arm(8)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while shared
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| *event == "snapshot")
+            .count()
+            < 2
+        {
+            assert!(Instant::now() < deadline, "missing heartbeat");
+            thread::sleep(Duration::from_millis(5));
+        }
+        sender.send(Input::Cancel).unwrap();
+        assert!(matches!(worker.join().unwrap(), Ok(LinkEvent::Cancelled)));
+    }
+
+    #[test]
+    fn startup_retries_terminal_and_exited_spawns_but_refuses_busy() {
+        use std::cell::Cell;
+        let clock = Cell::new(Duration::ZERO);
+        let connects = Cell::new(0);
+        let spawns = Cell::new(0);
+        let result = acquire(
+            &AtomicBool::new(false),
+            || {
+                let n = connects.get();
+                connects.set(n + 1);
+                if n == 0 {
+                    Ok(Some((1, Phase::Finished)))
+                } else if spawns.get() >= 2 {
+                    Ok(Some((7, Phase::Idle)))
+                } else {
+                    Ok(None)
+                }
+            },
+            || {
+                spawns.set(spawns.get() + 1);
+                Ok(())
+            },
+            |_| true,
+            || clock.get(),
+            || clock.set(clock.get() + Duration::from_millis(200)),
+        )
+        .unwrap();
+        assert_eq!(result, Some(7));
+        assert_eq!(spawns.get(), 2);
+        assert!(clock.get() >= Duration::from_secs(2));
+        let mut spawned = false;
+        let busy = acquire(
+            &AtomicBool::new(false),
+            || Ok(Some(((), Phase::Running))),
+            || {
+                spawned = true;
+                Ok(())
+            },
+            |_| false,
+            || Duration::ZERO,
+            || {},
+        );
+        assert!(matches!(busy, Err(reason) if reason == "Recorder is already busy"));
+        assert!(!spawned);
     }
 
     #[test]

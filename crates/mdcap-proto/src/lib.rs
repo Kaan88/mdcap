@@ -106,6 +106,8 @@ pub enum FromChild {
         /// arrives as one line.
         reason: String,
     },
+    /// Diagnostic detail for the resident log, without a user-facing failure notice.
+    Diagnostic { detail: String },
 }
 
 /// What happened to a finished capture.
@@ -226,6 +228,9 @@ impl FromChild {
                 format!("{VERSION}\tdone\t{}\t{}\n", escape(id), outcome.to_text())
             }
             FromChild::Failed { reason } => format!("{VERSION}\tfailed\t{}\n", escape(reason)),
+            FromChild::Diagnostic { detail } => {
+                format!("{VERSION}\tdiagnostic\t{}\n", escape(detail))
+            }
         }
     }
 
@@ -247,6 +252,9 @@ impl FromChild {
             }),
             "failed" => Ok(FromChild::Failed {
                 reason: unescape_field(&fields, 1, "reason")?,
+            }),
+            "diagnostic" => Ok(FromChild::Diagnostic {
+                detail: unescape_field(&fields, 1, "detail")?,
             }),
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }

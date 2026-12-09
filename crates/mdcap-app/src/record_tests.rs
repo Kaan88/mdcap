@@ -396,6 +396,25 @@ fn abandonment_timeout_applies_even_with_clients_connected() {
 }
 
 #[test]
+fn picker_frames_refresh_the_abandonment_deadline() {
+    let mut host = host(&scratch());
+    host.connected(1);
+    let mut picker = TestClient::new(1);
+    let _ = send(&mut host, &mut picker, Command::Snapshot);
+    let now = Instant::now();
+    let arm = picker.line(Command::Arm {
+        attempt: ATTEMPT,
+        monitor: 1,
+    });
+    host.frame(1, arm.as_bytes(), now, || None);
+    let heartbeat = picker.line(Command::Snapshot);
+    host.frame(1, heartbeat.as_bytes(), now + ABANDON / 2, || None);
+    assert!(host.tick(now + ABANDON, |_| true).is_empty());
+    let out = host.tick(now + ABANDON + ABANDON / 2, |_| true);
+    assert!(matches!(&out[..], [Out::All(line)] if pushed_phase(line) == Phase::Cancelled));
+}
+
+#[test]
 fn queued_frame_from_a_dropped_client_cannot_accept() {
     let root = scratch();
     let mut host = host(&root);

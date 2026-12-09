@@ -359,6 +359,14 @@ reply. A lost or failed recorder closes the picker with a notice. A zero monitor
 armed, and a countdown freezes the choice. The scripted self-test uses a separate recorder
 instance and stops its accepted fake take.
 
+The picker sends a snapshot heartbeat every ten seconds while armed. Successful frames from
+the picker refresh the recorder's 30-second abandonment deadline; a disconnected or dead
+picker is still cancelled. The picker owns the countdown and clears that option in Accept, so
+the recorder must not count down again. Until the real pipeline is enabled, recording requires
+an explicit `--library` path. The overlay hides immediately on Accept or Cancel and the picker
+waits off-screen for at most ten seconds. Recorder processes break away from the resident's
+kill-on-close job and inherit no handles.
+
 The recorder in this branch is still the R14a shell with fake media workers: an accepted take
 reserves a library ID, but this step does not produce video. Headless tests exercise the client
 against the recorder host and a private SID-checked pipe. No live overlay or end-to-end media

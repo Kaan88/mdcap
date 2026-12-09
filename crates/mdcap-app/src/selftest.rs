@@ -573,12 +573,12 @@ fn record_picker(root: &Path) -> ResultBox<()> {
             .creation_flags(0x0800_0000)
             .spawn()?;
         wait(&mut child, Duration::from_secs(15))?;
+        if picked && child.try_wait()?.is_some_and(|status| status.success()) {
+            crate::shot::recorder_client::stop_scripted_recorder(&instance)?;
+        }
         let output = child.wait_with_output()?;
         let log = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if picked && output.status.code() == Some(mdcap_proto::exit::OK) {
-            crate::shot::recorder_client::stop_scripted_recorder(&instance)?;
-        }
         let details = || format!("{name}\n{stdout}\n{log}");
         let expected = mdcap_proto::exit::OK;
         // Scripted mode registers no keys, so the warning check does not verify hotkeys.
