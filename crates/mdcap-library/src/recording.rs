@@ -375,7 +375,7 @@ fn marker_directory(root: &Path, file: &mut File, id: CaptureId) -> io::Result<O
 }
 
 struct JournalIds {
-    created: BTreeSet<CaptureId>,
+    created: BTreeMap<CaptureId, CaptureKind>,
     deleted: BTreeSet<CaptureId>,
     recordings: BTreeMap<CaptureId, bool>,
 }
@@ -397,7 +397,7 @@ impl JournalIds {
         match self.recordings.get(&id) {
             Some(false) => RecordingState::Unfinished,
             Some(true) => RecordingState::Finished,
-            None if self.created.contains(&id) => RecordingState::OtherCapture,
+            None if self.created.contains_key(&id) => RecordingState::OtherCapture,
             None => RecordingState::Unjournaled,
         }
     }
@@ -469,7 +469,7 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
         ));
     }
     let mut ids = JournalIds {
-        created: BTreeSet::new(),
+        created: BTreeMap::new(),
         deleted: BTreeSet::new(),
         recordings: replayed
             .captures
@@ -484,8 +484,8 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
             Ok(Record::Deleted { id, .. }) => {
                 ids.deleted.insert(id);
             }
-            Ok(Record::Created { id, .. }) => {
-                ids.created.insert(id);
+            Ok(Record::Created { id, kind, .. }) => {
+                ids.created.entry(id).or_insert(kind);
             }
             _ => {}
         }
@@ -500,6 +500,17 @@ pub(crate) fn recording_state(
     deadline: Instant,
 ) -> io::Result<RecordingState> {
     Ok(read_ids(root, Some(deadline))?.state(id))
+}
+
+/// Reads the state of a known recorder reservation, including its tombstone. The caller
+/// holds the journal lock. Discard replay must never act on a screenshot's id.
+pub(crate) fn discard_state(
+    root: &Path,
+    id: CaptureId,
+    deadline: Instant,
+) -> io::Result<Option<RecordingState>> {
+    let ids = read_ids(root, Some(deadline))?;
+    Ok((ids.created.get(&id) == Some(&CaptureKind::Recording)).then(|| ids.state(id)))
 }
 
 /// Lists the recording markers. It changes no capture and no marker (opening the journal may
@@ -537,7 +548,7 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
                 id,
                 marker: path,
                 directory,
-                journaled: ids.created.contains(&id),
+                journaled: ids.created.contains_key(&id),
                 deleted: ids.deleted.contains(&id),
                 leased,
             }))
@@ -593,7 +604,7 @@ pub(crate) fn claim_recording_with(
             id,
             marker,
             directory,
-            journaled: ids.created.contains(&id),
+            journaled: ids.created.contains_key(&id),
             deleted: ids.deleted.contains(&id),
             leased: true,
         },

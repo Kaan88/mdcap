@@ -27,3 +27,5 @@ pub mod takeover;
 pub mod sys;
 
 pub mod recording;
+#[cfg(windows)]
+mod recovery;

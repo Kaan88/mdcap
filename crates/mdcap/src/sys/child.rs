@@ -95,12 +95,25 @@ static PIPE_COUNTER: AtomicU32 = AtomicU32::new(0);
 impl Child {
     /// Start `app shot --standby` in `job`, with its output read by overlapped reads.
     pub fn start(app: &Path, job: &Job) -> Result<Child, String> {
-        // SAFETY: every handle made here is owned by an `Owned` or passed to the child and then
-        // closed; the strings outlive the calls that read them.
-        unsafe { Self::start_inner(app, job) }.map_err(|e| e.message().to_string())
+        Self::start_with_args(
+            app,
+            job,
+            &[mdcap_proto::args::SHOT, mdcap_proto::args::STANDBY],
+        )
     }
 
-    unsafe fn start_inner(app: &Path, job: &Job) -> windows::core::Result<Child> {
+    /// The recovery child uses the same job and event-driven output as the capture child.
+    pub fn start_recovery(app: &Path, job: &Job) -> Result<Child, String> {
+        Self::start_with_args(app, job, &[mdcap_proto::args::RECOVER_RECORDINGS])
+    }
+
+    fn start_with_args(app: &Path, job: &Job, args: &[&str]) -> Result<Child, String> {
+        // SAFETY: every handle made here is owned by an `Owned` or passed to the child and then
+        // closed; the strings outlive the calls that read them.
+        unsafe { Self::start_inner(app, job, args) }.map_err(|e| e.message().to_string())
+    }
+
+    unsafe fn start_inner(app: &Path, job: &Job, args: &[&str]) -> windows::core::Result<Child> {
         let inherit = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
@@ -172,11 +185,12 @@ impl Child {
             ..Default::default()
         };
         let app_text = app.to_string_lossy();
-        let mut command = wide(&format!(
-            "\"{app_text}\" {} {}",
-            mdcap_proto::args::SHOT,
-            mdcap_proto::args::STANDBY
-        ));
+        let args = args
+            .iter()
+            .map(|arg| quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut command = wide(&format!("\"{app_text}\" {args}"));
         let wapp = wide(&app_text);
         // Everything that can fail is made before the process exists, so a failure leaves no child.
         let event = Owned(unsafe { CreateEventW(None, true, false, PCWSTR::null())? });

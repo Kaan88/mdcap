@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -23,8 +23,8 @@ use crate::{
     },
     recording::{
         ClaimedRecording, PART_FILE, RecordingState, append_deleted, check_deadline,
-        claim_recording_with, is_deadline, lock_journal_until, marker_id, reap_empty_directory,
-        recording_state, retire_marker,
+        claim_recording_with, discard_state, is_deadline, lock_journal_until, marker_id,
+        reap_empty_directory, recording_state, retire_marker,
     },
     verified_rewrite,
 };
@@ -32,6 +32,7 @@ use crate::{
 // Leave one margin to acquire the lock after a rewrite and one for the durable transaction.
 const PUBLISH_MARGIN: Duration = Duration::from_millis(250);
 const MAX_EMPTY_TAIL: u64 = 16;
+const DISCARD_EXTENSION: &str = "recording-discard";
 
 /// A recording that acquired a durable `Finished` entry during recovery.
 #[derive(Debug)]
@@ -95,6 +96,9 @@ fn recover_with(
         });
     }
     let tmp = root.join("tmp");
+    if !crate::safe_capture_directory(root, &tmp)? {
+        return Ok(RecordingRecovery::default());
+    }
     let entries = match fs::read_dir(&tmp) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -131,7 +135,23 @@ fn recover_entries(
                 continue;
             }
         };
-        let Some(id) = marker_id(&path) else { continue };
+        let Some(id) = marker_id(&path) else {
+            if path.extension().is_some_and(|ext| ext == DISCARD_EXTENSION)
+                && let Some(id) = path
+                    .file_stem()
+                    .and_then(|stem| CaptureId::parse(stem.to_str()?))
+                && !path
+                    .with_extension(crate::recording::MARKER_EXTENSION)
+                    .try_exists()
+                    .unwrap_or(true)
+                && path.try_exists().unwrap_or(false)
+            {
+                report
+                    .unrecoverable
+                    .push((id, "recording discard is missing its lease marker".into()));
+            }
+            continue;
+        };
         let recovered = (|| {
             let Some(claim) = claim_recording_with(root, id, Some(deadline))? else {
                 return Ok(None);
@@ -173,6 +193,9 @@ fn recover_one(
         retire_marker(&claim.entry.marker, crate::sync_dir)?;
         checkpoint(Step::MarkerRetired)
     };
+    if replay_discard(root, claim, deadline)? {
+        return Ok(None);
+    }
     let directory = match claim.entry.directory.as_deref() {
         Some(path) if crate::safe_capture_directory(root, path)? => Some(path),
         _ => None,
@@ -344,6 +367,52 @@ fn recover_one(
         crate::log_cleanup_error(&claim.entry.marker, &error);
     }
     Ok(Some(finished))
+}
+
+/// Replays the recorder-specific intent before any attempt to publish. The caller holds
+/// the per-take lease. The intent remains durable until the tombstone and cleanup are done.
+fn replay_discard(root: &Path, claim: &ClaimedRecording, deadline: Instant) -> io::Result<bool> {
+    let id = claim.entry.id;
+    let intent = root.join("tmp").join(format!("{id}.{DISCARD_EXTENSION}"));
+    if !ordinary_file(&intent)? {
+        return Ok(false);
+    }
+    let mut text = String::new();
+    File::open(&intent)?.take(4097).read_to_string(&mut text)?;
+    let directory = crate::reserved_path(&text, id)
+        .filter(|_| text.len() <= 4096)
+        .map(|relative| root.join(relative))
+        .filter(|path| claim.entry.directory.as_ref() == Some(path))
+        .ok_or_else(|| unrecoverable("recording discard intent does not match its lease marker"))?;
+
+    let _journal = lock_journal_until(root, deadline)?;
+    let state = discard_state(root, id, deadline)?
+        .ok_or_else(|| unrecoverable("discard intent does not name a journaled recording"))?;
+    let directory_exists = crate::safe_capture_directory(root, &directory)?;
+    if state == RecordingState::Deleted {
+        crate::journal_tail(root)?.0.sync_all()?;
+    } else {
+        append_deleted(root, id)?;
+    }
+    if directory_exists {
+        for name in [PART_FILE, CLIP_FILE, "meta.txt"] {
+            let file = directory.join(name);
+            if ordinary_file(&file)? {
+                crate::remove(&file)?;
+            }
+        }
+        verified_rewrite::remove(&directory)?;
+        crate::sync_dir(&directory)?;
+        match fs::remove_dir(&directory) {
+            Ok(()) => crate::sync_dir(directory.parent().expect("capture directory has a parent"))?,
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            Err(error) => return Err(error),
+        }
+    }
+    crate::remove(&intent)?;
+    crate::sync_dir(&root.join("tmp"))?;
+    retire_marker(&claim.entry.marker, crate::sync_dir)?;
+    Ok(true)
 }
 
 fn unrecoverable(reason: &'static str) -> io::Error {

@@ -769,6 +769,105 @@ fn a_deleted_take_is_never_published_or_rejournaled() {
 }
 
 #[test]
+fn recording_discard_intents_win_over_media_recovery_and_converge() {
+    for tombstoned in [false, true] {
+        let root = Root::new();
+        let (take, started) = Take::new(&root, Some(FIXTURE));
+        let intent = take.marker.with_extension(DISCARD_EXTENSION);
+        fs::write(
+            &intent,
+            take.directory
+                .strip_prefix(&root.0)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let note = take.directory.join("keep.txt");
+        fs::write(&note, b"user file").unwrap();
+        // A live marker still guards a take whose discard was requested before draining.
+        assert!(root.pass(&PLENTY).recovered.is_empty());
+        assert!(intent.exists() && take.part.exists());
+        if tombstoned {
+            journal_deletion(&root, take.id);
+        }
+        started.release();
+
+        for _ in 0..2 {
+            let report = root.pass(&PLENTY);
+            assert!(report.recovered.is_empty() && report.unrecoverable.is_empty());
+            assert!(!intent.exists() && !take.marker.exists());
+            assert!(
+                !take.clip.exists()
+                    && !take.part.exists()
+                    && !take.directory.join("meta.txt").exists()
+            );
+            assert_eq!(root.deleted(take.id), 1);
+            assert_eq!(fs::read(&note).unwrap(), b"user file");
+        }
+    }
+}
+
+#[test]
+fn recording_discard_intent_cannot_name_another_folder_or_publish_the_take() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(FIXTURE));
+    let intent = take.marker.with_extension(DISCARD_EXTENSION);
+    fs::write(&intent, "../another-capture").unwrap();
+
+    let report = root.pass(&PLENTY);
+    assert!(report.recovered.is_empty());
+    assert_eq!(report.unrecoverable.len(), 1);
+    assert_eq!(report.unrecoverable[0].0, take.id);
+    assert!(intent.exists() && take.marker.exists() && !take.clip.exists());
+    assert_eq!(fs::read(take.part).unwrap(), FIXTURE);
+    assert_eq!(root.deleted(take.id), 0);
+}
+
+#[test]
+fn a_tombstone_for_a_screenshot_does_not_authorize_a_recording_discard() {
+    let root = Root::new();
+    let (take, started) = Take::new(&root, Some(FIXTURE));
+    let path = root.0.join("journal.txt");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut screenshot = journal::header();
+    for mut record in text
+        .lines()
+        .filter_map(|line| journal::decode_line(line).ok())
+    {
+        if let Record::Created { kind, .. } = &mut record {
+            *kind = journal::CaptureKind::Screenshot;
+        }
+        screenshot.push_str(&journal::encode(&record));
+    }
+    fs::write(path, screenshot).unwrap();
+    journal_deletion(&root, take.id);
+    let intent = take.marker.with_extension(DISCARD_EXTENSION);
+    fs::write(
+        &intent,
+        take.directory
+            .strip_prefix(&root.0)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    started.release();
+
+    let report = root.pass(&PLENTY);
+    assert!(report.recovered.is_empty());
+    assert_eq!(report.unrecoverable.len(), 1);
+    assert!(
+        report.unrecoverable[0]
+            .1
+            .contains("does not name a journaled recording")
+    );
+    assert!(intent.exists() && take.marker.exists());
+    assert_eq!(fs::read(take.part).unwrap(), FIXTURE);
+    assert_eq!(root.deleted(take.id), 1);
+}
+
+#[test]
 fn unjournaled_media_and_finished_without_a_clip_are_visible_and_untouched() {
     let root = Root::new();
     let result = crate::recording::start_with(&root.0, &start(), |step| {

@@ -50,6 +50,7 @@ use std::str::FromStr;
 use mdcap_model::keytable::{After, Mode};
 
 pub mod recording;
+pub mod recovery;
 
 /// The protocol version token that starts every line.
 ///
@@ -321,6 +322,8 @@ pub mod args {
     pub const UI: &str = "ui";
     /// The one-recording child.
     pub const RECORD: &str = "record";
+    /// The one-shot startup recording recovery child.
+    pub const RECOVER_RECORDINGS: &str = "recover-recordings";
     /// The on-demand encoder child.
     pub const CODEC: &str = "codec";
     /// The process that holds the pins.
