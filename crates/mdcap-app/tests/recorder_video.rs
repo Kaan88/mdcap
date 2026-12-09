@@ -12,11 +12,15 @@ use std::{
 
 use mdcap_capture::PipeConn;
 use mdcap_library::{CLIP_FILE, PART_FILE, unfinished_recordings};
-use mdcap_model::{geom::Rect, pacing::checkpoint_at};
+use mdcap_model::{
+    geom::Rect,
+    journal::{Record, decode_line},
+    pacing::checkpoint_at,
+};
 use mdcap_mux::{reader::read_index, reader_frag::read_fragmented_index};
 use mdcap_proto::recording::{
-    AttemptId, Command, DesiredState, FrameRate, FromRecorder, Options, Phase, Request, RequestId,
-    Selection, SessionToken, Status, Target, encode_request,
+    AttemptId, Command, DesiredState, FrameRate, FromRecorder, Options, Phase, Reason, Request,
+    RequestId, Selection, SessionToken, Status, Target, encode_request,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -120,7 +124,7 @@ impl Recorder {
         }
     }
 
-    fn start(&mut self, display: u64, region: Option<Rect>) -> Selection {
+    fn arm(&mut self, display: u64, region: Option<Rect>) -> Selection {
         let attempt = AttemptId(1);
         let mut selection = self
             .request(Command::Arm {
@@ -136,10 +140,23 @@ impl Recorder {
                 target: Target::Region { display, rect },
             });
         }
-        // The reservation must wait on the worker while the pipe still answers requests.
+        selection
+    }
+
+    fn hold_journal(&self) -> File {
         fs::create_dir_all(&self.root).unwrap();
-        let journal_lock = File::create(self.root.join("journal.lock")).unwrap();
+        let journal_lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("journal.lock"))
+            .unwrap();
         journal_lock.lock().unwrap();
+        journal_lock
+    }
+
+    fn accept(&mut self, selection: Selection) {
         self.request(Command::Accept {
             selection,
             options: Options {
@@ -149,6 +166,13 @@ impl Recorder {
                 ..Options::default()
             },
         });
+    }
+
+    fn start(&mut self, display: u64, region: Option<Rect>) -> Selection {
+        let selection = self.arm(display, region);
+        // The reservation must wait on the worker while the pipe still answers requests.
+        let journal_lock = self.hold_journal();
+        self.accept(selection);
         let blocked = self.request(Command::Snapshot);
         assert_eq!(blocked.phase, Phase::Starting, "{:?}", blocked.reason);
         assert!(blocked.capture_id.is_none());
@@ -165,10 +189,10 @@ impl Recorder {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap()
             {
-                assert_ne!(status.phase, Phase::Failed, "{:?}", status.reason);
                 if ready(&status) {
                     return status;
                 }
+                assert_ne!(status.phase, Phase::Failed, "{:?}", status.reason);
             }
         }
     }
@@ -177,6 +201,27 @@ impl Recorder {
         if let Some(conn) = self.conn.take() {
             conn.shutdown();
         }
+    }
+
+    fn disconnect_and_wait(&mut self) {
+        self.disconnect();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(exit) = self.child.try_wait().unwrap() {
+                assert!(exit.success());
+                break;
+            }
+            assert!(Instant::now() < deadline, "recorder did not exit");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn records(&self) -> Vec<Record> {
+        fs::read_to_string(self.root.join("journal.txt"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| decode_line(line).ok())
+            .collect()
     }
 }
 
@@ -310,6 +355,70 @@ fn verify_checkpoint_keys(track: &mdcap_mux::movie::Track, through: u64) {
     }
 }
 
+fn display_id() -> u64 {
+    mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id != 0)
+        .unwrap()
+        .id
+}
+
+#[test]
+#[ignore = "requires Windows display enumeration"]
+fn held_journal_fails_reservation_with_a_deadline() {
+    let mut recorder = Recorder::spawn();
+    let selection = recorder.arm(display_id(), None);
+    let lock = recorder.hold_journal();
+    let start = Instant::now();
+    recorder.accept(selection);
+    assert_eq!(recorder.request(Command::Snapshot).phase, Phase::Starting);
+    let failed = recorder.until(|s| s.phase == Phase::Failed);
+    assert!((Duration::from_secs(4)..Duration::from_secs(8)).contains(&start.elapsed()));
+    assert!(failed.capture_id.is_none());
+    assert!(
+        matches!(failed.reason, Some(Reason::Diagnostic { operation, detail, .. })
+        if operation == "reserve" && detail.contains("Timed out waiting"))
+    );
+    recorder.disconnect_and_wait();
+    drop(lock);
+    assert!(unfinished_recordings(&recorder.root).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires Windows display enumeration"]
+fn stop_while_starting_discards_the_reservation() {
+    let mut recorder = Recorder::spawn();
+    let selection = recorder.arm(display_id(), None);
+    let lock = recorder.hold_journal();
+    recorder.accept(selection);
+    assert_eq!(recorder.request(Command::Snapshot).phase, Phase::Starting);
+    assert_eq!(
+        recorder
+            .request(Command::SetDesired {
+                selection,
+                desired: DesiredState::Stopped,
+            })
+            .phase,
+        Phase::Stopping
+    );
+    drop(lock);
+    let status = recorder.until(|s| s.phase == Phase::Discarded);
+    assert_eq!(status.reason, None);
+    let capture_id = status.capture_id.unwrap();
+    assert!(
+        recorder
+            .records()
+            .iter()
+            .any(|r| matches!(r, Record::Deleted { id, .. } if *id == capture_id))
+    );
+    assert!(find_file(&recorder.root, "meta.txt").is_none());
+    assert!(find_file(&recorder.root, CLIP_FILE).is_none());
+    assert!(find_file(&recorder.root, PART_FILE).is_none());
+    assert!(unfinished_recordings(&recorder.root).unwrap().is_empty());
+    recorder.disconnect_and_wait();
+}
+
 #[test]
 #[ignore = "requires a Windows desktop, a hardware H.264 MFT and ffprobe"]
 fn live_display_accept_stop() {
@@ -340,6 +449,32 @@ fn live_display_accept_stop() {
     assert!((9.9..10.6).contains(&duration), "{duration}");
     assert!(track.samples.len() as f64 / duration <= 31.0);
     assert_eq!(done.durable.end_100ns, track.end_100ns() as u64);
+    let recorded_drops = recorder
+        .records()
+        .into_iter()
+        .find_map(|record| match record {
+            Record::Finished { id, extra, .. } if Some(id) == done.capture_id => Some(extra),
+            _ => None,
+        })
+        .unwrap();
+    let counts = [
+        "encoder_credit",
+        "encoder_surface",
+        "encoder_key_wait",
+        "disk",
+        "capture",
+        "mux",
+    ]
+    .map(|cause| {
+        let key = format!("drop_{cause}=");
+        recorded_drops
+            .iter()
+            .find_map(|field| field.strip_prefix(&key))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    });
+    assert_eq!(counts.into_iter().sum::<u64>(), done.dropped_frames);
     assert!(done.durable.fragments >= 11, "{:?}", done.durable);
     assert!(
         track
@@ -358,19 +493,7 @@ fn live_display_accept_stop() {
         fs::metadata(&clip).unwrap().len(),
         done.durable.fragments,
     );
-    recorder.disconnect();
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        if let Some(exit) = recorder.child.try_wait().unwrap() {
-            assert!(exit.success());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "recorder did not exit after Stop"
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
+    recorder.disconnect_and_wait();
 }
 
 #[test]

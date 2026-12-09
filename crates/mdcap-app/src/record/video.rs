@@ -2,8 +2,8 @@
 
 use super::*;
 use mdcap_library::{
-    CloseReport, RecordingStart, StartedRecording, SystemFreeSpace, ensure_free_space,
-    finish_recording, start_recording,
+    CloseReport, RecordingDrops, RecordingStart, StartedRecording, SystemFreeSpace,
+    discard_empty_recording, ensure_free_space, finish_recording_with_drops, start_recording,
 };
 use mdcap_model::{
     geom::Rect,
@@ -33,6 +33,7 @@ impl Worker {
                     recording: None,
                     pipeline: None,
                     closed: None,
+                    drops: RecordingDrops::default(),
                     running: None,
                 }
                 .run(effects, updates);
@@ -103,6 +104,7 @@ struct Session {
     recording: Option<StartedRecording>,
     pipeline: Option<Pipeline>,
     closed: Option<CloseReport>,
+    drops: RecordingDrops,
     running: Option<Selection>,
 }
 
@@ -204,8 +206,19 @@ impl Session {
                 }
                 if let Some(mut pipeline) = self.pipeline.take() {
                     self.closed = Some(pipeline.close(notify)?);
+                    self.drops = pipeline.drops();
                 }
-                Some(Drained)
+                Some(
+                    if self
+                        .closed
+                        .as_ref()
+                        .is_some_and(|close| close.status.durable_end > 0)
+                    {
+                        Drained
+                    } else {
+                        DrainedEmpty
+                    },
+                )
             }
             Effect::Finalize => {
                 let close = self
@@ -217,13 +230,26 @@ impl Session {
                     .recording
                     .take()
                     .ok_or_else(|| diagnostic("finish", "The reservation is missing"))?;
-                let finished = finish_recording(&self.root, recording, close, &SystemFreeSpace)
-                    .map_err(|e| io_diagnostic("finish", e))?;
+                let finished = finish_recording_with_drops(
+                    &self.root,
+                    recording,
+                    close,
+                    &SystemFreeSpace,
+                    self.drops,
+                )
+                .map_err(|e| io_diagnostic("finish", e))?;
                 eprintln!(
                     "record: published {} bytes ({} ms)",
                     finished.bytes, finished.duration_ms
                 );
                 Some(Published)
+            }
+            Effect::DiscardEmpty => {
+                if let Some(recording) = self.recording.take() {
+                    discard_empty_recording(&self.root, recording)
+                        .map_err(|e| io_diagnostic("discard empty recording", e))?;
+                }
+                Some(Discarded)
             }
             Effect::Quiesce => {
                 self.running = None;
@@ -232,11 +258,7 @@ impl Session {
                 }
                 None
             }
-            Effect::ResumeAdmission
-            | Effect::CloseAdmission
-            | Effect::Discard
-            | Effect::DiscardEmpty
-            | Effect::Exit => {
+            Effect::ResumeAdmission | Effect::CloseAdmission | Effect::Discard | Effect::Exit => {
                 return Err(diagnostic(
                     "recording control",
                     "This effect is unavailable",

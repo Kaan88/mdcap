@@ -317,10 +317,12 @@ pub enum WorkerEvent {
         dropped_frames: u64,
     },
     Flushed(DurableProgress),
-    /// Both inputs have drained and the last fragment has been flushed, if there was any media.
+    /// Both inputs have drained and the last media fragment has been flushed.
     /// The corresponding `Flushed` progress message may still be in transit.
     Drained,
-    /// A playable final file was verified and published. Report `Failed` for an empty take.
+    /// Admission is closed and the worker drained without writing a media sample.
+    DrainedEmpty,
+    /// A playable final file was verified and published.
     Published,
     /// The discard transaction completed. The `Reserved` notification might still be in transit.
     Discarded,
@@ -800,6 +802,9 @@ impl Recorder {
                 Ok(None)
             }
             Drained if phase == Phase::Stopping => Ok(self.complete(Completion::Drained)),
+            DrainedEmpty if phase == Phase::Stopping => {
+                Ok(Some(self.begin_discard(Effect::DiscardEmpty)))
+            }
             Published if phase == Phase::Finalizing => {
                 self.status.phase = Phase::Finished;
                 self.status.discard_confirmation = None;

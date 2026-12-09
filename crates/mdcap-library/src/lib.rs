@@ -1952,13 +1952,19 @@ fn open_journal_lock(root: &Path) -> io::Result<File> {
 }
 
 fn lock(root: &Path) -> io::Result<File> {
+    lock_until(root, Instant::now() + Duration::from_secs(2))
+}
+
+fn lock_until(root: &Path, deadline: Instant) -> io::Result<File> {
     let file = open_journal_lock(root)?;
-    let start = std::time::Instant::now();
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(2) => {
-                std::thread::sleep(Duration::from_millis(10))
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                )
             }
             Err(error) => return Err(error.into()),
         }
@@ -2130,11 +2136,14 @@ pub use recfile::{
     RecFileWorker, START_FREE_BYTES, SystemFreeSpace, ensure_free_space,
 };
 mod finish;
-pub use finish::{CLIP_FILE, Finish, Published, SCRATCH_MARGIN, finish_recording};
+pub use finish::{
+    CLIP_FILE, Finish, Published, RecordingDrops, SCRATCH_MARGIN, finish_recording,
+    finish_recording_with_drops,
+};
 mod recording;
 pub use recording::{
     ClaimedRecording, PART_FILE, RecordingStart, StartedRecording, UnfinishedRecording,
-    claim_recording, start_recording, unfinished_recordings,
+    claim_recording, discard_empty_recording, start_recording, unfinished_recordings,
 };
 
 #[cfg(windows)]

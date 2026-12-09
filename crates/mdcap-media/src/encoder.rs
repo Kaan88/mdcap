@@ -219,9 +219,12 @@ pub struct EncodedFrame {
 pub enum Submit {
     /// The picture went in.
     Accepted,
-    /// No input credit or surface was available, or a key request timed out waiting for earlier
-    /// pictures. The picture was not taken and can be retried.
+    /// The MFT has not supplied an input credit.
     NoCredit,
+    /// The MFT still holds all tracked input surfaces.
+    NoSurface,
+    /// Earlier pictures have not drained far enough to safely request a key.
+    KeyWait,
 }
 
 /// H.264 levels: `level_idc`, max macroblocks per second, max frame size in macroblocks, max
@@ -283,11 +286,14 @@ impl InputQueue {
         reserve: impl FnOnce() -> Result<Option<IMFSample>, EncoderError>,
         send: impl FnOnce(&IMFSample) -> Result<(), EncoderError>,
     ) -> Result<Submit, EncoderError> {
-        if self.credits == 0 || (force_key && !self.frames.is_empty()) {
+        if force_key && !self.frames.is_empty() {
+            return Ok(Submit::KeyWait);
+        }
+        if self.credits == 0 {
             return Ok(Submit::NoCredit);
         }
         let Some(sample) = reserve()? else {
-            return Ok(Submit::NoCredit);
+            return Ok(Submit::NoSurface);
         };
         let previous = self.frames.back().map(|f| f.time).or(self.last_time);
         if previous.is_some_and(|t| time <= t) {
@@ -992,7 +998,7 @@ impl Encoder {
 
     /// Submits one NV12 texture (of the coded size, on the encoder's device) with its time in
     /// 100 ns. Times must increase. With `force_key` this picture requests an IDR after earlier
-    /// pictures have returned. If that wait times out, the picture is rejected with `NoCredit`.
+    /// pictures have returned. If that wait times out, the picture is rejected with `KeyWait`.
     /// The MFT receives a nominal duration based on the configured rate. The muxer uses the
     /// submitted timestamps to derive actual durations.
     /// Events are taken first, so outputs that are ready come back in the vector either way.
@@ -1012,7 +1018,7 @@ impl Encoder {
                     Ok(enc.in_flight() == 0)
                 })?
             {
-                return Ok(Submit::NoCredit);
+                return Ok(Submit::KeyWait);
             }
             enc.submit_ready(texture, time, force_key)
         })
@@ -1525,7 +1531,7 @@ mod tests {
         queue.credits = 4;
         assert_eq!(
             queue.submit(0, 1, true, || Ok(None), |_| panic!("pool exhausted")),
-            Ok(Submit::NoCredit)
+            Ok(Submit::NoSurface)
         );
         assert_eq!(queue.credits, 4);
 
@@ -1551,7 +1557,7 @@ mod tests {
         }
         assert_eq!(
             queue.submit(3, 1, true, test_sample, |_| panic!("older pictures queued")),
-            Ok(Submit::NoCredit)
+            Ok(Submit::KeyWait)
         );
         assert_eq!(
             wait_until(Duration::ZERO, || Ok(queue.frames.is_empty())),
@@ -1959,7 +1965,7 @@ mod hardware_tests {
         assert!(!enc.wait_for_credit(Duration::ZERO, &mut out).unwrap());
         assert_eq!(
             enc.submit(&source, 0, false, &mut out),
-            Ok(Submit::NoCredit)
+            Ok(Submit::NoSurface)
         );
         assert!(enc.credits() >= credits);
         assert_eq!(enc.in_flight(), 0);
@@ -2018,7 +2024,7 @@ mod hardware_tests {
                 forced_depths.push(enc.in_flight());
             }
             let start = Instant::now();
-            while enc.submit(&src, time, force, &mut out).unwrap() == Submit::NoCredit {
+            while enc.submit(&src, time, force, &mut out).unwrap() != Submit::Accepted {
                 let remaining = Duration::from_secs(2).saturating_sub(start.elapsed());
                 assert!(!remaining.is_zero() && enc.wait_for_credit(remaining, &mut out).unwrap());
             }

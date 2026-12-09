@@ -132,8 +132,6 @@ pub enum SourceError {
     ItemClosed,
     /// The graphics device was removed or reset.
     DeviceLost,
-    /// The user refused borderless capture.
-    BorderDeclined,
     /// FP16 window content cannot be scaled by the SDR video processor.
     Fp16ScalingUnsupported,
     /// The window is minimized, hidden, or cloaked.
@@ -150,7 +148,6 @@ impl fmt::Display for SourceError {
             }
             Self::ItemClosed => f.write_str("The captured display was closed"),
             Self::DeviceLost => f.write_str("The graphics device was lost"),
-            Self::BorderDeclined => f.write_str("The user declined borderless capture"),
             Self::Fp16ScalingUnsupported => f.write_str("FP16 window scaling is unsupported"),
             Self::WindowUnavailable => f.write_str("The window is minimized, hidden, or cloaked"),
             Self::Other(text) => f.write_str(text),
@@ -207,6 +204,8 @@ pub struct Frame<'a> {
     pub format: DXGI_FORMAT,
     /// The source's own timestamp, converted once to QueryPerformanceCounter ticks.
     pub qpc: i64,
+    /// Timestamp of an older picture replaced by this one in the capture pool.
+    pub discarded_qpc: Option<i64>,
     pub(crate) _lease: Option<Direct3D11CaptureFrame>,
     pub(crate) _source: PhantomData<&'a mut ()>,
 }
@@ -578,10 +577,6 @@ impl WgcSource {
         Ok(())
     }
 
-    fn poll_border(&mut self) -> Result<(), SourceError> {
-        poll_border(&mut self.pending, &mut self.border, &self.session.session)
-    }
-
     fn try_next(&self) -> Result<Option<Direct3D11CaptureFrame>, SourceError> {
         match self.session.pool.TryGetNextFrame() {
             Ok(frame) => Ok(Some(frame)),
@@ -674,15 +669,14 @@ pub(crate) fn request_border(hide_border: bool) -> (BorderOutcome, Option<Pendin
     }
 }
 
-/// Moves a finished border request on: grant drops the border, refusal is an error, and a
-/// request pending too long is cancelled with the border kept.
+/// Applies a grant or records the outcome while leaving the capture border on.
 pub(crate) fn poll_border(
     pending: &mut Option<Pending>,
     border: &mut BorderOutcome,
     session: &GraphicsCaptureSession,
-) -> Result<(), SourceError> {
+) {
     let Some(p) = pending.as_ref() else {
-        return Ok(());
+        return;
     };
     // WinRT AsyncStatus::Started is zero.
     if p.operation.Status().is_ok_and(|s| s.0 == 0) {
@@ -692,7 +686,7 @@ pub(crate) fn poll_border(
             border.resolved = true;
             *pending = None;
         }
-        return Ok(());
+        return;
     }
     let answer = p.operation.GetResults();
     *pending = None;
@@ -705,15 +699,11 @@ pub(crate) fn poll_border(
                 Err(e) => border.detail = e.to_string(),
             }
         }
-        Ok(AppCapabilityAccessStatus::DeniedByUser) => {
-            border.access = "DeniedByUser".into();
-            return Err(SourceError::BorderDeclined);
-        }
-        // Undeclared, system policy and prompt-required answers leave the border on.
+        Ok(AppCapabilityAccessStatus::DeniedByUser) => border.access = "DeniedByUser".into(),
+        // Refusal, system policy and prompt-required answers leave the border on.
         Ok(other) => border.access = format!("{other:?}"),
         Err(e) => border.access = format!("request failed: {e}"),
     }
-    Ok(())
 }
 
 /// A texture the capture can be copied into.
@@ -785,7 +775,7 @@ impl CaptureSource for WgcSource {
     }
 
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, SourceError> {
-        self.poll_border()?;
+        poll_border(&mut self.pending, &mut self.border, &self.session.session);
         self.check_alive()?;
         let deadline = Instant::now() + timeout;
         // A wake token can be stale (its frame was taken earlier), so wait until a frame is
@@ -810,22 +800,31 @@ impl CaptureSource for WgcSource {
         if let Ok(Some(more)) = self.try_next() {
             // Take the newest and hand back the older one's slot at once.
             self.stats.queued_behind += 1;
+            let discarded_qpc = self.frame_qpc(&frame)?;
             let _ = frame.Close();
-            return self.finish(more);
+            return self.finish(more, Some(discarded_qpc));
         }
-        self.finish(frame)
+        self.finish(frame, None)
     }
 }
 
 impl WgcSource {
-    fn finish(&mut self, frame: Direct3D11CaptureFrame) -> Result<Option<Frame<'_>>, SourceError> {
-        let qpc = qpc_ticks(
+    fn frame_qpc(&self, frame: &Direct3D11CaptureFrame) -> Result<i64, SourceError> {
+        Ok(qpc_ticks(
             frame
                 .SystemRelativeTime()
                 .map_err(stage("Frame time"))?
                 .Duration,
             self.frequency,
-        );
+        ))
+    }
+
+    fn finish(
+        &mut self,
+        frame: Direct3D11CaptureFrame,
+        discarded_qpc: Option<i64>,
+    ) -> Result<Option<Frame<'_>>, SourceError> {
+        let qpc = self.frame_qpc(&frame)?;
         let access: IDirect3DDxgiInterfaceAccess = frame
             .Surface()
             .and_then(|s| s.cast())
@@ -845,6 +844,7 @@ impl WgcSource {
                 visible_height: desc.Height,
                 format: desc.Format,
                 qpc,
+                discarded_qpc,
                 _lease: Some(frame),
                 _source: PhantomData,
             }));
@@ -889,6 +889,7 @@ impl WgcSource {
             visible_height: plan.visible_h,
             format: desc.Format,
             qpc,
+            discarded_qpc,
             _lease: None,
             _source: PhantomData,
         }))

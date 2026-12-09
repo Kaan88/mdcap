@@ -243,15 +243,32 @@ pub fn display_bounds() -> Result<Vec<Rect>> {
 
 /// Gets physical monitor bounds and the same stable IDs used by the picker.
 pub fn displays() -> Result<Vec<Display>> {
-    // SAFETY: Only the calling capture thread's coordinate space changes.
-    unsafe {
-        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    with_physical_display_coordinates(|| enumerate(Some(display)))
+}
+
+fn with_physical_display_coordinates<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(DPI_AWARENESS_CONTEXT);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                // SAFETY: This is the previous context on this same thread.
+                unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
     }
-    enumerate(Some(display))
+    // SAFETY: Only the calling capture thread's coordinate space changes.
+    let _restore = Restore(unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    });
+    operation()
 }
 
 /// The nominal refresh rate and the scRGB SDR-white multiple for a physical display.
 pub fn recording_display_mode(bounds: Rect) -> Result<(u32, f64)> {
+    with_physical_display_coordinates(|| physical_display_mode(bounds))
+}
+
+fn physical_display_mode(bounds: Rect) -> Result<(u32, f64)> {
     let rect = RECT {
         left: bounds.x,
         top: bounds.y,
@@ -984,6 +1001,23 @@ pub fn process_usage(pid: u32) -> Result<(usize, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_enumeration_restores_the_calling_threads_dpi_context() {
+        use super::*;
+        // SAFETY: The test changes and restores only its own thread.
+        unsafe {
+            let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+            assert!(!old.0.is_null());
+            let _ = displays();
+            let restored = AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(),
+                DPI_AWARENESS_CONTEXT_UNAWARE,
+            );
+            SetThreadDpiAwarenessContext(old);
+            assert!(restored.as_bool());
+        }
+    }
+
     #[test]
     fn previous_child_controls_and_resident_are_recognized_by_class() {
         use super::mdcap_class;

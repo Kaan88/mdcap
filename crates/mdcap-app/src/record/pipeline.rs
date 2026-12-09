@@ -4,7 +4,7 @@ use super::*;
 use mdcap_capture::Clock;
 use mdcap_library::{QueueLimits, RecEvent, RecFileWorker};
 use mdcap_media::{
-    CaptureSource, Pixel, SourceOptions, WgcSource,
+    BorderOutcome, CaptureSource, Pixel, SourceOptions, WgcSource,
     convert::{Converter, Nv12Frame, SdrWhite},
     encoder::{EncodedFrame, Encoder, EncoderOptions, Submit},
 };
@@ -20,6 +20,8 @@ use mdcap_mux::{
 };
 
 const CAPTURE_WAIT: Duration = Duration::from_millis(5);
+const INPUT_CREDIT_WAIT: Duration = Duration::from_millis(5);
+const FINAL_INPUT_WAIT: Duration = Duration::from_millis(100);
 const ENCODER_DRAIN: Duration = Duration::from_secs(2);
 const REPORT_EVERY: u64 = HNS_PER_SEC / 4;
 
@@ -40,7 +42,11 @@ pub(super) struct Pipeline {
     outputs: Vec<EncodedFrame>,
     reported_at: u64,
     accepted: u64,
+    last_input_pts: Option<u64>,
     missed_keys: u64,
+    drops: RecordingDrops,
+    recovered_credits: u64,
+    border_reported: bool,
 }
 
 impl Pipeline {
@@ -113,7 +119,11 @@ impl Pipeline {
             outputs: Vec::new(),
             reported_at: 0,
             accepted: 0,
+            last_input_pts: None,
             missed_keys: 0,
+            drops: RecordingDrops::default(),
+            recovered_credits: 0,
+            border_reported: false,
         })
     }
 
@@ -132,16 +142,28 @@ impl Pipeline {
         result.map_err(|e| diagnostic("poll encoder", e))?;
         self.file_events(notify)?;
 
+        if let Some(retry) = self
+            .pacer
+            .retry_key(self.clock.hundred_ns(gate, self.clock.now()))
+        {
+            self.submit(retry, INPUT_CREDIT_WAIT)?;
+        }
         let frame = self
             .source
             .next_frame(CAPTURE_WAIT)
             .map_err(|e| diagnostic("capture", e))?;
+        let first = self.latest.is_none();
         let emit = if let Some(frame) = frame {
-            let qpc = frame.qpc as u64;
-            if qpc < gate {
-                return Ok(());
+            if let Some(discarded) = frame.discarded_qpc
+                && let Some(time) = capture_time(self.clock, gate, discarded, first)
+                && self.pacer.counts_coalesced_picture(time)
+            {
+                self.drops.capture += 1;
             }
-            let decision = self.pacer.offer(self.clock.hundred_ns(gate, qpc));
+            let Some(time) = capture_time(self.clock, gate, frame.qpc, first) else {
+                return Ok(());
+            };
+            let decision = self.pacer.offer(time);
             // Tick may encode the last ceiling-skipped picture if the screen holds.
             if self
                 .latest
@@ -162,8 +184,14 @@ impl Pipeline {
             self.pacer
                 .tick(self.clock.hundred_ns(gate, self.clock.now()))
         };
+        if !self.border_reported
+            && let Some(warning) = border_warning(self.source.border())
+        {
+            self.border_reported = true;
+            notify(WorkerEvent::Warning(Some(warning)));
+        }
         if let Some(emit) = emit {
-            self.submit(emit)?;
+            self.submit(emit, INPUT_CREDIT_WAIT)?;
         }
         let now = self.clock.hundred_ns(gate, self.clock.now());
         if now.saturating_sub(self.reported_at) >= REPORT_EVERY {
@@ -172,29 +200,50 @@ impl Pipeline {
         Ok(())
     }
 
-    fn submit(&mut self, emit: Emit) -> Result<(), Reason> {
-        let Some(frame) = &self.latest else {
+    fn submit(&mut self, emit: Emit, wait: Duration) -> Result<(), Reason> {
+        if self.latest.is_none() {
             return Ok(());
-        };
+        }
         if !self
             .file
             .as_ref()
             .expect("file open during admission")
             .admit_frame()
         {
+            self.drops.disk += 1;
             self.drop_picture(emit.key);
             return Ok(());
         }
+        let missing_credit = self.encoder.credits() == 0;
+        if missing_credit || wait == FINAL_INPUT_WAIT {
+            // NeedInput can arrive shortly after the next picture is due. Give the MFT a
+            // bounded chance to advance without adding another queue of live pictures.
+            let result = self.encoder.wait_for_credit(wait, &mut self.outputs);
+            self.mux_outputs()?;
+            result.map_err(|e| diagnostic("wait for encoder input", e))?;
+        }
         let time = to_100ns(emit.pts, VIDEO_TIMESCALE);
         // The lease stays live through submit. R8 copies into its own MFT sample pool.
-        let result = self
-            .encoder
-            .submit(frame.texture(), time, emit.key, &mut self.outputs);
+        let result = self.encoder.submit(
+            self.latest.as_ref().unwrap().texture(),
+            time,
+            emit.key,
+            &mut self.outputs,
+        );
         self.mux_outputs()?;
-        match result.map_err(|e| diagnostic("submit video", e))? {
-            Submit::Accepted => self.accepted += 1,
-            Submit::NoCredit => self.drop_picture(emit.key),
+        let outcome = result.map_err(|e| diagnostic("submit video", e))?;
+        match outcome {
+            Submit::Accepted => {
+                self.accepted += 1;
+                self.last_input_pts = Some(emit.pts);
+                self.recovered_credits += u64::from(missing_credit);
+                return Ok(());
+            }
+            Submit::NoCredit => self.drops.encoder_credit += 1,
+            Submit::NoSurface => self.drops.encoder_surface += 1,
+            Submit::KeyWait => self.drops.encoder_key_wait += 1,
         }
+        self.drop_picture(emit.key);
         Ok(())
     }
 
@@ -256,13 +305,17 @@ impl Pipeline {
 
     fn report(&mut self, elapsed: u64, notify: &mut impl FnMut(WorkerEvent)) {
         self.reported_at = elapsed;
-        let dropped_frames = self.pacer.counters().dropped_queue
-            + self.source.stats().queued_behind
-            + self.mux.skipped();
         notify(WorkerEvent::Progress {
             elapsed_100ns: elapsed,
-            dropped_frames,
+            dropped_frames: self.drops().total(),
         });
+    }
+
+    pub(super) fn drops(&self) -> RecordingDrops {
+        RecordingDrops {
+            mux: self.mux.skipped(),
+            ..self.drops
+        }
     }
 
     pub(super) fn stop(&mut self, notify: &mut impl FnMut(WorkerEvent)) -> Result<(), Reason> {
@@ -270,10 +323,16 @@ impl Pipeline {
             return Ok(());
         };
         let elapsed = self.clock.hundred_ns(gate, self.clock.now());
+        if let Some(trailing) = self.pacer.finish_trailing() {
+            self.submit(trailing, FINAL_INPUT_WAIT)?;
+        }
         let result = self.encoder.finish(ENCODER_DRAIN, &mut self.outputs);
         self.mux_outputs()?;
         result.map_err(|e| diagnostic("drain encoder", e))?;
-        let tail = self.mux.finish(Some(elapsed as i64));
+        let end = self.last_input_pts.map_or(elapsed as i64, |pts| {
+            (elapsed as i64).max(to_100ns(pts + 1, VIDEO_TIMESCALE))
+        });
+        let tail = self.mux.finish(Some(end));
         queue(
             &mut self.mux,
             self.file.as_mut().expect("file open at stop"),
@@ -281,13 +340,14 @@ impl Pipeline {
         )?;
         self.report(elapsed, notify);
         eprintln!(
-            "record: {} source frames, {} submitted, {} checkpoint key misses, pacing {:?}, {} WGC drops, {} mux drops over {:.3} s",
+            "record: {} source frames, {} submitted, {} checkpoint key misses, pacing {:?}, drops {:?}, {} WGC coalesces, {} recovered credits over {:.3} s",
             self.source.stats().frames,
             self.accepted,
             self.missed_keys,
             self.pacer.counters(),
+            self.drops(),
             self.source.stats().queued_behind,
-            self.mux.skipped(),
+            self.recovered_credits,
             elapsed as f64 / HNS_PER_SEC as f64,
         );
         Ok(())
@@ -310,6 +370,27 @@ impl Pipeline {
     }
 }
 
+fn capture_time(clock: Clock, gate: u64, qpc: i64, first: bool) -> Option<u64> {
+    let qpc = u64::try_from(qpc).unwrap_or(0);
+    (first || qpc >= gate).then(|| clock.hundred_ns(gate, qpc))
+}
+
+fn border_warning(border: &BorderOutcome) -> Option<Reason> {
+    (border.resolved && !border.border_off_accepted && border.access != "not requested").then(
+        || {
+            let detail = if border.detail.is_empty() {
+                &border.access
+            } else {
+                &border.detail
+            };
+            diagnostic(
+                "capture border",
+                format!("Recording with the capture border ({detail})"),
+            )
+        },
+    )
+}
+
 fn queue(mux: &mut FragmentWriter, file: &mut RecFileWorker, bytes: Vec<u8>) -> Result<(), Reason> {
     let end = mux
         .movie()
@@ -317,4 +398,32 @@ fn queue(mux: &mut FragmentWriter, file: &mut RecFileWorker, bytes: Vec<u8>) -> 
         .map_or(0, |track| to_100ns(track.end(), VIDEO_TIMESCALE));
     file.submit(FragmentBatch::take(mux, bytes), end)
         .map_err(|e| io_diagnostic("queue fragment", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_capture_is_clamped_to_the_gate() {
+        let clock = Clock::new().unwrap();
+        assert_eq!(capture_time(clock, 101, 100, true), Some(0));
+        assert_eq!(capture_time(clock, 101, 100, false), None);
+    }
+
+    #[test]
+    fn border_refusal_reports_a_warning() {
+        let mut border = BorderOutcome {
+            access: "DeniedByUser".into(),
+            ..Default::default()
+        };
+        assert!(border_warning(&border).is_none());
+        border.resolved = true;
+        assert!(
+            matches!(border_warning(&border), Some(Reason::Diagnostic { detail, .. })
+            if detail.contains("DeniedByUser"))
+        );
+        border.border_off_accepted = true;
+        assert!(border_warning(&border).is_none());
+    }
 }
