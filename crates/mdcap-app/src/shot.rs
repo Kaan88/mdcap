@@ -3,6 +3,7 @@
 mod aim;
 mod hdr;
 mod live;
+mod pick;
 mod script;
 
 use mdcap_capture::{
@@ -429,6 +430,24 @@ struct Frozen {
     windows: Vec<Rect>,
 }
 
+/// The recording picker. The recorder link is a stub until R18b, so a decision emits Failed.
+fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
+    let outcome = pick::run(
+        pick::RunOptions {
+            mode: options.mode.clone().unwrap_or(Mode::Record),
+            library: options.library.clone(),
+            light: options.light,
+            script: options.script.clone(),
+            stamp,
+        },
+        &mut pick::Unconnected,
+    )?;
+    match outcome {
+        pick::Outcome::Cancelled => Ok(send(FromChild::record_cancelled())?),
+        pick::Outcome::Decision(_) => Err("Recording is not built yet".into()),
+    }
+}
+
 fn take(
     options: Options,
     stamp: Option<u64>,
@@ -439,6 +458,9 @@ fn take(
     live_workers: &LiveWorkers,
 ) -> ResultBox<()> {
     let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
+    if matches!(mode, Mode::Record | Mode::RecordLastRegion) {
+        return record(&options, stamp);
+    }
     if !matches!(
         mode,
         Mode::Select | Mode::Window | Mode::Display | Mode::AllDisplays | Mode::LastRegion

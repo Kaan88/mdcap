@@ -796,9 +796,12 @@ fn store_with(
         directory,
         marker: reservation_path,
         file: reservation,
-    } = reserve(root, &day, shot.time_ms, f, "pending", || {
-        checkpoint(Stage::HighWater)
-    })?;
+    } = {
+        let _lock = lock(root)?;
+        reserve(root, &day, shot.time_ms, f, "pending", || {
+            checkpoint(Stage::HighWater)
+        })?
+    };
     checkpoint(Stage::Reserved)?;
     fs::create_dir(&directory)?;
     checkpoint(Stage::Directory)?;
@@ -875,8 +878,8 @@ pub(crate) struct Reservation {
     pub(crate) file: File,
 }
 
-/// Allocates the next id under the journal lock, shared by screenshots and recordings so ids
-/// never collide, and writes `tmp/<id>.<extension>` naming the folder relative to `root`.
+/// Allocates the next id and writes `tmp/<id>.<extension>` naming the folder relative to `root`.
+/// The caller holds the journal lock until the marker has been locked and flushed.
 pub(crate) fn reserve(
     root: &Path,
     day: &Path,
@@ -887,7 +890,6 @@ pub(crate) fn reserve(
 ) -> io::Result<Reservation> {
     let reservation_dir = root.join("tmp");
     fs::create_dir_all(&reservation_dir)?;
-    let _lock = lock(root)?;
     let (_, bytes) = journal(root)?;
     let folded = journal::replay(&String::from_utf8_lossy(&bytes));
     if folded.newer_than_known {
@@ -1940,13 +1942,17 @@ pub fn save(root: &Path, folder: &Path, fields: &Fields, png: &[u8]) -> io::Resu
     }
 }
 
-fn lock(root: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
+fn open_journal_lock(root: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join("journal.lock"))?;
+        .open(root.join("journal.lock"))
+}
+
+fn lock(root: &Path) -> io::Result<File> {
+    let file = open_journal_lock(root)?;
     let start = std::time::Instant::now();
     loop {
         match file.try_lock() {
@@ -2027,19 +2033,7 @@ fn write_through(
     replace: bool,
     hidden: bool,
 ) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (temp, mut file) = loop {
-        let temp = parent.join(format!(
-            ".mdcap-{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match create_temp(&temp, hidden) {
-            Ok(file) => break (temp, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    };
+    let (temp, mut file) = create_sibling_temp(parent, hidden, &NEXT_TEMP)?;
     let result = file
         .lock()
         .and_then(|()| file.write_all(bytes))
@@ -2052,6 +2046,27 @@ fn write_through(
         reveal(path)?;
     }
     Ok(())
+}
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+fn create_sibling_temp(
+    parent: &Path,
+    hidden: bool,
+    next: &AtomicU64,
+) -> io::Result<(PathBuf, File)> {
+    loop {
+        let temp = parent.join(format!(
+            ".mdcap-{}-{}.tmp",
+            std::process::id(),
+            next.fetch_add(1, Ordering::Relaxed)
+        ));
+        match create_temp(&temp, hidden) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2109,6 +2124,13 @@ fn rect_text(rect: Rect) -> String {
     format!("{},{},{},{}", rect.x, rect.y, rect.w, rect.h)
 }
 
+mod recfile;
+pub use recfile::{
+    Ack, CloseReport, FreeSpace, LOW_DISK_BYTES, LowDisk, QueueLimits, RecEvent, RecFileStatus,
+    RecFileWorker, START_FREE_BYTES, SystemFreeSpace, ensure_free_space,
+};
+mod finish;
+pub use finish::{CLIP_FILE, Finish, Published, SCRATCH_MARGIN, finish_recording};
 mod recording;
 pub use recording::{
     ClaimedRecording, RecordingStart, StartedRecording, UnfinishedRecording, claim_recording,

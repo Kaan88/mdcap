@@ -91,7 +91,7 @@ pub enum Pixel {
 }
 
 impl Pixel {
-    fn winrt(self) -> DirectXPixelFormat {
+    pub(crate) fn winrt(self) -> DirectXPixelFormat {
         match self {
             Pixel::Bgra8 => DirectXPixelFormat::B8G8R8A8UIntNormalized,
             Pixel::Fp16 => DirectXPixelFormat::R16G16B16A16Float,
@@ -123,7 +123,7 @@ pub struct SourceOptions {
 /// A source failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceError {
-    /// The display's size or mode changed under the capture (or disagrees with the bounds).
+    /// The display geometry changed, or window content exceeded the capture surface.
     GeometryChanged,
     /// The captured item (the display) was closed by the system.
     ItemClosed,
@@ -131,6 +131,10 @@ pub enum SourceError {
     DeviceLost,
     /// The user refused borderless capture.
     BorderDeclined,
+    /// FP16 window content cannot be scaled by the SDR video processor.
+    Fp16ScalingUnsupported,
+    /// The window is minimized, hidden, or cloaked.
+    WindowUnavailable,
     /// Anything else, with the failing stage in the text.
     Other(String),
 }
@@ -138,10 +142,14 @@ pub enum SourceError {
 impl fmt::Display for SourceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::GeometryChanged => f.write_str("The display geometry changed"),
+            Self::GeometryChanged => {
+                f.write_str("The capture geometry changed or exceeds the surface")
+            }
             Self::ItemClosed => f.write_str("The captured display was closed"),
             Self::DeviceLost => f.write_str("The graphics device was lost"),
             Self::BorderDeclined => f.write_str("The user declined borderless capture"),
+            Self::Fp16ScalingUnsupported => f.write_str("FP16 window scaling is unsupported"),
+            Self::WindowUnavailable => f.write_str("The window is minimized, hidden, or cloaked"),
             Self::Other(text) => f.write_str(text),
         }
     }
@@ -149,7 +157,7 @@ impl fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
-fn stage(what: &str) -> impl FnOnce(windows::core::Error) -> SourceError + '_ {
+pub(crate) fn stage(what: &str) -> impl FnOnce(windows::core::Error) -> SourceError + '_ {
     move |e| {
         if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET {
             SourceError::DeviceLost
@@ -159,7 +167,7 @@ fn stage(what: &str) -> impl FnOnce(windows::core::Error) -> SourceError + '_ {
     }
 }
 
-fn other(text: &str) -> SourceError {
+pub(crate) fn other(text: &str) -> SourceError {
     SourceError::Other(text.into())
 }
 
@@ -196,8 +204,8 @@ pub struct Frame<'a> {
     pub format: DXGI_FORMAT,
     /// The source's own timestamp, converted once to QueryPerformanceCounter ticks.
     pub qpc: i64,
-    _lease: Option<Direct3D11CaptureFrame>,
-    _source: PhantomData<&'a mut ()>,
+    pub(crate) _lease: Option<Direct3D11CaptureFrame>,
+    pub(crate) _source: PhantomData<&'a mut ()>,
 }
 
 /// Counters a source keeps for the recorder's drop reporting.
@@ -209,6 +217,8 @@ pub struct SourceStats {
     pub timeouts: u64,
     /// Frames that were already queued behind the one delivered (the consumer was late).
     pub queued_behind: u64,
+    /// Frames that used the unscaled fallback after a scaling failure.
+    pub scaling_failures: u64,
 }
 
 /// A capture backend. The recorder owns the device and context for the later GPU stages.
@@ -288,13 +298,13 @@ pub fn qpc_ticks(hundred_ns: i64, frequency: i64) -> i64 {
     (i128::from(hundred_ns) * i128::from(frequency) / 10_000_000) as i64
 }
 
-struct Found {
-    adapter: IDXGIAdapter1,
-    bounds: Rect,
-    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+pub(crate) struct Found {
+    pub(crate) adapter: IDXGIAdapter1,
+    pub(crate) bounds: Rect,
+    pub(crate) monitor: windows::Win32::Graphics::Gdi::HMONITOR,
 }
 
-fn find_output(target: Target) -> Result<Found, SourceError> {
+pub(crate) fn find_output(target: Target) -> Result<Found, SourceError> {
     let mut best: Option<(i64, Found)> = None;
     // SAFETY: The DXGI interfaces are used on this thread only.
     unsafe {
@@ -336,7 +346,7 @@ fn find_output(target: Target) -> Result<Found, SourceError> {
         .ok_or_else(|| other("No attached display matches the capture target"))
 }
 
-fn pin_capture_runtime() -> Result<(), SourceError> {
+pub(crate) fn pin_capture_runtime() -> Result<(), SourceError> {
     // A native WGC thread can outlive apartment teardown and still run this DLL's code, so the
     // system module stays mapped for the life of the process (see mdcap-capture live.rs).
     // SAFETY: Loaded from System32 only. With FROM_ADDRESS the loader reads the handle as an
@@ -360,13 +370,13 @@ fn pin_capture_runtime() -> Result<(), SourceError> {
 }
 
 /// The apartment and DPI settings of the opening thread, put back when dropped.
-struct ThreadState {
+pub(crate) struct ThreadState {
     dpi: windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT,
     apartment: bool,
 }
 
 impl ThreadState {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         // SAFETY: Thread-local settings. A changed apartment mode is tolerated and not balanced.
         unsafe {
             Self {
@@ -392,11 +402,11 @@ impl Drop for ThreadState {
 }
 
 /// The capture session and its frame pool; closes both when dropped, also on error paths.
-struct Session {
-    pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
-    item: GraphicsCaptureItem,
-    tokens: (Option<i64>, Option<i64>),
+pub(crate) struct Session {
+    pub(crate) pool: Direct3D11CaptureFramePool,
+    pub(crate) session: GraphicsCaptureSession,
+    pub(crate) item: GraphicsCaptureItem,
+    pub(crate) tokens: (Option<i64>, Option<i64>),
 }
 
 impl Drop for Session {
@@ -415,7 +425,7 @@ impl Drop for Session {
 /// How long a borderless answer may stay pending before the request is dropped and the border kept.
 const BORDER_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct Pending {
+pub(crate) struct Pending {
     operation: IAsyncOperation<AppCapabilityAccessStatus>,
     since: Instant,
 }
@@ -453,31 +463,7 @@ impl WgcSource {
         };
         // SAFETY: The native interfaces are created and used by this source only.
         unsafe {
-            let (mut dev, mut ctx) = (None, None);
-            D3D11CreateDevice(
-                &found.adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut dev),
-                None,
-                Some(&mut ctx),
-            )
-            .map_err(stage("D3D11CreateDevice"))?;
-            let (device, context) = dev
-                .zip(ctx)
-                .ok_or_else(|| other("D3D11 returned no device"))?;
-            // The encoder and the capture thread share this device.
-            let _ = device
-                .cast::<ID3D11Multithread>()
-                .map_err(stage("Multithread interface"))?
-                .SetMultithreadProtected(true);
-            let dx: IDXGIDevice = device.cast().map_err(stage("DXGI device"))?;
-            let winrt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dx)
-                .and_then(|d| d.cast())
-                .map_err(stage("WinRT device"))?;
+            let (device, context, winrt) = create_device(&found.adapter)?;
             let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                 .map_err(stage("Capture factory"))?;
             let item: GraphicsCaptureItem = interop
@@ -555,39 +541,7 @@ impl WgcSource {
                 .session
                 .StartCapture()
                 .map_err(stage("Start capture"))?;
-            let (border, pending) = if options.hide_border {
-                match GraphicsCaptureAccess::RequestAccessAsync(
-                    GraphicsCaptureAccessKind::Borderless,
-                ) {
-                    Ok(operation) => (
-                        BorderOutcome {
-                            access: "pending".into(),
-                            ..Default::default()
-                        },
-                        Some(Pending {
-                            operation,
-                            since: Instant::now(),
-                        }),
-                    ),
-                    Err(e) => (
-                        BorderOutcome {
-                            access: format!("request failed: {e}"),
-                            resolved: true,
-                            ..Default::default()
-                        },
-                        None,
-                    ),
-                }
-            } else {
-                (
-                    BorderOutcome {
-                        access: "not requested".into(),
-                        resolved: true,
-                        ..Default::default()
-                    },
-                    None,
-                )
-            };
+            let (border, pending) = request_border(options.hide_border);
             Ok(Self {
                 session: guard,
                 device,
@@ -605,42 +559,8 @@ impl WgcSource {
         }
     }
 
-    /// Moves a finished border request on: grant drops the border, refusal is an error, and a
-    /// request pending too long is cancelled with the border kept.
     fn poll_border(&mut self) -> Result<(), SourceError> {
-        let Some(pending) = &self.pending else {
-            return Ok(());
-        };
-        // WinRT AsyncStatus::Started is zero.
-        if pending.operation.Status().is_ok_and(|s| s.0 == 0) {
-            if pending.since.elapsed() > BORDER_TIMEOUT {
-                let _ = pending.operation.Cancel();
-                self.border.access = "timed out".into();
-                self.border.resolved = true;
-                self.pending = None;
-            }
-            return Ok(());
-        }
-        let answer = pending.operation.GetResults();
-        self.pending = None;
-        self.border.resolved = true;
-        match answer {
-            Ok(AppCapabilityAccessStatus::Allowed) => {
-                self.border.access = "Allowed".into();
-                match self.session.session.SetIsBorderRequired(false) {
-                    Ok(()) => self.border.border_off_accepted = true,
-                    Err(e) => self.border.detail = e.to_string(),
-                }
-            }
-            Ok(AppCapabilityAccessStatus::DeniedByUser) => {
-                self.border.access = "DeniedByUser".into();
-                return Err(SourceError::BorderDeclined);
-            }
-            // Undeclared, system policy and prompt-required answers leave the border on.
-            Ok(other) => self.border.access = format!("{other:?}"),
-            Err(e) => self.border.access = format!("request failed: {e}"),
-        }
-        Ok(())
+        poll_border(&mut self.pending, &mut self.border, &self.session.session)
     }
 
     fn try_next(&self) -> Result<Option<Direct3D11CaptureFrame>, SourceError> {
@@ -664,8 +584,121 @@ impl WgcSource {
     }
 }
 
+/// A D3D11 device on `adapter` (BGRA and video support, multithread protected) and its WinRT
+/// wrapper for the frame pool.
+pub(crate) fn create_device(
+    adapter: &IDXGIAdapter1,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice), SourceError> {
+    // SAFETY: The native interfaces are created here and handed to the caller.
+    unsafe {
+        let (mut dev, mut ctx) = (None, None);
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            Some(&mut ctx),
+        )
+        .map_err(stage("D3D11CreateDevice"))?;
+        let (device, context) = dev
+            .zip(ctx)
+            .ok_or_else(|| other("D3D11 returned no device"))?;
+        // The encoder and the capture thread share this device.
+        let _ = device
+            .cast::<ID3D11Multithread>()
+            .map_err(stage("Multithread interface"))?
+            .SetMultithreadProtected(true);
+        let dx: IDXGIDevice = device.cast().map_err(stage("DXGI device"))?;
+        let winrt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dx)
+            .and_then(|d| d.cast())
+            .map_err(stage("WinRT device"))?;
+        Ok((device, context, winrt))
+    }
+}
+
+/// Starts the borderless access request without waiting, when asked.
+pub(crate) fn request_border(hide_border: bool) -> (BorderOutcome, Option<Pending>) {
+    if hide_border {
+        match GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+            Ok(operation) => (
+                BorderOutcome {
+                    access: "pending".into(),
+                    ..Default::default()
+                },
+                Some(Pending {
+                    operation,
+                    since: Instant::now(),
+                }),
+            ),
+            Err(e) => (
+                BorderOutcome {
+                    access: format!("request failed: {e}"),
+                    resolved: true,
+                    ..Default::default()
+                },
+                None,
+            ),
+        }
+    } else {
+        (
+            BorderOutcome {
+                access: "not requested".into(),
+                resolved: true,
+                ..Default::default()
+            },
+            None,
+        )
+    }
+}
+
+/// Moves a finished border request on: grant drops the border, refusal is an error, and a
+/// request pending too long is cancelled with the border kept.
+pub(crate) fn poll_border(
+    pending: &mut Option<Pending>,
+    border: &mut BorderOutcome,
+    session: &GraphicsCaptureSession,
+) -> Result<(), SourceError> {
+    let Some(p) = pending.as_ref() else {
+        return Ok(());
+    };
+    // WinRT AsyncStatus::Started is zero.
+    if p.operation.Status().is_ok_and(|s| s.0 == 0) {
+        if p.since.elapsed() > BORDER_TIMEOUT {
+            let _ = p.operation.Cancel();
+            border.access = "timed out".into();
+            border.resolved = true;
+            *pending = None;
+        }
+        return Ok(());
+    }
+    let answer = p.operation.GetResults();
+    *pending = None;
+    border.resolved = true;
+    match answer {
+        Ok(AppCapabilityAccessStatus::Allowed) => {
+            border.access = "Allowed".into();
+            match session.SetIsBorderRequired(false) {
+                Ok(()) => border.border_off_accepted = true,
+                Err(e) => border.detail = e.to_string(),
+            }
+        }
+        Ok(AppCapabilityAccessStatus::DeniedByUser) => {
+            border.access = "DeniedByUser".into();
+            return Err(SourceError::BorderDeclined);
+        }
+        // Undeclared, system policy and prompt-required answers leave the border on.
+        Ok(other) => border.access = format!("{other:?}"),
+        Err(e) => border.access = format!("request failed: {e}"),
+    }
+    Ok(())
+}
+
 /// A texture the capture can be copied into.
-fn crop_texture(
+pub(crate) fn crop_texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,
@@ -692,7 +725,7 @@ fn crop_texture(
     texture.ok_or_else(|| other("No crop texture"))
 }
 
-fn one_pixel_box(x: u32, y: u32, w: u32, h: u32) -> D3D11_BOX {
+pub(crate) fn one_pixel_box(x: u32, y: u32, w: u32, h: u32) -> D3D11_BOX {
     D3D11_BOX {
         left: x,
         top: y,

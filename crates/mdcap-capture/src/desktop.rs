@@ -888,6 +888,30 @@ pub(crate) fn identify(hwnd: HWND) -> Source {
     }
 }
 
+/// The creation time (FILETIME ticks) of the process owning a window, or `None` when the window
+/// no longer exists, belongs to another process than `pid`, or the process cannot be queried.
+pub fn window_process_created(hwnd: usize, pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    let hwnd = HWND(hwnd as *mut c_void);
+    // SAFETY: Read-only queries on a handle value; the process handle is closed before returning.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut owner = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner));
+        if owner != pid || pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let [mut born, mut exited, mut system, mut user] = [FILETIME::default(); 4];
+        let times = GetProcessTimes(process, &mut born, &mut exited, &mut system, &mut user);
+        let _ = CloseHandle(process);
+        times.ok()?;
+        Some((u64::from(born.dwHighDateTime) << 32) | u64::from(born.dwLowDateTime))
+    }
+}
+
 /// Private bytes and combined CPU time in 100 ns units, for an owned child of the caller.
 pub fn process_usage(pid: u32) -> Result<(usize, u64)> {
     use windows::Win32::{Foundation::FILETIME, System::ProcessStatus::*};

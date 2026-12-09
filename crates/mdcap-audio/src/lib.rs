@@ -11,17 +11,23 @@
 //! drift is left to the consumers: R11 fits it from the stamps, R10 resamples smoothly. The
 //! first packet's QPC against `Loopback::origin_qpc()` places the start.
 //!
-//! Per-application sound, the AAC encoder (R12) and pause are not part of this crate yet.
+//! The AAC-LC encoder (R12) is in `aac`. Per-application sound is not part of this crate.
 //!
 //! Manual check (not automated, because it would have to play sound): play any sound, record
 //! with sound on, and confirm the level meter moves and the packets carry non-zero samples.
 
+mod aac;
+#[cfg(test)]
+mod aac_decode;
 mod convert;
 mod level;
 mod loopback;
 mod ring;
 mod segment;
 
+pub use aac::{
+    AAC_BLOCK, AacEncoder, AacPacket, PRE_ROLL_SAMPLES, PRIMING_SAMPLES, PauseBlock, RATE,
+};
 pub use convert::{MixFormat, to_stereo_f32};
 pub use level::Level;
 pub use loopback::{Loopback, Source, clients_created};

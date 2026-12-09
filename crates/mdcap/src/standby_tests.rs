@@ -109,6 +109,24 @@ fn a_hotkey_with_a_ready_child_sends_first_and_logs_after() {
 }
 
 #[test]
+fn a_cancelled_recording_pick_ends_cleanly_without_a_failure() {
+    let mut m = busy_machine();
+    visible(&mut m, 130);
+    let line = mdcap_proto::FromChild::record_cancelled().encode();
+    let Ok(mdcap_proto::FromChild::Done { id, outcome }) = mdcap_proto::FromChild::decode(&line)
+    else {
+        panic!("the cancel line must decode as done");
+    };
+    let child = cur(&m);
+    let out = m.step(Event::Done { child, id, outcome }, 150);
+    assert_eq!(starts(&out), vec![2]);
+    assert_eq!(m.failures(), 0);
+    let out = m.step(Event::Exited(child, 0), 200);
+    assert!(starts(&out).is_empty());
+    assert_eq!(m.failures(), 0);
+}
+
+#[test]
 fn done_ends_the_capture_starts_the_next_child_at_once_and_the_old_one_lingers() {
     let mut m = busy_machine();
     visible(&mut m, 130);

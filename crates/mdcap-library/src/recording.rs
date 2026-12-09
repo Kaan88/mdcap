@@ -19,6 +19,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use mdcap_model::{
@@ -29,8 +30,8 @@ use mdcap_model::{
 };
 
 use crate::{
-    Reservation, append, journal as read_journal, journal_tail, lock, provenance, rect_text,
-    reserve, reserved_path, sync_capture_dirs, write_new,
+    Reservation, append, journal as read_journal, journal_tail, open_journal_lock, provenance,
+    rect_text, reserve, reserved_path, sync_capture_dirs, write_new,
 };
 
 /// The extension of a recording's marker in `tmp`.
@@ -55,10 +56,10 @@ pub struct RecordingStart<'a> {
 
 /// A recording whose marker, folder, metadata and journal line are all durable.
 ///
-/// The marker file stays open and exclusively locked as the lease while this value lives.
-/// **The recorder must keep this value alive until R3a has published `clip.mp4`**: once the
-/// lease is gone, recovery may claim the recording. Dropping it or calling [`release`] gives
-/// up the lease but leaves the marker, which only finishing or recovery removes.
+/// The marker stays exclusively locked while this value or its file worker holds the lease.
+/// Keep this value through finish so recovery cannot claim the recording during publication.
+/// If the worker outlives finish, it keeps the lease until it exits. Dropping this value
+/// or calling [`release`] leaves the marker for finishing or recovery to remove.
 ///
 /// [`release`]: StartedRecording::release
 pub struct StartedRecording {
@@ -68,7 +69,7 @@ pub struct StartedRecording {
     pub directory: PathBuf,
     /// `tmp/<id>.recording`.
     pub marker: PathBuf,
-    lease: File,
+    lease: Arc<File>,
 }
 
 impl StartedRecording {
@@ -77,9 +78,39 @@ impl StartedRecording {
         self.directory.join(PART_FILE)
     }
 
-    /// Gives up the lease explicitly (after `clip.mp4` is published, or on abandoning).
+    /// Gives up the recorder's share of the lease. The file worker keeps its share until exit.
     pub fn release(self) {
         drop(self.lease);
+    }
+
+    pub(crate) fn worker_lease(&self) -> Arc<File> {
+        Arc::clone(&self.lease)
+    }
+
+    pub(crate) fn owns_lease_alone(&self) -> bool {
+        Arc::strong_count(&self.lease) == 1
+    }
+
+    /// Removes the marker and syncs its directory while holding the lease. The journal lock
+    /// keeps a recovery claim from opening the marker just before it is unlinked and claiming
+    /// it after the lease is dropped. If interrupted after journaling, R3b must remove any
+    /// remaining part before retiring the marker when both `Finished` and `clip.mp4` exist.
+    pub(crate) fn retire(self, root: &Path) -> io::Result<()> {
+        self.retire_with(root, crate::sync_dir)
+    }
+
+    fn retire_with(
+        self,
+        root: &Path,
+        sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let _journal = lock_journal(root)?;
+        crate::remove(&self.marker)?;
+        if let Some(tmp) = self.marker.parent() {
+            sync_dir(tmp)?;
+        }
+        drop(self.lease);
+        Ok(())
     }
 }
 
@@ -153,9 +184,12 @@ pub(crate) fn start_with(
         directory,
         marker,
         file: lease,
-    } = reserve(root, &day, start.time_ms, f, MARKER_EXTENSION, || {
-        checkpoint(Step::HighWater)
-    })?;
+    } = {
+        let _lock = lock_journal(root)?;
+        reserve(root, &day, start.time_ms, f, MARKER_EXTENSION, || {
+            checkpoint(Step::HighWater)
+        })?
+    };
     checkpoint(Step::Marker)?;
     fs::create_dir(&directory)?;
     checkpoint(Step::Directory)?;
@@ -173,7 +207,7 @@ pub(crate) fn start_with(
     sync_capture_dirs(root, &directory)?;
     checkpoint(Step::Flushed)?;
     {
-        let _lock = lock(root)?;
+        let _lock = lock_journal(root)?;
         let (mut file, tail) = journal_tail(root)?;
         append(
             &mut file,
@@ -196,7 +230,7 @@ pub(crate) fn start_with(
         id,
         directory,
         marker,
-        lease,
+        lease: Arc::new(lease),
     })
 }
 
@@ -254,6 +288,17 @@ struct JournalIds {
     deleted: BTreeSet<CaptureId>,
 }
 
+/// Waits for the recording journal lock. Finish and recovery hold their marker lease
+/// before taking this lock. Listing and claiming hold the journal lock when they probe
+/// an existing marker, so those probes must use nonblocking `try_lock*` calls.
+pub(crate) fn lock_journal(root: &Path) -> io::Result<File> {
+    let file = open_journal_lock(root)?;
+    // Queue behind the current holder. A lister can reacquire the lock between polling
+    // attempts and make a starter time out and drop its lease before appending Created.
+    file.lock()?;
+    Ok(file)
+}
+
 /// Reads the journal; the caller holds the journal lock. Refuses a newer journal.
 fn read_ids(root: &Path) -> io::Result<JournalIds> {
     let bytes = read_journal(root)?.1;
@@ -293,7 +338,7 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
     if !tmp.exists() {
         return Ok(Vec::new());
     }
-    let _lock = lock(root)?;
+    let _lock = lock_journal(root)?;
     let ids = read_ids(root)?;
     let mut list = Vec::new();
     for entry in fs::read_dir(&tmp)? {
@@ -335,7 +380,7 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
 /// `None` when the marker is gone or someone else holds the lease.
 pub fn claim_recording(root: &Path, id: CaptureId) -> io::Result<Option<ClaimedRecording>> {
     let marker = root.join("tmp").join(format!("{id}.{MARKER_EXTENSION}"));
-    let _lock = lock(root)?;
+    let _lock = lock_journal(root)?;
     let ids = read_ids(root)?;
     let mut file = match OpenOptions::new().read(true).write(true).open(&marker) {
         Ok(file) => file,
@@ -423,6 +468,31 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn retire_holds_the_lease_and_excludes_claims_through_directory_sync() {
+        let root = test_root("retire");
+        let started = start_recording(&root, &sample()).unwrap();
+        let id = started.id;
+        let marker = started.marker.clone();
+        let lease = Arc::downgrade(&started.lease);
+
+        assert!(claim_recording(&root, id).unwrap().is_none());
+        started
+            .retire_with(&root, |tmp| {
+                assert_eq!(lease.strong_count(), 1);
+                assert!(matches!(
+                    open_journal_lock(&root)?.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                assert!(!marker.exists());
+                crate::sync_dir(tmp)
+            })
+            .unwrap();
+        assert_eq!(lease.strong_count(), 0);
+        assert!(claim_recording(&root, id).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

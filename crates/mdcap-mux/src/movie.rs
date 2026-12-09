@@ -69,6 +69,12 @@ impl Track {
     pub fn end_100ns(&self) -> i64 {
         to_100ns(self.end(), self.timescale)
     }
+
+    /// Where presentation ends on the movie timeline, in 100 ns units.
+    pub fn presentation_end_100ns(&self) -> i64 {
+        let span = span(self);
+        to_100ns(span.start + span.media, self.timescale)
+    }
 }
 
 /// A movie: its tracks, the video first by convention.

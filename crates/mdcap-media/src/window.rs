@@ -1,4 +1,1331 @@
 //! Following one window with the Windows Graphics Capture window item: moves, cover, resize
 //! into a fixed canvas, and the minimized and closed events.
 //!
-//! Filled by step R6. Nothing is here yet; the module is declared so that R6 edits only this file.
+//! The window item follows the window by itself: moves and windows on top of it do not change
+//! the pictures (the compositor hands over the window's own content). What this module adds:
+//!
+//! - **Identity.** The source is opened for a window handle together with the process that owned
+//!   it when it was picked. A handle that is gone, or that now belongs to another process (a
+//!   reused handle), is refused at open and ends the capture as closed later.
+//! - **Fixed canvas.** The coded size is fixed at open: the window's content size, rounded up to
+//!   even. When the window is resized, its content is fitted into the canvas keeping its aspect:
+//!   scaled down when it is larger in either direction, never scaled up, centered, with black
+//!   bars. Scaling is done by the D3D11 video processor; if the processor refuses (for example
+//!   for half-float pictures) the content is copied unscaled, centered and cropped.
+//!   The frame pool covers the physical virtual desktop and the initial window, capped at the
+//!   D3D11 texture limit. A larger frame is discarded and the existing pool is recreated before
+//!   accepting a replacement; content beyond the limit returns [`SourceError::GeometryChanged`].
+//!   WGC may not send a replacement until the window updates again; until then no frame is returned.
+//! - **Minimized and closed.** A minimized, hidden, or cloaked window delivers no pictures; the source reports
+//!   [`WindowEvent::Minimized`] once (and [`WindowEvent::Restored`] when it comes back) for the
+//!   recorder to map to `Reason::TargetMinimized` (auto-pause). A closed window ends
+//!   [`CaptureSource::next_frame`] with [`SourceError::ItemClosed`], which maps to
+//!   `Reason::TargetClosed` (stop, keep the prefix). See [`reason_for_error`].
+//!
+//! Frame lifetime is as in `source`: every picture is copied into a ring of canvas textures, the
+//! copy is submitted (`Flush`) before the capture buffer goes back to the pool, and a [`Frame`]
+//! borrows the source until it is dropped.
+
+use crate::source::{
+    BorderOutcome, CaptureSource, Frame, Pending, Pixel, Session, SourceError, SourceStats, Target,
+    ThreadState, create_device, crop_texture, find_output, one_pixel_box, other,
+    pin_capture_runtime, poll_border, qpc_ticks, request_border, stage,
+};
+use mdcap_model::{geom::Rect, recording::Reason};
+use std::{
+    marker::PhantomData,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use windows::{
+    Foundation::TypedEventHandler,
+    Graphics::{
+        Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem},
+        DirectX::Direct3D11::IDirect3DDevice,
+        SizeInt32,
+    },
+    Win32::{
+        Foundation::{HWND, RECT},
+        Graphics::{
+            Direct3D11::{
+                D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_TEXTURE2D_DESC,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+                D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+                ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoContext,
+                ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+                ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+            },
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Dxgi::Common::DXGI_RATIONAL,
+        },
+        System::{
+            Performance::QueryPerformanceFrequency,
+            WinRT::{
+                Direct3D11::IDirect3DDxgiInterfaceAccess,
+                Graphics::Capture::IGraphicsCaptureItemInterop,
+            },
+        },
+        UI::WindowsAndMessaging::{
+            GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+            IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        },
+    },
+    core::{IInspectable, Interface, factory},
+};
+
+/// How a window source is opened.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowOptions {
+    /// The window to follow.
+    pub hwnd: HWND,
+    /// The process that owned the window when it was picked; a different owner means the handle
+    /// was reused and the window is treated as gone.
+    pub pid: u32,
+    /// Whether the mouse pointer is composited into the frames.
+    pub pointer: bool,
+    /// The delivered pixel format.
+    pub pixel: Pixel,
+    /// Whether to ask for the yellow capture border to be dropped.
+    pub hide_border: bool,
+}
+
+/// A change of the followed window the recorder acts on. Edge triggered: each is reported once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowEvent {
+    /// The window is minimized, hidden, or cloaked; no pictures come until it is restored.
+    Minimized,
+    /// The window is visible, uncloaked, and no longer minimized.
+    Restored,
+}
+
+impl WindowEvent {
+    /// The worker-requested transition this event asks for, if any (restore needs an explicit
+    /// user resume, so it asks for nothing).
+    pub fn reason(self) -> Option<Reason> {
+        match self {
+            Self::Minimized => Some(Reason::TargetMinimized),
+            Self::Restored => None,
+        }
+    }
+}
+
+/// The worker-requested transition a window source's error asks for: a closed window stops the
+/// recording and keeps the prefix. Other errors are ordinary failures (`None`).
+pub fn reason_for_error(error: &SourceError) -> Option<Reason> {
+    match error {
+        SourceError::ItemClosed => Some(Reason::TargetClosed),
+        _ => None,
+    }
+}
+
+/// Where the content goes in the canvas, and which part of it: the content of `content` size
+/// fitted into `canvas`, keeping its aspect, scaled down only, centered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fit {
+    /// The part of the content used (all of it, unless the unscaled fallback crops).
+    pub src: Rect,
+    /// Where it lands in the canvas.
+    pub dst: Rect,
+}
+
+impl Fit {
+    /// Whether the content is copied pixel for pixel.
+    pub fn unscaled(&self) -> bool {
+        (self.src.w, self.src.h) == (self.dst.w, self.dst.h)
+    }
+
+    /// Whether the canvas is fully covered (no bars to clear).
+    pub fn covers(&self, canvas: (u32, u32)) -> bool {
+        self.dst == Rect::new(0, 0, canvas.0 as i32, canvas.1 as i32)
+    }
+}
+
+/// The scaled fit: aspect kept, never scaled up, centered. Sizes are at least one pixel.
+pub fn plan_fit(canvas: (u32, u32), content: (u32, u32)) -> Fit {
+    let (cw, ch) = (i64::from(canvas.0.max(1)), i64::from(canvas.1.max(1)));
+    let (w, h) = (i64::from(content.0.max(1)), i64::from(content.1.max(1)));
+    let (dw, dh) = if w <= cw && h <= ch {
+        (w, h)
+    } else if w * ch >= h * cw {
+        // Wider than the canvas: the width fills.
+        (cw, (h * cw / w).max(1))
+    } else {
+        ((w * ch / h).max(1), ch)
+    };
+    Fit {
+        src: Rect::new(0, 0, w as i32, h as i32),
+        dst: Rect::new(
+            ((cw - dw) / 2) as i32,
+            ((ch - dh) / 2) as i32,
+            dw as i32,
+            dh as i32,
+        ),
+    }
+}
+
+/// The unscaled fallback: pixel for pixel, centered, cropped round the center when larger.
+pub fn plan_fit_unscaled(canvas: (u32, u32), content: (u32, u32)) -> Fit {
+    let axis = |c: u32, n: u32| {
+        let (c, n) = (i64::from(c.max(1)), i64::from(n.max(1)));
+        let len = c.min(n);
+        // (source offset, destination offset, length)
+        (((n - len) / 2) as i32, ((c - len) / 2) as i32, len as i32)
+    };
+    let (sx, dx, w) = axis(canvas.0, content.0);
+    let (sy, dy, h) = axis(canvas.1, content.1);
+    Fit {
+        src: Rect::new(sx, sy, w, h),
+        dst: Rect::new(dx, dy, w, h),
+    }
+}
+
+fn even(n: u32) -> u32 {
+    (n.max(1) + 1) & !1
+}
+
+/// Cover the desktop and window, but never request an unsupported D3D11 dimension.
+fn pool_capacity(desktop: (u32, u32), content: (u32, u32)) -> Result<(u32, u32), SourceError> {
+    let limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    if content.0 == 0 || content.1 == 0 || content.0 > limit || content.1 > limit {
+        return Err(SourceError::GeometryChanged);
+    }
+    Ok((
+        desktop.0.min(limit).max(content.0),
+        desktop.1.min(limit).max(content.1),
+    ))
+}
+
+fn desktop_size() -> (u32, u32) {
+    // Maximized windows can extend past monitor bounds for invisible resize borders. Allow 64
+    // physical pixels on each side; pool_capacity applies the D3D11 limit after this margin.
+    // SAFETY: Metrics are queried under the per-monitor-aware thread context.
+    unsafe {
+        (
+            (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32).saturating_add(128),
+            (GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32).saturating_add(128),
+        )
+    }
+}
+
+/// Whether `hwnd` is still the window that was picked.
+fn same_window(hwnd: HWND, pid: u32) -> bool {
+    // SAFETY: Plain queries on a handle that may be stale; both tolerate that.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let mut owner = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner));
+        owner == pid
+    }
+}
+
+fn is_minimized(hwnd: HWND) -> bool {
+    // SAFETY: Plain queries; on DWM failure retain the visibility and iconic results.
+    unsafe {
+        let mut cloaked = 0u32;
+        let result = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        unavailable(
+            IsIconic(hwnd).as_bool(),
+            IsWindowVisible(hwnd).as_bool(),
+            result.is_ok() && cloaked != 0,
+        )
+    }
+}
+
+fn unavailable(iconic: bool, visible: bool, cloaked: bool) -> bool {
+    iconic || !visible || cloaked
+}
+
+fn check_scaling_pixel(pixel: Pixel) -> Result<(), SourceError> {
+    if matches!(pixel, Pixel::Fp16) {
+        Err(SourceError::Fp16ScalingUnsupported)
+    } else {
+        Ok(())
+    }
+}
+
+/// The video processor for any content rectangle in the capture pool.
+struct Scaler {
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    input: ID3D11Texture2D,
+    input_view: ID3D11VideoProcessorInputView,
+    /// One output view per ring texture.
+    outputs: Vec<ID3D11VideoProcessorOutputView>,
+}
+
+/// Windows Graphics Capture of one window into a fixed canvas.
+pub struct WindowSource {
+    // Field order is drop order: the session closes before the apartment is left.
+    session: Session,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt: IDirect3DDevice,
+    pool_size: (u32, u32),
+    arrived: mpsc::Receiver<()>,
+    closed: Arc<AtomicBool>,
+    hwnd: HWND,
+    pid: u32,
+    pixel: Pixel,
+    canvas: (u32, u32),
+    visible: (u32, u32),
+    ring: Vec<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    next: usize,
+    scaler: Option<Scaler>,
+    /// Whether the most recent scaling attempt failed.
+    scaler_failed: bool,
+    scaling_error: Option<SourceError>,
+    minimized: bool,
+    events: Vec<WindowEvent>,
+    frequency: i64,
+    border: BorderOutcome,
+    pending: Option<Pending>,
+    stats: SourceStats,
+    _thread: ThreadState,
+}
+
+impl WindowSource {
+    /// Opens the source for a window and starts capturing. The window must exist, belong to
+    /// `pid`, and not be minimized. The canvas is its content size rounded up to even; the
+    /// visible size is the content size. Nothing is activated or brought to the front.
+    pub fn open(options: WindowOptions) -> Result<Self, SourceError> {
+        let thread = ThreadState::enter();
+        if !same_window(options.hwnd, options.pid) {
+            return Err(SourceError::ItemClosed);
+        }
+        if is_minimized(options.hwnd) {
+            return Err(SourceError::WindowUnavailable);
+        }
+        pin_capture_runtime()?;
+        let mut r = RECT::default();
+        // SAFETY: A plain query.
+        unsafe { GetWindowRect(options.hwnd, &mut r) }.map_err(stage("Window bounds"))?;
+        // The device goes on the adapter of the display the window overlaps most.
+        let found = find_output(Target::Region(Rect::new(
+            r.left,
+            r.top,
+            (r.right - r.left).max(1),
+            (r.bottom - r.top).max(1),
+        )))?;
+        let (device, context, winrt) = create_device(&found.adapter)?;
+        // SAFETY: The native interfaces are created and used by this source only.
+        unsafe {
+            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .map_err(stage("Capture factory"))?;
+            let item: GraphicsCaptureItem = interop
+                .CreateForWindow(options.hwnd)
+                .map_err(|_| SourceError::ItemClosed)?;
+            let size = item.Size().map_err(stage("Capture size"))?;
+            if size.Width <= 0 || size.Height <= 0 {
+                return Err(other("The window has no content"));
+            }
+            let pool_size = pool_capacity(desktop_size(), (size.Width as u32, size.Height as u32))?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &winrt,
+                options.pixel.winrt(),
+                3,
+                SizeInt32 {
+                    Width: pool_size.0 as i32,
+                    Height: pool_size.1 as i32,
+                },
+            )
+            .map_err(stage("Frame pool"))?;
+            let session = match pool.CreateCaptureSession(&item) {
+                Ok(session) => session,
+                Err(e) => {
+                    let _ = pool.Close();
+                    return Err(stage("Session")(e));
+                }
+            };
+            let mut guard = Session {
+                pool,
+                session,
+                item,
+                tokens: (None, None),
+            };
+            guard
+                .session
+                .SetIsCursorCaptureEnabled(options.pointer)
+                .map_err(stage("Pointer setting"))?;
+            let (tx, arrived) = mpsc::sync_channel(1);
+            guard.tokens.0 = Some(
+                guard
+                    .pool
+                    .FrameArrived(
+                        &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+                            move |_, _| {
+                                let _ = tx.try_send(());
+                                Ok(())
+                            },
+                        ),
+                    )
+                    .map_err(stage("Frame event"))?,
+            );
+            let closed = Arc::new(AtomicBool::new(false));
+            let flag = closed.clone();
+            guard.tokens.1 = Some(
+                guard
+                    .item
+                    .Closed(
+                        &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
+                            move |_, _| {
+                                flag.store(true, Ordering::Release);
+                                Ok(())
+                            },
+                        ),
+                    )
+                    .map_err(stage("Closed event"))?,
+            );
+            let visible = (size.Width as u32, size.Height as u32);
+            let canvas = (even(visible.0), even(visible.1));
+            let ring = (0..4)
+                .map(|_| {
+                    let texture = crop_texture(&device, canvas.0, canvas.1, options.pixel)?;
+                    let mut view = None;
+                    device
+                        .CreateRenderTargetView(&texture, None, Some(&mut view))
+                        .map_err(stage("Canvas view"))?;
+                    Ok((texture, view.ok_or_else(|| other("No canvas view"))?))
+                })
+                .collect::<Result<Vec<_>, SourceError>>()?;
+            let mut frequency = 0;
+            QueryPerformanceFrequency(&mut frequency).map_err(stage("Counter frequency"))?;
+            guard
+                .session
+                .StartCapture()
+                .map_err(stage("Start capture"))?;
+            let (border, pending) = request_border(options.hide_border);
+            Ok(Self {
+                session: guard,
+                device,
+                context,
+                winrt,
+                pool_size,
+                arrived,
+                closed,
+                hwnd: options.hwnd,
+                pid: options.pid,
+                pixel: options.pixel,
+                canvas,
+                visible,
+                ring,
+                next: 0,
+                scaler: None,
+                scaler_failed: false,
+                scaling_error: None,
+                minimized: false,
+                events: Vec::new(),
+                frequency,
+                border,
+                pending,
+                stats: SourceStats::default(),
+                _thread: thread,
+            })
+        }
+    }
+
+    /// The next window event since the last call, oldest first.
+    pub fn take_event(&mut self) -> Option<WindowEvent> {
+        (!self.events.is_empty()).then(|| self.events.remove(0))
+    }
+
+    /// Whether the window is minimized now (as last seen by [`CaptureSource::next_frame`]).
+    pub fn is_minimized(&self) -> bool {
+        self.minimized
+    }
+
+    /// Whether resized content is being fitted unscaled because the video processor refused.
+    pub fn scaling_unavailable(&self) -> bool {
+        self.scaler_failed
+    }
+
+    /// The most recent scaling failure, if any, since the last successful scaling attempt.
+    pub fn scaling_error(&self) -> Option<&SourceError> {
+        self.scaling_error.as_ref()
+    }
+
+    fn check_alive(&mut self) -> Result<(), SourceError> {
+        if self.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid) {
+            return Err(SourceError::ItemClosed);
+        }
+        // SAFETY: A plain query on the device this source owns.
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            return Err(SourceError::DeviceLost);
+        }
+        let now = is_minimized(self.hwnd);
+        if now != self.minimized {
+            self.minimized = now;
+            self.events.push(if now {
+                WindowEvent::Minimized
+            } else {
+                WindowEvent::Restored
+            });
+        }
+        Ok(())
+    }
+
+    fn try_next(&self) -> Result<Option<Direct3D11CaptureFrame>, SourceError> {
+        match self.session.pool.TryGetNextFrame() {
+            Ok(frame) => Ok(Some(frame)),
+            // WGC reports "no frame yet" as a null result with a success code.
+            Err(e) if e.code().is_ok() => Ok(None),
+            Err(e) => Err(stage("Read frame")(e)),
+        }
+    }
+
+    /// Builds (or reuses) the video processor into the canvas; `None` when the
+    /// processor refuses, for which this frame uses the unscaled fallback.
+    fn scaler(&mut self) -> Option<&Scaler> {
+        if self.scaler.is_none() {
+            match self.build_scaler() {
+                Ok(s) => {
+                    self.scaler = Some(s);
+                    self.scaler_failed = false;
+                    self.scaling_error = None;
+                }
+                Err(error) => {
+                    self.scaler_failed = true;
+                    self.scaling_error = Some(error);
+                    self.stats.scaling_failures += 1;
+                    return None;
+                }
+            }
+        }
+        self.scaler.as_ref()
+    }
+
+    fn build_scaler(&self) -> Result<Scaler, SourceError> {
+        check_scaling_pixel(self.pixel)?;
+        let rate = DXGI_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        };
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: self.pool_size.0,
+            InputHeight: self.pool_size.1,
+            OutputFrameRate: rate,
+            OutputWidth: self.canvas.0,
+            OutputHeight: self.canvas.1,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let vd: ID3D11VideoDevice = self.device.cast().map_err(stage("Video device"))?;
+        // SAFETY: Descriptors are fully initialised; all resources belong to this device.
+        unsafe {
+            let enumerator = vd
+                .CreateVideoProcessorEnumerator(&desc)
+                .map_err(stage("Video processor enumerator"))?;
+            let processor = vd
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(stage("Video processor"))?;
+            let input = crop_texture(&self.device, self.pool_size.0, self.pool_size.1, self.pixel)?;
+            let mut iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            iv_desc.Anonymous.Texture2D.MipSlice = 0;
+            let mut input_view = None;
+            vd.CreateVideoProcessorInputView(&input, &enumerator, &iv_desc, Some(&mut input_view))
+                .map_err(stage("Video input view"))?;
+            let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let outputs = self
+                .ring
+                .iter()
+                .map(|(texture, _)| {
+                    let mut view = None;
+                    vd.CreateVideoProcessorOutputView(
+                        texture,
+                        &enumerator,
+                        &ov_desc,
+                        Some(&mut view),
+                    )
+                    .map_err(stage("Video output view"))?;
+                    view.ok_or_else(|| other("No video output view"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Scaler {
+                enumerator,
+                processor,
+                input,
+                input_view: input_view.ok_or_else(|| other("No video input view"))?,
+                outputs,
+            })
+        }
+    }
+
+    fn finish(&mut self, frame: Direct3D11CaptureFrame) -> Result<Option<Frame<'_>>, SourceError> {
+        let qpc = qpc_ticks(
+            frame
+                .SystemRelativeTime()
+                .map_err(stage("Frame time"))?
+                .Duration,
+            self.frequency,
+        );
+        let content = frame.ContentSize().map_err(stage("Frame size"))?;
+        let access: IDirect3DDxgiInterfaceAccess = frame
+            .Surface()
+            .and_then(|s| s.cast())
+            .map_err(stage("Frame surface"))?;
+        // SAFETY: The frame owns the surface; it is only read here, before the frame is closed.
+        let whole: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(stage("Texture"))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Reads the description of a live texture.
+        unsafe { whole.GetDesc(&mut desc) };
+        // Reject a surface smaller than its reported content instead of returning cropped pixels.
+        let used = (content.Width.max(1) as u32, content.Height.max(1) as u32);
+        if used.0 > desc.Width || used.1 > desc.Height {
+            let _ = frame.Close();
+            return Err(SourceError::GeometryChanged);
+        }
+        let slot = self.next % self.ring.len();
+        self.next += 1;
+        self.draw(&whole, used, slot);
+        let _ = frame.Close();
+        self.stats.frames += 1;
+        let (texture, _) = &self.ring[slot];
+        let mut out = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Reads the description of a live texture.
+        unsafe { texture.GetDesc(&mut out) };
+        Ok(Some(Frame {
+            texture: texture.clone(),
+            width: self.canvas.0,
+            height: self.canvas.1,
+            visible_width: self.visible.0,
+            visible_height: self.visible.1,
+            format: out.Format,
+            qpc,
+            _lease: None,
+            _source: PhantomData,
+        }))
+    }
+
+    /// Puts `used` pixels of `whole` into ring slot `slot` and submits the work.
+    fn draw(&mut self, whole: &ID3D11Texture2D, used: (u32, u32), slot: usize) {
+        let canvas = self.canvas;
+        // Fit within the visible region; encoder padding is filled from its last row/column.
+        let scaled = plan_fit(self.visible, used);
+        let fit = if scaled.unscaled() {
+            scaled
+        } else {
+            plan_fit_unscaled(self.visible, used)
+        };
+        let context = self.context.clone();
+        let (out, rtv) = self.ring[slot].clone();
+        // SAFETY: All textures belong to this device and every box lies inside its texture.
+        unsafe {
+            let mut scaled_ok = false;
+            if !scaled.unscaled()
+                && let Some(s) = self.scaler()
+            {
+                let input = s.input.clone();
+                let src = one_pixel_box(0, 0, used.0, used.1);
+                context.CopySubresourceRegion(&input, 0, 0, 0, 0, whole, 0, Some(&src));
+                let result = blit(&context, s, slot, scaled, canvas);
+                if result.is_ok() {
+                    self.scaler_failed = false;
+                    self.scaling_error = None;
+                    scaled_ok = true;
+                } else {
+                    self.scaling_error = result.err();
+                    self.scaler = None;
+                    self.scaler_failed = true;
+                    self.stats.scaling_failures += 1;
+                }
+            }
+            if !scaled_ok {
+                if !fit.covers(canvas) {
+                    context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                }
+                let src = one_pixel_box(
+                    fit.src.x as u32,
+                    fit.src.y as u32,
+                    fit.src.w as u32,
+                    fit.src.h as u32,
+                );
+                context.CopySubresourceRegion(
+                    &out,
+                    0,
+                    fit.dst.x as u32,
+                    fit.dst.y as u32,
+                    0,
+                    whole,
+                    0,
+                    Some(&src),
+                );
+            }
+            if self.visible.0 < canvas.0 {
+                let col = one_pixel_box(self.visible.0 - 1, 0, 1, self.visible.1);
+                context.CopySubresourceRegion(&out, 0, self.visible.0, 0, 0, &out, 0, Some(&col));
+            }
+            if self.visible.1 < canvas.1 {
+                let row = one_pixel_box(0, self.visible.1 - 1, canvas.0, 1);
+                context.CopySubresourceRegion(&out, 0, 0, self.visible.1, 0, &out, 0, Some(&row));
+            }
+            // Submit the copy before the capture buffer goes back to the pool.
+            context.Flush();
+        }
+    }
+}
+
+/// Scales the scaler's input into ring slot `slot` with black bars.
+///
+/// # Safety
+/// The scaler belongs to the context's device.
+unsafe fn blit(
+    context: &ID3D11DeviceContext,
+    s: &Scaler,
+    slot: usize,
+    fit: Fit,
+    canvas: (u32, u32),
+) -> Result<(), SourceError> {
+    let vc: ID3D11VideoContext = context.cast().map_err(stage("Video context"))?;
+    let rect = |r: Rect| RECT {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
+    };
+    let target = rect(Rect::new(0, 0, canvas.0 as i32, canvas.1 as i32));
+    let src = rect(fit.src);
+    let dst = rect(fit.dst);
+    let black = windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR {
+        Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
+            RGBA: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_RGBA {
+                R: 0.0,
+                G: 0.0,
+                B: 0.0,
+                A: 1.0,
+            },
+        },
+    };
+    let _ = &s.enumerator;
+    // SAFETY: The caller guarantees the device; the rectangles are inside their textures.
+    unsafe {
+        // Full-range RGB, BT.709 matrix; RGB_Range and YCbCr_xvYCC are zero.
+        let colorspace = windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: 1 << 2,
+        };
+        vc.VideoProcessorSetStreamAutoProcessingMode(&s.processor, 0, false);
+        vc.VideoProcessorSetStreamColorSpace(&s.processor, 0, &colorspace);
+        vc.VideoProcessorSetOutputColorSpace(&s.processor, &colorspace);
+        vc.VideoProcessorSetOutputTargetRect(&s.processor, true, Some(&target));
+        vc.VideoProcessorSetOutputBackgroundColor(&s.processor, false, &black);
+        vc.VideoProcessorSetStreamFrameFormat(
+            &s.processor,
+            0,
+            D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        );
+        vc.VideoProcessorSetStreamSourceRect(&s.processor, 0, true, Some(&src));
+        vc.VideoProcessorSetStreamDestRect(&s.processor, 0, true, Some(&dst));
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(s.input_view.clone())),
+            ..Default::default()
+        };
+        let mut streams = [stream];
+        let result = vc.VideoProcessorBlt(&s.processor, &s.outputs[slot], 0, &streams);
+        std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+        result.map_err(stage("Video processor blit"))
+    }
+}
+
+impl CaptureSource for WindowSource {
+    fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    fn context(&self) -> &ID3D11DeviceContext {
+        &self.context
+    }
+
+    fn size(&self) -> (u32, u32) {
+        self.canvas
+    }
+
+    fn visible_size(&self) -> (u32, u32) {
+        self.visible
+    }
+
+    fn border(&self) -> &BorderOutcome {
+        &self.border
+    }
+
+    fn stats(&self) -> SourceStats {
+        self.stats
+    }
+
+    /// As for the display source; while the window is minimized no picture comes (`Ok(None)`)
+    /// and [`WindowSource::take_event`] has the change. A closed window is
+    /// [`SourceError::ItemClosed`].
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, SourceError> {
+        poll_border(&mut self.pending, &mut self.border, &self.session.session)?;
+        self.check_alive()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.minimized
+                && let Some(mut frame) = self.try_next()?
+            {
+                if let Ok(Some(more)) = self.try_next() {
+                    self.stats.queued_behind += 1;
+                    let _ = frame.Close();
+                    frame = more;
+                }
+                let size = frame.ContentSize().map_err(stage("Frame size"))?;
+                let content = (size.Width.max(1) as u32, size.Height.max(1) as u32);
+                if content.0 > self.pool_size.0 || content.1 > self.pool_size.1 {
+                    let _ = frame.Close();
+                    let desktop = desktop_size();
+                    let new_size = pool_capacity(
+                        (
+                            desktop.0.max(self.pool_size.0),
+                            desktop.1.max(self.pool_size.1),
+                        ),
+                        content,
+                    )?;
+                    while let Some(old) = self.try_next()? {
+                        let _ = old.Close();
+                    }
+                    self.session
+                        .pool
+                        .Recreate(
+                            &self.winrt,
+                            self.pixel.winrt(),
+                            3,
+                            SizeInt32 {
+                                Width: new_size.0 as i32,
+                                Height: new_size.1 as i32,
+                            },
+                        )
+                        .map_err(stage("Recreate frame pool"))?;
+                    self.pool_size = new_size;
+                    self.scaler = None;
+                    // The triggering surface was truncated. Wait for a complete replacement;
+                    // returning no frame on timeout is preferable to returning cropped pixels.
+                    continue;
+                }
+                return self.finish(frame);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.stats.timeouts += 1;
+                self.check_alive()?;
+                return Ok(None);
+            }
+            // Wake at least every 50 ms to notice minimize and close without a frame.
+            let _ = self
+                .arrived
+                .recv_timeout(left.min(Duration::from_millis(50)));
+            self.check_alive()?;
+            if self.minimized {
+                // Drop what the pool still holds from before the minimize.
+                while let Ok(Some(old)) = self.try_next() {
+                    let _ = old.Close();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_covers_desktop_and_content_and_rejects_oversized_windows() {
+        assert_eq!(pool_capacity((3440, 1440), (800, 600)), Ok((3440, 1440)));
+        assert_eq!(pool_capacity((3440, 1440), (4000, 500)), Ok((4000, 1440)));
+        assert_eq!(pool_capacity((20_000, 1080), (800, 600)), Ok((16384, 1080)));
+        assert_eq!(
+            pool_capacity((3440, 1440), (16385, 600)),
+            Err(SourceError::GeometryChanged)
+        );
+    }
+
+    #[test]
+    fn fp16_scaling_is_refused_with_a_typed_error() {
+        assert_eq!(check_scaling_pixel(Pixel::Bgra8), Ok(()));
+        assert_eq!(
+            check_scaling_pixel(Pixel::Fp16),
+            Err(SourceError::Fp16ScalingUnsupported)
+        );
+    }
+
+    #[test]
+    fn fit_keeps_aspect_scales_down_only_and_centers() {
+        // Same size: pixel for pixel, covers.
+        let f = plan_fit((800, 600), (800, 600));
+        assert!(f.unscaled() && f.covers((800, 600)));
+        // Odd content in its even canvas: unscaled, one column of bar.
+        let f = plan_fit((802, 600), (801, 600));
+        assert_eq!(f.dst, Rect::new(0, 0, 801, 600));
+        assert!(f.unscaled() && !f.covers((802, 600)));
+        // Smaller: unscaled, centered.
+        let f = plan_fit((800, 600), (400, 200));
+        assert_eq!(f.dst, Rect::new(200, 200, 400, 200));
+        assert!(f.unscaled());
+        // Wider: width fills, bars above and below.
+        let f = plan_fit((800, 600), (1600, 600));
+        assert_eq!(f.dst, Rect::new(0, 150, 800, 300));
+        assert_eq!(f.src, Rect::new(0, 0, 1600, 600));
+        // Taller: height fills, bars at the sides.
+        let f = plan_fit((800, 600), (600, 1200));
+        assert_eq!(f.dst, Rect::new(250, 0, 300, 600));
+        // Larger one way only.
+        let f = plan_fit((800, 600), (900, 300));
+        assert_eq!(f.dst, Rect::new(0, 167, 800, 266));
+        // Degenerate.
+        let f = plan_fit((2, 2), (10_000, 1));
+        assert_eq!((f.dst.w, f.dst.h), (2, 1));
+    }
+
+    #[test]
+    fn unscaled_fallback_crops_round_the_center() {
+        let f = plan_fit_unscaled((800, 600), (1000, 500));
+        assert_eq!(f.src, Rect::new(100, 0, 800, 500));
+        assert_eq!(f.dst, Rect::new(0, 50, 800, 500));
+        assert!(f.unscaled());
+    }
+
+    #[test]
+    fn unavailable_window_states() {
+        assert!(!unavailable(false, true, false));
+        assert!(unavailable(true, true, false));
+        assert!(unavailable(false, false, false));
+        assert!(unavailable(false, true, true));
+    }
+
+    #[test]
+    fn events_map_to_worker_reasons() {
+        assert_eq!(
+            reason_for_error(&SourceError::ItemClosed),
+            Some(Reason::TargetClosed)
+        );
+        assert_eq!(reason_for_error(&SourceError::DeviceLost), None);
+        assert_eq!(
+            WindowEvent::Minimized.reason(),
+            Some(Reason::TargetMinimized)
+        );
+        assert_eq!(WindowEvent::Restored.reason(), None);
+        assert_eq!((even(801), even(600), even(0)), (802, 600, 2));
+    }
+
+    /// Live: a flat red test window (never activated) is captured, moved, resized wider and
+    /// smaller, minimized, restored and closed. Run with `--ignored`; shows a window briefly.
+    #[test]
+    #[ignore = "live: shows a test window on the desktop"]
+    fn live_window_follow_fit_minimize_close() {
+        use windows::Win32::{
+            Foundation::{COLORREF, LPARAM, LRESULT, WPARAM},
+            Graphics::{
+                Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING},
+                Dxgi::{
+                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+                },
+                Gdi::CreateSolidBrush,
+            },
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::*,
+        };
+        use windows::core::w;
+
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            // SAFETY: Default handling.
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        fn pump() {
+            // SAFETY: Ordinary message loop on the test thread.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        fn usage(adapter: &IDXGIAdapter3) -> u64 {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: The output points to a valid structure on the test thread.
+            unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+                .unwrap();
+            info.CurrentUsage
+        }
+        type Shot = (u32, u32, Vec<u8>);
+        fn read_frames(src: &mut WindowSource, ms: u64, first: bool) -> Option<Shot> {
+            let end = Instant::now() + Duration::from_millis(ms);
+            let mut last = None;
+            while Instant::now() < end {
+                pump();
+                let (dev, ctx) = (src.device().clone(), src.context().clone());
+                if let Some(f) = src.next_frame(Duration::from_millis(30)).unwrap() {
+                    // SAFETY: Read back on the source's own device.
+                    unsafe {
+                        let mut d = D3D11_TEXTURE2D_DESC::default();
+                        f.texture.GetDesc(&mut d);
+                        d.Usage = D3D11_USAGE_STAGING;
+                        d.BindFlags = 0;
+                        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                        let mut st = None;
+                        dev.CreateTexture2D(&d, None, Some(&mut st)).unwrap();
+                        let st = st.unwrap();
+                        ctx.CopyResource(&st, &f.texture);
+                        let mut m = Default::default();
+                        ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                        let row_bytes = d.Width as usize * 4;
+                        let mut px = vec![0u8; row_bytes * d.Height as usize];
+                        for y in 0..d.Height as usize {
+                            let row = std::slice::from_raw_parts(
+                                (m.pData as *const u8).add(y * m.RowPitch as usize),
+                                row_bytes,
+                            );
+                            px[y * row_bytes..][..row_bytes].copy_from_slice(row);
+                        }
+                        ctx.Unmap(&st, 0);
+                        last = Some((d.Width, d.Height, px));
+                    }
+                    if first {
+                        break;
+                    }
+                }
+            }
+            last
+        }
+        /// Frames for `ms`; the last one read back.
+        fn settle(src: &mut WindowSource, ms: u64) -> Option<Shot> {
+            read_frames(src, ms, false)
+        }
+        fn first_frame(src: &mut WindowSource, ms: u64) -> Option<Shot> {
+            read_frames(src, ms, true)
+        }
+        let at = |s: &Shot, x: u32, y: u32| {
+            let i = ((y * s.0 + x) * 4) as usize;
+            (s.2[i + 2], s.2[i + 1], s.2[i])
+        };
+        let red = |p: (u8, u8, u8)| p.0 > 200 && p.1 < 40 && p.2 < 40;
+        let black = |p: (u8, u8, u8)| p.0 < 10 && p.1 < 10 && p.2 < 10;
+
+        // SAFETY: A test window on this thread, shown without activation.
+        let hwnd = unsafe {
+            let inst = GetModuleHandleW(None).unwrap();
+            let class = w!("mdcap R6 test");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                hInstance: inst.into(),
+                lpszClassName: class,
+                hbrBackground: CreateSolidBrush(COLORREF(0x0000_00FF)),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class,
+                w!("mdcap R6 test"),
+                WS_POPUP,
+                100,
+                100,
+                401,
+                301,
+                None,
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            hwnd
+        };
+        // SAFETY: The test window was shown without activation.
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+        pump();
+        let mut pid = 0;
+        // SAFETY: A plain query.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let options = |pid| WindowOptions {
+            hwnd,
+            pid,
+            pointer: false,
+            pixel: Pixel::Bgra8,
+            hide_border: true,
+        };
+        // A reused handle (another owner) is refused as gone.
+        assert_eq!(
+            WindowSource::open(options(pid + 1)).err(),
+            Some(SourceError::ItemClosed)
+        );
+        let adapter: IDXGIAdapter3 = find_output(Target::Region(Rect::new(100, 100, 401, 301)))
+            .unwrap()
+            .adapter
+            .cast()
+            .unwrap();
+        let memory_before = usage(&adapter);
+        let mut src = WindowSource::open(options(pid)).unwrap();
+        assert_eq!(src.size(), (402, 302));
+        assert_eq!(src.visible_size(), (401, 301));
+        let s = settle(&mut src, 500).expect("a first frame");
+        let memory_pool = usage(&adapter);
+        println!(
+            "GPU memory bytes before={memory_before} pool={memory_pool} capacity={:?}",
+            src.pool_size
+        );
+        assert!(red(at(&s, 200, 150)) && red(at(&s, 2, 2)) && red(at(&s, 397, 297)));
+        assert_eq!(at(&s, 401, 150), at(&s, 400, 150));
+        assert_eq!(at(&s, 200, 301), at(&s, 200, 300));
+        assert_eq!(at(&s, 401, 301), at(&s, 400, 300));
+
+        // A move alone sends no new picture, so repaint for the move and shrink checks.
+        let repaint = || {
+            use windows::Win32::Graphics::Gdi::{RDW_ERASE, RDW_INVALIDATE, RedrawWindow};
+            // SAFETY: Invalidates the test window.
+            let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE) };
+        };
+        let reposition = |src: &mut WindowSource, x, y, w, h| {
+            // SAFETY: Moves the test window without activating it.
+            unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) }.unwrap();
+            repaint();
+            settle(src, 300);
+            repaint();
+        };
+        reposition(&mut src, 300, 200, 400, 300);
+        let s = settle(&mut src, 400).expect("frame after move");
+        assert!(red(at(&s, 200, 150)) && red(at(&s, 2, 2)));
+
+        // Grow without a second repaint: the first frame must contain the whole new surface.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                300,
+                200,
+                800,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+        // Let the test window process its ordinary resize paint and DWM publish it; there is no
+        // extra invalidate after this, so a still window exercises the pool's retained capacity.
+        pump();
+        std::thread::sleep(Duration::from_millis(150));
+        pump();
+        let s = first_frame(&mut src, 700).expect("frame after widen");
+        let memory_scaled = usage(&adapter);
+        let mut scaler_desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: The scaler texture is live and belongs to this device.
+        unsafe {
+            src.scaler
+                .as_ref()
+                .expect("video processor")
+                .input
+                .GetDesc(&mut scaler_desc)
+        };
+        println!(
+            "GPU memory bytes scaled={memory_scaled}; scaler texture={}x{}",
+            scaler_desc.Width, scaler_desc.Height
+        );
+        assert_eq!((scaler_desc.Width, scaler_desc.Height), src.pool_size);
+        assert_eq!((s.0, s.1), (402, 302));
+        println!("scaling unavailable: {}", src.scaling_unavailable());
+        assert!(black(at(&s, 200, 30)) && black(at(&s, 200, 270)));
+        assert!(red(at(&s, 200, 150)));
+        if !src.scaling_unavailable() {
+            assert!(red(at(&s, 3, 80)) && red(at(&s, 396, 219)));
+        }
+        let processor = src
+            .scaler
+            .as_ref()
+            .expect("video processor")
+            .processor
+            .as_raw();
+        let video: ID3D11VideoContext = src.context().cast().unwrap();
+        let scaler = src.scaler.as_ref().unwrap();
+        // SAFETY: The processor and video context belong to the same device.
+        unsafe {
+            assert!(
+                !video
+                    .VideoProcessorGetStreamAutoProcessingMode(&scaler.processor, 0)
+                    .as_bool()
+            );
+            assert_eq!(
+                video
+                    .VideoProcessorGetStreamColorSpace(&scaler.processor, 0)
+                    ._bitfield,
+                1 << 2
+            );
+            assert_eq!(
+                video
+                    .VideoProcessorGetOutputColorSpace(&scaler.processor)
+                    ._bitfield,
+                1 << 2
+            );
+        }
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                300,
+                200,
+                700,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+        settle(&mut src, 500).expect("frame after another resize");
+        assert_eq!(
+            processor,
+            src.scaler
+                .as_ref()
+                .expect("reused processor")
+                .processor
+                .as_raw()
+        );
+
+        // Inject a typed format refusal, then retry with the real format. The capture texture
+        // itself remains BGRA; changing this field only exercises scaler creation.
+        src.scaler = None;
+        src.pixel = Pixel::Fp16;
+        let failures = src.stats().scaling_failures;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                300,
+                200,
+                800,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+        settle(&mut src, 400).expect("fallback frame");
+        assert_eq!(
+            src.scaling_error(),
+            Some(&SourceError::Fp16ScalingUnsupported)
+        );
+        assert!(src.stats().scaling_failures > failures);
+        src.pixel = Pixel::Bgra8;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                300,
+                200,
+                750,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+        settle(&mut src, 500).expect("frame after retry");
+        assert!(!src.scaling_unavailable());
+        assert_eq!(src.scaling_error(), None);
+        assert!(src.scaler.is_some());
+
+        // Force an undersized pool to exercise a window growing beyond its capacity. The
+        // triggering frame is truncated and must never be returned as a valid picture.
+        while let Some(old) = src.try_next().unwrap() {
+            let _ = old.Close();
+        }
+        src.session
+            .pool
+            .Recreate(
+                &src.winrt,
+                Pixel::Bgra8.winrt(),
+                3,
+                SizeInt32 {
+                    Width: 401,
+                    Height: 301,
+                },
+            )
+            .unwrap();
+        src.pool_size = (401, 301);
+        src.scaler = None;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                300,
+                200,
+                800,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+        let replacement = first_frame(&mut src, 1200);
+        let s = match replacement {
+            Some(frame) => frame,
+            None => {
+                // Recreate does not itself guarantee another WGC frame for still content.
+                // Trigger a test-window update and check that the first returned frame is whole.
+                println!("pool growth: no frame until test window repainted");
+                repaint();
+                first_frame(&mut src, 800).expect("complete frame after pool growth")
+            }
+        };
+        assert!(src.pool_size.0 >= 800);
+        assert!(black(at(&s, 200, 30)) && red(at(&s, 3, 80)) && red(at(&s, 396, 219)));
+
+        // Smaller: unscaled 200x100, centered at (100, 100).
+        reposition(&mut src, 300, 200, 200, 100);
+        let s = settle(&mut src, 700).expect("frame after shrink");
+        assert!(black(at(&s, 50, 150)) && black(at(&s, 200, 50)));
+        assert!(red(at(&s, 101, 101)) && red(at(&s, 298, 198)) && red(at(&s, 200, 150)));
+
+        // Hiding a tray-style window follows the same pause and restore path.
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        assert!(settle(&mut src, 300).is_none());
+        assert_eq!(src.take_event(), Some(WindowEvent::Minimized));
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        assert!(settle(&mut src, 600).is_some());
+        assert_eq!(src.take_event(), Some(WindowEvent::Restored));
+        // SAFETY: A plain query while the test window is still alive.
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+        // SAFETY: Minimizes the test window without activating anything.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        settle(&mut src, 400);
+        assert_eq!(src.take_event(), Some(WindowEvent::Minimized));
+        assert!(src.is_minimized());
+        assert!(settle(&mut src, 300).is_none());
+        // SAFETY: Restores it without activation.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        assert!(settle(&mut src, 600).is_some());
+        assert_eq!(src.take_event(), Some(WindowEvent::Restored));
+        assert_eq!(src.take_event(), None);
+        // Other applications can change foreground while the test runs, so check our window
+        // rather than comparing with a foreground handle sampled several seconds earlier.
+        // SAFETY: A plain query while the test window is still alive.
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+
+        // SAFETY: Destroys the test window on its own thread.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        pump();
+        let mut closed = None;
+        for _ in 0..20 {
+            if let Err(e) = src.next_frame(Duration::from_millis(50)) {
+                closed = Some(e);
+                break;
+            }
+        }
+        assert_eq!(closed, Some(SourceError::ItemClosed));
+        assert_eq!(
+            reason_for_error(&closed.unwrap()),
+            Some(Reason::TargetClosed)
+        );
+    }
+}

@@ -6,6 +6,8 @@
 use mdcap_model::{
     geom::{Pt, Rect},
     overlay::{LOUPE_SIDE, Rounded},
+    picker::frame_rate_label,
+    recording::{FrameRate, Options, Sound},
 };
 use mdshared_text::bitmap::Bitmap;
 use mdshared_text::image::Image;
@@ -88,6 +90,138 @@ impl Bar {
     }
 }
 
+/// One control of the recording picker's options bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    /// Sound: `false` is off, `true` the system mix.
+    Sound(bool),
+    /// A frame-rate choice.
+    Rate(FrameRate),
+    /// The pointer in the recording, on or off.
+    Pointer,
+    /// The 3-2-1 countdown, on or off.
+    Countdown,
+    /// Start recording.
+    Record,
+}
+
+impl Cell {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sound(false) => "No sound",
+            Self::Sound(true) => "System sound",
+            Self::Rate(rate) => frame_rate_label(rate),
+            Self::Pointer => "Pointer",
+            Self::Countdown => "3-2-1",
+            Self::Record => "Record",
+        }
+    }
+
+    /// The width in logical pixels.
+    fn width(self) -> f32 {
+        match self {
+            Self::Sound(false) => 70.0,
+            Self::Sound(true) => 92.0,
+            Self::Rate(FrameRate::Display) => 64.0,
+            Self::Rate(FrameRate::Fps120) => 44.0,
+            Self::Rate(_) => 36.0,
+            Self::Pointer => 66.0,
+            Self::Countdown => 56.0,
+            Self::Record => 84.0,
+        }
+    }
+
+    fn on(self, options: &Options) -> bool {
+        match self {
+            Self::Sound(system) => (options.sound == Sound::System) == system,
+            Self::Rate(rate) => options.frame_rate == rate,
+            Self::Pointer => options.cursor,
+            Self::Countdown => options.countdown,
+            Self::Record => false,
+        }
+    }
+}
+
+const CELLS: [Cell; 9] = [
+    Cell::Sound(false),
+    Cell::Sound(true),
+    Cell::Rate(FrameRate::Fps30),
+    Cell::Rate(FrameRate::Fps60),
+    Cell::Rate(FrameRate::Fps120),
+    Cell::Rate(FrameRate::Display),
+    Cell::Pointer,
+    Cell::Countdown,
+    Cell::Record,
+];
+/// A gap precedes the cell at each of these indices.
+const GAPS: [usize; 3] = [2, 6, 8];
+const RECORD_RED: mdshared_ui::gfx::Rgb = mdshared_ui::gfx::rgb(0xe5484d);
+
+/// The placement of the recording picker's options bar in device pixels.
+#[derive(Clone, Debug)]
+pub struct RecordBar {
+    rect: Rect,
+    cells: Vec<(Cell, Rect)>,
+}
+
+impl RecordBar {
+    /// Lays the bar below the selection, or above it, or inside its lower edge. `None` when the
+    /// display is too small for the whole bar; the keys still work then.
+    pub fn place(bounds: Rect, selected: Rect, dpi: u32) -> Option<Self> {
+        if selected.is_empty() {
+            return None;
+        }
+        let s = scale(dpi);
+        let (pad, gap) = (6.0, 10.0);
+        let total =
+            CELLS.iter().map(|c| c.width()).sum::<f32>() + GAPS.len() as f32 * gap + 2.0 * pad;
+        let w = (total * s).round() as i32;
+        let h = (40.0 * s).round() as i32;
+        if w > bounds.w || h > bounds.h {
+            return None;
+        }
+        let mut y = selected.bottom().saturating_add(8);
+        if y.saturating_add(h) > bounds.bottom() {
+            y = selected.y.saturating_sub(h).saturating_sub(8);
+            if y < bounds.y {
+                y = selected.bottom().saturating_sub(h + 8);
+            }
+        }
+        let rect = Rect::new(selected.x, y, w, h).clamp_into(bounds);
+        let mut x = pad * s;
+        let mut cells = Vec::new();
+        for (i, cell) in CELLS.into_iter().enumerate() {
+            if GAPS.contains(&i) {
+                x += gap * s;
+            }
+            let cw = cell.width() * s;
+            let left = rect.x + x.round() as i32;
+            let right = rect.x + (x + cw).round() as i32;
+            cells.push((cell, Rect::new(left, rect.y, right - left, h)));
+            x += cw;
+        }
+        Some(Self { rect, cells })
+    }
+
+    /// The control at a device-pixel location.
+    pub fn hit(&self, at: Pt) -> Option<Cell> {
+        self.cells
+            .iter()
+            .find(|(_, r)| r.contains(at))
+            .map(|(c, _)| *c)
+    }
+
+    /// The bar's rectangle.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// The rectangle of one control.
+    pub fn cell_rect(&self, cell: Cell) -> Option<Rect> {
+        self.cells.iter().find(|(c, _)| *c == cell).map(|(_, r)| *r)
+    }
+}
+
 /// Aiming details for one display, in device pixels. Only drawing reads these values.
 pub struct Look<'a> {
     /// Physical display rectangle.
@@ -137,6 +271,44 @@ impl Draw {
             gfx: Gfx::new(),
             palette: if dark { DARK } else { LIGHT },
         }
+    }
+
+    /// Starts a renderer for the recording picker: the aiming furniture is drawn in red.
+    pub fn recording(dark: bool) -> Self {
+        let mut draw = Self::new(dark);
+        draw.palette.accent = RECORD_RED;
+        draw
+    }
+
+    /// Paints the recording picker's options bar.
+    pub fn record_bar(
+        &mut self,
+        bounds: Rect,
+        dpi: u32,
+        bar: &RecordBar,
+        options: &Options,
+        hover: Option<Cell>,
+        pressed: Option<Cell>,
+    ) -> Option<Sprite> {
+        let state = BarState {
+            bar,
+            options,
+            hover,
+            pressed,
+        };
+        let mut images = Vec::new();
+        self.piece(&mut images, bounds, bar.rect, dpi, Art::RecordBar(&state));
+        images.pop()
+    }
+
+    /// Paints the countdown digit centred on a point.
+    pub fn countdown(&mut self, bounds: Rect, dpi: u32, centre: Pt, digit: u32) -> Option<Sprite> {
+        let side = (96.0 * scale(dpi)).round() as i32;
+        let rect =
+            Rect::new(centre.x - side / 2, centre.y - side / 2, side, side).clamp_into(bounds);
+        let mut images = Vec::new();
+        self.piece(&mut images, bounds, rect, dpi, Art::Countdown(digit));
+        images.pop()
     }
 
     /// Paints the crosshair, label, outline, handles, and toolbar pieces that intersect the display.
@@ -418,6 +590,15 @@ enum Art<'a> {
     Notice(&'a str),
     Loupe(Pt, &'a [u32; 121]),
     Thumbnail(&'a Image),
+    RecordBar(&'a BarState<'a>),
+    Countdown(u32),
+}
+
+struct BarState<'a> {
+    bar: &'a RecordBar,
+    options: &'a Options,
+    hover: Option<Cell>,
+    pressed: Option<Cell>,
 }
 
 fn outline_edges(frame: Rect, radius: i32) -> [Rect; 4] {
@@ -584,6 +765,42 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                 pal.text,
             );
         }
+        Art::Countdown(digit) => {
+            p.frame(r, 20.0, pal.popup, pal.accent);
+            p.text_center(Face::Semibold, 56.0, r, &digit.to_string(), pal.text);
+        }
+        Art::RecordBar(state) => {
+            p.frame(r, 8.0, pal.popup, pal.popup_line);
+            let scale = state.bar.rect.h as f32 / r.h;
+            for &(cell, rect) in &state.bar.cells {
+                let slot = BoxRect::new(
+                    r.x + (rect.x - state.bar.rect.x) as f32 / scale,
+                    r.y + 4.0,
+                    rect.w as f32 / scale,
+                    r.h - 8.0,
+                );
+                let hot = state.hover == Some(cell);
+                let down = state.pressed == Some(cell);
+                if cell == Cell::Record {
+                    let fill = if down {
+                        mdshared_ui::gfx::mix(RECORD_RED, [0; 3], 0.3)
+                    } else {
+                        RECORD_RED
+                    };
+                    p.rbox(slot, 5.0, fill);
+                    p.text_center(Face::Semibold, 12.0, slot, cell.label(), [255; 3]);
+                } else {
+                    let on = cell.on(state.options);
+                    if on {
+                        p.rbox(slot, 5.0, pal.on);
+                    } else if hot || down {
+                        p.rbox(slot, 5.0, if down { pal.press } else { pal.hover });
+                    }
+                    let ink = if on { pal.text } else { pal.muted };
+                    p.text_center(Face::Semibold, 12.0, slot, cell.label(), ink);
+                }
+            }
+        }
         Art::Toolbar(hover, press) => {
             p.frame(r, 8.0, pal.popup, pal.popup_line);
             for (i, button) in BUTTONS.into_iter().enumerate() {
@@ -615,6 +832,30 @@ mod tests {
             .as_chunks::<4>()
             .0
             .contains(&[rgb[2], rgb[1], rgb[0], 255])
+    }
+
+    #[test]
+    fn the_record_bar_places_below_hits_each_cell_and_draws_in_red() {
+        let bounds = Rect::new(-1920, 0, 1920, 1080);
+        let sel = Rect::new(-1000, 100, 300, 200);
+        let bar = RecordBar::place(bounds, sel, 96).unwrap();
+        assert!(bar.rect().y >= sel.bottom());
+        for (cell, _) in &bar.cells {
+            let r = bar.cell_rect(*cell).unwrap();
+            assert_eq!(bar.hit(Pt::new(r.x + r.w / 2, r.y + r.h / 2)), Some(*cell));
+        }
+        assert_eq!(bar.hit(Pt::new(0, 0)), None);
+        let mut draw = Draw::recording(true);
+        let options = Options::default();
+        let sprite = draw
+            .record_bar(bounds, 96, &bar, &options, None, None)
+            .unwrap();
+        assert!(contains(&sprite, [0xe5, 0x48, 0x4d]));
+        assert!(draw.countdown(bounds, 96, Pt::new(-800, 200), 3).is_some());
+        // Too small a display leaves the bar out.
+        assert!(
+            RecordBar::place(Rect::new(0, 0, 300, 300), Rect::new(10, 10, 50, 50), 96).is_none()
+        );
     }
 
     #[test]

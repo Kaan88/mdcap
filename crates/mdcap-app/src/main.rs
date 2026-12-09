@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod experiments;
 #[cfg(windows)]
+mod record;
+#[cfg(windows)]
 mod selftest;
 #[cfg(windows)]
 mod shot;
@@ -18,6 +20,8 @@ fn main() {
     {
         #[cfg(windows)]
         Some(mdcap_proto::args::SHOT) => shot::run(args.collect()),
+        #[cfg(windows)]
+        Some(mdcap_proto::args::RECORD) => record::run(args.collect()),
         #[cfg(windows)]
         Some("--selftest") => selftest::run(),
         #[cfg(windows)]
@@ -52,12 +56,17 @@ fn main() {
                 _ => mdcap_proto::exit::BAD_ARGUMENTS,
             }
         }
-        Some(mdcap_proto::args::RECORD | mdcap_proto::args::CODEC) => {
+        #[cfg(not(windows))]
+        Some(mdcap_proto::args::RECORD) => {
+            eprintln!("not built yet");
+            mdcap_proto::exit::BAD_ARGUMENTS
+        }
+        Some(mdcap_proto::args::CODEC) => {
             eprintln!("not built yet");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
         _ => {
-            eprintln!("usage: mdcap-app shot");
+            eprintln!("usage: mdcap-app shot | record");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
     };

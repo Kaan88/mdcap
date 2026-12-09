@@ -26,6 +26,12 @@ Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(
 
 | R4b (1 h) | Build a `Movie` from a fragmented `clip.mp4` (the low-space published form, or a recovered part) by streaming range-read scan, no whole-file buffer, so trim and export work on fragmented clips. R4's scope is unchanged. | `mdcap-mux` (`reader_frag.rs`) | R4 | Same file as an ordinary and as a fragmented clip give equal sample tables; torn tail ignored; 64-bit offsets. | O |
 
+R3b publication recovery:
+
+- If `Finished` is journaled and `clip.mp4` exists, delete any remaining part before retiring the marker.
+- If `clip.mp4` and the part both exist with no `Finished` entry, validate that the clip covers the part's samples, journal `Finished`, then delete the part. A progressive publication or a non-Windows hard-link publication can leave this state.
+- If `clip.mp4` exists with no part and no `Finished` entry, validate the clip and journal `Finished` before retiring the marker. The fragmented rename can leave this state if finishing is interrupted.
+
 ### Protocol additions
 
 | # | Goal | Touches | Deps | Test | Risk |
