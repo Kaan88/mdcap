@@ -28,9 +28,9 @@ pub enum BreakReason {
     /// The position went backwards or reset.
     DeviceReset,
     /// The position is not where the previous packet ended. When `phase_consistent` the QPC
-    /// stamps still agree with the old segment (the clock did not move), so this is just a
-    /// hole of dropped device frames: R11/R15 should treat it as a silent hole of
-    /// `device_frame - expected` frames and keep the drift fit across it, not reset the fit.
+    /// stamps support a hole on the same clock, or the packet is stampless and the forward
+    /// gap spans at most three packet lengths. R11/R15 can fill the hole with silence and
+    /// keep the drift fit.
     PositionGap { phase_consistent: bool },
     /// After a delivery break or flag (or a very long pause) the QPC-to-device offset
     /// stepped by more than 4 ms from the segment's recent median: the clock moved or the machine slept.
@@ -76,6 +76,8 @@ pub struct Segmenter {
 
 /// A stamp further than this from the origin (about 100 hours) cannot be real.
 const MAX_SPAN: u64 = 100 * 3600 * 10_000_000;
+/// Mirror the drift controller's bound for a forward gap without stamp evidence.
+const MAX_STAMPLESS_HOLE_PACKETS: u64 = 3;
 
 impl Segmenter {
     /// `origin` is the QPC reading (100 ns) taken just before the device started.
@@ -131,7 +133,11 @@ impl Segmenter {
             Some(_) if bad => Some(BreakReason::BadStamp),
             Some(_) if p.device_frame < self.start => Some(BreakReason::DeviceReset),
             Some(exp) if p.device_frame != exp => Some(BreakReason::PositionGap {
-                phase_consistent: consistent,
+                phase_consistent: consistent
+                    || phase.is_none()
+                        && p.device_frame.checked_sub(exp).is_some_and(|gap| {
+                            gap <= MAX_STAMPLESS_HOLE_PACKETS * u64::from(p.frames)
+                        }),
             }),
             Some(_) => match (phase, median) {
                 (Some(now), Some(before)) => {
@@ -299,6 +305,20 @@ mod tests {
         p.qpc = None;
         assert_eq!(s.classify(&mut p, false), None);
         assert_eq!(s.classify(&mut pkt(960, 200_000), false), None);
+    }
+
+    #[test]
+    fn only_short_stampless_forward_gaps_can_keep_the_fit() {
+        for (gap, phase_consistent) in [(3 * 480, true), (3 * 480 + 1, false)] {
+            let mut s = Segmenter::new(0, R);
+            s.classify(&mut pkt(0, 0), false);
+            let mut p = pkt(480 + gap, 0);
+            p.qpc = None;
+            assert_eq!(
+                s.classify(&mut p, false),
+                Some(BreakReason::PositionGap { phase_consistent })
+            );
+        }
     }
 
     #[test]
