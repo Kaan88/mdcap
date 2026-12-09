@@ -1203,6 +1203,7 @@ version = "0.0.0"
 dependencies = [
  "mdcap-model",
  "mdcap-proto",
+ "mdcap-recorder-ipc",
  "windows",
 ]
 
@@ -1235,6 +1236,7 @@ dependencies = [
  "mdcap-clip",
  "mdcap-model",
  "mdcap-proto",
+ "mdcap-recorder-ipc",
  "windows",
 ]
 
@@ -1290,6 +1292,14 @@ name = "mdcap-proto"
 version = "0.0.0"
 dependencies = [
  "mdcap-model",
+]
+
+[[package]]
+name = "mdcap-recorder-ipc"
+version = "0.0.0"
+dependencies = [
+ "mdcap-proto",
+ "windows",
 ]
 
 [[package]]

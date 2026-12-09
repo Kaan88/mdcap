@@ -1047,6 +1047,8 @@ for it:
 
 - No timers and no polling of any kind. The loop waits (`ControlFlow::Wait`), as the toolkit
   requires of every application.
+  **Owner-approved exception (2026-12-10):** the resident uses a one-second timer to update the
+  recording tooltip only while a recording is active; no such timer runs while idle.
 - Hotkeys are `RegisterHotKey` registrations: the system wakes mdcap only when one is pressed.
   **A low-level keyboard hook is ruled out for the resident program**, because a hook runs our
   code on every key the user types in any program. This settles part of open question 1: the

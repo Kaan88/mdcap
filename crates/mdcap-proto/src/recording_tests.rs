@@ -88,6 +88,7 @@ fn every_recorder_command_round_trips() {
         Command::Unsupported,
         Command::Malformed,
         Command::Snapshot,
+        Command::Watch,
         Command::Arm {
             attempt: SELECTION.attempt,
             monitor: u64::MAX,

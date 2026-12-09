@@ -136,8 +136,30 @@ Marked **(owner)** where the owner decided in the review of round 1.
 - **A child that reports `failed` and exits with `exit::FAILED`** did its job and is replaced
   without counting.
 - **Record rows** (`Win+Shift+R` in the defaults) are registered, so the key is held, but a press
-  is logged as "recording is not built yet" and not sent.
+  starts nothing while the recording pipeline is disabled; during a live recording it requests a stop.
 - **Tray click and menu captures** read the counter right after the click or menu returns;
   "Capture region" uses the first `select` row's after-choice, the others `as-setting`.
 - **Explorer restart** (only on the user's Yes): the shell process is ended; Windows normally
   restarts it, and if no shell window is back in 3 s `explorer.exe` is started.
+
+## Recording tray (R19a)
+
+The resident connects as a passive watcher on a worker thread. A user- and session-scoped
+named event signals recorder startup; with no recorder the worker sleeps indefinitely after one
+startup connection attempt. While connected it waits on overlapped pipe reads and a command
+event, with no periodic snapshots. After a start signal or an unexpected disconnect, bounded
+retries run for about two seconds before the worker returns to its indefinite wait; an idle or
+terminal recorder closing is a normal exit. An unacknowledged stop is retried before a failure
+notice, and a status showing the take already stopping suppresses that notice. The pipe
+client checks the server SID, and the named event owner is verified. A snapshot restores
+the red icon after a tray restart; the one-second recording timer updates its elapsed tooltip.
+The record key stops a running take or cancels an armed attempt. Start remains gated by
+`RECORD_START_ENABLED`. A passive watcher does not keep a terminal or idle recorder alive.
+Older recorders that reject `watch` are disconnected while idle or terminal and need a startup
+event to be discovered again. If the event cannot be opened, startup attachment still works,
+but later discovery requires restarting the tray. Disk and window auto-stop notices are shown once, and only failed
+recordings display diagnostic error notices; full diagnostic details go to the log.
+
+The watcher and its race paths are tested using isolated fake named pipes, without starting a
+tray on the desktop. The actual shell icon, tooltip, balloon presentation and registered hotkey
+were not visually or interactively exercised in this worktree.

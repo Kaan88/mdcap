@@ -81,6 +81,19 @@ pub fn camera(size: u32, warning: bool) -> Vec<u8> {
     out
 }
 
+/// The recording camera: the same shape with a red body.
+pub fn recording(size: u32) -> Vec<u8> {
+    let mut pixels = camera(size, false);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        if pixel[0] > 150 && pixel[1] > 150 && pixel[2] > 150 {
+            pixel[0] = 0x32;
+            pixel[1] = 0x32;
+            pixel[2] = 0xe5;
+        }
+    }
+    pixels
+}
+
 /// The colour at a point of the unit square, or `None` where the icon is transparent.
 fn sample(u: f32, v: f32, warning: bool) -> Option<[u8; 3]> {
     if warning {
@@ -186,6 +199,21 @@ mod tests {
         }
         assert!(camera(0, false).is_empty());
         assert_eq!(camera(1000, true).len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn recording_camera_has_a_red_body_at_tray_sizes() {
+        for size in [16, 20, 24, 32] {
+            let pixels = recording(size);
+            let red = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[2] > 180 && p[0] < 90 && p[1] < 90 && p[3] > 0)
+                .count();
+            assert!(red > 0, "size {size}");
+            assert_eq!(pixels[3], 0);
+        }
     }
 
     #[test]
