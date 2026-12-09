@@ -123,7 +123,7 @@ pub struct SourceOptions {
 /// A source failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceError {
-    /// The display's size or mode changed under the capture (or disagrees with the bounds).
+    /// The display geometry changed, or window content exceeded the capture surface.
     GeometryChanged,
     /// The captured item (the display) was closed by the system.
     ItemClosed,
@@ -142,7 +142,9 @@ pub enum SourceError {
 impl fmt::Display for SourceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::GeometryChanged => f.write_str("The display geometry changed"),
+            Self::GeometryChanged => {
+                f.write_str("The capture geometry changed or exceeds the surface")
+            }
             Self::ItemClosed => f.write_str("The captured display was closed"),
             Self::DeviceLost => f.write_str("The graphics device was lost"),
             Self::BorderDeclined => f.write_str("The user declined borderless capture"),

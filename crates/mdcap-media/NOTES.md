@@ -24,3 +24,9 @@ FP16 smoke: a 3440x1440 R16G16B16A16_FLOAT frame arrives.
 Not covered: a second display, HDR FP16 content (R7), drops under load (S6 covers loss).
 
 Window capture reports minimized once when the target is minimized, hidden, or cloaked; it emits restored when all three conditions clear. The recorder must explicitly resume after restoration. Scaling failures use a cropped fallback for that frame, increment `SourceStats::scaling_failures`, and are retried on later frames; `scaling_error` exposes the latest reason.
+
+The window frame pool uses three textures at the D3D11 maximum dimension (16384 x 16384),
+and scaling uses another maximum-sized BGRA texture. This can consume several GiB of graphics
+memory; device allocation or video-processor limits may prevent capture or scaling. Content
+larger than the delivered surface is reported as `GeometryChanged`, rather than silently cropped.
+The video processor is reused across resizes, using a source rectangle for the current content.

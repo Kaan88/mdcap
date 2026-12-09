@@ -12,6 +12,9 @@
 //!   scaled down when it is larger in either direction, never scaled up, centered, with black
 //!   bars. Scaling is done by the D3D11 video processor; if the processor refuses (for example
 //!   for half-float pictures) the content is copied unscaled, centered and cropped.
+//!   The frame pool uses the D3D11 maximum texture dimensions to avoid losing a still frame
+//!   when the window grows. This can require substantial graphics memory; content larger than
+//!   the resulting surface returns [`SourceError::GeometryChanged`].
 //! - **Minimized and closed.** A minimized, hidden, or cloaked window delivers no pictures; the source reports
 //!   [`WindowEvent::Minimized`] once (and [`WindowEvent::Restored`] when it comes back) for the
 //!   recorder to map to `Reason::TargetMinimized` (auto-pause). A closed window ends
@@ -41,20 +44,19 @@ use windows::{
     Foundation::TypedEventHandler,
     Graphics::{
         Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem},
-        DirectX::Direct3D11::IDirect3DDevice,
         SizeInt32,
     },
     Win32::{
         Foundation::{HWND, RECT},
         Graphics::{
             Direct3D11::{
-                D3D11_TEXTURE2D_DESC, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
-                D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-                D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext,
-                ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-                ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+                D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_TEXTURE2D_DESC,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+                D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+                ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoContext,
+                ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
                 ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
             },
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
@@ -219,9 +221,16 @@ fn unavailable(iconic: bool, visible: bool, cloaked: bool) -> bool {
     iconic || !visible || cloaked
 }
 
-/// The video processor for one content size into the canvas.
+fn check_scaling_pixel(pixel: Pixel) -> Result<(), SourceError> {
+    if matches!(pixel, Pixel::Fp16) {
+        Err(SourceError::Fp16ScalingUnsupported)
+    } else {
+        Ok(())
+    }
+}
+
+/// The video processor for any content rectangle in the capture pool.
 struct Scaler {
-    content: (u32, u32),
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     input: ID3D11Texture2D,
@@ -236,7 +245,6 @@ pub struct WindowSource {
     session: Session,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    winrt: IDirect3DDevice,
     arrived: mpsc::Receiver<()>,
     closed: Arc<AtomicBool>,
     hwnd: HWND,
@@ -244,7 +252,6 @@ pub struct WindowSource {
     pixel: Pixel,
     canvas: (u32, u32),
     visible: (u32, u32),
-    pool_size: (u32, u32),
     ring: Vec<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     next: usize,
     scaler: Option<Scaler>,
@@ -299,7 +306,10 @@ impl WindowSource {
                 &winrt,
                 options.pixel.winrt(),
                 3,
-                size,
+                SizeInt32 {
+                    Width: D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32,
+                    Height: D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32,
+                },
             )
             .map_err(stage("Frame pool"))?;
             let session = match pool.CreateCaptureSession(&item) {
@@ -371,7 +381,6 @@ impl WindowSource {
                 session: guard,
                 device,
                 context,
-                winrt,
                 arrived,
                 closed,
                 hwnd: options.hwnd,
@@ -379,7 +388,6 @@ impl WindowSource {
                 pixel: options.pixel,
                 canvas,
                 visible,
-                pool_size: visible,
                 ring,
                 next: 0,
                 scaler: None,
@@ -445,14 +453,11 @@ impl WindowSource {
         }
     }
 
-    /// Builds (or reuses) the video processor for `content` into the canvas; `None` when the
+    /// Builds (or reuses) the video processor into the canvas; `None` when the
     /// processor refuses, for which this frame uses the unscaled fallback.
-    fn scaler(&mut self, content: (u32, u32)) -> Option<&Scaler> {
-        if self.scaler.as_ref().is_some_and(|s| s.content != content) {
-            self.scaler = None;
-        }
+    fn scaler(&mut self) -> Option<&Scaler> {
         if self.scaler.is_none() {
-            match self.build_scaler(content) {
+            match self.build_scaler() {
                 Ok(s) => {
                     self.scaler = Some(s);
                     self.scaler_failed = false;
@@ -469,10 +474,8 @@ impl WindowSource {
         self.scaler.as_ref()
     }
 
-    fn build_scaler(&self, content: (u32, u32)) -> Result<Scaler, SourceError> {
-        if matches!(self.pixel, Pixel::Fp16) {
-            return Err(SourceError::Fp16ScalingUnsupported);
-        }
+    fn build_scaler(&self) -> Result<Scaler, SourceError> {
+        check_scaling_pixel(self.pixel)?;
         let rate = DXGI_RATIONAL {
             Numerator: 60,
             Denominator: 1,
@@ -480,8 +483,8 @@ impl WindowSource {
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
-            InputWidth: content.0,
-            InputHeight: content.1,
+            InputWidth: D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+            InputHeight: D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
             OutputFrameRate: rate,
             OutputWidth: self.canvas.0,
             OutputHeight: self.canvas.1,
@@ -496,7 +499,12 @@ impl WindowSource {
             let processor = vd
                 .CreateVideoProcessor(&enumerator, 0)
                 .map_err(stage("Video processor"))?;
-            let input = crop_texture(&self.device, content.0, content.1, self.pixel)?;
+            let input = crop_texture(
+                &self.device,
+                D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+                D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+                self.pixel,
+            )?;
             let mut iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
                 ..Default::default()
@@ -525,7 +533,6 @@ impl WindowSource {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Scaler {
-                content,
                 enumerator,
                 processor,
                 input,
@@ -553,33 +560,16 @@ impl WindowSource {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: Reads the description of a live texture.
         unsafe { whole.GetDesc(&mut desc) };
-        // The surface has the pool's size; the content may be smaller (or, briefly after a
-        // grow, larger) until the pool is recreated.
-        let used = (
-            (content.Width.max(1) as u32).min(desc.Width),
-            (content.Height.max(1) as u32).min(desc.Height),
-        );
+        // The pool has the largest D3D11 texture size, so a grow does not clip this frame.
+        let used = (content.Width.max(1) as u32, content.Height.max(1) as u32);
+        if used.0 > desc.Width || used.1 > desc.Height {
+            let _ = frame.Close();
+            return Err(SourceError::GeometryChanged);
+        }
         let slot = self.next % self.ring.len();
         self.next += 1;
         self.draw(&whole, used, slot);
         let _ = frame.Close();
-        // Follow a resize: later pictures arrive in a pool of the new size.
-        let want = (content.Width.max(1) as u32, content.Height.max(1) as u32);
-        if want != self.pool_size {
-            self.session
-                .pool
-                .Recreate(
-                    &self.winrt,
-                    self.pixel.winrt(),
-                    3,
-                    SizeInt32 {
-                        Width: want.0 as i32,
-                        Height: want.1 as i32,
-                    },
-                )
-                .map_err(stage("Recreate frame pool"))?;
-            self.pool_size = want;
-        }
         self.stats.frames += 1;
         let (texture, _) = &self.ring[slot];
         let mut out = D3D11_TEXTURE2D_DESC::default();
@@ -601,18 +591,20 @@ impl WindowSource {
     /// Puts `used` pixels of `whole` into ring slot `slot` and submits the work.
     fn draw(&mut self, whole: &ID3D11Texture2D, used: (u32, u32), slot: usize) {
         let canvas = self.canvas;
-        let scaled = plan_fit(canvas, used);
+        // Fit within the visible region; encoder padding is filled from its last row/column.
+        let scaled = plan_fit(self.visible, used);
         let fit = if scaled.unscaled() {
             scaled
         } else {
-            plan_fit_unscaled(canvas, used)
+            plan_fit_unscaled(self.visible, used)
         };
         let context = self.context.clone();
         let (out, rtv) = self.ring[slot].clone();
         // SAFETY: All textures belong to this device and every box lies inside its texture.
         unsafe {
+            let mut scaled_ok = false;
             if !scaled.unscaled()
-                && let Some(s) = self.scaler(used)
+                && let Some(s) = self.scaler()
             {
                 let input = s.input.clone();
                 let src = one_pixel_box(0, 0, used.0, used.1);
@@ -621,33 +613,43 @@ impl WindowSource {
                 if result.is_ok() {
                     self.scaler_failed = false;
                     self.scaling_error = None;
-                    context.Flush();
-                    return;
+                    scaled_ok = true;
+                } else {
+                    self.scaling_error = result.err();
+                    self.scaler = None;
+                    self.scaler_failed = true;
+                    self.stats.scaling_failures += 1;
                 }
-                self.scaling_error = result.err();
-                self.scaler = None;
-                self.scaler_failed = true;
-                self.stats.scaling_failures += 1;
             }
-            if !fit.covers(canvas) {
-                context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            if !scaled_ok {
+                if !fit.covers(canvas) {
+                    context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                }
+                let src = one_pixel_box(
+                    fit.src.x as u32,
+                    fit.src.y as u32,
+                    fit.src.w as u32,
+                    fit.src.h as u32,
+                );
+                context.CopySubresourceRegion(
+                    &out,
+                    0,
+                    fit.dst.x as u32,
+                    fit.dst.y as u32,
+                    0,
+                    whole,
+                    0,
+                    Some(&src),
+                );
             }
-            let src = one_pixel_box(
-                fit.src.x as u32,
-                fit.src.y as u32,
-                fit.src.w as u32,
-                fit.src.h as u32,
-            );
-            context.CopySubresourceRegion(
-                &out,
-                0,
-                fit.dst.x as u32,
-                fit.dst.y as u32,
-                0,
-                whole,
-                0,
-                Some(&src),
-            );
+            if self.visible.0 < canvas.0 {
+                let col = one_pixel_box(self.visible.0 - 1, 0, 1, self.visible.1);
+                context.CopySubresourceRegion(&out, 0, self.visible.0, 0, 0, &out, 0, Some(&col));
+            }
+            if self.visible.1 < canvas.1 {
+                let row = one_pixel_box(0, self.visible.1 - 1, canvas.0, 1);
+                context.CopySubresourceRegion(&out, 0, 0, self.visible.1, 0, &out, 0, Some(&row));
+            }
             // Submit the copy before the capture buffer goes back to the pool.
             context.Flush();
         }
@@ -784,6 +786,15 @@ impl CaptureSource for WindowSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fp16_scaling_is_refused_with_a_typed_error() {
+        assert_eq!(check_scaling_pixel(Pixel::Bgra8), Ok(()));
+        assert_eq!(
+            check_scaling_pixel(Pixel::Fp16),
+            Err(SourceError::Fp16ScalingUnsupported)
+        );
+    }
 
     #[test]
     fn fit_keeps_aspect_scales_down_only_and_centers() {
@@ -938,8 +949,8 @@ mod tests {
                 WS_POPUP,
                 100,
                 100,
-                400,
-                300,
+                401,
+                301,
                 None,
                 None,
                 Some(inst.into()),
@@ -949,8 +960,8 @@ mod tests {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             hwnd
         };
-        // SAFETY: Plain queries.
-        let foreground = unsafe { GetForegroundWindow() };
+        // SAFETY: The test window was shown without activation.
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
         pump();
         let mut pid = 0;
         // SAFETY: A plain query.
@@ -968,12 +979,15 @@ mod tests {
             Some(SourceError::ItemClosed)
         );
         let mut src = WindowSource::open(options(pid)).unwrap();
-        assert_eq!(src.size(), (400, 300));
+        assert_eq!(src.size(), (402, 302));
+        assert_eq!(src.visible_size(), (401, 301));
         let s = settle(&mut src, 500).expect("a first frame");
         assert!(red(at(&s, 200, 150)) && red(at(&s, 2, 2)) && red(at(&s, 397, 297)));
+        assert_eq!(at(&s, 401, 150), at(&s, 400, 150));
+        assert_eq!(at(&s, 200, 301), at(&s, 200, 300));
+        assert_eq!(at(&s, 401, 301), at(&s, 400, 300));
 
-        // A move alone sends no new picture, and neither does the pool's recreation after a
-        // resize, so the still test window is repainted (as a live application would).
+        // A move alone sends no new picture, so repaint for the move and shrink checks.
         let repaint = || {
             use windows::Win32::Graphics::Gdi::{RDW_ERASE, RDW_INVALIDATE, RedrawWindow};
             // SAFETY: Invalidates the test window.
@@ -990,16 +1004,117 @@ mod tests {
         let s = settle(&mut src, 400).expect("frame after move");
         assert!(red(at(&s, 200, 150)) && red(at(&s, 2, 2)));
 
-        // Wider: scaled to 400x150 with bars of 75 above and below.
-        reposition(&mut src, 300, 200, 800, 300);
+        // Grow without a second repaint: the first frame must contain the whole new surface.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                300,
+                200,
+                800,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
         let s = settle(&mut src, 700).expect("frame after widen");
-        assert_eq!((s.0, s.1), (400, 300));
+        assert_eq!((s.0, s.1), (402, 302));
         println!("scaling unavailable: {}", src.scaling_unavailable());
         assert!(black(at(&s, 200, 30)) && black(at(&s, 200, 270)));
         assert!(red(at(&s, 200, 150)));
         if !src.scaling_unavailable() {
             assert!(red(at(&s, 3, 80)) && red(at(&s, 396, 219)));
         }
+        let processor = src
+            .scaler
+            .as_ref()
+            .expect("video processor")
+            .processor
+            .as_raw();
+        let video: ID3D11VideoContext = src.context().cast().unwrap();
+        let scaler = src.scaler.as_ref().unwrap();
+        // SAFETY: The processor and video context belong to the same device.
+        unsafe {
+            assert!(
+                !video
+                    .VideoProcessorGetStreamAutoProcessingMode(&scaler.processor, 0)
+                    .as_bool()
+            );
+            assert_eq!(
+                video
+                    .VideoProcessorGetStreamColorSpace(&scaler.processor, 0)
+                    ._bitfield,
+                1 << 2
+            );
+            assert_eq!(
+                video
+                    .VideoProcessorGetOutputColorSpace(&scaler.processor)
+                    ._bitfield,
+                1 << 2
+            );
+        }
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                300,
+                200,
+                700,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+        settle(&mut src, 500).expect("frame after another resize");
+        assert_eq!(
+            processor,
+            src.scaler
+                .as_ref()
+                .expect("reused processor")
+                .processor
+                .as_raw()
+        );
+
+        // Inject a typed format refusal, then retry with the real format. The capture texture
+        // itself remains BGRA; changing this field only exercises scaler creation.
+        src.scaler = None;
+        src.pixel = Pixel::Fp16;
+        let failures = src.stats().scaling_failures;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                300,
+                200,
+                800,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+        settle(&mut src, 400).expect("fallback frame");
+        assert_eq!(
+            src.scaling_error(),
+            Some(&SourceError::Fp16ScalingUnsupported)
+        );
+        assert!(src.stats().scaling_failures > failures);
+        src.pixel = Pixel::Bgra8;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                300,
+                200,
+                750,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+        settle(&mut src, 500).expect("frame after retry");
+        assert!(!src.scaling_unavailable());
+        assert_eq!(src.scaling_error(), None);
+        assert!(src.scaler.is_some());
 
         // Smaller: unscaled 200x100, centered at (100, 100).
         reposition(&mut src, 300, 200, 200, 100);
@@ -1014,6 +1129,8 @@ mod tests {
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         assert!(settle(&mut src, 600).is_some());
         assert_eq!(src.take_event(), Some(WindowEvent::Restored));
+        // SAFETY: A plain query while the test window is still alive.
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
         // SAFETY: Minimizes the test window without activating anything.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
         settle(&mut src, 400);
@@ -1025,6 +1142,10 @@ mod tests {
         assert!(settle(&mut src, 600).is_some());
         assert_eq!(src.take_event(), Some(WindowEvent::Restored));
         assert_eq!(src.take_event(), None);
+        // Other applications can change foreground while the test runs, so check our window
+        // rather than comparing with a foreground handle sampled several seconds earlier.
+        // SAFETY: A plain query while the test window is still alive.
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
 
         // SAFETY: Destroys the test window on its own thread.
         unsafe { DestroyWindow(hwnd) }.unwrap();
@@ -1041,7 +1162,5 @@ mod tests {
             reason_for_error(&closed.unwrap()),
             Some(Reason::TargetClosed)
         );
-        // SAFETY: A plain query.
-        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     }
 }
