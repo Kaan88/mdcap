@@ -612,10 +612,10 @@ fn serve_with<W: Effects>(
             event.set()?;
             Ok(event)
         }) {
-        Ok(event) => event,
+        Ok(event) => Some(event),
         Err(error) => {
             eprintln!("record: cannot signal startup: {error}");
-            return exit::FAILED;
+            None
         }
     };
     let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);

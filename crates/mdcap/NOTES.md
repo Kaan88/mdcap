@@ -147,12 +147,15 @@ Marked **(owner)** where the owner decided in the review of round 1.
 The resident connects as a passive watcher on a worker thread. A user- and session-scoped
 named event signals recorder startup; with no recorder the worker sleeps indefinitely after one
 startup connection attempt. While connected it waits on overlapped pipe reads and a command
-event, with no periodic snapshots. The pipe client checks the server SID. A snapshot restores
+event, with no periodic snapshots. After a start signal or an unexpected disconnect, bounded
+retries run for about two seconds before the worker returns to its indefinite wait. The pipe
+client checks the server SID, and the named event owner is verified. A snapshot restores
 the red icon after a tray restart; the one-second recording timer updates its elapsed tooltip.
 The record key stops a running take or cancels an armed attempt. Start remains gated by
 `RECORD_START_ENABLED`. A passive watcher does not keep a terminal or idle recorder alive.
-Older recorders that reject `watch` are disconnected while idle and need a startup event to
-be discovered again. Disk and window auto-stop notices are shown once, and only failed
+Older recorders that reject `watch` are disconnected while idle or terminal and need a startup
+event to be discovered again. If the event cannot be opened, startup attachment still works,
+but later discovery requires restarting the tray. Disk and window auto-stop notices are shown once, and only failed
 recordings display diagnostic error notices; full diagnostic details go to the log.
 
 The watcher and its race paths are tested using isolated fake named pipes, without starting a

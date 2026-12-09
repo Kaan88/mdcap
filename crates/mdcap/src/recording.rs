@@ -89,15 +89,20 @@ impl RecordingView {
                 Some(notice)
             }
         });
+        let was_active = self.active();
         self.status = Some(status);
         if !self.active() {
             self.tip = None;
+            self.last_draw_ms = None;
+        } else if !was_active {
+            self.refresh_tip(now_ms);
         }
         notice
     }
     pub fn disconnect(&mut self) {
         self.status = None;
         self.tip = None;
+        self.last_draw_ms = None;
     }
     pub fn active(&self) -> bool {
         self.status.as_ref().is_some_and(|s| {
@@ -118,7 +123,7 @@ impl RecordingView {
         if let Some(s) = &self.status
             && !matches!(
                 s.phase,
-                Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
+                Phase::Idle | Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
             )
         {
             if matches!(
@@ -200,7 +205,8 @@ mod tests {
         let mut idle = status(Phase::Idle);
         idle.sequence = 1;
         view.update(idle, 0);
-        assert_eq!(view.key_action(false, true), KeyAction::Ignore);
+        assert_eq!(view.key_action(false, true), KeyAction::Start);
+        assert_eq!(view.key_action(false, false), KeyAction::Unavailable);
         let mut finish = status(Phase::Finalizing);
         finish.sequence = 2;
         view.update(finish, 0);
@@ -245,11 +251,28 @@ mod tests {
         let mut view = RecordingView::default();
         let mut s = status(Phase::Running);
         view.update(s.clone(), 0);
-        assert!(view.refresh_tip(0));
+        assert!(view.tip().is_some());
         s.phase = Phase::Finished;
         s.sequence += 1;
         view.update(s, 20);
         assert_eq!(view.tip(), None);
+    }
+
+    #[test]
+    fn newly_active_recording_can_show_elapsed_immediately() {
+        let mut view = RecordingView::default();
+        let mut s = status(Phase::Running);
+        view.update(s.clone(), 100);
+        assert_eq!(view.tip(), Some("mdcap: recording 00:00:00"));
+        s.phase = Phase::Finished;
+        s.sequence += 1;
+        view.update(s.clone(), 200);
+        s.phase = Phase::Running;
+        s.session = SessionToken(2);
+        s.sequence = 0;
+        s.elapsed_100ns = 20_000_000;
+        view.update(s, 250);
+        assert_eq!(view.tip(), Some("mdcap: recording 00:00:02"));
     }
 
     #[test]
@@ -258,7 +281,7 @@ mod tests {
         let mut s = status(Phase::Running);
         s.elapsed_100ns = 9_000_000;
         view.update(s, 0);
-        assert!(view.refresh_tip(0));
+        assert_eq!(view.tip(), Some("mdcap: recording 00:00:00"));
         assert!(!view.refresh_tip(999));
         assert!(view.refresh_tip(1100));
         assert_eq!(view.tip(), Some("mdcap: recording 00:00:02"));

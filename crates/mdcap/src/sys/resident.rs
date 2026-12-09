@@ -1,10 +1,17 @@
 //! The resident program: a hidden window, the tray icon, the hotkeys, the notifications, the
 //! standby child, and the one loop that waits for all of them.
 //!
-//! **The window thread sleeps while idle.** It waits in `MsgWaitForMultipleObjectsEx` on
-//! the message queue and child handles, with no timer or polling while idle. The recorder
-//! watcher also sleeps on kernel events; pipe I/O and the recording journal never run here.
-//! A one-second timer is present only while recording, to update the elapsed tooltip.
+//! **One thread, asleep while idle.** The loop waits in `MsgWaitForMultipleObjectsEx` on the
+//! message queue plus, while a child exists, the event of the outstanding read on its output and
+//! its process handle (see [`super::child`]). The wait has no time limit unless the standby
+//! machine has a deadline, which it has only while a child is starting (its five-second ready
+//! limit) or during a back-off wait. With a ready standby child, nothing wakes the thread until a
+//! key, a tray click, a notification or a line from the child arrives. There is no timer, no
+//! polling, no file watching and no other thread. (A timer exists for one moment only when a test
+//! asks the menu to close itself, `MDCAP_MENU_CLOSE_MS`; it is killed with the menu.)
+//!
+//! The watcher thread blocks without timeouts while idle and while awaiting recorder data.
+//! The owner approved a one-second tooltip timer only while a recording is active (2026-12-10).
 //!
 //! **The window** is a zero-sized `WS_OVERLAPPED` top-level window that is never shown: a
 //! message-only window would miss the broadcasts (`TaskbarCreated`, `WM_POWERBROADCAST`), as S1
@@ -695,6 +702,10 @@ impl App {
                 super::recording::Event::Error(error) => {
                     self.log.line(&format!("recording: {error}"))
                 }
+                super::recording::Event::StopFailed(error) => {
+                    self.log.line(&format!("recording stop failed: {error}"));
+                    self.recording_notice("Could not stop the recording.");
+                }
             }
             let active = self.recording.active();
             if active != was_active {
@@ -761,30 +772,24 @@ impl App {
             shot.mode,
             mdcap_model::keytable::Mode::Record | mdcap_model::keytable::Mode::RecordLastRegion
         ) {
-            if source == "hotkey" {
-                let connecting = self.watcher.as_ref().is_some_and(|w| w.connecting());
-                match self
-                    .recording
-                    .key_action(connecting, crate::recording::RECORD_START_ENABLED)
-                {
-                    crate::recording::KeyAction::Stop(session, selection) => {
-                        if let Some(watcher) = &self.watcher {
-                            watcher.stop(super::recording::Stop { session, selection });
-                        }
-                        return;
+            let connecting = self.watcher.as_ref().is_some_and(|w| w.connecting());
+            match self
+                .recording
+                .key_action(connecting, crate::recording::RECORD_START_ENABLED)
+            {
+                crate::recording::KeyAction::Stop(session, selection) => {
+                    if let Some(watcher) = &self.watcher {
+                        watcher.stop(super::recording::Stop { session, selection });
                     }
-                    crate::recording::KeyAction::Ignore => return,
-                    crate::recording::KeyAction::Unavailable => {
-                        self.log
-                            .line(&format!("{source}: recording is not built yet; ignored"));
-                        return;
-                    }
-                    crate::recording::KeyAction::Start => {}
+                    return;
                 }
-            } else if !crate::recording::RECORD_START_ENABLED {
-                self.log
-                    .line(&format!("{source}: recording is not built yet; ignored"));
-                return;
+                crate::recording::KeyAction::Ignore => return,
+                crate::recording::KeyAction::Unavailable => {
+                    self.log
+                        .line(&format!("{source}: recording is not built yet; ignored"));
+                    return;
+                }
+                crate::recording::KeyAction::Start => {}
             }
         }
         let mode = shot.mode.to_text();

@@ -26,11 +26,12 @@ use windows::Win32::Foundation::{
     LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
@@ -162,6 +163,38 @@ pub fn recorder_signal_name(instance: Option<&str>) -> io::Result<String> {
     ))
 }
 
+/// Verify the owner of an existing named event before trusting it.
+fn verify_event_owner(handle: HANDLE, expected_user: &str) -> io::Result<()> {
+    let mut owner = PSID::default();
+    let mut raw = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: open event handle and valid out-parameters; returned descriptor owns the SID.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut raw),
+        )
+    };
+    status.ok().map_err(os_error)?;
+    let _descriptor = Descriptor(raw);
+    let mut text = PWSTR::null();
+    // SAFETY: the SID belongs to the live descriptor.
+    unsafe { ConvertSidToStringSidW(owner, &mut text) }.map_err(os_error)?;
+    // SAFETY: a NUL-terminated LocalAlloc string, freed after copying.
+    let actual =
+        unsafe { text.to_string() }.map_err(|_| io::Error::from(io::ErrorKind::InvalidData));
+    unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    if actual? != expected_user {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 /// Auto-reset event shared across threads or processes.
 #[derive(Clone)]
 pub struct Signal(Arc<Handle>);
@@ -177,7 +210,9 @@ impl Signal {
     /// Create/open a user-only named event using the same DACL and label as the control pipe.
     pub fn named(name: &str) -> io::Result<Self> {
         let user = current_user_sid()?;
-        let sddl = wide(&format!("D:P(A;;GA;;;{user})(A;;GA;;;SY)S:(ML;;NW;;;ME)"));
+        let sddl = wide(&format!(
+            "O:{user}D:P(A;;GA;;;{user})(A;;GA;;;SY)S:(ML;;NW;;;ME)"
+        ));
         let mut raw = PSECURITY_DESCRIPTOR::default();
         // SAFETY: valid SDDL, descriptor released by wrapper.
         unsafe {
@@ -199,7 +234,13 @@ impl Signal {
         // SAFETY: attributes and name remain live during creation.
         let event = unsafe { CreateEventW(Some(&attrs), false, false, PCWSTR(name.as_ptr())) }
             .map_err(os_error)?;
-        Ok(Self(Arc::new(Handle(event))))
+        // SAFETY: read immediately after CreateEventW, before any other Windows call.
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let event = Handle(event);
+        if existed {
+            verify_event_owner(event.0, &user)?;
+        }
+        Ok(Self(Arc::new(event)))
     }
     pub fn set(&self) -> io::Result<()> {
         // SAFETY: event handle remains open through the call.
@@ -213,11 +254,19 @@ impl Signal {
 
 /// Sleep until the first or second signal arrives; no polling or timeout.
 pub fn wait_signals(first: &Signal, second: &Signal) -> io::Result<usize> {
+    wait_signals_timeout(first, second, INFINITE)?.ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+/// Wait for a signal during an explicitly bounded retry backoff.
+pub fn wait_signals_timeout(first: &Signal, second: &Signal, ms: u32) -> io::Result<Option<usize>> {
     let handles = [first.0.0, second.0.0];
     // SAFETY: both event handles remain open for the whole wait.
-    let result = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+    let result = unsafe { WaitForMultipleObjects(&handles, false, ms) };
+    if result == WAIT_TIMEOUT {
+        return Ok(None);
+    }
     match result.0.checked_sub(WAIT_OBJECT_0.0) {
-        Some(index @ 0..=1) => Ok(index as usize),
+        Some(index @ 0..=1) => Ok(Some(index as usize)),
         _ => Err(io::Error::last_os_error()),
     }
 }
@@ -700,6 +749,28 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         recorder_names(Some(&instance)).unwrap().1
+    }
+
+    #[test]
+    fn existing_named_event_owner_must_match_the_current_user() {
+        let name = format!(
+            "Local\\mdcap-owner-test-{}-{}",
+            std::process::id(),
+            current_session_id().unwrap()
+        );
+        let first = Signal::named(&name).unwrap();
+        let user = current_user_sid().unwrap();
+        verify_event_owner(first.0.0, &user).unwrap();
+        let foreign = if user == "S-1-5-18" {
+            "S-1-5-19"
+        } else {
+            "S-1-5-18"
+        };
+        assert_eq!(
+            verify_event_owner(first.0.0, foreign).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        Signal::named(&name).unwrap();
     }
 
     #[test]

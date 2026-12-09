@@ -430,6 +430,64 @@ fn terminal_recorder_exits_with_only_passive_watchers() {
 }
 
 #[test]
+fn watcher_stop_remains_passive_until_terminal_workers_settle() {
+    let mut host = host(&scratch());
+    host.connected(1);
+    let mut picker = TestClient::new(1);
+    arm(&mut host, &mut picker);
+    accept(&mut host, &mut picker);
+    host.disconnected(1, Instant::now());
+    host.connected(2);
+    let mut watcher = TestClient::new(2);
+    assert_eq!(send(&mut host, &mut watcher, Command::Watch).0, Ok(()));
+    let (result, _, _) = send(
+        &mut host,
+        &mut watcher,
+        Command::SetDesired {
+            selection: SELECTION,
+            desired: DesiredState::Stopped,
+        },
+    );
+    assert_eq!(result, Ok(()));
+    assert!(host.watchers.contains(&2));
+    assert!(matches!(
+        host.recorder().status().phase,
+        Phase::Finished | Phase::Failed
+    ));
+    assert!(host.should_exit(Instant::now()));
+}
+
+#[test]
+fn watcher_cancel_is_passive_but_arm_makes_it_active() {
+    let mut host = host(&scratch());
+    host.connected(1);
+    host.connected(2);
+    let mut picker = TestClient::new(1);
+    let mut watcher = TestClient::new(2);
+    arm(&mut host, &mut picker);
+    assert_eq!(send(&mut host, &mut watcher, Command::Watch).0, Ok(()));
+    assert_eq!(
+        send(
+            &mut host,
+            &mut watcher,
+            Command::Cancel { attempt: ATTEMPT }
+        )
+        .0,
+        Ok(())
+    );
+    assert!(host.watchers.contains(&2));
+    host.disconnected(1, Instant::now());
+    assert!(host.should_exit(Instant::now()));
+
+    let mut host = self::host(&scratch());
+    host.connected(3);
+    let mut client = TestClient::new(3);
+    assert_eq!(send(&mut host, &mut client, Command::Watch).0, Ok(()));
+    arm(&mut host, &mut client);
+    assert!(!host.watchers.contains(&3));
+}
+
+#[test]
 fn tick_cancels_if_the_picker_process_exits_with_the_connection_still_open() {
     let mut host = host(&scratch());
     host.connected(1);
@@ -787,6 +845,68 @@ fn names_carry_user_session_and_instance() {
         recorder_names("S-1", 0, None).0,
         r"Local\mdcap-recorder-S-1"
     );
+}
+
+#[test]
+fn recorder_keeps_serving_when_start_signal_creation_fails() {
+    let root = scratch();
+    let instance = format!(
+        "signal-conflict-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let event_name = mdcap_capture::recorder_signal_name(Some(&instance)).unwrap();
+    // A same-name mutex makes Windows reject creation of an event with this name.
+    let _conflict = mdcap_capture::claim_recorder(&event_name).unwrap().unwrap();
+    let pipe = mdcap_capture::recorder_names(Some(&instance)).unwrap().1;
+    let server = {
+        let root = root.clone();
+        let instance = instance.clone();
+        thread::spawn(move || {
+            serve_with(&root, Some(&instance), |root, _| {
+                Ok(FakeWorker {
+                    root: root.to_owned(),
+                    lease: None,
+                })
+            })
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let conn = loop {
+        if let Ok(conn) = mdcap_capture::connect_recorder(&pipe, 0) {
+            break conn;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recorder failed to serve without start signal"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut client = TestClient::new(1);
+    conn.write_all_timeout(client.line(Command::Snapshot).as_bytes(), 200)
+        .unwrap();
+    let mut buf = [0u8; 8192];
+    let n = conn.read_timeout(&mut buf, 1000).unwrap();
+    let FromRecorder::Reply(reply) =
+        FromRecorder::decode(std::str::from_utf8(&buf[..n]).unwrap()).unwrap()
+    else {
+        panic!("snapshot reply");
+    };
+    client.session = Some(reply.status.session);
+    conn.write_all_timeout(
+        client
+            .line(Command::Arm {
+                attempt: ATTEMPT,
+                monitor: 1,
+            })
+            .as_bytes(),
+        200,
+    )
+    .unwrap();
+    // Closing the picker cancels the armed attempt; no artifact is created.
+    drop(conn);
+    assert_eq!(server.join().unwrap(), exit::OK);
+    assert!(files(&root).is_empty());
 }
 
 /// The real process edge: singleton, pipe security, connect/close spam, picker loss with a tray
