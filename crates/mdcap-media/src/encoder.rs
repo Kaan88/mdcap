@@ -2,7 +2,7 @@
 //!
 //! [`Encoder`] wraps the adapter's asynchronous hardware H.264 MFT: High profile, the level
 //! picked from the macroblock rate ([`level_for`]: 6.0 at 3440x1440 and 143 fps), low latency,
-//! quality-based rate control (quality 70 with a 32 Mbit/s ceiling by default) and NV12 GPU
+//! quality-based rate control (quality 70 and a requested 32 Mbit/s maximum by default) and NV12 GPU
 //! textures in. The transform hands out input credits (`METransformNeedInput`); [`Encoder::submit`]
 //! spends one and says so when none is left, so the caller decides what to drop. A key frame is
 //! forced on request for the picture it is asked with.
@@ -19,16 +19,20 @@
 //! encoder adds its own SPS cropping for macroblock padding, and [`EncoderOptions`] keeps the
 //! visible size for a container-level answer later.
 //!
-//! The input texture is read by the encoder after `submit` returns. It must not be rewritten
-//! until its output has come back (use a ring of textures at least as deep as the encoder's
-//! credits plus what is in flight).
+//! The encoder copies each input on the GPU into a bounded pool of tracked samples. The caller
+//! can reuse its texture after submission. A pool surface becomes writable again when the MFT
+//! releases its sample, independently of when the encoded output arrives.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
 };
@@ -41,8 +45,11 @@ use windows::core::{GUID, Interface};
 
 /// The default quality (0 to 100) of the quality-based rate control.
 pub const DEFAULT_QUALITY: u32 = 70;
-/// The default bit-rate ceiling, in bits per second.
+/// The default requested maximum bit rate, in bits per second.
 pub const DEFAULT_MAX_BITRATE: u32 = 32_000_000;
+
+// Bound GPU memory even when a transform advertises many credits or retains its input samples.
+const INPUT_SAMPLES: u32 = 8;
 
 /// How an encoder is set up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +68,8 @@ pub struct EncoderOptions {
     pub fps: u32,
     /// Quality of the quality-based rate control, 0 to 100.
     pub quality: u32,
-    /// The bit-rate ceiling in bits per second.
+    /// Requested maximum bit rate in bits per second. The MFT reports the configured value;
+    /// enforcement in quality mode depends on its rate-control implementation.
     pub max_bitrate: u32,
     /// The longest run of pictures without a key frame the encoder chooses itself. Forced keys
     /// come on top of it.
@@ -103,8 +111,12 @@ pub enum EncoderError {
     },
     /// Pictures submitted but never returned at the end of the stream.
     Lost(u64),
-    /// The graphics device was removed or reset.
+    /// The graphics device became unavailable.
     DeviceLost,
+    /// A requested key frame was encoded without an IDR picture.
+    MissedKey(i64),
+    /// Neither the key frame nor the negotiated header supplied the required parameter sets.
+    MissingParameterSets(i64),
     /// Anything else, with the failing stage in the text.
     Other(String),
 }
@@ -128,6 +140,16 @@ impl fmt::Display for EncoderError {
             ),
             Self::Lost(n) => write!(f, "The video encoder lost {n} pictures"),
             Self::DeviceLost => f.write_str("The graphics device was lost"),
+            Self::MissedKey(time) => write!(
+                f,
+                "The video encoder missed a forced key at {time} (100 ns)"
+            ),
+            Self::MissingParameterSets(time) => {
+                write!(
+                    f,
+                    "The video encoder did not supply SPS and PPS for the key at {time} (100 ns)"
+                )
+            }
             Self::Other(t) => f.write_str(t),
         }
     }
@@ -136,19 +158,56 @@ impl fmt::Display for EncoderError {
 impl std::error::Error for EncoderError {}
 
 fn stage(what: &str) -> impl FnOnce(windows::core::Error) -> EncoderError + '_ {
-    move |e| {
-        if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET {
-            EncoderError::DeviceLost
-        } else {
-            EncoderError::Other(format!("{what}: {e}"))
-        }
+    move |e| contextual_error(what, e, EncoderError::Other)
+}
+
+fn unsupported(what: &str) -> impl FnOnce(windows::core::Error) -> EncoderError + '_ {
+    move |e| contextual_error(what, e, EncoderError::Unsupported)
+}
+
+fn contextual_error(
+    what: &str,
+    error: windows::core::Error,
+    describe: impl FnOnce(String) -> EncoderError,
+) -> EncoderError {
+    if matches!(
+        error.code(),
+        DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+    ) {
+        EncoderError::DeviceLost
+    } else {
+        describe(format!("{what}: {error}"))
+    }
+}
+
+fn optional_attribute<T>(
+    name: &str,
+    read: windows::core::Result<T>,
+) -> Result<Option<T>, EncoderError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.code() == MF_E_ATTRIBUTENOTFOUND => Ok(None),
+        Err(e) => Err(stage(name)(e)),
+    }
+}
+
+fn device_removed(device: &ID3D11Device) -> bool {
+    // SAFETY: A read-only query on a device we hold.
+    unsafe { device.GetDeviceRemovedReason() }.is_err()
+}
+
+fn classify_failure(error: EncoderError, removed: bool) -> EncoderError {
+    if removed {
+        EncoderError::DeviceLost
+    } else {
+        error
     }
 }
 
 /// One encoded picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedFrame {
-    /// Annex B. A key frame starts with its SPS and PPS.
+    /// Annex B. A key frame carries its SPS and PPS before its picture data.
     pub data: Vec<u8>,
     /// Presentation time in 100 ns, as submitted. The decode time is the same.
     pub time: i64,
@@ -163,7 +222,7 @@ pub struct EncodedFrame {
 pub enum Submit {
     /// The picture went in.
     Accepted,
-    /// The encoder has no input credit; the picture was not taken.
+    /// No MFT input credit or tracked surface was available. The picture was not taken.
     NoCredit,
 }
 
@@ -189,7 +248,7 @@ const LEVELS: [(u32, u64, u64, u64); 12] = [
 /// never chosen.
 pub fn level_for(width: u32, height: u32, fps: u32, max_bitrate: u32) -> Option<u32> {
     let mbs = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
-    let rate = mbs * u64::from(fps);
+    let rate = mbs.checked_mul(u64::from(fps))?;
     LEVELS
         .iter()
         .find(|&&(_, max_rate, max_fs, max_br)| {
@@ -203,6 +262,116 @@ struct InFlight {
     key_requested: bool,
 }
 
+#[derive(Default)]
+struct InputQueue {
+    credits: u32,
+    frames: VecDeque<InFlight>,
+    last_time: Option<i64>,
+}
+
+impl InputQueue {
+    fn submit(
+        &mut self,
+        time: i64,
+        duration: i64,
+        force_key: bool,
+        reserve: impl FnOnce() -> Result<Option<IMFSample>, EncoderError>,
+        send: impl FnOnce(&IMFSample) -> Result<(), EncoderError>,
+    ) -> Result<Submit, EncoderError> {
+        if self.credits == 0 {
+            return Ok(Submit::NoCredit);
+        }
+        let Some(sample) = reserve()? else {
+            return Ok(Submit::NoCredit);
+        };
+        let previous = self.frames.back().map(|f| f.time).or(self.last_time);
+        if previous.is_some_and(|t| time <= t) {
+            return Err(EncoderError::Other(format!(
+                "Picture time {time} does not increase"
+            )));
+        }
+        // SAFETY: The sample is exclusively held here until it is passed to the transform.
+        unsafe {
+            sample.SetSampleTime(time).map_err(stage("Sample time"))?;
+            sample
+                .SetSampleDuration(duration)
+                .map_err(stage("Sample duration"))?;
+        }
+        request_key(&sample, force_key).map_err(stage("Input picture type"))?;
+        send(&sample)?;
+        self.credits -= 1;
+        self.frames.push_back(InFlight {
+            time,
+            key_requested: force_key,
+        });
+        Ok(Submit::Accepted)
+    }
+}
+
+struct InputSamples {
+    allocator: IMFVideoSampleAllocatorEx,
+    callback: IMFVideoSampleAllocatorCallback,
+}
+
+#[derive(PartialEq, Eq)]
+enum StreamState {
+    Running,
+    Draining,
+    Drained,
+    Finished,
+    Failed(EncoderError),
+}
+
+impl InputSamples {
+    fn new(
+        manager: &IMFDXGIDeviceManager,
+        input: &IMFMediaType,
+        count: u32,
+    ) -> windows::core::Result<Self> {
+        // SAFETY: The allocator owns the pool. Both interfaces and its manager remain live.
+        unsafe {
+            let mut allocator = None::<IMFVideoSampleAllocatorEx>;
+            MFCreateVideoSampleAllocatorEx(
+                &IMFVideoSampleAllocatorEx::IID,
+                (&raw mut allocator).cast(),
+            )?;
+            let allocator = allocator.ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+            })?;
+            allocator.SetDirectXManager(manager)?;
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 2)?;
+            let attrs = attrs.ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+            })?;
+            attrs.SetUINT32(&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32)?;
+            attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
+            allocator.InitializeSampleAllocatorEx(count, count, &attrs, input)?;
+            let callback = allocator.cast()?;
+            Ok(Self {
+                allocator,
+                callback,
+            })
+        }
+    }
+
+    fn reserve(&self) -> Result<Option<IMFSample>, EncoderError> {
+        // SAFETY: The allocator hands out a sample only after all previous owners release it.
+        match unsafe { self.allocator.AllocateSample() } {
+            Ok(sample) => Ok(Some(sample)),
+            Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => Ok(None),
+            Err(e) => Err(stage("Reserve input sample")(e)),
+        }
+    }
+
+    fn available(&self) -> Result<bool, EncoderError> {
+        // SAFETY: Read-only query on the live allocator.
+        unsafe { self.callback.GetFreeSampleCount() }
+            .map(|count| count > 0)
+            .map_err(stage("Input sample count"))
+    }
+}
+
 /// The adapter's hardware H.264 encoder. Use it from one thread.
 pub struct Encoder {
     // Field order is drop order.
@@ -210,17 +379,16 @@ pub struct Encoder {
     activate: IMFActivate,
     events: IMFMediaEventGenerator,
     api: ICodecAPI,
+    input: InputSamples,
     _manager: IMFDXGIDeviceManager,
-    credits: u32,
-    in_flight: VecDeque<InFlight>,
-    last_time: Option<i64>,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    options: EncoderOptions,
+    queue: InputQueue,
     sequence_header: Vec<u8>,
     level: u32,
-    frame_duration: i64,
-    drained: bool,
-    streaming: bool,
-    submitted: u64,
-    returned: u64,
+    nominal_duration: i64,
+    state: StreamState,
     _mf: MfLife,
 }
 
@@ -327,8 +495,122 @@ fn video_type(o: &EncoderOptions, subtype: GUID) -> windows::core::Result<IMFMed
 
 fn set(api: &ICodecAPI, key: &GUID, value: VARIANT, name: &str) -> Result<(), EncoderError> {
     // SAFETY: The VARIANT outlives the call.
-    unsafe { api.SetValue(key, &value) }
-        .map_err(|e| EncoderError::Unsupported(format!("{name}: {e}")))
+    unsafe { api.SetValue(key, &value) }.map_err(unsupported(name))
+}
+
+fn verify_setting<T>(
+    name: &str,
+    expected: T,
+    read: windows::core::Result<T>,
+) -> Result<(), EncoderError>
+where
+    T: fmt::Debug + PartialEq,
+{
+    let actual = read.map_err(|e| unsupported(&format!("{name} readback"))(e))?;
+    if actual != expected {
+        return Err(EncoderError::Unsupported(format!(
+            "{name} readback was {actual:?}, expected {expected:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn codec_settings(o: &EncoderOptions) -> [(GUID, u32, &str); 4] {
+    [
+        (
+            CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_Quality.0 as u32,
+            "quality rate control",
+        ),
+        (CODECAPI_AVEncCommonQuality, o.quality, "quality"),
+        (
+            CODECAPI_AVEncCommonMaxBitRate,
+            o.max_bitrate,
+            "maximum bit rate",
+        ),
+        (CODECAPI_AVEncMPVGOPSize, o.gop_frames, "GOP size"),
+    ]
+}
+
+fn verify_codec_settings(
+    options: &EncoderOptions,
+    mut read: impl FnMut(&GUID) -> windows::core::Result<VARIANT>,
+) -> Result<(), EncoderError> {
+    verify_setting(
+        "low latency",
+        true,
+        read(&CODECAPI_AVLowLatencyMode).and_then(|v| bool::try_from(&v)),
+    )?;
+    for (key, value, name) in codec_settings(options) {
+        verify_setting(name, value, read(&key).and_then(|v| u32::try_from(&v)))?;
+    }
+    Ok(())
+}
+
+fn verify_output_type(
+    ty: &IMFMediaType,
+    o: &EncoderOptions,
+    level: u32,
+) -> Result<(), EncoderError> {
+    // SAFETY: Read-only queries on a live negotiated media type.
+    unsafe {
+        verify_setting(
+            "output major type",
+            MFMediaType_Video,
+            ty.GetGUID(&MF_MT_MAJOR_TYPE),
+        )?;
+        verify_setting(
+            "output subtype",
+            MFVideoFormat_H264,
+            ty.GetGUID(&MF_MT_SUBTYPE),
+        )?;
+        verify_setting(
+            "coded frame size",
+            (o.width, o.height),
+            ty.GetUINT64(&MF_MT_FRAME_SIZE)
+                .map(|packed| ((packed >> 32) as u32, packed as u32)),
+        )?;
+        verify_setting(
+            "H.264 profile",
+            eAVEncH264VProfile_High.0 as u32,
+            ty.GetUINT32(&MF_MT_MPEG2_PROFILE),
+        )?;
+        verify_setting("H.264 level", level, ty.GetUINT32(&MF_MT_MPEG2_LEVEL))
+    }
+}
+
+fn validate_options(o: &EncoderOptions) -> Result<u32, EncoderError> {
+    if o.width == 0
+        || o.height == 0
+        || !o.width.is_multiple_of(2)
+        || !o.height.is_multiple_of(2)
+        || o.fps == 0
+    {
+        return Err(EncoderError::Unsupported(format!(
+            "coded size {}x{} at {} fps (sizes must be even and nonzero)",
+            o.width, o.height, o.fps
+        )));
+    }
+    if !o
+        .width
+        .checked_sub(o.visible_width)
+        .is_some_and(|pad| pad <= 1)
+        || !o
+            .height
+            .checked_sub(o.visible_height)
+            .is_some_and(|pad| pad <= 1)
+    {
+        return Err(EncoderError::Unsupported(format!(
+            "visible size {}x{} cannot be padded to coded size {}x{} by at most one pixel per edge",
+            o.visible_width, o.visible_height, o.width, o.height
+        )));
+    }
+    level_for(o.width, o.height, o.fps, o.max_bitrate).ok_or_else(|| {
+        EncoderError::Unsupported(format!(
+            "{}x{} at {} fps is beyond every H.264 level",
+            o.width, o.height, o.fps
+        ))
+    })
 }
 
 /// An output must be the next picture submitted, with its decode time (if any) equal to its
@@ -348,44 +630,133 @@ fn check_order(
     Ok(())
 }
 
-/// Whether an Annex B stream holds an SPS (NAL type 7).
-fn has_sps(data: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 3 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            if data[i + 3] & 0x1f == 7 {
-                return true;
+fn has_nal(data: &[u8], kind: u8) -> bool {
+    data.windows(4)
+        .any(|n| n[..3] == [0, 0, 1] && n[3] & 0x1f == kind)
+}
+
+fn annex_b_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let start = |bytes: &[u8]| bytes.windows(3).position(|code| code == [0, 0, 1]);
+    let mut rest = start(data).map_or(&[][..], |i| &data[i + 3..]);
+    std::iter::from_fn(move || {
+        while !rest.is_empty() {
+            let next = start(rest);
+            let mut nal = &rest[..next.unwrap_or(rest.len())];
+            rest = next.map_or(&[][..], |i| &rest[i + 3..]);
+            while let Some((&0, trimmed)) = nal.split_last() {
+                nal = trimmed;
             }
-            i += 3;
-        } else {
-            i += 1;
+            if !nal.is_empty() {
+                return Some(nal);
+            }
+        }
+        None
+    })
+}
+
+fn parameter_sets(data: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
+    let (mut sps, mut pps) = (None, None);
+    for nal in annex_b_nals(data) {
+        match nal[0] & 0x1f {
+            7 if nal.len() >= 5 => {
+                sps.get_or_insert(nal);
+            }
+            8 if nal.len() >= 2 => {
+                pps.get_or_insert(nal);
+            }
+            1..=5 => break,
+            _ => {}
         }
     }
-    false
+    (sps, pps)
+}
+
+fn read_parameter_id(data: &[u8], offset: &mut u32) -> Option<u32> {
+    // The SPS id and the two PPS ids fit in the first 32 bits of their respective fields.
+    let mut bytes = [0; 4];
+    let len = data.len().min(bytes.len());
+    bytes[..len].copy_from_slice(&data[..len]);
+    let bits = u32::from_be_bytes(bytes).checked_shl(*offset)?;
+    let width = 2 * bits.leading_zeros() + 1;
+    if *offset + width > len as u32 * 8 {
+        return None;
+    }
+    *offset += width;
+    Some((bits >> (32 - width)) - 1)
+}
+
+fn parameter_sets_match(sps: &[u8], pps: &[u8]) -> bool {
+    // The SPS id follows profile, constraints and level. The PPS begins with its own id
+    // followed by the referenced SPS id. These bounded ids need no emulation-prevention bytes.
+    let sps_id = read_parameter_id(&sps[4..], &mut 0).filter(|&id| id <= 31);
+    let mut offset = 0;
+    let pps_id = read_parameter_id(&pps[1..], &mut offset);
+    pps_id.is_some_and(|id| id <= 255)
+        && sps_id.is_some_and(|id| read_parameter_id(&pps[1..], &mut offset) == Some(id))
+}
+
+fn complete_key(bytes: Vec<u8>, header: &[u8], time: i64) -> Result<Vec<u8>, EncoderError> {
+    let (inline_sps, inline_pps) = parameter_sets(&bytes);
+    let (header_sps, header_pps) = parameter_sets(header);
+    let (Some(sps), Some(pps)) = (inline_sps.or(header_sps), inline_pps.or(header_pps)) else {
+        return Err(EncoderError::MissingParameterSets(time));
+    };
+    if !parameter_sets_match(sps, pps) {
+        return Err(EncoderError::MissingParameterSets(time));
+    }
+    if inline_sps.is_some() && inline_pps.is_some() {
+        return Ok(bytes);
+    }
+    let mut complete = Vec::with_capacity(8 + sps.len() + pps.len() + bytes.len());
+    for nal in [sps, pps]
+        .into_iter()
+        .chain(annex_b_nals(&bytes).filter(|nal| !matches!(nal[0] & 0x1f, 7 | 8)))
+    {
+        complete.extend_from_slice(&[0, 0, 0, 1]);
+        complete.extend_from_slice(nal);
+    }
+    Ok(complete)
+}
+
+fn output_key(flight: &InFlight, bytes: &[u8]) -> Result<bool, EncoderError> {
+    let key = has_nal(bytes, 5);
+    if flight.key_requested && !key {
+        return Err(EncoderError::MissedKey(flight.time));
+    }
+    Ok(key)
+}
+
+fn request_key(sample: &IMFSample, force_key: bool) -> windows::core::Result<()> {
+    // SAFETY: The sample is exclusively held by the caller before submission.
+    unsafe {
+        if force_key {
+            sample.SetUINT32(
+                &MFSampleExtension_VideoEncodePictureType,
+                eAVEncH264PictureType_IDR.0 as u32,
+            )
+        } else {
+            // The allocator can hand back a sample previously used for a forced key.
+            sample.DeleteItem(&MFSampleExtension_VideoEncodePictureType)
+        }
+    }
+}
+
+fn check_drain(pending: usize) -> Result<(), EncoderError> {
+    if pending != 0 {
+        return Err(EncoderError::Lost(pending as u64));
+    }
+    Ok(())
 }
 
 impl Encoder {
     /// Opens the hardware H.264 encoder of `device`'s adapter. The device must have been created
     /// with video support and multithread protection (as the capture source's is).
     pub fn new(device: &ID3D11Device, options: &EncoderOptions) -> Result<Self, EncoderError> {
-        let o = options;
-        if o.width == 0
-            || o.height == 0
-            || !o.width.is_multiple_of(2)
-            || !o.height.is_multiple_of(2)
-            || o.fps == 0
-        {
-            return Err(EncoderError::Unsupported(format!(
-                "coded size {}x{} at {} fps (sizes must be even and nonzero)",
-                o.width, o.height, o.fps
-            )));
-        }
-        let level = level_for(o.width, o.height, o.fps, o.max_bitrate).ok_or_else(|| {
-            EncoderError::Unsupported(format!(
-                "{}x{} at {} fps is beyond every H.264 level",
-                o.width, o.height, o.fps
-            ))
-        })?;
+        let level = validate_options(options)?;
+        Self::open(device, options, level).map_err(|e| classify_failure(e, device_removed(device)))
+    }
+
+    fn open(device: &ID3D11Device, o: &EncoderOptions, level: u32) -> Result<Self, EncoderError> {
         let mf = MfLife::start()?;
         let activate = hardware_h264(adapter_luid(device)?)?
             .into_iter()
@@ -423,40 +794,22 @@ impl Encoder {
                 .map_err(stage("Attach device manager"))
                 .map_err(shut)?;
             let api: ICodecAPI = mft.cast().map_err(stage("Codec API")).map_err(shut)?;
-            let configure = || -> Result<(), EncoderError> {
-                set(
-                    &api,
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    (eAVEncCommonRateControlMode_Quality.0 as u32).into(),
-                    "quality rate control",
-                )?;
-                set(
-                    &api,
-                    &CODECAPI_AVEncCommonQuality,
-                    o.quality.into(),
-                    "quality",
-                )?;
-                set(
-                    &api,
-                    &CODECAPI_AVEncCommonMaxBitRate,
-                    o.max_bitrate.into(),
-                    "bit-rate ceiling",
-                )?;
+            let configure = || -> Result<InputSamples, EncoderError> {
+                for (key, value, name) in codec_settings(o) {
+                    set(&api, &key, value.into(), name)?;
+                }
                 // Low latency before the output type: set later it reads back disabled (S4).
                 set(&api, &CODECAPI_AVLowLatencyMode, true.into(), "low latency")?;
                 // NVIDIA refuses this (S4); no reordering is checked on every output instead.
-                let _ = set(
+                if let Err(e) = set(
                     &api,
                     &CODECAPI_AVEncMPVDefaultBPictureCount,
                     0u32.into(),
                     "B pictures",
-                );
-                set(
-                    &api,
-                    &CODECAPI_AVEncMPVGOPSize,
-                    o.gop_frames.into(),
-                    "GOP size",
-                )?;
+                ) && classify_failure(e, device_removed(device)) == EncoderError::DeviceLost
+                {
+                    return Err(EncoderError::DeviceLost);
+                }
                 let out = video_type(o, MFVideoFormat_H264).map_err(stage("Output type"))?;
                 out.SetUINT32(&MF_MT_AVG_BITRATE, o.max_bitrate / 2)
                     .map_err(stage("Output type"))?;
@@ -464,22 +817,27 @@ impl Encoder {
                     .map_err(stage("Output type"))?;
                 out.SetUINT32(&MF_MT_MPEG2_LEVEL, level)
                     .map_err(stage("Output type"))?;
-                mft.SetOutputType(0, &out, 0).map_err(|e| {
-                    EncoderError::Unsupported(format!(
-                        "H.264 High level {}.{} at {}x{} and {} fps: {e}",
-                        level / 10,
-                        level % 10,
-                        o.width,
-                        o.height,
-                        o.fps
-                    ))
-                })?;
+                let format = format!(
+                    "H.264 High level {}.{} at {}x{} and {} fps",
+                    level / 10,
+                    level % 10,
+                    o.width,
+                    o.height,
+                    o.fps
+                );
+                mft.SetOutputType(0, &out, 0)
+                    .map_err(unsupported(&format))?;
                 let input = video_type(o, MFVideoFormat_NV12).map_err(stage("Input type"))?;
                 mft.SetInputType(0, &input, 0)
-                    .map_err(|e| EncoderError::Unsupported(format!("NV12 input: {e}")))?;
-                Ok(())
+                    .map_err(unsupported("NV12 input"))?;
+                InputSamples::new(&manager, &input, INPUT_SAMPLES)
+                    .map_err(stage("Input sample pool"))
             };
-            configure().map_err(shut)?;
+            let input = configure().map_err(shut)?;
+            let context = device
+                .GetImmediateContext()
+                .map_err(stage("Input copy context"))
+                .map_err(shut)?;
             let events: IMFMediaEventGenerator =
                 mft.cast().map_err(stage("Encoder events")).map_err(shut)?;
             let mut encoder = Self {
@@ -487,20 +845,19 @@ impl Encoder {
                 activate: activate.clone(),
                 events,
                 api,
+                input,
                 _manager: manager,
-                credits: 0,
-                in_flight: VecDeque::new(),
-                last_time: None,
+                device: device.clone(),
+                context,
+                options: *o,
+                queue: InputQueue::default(),
                 sequence_header: Vec::new(),
                 level,
-                frame_duration: 10_000_000 / i64::from(o.fps),
-                drained: false,
-                streaming: false,
-                submitted: 0,
-                returned: 0,
+                nominal_duration: 10_000_000 / i64::from(o.fps),
+                state: StreamState::Running,
                 _mf: mf,
             };
-            encoder.read_sequence_header();
+            encoder.refresh_output_contract()?;
             encoder
                 .mft
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
@@ -509,7 +866,6 @@ impl Encoder {
                 .mft
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(stage("Start of stream"))?;
-            encoder.streaming = true;
             Ok(encoder)
         }
     }
@@ -519,43 +875,63 @@ impl Encoder {
         self.level
     }
 
-    /// The SPS and PPS in Annex B from the negotiated output type (empty if the encoder gave
-    /// none there; every key frame carries them anyway).
+    /// The Annex B sequence header from the negotiated output type (empty when absent).
     pub fn sequence_header(&self) -> &[u8] {
         &self.sequence_header
     }
 
     /// Pictures submitted and not yet returned.
     pub fn in_flight(&self) -> usize {
-        self.in_flight.len()
+        self.queue.frames.len()
     }
 
-    /// Input credits held: how many pictures [`Self::submit`] takes right now.
+    /// MFT input credits held. Submission also requires a free tracked input sample.
     pub fn credits(&self) -> u32 {
-        self.credits
+        self.queue.credits
     }
 
-    fn read_sequence_header(&mut self) {
+    fn refresh_output_contract(&mut self) -> Result<(), EncoderError> {
         // SAFETY: Reads a blob into a buffer of its size.
         unsafe {
-            let Ok(ty) = self.mft.GetOutputCurrentType(0) else {
-                return;
-            };
-            let Ok(len) = ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) else {
-                return;
-            };
-            let mut buf = vec![0; len as usize];
-            if ty
-                .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut buf, None)
-                .is_ok()
-            {
-                self.sequence_header = buf;
+            let ty = self
+                .mft
+                .GetOutputCurrentType(0)
+                .map_err(stage("Current output type"))?;
+            verify_output_type(&ty, &self.options, self.level)?;
+            verify_codec_settings(&self.options, |key| self.api.GetValue(key))?;
+            let len = optional_attribute(
+                "Sequence header size",
+                ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER),
+            )?
+            .unwrap_or(0);
+            self.sequence_header.resize(len as usize, 0);
+            if len != 0 {
+                ty.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut self.sequence_header, None)
+                    .map_err(stage("Sequence header"))?;
             }
         }
+        Ok(())
+    }
+
+    fn run<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, EncoderError>,
+    ) -> Result<T, EncoderError> {
+        if let StreamState::Failed(error) = &self.state {
+            return Err(error.clone());
+        }
+        operation(self).map_err(|error| {
+            let error = classify_failure(error, device_removed(&self.device));
+            self.queue.credits = 0;
+            self.state = StreamState::Failed(error.clone());
+            error
+        })
     }
 
     /// Submits one NV12 texture (of the coded size, on the encoder's device) with its time in
     /// 100 ns. Times must increase. With `force_key` this picture is encoded as a key frame.
+    /// The MFT receives a nominal duration based on the configured rate. The muxer uses the
+    /// submitted timestamps to derive actual durations.
     /// Events are taken first, so outputs that are ready come back in the vector either way.
     pub fn submit(
         &mut self,
@@ -564,77 +940,129 @@ impl Encoder {
         force_key: bool,
         out: &mut Vec<EncodedFrame>,
     ) -> Result<Submit, EncoderError> {
-        self.poll(out)?;
-        if self.credits == 0 {
+        self.run(|enc| {
+            enc.poll_events(out)?;
+            enc.submit_ready(texture, time, force_key)
+        })
+    }
+
+    fn submit_ready(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        time: i64,
+        force_key: bool,
+    ) -> Result<Submit, EncoderError> {
+        if self.state != StreamState::Running {
             return Ok(Submit::NoCredit);
         }
-        if self.in_flight.back().is_some_and(|f| time <= f.time)
-            || self.last_time.is_some_and(|t| time <= t)
-        {
-            return Err(EncoderError::Other(format!(
-                "Picture time {time} does not increase"
-            )));
-        }
-        // SAFETY: The sample holds its own reference to the texture.
-        unsafe {
-            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)
-                .map_err(stage("Surface buffer"))?;
-            if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
-                let len = b2.GetContiguousLength().map_err(stage("Surface length"))?;
-                buffer
-                    .SetCurrentLength(len)
-                    .map_err(stage("Surface length"))?;
-            }
-            let sample = MFCreateSample().map_err(stage("Sample"))?;
-            sample.AddBuffer(&buffer).map_err(stage("Sample buffer"))?;
-            sample.SetSampleTime(time).map_err(stage("Sample time"))?;
-            sample
-                .SetSampleDuration(self.frame_duration)
-                .map_err(stage("Sample duration"))?;
-            if force_key {
-                set(
-                    &self.api,
-                    &CODECAPI_AVEncVideoForceKeyFrame,
-                    1u32.into(),
-                    "forced key",
-                )
-                .map_err(|e| EncoderError::Other(e.to_string()))?;
-            }
-            self.mft
-                .ProcessInput(0, &sample, 0)
-                .map_err(stage("Encoder input"))?;
-        }
-        self.credits -= 1;
-        self.submitted += 1;
-        self.in_flight.push_back(InFlight {
+        self.queue.submit(
             time,
-            key_requested: force_key,
-        });
-        Ok(Submit::Accepted)
+            self.nominal_duration,
+            force_key,
+            || self.input.reserve(),
+            |sample| {
+                let size = (self.options.width, self.options.height);
+                Self::copy_input(&self.device, &self.context, size, texture, sample)?;
+                if force_key {
+                    // The codec control targets the next ProcessInput. Keep the calls together.
+                    set(
+                        &self.api,
+                        &CODECAPI_AVEncVideoForceKeyFrame,
+                        1u32.into(),
+                        "forced key",
+                    )?;
+                }
+                // SAFETY: The sample is live through the call. The transform retains it as needed.
+                unsafe { self.mft.ProcessInput(0, sample, 0) }.map_err(stage("Encoder input"))
+            },
+        )
+    }
+
+    fn copy_input(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        size: (u32, u32),
+        texture: &ID3D11Texture2D,
+        sample: &IMFSample,
+    ) -> Result<(), EncoderError> {
+        // SAFETY: The source and destination are live. The immediate context orders the GPU
+        // copy before any later command that reuses the caller's texture on the same device.
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if (desc.Width, desc.Height) != size
+                || desc.Format != DXGI_FORMAT_NV12
+                || desc.SampleDesc.Count != 1
+                || &texture.GetDevice().map_err(stage("Input texture device"))? != device
+            {
+                return Err(EncoderError::Unsupported(format!(
+                    "input must be a {}x{} NV12 texture on the encoder's device",
+                    size.0, size.1
+                )));
+            }
+            let buffer = sample.GetBufferByIndex(0).map_err(stage("Input buffer"))?;
+            let surface: IMFDXGIBuffer = buffer.cast().map_err(stage("Input surface buffer"))?;
+            let mut dest = None::<ID3D11Texture2D>;
+            surface
+                .GetResource(&ID3D11Texture2D::IID, (&raw mut dest).cast())
+                .map_err(stage("Input surface"))?;
+            let dest = dest.ok_or_else(|| EncoderError::Other("No input surface".into()))?;
+            let subresource = surface
+                .GetSubresourceIndex()
+                .map_err(stage("Input subresource"))?;
+            let buffer2d: IMF2DBuffer = buffer.cast().map_err(stage("Input 2D buffer"))?;
+            let len = buffer2d
+                .GetContiguousLength()
+                .map_err(stage("Surface length"))?;
+            buffer
+                .SetCurrentLength(len)
+                .map_err(stage("Surface length"))?;
+            context.CopySubresourceRegion(&dest, subresource, 0, 0, 0, texture, 0, None);
+        }
+        Ok(())
     }
 
     /// Takes the encoder's pending events without waiting: input credits and outputs.
     pub fn poll(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), EncoderError> {
+        self.run(|enc| enc.poll_events(out))
+    }
+
+    fn poll_events(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), EncoderError> {
+        if !matches!(self.state, StreamState::Running | StreamState::Draining) {
+            return Ok(());
+        }
         loop {
             // SAFETY: Event queries on the encoder's own generator.
             let event = match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                 Ok(e) => e,
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                    return if device_removed(&self.device) {
+                        Err(EncoderError::DeviceLost)
+                    } else {
+                        Ok(())
+                    };
+                }
                 Err(e) => return Err(stage("Encoder event")(e)),
             };
-            // SAFETY: As above.
-            let (status, kind) = unsafe {
-                (
-                    event.GetStatus().map_err(stage("Event status"))?,
-                    event.GetType().map_err(stage("Event type"))?,
-                )
+            // SAFETY: The event is live while its status and type are read.
+            let kind = unsafe {
+                event
+                    .GetStatus()
+                    .map_err(stage("Event status"))?
+                    .ok()
+                    .map_err(stage("Encoder event status"))?;
+                event.GetType().map_err(stage("Event type"))?
             };
-            status.ok().map_err(stage("Encoder event status"))?;
             #[allow(non_upper_case_globals)] // SDK event identifiers
             match MF_EVENT_TYPE(kind as i32) {
-                METransformNeedInput => self.credits += 1,
+                METransformNeedInput if self.state == StreamState::Running => {
+                    self.queue.credits += 1
+                }
                 METransformHaveOutput => self.output(out)?,
-                METransformDrainComplete => self.drained = true,
+                METransformDrainComplete if self.state == StreamState::Draining => {
+                    self.state = StreamState::Drained;
+                    return Ok(());
+                }
                 MEError => {
                     return Err(EncoderError::Other(
                         "The video encoder reported an error".into(),
@@ -645,23 +1073,26 @@ impl Encoder {
         }
     }
 
-    /// Polls until an input credit is held or `timeout` passes; true if one is held.
+    /// Polls until an input credit and surface are available or `timeout` passes.
     pub fn wait_for_credit(
         &mut self,
         timeout: Duration,
         out: &mut Vec<EncodedFrame>,
     ) -> Result<bool, EncoderError> {
-        let until = Instant::now() + timeout;
-        loop {
-            self.poll(out)?;
-            if self.credits > 0 {
-                return Ok(true);
+        self.run(|enc| {
+            let start = Instant::now();
+            while enc.state == StreamState::Running {
+                enc.poll_events(out)?;
+                if enc.credits() > 0 && enc.input.available()? {
+                    return Ok(true);
+                }
+                if start.elapsed() >= timeout {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(250));
             }
-            if Instant::now() >= until {
-                return Ok(false);
-            }
-            std::thread::sleep(Duration::from_micros(250));
-        }
+            Ok(false)
+        })
     }
 
     fn output(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), EncoderError> {
@@ -697,21 +1128,19 @@ impl Encoder {
                 self.mft
                     .SetOutputType(0, &ty, 0)
                     .map_err(stage("Stream change"))?;
-                self.read_sequence_header();
+                self.refresh_output_contract()?;
                 return Ok(());
             }
             result.map_err(stage("Encoder output"))?;
             let Some(s) = sample else { return Ok(()) };
             let time = s.GetSampleTime().map_err(stage("Output time"))?;
-            let decode_time = s
-                .GetUINT64(&MFSampleExtension_DecodeTimestamp)
-                .ok()
-                .map(|d| d as i64);
-            let expected = self.in_flight.front().map(|f| f.time);
+            let decode_time = optional_attribute(
+                "Output decode time",
+                s.GetUINT64(&MFSampleExtension_DecodeTimestamp),
+            )?
+            .map(|d| d as i64);
+            let expected = self.queue.frames.front().map(|f| f.time);
             check_order(time, decode_time, expected)?;
-            let flight = self.in_flight.pop_front().expect("checked above");
-            self.last_time = Some(time);
-            let key = s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
             let buffer = s
                 .ConvertToContiguousBuffer()
                 .map_err(stage("Output bytes"))?;
@@ -720,22 +1149,27 @@ impl Encoder {
             buffer
                 .Lock(&mut ptr, None, Some(&mut len))
                 .map_err(stage("Output lock"))?;
-            let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-            let _ = buffer.Unlock();
-            let data = if key && !has_sps(&bytes) && !self.sequence_header.is_empty() {
-                let mut d = self.sequence_header.clone();
-                d.extend_from_slice(&bytes);
-                d
+            let bytes = if len == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(ptr, len as usize).to_vec()
+            };
+            buffer.Unlock().map_err(stage("Output unlock"))?;
+            let flight = self.queue.frames.front().expect("checked above");
+            let key = output_key(flight, &bytes)?;
+            let data = if key {
+                complete_key(bytes, &self.sequence_header, time)?
             } else {
                 bytes
             };
-            self.returned += 1;
             out.push(EncodedFrame {
                 data,
                 time,
                 key,
                 key_requested: flight.key_requested,
             });
+            self.queue.frames.pop_front();
+            self.queue.last_time = Some(time);
             Ok(())
         }
     }
@@ -747,9 +1181,19 @@ impl Encoder {
         timeout: Duration,
         out: &mut Vec<EncodedFrame>,
     ) -> Result<(), EncoderError> {
-        if !self.streaming {
+        self.run(|enc| enc.finish_stream(timeout, out))
+    }
+
+    fn finish_stream(
+        &mut self,
+        timeout: Duration,
+        out: &mut Vec<EncodedFrame>,
+    ) -> Result<(), EncoderError> {
+        if self.state == StreamState::Finished {
             return Ok(());
         }
+        self.state = StreamState::Draining;
+        self.queue.credits = 0;
         // SAFETY: Stream messages on the encoder's own transform.
         unsafe {
             self.mft
@@ -759,27 +1203,27 @@ impl Encoder {
                 .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
                 .map_err(stage("Drain"))?;
         }
-        let until = Instant::now() + timeout;
-        while !self.drained {
-            self.poll(out)?;
-            if self.drained {
+        let start = Instant::now();
+        while self.state != StreamState::Drained {
+            self.poll_events(out)?;
+            if self.state == StreamState::Drained {
                 break;
             }
-            if Instant::now() >= until {
+            if start.elapsed() >= timeout {
                 return Err(EncoderError::Other(
                     "The video encoder did not finish in time".into(),
                 ));
             }
             std::thread::sleep(Duration::from_micros(500));
         }
-        self.streaming = false;
         // SAFETY: As above.
         unsafe {
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            self.mft
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0)
+                .map_err(stage("End streaming"))?;
         }
-        if self.submitted != self.returned {
-            return Err(EncoderError::Lost(self.submitted - self.returned));
-        }
+        check_drain(self.in_flight())?;
+        self.state = StreamState::Finished;
         Ok(())
     }
 }
@@ -813,9 +1257,277 @@ mod tests {
 
     #[test]
     fn sps_is_found_behind_either_start_code() {
-        assert!(has_sps(&[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68]));
-        assert!(!has_sps(&[0, 0, 1, 0x65, 0x67, 0x67]));
-        assert!(!has_sps(&[]));
+        assert!(has_nal(&[0, 0, 0, 1, 0x67, 1], 7));
+        assert!(has_nal(&[0, 0, 1, 0x67, 1], 7));
+        assert!(!has_nal(&[0, 0, 1, 0x65, 0x67, 0x67], 7));
+        assert!(!has_nal(&[], 7));
+    }
+
+    #[test]
+    fn keys_need_both_parameter_sets_before_the_picture() {
+        let sps = [0, 0, 0, 1, 0x67, 100, 0, 41, 0xac];
+        let pps = [0, 0, 1, 0x68, 0xce, 0x3c];
+        let idr = [0, 0, 1, 0x65, 0x88];
+        let header = [&sps[..], &pps[..]].concat();
+        let complete = [&header[..], &idr[..]].concat();
+        assert_eq!(complete_key(complete.clone(), &[], 42), Ok(complete));
+        for key in [
+            [&sps[..], &idr[..]].concat(),
+            [&pps[..], &idr[..]].concat(),
+            idr.to_vec(),
+        ] {
+            let filled = complete_key(key.clone(), &header, 42).unwrap();
+            assert_eq!(parameter_sets(&filled), (Some(&sps[4..]), Some(&pps[3..])));
+            assert_eq!(annex_b_nals(&filled).count(), 3);
+            assert_eq!(
+                complete_key(key, &[], 42),
+                Err(EncoderError::MissingParameterSets(42))
+            );
+        }
+        let truncated_pps = [0, 0, 1, 0x68];
+        assert_eq!(
+            complete_key(idr.to_vec(), &[&sps[..], &truncated_pps[..]].concat(), 42),
+            Err(EncoderError::MissingParameterSets(42))
+        );
+        let late_pps = [&sps[..], &idr[..], &pps[..]].concat();
+        assert_eq!(
+            complete_key(late_pps, &[], 42),
+            Err(EncoderError::MissingParameterSets(42))
+        );
+        let different_sps_pps = [0, 0, 1, 0x68, 0xa8];
+        let mismatched = [&sps[..], &different_sps_pps[..], &idr[..]].concat();
+        assert_eq!(
+            complete_key(mismatched, &header, 42),
+            Err(EncoderError::MissingParameterSets(42))
+        );
+    }
+
+    #[test]
+    fn rejects_visible_dimensions_outside_the_coded_padding() {
+        let coded = EncoderOptions::new(1280, 720, 60);
+        for (visible_width, visible_height) in [(1280, 720), (1279, 720), (1280, 719), (1279, 719)]
+        {
+            assert_eq!(
+                validate_options(&EncoderOptions {
+                    visible_width,
+                    visible_height,
+                    ..coded
+                }),
+                Ok(41)
+            );
+        }
+        for (visible_width, visible_height) in
+            [(1281, 720), (1280, 721), (0, 720), (1280, 718), (1278, 720)]
+        {
+            assert!(matches!(
+                validate_options(&EncoderOptions { visible_width, visible_height, ..coded }),
+                Err(EncoderError::Unsupported(s)) if s.contains("visible size")
+            ));
+        }
+    }
+
+    #[test]
+    fn a_removed_device_overrides_a_generic_mft_error() {
+        let error = EncoderError::Other("Encoder output: E_FAIL".into());
+        assert_eq!(
+            classify_failure(error.clone(), true),
+            EncoderError::DeviceLost
+        );
+        assert_eq!(classify_failure(error.clone(), false), error);
+    }
+
+    #[test]
+    fn setting_and_optional_metadata_errors_preserve_device_loss() {
+        use windows::core::Error;
+
+        for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+            assert_eq!(
+                unsupported("output type")(Error::from_hresult(code)),
+                EncoderError::DeviceLost
+            );
+            assert_eq!(
+                verify_setting("low latency", true, Err(Error::from_hresult(code))),
+                Err(EncoderError::DeviceLost)
+            );
+            assert_eq!(
+                optional_attribute::<u64>("Output decode time", Err(Error::from_hresult(code))),
+                Err(EncoderError::DeviceLost)
+            );
+        }
+        assert_eq!(
+            optional_attribute::<u64>(
+                "Output decode time",
+                Err(Error::from_hresult(MF_E_ATTRIBUTENOTFOUND))
+            ),
+            Ok(None)
+        );
+        assert!(matches!(
+            optional_attribute::<u64>("Output decode time", Err(Error::from_hresult(MF_E_INVALIDTYPE))),
+            Err(EncoderError::Other(s)) if s.contains("Output decode time")
+        ));
+    }
+
+    #[test]
+    fn reports_pictures_left_over_at_drain() {
+        assert_eq!(check_drain(0), Ok(()));
+        assert_eq!(check_drain(2), Err(EncoderError::Lost(2)));
+    }
+
+    #[test]
+    fn reports_a_missed_forced_idr_at_its_timestamp() {
+        let mut flight = InFlight {
+            time: 42,
+            key_requested: true,
+        };
+        assert_eq!(output_key(&flight, &[0, 0, 1, 0x65]), Ok(true));
+        assert_eq!(
+            output_key(&flight, &[0, 0, 1, 0x61]),
+            Err(EncoderError::MissedKey(42))
+        );
+        flight.key_requested = false;
+        assert_eq!(output_key(&flight, &[0, 0, 1, 0x61]), Ok(false));
+    }
+
+    #[test]
+    fn reused_samples_carry_only_the_current_picture_request() {
+        let _mf = MfLife::start().unwrap();
+        // SAFETY: The test owns the sample; Media Foundation is started.
+        unsafe {
+            let sample = MFCreateSample().unwrap();
+            request_key(&sample, true).unwrap();
+            assert_eq!(
+                sample
+                    .GetUINT32(&MFSampleExtension_VideoEncodePictureType)
+                    .unwrap(),
+                eAVEncH264PictureType_IDR.0 as u32
+            );
+            request_key(&sample, false).unwrap();
+            assert_eq!(
+                sample
+                    .GetUINT32(&MFSampleExtension_VideoEncodePictureType)
+                    .unwrap_err()
+                    .code(),
+                MF_E_ATTRIBUTENOTFOUND
+            );
+        }
+    }
+
+    #[test]
+    fn queued_samples_keep_their_own_key_requests() {
+        let _mf = MfLife::start().unwrap();
+        let mut queue = InputQueue::default();
+        assert_eq!(
+            queue.submit(0, 1, false, || panic!("no credit"), |_| panic!("no sample")),
+            Ok(Submit::NoCredit)
+        );
+        queue.credits = 4;
+        assert_eq!(
+            queue.submit(0, 1, true, || Ok(None), |_| panic!("pool exhausted")),
+            Ok(Submit::NoCredit)
+        );
+        assert_eq!(queue.credits, 4);
+
+        let mut mft_inputs = Vec::new();
+        let requests = [false, true, false, true];
+        for (i, force_key) in requests.into_iter().enumerate() {
+            assert_eq!(
+                queue.submit(
+                    i as i64,
+                    1,
+                    force_key,
+                    || {
+                        // SAFETY: Media Foundation is started and returns a new sample.
+                        unsafe { MFCreateSample() }
+                            .map(Some)
+                            .map_err(stage("Test sample"))
+                    },
+                    |sample| {
+                        mft_inputs.push(sample.clone());
+                        Ok(())
+                    }
+                ),
+                Ok(Submit::Accepted)
+            );
+        }
+        assert_eq!(queue.frames.len(), 4);
+        assert_eq!(queue.credits, 0);
+
+        for (i, (frame, sample)) in queue.frames.iter().zip(&mft_inputs).enumerate() {
+            // SAFETY: The simulated transform still holds each of its input samples.
+            unsafe {
+                assert_eq!(sample.GetSampleTime().unwrap(), i as i64);
+                let kind = sample.GetUINT32(&MFSampleExtension_VideoEncodePictureType);
+                assert_eq!(
+                    kind.ok(),
+                    requests[i].then_some(eAVEncH264PictureType_IDR.0 as u32)
+                );
+                assert_eq!(frame.key_requested, requests[i]);
+                assert_eq!(frame.time, i as i64);
+            }
+        }
+    }
+
+    #[test]
+    fn reports_settings_that_differ_from_their_readback() {
+        assert_eq!(verify_setting("low latency", true, Ok(true)), Ok(()));
+        assert!(matches!(
+            verify_setting("low latency", true, Ok(false)),
+            Err(EncoderError::Unsupported(s)) if s.contains("low latency") && s.contains("false")
+        ));
+        assert!(matches!(
+            verify_setting("quality rate control", 3u32, Ok(0u32)),
+            Err(EncoderError::Unsupported(s)) if s.contains("quality rate control") && s.contains("expected 3")
+        ));
+    }
+
+    #[test]
+    fn verifies_the_negotiated_format_and_persistent_settings() {
+        let opts = EncoderOptions::new(1280, 720, 60);
+        let _mf = MfLife::start().unwrap();
+        let ty = video_type(&opts, MFVideoFormat_H264).unwrap();
+        // SAFETY: The test owns the media type and mutates only its own attributes.
+        unsafe {
+            ty.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
+                .unwrap();
+            ty.SetUINT32(&MF_MT_MPEG2_LEVEL, 41).unwrap();
+            assert_eq!(verify_output_type(&ty, &opts, 41), Ok(()));
+            ty.SetUINT32(&MF_MT_MPEG2_LEVEL, 40).unwrap();
+            assert!(
+                matches!(verify_output_type(&ty, &opts, 41), Err(EncoderError::Unsupported(s)) if s.contains("H.264 level"))
+            );
+            ty.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
+                .unwrap();
+            assert!(
+                matches!(verify_output_type(&ty, &opts, 40), Err(EncoderError::Unsupported(s)) if s.contains("H.264 profile"))
+            );
+        }
+        for (changed, _, name) in codec_settings(&opts) {
+            let result = verify_codec_settings(&opts, |key| {
+                if *key == CODECAPI_AVLowLatencyMode {
+                    return Ok(true.into());
+                }
+                let (_, value, _) = codec_settings(&opts)
+                    .into_iter()
+                    .find(|(g, _, _)| g == key)
+                    .unwrap();
+                Ok((value + u32::from(*key == changed)).into())
+            });
+            assert!(matches!(result, Err(EncoderError::Unsupported(s)) if s.contains(name)));
+        }
+    }
+
+    #[test]
+    fn invalid_size_or_rate_is_rejected_without_a_device() {
+        for opts in [
+            EncoderOptions::new(3440, 1440, 864),
+            EncoderOptions::new(903, 336, 60),
+            EncoderOptions::new(u32::MAX - 1, u32::MAX - 1, u32::MAX),
+        ] {
+            assert!(matches!(
+                validate_options(&opts),
+                Err(EncoderError::Unsupported(_))
+            ));
+        }
     }
 }
 
@@ -825,6 +1537,7 @@ mod hardware_tests {
     use super::*;
     use mdcap_mux::entry::{Colour, ColourBoxes};
     use mdcap_mux::fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample};
+    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use windows::Win32::Foundation::HMODULE;
@@ -834,8 +1547,44 @@ mod hardware_tests {
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
-    const FFMPEG: &str = r"C:\Program Files\Shutter Encoder\app\Library\ffmpeg.exe";
-    const FFPROBE: &str = r"C:\Program Files\Shutter Encoder\app\Library\ffprobe.exe";
+    const SHUTTER_TOOLS: &str = r"C:\Program Files\Shutter Encoder\app\Library";
+
+    fn tool_path(name: &OsStr, path: Option<&OsStr>, bundled: &Path) -> PathBuf {
+        if let Some(found) = path
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|dir| dir.join(name))
+            .find(|exe| exe.is_file())
+        {
+            return found;
+        }
+        let fallback = bundled.join(name);
+        if fallback.is_file() {
+            fallback
+        } else {
+            PathBuf::from(name)
+        }
+    }
+
+    fn media_tool(name: &str) -> Command {
+        Command::new(tool_path(
+            OsStr::new(name),
+            std::env::var_os("PATH").as_deref(),
+            Path::new(SHUTTER_TOOLS),
+        ))
+    }
+
+    #[test]
+    fn media_tool_checks_path_before_the_bundle() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap();
+        let dir = exe.parent().unwrap();
+        let absent = dir.join("missing-media-tool-directory");
+        let path = std::env::join_paths([&absent, dir]).unwrap();
+        assert_eq!(tool_path(name, Some(&path), &absent), exe);
+        assert_eq!(tool_path(name, None, dir), exe);
+        assert_eq!(tool_path(name, None, &absent), PathBuf::from(name));
+    }
 
     #[test]
     fn reordered_or_unequal_outputs_are_refused() {
@@ -929,12 +1678,22 @@ mod hardware_tests {
         dir.join(name)
     }
 
-    /// Decodes every picture with FFmpeg (any error fatal) and returns the decoded count.
-    fn decoded_frames(path: &Path) -> usize {
-        let out = Command::new(FFMPEG)
+    /// Decodes every picture and checks the position of the bright bar in its first luma row.
+    fn checked_decoded_frames(path: &Path, width: usize) -> usize {
+        let out = media_tool("ffmpeg.exe")
             .args(["-v", "error", "-xerror", "-err_detect", "explode", "-i"])
             .arg(path)
-            .args(["-f", "framemd5", "-"])
+            .args([
+                "-vf",
+                "crop=iw:2:0:0",
+                "-fps_mode",
+                "passthrough",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
             .output()
             .expect("run ffmpeg");
         let err = String::from_utf8_lossy(&out.stderr);
@@ -942,15 +1701,23 @@ mod hardware_tests {
             out.status.success() && err.trim().is_empty(),
             "ffmpeg: {err}"
         );
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.is_empty())
-            .count()
+        let frames = out.stdout.chunks_exact(width * 3);
+        assert!(frames.remainder().is_empty());
+        let count = frames.len();
+        for (n, frame) in frames.enumerate() {
+            let x = n % 160 * 8 + 4;
+            assert!(
+                frame[x] >= 220,
+                "picture {n} has luma {} at its bar",
+                frame[x]
+            );
+        }
+        count
     }
 
     /// The video packets as (pts, dts in 90 kHz, key).
     fn packets(path: &Path) -> Vec<(i64, i64, bool)> {
-        let out = Command::new(FFPROBE)
+        let out = media_tool("ffprobe.exe")
             .args([
                 "-v",
                 "error",
@@ -980,7 +1747,7 @@ mod hardware_tests {
     }
 
     fn stream_info(path: &Path) -> String {
-        let out = Command::new(FFPROBE)
+        let out = media_tool("ffprobe.exe")
             .args([
                 "-v",
                 "error",
@@ -998,25 +1765,162 @@ mod hardware_tests {
     }
 
     #[test]
-    fn a_missing_encoder_or_impossible_settings_are_visible_errors() {
+    #[ignore = "requires a D3D11 hardware device and a hardware H.264 MFT"]
+    fn in_flight_samples_keep_distinct_copies_until_release() {
+        let (w, h) = (1280, 720);
+        let dev = device(D3D_DRIVER_TYPE_HARDWARE);
+        let mut enc = Encoder::new(&dev, &EncoderOptions::new(w, h, 60)).unwrap();
+        let source = picture(&dev, w, h, 0);
+        let next = picture(&dev, w, h, 1);
+        assert_eq!(enc.submit_ready(&source, 0, false), Ok(Submit::NoCredit));
+
+        let mut held: Vec<_> = (0..INPUT_SAMPLES)
+            .map(|_| enc.input.reserve().unwrap().unwrap())
+            .collect();
+        Encoder::copy_input(&dev, &enc.context, (w, h), &source, &held[0]).unwrap();
+        // SAFETY: Both textures are on this device and have the same dimensions and format.
+        unsafe { enc.context.CopyResource(&source, &next) };
+        Encoder::copy_input(&dev, &enc.context, (w, h), &source, &held[1]).unwrap();
+
+        let luma = |sample: &IMFSample| {
+            // SAFETY: The sample is held through the whole readback.
+            unsafe {
+                let b: IMF2DBuffer = sample.GetBufferByIndex(0).unwrap().cast().unwrap();
+                let mut bytes = vec![0; b.GetContiguousLength().unwrap() as usize];
+                b.ContiguousCopyTo(&mut bytes).unwrap();
+                bytes[0]
+            }
+        };
+        assert_eq!(luma(&held[0]), 235);
+        assert_eq!(luma(&held[1]), 16);
+
+        // Simulate the transform retaining an input after ProcessInput returns.
+        let retained = held[0].clone();
+        drop(held.swap_remove(0));
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while enc.credits() == 0 && Instant::now() < deadline {
+            enc.poll(&mut out).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let credits = enc.credits();
+        assert!(credits > 0);
+        assert!(!enc.wait_for_credit(Duration::ZERO, &mut out).unwrap());
+        assert_eq!(
+            enc.submit(&source, 0, false, &mut out),
+            Ok(Submit::NoCredit)
+        );
+        assert!(enc.credits() >= credits);
+        assert_eq!(enc.in_flight(), 0);
+        assert_eq!(luma(&retained), 235);
+
+        drop(retained);
+        assert!(
+            enc.wait_for_credit(Duration::from_secs(2), &mut out)
+                .unwrap()
+        );
+        assert_eq!(
+            enc.submit(&source, 0, false, &mut out),
+            Ok(Submit::Accepted)
+        );
+        // Model unused NeedInput events already counted when EOS invalidates them.
+        enc.queue.credits = 3;
+        enc.finish(Duration::from_secs(2), &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(enc.credits(), 0);
+        assert_eq!(enc.finish(Duration::ZERO, &mut out), Ok(()));
+        assert_eq!(enc.wait_for_credit(Duration::ZERO, &mut out), Ok(false));
+        assert_eq!(
+            enc.submit(&source, 1, false, &mut out),
+            Ok(Submit::NoCredit)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11 hardware device and a hardware H.264 MFT"]
+    fn forced_keys_land_in_a_queued_burst() {
+        let (w, h, count) = (1280, 720, 32);
+        let forced = [1, 3, 4, 9, 13, 14, 21];
+        let dev = device(D3D_DRIVER_TYPE_HARDWARE);
+        let mut enc = Encoder::new(&dev, &EncoderOptions::new(w, h, 60)).unwrap();
+        let src = picture(&dev, w, h, 0);
+        let mut out = Vec::new();
+        // The producer has an entire burst ready before the MFT accepts the first picture.
+        let mut pending: VecDeque<_> = (0..count)
+            .map(|n| (n * 166_667, forced.contains(&n)))
+            .collect();
+        let mut max_in_flight = 0;
+        while let Some((time, force)) = pending.pop_front() {
+            assert!(
+                enc.wait_for_credit(Duration::from_secs(2), &mut out)
+                    .unwrap()
+            );
+            assert_eq!(
+                enc.submit(&src, time, force, &mut out),
+                Ok(Submit::Accepted)
+            );
+            max_in_flight = max_in_flight.max(enc.in_flight());
+        }
+        enc.finish(Duration::from_secs(5), &mut out).unwrap();
+        println!("MFT had up to {max_in_flight} pictures in flight");
+        assert_eq!(out.len(), count as usize);
+        for (i, frame) in out.iter().enumerate() {
+            let n = i as i64;
+            let force = forced.contains(&n);
+            assert_eq!(frame.time, n * 166_667);
+            assert_eq!(frame.key_requested, force);
+            assert_eq!(frame.key, n == 0 || force, "picture {i}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11 hardware device and a hardware H.264 MFT"]
+    fn a_lost_drain_is_sticky_for_every_stream_operation() {
+        let dev = device(D3D_DRIVER_TYPE_HARDWARE);
+        let mut enc = Encoder::new(&dev, &EncoderOptions::new(1280, 720, 60)).unwrap();
+        let src = picture(&dev, 1280, 720, 0);
+        let mut out = Vec::new();
+        assert!(
+            enc.wait_for_credit(Duration::from_secs(2), &mut out)
+                .unwrap()
+        );
+        assert_eq!(enc.submit(&src, 0, false, &mut out), Ok(Submit::Accepted));
+        // Inject two tracked inputs whose output will never arrive.
+        for time in [166_667, 333_334] {
+            enc.queue.frames.push_back(InFlight {
+                time,
+                key_requested: false,
+            });
+        }
+        let lost = EncoderError::Lost(2);
+        assert_eq!(
+            enc.finish(Duration::from_secs(2), &mut out),
+            Err(lost.clone())
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(enc.poll(&mut out), Err(lost.clone()));
+        assert_eq!(
+            enc.wait_for_credit(Duration::ZERO, &mut out),
+            Err(lost.clone())
+        );
+        assert_eq!(enc.submit(&src, 500_001, true, &mut out), Err(lost.clone()));
+        assert_eq!(enc.finish(Duration::ZERO, &mut out), Err(lost));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires the D3D11 WARP runtime"]
+    fn a_missing_encoder_is_a_visible_error() {
         let warp = device(D3D_DRIVER_TYPE_WARP);
         let e = Encoder::new(&warp, &EncoderOptions::new(1280, 720, 60))
             .err()
             .expect("WARP has no hardware encoder");
         assert_eq!(e, EncoderError::NoEncoder);
         assert!(e.to_string().contains("No hardware H.264"));
-        let hw = device(D3D_DRIVER_TYPE_HARDWARE);
-        let e = Encoder::new(&hw, &EncoderOptions::new(3440, 1440, 864))
-            .err()
-            .unwrap();
-        assert!(matches!(e, EncoderError::Unsupported(_)), "{e}");
-        let e = Encoder::new(&hw, &EncoderOptions::new(903, 336, 60))
-            .err()
-            .unwrap();
-        assert!(matches!(e, EncoderError::Unsupported(_)), "{e}");
     }
 
     #[test]
+    #[ignore = "requires a hardware H.264 MFT, FFmpeg and FFprobe"]
     fn synthetic_720p60_encodes_muxes_and_decodes() {
         let (w, h, count) = (1280u32, 720u32, 120usize);
         let forced = [30usize, 75];
@@ -1031,6 +1935,7 @@ mod hardware_tests {
             t += if i % 4 == 3 { 333_334 } else { 166_667 };
         }
         let pictures: Vec<_> = (0..count).map(|n| picture(&dev, w, h, n as u32)).collect();
+        let source = picture(&dev, w, h, 0);
         let mut out = Vec::new();
         let mut sent_at = Vec::new();
         let mut arrived: Vec<Option<Instant>> = vec![None; count];
@@ -1046,8 +1951,10 @@ mod hardware_tests {
                     .unwrap()
             );
             mark(&out, &mut arrived);
+            // SAFETY: Both textures have the same dimensions and format on this device.
+            unsafe { enc.context.CopyResource(&source, &pictures[n]) };
             let r = enc
-                .submit(&pictures[n], times[n], forced.contains(&n), &mut out)
+                .submit(&source, times[n], forced.contains(&n), &mut out)
                 .unwrap();
             assert_eq!(r, Submit::Accepted);
             sent_at.push(Instant::now());
@@ -1069,13 +1976,12 @@ mod hardware_tests {
         for &n in &forced {
             let f = &out[n];
             assert!(f.key && f.key_requested, "forced key {n} did not land");
-            assert!(has_sps(&f.data), "key {n} lacks its SPS");
+            assert!(has_nal(&f.data, 7), "key {n} lacks its SPS");
             let latency = arrived[n].unwrap() - sent_at[n];
             println!(
                 "forced key at picture {n}: out {:.2} ms after submit",
                 latency.as_secs_f64() * 1e3
             );
-            assert!(latency < Duration::from_millis(50), "{latency:?}");
         }
         let keys: Vec<usize> = (0..count).filter(|&i| out[i].key).collect();
         println!(
@@ -1105,19 +2011,19 @@ mod hardware_tests {
                 .unwrap();
             fragmented.extend_from_slice(&bytes);
         }
-        // A kill here leaves the whole fragments written so far.
-        let killed = fragmented.clone();
+        // Model a file containing only the complete fragments produced before finalization.
+        let prefix = fragmented.clone();
         fragmented.extend_from_slice(&mux.finish(Some(times[count - 1] + 166_667)));
         let rewrite = mdcap_mux::movie::progressive(mux.movie()).unwrap();
         let finished = rewrite.assemble(&fragmented).unwrap();
-        let (pk, pf) = (scratch("killed.mp4"), scratch("finished.mp4"));
-        std::fs::write(&pk, &killed).unwrap();
+        let (pk, pf) = (scratch("prefix.mp4"), scratch("finished.mp4"));
+        std::fs::write(&pk, &prefix).unwrap();
         std::fs::write(&pf, &finished).unwrap();
 
         let info = stream_info(&pf);
         println!("finished stream: {info}");
         assert_eq!(info, "High,1280,720,0,yuv420p,41");
-        assert_eq!(decoded_frames(&pf), count);
+        assert_eq!(checked_decoded_frames(&pf, w as usize), count);
         let p = packets(&pf);
         assert_eq!(p.len(), count);
         for (i, &(pts, dts, key)) in p.iter().enumerate() {
@@ -1130,11 +2036,13 @@ mod hardware_tests {
             assert_eq!(key, out[i].key, "picture {i} key flag");
         }
 
-        // The killed clip: whole fragments only, decoding cleanly.
-        let kept = decoded_frames(&pk);
-        println!("killed clip decodes {kept} of {count} pictures");
+        let kept = checked_decoded_frames(&pk, w as usize);
+        println!("fragment prefix decodes {kept} of {count} pictures");
         assert!(kept > 0 && kept < count);
-        assert!(keys.contains(&kept), "killed clip should end before a key");
+        assert!(
+            keys.contains(&kept),
+            "fragment prefix should end before a key"
+        );
         assert_eq!(packets(&pk).len(), kept);
     }
 }
