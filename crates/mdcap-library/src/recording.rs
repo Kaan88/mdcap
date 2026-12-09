@@ -87,16 +87,30 @@ impl StartedRecording {
         Arc::clone(&self.lease)
     }
 
-    /// After `Finished` is journaled: releases the lease and removes the marker, so nothing
-    /// lists the recording as unfinished. If interrupted after journaling, R3b must remove
-    /// any remaining part before retiring the marker when both `Finished` and `clip.mp4` exist.
-    pub(crate) fn retire(self) -> io::Result<()> {
-        drop(self.lease);
+    pub(crate) fn owns_lease_alone(&self) -> bool {
+        Arc::strong_count(&self.lease) == 1
+    }
+
+    /// Removes the marker and syncs its directory while holding the lease. The journal lock
+    /// keeps a recovery claim from opening the marker just before it is unlinked and claiming
+    /// it after the lease is dropped. If interrupted after journaling, R3b must remove any
+    /// remaining part before retiring the marker when both `Finished` and `clip.mp4` exist.
+    pub(crate) fn retire(self, root: &Path) -> io::Result<()> {
+        self.retire_with(root, crate::sync_dir)
+    }
+
+    fn retire_with(
+        self,
+        root: &Path,
+        sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let _journal = lock_journal(root)?;
         crate::remove(&self.marker)?;
-        match self.marker.parent() {
-            Some(tmp) => crate::sync_dir(tmp),
-            None => Ok(()),
+        if let Some(tmp) = self.marker.parent() {
+            sync_dir(tmp)?;
         }
+        drop(self.lease);
+        Ok(())
     }
 }
 
@@ -274,7 +288,10 @@ struct JournalIds {
     deleted: BTreeSet<CaptureId>,
 }
 
-fn lock_journal(root: &Path) -> io::Result<File> {
+/// Waits for the recording journal lock. Finish and recovery hold their marker lease
+/// before taking this lock. Listing and claiming hold the journal lock when they probe
+/// an existing marker, so those probes must use nonblocking `try_lock*` calls.
+pub(crate) fn lock_journal(root: &Path) -> io::Result<File> {
     let file = open_journal_lock(root)?;
     // Queue behind the current holder. A lister can reacquire the lock between polling
     // attempts and make a starter time out and drop its lease before appending Created.
@@ -451,6 +468,31 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn retire_holds_the_lease_and_excludes_claims_through_directory_sync() {
+        let root = test_root("retire");
+        let started = start_recording(&root, &sample()).unwrap();
+        let id = started.id;
+        let marker = started.marker.clone();
+        let lease = Arc::downgrade(&started.lease);
+
+        assert!(claim_recording(&root, id).unwrap().is_none());
+        started
+            .retire_with(&root, |tmp| {
+                assert_eq!(lease.strong_count(), 1);
+                assert!(matches!(
+                    open_journal_lock(&root)?.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                assert!(!marker.exists());
+                crate::sync_dir(tmp)
+            })
+            .unwrap();
+        assert_eq!(lease.strong_count(), 0);
+        assert!(claim_recording(&root, id).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

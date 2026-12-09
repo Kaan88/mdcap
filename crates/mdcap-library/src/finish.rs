@@ -31,7 +31,10 @@ use mdcap_mux::{
     reader_frag::read_fragmented_index,
 };
 
-use crate::{CloseReport, FreeSpace, StartedRecording, append, journal_tail, lock, sync_dir};
+use crate::{
+    CloseReport, FreeSpace, StartedRecording, append, journal_tail, recording::lock_journal,
+    sync_dir,
+};
 
 /// The name of a finished recording's file.
 pub const CLIP_FILE: &str = "clip.mp4";
@@ -77,10 +80,9 @@ pub(crate) enum Step {
     PartRetired,
 }
 
-/// Finishes the recording; see the module doc. When `close.finished` is false the worker may
-/// still be writing. Finish leaves the part untouched and the worker holds its share of the
-/// lease until it exits. A part without a usable header or video sample is left for recovery
-/// (discarding an empty take is R14c).
+/// Finishes the recording once close reports success and the worker has released its share
+/// of the lease. Otherwise the part stays available for recovery when the worker exits.
+/// A part without a usable header or video sample is also left for recovery.
 pub fn finish_recording(
     root: &Path,
     started: StartedRecording,
@@ -97,7 +99,7 @@ pub(crate) fn finish_with(
     space: &dyn FreeSpace,
     checkpoint: impl Fn(Step) -> io::Result<()>,
 ) -> io::Result<Finish> {
-    if !close.finished {
+    if !close.finished || !started.owns_lease_alone() {
         return Err(io::Error::other(
             "The file worker did not drain; the part is left for recovery",
         ));
@@ -116,19 +118,23 @@ pub(crate) fn finish_with(
             scanned.whole_end, scanned.file_len
         )))
     };
+    let rewritten = rewritten.and_then(|temp| {
+        if let Err(error) = crate::publish(&temp, &clip, false) {
+            let _ = fs::remove_file(&temp);
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                return Err(Rewrote::Stopped(error));
+            }
+            return Err(skip("publish the rewrite")(error));
+        }
+        sync_dir(&directory).map_err(Rewrote::Stopped)?;
+        #[cfg(not(windows))]
+        crate::remove(&temp).map_err(Rewrote::Stopped)?;
+        Ok(())
+    });
 
     let mut fallback = None;
     let published = match rewritten {
-        Ok(temp) => {
-            if let Err(error) = crate::publish(&temp, &clip, false) {
-                let _ = fs::remove_file(&temp);
-                return Err(error);
-            }
-            sync_dir(&directory)?;
-            #[cfg(not(windows))]
-            crate::remove(&temp)?;
-            Published::Progressive
-        }
+        Ok(()) => Published::Progressive,
         Err(Rewrote::Stopped(e)) => return Err(e),
         Err(Rewrote::Skipped(why)) => {
             fallback = Some(why);
@@ -140,7 +146,7 @@ pub(crate) fn finish_with(
     checkpoint(Step::Published)?;
     let bytes = fs::metadata(&clip)?.len();
     {
-        let _lock = lock(root)?;
+        let _lock = lock_journal(root)?;
         let (mut file, tail) = journal_tail(root)?;
         append(
             &mut file,
@@ -161,7 +167,7 @@ pub(crate) fn finish_with(
         sync_dir(&directory)?;
     }
     checkpoint(Step::PartRetired)?;
-    started.retire()?;
+    started.retire(root)?;
     Ok(Finish {
         path: clip,
         published,

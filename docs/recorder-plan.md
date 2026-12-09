@@ -29,6 +29,7 @@ Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(
 R3b publication recovery:
 
 - If `Finished` is journaled and `clip.mp4` exists, delete any remaining part before retiring the marker.
+- If `clip.mp4` and the part both exist with no `Finished` entry, validate that the clip covers the part's samples, journal `Finished`, then delete the part. A progressive publication or a non-Windows hard-link publication can leave this state.
 - If `clip.mp4` exists with no part and no `Finished` entry, validate the clip and journal `Finished` before retiring the marker. The fragmented rename can leave this state if finishing is interrupted.
 
 ### Protocol additions

@@ -298,17 +298,23 @@ fn finish_after_editing_temp(
     let dir = started.directory.clone();
     finish_with(root, started, &done(), &PLENTY, |step| {
         if step == Step::Written {
-            let temp = fs::read_dir(&dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
-                .unwrap();
-            let mut file = fs::OpenOptions::new().read(true).write(true).open(temp)?;
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(rewrite_temp(&dir))?;
             edit(&mut file)?;
         }
         Ok(())
     })
     .unwrap()
+}
+
+fn rewrite_temp(dir: &Path) -> PathBuf {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+        .unwrap()
 }
 
 #[test]
@@ -386,12 +392,95 @@ fn an_undrained_worker_keeps_the_lease_until_it_exits() {
 }
 
 #[test]
+fn a_finished_report_cannot_override_an_outstanding_worker_lease() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let worker_lease = started.worker_lease();
+    let id = started.id;
+    let (dir, part) = (started.directory.clone(), started.part_path());
+    let raw = fs::read(&part).unwrap();
+
+    assert!(
+        finish_with(&root.0, started, &done(), &PLENTY, |step| {
+            panic!("finish reached {step:?} while the worker still held its lease")
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read(&part).unwrap(), raw);
+    assert!(!dir.join(CLIP_FILE).exists());
+    assert_eq!(temps(&dir), 0);
+    assert_eq!(finished_lines(&root.0), 0);
+    assert!(crate::claim_recording(&root.0, id).unwrap().is_none());
+    drop(worker_lease);
+    assert!(crate::claim_recording(&root.0, id).unwrap().is_some());
+}
+
+#[test]
+fn finish_waits_for_the_recording_journal_lock() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let root = &root.0;
+    let journal = lock_journal(root).unwrap();
+    let (published, after_publish) = mpsc::channel();
+    let (finished, after_finish) = mpsc::channel();
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let result = finish_with(root, started, &done(), &PLENTY, |step| {
+                if step == Step::Published {
+                    published.send(()).unwrap();
+                }
+                Ok(())
+            });
+            finished.send(result).unwrap();
+        });
+        let published = after_publish.recv_timeout(Duration::from_secs(10));
+        let early = published
+            .is_ok()
+            .then(|| after_finish.recv_timeout(Duration::from_millis(2250)));
+        drop(journal);
+        published.unwrap();
+        assert!(matches!(early, Some(Err(mpsc::RecvTimeoutError::Timeout))));
+        after_finish
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+    });
+    assert_eq!(finished_lines(root), 1);
+}
+
+#[test]
+fn a_failed_rewrite_publication_can_still_publish_the_part() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let dir = started.directory.clone();
+    let raw = fs::read(started.part_path()).unwrap();
+    let f = finish_with(&root.0, started, &done(), &PLENTY, |step| {
+        if step == Step::Verified {
+            fs::remove_file(rewrite_temp(&dir))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(f.published, Published::Fragmented);
+    assert!(
+        f.fallback
+            .unwrap()
+            .contains("could not publish the rewrite")
+    );
+    assert_eq!(fs::read(f.path).unwrap(), raw);
+    assert_eq!(temps(&dir), 0);
+    assert_eq!(finished_lines(&root.0), 1);
+}
+
+#[test]
 fn an_existing_clip_is_never_overwritten_and_the_part_stays() {
     let root = Root::new();
     let started = recorded(&root.0);
     let (dir, part) = (started.directory.clone(), started.part_path());
     fs::write(dir.join(CLIP_FILE), b"someone else's").unwrap();
-    assert!(finish_recording(&root.0, started, &done(), &PLENTY).is_err());
+    let error = finish_recording(&root.0, started, &done(), &PLENTY).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert!(part.exists());
     assert_eq!(fs::read(dir.join(CLIP_FILE)).unwrap(), b"someone else's");
     assert_eq!(temps(&dir), 0);
