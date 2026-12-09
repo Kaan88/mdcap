@@ -133,6 +133,8 @@ pub enum Event {
     },
     /// The child printed `failed` with a reason.
     Failed(ChildId, String),
+    /// The child provided diagnostic detail for the log only.
+    Diagnostic(ChildId, String),
     /// The child printed a line the protocol could not read; the text says what was wrong.
     BadLine(ChildId, String),
     /// Writing the capture line to the child's standard input failed.
@@ -152,6 +154,7 @@ impl Event {
             Event::StartFailed(c, _)
             | Event::Ready(c)
             | Event::Failed(c, _)
+            | Event::Diagnostic(c, _)
             | Event::BadLine(c, _)
             | Event::WriteFailed(c, _)
             | Event::Exited(c, _)
@@ -527,6 +530,10 @@ impl Standby {
             }
             (phase, Event::BadLine(_, text)) => {
                 out.push(Action::Log(format!("child: unreadable line: {text}")));
+                phase
+            }
+            (phase, Event::Diagnostic(_, text)) => {
+                out.push(Action::Log(format!("child: {text}")));
                 phase
             }
             (phase, event) => {

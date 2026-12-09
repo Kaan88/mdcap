@@ -49,7 +49,7 @@ mod video;
 
 /// How long a recorder with no client and nothing armed waits before it exits.
 pub const IDLE_EXIT: Duration = Duration::from_secs(60);
-/// The maximum time between Arm and Accept.
+/// Maximum picker silence while armed. The picker sends periodic snapshots while choosing.
 pub const ABANDON: Duration = Duration::from_secs(30);
 /// How often the control loop looks at the clock when no input arrives.
 const TICK: Duration = Duration::from_millis(500);
@@ -62,7 +62,7 @@ const FLUSH: Duration = Duration::from_millis(500);
 /// The pause after a failed accept.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-trait Effects {
+pub(crate) trait Effects {
     fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch;
 
     fn validate(&self, _: &Command, _: &Status) -> Result<(), ControlError> {
@@ -70,7 +70,7 @@ trait Effects {
     }
 }
 
-enum Dispatch {
+pub(crate) enum Dispatch {
     Pending,
     Done(Option<WorkerEvent>),
 }
@@ -107,7 +107,7 @@ struct Picker {
 }
 
 /// The recorder serializes client requests and worker updates.
-struct Host<W: Effects> {
+pub(crate) struct Host<W: Effects> {
     recorder: Recorder,
     worker: W,
     pending: usize,
@@ -120,7 +120,7 @@ struct Host<W: Effects> {
 }
 
 impl<W: Effects> Host<W> {
-    fn new(session: SessionToken, worker: W, now: Instant) -> Self {
+    pub(crate) fn new(session: SessionToken, worker: W, now: Instant) -> Self {
         let recorder = Recorder::new(session);
         let pushed = recorder.status().sequence;
         Self {
@@ -175,6 +175,12 @@ impl<W: Effects> Host<W> {
             handle_request_with(&mut self.recorder, frame, |command, status| {
                 self.worker.validate(command, status)
             });
+        if let Some(picker) = &mut self.picker
+            && picker.client == client
+            && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
+        {
+            picker.armed_at = now;
+        }
         let status = self.recorder.status();
         if was_idle
             && status.phase == Phase::Arming

@@ -127,6 +127,16 @@ fn a_cancelled_recording_pick_ends_cleanly_without_a_failure() {
 }
 
 #[test]
+fn diagnostic_details_are_logged_without_marking_the_pick_failed() {
+    let mut m = busy_machine();
+    let child = cur(&m);
+    let out = m.step(Event::Diagnostic(child, "recorder detail".into()), 120);
+    assert!(out.iter().any(|action| matches!(action, Action::Log(text) if text.contains("recorder detail"))));
+    assert_eq!(m.word(), "busy");
+    assert_eq!(m.failures(), 0);
+}
+
+#[test]
 fn done_ends_the_capture_starts_the_next_child_at_once_and_the_old_one_lingers() {
     let mut m = busy_machine();
     visible(&mut m, 130);
