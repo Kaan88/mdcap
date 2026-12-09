@@ -2,13 +2,15 @@ use super::*;
 use crate::{QueueLimits, RecFileStatus, RecFileWorker, RecordingStart, start_recording};
 use mdcap_model::{geom::Rect, journal, names::Fields};
 use mdcap_mux::fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample};
+use mdcap_mux::reader::read_sample;
 use mdcap_mux::sink::FragmentBatch;
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const HEADER: &[u8] = include_bytes!("../../mdcap-mux/tests/fixtures/h264-720.header");
@@ -53,30 +55,18 @@ fn done() -> CloseReport {
 
 /// Starts a recording and writes four real key frames through the file worker.
 fn recorded(root: &Path) -> StartedRecording {
-    let started = start_recording(
-        root,
-        &RecordingStart {
-            time_ms: 10,
-            fields: Fields {
-                year: 2026,
-                month: 12,
-                day: 7,
-                app: "Edge".into(),
-                title: "A page".into(),
-                ..Fields::default()
-            },
-            region: Rect::new(0, 0, 1280, 720),
-            source: "wgc",
-            extra_meta: "codec=h264\n",
-        },
-    )
-    .unwrap();
+    let (started, worker) = recording_worker(root, Arc::new(PLENTY));
+    assert!(worker.close(Duration::from_secs(10)).finished);
+    started
+}
+
+fn recording_worker(root: &Path, space: Arc<dyn FreeSpace>) -> (StartedRecording, RecFileWorker) {
+    let started = start_fixture(root);
     let limits = QueueLimits {
         max_bytes: usize::MAX,
         max_age: Duration::from_secs(3600),
     };
-    let (mut w, _rx) =
-        RecFileWorker::start(&started.part_path(), limits, Arc::new(Space(u64::MAX))).unwrap();
+    let (mut w, _rx) = RecFileWorker::start(&started, limits, space).unwrap();
     let key = [HEADER, IDR].concat();
     let format = VideoFormat {
         codec: Codec::H264,
@@ -98,8 +88,28 @@ fn recorded(root: &Path) -> StartedRecording {
     let bytes = writer.finish(Some(4 * SECOND));
     w.submit(FragmentBatch::take(&mut writer, bytes), 4 * SECOND)
         .unwrap();
-    assert!(w.close(Duration::from_secs(10)).finished);
-    started
+    (started, w)
+}
+
+fn start_fixture(root: &Path) -> StartedRecording {
+    start_recording(
+        root,
+        &RecordingStart {
+            time_ms: 10,
+            fields: Fields {
+                year: 2026,
+                month: 12,
+                day: 7,
+                app: "Edge".into(),
+                title: "A page".into(),
+                ..Fields::default()
+            },
+            region: Rect::new(0, 0, 1280, 720),
+            source: "wgc",
+            extra_meta: "codec=h264\n",
+        },
+    )
+    .unwrap()
 }
 
 /// Every sample's bytes of a file, read through its index.
@@ -167,6 +177,24 @@ fn finish_publishes_a_verified_progressive_clip_and_retires_part_and_marker() {
 }
 
 #[test]
+fn finish_verifies_interleaved_video_and_audio() {
+    let root = Root::new();
+    let started = start_fixture(&root.0);
+    let part = started.part_path();
+    fs::write(
+        &part,
+        include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-phase-521-56930bc.fragmented.mp4"),
+    )
+    .unwrap();
+    let before = payloads(&part, true);
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|samples| !samples.is_empty()));
+    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    assert_eq!(f.published, Published::Progressive);
+    assert_eq!(payloads(&f.path, false), before);
+}
+
+#[test]
 fn low_space_publishes_the_fragmented_part_by_rename() {
     let root = Root::new();
     let started = recorded(&root.0);
@@ -185,20 +213,176 @@ fn low_space_publishes_the_fragmented_part_by_rename() {
 }
 
 #[test]
-fn an_undrained_worker_touches_nothing() {
+fn a_damaged_middle_moof_preserves_the_entire_part_as_the_clip() {
     let root = Root::new();
     let started = recorded(&root.0);
+    let part = started.part_path();
+    let mut raw = fs::read(&part).unwrap();
+    let mut at = 0;
+    let mut moofs = 0;
+    while at < raw.len() {
+        let size = u32::from_be_bytes(raw[at..at + 4].try_into().unwrap()) as usize;
+        if &raw[at + 4..at + 8] == b"moof" {
+            moofs += 1;
+            if moofs == 2 {
+                // Damage the second moof's size, leaving the later boxes intact.
+                raw[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+                break;
+            }
+        }
+        at += size;
+    }
+    assert_eq!(moofs, 2);
+    fs::write(&part, &raw).unwrap();
+    let scan = read_fragmented_index(&mut File::open(&part).unwrap()).unwrap();
+    assert_eq!(scan.fragments, 1);
+    assert!(scan.whole_end < scan.file_len);
+
+    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    assert_eq!(f.published, Published::Fragmented);
+    assert!(f.fallback.unwrap().contains(scan.problem.unwrap()));
+    assert_eq!(fs::read(&f.path).unwrap(), raw);
+    assert_eq!(f.bytes, raw.len() as u64);
+}
+
+#[test]
+fn a_corrupted_middle_sample_rejects_the_rewrite() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let raw = fs::read(started.part_path()).unwrap();
+    let dir = started.directory.clone();
+    let f = finish_after_editing_temp(&root.0, started, |file| {
+        let movie = read_index(file)?;
+        let offset = movie.tracks[0].samples[1].offset;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut byte = [0];
+        file.read_exact(&mut byte)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&[byte[0] ^ 1])
+    });
+    assert_eq!(f.published, Published::Fragmented);
+    assert!(f.fallback.unwrap().contains("sample bytes"));
+    assert_eq!(fs::read(&f.path).unwrap(), raw);
+    assert_eq!(temps(&dir), 0);
+}
+
+#[test]
+fn swapped_interior_offsets_are_rejected_even_with_identical_sample_bytes() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let raw = fs::read(started.part_path()).unwrap();
+    let f = finish_after_editing_temp(&root.0, started, |file| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let stco = bytes.windows(4).position(|tag| tag == b"stco").unwrap();
+        assert_eq!(
+            u32::from_be_bytes(bytes[stco + 8..stco + 12].try_into().unwrap()),
+            4
+        );
+        // The four source samples are identical. Swapping the middle chunk offsets leaves
+        // every payload and timestamp unchanged but points each sample at the wrong range.
+        bytes[stco + 16..stco + 24].rotate_left(4);
+        file.seek(SeekFrom::Start((stco + 16) as u64))?;
+        file.write_all(&bytes[stco + 16..stco + 24])
+    });
+    assert_eq!(f.published, Published::Fragmented);
+    assert!(f.fallback.unwrap().contains("sample offset"));
+    assert_eq!(fs::read(&f.path).unwrap(), raw);
+}
+
+fn finish_after_editing_temp(
+    root: &Path,
+    started: StartedRecording,
+    edit: impl Fn(&mut File) -> io::Result<()>,
+) -> Finish {
+    let dir = started.directory.clone();
+    finish_with(root, started, &done(), &PLENTY, |step| {
+        if step == Step::Written {
+            let temp = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+                .unwrap();
+            let mut file = fs::OpenOptions::new().read(true).write(true).open(temp)?;
+            edit(&mut file)?;
+        }
+        Ok(())
+    })
+    .unwrap()
+}
+
+#[test]
+fn duration_follows_the_furthest_presentation_end() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let mut movie = read_fragmented_index(&mut File::open(started.part_path()).unwrap())
+        .unwrap()
+        .movie;
+    let video = &mut movie.tracks[0];
+    video.samples[2].cto = 2 * video.timescale as i32;
+    assert_eq!(duration_ms(&movie), 5000);
+}
+
+#[test]
+fn creating_a_rewrite_temp_skips_a_name_owned_by_another_writer() {
+    let root = Root::new();
+    fs::create_dir(&root.0).unwrap();
+    let existing = root.0.join(format!(".mdcap-{}-0.tmp", std::process::id()));
+    fs::write(&existing, b"someone else's temp").unwrap();
+    let counter = AtomicU64::new(0);
+    let (path, _) = crate::create_sibling_temp(&root.0, false, &counter).unwrap();
+    assert_ne!(path, existing);
+    assert_eq!(fs::read(&existing).unwrap(), b"someone else's temp");
+}
+
+struct BlockedSpace {
+    entered: mpsc::Sender<()>,
+    permit: Mutex<mpsc::Receiver<()>>,
+}
+
+impl FreeSpace for BlockedSpace {
+    fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+        self.entered.send(()).unwrap();
+        let _ = self.permit.lock().unwrap().recv();
+        Ok(u64::MAX)
+    }
+}
+
+#[test]
+fn an_undrained_worker_keeps_the_lease_until_it_exits() {
+    let root = Root::new();
+    let (entered, blocked) = mpsc::channel();
+    let (permit, wait) = mpsc::channel();
+    let (started, worker) = recording_worker(
+        &root.0,
+        Arc::new(BlockedSpace {
+            entered,
+            permit: Mutex::new(wait),
+        }),
+    );
+    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+    let id = started.id;
     let (dir, part) = (started.directory.clone(), started.part_path());
     let raw = fs::read(&part).unwrap();
-    let mut close = done();
-    close.finished = false;
+    let close = worker.close(Duration::ZERO);
+    assert!(!close.finished);
     assert!(finish_recording(&root.0, started, &close, &PLENTY).is_err());
     assert_eq!(fs::read(&part).unwrap(), raw);
     assert!(!dir.join(CLIP_FILE).exists());
     assert_eq!(finished_lines(&root.0), 0);
     let left = crate::unfinished_recordings(&root.0).unwrap();
     assert_eq!(left.len(), 1);
-    assert!(!left[0].leased);
+    assert!(left[0].leased);
+    assert!(crate::claim_recording(&root.0, id).unwrap().is_none());
+    drop(permit);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::claim_recording(&root.0, id).unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the writer kept the lease after exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -214,8 +398,8 @@ fn an_existing_clip_is_never_overwritten_and_the_part_stays() {
     assert_eq!(finished_lines(&root.0), 0);
 }
 
-/// Stops the finish at each point (as a kill would) and checks that the recording is never
-/// lost: the part, or a verified clip, holds every sample.
+/// Injects an error after each completed step and checks that the part or published clip
+/// holds every sample.
 #[test]
 fn interrupt_at_each_point_never_loses_the_recording() {
     for stop in [
@@ -250,6 +434,37 @@ fn interrupt_at_each_point_never_loses_the_recording() {
         );
         // The marker stays for recovery until the very end.
         assert_eq!(crate::unfinished_recordings(&root.0).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn interrupted_fragmented_publish_leaves_media_for_recovery() {
+    for stop in [Step::Published, Step::Journaled, Step::PartRetired] {
+        let root = Root::new();
+        let started = recorded(&root.0);
+        let part = started.part_path();
+        let dir = started.directory.clone();
+        let id = started.id;
+        let before = fs::read(&part).unwrap();
+        let result = finish_with(&root.0, started, &done(), &Space(SCRATCH_MARGIN), |step| {
+            if step == stop {
+                Err(io::Error::other("interrupted"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            part.exists(),
+            cfg!(not(windows)) && stop != Step::PartRetired,
+            "{stop:?}"
+        );
+        assert_eq!(fs::read(dir.join(CLIP_FILE)).unwrap(), before);
+        assert_eq!(
+            finished_lines(&root.0),
+            usize::from(stop >= Step::Journaled)
+        );
+        assert!(crate::claim_recording(&root.0, id).unwrap().is_some());
     }
 }
 

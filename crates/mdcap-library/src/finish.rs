@@ -4,17 +4,17 @@
 //! `clip.part.mp4` into `clip.mp4`, in this order, each step durable before the next:
 //!
 //! 1. the part's index is read by a streaming range scan ([`read_fragmented_index`]);
-//! 2. if free space allows, [`progressive`] describes the ordinary file and it is written to a
-//!    sibling temp: the header, then each source range copied in bounded chunks;
+//! 2. if the scan covers the whole part and free space allows, [`progressive`] describes the
+//!    ordinary file and it is written to a sibling temp: the header, then each source range
+//!    copied in bounded chunks;
 //! 3. the temp is read back with the finished-file reader and its sample table compared with
-//!    the part's (count, sizes, times, durations, offsets, keys), plus the first and last
-//!    sample's bytes of every track;
+//!    the part's, including every sample's bytes;
 //! 4. the temp is published as `clip.mp4` by atomic rename (never over an existing file) and
 //!    the folder is synced;
 //! 5. `Finished` is journaled, the part is deleted, and the marker (the lease) is retired.
 //!
-//! If space is short, or the rewrite or its check fails, the fragmented part itself is renamed
-//! to `clip.mp4`: it still plays and [`mdcap_mux::reader_frag`] reads it. The part is only
+//! If the scan stops early, space is short, or the rewrite or its check fails, the fragmented
+//! part itself is renamed to `clip.mp4` and retains all its bytes. The part is only
 //! ever deleted after a verified replacement is published, so an interruption anywhere leaves
 //! the part, the published clip, or both, for recovery (R3b).
 
@@ -22,13 +22,12 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use mdcap_model::journal::Record;
 use mdcap_mux::{
-    movie::{Movie, progressive},
-    reader::{read_index, read_sample},
+    movie::{Movie, Rewrite, progressive},
+    reader::read_index,
     reader_frag::read_fragmented_index,
 };
 
@@ -79,9 +78,9 @@ pub(crate) enum Step {
 }
 
 /// Finishes the recording; see the module doc. When `close.finished` is false the worker may
-/// still be writing, so nothing is touched: the lease is released and the error says to leave
-/// the part for recovery. A part without a usable header or video sample is an error too and
-/// is left as it is (discarding an empty take is R14c).
+/// still be writing. Finish leaves the part untouched and the worker holds its share of the
+/// lease until it exits. A part without a usable header or video sample is left for recovery
+/// (discarding an empty take is R14c).
 pub fn finish_recording(
     root: &Path,
     started: StartedRecording,
@@ -99,7 +98,6 @@ pub(crate) fn finish_with(
     checkpoint: impl Fn(Step) -> io::Result<()>,
 ) -> io::Result<Finish> {
     if !close.finished {
-        started.release();
         return Err(io::Error::other(
             "The file worker did not drain; the part is left for recovery",
         ));
@@ -107,23 +105,34 @@ pub(crate) fn finish_with(
     let directory = started.directory.clone();
     let part = started.part_path();
     let clip = directory.join(CLIP_FILE);
-    let movie = read_fragmented_index(&mut File::open(&part)?)?.movie;
-    let duration_ms = duration_ms(&movie);
+    let scanned = read_fragmented_index(&mut File::open(&part)?)?;
+    let duration_ms = duration_ms(&scanned.movie);
+    let rewritten = if scanned.problem.is_none() && scanned.whole_end == scanned.file_len {
+        rewrite(&part, &directory, &scanned.movie, space, &checkpoint)
+    } else {
+        let why = scanned.problem.unwrap_or("unindexed bytes at end of file");
+        Err(Rewrote::Skipped(format!(
+            "fragment scan stopped after {} of {} bytes: {why}",
+            scanned.whole_end, scanned.file_len
+        )))
+    };
 
     let mut fallback = None;
-    let published = match rewrite(&part, &directory, &movie, space, &checkpoint) {
+    let published = match rewritten {
         Ok(temp) => {
-            let done = crate::publish(&temp, &clip, false).and_then(|()| sync_dir(&directory));
-            if done.is_err() {
+            if let Err(error) = crate::publish(&temp, &clip, false) {
                 let _ = fs::remove_file(&temp);
+                return Err(error);
             }
-            done?;
+            sync_dir(&directory)?;
+            #[cfg(not(windows))]
+            crate::remove(&temp)?;
             Published::Progressive
         }
         Err(Rewrote::Stopped(e)) => return Err(e),
         Err(Rewrote::Skipped(why)) => {
             fallback = Some(why);
-            publish_part(&part, &clip)?;
+            crate::publish(&part, &clip, false)?;
             sync_dir(&directory)?;
             Published::Fragmented
         }
@@ -145,7 +154,9 @@ pub(crate) fn finish_with(
         )?;
     }
     checkpoint(Step::Journaled)?;
-    if published == Published::Progressive {
+    // The non-Windows publisher leaves the original hard link in place. Retire it only
+    // after the destination is durable and Finished has been journaled.
+    if published == Published::Progressive || cfg!(not(windows)) {
         crate::remove(&part)?;
         sync_dir(&directory)?;
     }
@@ -160,12 +171,12 @@ pub(crate) fn finish_with(
     })
 }
 
-/// The movie's length: the furthest track end, in milliseconds.
+/// The movie's presentation length, rounded up to a millisecond.
 fn duration_ms(movie: &Movie) -> u64 {
     let end = movie
         .tracks
         .iter()
-        .map(|t| t.end_100ns())
+        .map(|t| t.presentation_end_100ns())
         .max()
         .unwrap_or(0);
     (end.max(0) as u64).div_ceil(10_000)
@@ -177,8 +188,6 @@ enum Rewrote {
     /// The rewrite could not run or did not verify; publish the part instead.
     Skipped(String),
 }
-
-static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Writes and verifies the progressive temp; returns its path.
 fn rewrite(
@@ -199,19 +208,16 @@ fn rewrite(
         }
         Err(e) => return Err(Rewrote::Skipped(format!("free space unknown: {e}"))),
     }
-    let temp = directory.join(format!(
-        ".mdcap-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let (temp, out) = crate::create_sibling_temp(directory, false, &crate::NEXT_TEMP)
+        .map_err(skip("create the temp"))?;
     let result = (|| {
-        let mut out = crate::create_temp(&temp, false).map_err(skip("create the temp"))?;
+        let mut out = out;
         let mut src = File::open(part).map_err(skip("open the part"))?;
         copy_plan(&mut src, &mut out, &plan).map_err(skip("write the temp"))?;
         out.sync_all().map_err(skip("sync the temp"))?;
         drop(out);
         checkpoint(Step::Written).map_err(Rewrote::Stopped)?;
-        verify(&mut src, &temp, movie, plan.len())?;
+        verify(&mut src, &temp, movie, &plan)?;
         checkpoint(Step::Verified).map_err(Rewrote::Stopped)
     })();
     match result {
@@ -227,7 +233,7 @@ fn skip(what: &'static str) -> impl Fn(io::Error) -> Rewrote {
     move |e| Rewrote::Skipped(format!("could not {what}: {e}"))
 }
 
-fn copy_plan(src: &mut File, out: &mut File, plan: &mdcap_mux::movie::Rewrite) -> io::Result<()> {
+fn copy_plan(src: &mut File, out: &mut File, plan: &Rewrite) -> io::Result<()> {
     out.write_all(&plan.header)?;
     let mut buf = vec![0u8; CHUNK];
     for c in &plan.copies {
@@ -244,49 +250,65 @@ fn copy_plan(src: &mut File, out: &mut File, plan: &mdcap_mux::movie::Rewrite) -
 }
 
 /// Reads the temp back with the finished-file reader and compares it with the part's movie.
-fn verify(part: &mut File, temp: &Path, movie: &Movie, len: u64) -> Result<(), Rewrote> {
+fn verify(part: &mut File, temp: &Path, movie: &Movie, plan: &Rewrite) -> Result<(), Rewrote> {
     let bad = |why: &str| Rewrote::Skipped(format!("the rewrite did not verify: {why}"));
     let mut file = File::open(temp).map_err(skip("open the temp"))?;
-    if file.metadata().map_err(skip("read the temp"))?.len() != len {
+    if file.metadata().map_err(skip("read the temp"))?.len() != plan.len() {
         return Err(bad("wrong length"));
     }
     let read = read_index(&mut file).map_err(|e| bad(&e.to_string()))?;
     if read.tracks.len() != movie.tracks.len() {
         return Err(bad("track count"));
     }
+    let mut source = vec![0u8; CHUNK];
+    let mut rewritten = vec![0u8; CHUNK];
     for (a, b) in movie.tracks.iter().zip(&read.tracks) {
-        if (a.id, a.kind, a.timescale, &a.entry) != (b.id, b.kind, b.timescale, &b.entry)
+        if (a.id, a.kind, a.timescale, a.width, a.height, &a.entry)
+            != (b.id, b.kind, b.timescale, b.width, b.height, &b.entry)
             || a.samples.len() != b.samples.len()
         {
             return Err(bad("track description or sample count"));
         }
-        let same = a.samples.iter().zip(&b.samples).all(|(x, y)| {
-            (x.size, x.time, x.duration, x.cto, x.key) == (y.size, y.time, y.duration, y.cto, y.key)
-        });
-        if !same {
-            return Err(bad("sample table"));
-        }
-        let ends = [
-            a.samples.first().zip(b.samples.first()),
-            a.samples.last().zip(b.samples.last()),
-        ];
-        for (x, y) in ends.into_iter().flatten() {
-            let px = read_sample(part, x).map_err(skip("read the part"))?;
-            let py = read_sample(&mut file, y).map_err(skip("read the temp"))?;
-            if px != py {
-                return Err(bad("sample bytes"));
+        // The plan's copy ranges and each track's source offsets are in file order.
+        let mut copies = plan.copies.iter();
+        let mut copy = copies.next();
+        let mut dest = plan.header.len() as u64;
+        for (x, y) in a.samples.iter().zip(&b.samples) {
+            if (x.size, x.time, x.duration, x.cto, x.key)
+                != (y.size, y.time, y.duration, y.cto, y.key)
+            {
+                return Err(bad("sample table"));
+            }
+            let end = x.offset + u64::from(x.size);
+            while let Some(range) = copy {
+                if end <= range.offset + range.len {
+                    break;
+                }
+                dest += range.len;
+                copy = copies.next();
+            }
+            let range = copy.ok_or_else(|| bad("sample offset"))?;
+            if x.offset < range.offset || y.offset != dest + (x.offset - range.offset) {
+                return Err(bad("sample offset"));
+            }
+            part.seek(SeekFrom::Start(x.offset))
+                .map_err(skip("seek the part"))?;
+            file.seek(SeekFrom::Start(y.offset))
+                .map_err(skip("seek the temp"))?;
+            let mut left = x.size as usize;
+            while left > 0 {
+                let n = left.min(CHUNK);
+                part.read_exact(&mut source[..n])
+                    .map_err(skip("read the part"))?;
+                file.read_exact(&mut rewritten[..n])
+                    .map_err(skip("read the temp"))?;
+                if source[..n] != rewritten[..n] {
+                    return Err(bad("sample bytes"));
+                }
+                left -= n;
             }
         }
     }
-    Ok(())
-}
-
-/// The low-space form: renames the part to `clip.mp4` (never over an existing file).
-fn publish_part(part: &Path, clip: &Path) -> io::Result<()> {
-    crate::publish(part, clip, false)?;
-    // Off Windows `publish` links; the clip now holds the same file, so the name can go.
-    #[cfg(not(windows))]
-    crate::remove(part)?;
     Ok(())
 }
 

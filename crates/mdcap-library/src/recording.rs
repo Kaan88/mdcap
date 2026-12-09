@@ -19,6 +19,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use mdcap_model::{
@@ -55,10 +56,10 @@ pub struct RecordingStart<'a> {
 
 /// A recording whose marker, folder, metadata and journal line are all durable.
 ///
-/// The marker file stays open and exclusively locked as the lease while this value lives.
-/// **The recorder must keep this value alive until R3a has published `clip.mp4`**: once the
-/// lease is gone, recovery may claim the recording. Dropping it or calling [`release`] gives
-/// up the lease but leaves the marker, which only finishing or recovery removes.
+/// The marker stays exclusively locked while this value or its file worker holds the lease.
+/// Keep this value through finish so recovery cannot claim the recording during publication.
+/// If the worker outlives finish, it keeps the lease until it exits. Dropping this value
+/// or calling [`release`] leaves the marker for finishing or recovery to remove.
 ///
 /// [`release`]: StartedRecording::release
 pub struct StartedRecording {
@@ -68,7 +69,7 @@ pub struct StartedRecording {
     pub directory: PathBuf,
     /// `tmp/<id>.recording`.
     pub marker: PathBuf,
-    lease: File,
+    lease: Arc<File>,
 }
 
 impl StartedRecording {
@@ -77,14 +78,18 @@ impl StartedRecording {
         self.directory.join(PART_FILE)
     }
 
-    /// Gives up the lease explicitly (after `clip.mp4` is published, or on abandoning).
+    /// Gives up the recorder's share of the lease. The file worker keeps its share until exit.
     pub fn release(self) {
         drop(self.lease);
     }
 
+    pub(crate) fn worker_lease(&self) -> Arc<File> {
+        Arc::clone(&self.lease)
+    }
+
     /// After `Finished` is journaled: releases the lease and removes the marker, so nothing
-    /// lists the recording as unfinished. A failure leaves a marker whose recording is
-    /// finished; recovery (R3b) sees the journal line and only retires it.
+    /// lists the recording as unfinished. If interrupted after journaling, R3b must remove
+    /// any remaining part before retiring the marker when both `Finished` and `clip.mp4` exist.
     pub(crate) fn retire(self) -> io::Result<()> {
         drop(self.lease);
         crate::remove(&self.marker)?;
@@ -208,7 +213,7 @@ pub(crate) fn start_with(
         id,
         directory,
         marker,
-        lease,
+        lease: Arc::new(lease),
     })
 }
 

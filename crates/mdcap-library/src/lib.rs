@@ -2027,19 +2027,7 @@ fn write_through(
     replace: bool,
     hidden: bool,
 ) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (temp, mut file) = loop {
-        let temp = parent.join(format!(
-            ".mdcap-{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match create_temp(&temp, hidden) {
-            Ok(file) => break (temp, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    };
+    let (temp, mut file) = create_sibling_temp(parent, hidden, &NEXT_TEMP)?;
     let result = file
         .lock()
         .and_then(|()| file.write_all(bytes))
@@ -2052,6 +2040,27 @@ fn write_through(
         reveal(path)?;
     }
     Ok(())
+}
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+fn create_sibling_temp(
+    parent: &Path,
+    hidden: bool,
+    next: &AtomicU64,
+) -> io::Result<(PathBuf, File)> {
+    loop {
+        let temp = parent.join(format!(
+            ".mdcap-{}-{}.tmp",
+            std::process::id(),
+            next.fetch_add(1, Ordering::Relaxed)
+        ));
+        match create_temp(&temp, hidden) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(windows)]
