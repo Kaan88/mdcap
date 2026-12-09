@@ -537,6 +537,82 @@ fn check() -> ResultBox<()> {
     {
         println!("standby {name} min/median/max us {}", summary(times));
     }
+    record_picker(&folder)?;
+    Ok(())
+}
+
+/// Two scripted runs of the recording picker: a pick that reaches the stub (countdown turned off
+/// with T, then Enter) and a cancel. Foreground and activation counts must not change, no key
+/// warning may appear, and a cancel must end with a clean `done`.
+fn record_picker(root: &Path) -> ResultBox<()> {
+    for (name, script, picked) in [
+        (
+            "record-pick",
+            "0 down 300 240\n15 drag 560 400\n30 up 560 400\n45 key t\n60 key enter\n",
+            true,
+        ),
+        ("record-cancel", "0 key escape\n20 key escape\n", false),
+    ] {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir)?;
+        let events = dir.join("events.txt");
+        fs::write(&events, script)?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["shot", "--no-clipboard", "--mode", "record", "--library"])
+            .arg(dir.join("library"))
+            .arg("--folder")
+            .arg(dir.join("exports"))
+            .arg("--script")
+            .arg(events)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()?;
+        wait(&mut child, Duration::from_secs(15))?;
+        let output = child.wait_with_output()?;
+        let log = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let details = || format!("{name}\n{stdout}\n{log}");
+        let expected = if picked {
+            mdcap_proto::exit::FAILED
+        } else {
+            mdcap_proto::exit::OK
+        };
+        // Scripted mode registers no keys, so the warning check does not verify hotkeys.
+        if output.status.code() != Some(expected)
+            || !log.contains("activation_messages=0")
+            || log.contains("key warning")
+        {
+            return Err(details().into());
+        }
+        let focus = log
+            .lines()
+            .find(|line| line.contains("foreground_before="))
+            .ok_or_else(details)?;
+        let value = |field: &str| {
+            focus
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix(field))
+        };
+        if value("foreground_before=") != value("foreground_after=")
+            || value("foreground_before=") == Some("0")
+        {
+            return Err(format!("Foreground changed: {}", details()).into());
+        }
+        let last = stdout.lines().last().ok_or_else(details)?;
+        match (picked, FromChild::decode(last)?) {
+            (true, FromChild::Failed { reason }) if reason.contains("not built yet") => {}
+            (
+                false,
+                FromChild::Done {
+                    outcome: Outcome::Cancelled,
+                    ..
+                },
+            ) => {}
+            _ => return Err(details().into()),
+        }
+    }
     Ok(())
 }
 

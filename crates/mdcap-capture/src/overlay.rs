@@ -1045,6 +1045,13 @@ unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
     Ok(())
 }
 
+/// The labels of the keys the recording picker reads as its own (S, P, R, T): the screenshot
+/// overlay reserves these keys for features not built, and the picker matches the same labels.
+pub const HINT_SOUND: &str = "Scrolling";
+pub const HINT_POINTER: &str = "Pointer layer";
+pub const HINT_RATE: &str = "Rectangle annotation";
+pub const HINT_COUNTDOWN: &str = "Text annotation";
+
 const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_ESCAPE.0, 0, Key::Escape),
     (VK_RETURN.0, 0, Key::Enter),
@@ -1095,15 +1102,15 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_TAB.0, 0, Key::Live),
     (VK_L.0, 0, Key::LastRegion),
     (VK_O.0, 0, Key::Unavailable("Freeform")),
-    (VK_S.0, 0, Key::Unavailable("Scrolling")),
-    (VK_P.0, 0, Key::Unavailable("Pointer layer")),
+    (VK_S.0, 0, Key::Unavailable(HINT_SOUND)),
+    (VK_P.0, 0, Key::Unavailable(HINT_POINTER)),
     (VK_A.0, 0, Key::Unavailable("Window alone and arrow")),
     (VK_C.0, 0, Key::Colour),
-    (VK_R.0, 0, Key::Unavailable("Rectangle annotation")),
+    (VK_R.0, 0, Key::Unavailable(HINT_RATE)),
     (VK_E.0, 0, Key::Unavailable("Ellipse")),
     (VK_D.0, 0, Key::Unavailable("Pen")),
     (VK_H.0, 0, Key::Unavailable("Highlighter")),
-    (VK_T.0, 0, Key::Unavailable("Text annotation")),
+    (VK_T.0, 0, Key::Unavailable(HINT_COUNTDOWN)),
     (VK_N.0, 0, Key::Unavailable("Step marker")),
     (VK_B.0, 0, Key::Unavailable("Callout")),
     (VK_G.0, 0, Key::Unavailable("Spotlight")),
@@ -1185,6 +1192,18 @@ unsafe fn register(early: bool) -> Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_recording_picker_keys_are_bound_to_the_labels_it_matches() {
+        for (vk, label) in [
+            (VK_S.0, HINT_SOUND),
+            (VK_P.0, HINT_POINTER),
+            (VK_R.0, HINT_RATE),
+            (VK_T.0, HINT_COUNTDOWN),
+        ] {
+            assert!(BINDINGS.contains(&(vk, 0, Key::Unavailable(label))));
+        }
+    }
 
     #[test]
     fn early_keys_cover_the_essentials_and_no_others() {

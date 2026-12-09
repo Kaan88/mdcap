@@ -1,0 +1,1184 @@
+//! The recording picker (R18a): the frozen overlay in recording colours, the options bar, the
+//! 3-2-1 countdown, and a decision for the recorder. The session logic is pure (events in,
+//! outcome out) so it is tested without windows; `run` owns the overlay and the clock.
+//!
+//! The recorder is reached only through `RecorderLink`. R18b supplies the real client; until
+//! then `Unconnected` does nothing.
+
+use super::{
+    ResultBox,
+    aim::{Action, Aim},
+    script,
+};
+use mdcap_capture::{
+    Capture, Clock, EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, Key,
+    Overlay, Snapshot, Tile, Wake, display_bounds, next_event, window_process_created,
+};
+use mdcap_draw::{Cell, Draw, Look, RecordBar};
+use mdcap_model::{
+    geom::Pt,
+    keytable::Mode,
+    overlay::RegionDisplay,
+    picker::{
+        Decision, Picked, Reject, arm_monitor, choices_from_text, choices_to_text, countdown_digit,
+        countdown_wait_ms, decide, next_frame_rate, toggle_sound,
+    },
+    recording::{Options, ProcessIdentity, Sound, Target},
+};
+use mdcap_proto::FromChild;
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
+
+/// What the picker tells the recorder, in the order R18b sends it.
+pub(super) trait RecorderLink {
+    /// The overlay is visible; prepare on this monitor.
+    fn arm(&mut self, monitor: u64);
+    /// The pick changed to this target.
+    fn retarget(&mut self, target: Target);
+    /// The user confirmed (after any countdown).
+    fn accept(&mut self, decision: &Decision);
+    /// The user gave up before accepting.
+    fn cancel(&mut self);
+}
+
+/// The stand-in until R18b: nothing is sent.
+pub(super) struct Unconnected;
+
+impl RecorderLink for Unconnected {
+    fn arm(&mut self, _: u64) {}
+    fn retarget(&mut self, _: Target) {}
+    fn accept(&mut self, _: &Decision) {}
+    fn cancel(&mut self) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Decision(Decision),
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Choosing,
+    Counting { began_ms: u64, decision: Decision },
+}
+
+/// Reads a window's process creation time, or `None` when the window is gone.
+pub(super) type Probe<'a> = &'a dyn Fn(usize, u32) -> Option<u64>;
+
+pub(super) struct Session {
+    pub options: Options,
+    phase: Phase,
+    pressed: Option<Cell>,
+    sent: Option<Target>,
+    dirty: bool,
+}
+
+pub(super) fn bar_for(aim: &Aim<'_>, selected: bool) -> Option<RecordBar> {
+    if !selected || aim.dragging() {
+        return None;
+    }
+    let rect = aim.selection.rect()?;
+    let display = aim.control_display(rect)?;
+    RecordBar::place(display.rect, rect, display.dpi)
+}
+
+impl Session {
+    pub fn new(options: Options) -> Self {
+        Self {
+            options,
+            phase: Phase::Choosing,
+            pressed: None,
+            sent: None,
+            dirty: false,
+        }
+    }
+
+    /// Whether a timer-driven change (not an event) needs a repaint; reading clears it.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn counting(&self) -> bool {
+        matches!(self.phase, Phase::Counting { .. })
+    }
+
+    pub fn pressed(&self) -> Option<Cell> {
+        self.pressed
+    }
+
+    /// The overlay is visible: arm the recorder on the display under the pointer.
+    pub fn start(&mut self, aim: &Aim<'_>, link: &mut dyn RecorderLink) {
+        link.arm(arm_monitor(&regions(aim), aim.pointer));
+    }
+
+    /// The digit on screen, while counting down.
+    pub fn digit(&self, now_ms: u64) -> Option<u32> {
+        match self.phase {
+            Phase::Counting { began_ms, .. } => countdown_digit(now_ms.saturating_sub(began_ms)),
+            Phase::Choosing => None,
+        }
+    }
+
+    /// Milliseconds until the next countdown change.
+    pub fn wait_ms(&self, now_ms: u64) -> Option<u32> {
+        match self.phase {
+            Phase::Counting { began_ms, .. } => Some(
+                u32::try_from(countdown_wait_ms(now_ms.saturating_sub(began_ms))).unwrap_or(1000),
+            ),
+            Phase::Choosing => None,
+        }
+    }
+
+    fn cancel(&mut self, link: &mut dyn RecorderLink) -> Option<Outcome> {
+        link.cancel();
+        Some(Outcome::Cancelled)
+    }
+
+    fn finish(&mut self, decision: Decision, link: &mut dyn RecorderLink) -> Option<Outcome> {
+        link.accept(&decision);
+        Some(Outcome::Decision(decision))
+    }
+
+    fn pick(aim: &Aim<'_>, probe: Probe<'_>) -> Result<Picked, Reject> {
+        if let Some((hwnd, pid)) = aim.window {
+            let created_at = probe(hwnd, pid).ok_or(Reject::WindowGone)?;
+            return Ok(Picked::Window {
+                handle: hwnd as u64,
+                process: ProcessIdentity { pid, created_at },
+            });
+        }
+        aim.selection
+            .rect()
+            .filter(|r| !r.is_empty())
+            .map(Picked::Region)
+            .ok_or(Reject::TooSmall)
+    }
+
+    fn try_accept(
+        &mut self,
+        aim: &mut Aim<'_>,
+        now_ms: u64,
+        probe: Probe<'_>,
+        link: &mut dyn RecorderLink,
+    ) -> Option<Outcome> {
+        let decided = Self::pick(aim, probe).and_then(|p| decide(p, &regions(aim), self.options));
+        match decided {
+            Err(reject) => {
+                aim.hint = Some(reject.hint());
+                None
+            }
+            Ok(decision) if self.options.countdown => {
+                self.phase = Phase::Counting {
+                    began_ms: now_ms,
+                    decision,
+                };
+                None
+            }
+            Ok(decision) => self.finish(decision, link),
+        }
+    }
+
+    fn cell(
+        &mut self,
+        cell: Cell,
+        aim: &mut Aim<'_>,
+        now_ms: u64,
+        probe: Probe<'_>,
+        link: &mut dyn RecorderLink,
+    ) -> Option<Outcome> {
+        match cell {
+            Cell::Sound(system) => {
+                self.options.sound = if system { Sound::System } else { Sound::Off }
+            }
+            Cell::Rate(rate) => self.options.frame_rate = rate,
+            Cell::Pointer => self.options.cursor = !self.options.cursor,
+            Cell::Countdown => self.options.countdown = !self.options.countdown,
+            Cell::Record => return self.try_accept(aim, now_ms, probe, link),
+        }
+        None
+    }
+
+    /// Feeds one overlay event; `Some` ends the picker.
+    pub fn event(
+        &mut self,
+        aim: &mut Aim<'_>,
+        event: Event,
+        now_ms: u64,
+        probe: Probe<'_>,
+        link: &mut dyn RecorderLink,
+    ) -> Option<Outcome> {
+        if self.counting() {
+            return match event {
+                Event::Close
+                | Event::Right
+                | Event::Key(Key::Escape | Key::Close | Key::Discard) => self.cancel(link),
+                _ => None,
+            };
+        }
+        if !matches!(event, Event::Wake | Event::Key(Key::Swallow)) {
+            aim.hint = None;
+        }
+        let bar = bar_for(aim, true);
+        let hit = |at| bar.as_ref().and_then(|b| b.hit(at));
+        let outcome = match event {
+            Event::Down(at, _) if hit(at).is_some() => {
+                aim.pointer = at;
+                self.pressed = hit(at);
+                None
+            }
+            Event::Move(at, _, _) if self.pressed.is_some() => {
+                aim.pointer = at;
+                None
+            }
+            Event::Up(at, _) if self.pressed.is_some() => {
+                aim.pointer = at;
+                let pressed = self.pressed.take();
+                match pressed.filter(|p| hit(at) == Some(*p)) {
+                    Some(cell) => self.cell(cell, aim, now_ms, probe, link),
+                    None => None,
+                }
+            }
+            // Keys the screenshot table reserves for other features carry the recording choices
+            // here: S sound, R rate, P pointer, T countdown.
+            Event::Key(Key::Unavailable(HINT_SOUND)) => {
+                self.options.sound = toggle_sound(self.options.sound);
+                None
+            }
+            Event::Key(Key::Unavailable(HINT_RATE)) => {
+                self.options.frame_rate = next_frame_rate(self.options.frame_rate);
+                None
+            }
+            Event::Key(Key::Unavailable(HINT_POINTER)) => {
+                self.options.cursor = !self.options.cursor;
+                None
+            }
+            Event::Key(Key::Unavailable(HINT_COUNTDOWN)) => {
+                self.options.countdown = !self.options.countdown;
+                None
+            }
+            _ => match aim.event(event) {
+                Some(Action::Copy) => self.try_accept(aim, now_ms, probe, link),
+                Some(Action::Cancel | Action::DisplaysChanged | Action::Discard) => {
+                    self.cancel(link)
+                }
+                Some(_) => {
+                    aim.hint = Some("Not for recording");
+                    None
+                }
+                None => None,
+            },
+        };
+        if outcome.is_none() && !aim.dragging() && !matches!(event, Event::Move(..) | Event::Wake) {
+            self.retarget(aim, probe, link);
+        }
+        outcome
+    }
+
+    pub fn retarget(&mut self, aim: &Aim<'_>, probe: Probe<'_>, link: &mut dyn RecorderLink) {
+        let target = Self::pick(aim, probe)
+            .and_then(|p| decide(p, &regions(aim), self.options))
+            .ok()
+            .map(|d| d.target);
+        if target != self.sent {
+            if let Some(target) = target {
+                link.retarget(target);
+            }
+            self.sent = target;
+        }
+    }
+
+    /// Ends the countdown when its time is up. A window that vanished meanwhile returns to the
+    /// choice instead of recording nothing.
+    pub fn tick(
+        &mut self,
+        aim: &mut Aim<'_>,
+        now_ms: u64,
+        probe: Probe<'_>,
+        link: &mut dyn RecorderLink,
+    ) -> Option<Outcome> {
+        let Phase::Counting { decision, .. } = self.phase else {
+            return None;
+        };
+        if self.digit(now_ms).is_some() {
+            return None;
+        }
+        if let Target::Window { handle, process } = decision.target
+            && probe(handle as usize, process.pid) != Some(process.created_at)
+        {
+            self.phase = Phase::Choosing;
+            aim.hint = Some(Reject::WindowGone.hint());
+            self.dirty = true;
+            self.retarget(aim, probe, link);
+            return None;
+        }
+        self.finish(decision, link)
+    }
+}
+
+fn regions(aim: &Aim<'_>) -> Vec<RegionDisplay> {
+    aim.displays.iter().copied().map(Into::into).collect()
+}
+
+fn apply_history(
+    aim: &mut Aim<'_>,
+    session: &mut Session,
+    last: Option<mdcap_model::overlay::RepeatRegion>,
+    probe: Probe<'_>,
+    link: &mut dyn RecorderLink,
+) -> bool {
+    aim.last = last;
+    if session.counting() || !aim.wants_last {
+        return false;
+    }
+    if aim.last.is_some() {
+        aim.pick_last();
+        aim.hint = None;
+        session.retarget(aim, probe, link);
+    } else {
+        aim.wants_last = false;
+        aim.hint = Some("No previous region");
+    }
+    true
+}
+
+// Read the clock after the wait: it may have crossed a countdown digit boundary.
+fn wait_event(
+    wait: impl FnOnce() -> ResultBox<Event>,
+    now: impl FnOnce() -> u64,
+) -> ResultBox<(Event, u64)> {
+    let event = wait()?;
+    Ok((event, now()))
+}
+
+fn event_needs_repaint(event: Event, digit: Option<u32>, last_digit: Option<u32>) -> bool {
+    !matches!(event, Event::Wake) || digit != last_digit
+}
+
+/// What `run` needs from the command line.
+pub(super) struct RunOptions {
+    pub mode: Mode,
+    pub library: Option<PathBuf>,
+    pub light: bool,
+    pub script: Option<PathBuf>,
+    /// The hotkey's counter value, when started from the standby child.
+    pub stamp: Option<u64>,
+}
+
+const CHOICES_FILE: &str = "record-choices.txt";
+
+fn load_choices(root: &Path) -> Options {
+    std::fs::read_to_string(root.join(CHOICES_FILE))
+        .map(|text| choices_from_text(&text))
+        .unwrap_or_default()
+}
+
+/// Best effort: a lost choice is not worth failing a recording for.
+fn save_choices(root: &Path, options: &Options) {
+    let temp = root.join(format!("{CHOICES_FILE}.tmp"));
+    if std::fs::write(&temp, choices_to_text(options)).is_ok() {
+        let _ = std::fs::rename(&temp, root.join(CHOICES_FILE));
+    }
+}
+
+/// Shows the frozen overlay and runs the picker until a decision or a cancel. Writes no library
+/// entry; only the saved choices file.
+pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox<Outcome> {
+    let clock = Clock::new()?;
+    let start = options.stamp.unwrap_or_else(|| clock.now());
+    let scripted = options.script.is_some();
+    let root = options
+        .library
+        .clone()
+        .map_or_else(mdcap_library::default_root, Ok)?;
+    let mut script = match &options.script {
+        Some(path) => Some(script::parse(&std::fs::read_to_string(path)?)?),
+        None => None,
+    };
+    let early = EarlyKeys::register(!scripted);
+    let capture = Capture::take(clock)?;
+    let bounds = capture.rect;
+    let _ = capture.flush(clock);
+    let before = mdcap_capture::foreground();
+    let messages = mdcap_capture::activation_count();
+    let pixels_ms = clock.ms(start, capture.held);
+    let _trace = super::Trace {
+        before,
+        messages,
+        pixels_ms,
+    };
+    // Like the screenshot path, a failed sample or metadata read falls back instead of failing.
+    let snapshot = Snapshot::sample()
+        .map_err(|e| eprintln!("snapshot: {e}"))
+        .ok();
+    let layouts = display_bounds().unwrap_or_else(|_| vec![bounds]);
+    let mut overlay = Overlay::open_with_hidden(&capture, &layouts, clock, early, None)?;
+    let visible = clock.now();
+    overlay.enable_input(!scripted, clock)?;
+    for warning in overlay.take_key_warnings() {
+        eprintln!("key warning: {warning}");
+    }
+    let sampled = snapshot.as_ref().map(Snapshot::pointer);
+    let mut metadata = snapshot
+        .and_then(|s| {
+            s.read(clock, bounds)
+                .map_err(|e| eprintln!("metadata: {e}"))
+                .ok()
+        })
+        .unwrap_or_else(|| {
+            let mut fallback = super::fallback_metadata(bounds);
+            if let Some(pointer) = sampled {
+                fallback.pointer = pointer;
+            }
+            fallback
+        });
+    if metadata.displays.is_empty() {
+        metadata.displays = super::fallback_metadata(bounds).displays;
+    }
+    let _ = super::send(FromChild::Visible {
+        pixels_ms: clock.ms(start, capture.held),
+        visible_ms: clock.ms(start, visible),
+    });
+    let mut aim = Aim::new(
+        bounds,
+        metadata.pointer,
+        &metadata.windows,
+        &metadata.displays,
+        &options.mode,
+    );
+    let wake = Wake::current();
+    let (history_tx, history) = mpsc::channel();
+    let history_displays = regions(&aim);
+    let history_root = root.clone();
+    std::thread::spawn(move || {
+        let _ = history_tx.send(mdcap_library::last_region(&history_root, &history_displays));
+        wake.post();
+    });
+    aim.wants_last = options.mode == Mode::RecordLastRegion;
+    let mut session = Session::new(load_choices(&root));
+    // From here every exit, error or panic reaches the recorder as a cancel unless accepted.
+    let mut guarded = Guarded {
+        inner: link,
+        armed: false,
+    };
+    let link = &mut guarded;
+    session.start(&aim, link);
+    let mut draw = Draw::recording(!options.light);
+    let probe = |hwnd: usize, pid: u32| window_process_created(hwnd, pid);
+    overlay.install_wheel()?;
+    let mut last_digit = None;
+    paint(&mut overlay, &aim, &mut draw, &session, 0)?;
+    let outcome = loop {
+        let now = u64::from(clock.ms(visible, clock.now()));
+        let mut repaint = false;
+        if let Ok(result) = history.try_recv() {
+            repaint |= apply_history(&mut aim, &mut session, result.unwrap_or(None), &probe, link);
+        }
+        if let Some(out) = session.tick(&mut aim, now, &probe, link) {
+            break out;
+        }
+        repaint |= session.take_dirty();
+        if repaint {
+            paint(&mut overlay, &aim, &mut draw, &session, now)?;
+        }
+        let from_script = script.as_mut().and_then(|events| match events.front() {
+            Some((ms, _)) if u64::from(*ms) <= now => events.pop_front().map(|(_, e)| e),
+            _ => None,
+        });
+        let (event, now) = if let Some(event) = from_script {
+            (event, now)
+        } else {
+            if script.as_ref().is_some_and(|e| e.is_empty()) && !session.counting() && now > 1000 {
+                return Err("Script ended without completing the pick".into());
+            }
+            let deadline = match &script {
+                Some(events) => events
+                    .front()
+                    .map(|(ms, _)| ms.saturating_sub(now as u32))
+                    .or(Some(50)),
+                None => None,
+            };
+            let deadline = [deadline, session.wait_ms(now)].into_iter().flatten().min();
+            let (event, now) = wait_event(
+                || next_event(deadline).map_err(Into::into),
+                || u64::from(clock.ms(visible, clock.now())),
+            )?;
+            if scripted && !matches!(event, Event::Close | Event::Wake) {
+                continue;
+            }
+            (event, now)
+        };
+        let event = match event {
+            Event::Down(at, m) | Event::Up(at, m) if at.x == i32::MIN => {
+                let window = aim
+                    .windows
+                    .iter()
+                    .find(|w| w.rect.w >= 120 && w.rect.h >= 80)
+                    .ok_or("No test window on the desktop")?;
+                let at = Pt::new(
+                    window.rect.x + window.rect.w / 2,
+                    window.rect.y + window.rect.h / 2,
+                );
+                if matches!(event, Event::Down(..)) {
+                    Event::Down(at, m)
+                } else {
+                    Event::Up(at, m)
+                }
+            }
+            other => other,
+        };
+        if let Some(out) = session.event(&mut aim, event, now, &probe, link) {
+            break out;
+        }
+        if event_needs_repaint(event, session.digit(now), last_digit) {
+            last_digit = session.digit(now);
+            paint(&mut overlay, &aim, &mut draw, &session, now)?;
+        }
+    };
+    overlay.hide();
+    if let Outcome::Decision(decision) = &outcome {
+        save_choices(&root, &decision.options);
+    }
+    Ok(outcome)
+}
+
+/// The hints the picker shows as they are; any other feature hint from the shared aiming state
+/// reads "Not built yet", as in the screenshot overlay.
+fn shown_hint(hint: &'static str) -> &'static str {
+    const OWN: [&str; 8] = [
+        "No previous region",
+        "Not for recording",
+        "Option not available yet",
+        "Selection too small",
+        "Selection is off screen",
+        "Display not available",
+        "One display at a time",
+        "Window is gone",
+    ];
+    if OWN.contains(&hint) {
+        hint
+    } else {
+        "Not built yet"
+    }
+}
+
+/// Forwards to the recorder link and cancels on drop (error exit or panic) unless the pick was
+/// accepted or cancelled already.
+struct Guarded<'a> {
+    inner: &'a mut dyn RecorderLink,
+    armed: bool,
+}
+
+impl RecorderLink for Guarded<'_> {
+    fn arm(&mut self, monitor: u64) {
+        self.inner.arm(monitor);
+        self.armed = true;
+    }
+    fn retarget(&mut self, target: Target) {
+        self.inner.retarget(target);
+    }
+    fn accept(&mut self, decision: &Decision) {
+        self.armed = false;
+        self.inner.accept(decision);
+    }
+    fn cancel(&mut self) {
+        self.armed = false;
+        self.inner.cancel();
+    }
+}
+
+impl Drop for Guarded<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.cancel();
+        }
+    }
+}
+
+fn paint(
+    overlay: &mut Overlay<'_>,
+    aim: &Aim<'_>,
+    draw: &mut Draw,
+    session: &Session,
+    now_ms: u64,
+) -> ResultBox<()> {
+    let counting = session.counting();
+    let selected = aim.selection.rect();
+    let proposed = (selected.is_none() && !aim.dragging())
+        .then(|| aim.hover().map(|w| w.rect))
+        .flatten();
+    let rounded = if selected.is_some() {
+        aim.rounded
+    } else {
+        aim.hover().and_then(|w| w.rounded)
+    };
+    let pieces = aim.repeat.as_ref().map(|r| r.pieces.as_slice());
+    overlay.selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
+    let bar = bar_for(aim, !counting);
+    let hover = bar.as_ref().and_then(|b| b.hit(aim.pointer));
+    let owner = selected.or(proposed).and_then(|r| aim.control_display(r));
+    // Over the bar the crosshair would sit on the controls; park it off screen.
+    let pointer = if hover.is_some() {
+        Pt::new(i32::MIN / 2, i32::MIN / 2)
+    } else {
+        aim.pointer
+    };
+    // Hints show on the display holding the selection (so a refused Record click is seen even
+    // when the pointer is elsewhere), else under the pointer.
+    let hint_display = owner
+        .or_else(|| {
+            aim.displays
+                .iter()
+                .copied()
+                .find(|d| d.rect.contains(aim.pointer))
+        })
+        .or_else(|| aim.displays.first().copied());
+    let mut sprites = Vec::new();
+    for d in aim.displays {
+        let owns = owner == Some(*d);
+        sprites.extend(draw.aim_pieces(
+            &Look {
+                bounds: d.rect,
+                dpi: d.dpi,
+                pointer,
+                selected,
+                proposed,
+                rounded,
+                bar: None,
+                size_label: owns && !counting,
+                frame_only: counting,
+                hint: None,
+                pressed: None,
+                size: &aim.size,
+            },
+            pieces,
+        ));
+        if hint_display == Some(*d)
+            && let Some(hint) = aim.hint
+        {
+            let anchor = if d.rect.contains(aim.pointer) {
+                aim.pointer
+            } else {
+                let r = bar.as_ref().map_or(d.rect, RecordBar::rect);
+                Pt::new(r.x + r.w / 2, r.y)
+            };
+            sprites.extend(draw.notice(d.rect, anchor, d.dpi, shown_hint(hint)));
+        }
+        if owns {
+            if let Some(bar) = &bar {
+                sprites.extend(draw.record_bar(
+                    d.rect,
+                    d.dpi,
+                    bar,
+                    &session.options,
+                    hover,
+                    session.pressed(),
+                ));
+            }
+            if let (Some(digit), Some(rect)) = (session.digit(now_ms), selected) {
+                let centre = Pt::new(rect.x + rect.w / 2, rect.y + rect.h / 2);
+                sprites.extend(draw.countdown(d.rect, d.dpi, centre, digit));
+            }
+        }
+    }
+    let tiles: Vec<_> = sprites
+        .iter()
+        .map(|s| Tile {
+            rect: s.rect,
+            bgra: &s.bgra,
+        })
+        .collect();
+    overlay.controls(&tiles, 255)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdcap_capture::{Display, Modifiers, Window};
+    use mdcap_model::{
+        geom::Rect,
+        keytable::Mode,
+        recording::{Codec, FrameRate},
+    };
+
+    #[derive(Default)]
+    struct Fake(Vec<String>);
+
+    impl RecorderLink for Fake {
+        fn arm(&mut self, monitor: u64) {
+            self.0.push(format!("arm {monitor}"));
+        }
+        fn retarget(&mut self, target: Target) {
+            self.0.push(format!("retarget {target:?}"));
+        }
+        fn accept(&mut self, decision: &Decision) {
+            self.0.push(format!("accept {:?}", decision.target));
+        }
+        fn cancel(&mut self) {
+            self.0.push("cancel".into());
+        }
+    }
+
+    fn displays() -> [Display; 2] {
+        [
+            Display {
+                rect: Rect::new(-1920, 0, 1920, 1080),
+                dpi: 96,
+                id: 1,
+            },
+            Display {
+                rect: Rect::new(0, 0, 2560, 1440),
+                dpi: 96,
+                id: 2,
+            },
+        ]
+    }
+
+    fn alive(_: usize, pid: u32) -> Option<u64> {
+        Some(u64::from(pid) * 10)
+    }
+
+    fn gone(_: usize, _: u32) -> Option<u64> {
+        None
+    }
+
+    fn drag(aim: &mut Aim<'_>, s: &mut Session, a: Pt, b: Pt, link: &mut Fake) {
+        let m = Modifiers::default();
+        s.event(aim, Event::Down(a, m), 0, &alive, link);
+        s.event(aim, Event::Move(b, m, true), 0, &alive, link);
+        s.event(aim, Event::Up(b, m), 0, &alive, link);
+    }
+
+    fn setup<'a>(windows: &'a [Window], displays: &'a [Display]) -> Aim<'a> {
+        Aim::new(
+            Rect::new(-1920, 0, 4480, 1440),
+            Pt::new(100, 100),
+            windows,
+            displays,
+            &Mode::Record,
+        )
+    }
+
+    #[test]
+    fn a_negative_origin_drag_then_enter_counts_down_then_accepts_once() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        s.start(&aim, &mut link);
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(-1000, 100),
+            Pt::new(-701, 301),
+            &mut link,
+        );
+        let enter = Event::Key(Key::Enter);
+        assert!(s.event(&mut aim, enter, 1000, &alive, &mut link).is_none());
+        assert!(s.counting());
+        // A second Enter during the countdown does nothing.
+        assert!(s.event(&mut aim, enter, 1100, &alive, &mut link).is_none());
+        assert_eq!(s.digit(1000), Some(3));
+        assert_eq!(s.digit(3999), Some(1));
+        assert!(s.tick(&mut aim, 3999, &alive, &mut link).is_none());
+        let out = s.tick(&mut aim, 4000, &alive, &mut link);
+        assert!(matches!(out, Some(Outcome::Decision(dec))
+            if dec.target == Target::Region { display: 1, rect: Rect::new(920, 100, 299, 201) }));
+        assert_eq!(link.0.iter().filter(|l| l.starts_with("accept")).count(), 1);
+        assert_eq!(link.0[0], "arm 2");
+    }
+
+    #[test]
+    fn escape_during_the_countdown_cancels_and_nothing_is_accepted() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        assert!(s.counting());
+        let out = s.event(&mut aim, Event::Key(Key::Escape), 500, &alive, &mut link);
+        assert_eq!(out, Some(Outcome::Cancelled));
+        assert!(!link.0.iter().any(|l| l.starts_with("accept")));
+        assert_eq!(link.0.last().unwrap(), "cancel");
+    }
+
+    #[test]
+    fn escape_clears_the_selection_then_cancels() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        let esc = Event::Key(Key::Escape);
+        assert!(s.event(&mut aim, esc, 0, &alive, &mut link).is_none());
+        assert_eq!(
+            s.event(&mut aim, esc, 0, &alive, &mut link),
+            Some(Outcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn countdown_off_accepts_at_once_and_tiny_or_spanning_picks_are_refused() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options {
+            countdown: false,
+            ..Options::default()
+        });
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(20, 20),
+            &mut link,
+        );
+        let enter = Event::Key(Key::Enter);
+        assert!(s.event(&mut aim, enter, 0, &alive, &mut link).is_none());
+        assert_eq!(aim.hint, Some("Selection too small"));
+        let mut aim = setup(&[], &d);
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(-100, 100),
+            Pt::new(100, 300),
+            &mut link,
+        );
+        assert!(s.event(&mut aim, enter, 0, &alive, &mut link).is_none());
+        assert_eq!(aim.hint, Some("One display at a time"));
+        let mut aim = setup(&[], &d);
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(400, 300),
+            &mut link,
+        );
+        assert!(matches!(
+            s.event(&mut aim, enter, 0, &alive, &mut link),
+            Some(Outcome::Decision(_))
+        ));
+    }
+
+    #[test]
+    fn keys_set_the_choices_and_unsupported_ones_cannot_be_reached() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        let key = |s: &mut Session, aim: &mut Aim<'_>, name| {
+            s.event(
+                aim,
+                Event::Key(Key::Unavailable(name)),
+                0,
+                &alive,
+                &mut Fake::default(),
+            );
+        };
+        key(&mut s, &mut aim, HINT_SOUND);
+        assert_eq!(s.options.sound, Sound::System);
+        key(&mut s, &mut aim, HINT_RATE);
+        assert_eq!(s.options.frame_rate, FrameRate::Fps120);
+        key(&mut s, &mut aim, HINT_POINTER);
+        assert!(!s.options.cursor);
+        key(&mut s, &mut aim, HINT_COUNTDOWN);
+        assert!(!s.options.countdown);
+        assert_eq!(s.options.codec, Codec::H264);
+        assert!(s.options.supported_by_v1());
+        let _ = &mut link;
+    }
+
+    #[test]
+    fn the_bar_buttons_set_choices_and_record_starts() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(100, 100),
+            Pt::new(500, 400),
+            &mut link,
+        );
+        let bar = bar_for(&aim, true).expect("bar fits");
+        let click = |s: &mut Session, aim: &mut Aim<'_>, cell: Cell, link: &mut Fake| {
+            let r = bar.cell_rect(cell).unwrap();
+            let at = Pt::new(r.x + r.w / 2, r.y + r.h / 2);
+            let m = Modifiers::default();
+            s.event(aim, Event::Down(at, m), 0, &alive, link);
+            s.event(aim, Event::Up(at, m), 0, &alive, link)
+        };
+        click(&mut s, &mut aim, Cell::Rate(FrameRate::Display), &mut link);
+        assert_eq!(s.options.frame_rate, FrameRate::Display);
+        click(&mut s, &mut aim, Cell::Sound(true), &mut link);
+        assert_eq!(s.options.sound, Sound::System);
+        assert!(click(&mut s, &mut aim, Cell::Record, &mut link).is_none());
+        assert!(s.counting());
+    }
+
+    #[test]
+    fn a_window_pick_carries_its_identity_and_a_vanished_window_is_refused() {
+        let d = displays();
+        let windows = [Window {
+            identity: (77, 5),
+            rect: Rect::new(200, 200, 600, 400),
+            rounded: None,
+            pass_through: None,
+        }];
+        let mut aim = setup(&windows, &d);
+        aim.pointer = Pt::new(300, 300);
+        aim.pick_window();
+        let mut link = Fake::default();
+        let mut s = Session::new(Options {
+            countdown: false,
+            ..Options::default()
+        });
+        let enter = Event::Key(Key::Enter);
+        assert!(s.event(&mut aim, enter, 0, &gone, &mut link).is_none());
+        assert_eq!(aim.hint, Some("Window is gone"));
+        let out = s.event(&mut aim, enter, 0, &alive, &mut link);
+        assert!(
+            matches!(out, Some(Outcome::Decision(dec)) if dec.target == Target::Window {
+                handle: 77,
+                process: ProcessIdentity { pid: 5, created_at: 50 },
+            })
+        );
+    }
+
+    #[test]
+    fn a_window_that_vanishes_during_the_countdown_returns_to_the_choice() {
+        let d = displays();
+        let windows = [Window {
+            identity: (77, 5),
+            rect: Rect::new(200, 200, 600, 400),
+            rounded: None,
+            pass_through: None,
+        }];
+        let mut aim = setup(&windows, &d);
+        aim.pointer = Pt::new(300, 300);
+        aim.pick_window();
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        assert!(s.counting());
+        assert!(s.tick(&mut aim, 3000, &gone, &mut link).is_none());
+        assert!(!s.counting());
+        assert!(!link.0.iter().any(|l| l.starts_with("accept")));
+    }
+
+    #[test]
+    fn the_guard_cancels_on_error_exit_and_on_panic_but_not_after_accept() {
+        let mut fake = Fake::default();
+        {
+            let mut g = Guarded {
+                inner: &mut fake,
+                armed: false,
+            };
+            g.arm(1);
+        }
+        assert_eq!(fake.0, ["arm 1", "cancel"]);
+        let mut fake = Fake::default();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g = Guarded {
+                inner: &mut fake,
+                armed: false,
+            };
+            g.arm(1);
+            panic!("boom");
+        }));
+        assert_eq!(fake.0.last().unwrap(), "cancel");
+        let mut fake = Fake::default();
+        {
+            let mut g = Guarded {
+                inner: &mut fake,
+                armed: false,
+            };
+            g.arm(1);
+            g.accept(&Decision {
+                target: Target::Display(1),
+                options: Options::default(),
+            });
+        }
+        assert_eq!(fake.0.len(), 2);
+        // Never armed: nothing to cancel.
+        let mut fake = Fake::default();
+        drop(Guarded {
+            inner: &mut fake,
+            armed: false,
+        });
+        assert!(fake.0.is_empty());
+    }
+
+    #[test]
+    fn feature_hints_of_the_shared_overlay_read_not_built_yet() {
+        assert_eq!(shown_hint("Freeform"), "Not built yet");
+        assert_eq!(shown_hint("Colour picker"), "Not built yet");
+        assert_eq!(shown_hint("Selection too small"), "Selection too small");
+        assert_eq!(shown_hint("Display not available"), "Display not available");
+        assert_eq!(shown_hint("No previous region"), "No previous region");
+    }
+
+    #[test]
+    fn choice_keys_and_bar_clicks_clear_an_old_hint() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        aim.hint = Some("Selection too small");
+        s.event(
+            &mut aim,
+            Event::Key(Key::Unavailable(HINT_SOUND)),
+            0,
+            &alive,
+            &mut link,
+        );
+        assert_eq!(aim.hint, None);
+    }
+
+    #[test]
+    fn a_window_lost_in_the_countdown_repaints_and_retargets() {
+        let d = displays();
+        let windows = [Window {
+            identity: (77, 5),
+            rect: Rect::new(200, 200, 600, 400),
+            rounded: None,
+            pass_through: None,
+        }];
+        let mut aim = setup(&windows, &d);
+        aim.pointer = Pt::new(300, 300);
+        aim.pick_window();
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        assert!(link.0.iter().any(|l| l.starts_with("retarget")));
+        let before = link.0.len();
+        assert!(!s.take_dirty());
+        s.tick(&mut aim, 3000, &gone, &mut link);
+        assert!(s.take_dirty());
+        assert!(!s.take_dirty());
+        // The window pick no longer decides, so the recorder's target is dropped.
+        assert_eq!(s.sent, None);
+        assert!(link.0.len() >= before);
+    }
+
+    #[test]
+    fn a_repeated_region_is_retargeted_when_it_arrives_late() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        aim.last = Some(mdcap_model::overlay::RepeatRegion {
+            pieces: vec![Rect::new(100, 100, 300, 200)],
+            bounds: Rect::new(100, 100, 300, 200),
+        });
+        aim.pick_last();
+        s.retarget(&aim, &alive, &mut link);
+        assert_eq!(
+            link.0.iter().filter(|l| l.starts_with("retarget")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_wait_crossing_a_digit_boundary_requests_a_repaint() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        let clock = std::cell::Cell::new(999);
+        let last = s.digit(clock.get());
+        let (event, now) = wait_event(
+            || {
+                clock.set(1000);
+                Ok(Event::Wake)
+            },
+            || clock.get(),
+        )
+        .unwrap();
+        assert_eq!(s.digit(now), Some(2));
+        assert!(event_needs_repaint(event, s.digit(now), last));
+        assert!(!event_needs_repaint(Event::Wake, Some(2), Some(2)));
+    }
+
+    #[test]
+    fn late_history_does_not_change_a_countdown_selection_or_target() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        aim.wants_last = true;
+        s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        let selection = aim.selection.rect();
+        let sent = link.0.len();
+        let last = mdcap_model::overlay::RepeatRegion {
+            pieces: vec![Rect::new(500, 500, 200, 200)],
+            bounds: Rect::new(500, 500, 200, 200),
+        };
+        assert!(!apply_history(
+            &mut aim,
+            &mut s,
+            Some(last),
+            &alive,
+            &mut link
+        ));
+        assert!(aim.last.is_some());
+        assert_eq!(aim.selection.rect(), selection);
+        assert_eq!(link.0.len(), sent);
+    }
+
+    #[test]
+    fn retarget_is_sent_only_when_the_target_changes() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        s.event(
+            &mut aim,
+            Event::Key(Key::Unavailable(HINT_POINTER)),
+            0,
+            &alive,
+            &mut link,
+        );
+        let n = link.0.iter().filter(|l| l.starts_with("retarget")).count();
+        assert_eq!(n, 1);
+    }
+}

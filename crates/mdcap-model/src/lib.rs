@@ -20,6 +20,7 @@ pub mod keytable;
 pub mod names;
 pub mod overlay;
 pub mod pacing;
+pub mod picker;
 pub mod recording;
 pub mod retention;
 pub mod select;
