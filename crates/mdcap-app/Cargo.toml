@@ -16,3 +16,5 @@ mdcap-library = { path = "../mdcap-library" }
 mdcap-media = { path = "../mdcap-media" }
 mdcap-mux = { path = "../mdcap-mux" }
 mdshared-text.workspace = true
+mdshared-ui = { workspace = true, features = ["host"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "dc78d37ae378ccb4079315b2b2731093a3ace912" }

@@ -10,6 +10,8 @@ mod record;
 mod selftest;
 #[cfg(windows)]
 mod shot;
+#[cfg(windows)]
+mod ui;
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
@@ -36,7 +38,9 @@ fn main() {
         Some("--warm-spike") => {
             experiments::warm(args.next().and_then(|a| a.into_string().ok()).as_deref())
         }
-        Some(role @ (mdcap_proto::args::UI | mdcap_proto::args::PIN)) => {
+        #[cfg(windows)]
+        Some(mdcap_proto::args::UI) => ui::run(args.collect()),
+        Some(role @ mdcap_proto::args::PIN) => {
             eprintln!("not built yet");
             let verb = if role == mdcap_proto::args::UI {
                 "--open"

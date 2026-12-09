@@ -2181,6 +2181,69 @@ use disk::{create_temp, reveal, same_volume, sync_dir};
 #[cfg(windows)]
 pub use paths::{default_folder, local_fields};
 
+/// Finds a journaled recording's published clip. The directory name is local-time based,
+/// so the journal ID is matched within the library's date tree rather than derived from UTC.
+pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>> {
+    let bytes = match fs::read(root.join("journal.txt")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let replay = journal::replay(&String::from_utf8_lossy(&bytes));
+    if replay.newer_than_known {
+        return Err(io::Error::other(
+            "The capture journal belongs to a newer mdcap",
+        ));
+    }
+    if !replay
+        .get(id)
+        .is_some_and(|c| c.kind == CaptureKind::Recording)
+    {
+        return Ok(None);
+    }
+    fn find(
+        path: &Path,
+        depth: usize,
+        id: CaptureId,
+        found: &mut Option<PathBuf>,
+    ) -> io::Result<()> {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let matches = if depth == 3 {
+                capture_dir_id(name) == Some(id)
+            } else {
+                digits(name, if depth == 0 { 4 } else { 2 })
+            };
+            if !matches {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if !metadata.is_dir() || is_reparse_point(&metadata) {
+                continue;
+            }
+            if depth == 3 {
+                if found.is_some() {
+                    return Err(io::Error::other("Duplicate recording directories"));
+                }
+                *found = Some(entry.path().join(CLIP_FILE));
+            } else {
+                find(&entry.path(), depth + 1, id, found)?;
+            }
+        }
+        Ok(())
+    }
+    let mut found = None;
+    find(root, 0, id, &mut found)?;
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
