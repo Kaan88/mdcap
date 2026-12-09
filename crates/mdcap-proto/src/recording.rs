@@ -24,6 +24,32 @@ use super::{
 /// The transport should apply the same bound while accumulating bytes.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024;
 
+/// The recorder's singleton mutex and control pipe names, shared by recorder and tray.
+///
+/// The mutex lives in the session's `Local\` namespace and marks a live recorder; it is not the
+/// recovery lease (the marker lock is). Both names carry the user's SID string, and the
+/// machine-wide pipe name also carries the session id. Characters outside `[A-Za-z0-9_-]` become `_`.
+pub fn recorder_names(user_sid: &str, session: u32, instance: Option<&str>) -> (String, String) {
+    let suffix = instance.map_or_else(String::new, |instance| format!("-{}", name_part(instance)));
+    let user = name_part(user_sid);
+    (
+        format!(r"Local\mdcap-recorder-{user}{suffix}"),
+        format!(r"\\.\pipe\mdcap-recorder-{user}-{session}{suffix}"),
+    )
+}
+
+fn name_part(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameError {
     TooLong,
