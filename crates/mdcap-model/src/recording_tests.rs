@@ -483,6 +483,23 @@ fn stale_retries_and_status_cannot_undo_resume_after_reconnect() {
 }
 
 #[test]
+fn finalization_can_discard_a_take_found_empty_on_disk() {
+    let mut take = Fixture::new();
+    take.running();
+    assert_eq!(
+        take.send(desire(DesiredState::Stopped)),
+        Ok(Some(Effect::Stop))
+    );
+    assert_eq!(
+        take.worker(WorkerEvent::Drained),
+        Ok(Some(Effect::Finalize))
+    );
+    assert_eq!(take.status().phase, Phase::Finalizing);
+    assert_eq!(take.worker(WorkerEvent::Discarded), Ok(None));
+    assert_eq!(take.status().phase, Phase::Discarded);
+}
+
+#[test]
 fn discard_requires_a_live_confirmation_and_settles_pending_creation() {
     let mut take = Fixture::new();
     let ask = Command::RequestDiscard { selection: INITIAL };

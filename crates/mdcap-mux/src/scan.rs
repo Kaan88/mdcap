@@ -47,6 +47,9 @@ pub struct Scanned {
     pub whole_end: u64,
     /// How many whole fragments there are.
     pub fragments: usize,
+    /// The next fragment began at `whole_end` and its header or media was cut off at EOF.
+    /// A declared box size extending past EOF by itself is insufficient evidence of a tear.
+    pub truncated_at_eof: bool,
     /// How long the video of the whole fragments plays, in 100 ns units.
     pub duration_100ns: i64,
     /// Why the walk stopped before the end of the file, or `None` when the file ends cleanly
@@ -80,6 +83,8 @@ pub struct Scan {
     times: Vec<u64>,
     whole_end: u64,
     fragments: usize,
+    truncated_at_eof: bool,
+    recorder_layout: bool,
     problem: Option<&'static str>,
     /// [`crate::reader::MAX_SAMPLES`]; lowered by tests.
     track_cap: usize,
@@ -99,12 +104,21 @@ impl Scan {
             times: Vec::new(),
             whole_end: 0,
             fragments: 0,
+            truncated_at_eof: false,
+            recorder_layout: false,
             track_cap: crate::reader::MAX_SAMPLES,
             problem: if file_len == 0 {
                 Some("the file is empty")
             } else {
                 None
             },
+        }
+    }
+
+    pub(crate) fn recording(file_len: u64) -> Self {
+        Self {
+            recorder_layout: true,
+            ..Self::new(file_len)
         }
     }
 
@@ -120,7 +134,7 @@ impl Scan {
             },
             Step::Body { start, end, .. } => Need::Read {
                 offset: start,
-                len: end - start,
+                len: end.min(self.file_len) - start,
             },
         }
     }
@@ -140,6 +154,18 @@ impl Scan {
             Step::Header => self.on_header(bytes),
             Step::Body { kind, start, end } => {
                 if (bytes.len() as u64) < end - start {
+                    if &kind == b"moof"
+                        && start == self.whole_end
+                        && end > self.file_len
+                        && bytes.len() as u64 == self.file_len - start
+                        && let Some((_, header_len, _)) = header(bytes)
+                    {
+                        self.truncated_at_eof = moof_prefix(
+                            &bytes[header_len..],
+                            end - start - header_len as u64,
+                            self.recorder_layout.then_some(self.fragments as u64 + 1),
+                        );
+                    }
                     return self.stop("the file ends inside a box");
                 }
                 let Some((_, hlen, _)) = header(bytes) else {
@@ -157,6 +183,12 @@ impl Scan {
                         None => return self.stop("the header has no usable track"),
                     }
                 } else {
+                    if self.recorder_layout
+                        && child(body, b"mfhd").and_then(|h| be32(h, 4)).map(u64::from)
+                            != Some(self.fragments as u64 + 1)
+                    {
+                        return self.stop("a fragment is out of sequence");
+                    }
                     let (m, trex) = (self.movie.as_ref(), &self.trex);
                     match m.and_then(|m| parse_moof(body, start, m, trex, &self.times)) {
                         Some(fragment) => self.pending = Some(fragment),
@@ -166,11 +198,28 @@ impl Scan {
                 self.pos = end;
                 self.step = Step::Header;
                 self.done = self.pos >= self.file_len;
+                if self.done
+                    && let Some(fragment) = &self.pending
+                {
+                    self.truncated_at_eof =
+                        fragment.start == self.whole_end && fragment.media_follows(self.pos);
+                }
             }
         }
     }
 
     fn on_header(&mut self, bytes: &[u8]) {
+        if (bytes.len() < 8 || (bytes.len() < 16 && be32(bytes, 0) == Some(1)))
+            && bytes.len() as u64 == self.file_len - self.pos
+        {
+            self.truncated_at_eof = self
+                .pending
+                .as_ref()
+                .map_or(self.pos == self.whole_end, |fragment| {
+                    fragment.start == self.whole_end && fragment.media_follows(self.pos)
+                });
+            return self.stop("the file ends inside a box header");
+        }
         let Some((kind, hlen, size)) = header(bytes) else {
             return self.stop("the file ends inside a box header, or a box header is damaged");
         };
@@ -178,9 +227,40 @@ impl Scan {
             return self.stop("the file ends inside a box header");
         }
         let size = size.unwrap_or(self.file_len - self.pos);
-        let Some(end) = self.pos.checked_add(size).filter(|&e| e <= self.file_len) else {
+        let Some(end) = self.pos.checked_add(size) else {
             return self.stop("the file ends inside a box");
         };
+        if self.recorder_layout
+            && ((self.pending.is_some() != (&kind == b"mdat"))
+                || !matches!(&kind, b"ftyp" | b"moov" | b"moof" | b"mdat" | b"free")
+                || (self.movie.is_some() && matches!(&kind, b"ftyp" | b"free")))
+        {
+            return self.stop("unexpected box in a recording");
+        }
+        if end > self.file_len {
+            if &kind == b"moof"
+                && self.pending.is_none()
+                && self.movie.is_some()
+                && self.pos == self.whole_end
+                && size <= MAX_HEADER_BOX
+            {
+                self.step = Step::Body {
+                    kind,
+                    start: self.pos,
+                    end,
+                };
+                return;
+            }
+            // The trun ranges independently determine the recorder's packed mdat size.
+            self.truncated_at_eof = &kind == b"mdat"
+                && self
+                    .pending
+                    .as_ref()
+                    .filter(|fragment| fragment.start == self.whole_end)
+                    .and_then(|f| f.media_end(self.pos + hlen as u64))
+                    == Some(end);
+            return self.stop("the file ends inside a box");
+        }
         match &kind {
             b"moov" | b"moof" => {
                 if size > MAX_HEADER_BOX {
@@ -202,6 +282,9 @@ impl Scan {
             b"mdat" => {
                 if let Some(fragment) = self.pending.take() {
                     let body = self.pos + hlen as u64;
+                    if self.recorder_layout && fragment.media_end(body) != Some(end) {
+                        return self.stop("a fragment's media size disagrees with its samples");
+                    }
                     if fragment
                         .samples
                         .iter()
@@ -285,10 +368,47 @@ impl Scan {
             movie,
             whole_end: self.whole_end,
             fragments: self.fragments,
+            truncated_at_eof: self.truncated_at_eof,
             duration_100ns,
             problem,
         }
     }
+}
+
+/// Checks the bytes actually present in an incomplete recorder moof. In particular, a
+/// damaged moof size must not swallow the following mdat or later intact fragments.
+fn moof_prefix(bytes: &[u8], declared: u64, sequence: Option<u64>) -> bool {
+    const MFHD: &[u8] = b"\0\0\0\x10mfhd\0\0\0\0";
+    // mfhd, then one or more traf boxes. A recorder traf contains at least tfhd and tfdt.
+    const MIN_TRAF: u64 = 44;
+    if declared < 16 + MIN_TRAF || !MFHD.starts_with(&bytes[..bytes.len().min(MFHD.len())]) {
+        return false;
+    }
+    if bytes.len() < 16 {
+        return true;
+    }
+    if sequence.is_some_and(|seq| be32(bytes, 12).map(u64::from) != Some(seq)) {
+        return false;
+    }
+    let mut remainder = &bytes[16..];
+    let mut declared = declared - 16;
+    while remainder.len() >= 8 {
+        let Some((kind, _, Some(size))) = header(remainder) else {
+            return false;
+        };
+        if &kind != b"traf" || !(MIN_TRAF..=declared).contains(&size) {
+            return false;
+        }
+        let Ok(size) = usize::try_from(size) else {
+            return false;
+        };
+        if size > remainder.len() {
+            return true;
+        }
+        remainder = &remainder[size..];
+        declared -= size as u64;
+    }
+    declared >= MIN_TRAF && b"traf".starts_with(remainder.get(4..).unwrap_or_default())
 }
 
 impl crate::reader::Walk for Scan {
@@ -368,9 +488,30 @@ fn parse_moov(body: &[u8]) -> Option<(Movie, Vec<Trex>)> {
 }
 
 struct Fragment {
+    start: u64,
     samples: Vec<(usize, Sample)>,
     times: Vec<u64>,
     anchors: Vec<(usize, u64)>,
+}
+
+impl Fragment {
+    fn media_follows(&self, moof_end: u64) -> bool {
+        !self.samples.is_empty()
+            && moof_end
+                .checked_add(8)
+                .and_then(|body| self.media_end(body))
+                .is_some()
+    }
+
+    fn media_end(&self, body: u64) -> Option<u64> {
+        self.samples.iter().try_fold(body, |offset, (_, sample)| {
+            if sample.offset == offset {
+                offset.checked_add(u64::from(sample.size))
+            } else {
+                None
+            }
+        })
+    }
 }
 
 fn parse_moof(
@@ -500,6 +641,7 @@ fn parse_moof(
         prev_end = Some(cursor);
     }
     Some(Fragment {
+        start: moof_start,
         samples: out,
         times,
         anchors,

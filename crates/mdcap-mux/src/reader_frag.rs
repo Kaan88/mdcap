@@ -8,8 +8,8 @@
 //! The scan checks each fragment's samples against that fragment's own `mdat` when it commits
 //! the fragment, so containment costs one pass over the samples. A torn tail (a cut box, a
 //! fragment without its whole `mdat`, damage) is ignored: the movie holds the whole fragments
-//! before it, exactly what recovery would keep. The movie then passes the same checks as a
-//! finished file's index ([`crate::reader`]) and feeds [`crate::cut::cut`] and
+//! before it. Recovery uses the stricter recording scan before replacing a part. The movie then
+//! passes the same checks as a finished file's index ([`crate::reader`]) and feeds [`crate::cut::cut`] and
 //! [`crate::movie::progressive`] the same way.
 //!
 //! Deliberately not here: truncating the torn tail (that is recovery), and a header that is
@@ -33,14 +33,14 @@ pub struct Fragmented {
     pub file_len: u64,
     /// How many whole fragments the movie holds.
     pub fragments: usize,
+    /// Whether the scanner found evidence of a tear at physical EOF.
+    pub truncated_at_eof: bool,
     /// Why the scan stopped before the end of the file, or `None` when it read it all.
     pub problem: Option<&'static str>,
 }
 
 impl Fragmented {
-    /// How many bytes at the end of the file the movie does not cover. Trim and export can
-    /// tell a torn last fragment (small) from damage that cut the clip short mid-file (large,
-    /// compared with the fragments' size).
+    /// How many bytes at the end of the file the movie does not cover.
     pub fn lost_bytes(&self) -> u64 {
         self.file_len - self.whole_end
     }
@@ -58,8 +58,19 @@ pub fn movie_of(scanned: Scanned, file_len: u64) -> Result<Fragmented, Error> {
         whole_end: scanned.whole_end,
         file_len,
         fragments: scanned.fragments,
+        truncated_at_eof: scanned.truncated_at_eof,
         problem: scanned.problem,
     })
+}
+
+/// Range scans a part written by the recorder. Its media boxes must match the samples exactly
+/// and its fragments must be in sequence. Returns the scan and the initial file length, even
+/// when no video is playable, so recovery can distinguish an empty take from a damaged one.
+pub fn scan_recording_part<R: Read + Seek>(file: &mut R) -> io::Result<(Scanned, u64)> {
+    let len = file.seek(SeekFrom::End(0))?;
+    let mut scan = Scan::recording(len);
+    drive(file, &mut scan)?;
+    Ok((scan.into_result(), len))
 }
 
 /// Reads the index of a fragmented clip through `file`; see the module doc. Read samples with
