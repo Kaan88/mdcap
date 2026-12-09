@@ -97,8 +97,15 @@ fn resend<R: Reserve>(
     client: &mut TestClient,
     line: &str,
 ) -> (Result<(), ControlError>, Status, Vec<Out>) {
-    let out = host.frame(client.id, line.as_bytes());
-    let Out::To(to, reply) = &out[0] else {
+    let out = host.frame(client.id, line.as_bytes(), Instant::now(), || {
+        Some((123, 456))
+    });
+    let Out::To {
+        client: to,
+        line: reply,
+        has_status: true,
+    } = &out[0]
+    else {
         panic!("first output is the reply")
     };
     assert_eq!(*to, client.id);
@@ -158,7 +165,7 @@ fn pushed_phase(line: &str) -> Phase {
 fn arm_then_cancel_leaves_no_artifact() {
     let root = scratch();
     let mut host = host(&root);
-    host.connected();
+    host.connected(1);
     let mut client = TestClient::new(1);
     arm(&mut host, &mut client);
     let (result, _, out) = send(&mut host, &mut client, Command::Cancel { attempt: ATTEMPT });
@@ -174,7 +181,7 @@ fn arm_then_cancel_leaves_no_artifact() {
     let (result, _, _) = send(&mut host, &mut client, Command::Cancel { attempt: ATTEMPT });
     assert_eq!(result, Ok(()));
     assert!(!host.should_exit(Instant::now()));
-    host.disconnected(Instant::now());
+    host.disconnected(1, Instant::now());
     assert!(host.should_exit(Instant::now()));
 }
 
@@ -182,7 +189,7 @@ fn arm_then_cancel_leaves_no_artifact() {
 fn accept_reserves_exactly_one_id_and_holds_the_lease() {
     let root = scratch();
     let mut host = host(&root);
-    host.connected();
+    host.connected(1);
     let mut client = TestClient::new(1);
     arm(&mut host, &mut client);
     let line = accept(&mut host, &mut client);
@@ -238,7 +245,7 @@ fn accept_reserves_exactly_one_id_and_holds_the_lease() {
 fn late_cancel_cannot_erase_an_accepted_take() {
     let root = scratch();
     let mut host = host(&root);
-    host.connected();
+    host.connected(1);
     let mut client = TestClient::new(1);
     arm(&mut host, &mut client);
     accept(&mut host, &mut client);
@@ -255,19 +262,19 @@ fn late_cancel_cannot_erase_an_accepted_take() {
 fn a_new_client_reattaches_with_a_snapshot_and_controls_still_work() {
     let root = scratch();
     let mut host = host(&root);
-    host.connected();
+    host.connected(1);
     let mut tray = TestClient::new(1);
     arm(&mut host, &mut tray);
     accept(&mut host, &mut tray);
     // The tray dies; a new tray connects.
     let now = Instant::now();
-    host.disconnected(now);
+    host.disconnected(1, now);
     assert!(
         !host.should_exit(now + IDLE_EXIT + ABANDON),
         "a running recording outlives its tray"
     );
-    assert!(host.tick(now + IDLE_EXIT + ABANDON).is_empty());
-    host.connected();
+    assert!(host.tick(now + IDLE_EXIT + ABANDON, |_| false).is_empty());
+    host.connected(2);
     let mut again = TestClient::new(2);
     let (result, status, _) = send(&mut host, &mut again, Command::Snapshot);
     assert_eq!(result, Ok(()));
@@ -313,8 +320,8 @@ fn a_new_client_reattaches_with_a_snapshot_and_controls_still_work() {
 fn a_change_by_one_client_is_pushed_to_the_others() {
     let root = scratch();
     let mut host = host(&root);
-    host.connected();
-    host.connected();
+    host.connected(1);
+    host.connected(2);
     let mut first = TestClient::new(1);
     let mut second = TestClient::new(2);
     arm(&mut host, &mut first);
@@ -331,25 +338,80 @@ fn a_change_by_one_client_is_pushed_to_the_others() {
     assert_eq!(result, Ok(()));
     // The requester has its reply; everyone else gets the Paused status.
     assert!(
-        matches!(&out[..], [Out::To(1, _), Out::Others(1, line)] if pushed_phase(line) == Phase::Paused),
+        matches!(&out[..], [Out::To { client: 1, .. }, Out::Others(1, line)] if pushed_phase(line) == Phase::Paused),
         "{out:?}"
     );
 }
 
 #[test]
-fn an_abandoned_armed_attempt_is_cancelled_and_the_recorder_exits() {
+fn picker_disconnect_cancels_while_the_tray_is_attached() {
     let root = scratch();
     let mut host = host(&root);
-    host.connected();
-    let mut client = TestClient::new(1);
-    arm(&mut host, &mut client);
+    host.connected(1);
+    host.connected(2);
+    arm(&mut host, &mut TestClient::new(1));
     let now = Instant::now();
-    host.disconnected(now);
-    assert!(host.tick(now + ABANDON / 2).is_empty());
-    assert!(!host.should_exit(now + ABANDON / 2));
-    let out = host.tick(now + ABANDON);
+    assert!(host.disconnected(2, now).is_empty());
+    host.connected(3);
+    let out = host.disconnected(1, now);
     assert!(matches!(&out[..], [Out::All(line)] if pushed_phase(line) == Phase::Cancelled));
-    assert!(host.should_exit(now + ABANDON));
+    assert!(!host.should_exit(now));
+    assert!(files(&root).is_empty());
+    host.disconnected(3, now);
+    assert!(host.should_exit(now));
+}
+
+#[test]
+fn tick_cancels_if_the_picker_process_exits_with_the_connection_still_open() {
+    let mut host = host(&scratch());
+    host.connected(1);
+    host.connected(2);
+    arm(&mut host, &mut TestClient::new(1));
+    let now = Instant::now();
+    assert!(host.tick(now, |_| true).is_empty());
+    let out = host.tick(now, |identity| {
+        assert_eq!(identity, (123, 456));
+        false
+    });
+    assert!(matches!(&out[..], [Out::All(line)] if pushed_phase(line) == Phase::Cancelled));
+}
+
+#[test]
+fn abandonment_timeout_applies_even_with_clients_connected() {
+    let mut host = host(&scratch());
+    host.connected(1);
+    host.connected(2);
+    let mut picker = TestClient::new(1);
+    let _ = send(&mut host, &mut picker, Command::Snapshot);
+    let now = Instant::now();
+    let line = picker.line(Command::Arm {
+        attempt: ATTEMPT,
+        monitor: 1,
+    });
+    host.frame(1, line.as_bytes(), now, || None);
+    assert!(host.tick(now + ABANDON / 2, |_| true).is_empty());
+    let out = host.tick(now + ABANDON, |_| true);
+    assert!(matches!(&out[..], [Out::All(line)] if pushed_phase(line) == Phase::Cancelled));
+    assert!(!host.should_exit(now + ABANDON));
+}
+
+#[test]
+fn queued_frame_from_a_dropped_client_cannot_accept() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected(1);
+    host.connected(2);
+    arm(&mut host, &mut TestClient::new(1));
+    let mut dropped = TestClient::new(2);
+    let _ = send(&mut host, &mut dropped, Command::Snapshot);
+    let line = dropped.line(Command::Accept {
+        selection: SELECTION,
+        options: Options::default(),
+    });
+    let now = Instant::now();
+    host.disconnected(2, now);
+    assert!(host.frame(2, line.as_bytes(), now, || None).is_empty());
+    assert_eq!(host.recorder().status().phase, Phase::Armed);
     assert!(files(&root).is_empty());
 }
 
@@ -371,8 +433,12 @@ fn an_idle_recorder_exits_only_after_the_idle_time() {
 #[test]
 fn a_bad_frame_gets_a_protocol_error() {
     let mut host = host(&scratch());
-    let out = host.frame(3, b"nonsense\n");
-    assert!(matches!(&out[..], [Out::To(3, line)] if line.contains("record-protocol-error")));
+    host.connected(3);
+    let out = host.frame(3, b"nonsense\n", Instant::now(), || None);
+    assert!(
+        matches!(&out[..], [Out::To { client: 3, line, has_status: false }]
+        if line.contains("record-protocol-error"))
+    );
 }
 
 #[test]
@@ -386,17 +452,50 @@ fn framer_splits_lines_and_stops_at_the_limit() {
 }
 
 #[test]
+fn a_completed_frame_enforces_the_limit_including_its_newline() {
+    let mut framer = Framer::default();
+    let mut at_limit = vec![b'x'; MAX_FRAME_BYTES - 1];
+    at_limit.push(b'\n');
+    assert_eq!(framer.push(&at_limit), (vec![at_limit.clone()], false));
+
+    let mut over_limit = vec![b'x'; MAX_FRAME_BYTES];
+    assert_eq!(framer.push(&over_limit), (Vec::new(), false));
+    over_limit.push(b'\n');
+    assert_eq!(framer.push(b"\nignored\n"), (vec![over_limit], true));
+}
+
+#[test]
 fn outbox_coalesces_status_and_bounds_replies() {
     let outbox = Outbox::default();
     outbox.status("s1".into());
     outbox.status("s2".into());
-    assert!(outbox.reply("r1".into()));
+    assert!(outbox.reply("r1".into(), false));
     assert_eq!(outbox.next().as_deref(), Some("r1"));
     assert_eq!(outbox.next().as_deref(), Some("s2"));
     for n in 0..MAX_QUEUED {
-        assert!(outbox.reply(n.to_string()));
+        assert!(outbox.reply(n.to_string(), true));
     }
-    assert!(!outbox.reply("over".into()), "a stuck client overflows");
+    assert!(
+        !outbox.reply("over".into(), true),
+        "a stuck client overflows"
+    );
+}
+
+#[test]
+fn reply_supersedes_pending_status_but_protocol_error_preserves_it() {
+    let outbox = Outbox::default();
+    outbox.status("sequence 1".into());
+    assert!(outbox.reply("protocol error".into(), false));
+    outbox.close();
+    assert_eq!(outbox.next().as_deref(), Some("protocol error"));
+    assert_eq!(outbox.next().as_deref(), Some("sequence 1"));
+
+    let outbox = Outbox::default();
+    outbox.status("sequence 2".into());
+    assert!(outbox.reply("reply with sequence 3".into(), true));
+    outbox.close();
+    assert_eq!(outbox.next().as_deref(), Some("reply with sequence 3"));
+    assert_eq!(outbox.next(), None);
 }
 
 #[test]
@@ -413,7 +512,7 @@ fn closing_flushes_the_final_reply_to_the_client() {
             outbox.finish();
         })
     };
-    assert!(outbox.reply("final reply".into()));
+    assert!(outbox.reply("final reply".into(), true));
     outbox.status("final status".into());
     outbox.close();
     assert!(outbox.wait_drained(Instant::now() + Duration::from_millis(500)));
@@ -451,15 +550,81 @@ fn the_accept_loop_survives_errors_and_panics() {
 }
 
 #[test]
+fn failed_worker_creation_leaves_no_published_client() {
+    for fail_at in [1, 2] {
+        let instance = format!(
+            "attach-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let (_, name) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+        let mut server = mdcap_capture::PipeServer::bind(&name).unwrap();
+        let client = mdcap_capture::connect_recorder(&name, 0).unwrap();
+        let conn = server.accept().unwrap();
+        let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
+        let mut calls = 0;
+        assert!(attach(1, conn, &inputs, |worker| {
+            calls += 1;
+            if calls == fail_at {
+                Err(io::Error::other("injected worker creation failure"))
+            } else {
+                thread::Builder::new().spawn(worker)
+            }
+        }));
+        assert_eq!(calls, fail_at);
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(client.read(&mut [0]).is_err());
+    }
+}
+
+#[test]
+fn a_full_input_queue_rejects_a_new_connection_without_blocking() {
+    let instance = format!(
+        "full-queue-test-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let (_, name) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+    let mut server = mdcap_capture::PipeServer::bind(&name).unwrap();
+    let client = mdcap_capture::connect_recorder(&name, 0).unwrap();
+    let conn = server.accept().unwrap();
+    let (inputs, received) = mpsc::sync_channel(1);
+    assert!(inputs.try_send(Input::Gone(1)).is_ok());
+    let (done, result) = mpsc::channel();
+    let listener_inputs = inputs.clone();
+    let attaching = thread::spawn(move || {
+        let attached = attach(2, conn, &listener_inputs, |worker| {
+            thread::Builder::new().spawn(worker)
+        });
+        let _ = done.send(attached);
+    });
+    let attached = result.recv_timeout(Duration::from_secs(2));
+    assert!(matches!(received.try_recv(), Ok(Input::Gone(1))));
+    attaching.join().unwrap();
+    assert!(attached.unwrap(), "the listener can keep accepting");
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert!(client.read(&mut [0]).is_err());
+}
+
+#[test]
 fn names_carry_user_session_and_instance() {
     let (mutex, pipe) = recorder_names("S-1-5-21-1", 2, Some("t 1"));
     assert_eq!(pipe, r"\\.\pipe\mdcap-recorder-S-1-5-21-1-2-t_1");
-    assert_eq!(mutex, r"Local\mdcap-recorder-t_1");
-    assert_eq!(recorder_names("S-1", 0, None).0, r"Local\mdcap-recorder");
+    assert_eq!(mutex, r"Local\mdcap-recorder-S-1-5-21-1-t_1");
+    assert_eq!(
+        recorder_names("S-1", 0, None).0,
+        r"Local\mdcap-recorder-S-1"
+    );
 }
 
-/// The real process edge: singleton, pipe security, connect/close spam, broadcast to a second
-/// client, reattach, and exit when done. A client of another user (refused at accept, and by
+/// The real process edge: singleton, pipe security, connect/close spam, picker loss with a tray
+/// attached, and exit when done. A client of another user (refused at accept, and by
 /// the pipe's DACL before that) cannot be made from a test without a second account.
 #[test]
 fn pipe_end_to_end() {
@@ -516,8 +681,8 @@ fn pipe_end_to_end() {
     // The singleton is taken while the recorder runs.
     assert!(mdcap_capture::claim_recorder(&mutex).unwrap().is_none());
     let mut reader = BufReader::new(Reader(first.clone()));
-    let mut tray = TestClient::new(1);
-    exchange(&first, &mut reader, &mut tray, Command::Snapshot);
+    let mut picker = TestClient::new(1);
+    exchange(&first, &mut reader, &mut picker, Command::Snapshot);
 
     // Connect/close spam does not stop the accept loop.
     for _ in 0..50 {
@@ -527,49 +692,51 @@ fn pipe_end_to_end() {
     let reply = exchange(
         &first,
         &mut reader,
-        &mut tray,
+        &mut picker,
         Command::Arm {
             attempt: ATTEMPT,
             monitor: 1,
         },
     );
     assert_eq!(reply.result, Ok(()));
-    drop(reader);
-    drop(first);
-
-    // Reattach after the client vanished: the snapshot shows the armed attempt.
+    // A tray can attach during aiming and receive the cancellation when the picker leaves.
     let second = connect();
-    let mut reader = BufReader::new(Reader(second.clone()));
-    let mut again = TestClient::new(2);
-    let reply = exchange(&second, &mut reader, &mut again, Command::Snapshot);
+    let mut watched = BufReader::new(Reader(second.clone()));
+    let mut tray = TestClient::new(2);
+    let reply = exchange(&second, &mut watched, &mut tray, Command::Snapshot);
     assert_eq!(reply.status.selection, Some(SELECTION));
     assert_eq!(reply.status.phase, Phase::Armed);
 
-    // A watcher sees the change another client makes.
-    let watcher = connect();
-    let mut watched = BufReader::new(Reader(watcher.clone()));
-    let mut third = TestClient::new(3);
-    exchange(&watcher, &mut watched, &mut third, Command::Snapshot);
-    let reply = exchange(
-        &second,
-        &mut reader,
-        &mut again,
-        Command::Cancel { attempt: ATTEMPT },
-    );
-    assert_eq!(reply.result, Ok(()));
-    let phase = loop {
-        if let FromRecorder::Status(status) = read_message(&mut watched) {
-            break status.phase;
-        }
-    };
-    assert_eq!(phase, Phase::Cancelled);
-    drop(watched);
-    drop(watcher);
     drop(reader);
+    drop(first);
+    let (status, result) = mpsc::channel();
+    let reading = thread::spawn(move || {
+        let _ = status.send(read_message(&mut watched));
+    });
+    let message = result.recv_timeout(Duration::from_secs(5));
+    if message.is_err() {
+        second.shutdown();
+    }
+    reading.join().unwrap();
+    let FromRecorder::Status(cancelled) = message.unwrap() else {
+        panic!("expected the cancellation from picker disconnect");
+    };
+    assert_eq!(cancelled.phase, Phase::Cancelled);
     drop(second);
 
     assert_eq!(server.join().unwrap(), exit::OK);
     assert!(files(&root).is_empty());
     // The name is free again.
     assert!(mdcap_capture::claim_recorder(&mutex).unwrap().is_some());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if mdcap_capture::PipeServer::bind(&pipe).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the recorder listener kept the pipe"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }

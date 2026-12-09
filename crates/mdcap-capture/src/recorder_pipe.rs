@@ -15,12 +15,13 @@
 //! Pipe handles are overlapped so one thread can wait in a read while another writes.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL,
-    LocalFree,
+    LocalFree, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -36,14 +37,15 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess,
+    OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -190,11 +192,45 @@ pub fn process_identity_of(pid: u32) -> io::Result<(u32, u64)> {
     Ok((pid, creation_time(process.0)?))
 }
 
+/// Whether the process may still be alive. Unavailable process information leaves the
+/// decision to the caller's timeout.
+pub fn process_identity_is_alive((pid, created): (u32, u64)) -> bool {
+    // SAFETY: the handle is owned by the wrapper and has access for the zero-time wait.
+    let process = match unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    } {
+        Ok(handle) => Handle(handle),
+        Err(error) => return error.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+    };
+    if creation_time(process.0).is_ok_and(|actual| actual != created) {
+        return false;
+    }
+    // SAFETY: a process handle becomes signaled on exit, including when a handle keeps it open.
+    unsafe { WaitForSingleObject(process.0, 0) != WAIT_OBJECT_0 }
+}
+
 /// One end of a connected control pipe, server or client.
 #[derive(Clone)]
-pub struct PipeConn(Arc<Handle>);
+pub struct PipeConn(Arc<Connection>);
+
+struct Connection {
+    handle: Handle,
+    // Serialize submission with shutdown; overlapped operations wait outside the lock.
+    closed: Mutex<bool>,
+}
 
 impl PipeConn {
+    fn new(handle: Handle) -> Self {
+        Self(Arc::new(Connection {
+            handle,
+            closed: Mutex::new(false),
+        }))
+    }
+
     fn io(&self, read: Option<&mut [u8]>, write: Option<&[u8]>) -> io::Result<usize> {
         // SAFETY: a fresh manual-reset event owned by this call.
         let event = Handle(unsafe { CreateEventW(None, true, false, None) }.map_err(os_error)?);
@@ -202,14 +238,23 @@ impl PipeConn {
             hEvent: event.0,
             ..Default::default()
         };
-        // SAFETY: the buffer and OVERLAPPED outlive the operation, which is waited for below.
-        let started = unsafe {
-            match (read, write) {
-                (Some(buffer), _) => ReadFile(self.0.0, Some(buffer), None, Some(&mut overlapped)),
-                (None, Some(buffer)) => {
-                    WriteFile(self.0.0, Some(buffer), None, Some(&mut overlapped))
+        let handle = self.0.handle.0;
+        let started = {
+            let closed = self.0.closed.lock().unwrap_or_else(|e| e.into_inner());
+            if *closed {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            // SAFETY: the buffer and OVERLAPPED outlive the operation, waited for below.
+            unsafe {
+                match (read, write) {
+                    (Some(buffer), _) => {
+                        ReadFile(handle, Some(buffer), None, Some(&mut overlapped))
+                    }
+                    (None, Some(buffer)) => {
+                        WriteFile(handle, Some(buffer), None, Some(&mut overlapped))
+                    }
+                    (None, None) => return Ok(0),
                 }
-                (None, None) => return Ok(0),
             }
         };
         if let Err(error) = started
@@ -219,7 +264,7 @@ impl PipeConn {
         }
         let mut done = 0u32;
         // SAFETY: waits for the operation started above on the same handle and OVERLAPPED.
-        unsafe { GetOverlappedResult(self.0.0, &overlapped, &mut done, true) }.map_err(os_error)?;
+        unsafe { GetOverlappedResult(handle, &overlapped, &mut done, true) }.map_err(os_error)?;
         Ok(done as usize)
     }
 
@@ -240,12 +285,13 @@ impl PipeConn {
         Ok(())
     }
 
-    /// Cancel every pending read and write on this connection (from any thread), so the
-    /// threads using it see an error and let go; the handle closes with the last clone.
+    /// Prevent new I/O and cancel pending reads and writes. The last clone closes the handle.
     pub fn shutdown(&self) {
+        let mut closed = self.0.closed.lock().unwrap_or_else(|e| e.into_inner());
+        *closed = true;
         // SAFETY: cancels I/O on an open handle; failure means nothing was pending.
         unsafe {
-            let _ = CancelIoEx(self.0.0, None);
+            let _ = CancelIoEx(self.0.handle.0, None);
         }
     }
 
@@ -253,16 +299,21 @@ impl PipeConn {
     pub fn server_process_id(&self) -> io::Result<u32> {
         let mut pid = 0u32;
         // SAFETY: one out-parameter.
-        unsafe { GetNamedPipeServerProcessId(self.0.0, &mut pid) }.map_err(os_error)?;
+        unsafe { GetNamedPipeServerProcessId(self.0.handle.0, &mut pid) }.map_err(os_error)?;
         Ok(pid)
     }
 
-    fn client_process_id(&self) -> io::Result<u32> {
-        let mut pid = 0u32;
-        // SAFETY: one out-parameter.
-        unsafe { GetNamedPipeClientProcessId(self.0.0, &mut pid) }.map_err(os_error)?;
-        Ok(pid)
+    /// For a server end: the process id of the connected client.
+    pub fn client_process_id(&self) -> io::Result<u32> {
+        client_process_id(&self.0.handle)
     }
+}
+
+fn client_process_id(handle: &Handle) -> io::Result<u32> {
+    let mut pid = 0u32;
+    // SAFETY: one out-parameter.
+    unsafe { GetNamedPipeClientProcessId(handle.0, &mut pid) }.map_err(os_error)?;
+    Ok(pid)
 }
 
 /// An SDDL-built security descriptor, freed on drop.
@@ -285,7 +336,19 @@ pub struct PipeServer {
     name: Vec<u16>,
     user: String,
     descriptor: Descriptor,
-    first: Option<Handle>,
+    listener: Handle,
+    stop: PipeStop,
+}
+
+/// Signals the server to interrupt its current accept and stop accepting.
+#[derive(Clone)]
+pub struct PipeStop(Arc<Handle>);
+
+impl PipeStop {
+    pub fn stop(&self) -> io::Result<()> {
+        // SAFETY: the shared manual-reset event stays open across the call.
+        unsafe { SetEvent(self.0.0) }.map_err(os_error)
+    }
 }
 
 impl PipeServer {
@@ -305,30 +368,38 @@ impl PipeServer {
             )
         }
         .map_err(os_error)?;
-        let mut server = Self {
-            name: wide(pipe_name),
+        let name = wide(pipe_name);
+        let descriptor = Descriptor(descriptor);
+        let listener = Self::instance(&name, &descriptor, true)?;
+        // SAFETY: a manual-reset event shared by the thread accepting and the control loop.
+        let stop = Handle(unsafe { CreateEventW(None, true, false, None) }.map_err(os_error)?);
+        Ok(Self {
+            name,
             user,
-            descriptor: Descriptor(descriptor),
-            first: None,
-        };
-        server.first = Some(server.instance(true)?);
-        Ok(server)
+            descriptor,
+            listener,
+            stop: PipeStop(Arc::new(stop)),
+        })
     }
 
-    fn instance(&self, first: bool) -> io::Result<Handle> {
+    pub fn stop_handle(&self) -> PipeStop {
+        self.stop.clone()
+    }
+
+    fn instance(name: &[u16], descriptor: &Descriptor, first: bool) -> io::Result<Handle> {
         let mut mode = PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0;
         if first {
             mode |= FILE_FLAG_FIRST_PIPE_INSTANCE.0;
         }
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.descriptor.0.0,
+            lpSecurityDescriptor: descriptor.0.0,
             bInheritHandle: false.into(),
         };
         // SAFETY: the name and descriptor outlive the call.
         let handle = unsafe {
             CreateNamedPipeW(
-                PCWSTR(self.name.as_ptr()),
+                PCWSTR(name.as_ptr()),
                 FILE_FLAGS_AND_ATTRIBUTES(mode),
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
@@ -344,46 +415,84 @@ impl PipeServer {
         Ok(Handle(handle))
     }
 
-    /// Wait for the next client. An error drops only that instance; the caller may call again.
-    /// A client of another user gets `PermissionDenied` and is disconnected.
+    /// Wait for the next client. Keep the pipe name bound across failures and accepted clients.
     pub fn accept(&mut self) -> io::Result<PipeConn> {
-        let handle = match self.first.take() {
-            Some(handle) => handle,
-            None => self.instance(false)?,
-        };
-        // SAFETY: a fresh manual-reset event owned by this call.
-        let event = Handle(unsafe { CreateEventW(None, true, false, None) }.map_err(os_error)?);
-        let mut overlapped = OVERLAPPED {
-            hEvent: event.0,
-            ..Default::default()
-        };
-        // SAFETY: the OVERLAPPED outlives the wait below.
-        match unsafe { ConnectNamedPipe(handle.0, Some(&mut overlapped)) } {
-            Ok(()) => {}
-            Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
-            // Connected and already closed: hand it on; its first read reports the end.
-            Err(error) if error.code() == ERROR_NO_DATA.to_hresult() => {
-                return Ok(PipeConn(Arc::new(handle)));
+        if let Err(error) = connect_instance(&self.listener, &self.stop.0) {
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Err(error);
             }
-            Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-                let mut done = 0u32;
-                // SAFETY: waits for the connect started above.
-                match unsafe { GetOverlappedResult(handle.0, &overlapped, &mut done, true) } {
-                    Ok(()) => {}
-                    Err(error) if error.code() == ERROR_NO_DATA.to_hresult() => {
-                        return Ok(PipeConn(Arc::new(handle)));
-                    }
-                    Err(error) => return Err(os_error(error)),
+            if let Ok(next) = Self::instance(&self.name, &self.descriptor, false) {
+                self.listener = next;
+            } else {
+                disconnect_instance(&self.listener);
+            }
+            return Err(error);
+        }
+        let allowed = client_process_id(&self.listener).and_then(process_user_sid);
+        match allowed {
+            Ok(sid) if sid == self.user => {}
+            result => {
+                disconnect_instance(&self.listener);
+                return Err(result
+                    .err()
+                    .unwrap_or_else(|| io::ErrorKind::PermissionDenied.into()));
+            }
+        }
+        let next = match Self::instance(&self.name, &self.descriptor, false) {
+            Ok(next) => next,
+            Err(error) => {
+                disconnect_instance(&self.listener);
+                return Err(error);
+            }
+        };
+        Ok(PipeConn::new(std::mem::replace(&mut self.listener, next)))
+    }
+}
+
+fn disconnect_instance(handle: &Handle) {
+    // SAFETY: disconnects this open server instance. If already disconnected it can be reused.
+    unsafe {
+        let _ = DisconnectNamedPipe(handle.0);
+    }
+}
+
+fn connect_instance(handle: &Handle, stop: &Handle) -> io::Result<()> {
+    // SAFETY: the zero-time wait reads an open event.
+    if unsafe { WaitForSingleObject(stop.0, 0) } == WAIT_OBJECT_0 {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    // SAFETY: a fresh manual-reset event owned by this call.
+    let event = Handle(unsafe { CreateEventW(None, true, false, None) }.map_err(os_error)?);
+    let mut overlapped = OVERLAPPED {
+        hEvent: event.0,
+        ..Default::default()
+    };
+    // SAFETY: the OVERLAPPED outlives the wait below.
+    match unsafe { ConnectNamedPipe(handle.0, Some(&mut overlapped)) } {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => Ok(()),
+        Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
+            let events = [stop.0, event.0];
+            // SAFETY: both event handles are open throughout the wait.
+            let signaled = unsafe { WaitForMultipleObjects(&events, false, INFINITE) };
+            let mut done = 0u32;
+            if signaled.0 != WAIT_OBJECT_0.0 + 1 {
+                let error = if signaled == WAIT_OBJECT_0 {
+                    io::ErrorKind::Interrupted.into()
+                } else {
+                    io::Error::last_os_error()
+                };
+                // SAFETY: cancel this connect and settle it before dropping its OVERLAPPED.
+                unsafe {
+                    let _ = CancelIoEx(handle.0, Some(&overlapped));
+                    let _ = GetOverlappedResult(handle.0, &overlapped, &mut done, true);
                 }
+                return Err(error);
             }
-            Err(error) => return Err(os_error(error)),
+            // SAFETY: waits for the connect started above.
+            unsafe { GetOverlappedResult(handle.0, &overlapped, &mut done, true) }.map_err(os_error)
         }
-        let conn = PipeConn(Arc::new(handle));
-        let pid = conn.client_process_id()?;
-        if process_user_sid(pid)? != self.user {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(conn)
+        Err(error) => Err(os_error(error)),
     }
 }
 
@@ -392,34 +501,239 @@ impl PipeServer {
 pub fn connect_recorder(pipe_name: &str, ms: u32) -> io::Result<PipeConn> {
     let name = wide(pipe_name);
     let user = current_user_sid()?;
+    let handle = connect_with_timeout(
+        ms,
+        || {
+            // SAFETY: the name outlives the call.
+            unsafe {
+                CreateFileW(
+                    PCWSTR(name.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    None,
+                )
+            }
+            .map_err(os_error)
+        },
+        |remaining| {
+            // SAFETY: the name outlives the call.
+            if unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), remaining) }.as_bool() {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        },
+        Instant::now,
+    )?;
+    let conn = PipeConn::new(Handle(handle));
+    if process_user_sid(conn.server_process_id()?)? != user {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(conn)
+}
+
+fn connect_with_timeout<T>(
+    ms: u32,
+    mut open: impl FnMut() -> io::Result<T>,
+    mut wait: impl FnMut(u32) -> io::Result<()>,
+    now: impl Fn() -> Instant,
+) -> io::Result<T> {
+    let deadline = now() + Duration::from_millis(u64::from(ms));
     loop {
-        // SAFETY: the name outlives the call.
-        let opened = unsafe {
-            CreateFileW(
-                PCWSTR(name.as_ptr()),
-                GENERIC_READ.0 | GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                None,
-            )
-        };
-        match opened {
-            Ok(handle) => {
-                let conn = PipeConn(Arc::new(Handle(handle)));
-                if process_user_sid(conn.server_process_id()?)? != user {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                return Ok(conn);
-            }
-            Err(error) if error.code() == ERROR_PIPE_BUSY.to_hresult() => {
-                // SAFETY: the name outlives the call.
-                if !unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), ms) }.as_bool() {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-            }
-            Err(error) => return Err(os_error(error)),
+        match open() {
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => {}
+            result => return result,
         }
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // Round up to avoid the special Windows wait values for zero and infinity.
+        let wait_ms = remaining.as_nanos().div_ceil(1_000_000);
+        wait(wait_ms.min(u128::from(u32::MAX - 1)) as u32)?;
+        if now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::{sync::mpsc, thread};
+
+    fn pipe_name() -> String {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let instance = format!(
+            "pipe-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        recorder_names(Some(&instance)).unwrap().1
+    }
+
+    #[test]
+    fn shutdown_rejects_io_submitted_after_cancellation() {
+        let name = pipe_name();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let client = connect_recorder(&name, 0).unwrap();
+        let conn = server.accept().unwrap();
+        client.write_all(b"x").unwrap();
+        conn.clone().shutdown();
+        assert_eq!(
+            conn.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            conn.write_all(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn peer_that_closed_before_accept_is_rejected() {
+        let name = pipe_name();
+        let mut server = PipeServer::bind(&name).unwrap();
+        drop(connect_recorder(&name, 0).unwrap());
+        assert!(
+            server.accept().is_err(),
+            "a closed peer must never be delivered"
+        );
+    }
+
+    #[test]
+    fn connect_error_keeps_the_pipe_name_bound() {
+        let name = pipe_name();
+        let mut server = PipeServer::bind(&name).unwrap();
+        drop(connect_recorder(&name, 0).unwrap());
+        assert!(server.accept().is_err());
+        assert!(
+            PipeServer::bind(&name).is_err(),
+            "the first instance is still claimed"
+        );
+        let _client = connect_recorder(&name, 0).unwrap();
+        assert!(server.accept().is_ok());
+    }
+
+    #[test]
+    fn successful_accept_leaves_a_listener_after_the_client_leaves() {
+        let name = pipe_name();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let client = connect_recorder(&name, 0).unwrap();
+        let conn = server.accept().unwrap();
+        drop(client);
+        drop(conn);
+        assert!(
+            PipeServer::bind(&name).is_err(),
+            "the listener keeps the name bound"
+        );
+        let _next = connect_recorder(&name, 0).unwrap();
+        assert!(server.accept().is_ok());
+    }
+
+    #[test]
+    fn sid_rejection_disconnects_and_reuses_the_listener() {
+        let name = pipe_name();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let listener = server.listener.0;
+        let sid = std::mem::take(&mut server.user);
+        let _rejected = connect_recorder(&name, 0).unwrap();
+        let error = server.accept().err().expect("the SID must be checked");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(server.listener.0, listener);
+        assert!(
+            PipeServer::bind(&name).is_err(),
+            "the first instance is still claimed"
+        );
+        server.user = sid;
+        let accept = thread::spawn(move || server.accept());
+        let _client = connect_recorder(&name, 5_000).unwrap();
+        assert!(accept.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn stopping_a_listener_interrupts_accept_and_releases_the_name() {
+        let name = pipe_name();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let stop = server.stop_handle();
+        let (sent, received) = mpsc::channel();
+        let accept = thread::spawn(move || {
+            let error = server.accept().err().expect("accept was interrupted");
+            drop(server);
+            sent.send(error.kind()).unwrap();
+        });
+        stop.stop().unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            io::ErrorKind::Interrupted
+        );
+        accept.join().unwrap();
+        assert!(PipeServer::bind(&name).is_ok());
+    }
+
+    #[test]
+    fn busy_retries_share_one_timeout() {
+        let clock = Cell::new(Instant::now());
+        let mut waits = Vec::new();
+        let mut attempts = 0;
+        let result = connect_with_timeout(
+            100,
+            || {
+                attempts += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(ERROR_PIPE_BUSY.0 as i32))
+            },
+            |remaining| {
+                waits.push(remaining);
+                // The first wait wakes early, but another client gets the instance.
+                clock.set(
+                    clock.get()
+                        + Duration::from_millis(if waits.len() == 1 {
+                            65
+                        } else {
+                            u64::from(remaining)
+                        }),
+                );
+                Ok(())
+            },
+            || clock.get(),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(attempts, 2);
+        assert_eq!(waits, [100, 35]);
+    }
+
+    #[test]
+    fn zero_timeout_allows_one_open_without_waiting() {
+        let busy = connect_with_timeout(
+            0,
+            || Err::<(), _>(io::Error::from_raw_os_error(ERROR_PIPE_BUSY.0 as i32)),
+            |_| panic!("zero timeout must never call WaitNamedPipe"),
+            Instant::now,
+        );
+        assert_eq!(busy.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(connect_with_timeout(0, || Ok(()), |_| unreachable!(), Instant::now).is_ok());
+    }
+
+    #[test]
+    fn identity_liveness_distinguishes_a_live_process_from_a_reused_pid() {
+        let (pid, created) = process_identity().unwrap();
+        assert!(process_identity_is_alive((pid, created)));
+        assert!(!process_identity_is_alive((pid, created - 1)));
+    }
+
+    #[test]
+    fn a_terminated_process_is_dead_even_while_its_handle_is_open() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let identity = process_identity_of(child.id()).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(!process_identity_is_alive(identity));
     }
 }

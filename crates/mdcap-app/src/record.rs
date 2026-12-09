@@ -13,8 +13,8 @@
 //!
 //! Lifetime contract for spawners (the tray):
 //!
-//! - With no client, an Idle recorder exits after [`IDLE_EXIT`]; an Arming/Armed one cancels
-//!   the attempt and exits after [`ABANDON`] (nothing is on disk in those phases).
+//! - With no client, an Idle recorder exits after [`IDLE_EXIT`]. An Arming/Armed attempt is
+//!   cancelled if its picker disconnects, exits, or reaches [`ABANDON`].
 //! - Once the take reaches a terminal phase (finished, cancelled, discarded, failed) the
 //!   recorder exits as soon as no client is connected. A client that wants the result reads it
 //!   from the reply or status push before it disconnects.
@@ -22,11 +22,11 @@
 //!   is missing or refuses while the mutex is held, the old recorder is on its way out: retry
 //!   for about two seconds, then start a new recorder.
 //!
-//! Usage: `mdcap-app record --library <dir> [--instance <name>]`. Until R14c wires the tray,
+//! Usage: `mdcap-app record --library <dir> [--instance <name>]`. Until the tray is wired,
 //! `--library` is required so the fake workers never touch the default library.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
     hash::{BuildHasher, RandomState},
     io,
@@ -46,18 +46,21 @@ use mdcap_model::{
 use mdcap_proto::{
     exit,
     recording::{
-        FromRecorder, MAX_FRAME_BYTES, Options, Phase, Reason, SessionToken, Target, handle_request,
+        AttemptId, FromRecorder, MAX_FRAME_BYTES, Options, Phase, Reason, SessionToken, Target,
+        handle_request,
     },
 };
 
 /// How long a recorder with no client and nothing armed waits before it exits.
 pub const IDLE_EXIT: Duration = Duration::from_secs(60);
-/// How long an armed attempt with no client survives before it is cancelled.
+/// The maximum time between Arm and Accept.
 pub const ABANDON: Duration = Duration::from_secs(30);
 /// How often the control loop looks at the clock when no input arrives.
 const TICK: Duration = Duration::from_millis(500);
 /// Replies queued for one client before it counts as stuck and is dropped.
 pub const MAX_QUEUED: usize = 32;
+/// Frames and connection events waiting for the control thread.
+const MAX_INPUTS: usize = 128;
 /// How long the exiting recorder waits for writers to send their last lines.
 const FLUSH: Duration = Duration::from_millis(500);
 /// The pause after a failed accept.
@@ -141,12 +144,23 @@ pub type ClientId = u64;
 /// One message to send.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Out {
-    /// A reply, to one client.
-    To(ClientId, String),
+    /// A reply or protocol error, to one client.
+    To {
+        client: ClientId,
+        line: String,
+        has_status: bool,
+    },
     /// A status push, to every client.
     All(String),
     /// A status push, to every client but the one whose reply already carries it.
     Others(ClientId, String),
+}
+
+struct Picker {
+    client: ClientId,
+    attempt: AttemptId,
+    identity: Option<(u32, u64)>,
+    armed_at: Instant,
 }
 
 /// The recorder's logic without the system: commands in, lines out, fake workers in between.
@@ -155,7 +169,8 @@ pub struct Host<R: Reserve> {
     reserve: R,
     /// The recovery lease, kept until the process exits (R3a will release it after publishing).
     lease: Option<R::Lease>,
-    clients: usize,
+    clients: BTreeSet<ClientId>,
+    picker: Option<Picker>,
     /// Since when no client has been connected.
     alone_since: Option<Instant>,
     exit: bool,
@@ -170,7 +185,8 @@ impl<R: Reserve> Host<R> {
             recorder,
             reserve,
             lease: None,
-            clients: 0,
+            clients: BTreeSet::new(),
+            picker: None,
             alone_since: Some(now),
             exit: false,
             pushed,
@@ -187,49 +203,89 @@ impl<R: Reserve> Host<R> {
         self.lease.as_ref()
     }
 
-    pub fn connected(&mut self) {
-        self.clients += 1;
+    pub fn connected(&mut self, client: ClientId) {
+        self.clients.insert(client);
         self.alone_since = None;
     }
 
-    /// A transport loss is never taken as a verified picker exit (the model's rule); only
-    /// [`Host::tick`] gives up on an abandoned attempt.
-    pub fn disconnected(&mut self, now: Instant) {
-        self.clients = self.clients.saturating_sub(1);
-        if self.clients == 0 {
+    pub fn disconnected(&mut self, client: ClientId, now: Instant) -> Vec<Out> {
+        if self.clients.remove(&client) && self.clients.is_empty() {
             self.alone_since = Some(now);
         }
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.client == client)
+        {
+            return self.cancel_picker();
+        }
+        Vec::new()
     }
 
     /// One frame (with its newline) from `client`: its reply, then any status pushes.
-    pub fn frame(&mut self, client: ClientId, frame: &[u8]) -> Vec<Out> {
+    pub fn frame(
+        &mut self,
+        client: ClientId,
+        frame: &[u8],
+        now: Instant,
+        identity: impl FnOnce() -> Option<(u32, u64)>,
+    ) -> Vec<Out> {
+        if !self.clients.contains(&client) {
+            return Vec::new();
+        }
+        let was_idle = self.recorder.status().phase == Phase::Idle;
         let (response, effect) = handle_request(&mut self.recorder, frame);
-        let mut out = vec![Out::To(client, encode(&response))];
-        if let FromRecorder::Reply(reply) = &response
+        let status = self.recorder.status();
+        if was_idle
+            && status.phase == Phase::Arming
+            && let Some(selection) = status.selection
+        {
+            self.picker = Some(Picker {
+                client,
+                attempt: selection.attempt,
+                identity: identity(),
+                armed_at: now,
+            });
+        }
+        let (line, has_status) = encode(&response);
+        let mut out = vec![Out::To {
+            client,
+            line,
+            has_status,
+        }];
+        if has_status
+            && let FromRecorder::Reply(reply) = &response
             && reply.status.sequence != self.pushed
         {
             self.pushed = reply.status.sequence;
             out.push(Out::Others(
                 client,
-                encode(&FromRecorder::Status(reply.status.clone())),
+                encode(&FromRecorder::Status(reply.status.clone())).0,
             ));
         }
         self.run(effect);
+        if !matches!(self.recorder.status().phase, Phase::Arming | Phase::Armed) {
+            self.picker = None;
+        }
         self.push(&mut out);
         out
     }
 
-    /// The clock: an Arming/Armed attempt alone for [`ABANDON`] is cancelled (client lost).
-    pub fn tick(&mut self, now: Instant) -> Vec<Out> {
-        let status = self.recorder.status();
-        if self.alone_for(now) >= Some(ABANDON)
-            && matches!(status.phase, Phase::Arming | Phase::Armed)
-            && let Some(selection) = status.selection
+    /// Check the picker process and the time limit even while other clients are connected.
+    pub fn tick(&mut self, now: Instant, is_alive: impl FnOnce((u32, u64)) -> bool) -> Vec<Out> {
+        if let Some(picker) = &self.picker
+            && (now.saturating_duration_since(picker.armed_at) >= ABANDON
+                || picker.identity.is_some_and(|identity| !is_alive(identity)))
         {
-            let effect = self.recorder.client_lost(Client::Picker(selection.attempt));
+            return self.cancel_picker();
+        }
+        Vec::new()
+    }
+
+    fn cancel_picker(&mut self) -> Vec<Out> {
+        if let Some(picker) = self.picker.take() {
+            let effect = self.recorder.client_lost(Client::Picker(picker.attempt));
             self.run(effect);
-            // Nothing is on disk before Accept; nobody is left to read the result.
-            self.exit = true;
         }
         let mut out = Vec::new();
         self.push(&mut out);
@@ -238,7 +294,6 @@ impl<R: Reserve> Host<R> {
 
     fn alone_for(&self, now: Instant) -> Option<Duration> {
         self.alone_since
-            .filter(|_| self.clients == 0)
             .map(|since| now.saturating_duration_since(since))
     }
 
@@ -246,7 +301,7 @@ impl<R: Reserve> Host<R> {
         let status = self.recorder.status();
         if status.sequence != self.pushed {
             self.pushed = status.sequence;
-            out.push(Out::All(encode(&FromRecorder::Status(status.clone()))));
+            out.push(Out::All(encode(&FromRecorder::Status(status.clone())).0));
         }
     }
 
@@ -300,7 +355,7 @@ impl<R: Reserve> Host<R> {
     pub fn should_exit(&self, now: Instant) -> bool {
         let phase = self.recorder.status().phase;
         self.exit
-            || (self.clients == 0
+            || (self.clients.is_empty()
                 && (matches!(
                     phase,
                     Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
@@ -308,12 +363,17 @@ impl<R: Reserve> Host<R> {
     }
 }
 
-fn encode(message: &FromRecorder) -> String {
-    message.encode().unwrap_or_else(|error| {
-        FromRecorder::ProtocolError(error.to_string())
-            .encode()
-            .expect("a short protocol error encodes")
-    })
+/// The line to transmit and whether it is a reply carrying a full snapshot.
+fn encode(message: &FromRecorder) -> (String, bool) {
+    match message.encode() {
+        Ok(line) => (line, matches!(message, FromRecorder::Reply(_))),
+        Err(error) => (
+            FromRecorder::ProtocolError(error.to_string())
+                .encode()
+                .expect("a short protocol error encodes"),
+            false,
+        ),
+    }
 }
 
 /// A session token no earlier recorder used: random keys from the standard library, the
@@ -341,6 +401,10 @@ impl Framer {
         while let Some(end) = self.0.iter().position(|&b| b == b'\n') {
             let rest = self.0.split_off(end + 1);
             frames.push(std::mem::replace(&mut self.0, rest));
+            if end >= MAX_FRAME_BYTES {
+                self.0.clear();
+                return (frames, true);
+            }
         }
         if self.0.len() > MAX_FRAME_BYTES {
             frames.push(std::mem::take(&mut self.0));
@@ -368,10 +432,13 @@ struct OutState {
 
 impl Outbox {
     /// Queue a reply. `false` when the client has [`MAX_QUEUED`] unsent replies: drop it.
-    pub fn reply(&self, line: String) -> bool {
+    pub fn reply(&self, line: String, has_status: bool) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.replies.len() >= MAX_QUEUED {
             return false;
+        }
+        if has_status {
+            state.status = None;
         }
         state.replies.push_back(line);
         self.ready.notify_one();
@@ -430,7 +497,7 @@ impl Outbox {
 
 /// Accept clients for ever: an error or a panic in one accept (or in handing the client on)
 /// costs only that attempt; the loop backs off and goes on. Returns when `deliver` says the
-/// control loop is gone.
+/// control loop is gone or accept is interrupted for shutdown.
 pub fn accept_loop<C>(
     mut accept: impl FnMut() -> io::Result<C>,
     mut deliver: impl FnMut(C) -> bool,
@@ -440,6 +507,7 @@ pub fn accept_loop<C>(
         match panic::catch_unwind(AssertUnwindSafe(|| accept().map(&mut deliver))) {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => return,
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => return,
             Ok(Err(_)) | Err(_) => thread::sleep(backoff),
         }
     }
@@ -451,44 +519,77 @@ enum Input {
     Gone(ClientId),
 }
 
-/// Spawn the writer and reader threads of one connection.
-fn attach(id: ClientId, conn: mdcap_capture::PipeConn, inputs: &mpsc::Sender<Input>) -> bool {
+/// Start both workers before publishing the connection. The reader waits until Connected
+/// is queued so that a fast peer cannot send frames or leave before the host sees it.
+fn attach(
+    id: ClientId,
+    conn: mdcap_capture::PipeConn,
+    inputs: &mpsc::SyncSender<Input>,
+    mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> io::Result<thread::JoinHandle<()>>,
+) -> bool {
     let outbox = Arc::new(Outbox::default());
-    if inputs
-        .send(Input::Connected(id, outbox.clone(), conn.clone()))
-        .is_err()
-    {
-        return false;
-    }
     let writer = conn.clone();
-    thread::spawn(move || {
-        while let Some(line) = outbox.next() {
+    let outgoing = outbox.clone();
+    let writer = match spawn(Box::new(move || {
+        while let Some(line) = outgoing.next() {
             if writer.write_all(line.as_bytes()).is_err() {
                 break;
             }
         }
-        outbox.finish();
+        outgoing.finish();
         writer.shutdown();
-    });
-    let inputs = inputs.clone();
-    thread::spawn(move || {
+    })) {
+        Ok(writer) => writer,
+        Err(error) => {
+            eprintln!("record: cannot start a pipe writer: {error}");
+            return true;
+        }
+    };
+    let (start, ready) = mpsc::channel();
+    let incoming = inputs.clone();
+    let reader = conn.clone();
+    let reader = match spawn(Box::new(move || {
+        if ready.recv().is_err() {
+            return;
+        }
         let mut framer = Framer::default();
         let mut buffer = [0u8; 4096];
         loop {
-            let n = match conn.read(&mut buffer) {
+            let n = match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
             let (frames, overflow) = framer.push(&buffer[..n]);
             for frame in frames {
-                let _ = inputs.send(Input::Frame(id, frame));
+                if incoming.send(Input::Frame(id, frame)).is_err() {
+                    return;
+                }
             }
             if overflow {
                 break;
             }
         }
-        let _ = inputs.send(Input::Gone(id));
-    });
+        let _ = incoming.send(Input::Gone(id));
+    })) {
+        Ok(reader) => reader,
+        Err(error) => {
+            eprintln!("record: cannot start a pipe reader: {error}");
+            outbox.close();
+            conn.shutdown();
+            let _ = writer.join();
+            return true;
+        }
+    };
+    // A full queue should backpressure readers without blocking the listener during shutdown.
+    if let Err(error) = inputs.try_send(Input::Connected(id, outbox.clone(), conn.clone())) {
+        drop(start);
+        outbox.close();
+        conn.shutdown();
+        let _ = reader.join();
+        let _ = writer.join();
+        return matches!(error, mpsc::TrySendError::Full(_));
+    }
+    let _ = start.send(());
     true
 }
 
@@ -507,7 +608,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             }
         }
     }
-    // Required until R14c, so the fake workers never touch the default library.
+    // Require an explicit library while using the fake workers.
     let Some(library) = library else {
         eprintln!("usage: mdcap-app record --library <dir> [--instance <name>]");
         return exit::BAD_ARGUMENTS;
@@ -542,21 +643,31 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
             return exit::FAILED;
         }
     };
-    let (inputs, received) = mpsc::channel();
-    {
+    let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
+    let stop = server.stop_handle();
+    let accept = {
         let inputs = inputs.clone();
-        thread::spawn(move || {
+        thread::Builder::new().spawn(move || {
             let mut next: ClientId = 0;
             accept_loop(
                 || server.accept(),
                 |conn| {
                     next += 1;
-                    attach(next, conn, &inputs)
+                    attach(next, conn, &inputs, |worker| {
+                        thread::Builder::new().spawn(worker)
+                    })
                 },
                 ACCEPT_BACKOFF,
             );
-        });
-    }
+        })
+    };
+    let accept = match accept {
+        Ok(accept) => accept,
+        Err(error) => {
+            eprintln!("record: cannot start the pipe listener: {error}");
+            return exit::FAILED;
+        }
+    };
 
     let library = Library {
         root: library.to_owned(),
@@ -570,32 +681,45 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
         if let Some((outbox, conn)) = clients.remove(&id) {
             outbox.close();
             conn.shutdown();
-            host.disconnected(Instant::now());
+            host.disconnected(id, Instant::now())
+        } else {
+            Vec::new()
         }
     };
+    let mut next_tick = Instant::now() + TICK;
     loop {
         // `inputs` is still held here, so the channel never disconnects.
-        let out = match received.recv_timeout(TICK) {
+        let input = received.recv_timeout(next_tick.saturating_duration_since(Instant::now()));
+        let mut out = VecDeque::from(match input {
             Ok(Input::Connected(id, outbox, conn)) => {
-                host.connected();
+                host.connected(id);
                 clients.insert(id, (outbox, conn));
                 Vec::new()
             }
-            Ok(Input::Frame(id, frame)) => host.frame(id, &frame),
-            Ok(Input::Gone(id)) => {
-                drop_client(&mut clients, &mut host, id);
-                Vec::new()
-            }
-            Err(_) => host.tick(Instant::now()),
-        };
-        let mut stuck = Vec::new();
-        for out in out {
-            match out {
-                Out::To(id, line) => {
-                    if let Some((outbox, _)) = clients.get(&id)
-                        && !outbox.reply(line)
+            Ok(Input::Frame(id, frame)) => host.frame(id, &frame, Instant::now(), || {
+                let (_, conn) = clients.get(&id)?;
+                let pid = conn.client_process_id().ok()?;
+                mdcap_capture::process_identity_of(pid).ok()
+            }),
+            Ok(Input::Gone(id)) => drop_client(&mut clients, &mut host, id),
+            Err(_) => Vec::new(),
+        });
+        let now = Instant::now();
+        if now >= next_tick {
+            out.extend(host.tick(now, mdcap_capture::process_identity_is_alive));
+            next_tick = now + TICK;
+        }
+        while let Some(message) = out.pop_front() {
+            match message {
+                Out::To {
+                    client,
+                    line,
+                    has_status,
+                } => {
+                    if let Some((outbox, _)) = clients.get(&client)
+                        && !outbox.reply(line, has_status)
                     {
-                        stuck.push(id);
+                        out.extend(drop_client(&mut clients, &mut host, client));
                     }
                 }
                 Out::All(line) => {
@@ -612,13 +736,15 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
                 }
             }
         }
-        for id in stuck {
-            drop_client(&mut clients, &mut host, id);
-        }
         if host.should_exit(Instant::now()) {
             break;
         }
     }
+    if let Err(error) = stop.stop() {
+        eprintln!("record: cannot stop the pipe listener: {error}");
+        return exit::FAILED;
+    }
+    let _ = accept.join();
     // Flush: let each writer send the final reply and status, for at most FLUSH.
     let deadline = Instant::now() + FLUSH;
     for (outbox, _) in clients.values() {
@@ -627,6 +753,13 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
     for (outbox, conn) in clients.values() {
         outbox.wait_drained(deadline);
         conn.shutdown();
+    }
+    // An accept that raced with exit may have published a connection the host never saw.
+    for input in received.try_iter() {
+        if let Input::Connected(_, outbox, conn) = input {
+            outbox.close();
+            conn.shutdown();
+        }
     }
     drop(inputs);
     exit::OK

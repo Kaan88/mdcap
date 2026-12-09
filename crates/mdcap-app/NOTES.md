@@ -336,5 +336,16 @@ Ten standalone Tab scripts each saved a live sample and exited normally. Tab to 
   the capture worker's real bounds.
 - The R1 start transaction (with its fsyncs) runs on the control thread inside the fake
   Reserve worker, so the pipe stalls while it runs. R14b should move it to a worker thread.
-- Until R14c wires the tray, `mdcap-app record` requires `--library`, so the fake Discard never
-  leaves a leased folder in the default library.
+- Until the tray is wired in R19a, `mdcap-app record` requires an explicit `--library` path.
+
+### Second review follow-ups
+
+- R14b must keep the recorder alive until outstanding worker effects settle. A transition to
+  `Failed` issues `Effect::Quiesce`, and the file worker may still need to flush its tail.
+- Exercise the control-loop exit flush with a connected writer and a pending final reply.
+  The existing terminal exit path waits for all connections to go away, so it bypasses that
+  flush for those clients.
+- Verify pipe connection and SID checks across normal and elevated tokens for the same user.
+- Deliver the protocol error for an over-long frame before closing its connection.
+- Map `WaitNamedPipeW` failures using the actual Windows error, including a disappearing pipe.
+- Wire the `mdcap` recorder role dispatch called for in R14a.
