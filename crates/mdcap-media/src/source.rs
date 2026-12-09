@@ -123,7 +123,7 @@ pub struct SourceOptions {
 /// A source failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceError {
-    /// The display's size or mode changed under the capture (or disagrees with the bounds).
+    /// The display geometry changed, or window content exceeded the capture surface.
     GeometryChanged,
     /// The captured item (the display) was closed by the system.
     ItemClosed,
@@ -131,6 +131,10 @@ pub enum SourceError {
     DeviceLost,
     /// The user refused borderless capture.
     BorderDeclined,
+    /// FP16 window content cannot be scaled by the SDR video processor.
+    Fp16ScalingUnsupported,
+    /// The window is minimized, hidden, or cloaked.
+    WindowUnavailable,
     /// Anything else, with the failing stage in the text.
     Other(String),
 }
@@ -138,10 +142,14 @@ pub enum SourceError {
 impl fmt::Display for SourceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::GeometryChanged => f.write_str("The display geometry changed"),
+            Self::GeometryChanged => {
+                f.write_str("The capture geometry changed or exceeds the surface")
+            }
             Self::ItemClosed => f.write_str("The captured display was closed"),
             Self::DeviceLost => f.write_str("The graphics device was lost"),
             Self::BorderDeclined => f.write_str("The user declined borderless capture"),
+            Self::Fp16ScalingUnsupported => f.write_str("FP16 window scaling is unsupported"),
+            Self::WindowUnavailable => f.write_str("The window is minimized, hidden, or cloaked"),
             Self::Other(text) => f.write_str(text),
         }
     }
@@ -209,6 +217,8 @@ pub struct SourceStats {
     pub timeouts: u64,
     /// Frames that were already queued behind the one delivered (the consumer was late).
     pub queued_behind: u64,
+    /// Frames that used the unscaled fallback after a scaling failure.
+    pub scaling_failures: u64,
 }
 
 /// A capture backend. The recorder owns the device and context for the later GPU stages.
