@@ -128,6 +128,8 @@ pub enum Outcome {
     Cancelled,
     /// Thrown away: nothing was copied and nothing was kept.
     Discarded,
+    /// The recorder has reserved the take and owns it now.
+    RecordingStarted,
 }
 
 impl Outcome {
@@ -141,6 +143,7 @@ impl Outcome {
             Outcome::OpenedInEditor => "opened-in-editor",
             Outcome::Cancelled => "cancelled",
             Outcome::Discarded => "discarded",
+            Outcome::RecordingStarted => "recording-started",
         }
     }
 
@@ -156,6 +159,7 @@ impl Outcome {
             "opened-in-editor" => Some(Outcome::OpenedInEditor),
             "cancelled" => Some(Outcome::Cancelled),
             "discarded" => Some(Outcome::Discarded),
+            "recording-started" => Some(Outcome::RecordingStarted),
             _ => None,
         }
     }

@@ -349,3 +349,17 @@ Ten standalone Tab scripts each saved a live sample and exited normally. Tab to 
 - Deliver the protocol error for an over-long frame before closing its connection.
 - Map `WaitNamedPipeW` failures using the actual Windows error, including a disappearing pipe.
 - Wire the `mdcap` recorder role dispatch called for in R14a.
+
+## Recorder picker client (R18b)
+
+The recording picker connects to the per-user recorder pipe or starts an `mdcap-app record`
+after the frozen overlay is visible. Pipe I/O is off the overlay thread. The picker retargets
+the recorder and waits for its reservation status after Accept; cancellation waits for its
+reply. A lost or failed recorder closes the picker with a notice. A zero monitor ID is never
+armed, and a countdown freezes the choice. The scripted self-test uses a separate recorder
+instance and stops its accepted fake take.
+
+The recorder in this branch is still the R14a shell with fake media workers: an accepted take
+reserves a library ID, but this step does not produce video. Headless tests exercise the client
+against the recorder host and a private SID-checked pipe. No live overlay or end-to-end media
+capture was exercised for R18b.

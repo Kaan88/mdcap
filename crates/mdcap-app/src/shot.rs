@@ -4,6 +4,7 @@ mod aim;
 mod hdr;
 mod live;
 mod pick;
+pub(crate) mod recorder_client;
 mod script;
 
 use mdcap_capture::{
@@ -41,6 +42,7 @@ struct Options {
     mode: Option<Mode>,
     after: Option<After>,
     script: Option<PathBuf>,
+    recorder_instance: Option<String>,
     headless: bool,
     no_clipboard: bool,
     no_gpu: bool,
@@ -100,6 +102,9 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
             Some("--mode") => options.mode = Some(Mode::parse(&value()?.to_string_lossy())?),
             Some("--after") => options.after = Some(After::parse(&value()?.to_string_lossy())?),
             Some("--script") => options.script = Some(value()?.into()),
+            Some("--recorder-instance") => {
+                options.recorder_instance = Some(value()?.to_string_lossy().into_owned())
+            }
             Some("--inject") => {
                 options.inject = Some(match value()?.to_str() {
                     Some("panic-in-interact") => Injection::Panic,
@@ -129,6 +134,9 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
     }
     if options.hdr_copy_test && (options.script.is_none() || !options.no_clipboard) {
         return Err("The HDR copy test requires --script and --no-clipboard".into());
+    }
+    if options.recorder_instance.is_some() && options.script.is_none() {
+        return Err("A recorder instance is only available for scripted tests".into());
     }
     if options.precreate_overlay
         && (!options.standby
@@ -430,8 +438,13 @@ struct Frozen {
     windows: Vec<Rect>,
 }
 
-/// The recording picker. The recorder link is a stub until R18b, so a decision emits Failed.
+/// The recording picker hands the accepted take to the independent recorder.
 fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
+    let root = options
+        .library
+        .clone()
+        .map_or_else(mdcap_library::default_root, Ok)?;
+    let mut recorder = recorder_client::Client::new(root, options.recorder_instance.clone());
     let outcome = pick::run(
         pick::RunOptions {
             mode: options.mode.clone().unwrap_or(Mode::Record),
@@ -440,11 +453,17 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
             script: options.script.clone(),
             stamp,
         },
-        &mut pick::Unconnected,
+        &mut recorder,
     )?;
     match outcome {
         pick::Outcome::Cancelled => Ok(send(FromChild::record_cancelled())?),
-        pick::Outcome::Decision(_) => Err("Recording is not built yet".into()),
+        pick::Outcome::Decision(_) => Ok(send(FromChild::Done {
+            id: recorder
+                .capture_id()
+                .ok_or("Recorder did not confirm its reservation")?
+                .to_text(),
+            outcome: Outcome::RecordingStarted,
+        })?),
     }
 }
 

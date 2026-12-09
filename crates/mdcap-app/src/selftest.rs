@@ -541,8 +541,8 @@ fn check() -> ResultBox<()> {
     Ok(())
 }
 
-/// Two scripted runs of the recording picker: a pick that reaches the stub (countdown turned off
-/// with T, then Enter) and a cancel. Foreground and activation counts must not change, no key
+/// Two isolated scripted runs of the recording picker: an accepted pick and a cancel.
+/// Foreground and activation counts must not change, no key
 /// warning may appear, and a cancel must end with a clean `done`.
 fn record_picker(root: &Path) -> ResultBox<()> {
     for (name, script, picked) in [
@@ -557,6 +557,7 @@ fn record_picker(root: &Path) -> ResultBox<()> {
         fs::create_dir_all(&dir)?;
         let events = dir.join("events.txt");
         fs::write(&events, script)?;
+        let instance = format!("selftest-{}-{name}", std::process::id());
         let mut child = Command::new(std::env::current_exe()?)
             .args(["shot", "--no-clipboard", "--mode", "record", "--library"])
             .arg(dir.join("library"))
@@ -564,6 +565,8 @@ fn record_picker(root: &Path) -> ResultBox<()> {
             .arg(dir.join("exports"))
             .arg("--script")
             .arg(events)
+            .arg("--recorder-instance")
+            .arg(&instance)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
@@ -573,12 +576,11 @@ fn record_picker(root: &Path) -> ResultBox<()> {
         let output = child.wait_with_output()?;
         let log = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if picked && output.status.code() == Some(mdcap_proto::exit::OK) {
+            crate::shot::recorder_client::stop_scripted_recorder(&instance)?;
+        }
         let details = || format!("{name}\n{stdout}\n{log}");
-        let expected = if picked {
-            mdcap_proto::exit::FAILED
-        } else {
-            mdcap_proto::exit::OK
-        };
+        let expected = mdcap_proto::exit::OK;
         // Scripted mode registers no keys, so the warning check does not verify hotkeys.
         if output.status.code() != Some(expected)
             || !log.contains("activation_messages=0")
@@ -602,7 +604,13 @@ fn record_picker(root: &Path) -> ResultBox<()> {
         }
         let last = stdout.lines().last().ok_or_else(details)?;
         match (picked, FromChild::decode(last)?) {
-            (true, FromChild::Failed { reason }) if reason.contains("not built yet") => {}
+            (
+                true,
+                FromChild::Done {
+                    outcome: Outcome::RecordingStarted,
+                    ..
+                },
+            ) => {}
             (
                 false,
                 FromChild::Done {

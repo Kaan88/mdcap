@@ -2,8 +2,7 @@
 //! 3-2-1 countdown, and a decision for the recorder. The session logic is pure (events in,
 //! outcome out) so it is tested without windows; `run` owns the overlay and the clock.
 //!
-//! The recorder is reached only through `RecorderLink`. R18b supplies the real client; until
-//! then `Unconnected` does nothing.
+//! The recorder is reached only through `RecorderLink`; the pipe runs off the interface thread.
 
 use super::{
     ResultBox,
@@ -41,22 +40,32 @@ pub(super) trait RecorderLink {
     fn accept(&mut self, decision: &Decision);
     /// The user gave up before accepting.
     fn cancel(&mut self);
+    fn no_monitor(&mut self) {}
+    /// Completion or loss, delivered asynchronously to the overlay thread.
+    fn poll(&mut self) -> Option<LinkEvent> {
+        None
+    }
 }
 
-/// The stand-in until R18b: nothing is sent.
-pub(super) struct Unconnected;
-
-impl RecorderLink for Unconnected {
-    fn arm(&mut self, _: u64) {}
-    fn retarget(&mut self, _: Target) {}
-    fn accept(&mut self, _: &Decision) {}
-    fn cancel(&mut self) {}
+pub(super) enum LinkEvent {
+    Accepted(mdcap_model::ids::CaptureId),
+    Cancelled,
+    Failed(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
     Decision(Decision),
     Cancelled,
+}
+
+fn resolve_link(event: LinkEvent, pending: Option<Outcome>) -> Result<Outcome, String> {
+    match (event, pending) {
+        (LinkEvent::Failed(reason), _) => Err(reason),
+        (LinkEvent::Accepted(_), Some(outcome @ Outcome::Decision(_))) => Ok(outcome),
+        (LinkEvent::Cancelled, Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
+        _ => Err("Unexpected recorder response".into()),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,9 +120,20 @@ impl Session {
 
     /// The overlay is visible: arm the recorder on the display under the pointer.
     pub fn start(&mut self, aim: &Aim<'_>, link: &mut dyn RecorderLink) {
-        let monitor = arm_monitor(&regions(aim), aim.pointer);
+        let displays = regions(aim);
+        let monitor = arm_monitor(&displays, aim.pointer);
+        let monitor = if monitor == 0 {
+            displays
+                .iter()
+                .find(|display| display.id != 0)
+                .map_or(0, |display| display.id)
+        } else {
+            monitor
+        };
         if monitor != 0 {
             link.arm(monitor);
+        } else {
+            link.no_monitor();
         }
     }
 
@@ -476,15 +496,39 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     let probe = |hwnd: usize, pid: u32| window_process_created(hwnd, pid);
     overlay.install_wheel()?;
     let mut last_digit = None;
+    let mut pending = None;
     paint(&mut overlay, &aim, &mut draw, &session, 0)?;
     let outcome = loop {
+        if let Some(event) = link.poll() {
+            match resolve_link(event, pending) {
+                Err(reason) => {
+                    overlay.hide();
+                    if let Ok(Some(notice)) = super::show_notice(
+                        &mut draw,
+                        &aim,
+                        &reason,
+                        scripted,
+                        std::time::Instant::now(),
+                    ) {
+                        let _ = notice.fade(clock, scripted);
+                    }
+                    return Err(reason.into());
+                }
+                Ok(outcome) => break outcome,
+            }
+        }
         let now = u64::from(clock.ms(visible, clock.now()));
+        if pending.is_some() {
+            next_event(Some(50))?;
+            continue;
+        }
         let mut repaint = false;
         if let Ok(result) = history.try_recv() {
             repaint |= apply_history(&mut aim, &mut session, result.unwrap_or(None), &probe, link);
         }
         if let Some(out) = session.tick(&mut aim, now, &probe, link) {
-            break out;
+            pending = Some(out);
+            continue;
         }
         repaint |= session.take_dirty();
         if repaint {
@@ -537,7 +581,8 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             other => other,
         };
         if let Some(out) = session.event(&mut aim, event, now, &probe, link) {
-            break out;
+            pending = Some(out);
+            continue;
         }
         if event_needs_repaint(event, session.digit(now), last_digit) {
             last_digit = session.digit(now);
@@ -593,6 +638,12 @@ impl RecorderLink for Guarded<'_> {
     fn cancel(&mut self) {
         self.armed = false;
         self.inner.cancel();
+    }
+    fn poll(&mut self) -> Option<LinkEvent> {
+        self.inner.poll()
+    }
+    fn no_monitor(&mut self) {
+        self.inner.no_monitor();
     }
 }
 
@@ -1197,6 +1248,19 @@ mod tests {
         let mut link = Fake::default();
         Session::new(Options::default()).start(&aim, &mut link);
         assert!(link.0.is_empty());
+    }
+
+    #[test]
+    fn recorder_loss_ends_the_pick_with_the_notice_reason() {
+        let reason = "Recorder disconnected";
+        assert_eq!(
+            resolve_link(LinkEvent::Failed(reason.into()), None),
+            Err(reason.into())
+        );
+        assert_eq!(
+            resolve_link(LinkEvent::Cancelled, Some(Outcome::Cancelled)),
+            Ok(Outcome::Cancelled)
+        );
     }
 
     #[test]

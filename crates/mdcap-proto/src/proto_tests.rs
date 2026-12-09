@@ -36,6 +36,7 @@ fn all_outcomes() -> Vec<Outcome> {
         Outcome::OpenedInEditor,
         Outcome::Cancelled,
         Outcome::Discarded,
+        Outcome::RecordingStarted,
     ]
 }
 
