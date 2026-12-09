@@ -18,19 +18,19 @@
 //! The controller tracks the resampler input itself: for each packet it returns a [`Feed`]
 //! that says how many silent frames to feed before the packet, or how many of its leading
 //! frames to drop, to place it where its stamps say it belongs. The caller must feed exactly
-//! that. Silence may be fed in pieces of any size; [`DriftController::silence_until`] hands it
-//! out in chunks of at most 100 ms so idle stretches never become one giant burst.
+//! that. Feed large silence counts in chunks of at most 100 ms, draining output between
+//! chunks. [`DriftController::silence_until`] already returns at most 100 ms per call.
 //!
-//! Accuracy. With white stamp jitter the phase stays within 12 output frames. A slow wander
-//! of the stamps themselves (correlated jitter) cannot be told from a wander of the clock and
-//! passes into the phase: with a ±20-frame wander (larger than the ±13 seen in the S5 traces)
-//! the error stays within 32 frames, bounded over hours, not growing.
+//! Accuracy. In the steady-state white-jitter tests, phase stays within 12 output frames.
+//! A slow wander of the stamps themselves (correlated jitter) passes into the phase like clock
+//! wander. With a ±20-frame wander (larger than the ±13 seen in the S5 traces), the error stays
+//! within 32 frames over hours.
 //!
 //! Pausing. R16 pauses at the end `B` of a whole AAC block: [`DriftController::pause_at_output`]
-//! `(B)` pauses the timeline at `due_qpc(B)`, [`DriftController::pad_for_output`] pads the input
-//! if the packets that complete block `B` are still queued (those packets later lose the padded
-//! frames), and [`DriftController::resume`] makes output frame `B` due at the resume instant, the
-//! same instant the video restarts.
+//! `(B)` pauses the timeline at `due_qpc(B)`. Produce frames before `B` with
+//! [`Resampler::process_up_to`], using [`DriftController::pad_for_output`] if input runs short.
+//! [`DriftController::resume`] cuts the buffered PCM at the output cursor and makes frame `B`
+//! due at the same instant the video restarts.
 
 use std::collections::VecDeque;
 
@@ -53,11 +53,17 @@ const STEP_CHECK_S: f64 = 0.25;
 const PHASE_CONSISTENT_S: f64 = 0.004;
 /// Longest hole filled with silence inside a segment; a longer gap starts a new segment.
 const MAX_HOLE_S: f64 = 10.0;
+/// Without a stamp, only a short gap of at most three packet lengths is a hole.
+const MAX_STAMPLESS_HOLE_PACKETS: u64 = 3;
 /// A new segment whose placement is off by at most this many input frames is fed right after
 /// what was fed; the phase loop absorbs the difference instead of a splice.
 const NEW_SEGMENT_DEADBAND: i64 = 48;
 /// Largest piece of silence `silence_until` hands out per call.
 const SILENCE_CHUNK_S: f64 = 0.1;
+/// After a fit restart, splice phase errors above the recorder's 20 ms sync budget.
+const SPLICE_PHASE_S: f64 = 0.020;
+/// Input fade on each side of a splice when sound must be inserted or skipped.
+const SPLICE_FADE_S: f64 = 0.002;
 /// Phase error time constant (seconds of output).
 const PHASE_TAU_S: f64 = 10.0;
 /// Largest phase correction, relative to the nominal step.
@@ -109,11 +115,32 @@ pub enum ClockInput {
 /// How to feed a packet into the resampler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feed {
-    /// Feed `silence` zero frames, then the packet without its first `skip` frames. When `skip`
-    /// is at least the packet length, feed nothing of it.
-    Frames { silence: u64, skip: u64 },
+    /// Call [`Feed::prepare_resampler`] once, then feed `silence` zero frames followed by the
+    /// packet without its first `skip` and last `trim` frames. Feed long silence in chunks of
+    /// at most 100 ms and drain output between chunks.
+    Frames {
+        silence: u64,
+        skip: u64,
+        trim: u64,
+        fade_frames: u64,
+    },
     /// Do not feed the packet (paused, or a stampless packet that cannot be placed).
     Drop,
+}
+
+impl Feed {
+    /// Applies the transition at a splice before feeding any part of this plan.
+    pub fn prepare_resampler(self, r: &mut Resampler) {
+        if let Self::Frames {
+            silence,
+            fade_frames,
+            ..
+        } = self
+            && fade_frames > 0
+        {
+            r.fade_at_splice(silence, fade_frames as i64);
+        }
+    }
 }
 
 /// Something whose step can be steered: the resampler, or a model of it in tests.
@@ -174,16 +201,18 @@ pub struct DriftController {
     /// Total paused QPC ticks.
     paused_ticks: i64,
     paused_at: Option<i64>,
-    /// The last paused span `[pause, resume)` in QPC ticks: packets stamped inside it that are
-    /// delivered after the resume are still dropped.
-    last_pause: Option<(i64, i64)>,
+    /// Cutoff for stale PCM delivered after resuming.
+    last_resume: Option<i64>,
     break_pending: bool,
+    phase_step_pending: bool,
+    /// Idle silence was fed ahead of the last accepted packet.
+    idle_padded: bool,
     /// The ring reported a phase-consistent position gap before the next packet.
     gap_ok: bool,
     seg: Option<Segment>,
     /// Prior for `c` (relative rate term) used before the slope is fitted.
     c_prior: f64,
-    /// Input frames handed to the resampler so far (as planned by `Feed`).
+    /// Exclusive resampler input index as planned by `Feed`, reset to the cut on resume.
     fed: u64,
     /// Output frame at the previous `steer`.
     last_steer: Option<u64>,
@@ -213,8 +242,10 @@ impl DriftController {
             start_qpc,
             paused_ticks: 0,
             paused_at: None,
-            last_pause: None,
+            last_resume: None,
             break_pending: false,
+            phase_step_pending: false,
+            idle_padded: false,
             gap_ok: false,
             seg: None,
             c_prior: 0.0,
@@ -236,7 +267,7 @@ impl DriftController {
         self.nominal
     }
 
-    /// Input frames handed to the resampler so far.
+    /// Exclusive resampler input index, including planned feeds and padding.
     pub fn fed(&self) -> u64 {
         self.fed
     }
@@ -290,7 +321,8 @@ impl DriftController {
 
     /// Pause at QPC tick `qpc`: packets stamped from then on are dropped until `resume`, and
     /// the paused span is cut out of the timeline (it is never fitted). Packets stamped before
-    /// it that are still queued are fed as usual.
+    /// it that are still queued are fed up to the cut. The caller must cap output at the pause
+    /// boundary.
     pub fn pause(&mut self, qpc: i64) {
         if self.paused_at.is_none() {
             self.paused_at = Some(qpc);
@@ -304,12 +336,28 @@ impl DriftController {
     }
 
     /// Resume at QPC tick `qpc`: the output frame at which the pause was set becomes due at
-    /// `qpc`; the next packet starts a new segment.
-    pub fn resume(&mut self, qpc: i64) {
+    /// `qpc`; the next packet starts a new segment. Call after producing through the pause
+    /// boundary and at or after its tick (`due_qpc(k)` for `pause_at_output(k)`). Buffered
+    /// pre-pause PCM and padding are discarded.
+    ///
+    /// Panics if `qpc` is earlier than the pause tick.
+    pub fn resume(&mut self, qpc: i64, r: &mut Resampler) {
+        if let Some(pause) = self.paused_at {
+            assert!(qpc >= pause, "resume precedes the pause boundary");
+            self.resume_timeline(qpc, r.cut_input());
+        }
+    }
+
+    fn resume_timeline(&mut self, qpc: i64, fed: u64) {
         if let Some(p) = self.paused_at.take() {
-            self.paused_ticks += (qpc - p).max(0);
-            self.last_pause = Some((p, qpc));
+            self.paused_ticks += qpc - p;
+            self.last_resume = Some(qpc);
             self.break_pending = true;
+            self.phase_step_pending = false;
+            self.idle_padded = false;
+            self.gap_ok = false;
+            self.fed = fed;
+            self.pending_skip = 0;
         }
     }
 
@@ -318,18 +366,26 @@ impl DriftController {
     }
 
     /// Pads the input with silence so output can be produced through frame `k` now, when the
-    /// packets that complete it are still queued. `lookahead` is the resampler's input
-    /// look-ahead (frames). Returns the silent frames to feed; the queued packets later lose
-    /// that many leading frames (they come back as `skip`).
-    pub fn pad_for_output(&mut self, k: u64, lookahead: u64) -> u64 {
-        let Some(due) = self.input_due(k) else {
-            return 0;
-        };
-        let need = due.ceil() as i64 + lookahead as i64 - self.fed as i64;
-        if need <= 0 {
+    /// packets that complete it are still queued. Uses the resampler's actual cursor, ramp
+    /// and look-ahead, with a nominal-rate estimate as a lower bound when there is no fit.
+    /// Feed the returned silence with [`Resampler::process_up_to`] limited to `k - next_output`.
+    /// Any overlap with queued packets comes back as `skip`.
+    pub fn pad_for_output(&mut self, k: u64, r: &Resampler, next_output: u64) -> u64 {
+        if k <= next_output {
             return 0;
         }
-        let n = need as u64;
+        let required = r.input_end_for_output(k - next_output);
+        let target = if self.input_due(k).is_none() {
+            let due = self.input_at_or_nominal(self.due_qpc_s(k), r.position(), next_output);
+            required.max(due.ceil() as u64 + r.lookahead_frames())
+        } else {
+            required
+        };
+        self.pad_input_to(target)
+    }
+
+    fn pad_input_to(&mut self, target: u64) -> u64 {
+        let n = target.saturating_sub(self.fed);
         self.fed += n;
         self.pending_skip += n;
         n
@@ -337,34 +393,31 @@ impl DriftController {
 
     /// Silence for a stretch without packets (idle loopback, or the tail at stop): returns how
     /// many silent frames to feed so the input reaches QPC tick `qpc`, at most 100 ms per call.
-    /// Call it again until it returns 0, producing output in between. Pass a `qpc` at least
-    /// the delivery latency behind now (e.g. now − 30 ms), so sound that is still on its way is
-    /// not overrun; any overlap is cut from the next packet. The next packet starts a new
-    /// segment.
+    /// Call it again until it returns 0, producing output in between. For live idle detection,
+    /// wait at least 200 ms without packets and keep `qpc` at least the delivery latency behind
+    /// now. At stop, drain captured packets first. A contiguous, stamp-consistent packet keeps
+    /// the existing segment and loses only the overlap with silence already fed.
     pub fn silence_until(&mut self, qpc: i64, position: f64, next_output: u64) -> u64 {
         if self.paused_at.is_some() {
             return 0;
         }
         let t = qpc as f64 / self.ticks;
-        let target = match self.input_at(t) {
-            Some(i) => i,
-            None => position + (t - self.due_qpc_s(next_output)) * self.in_rate,
-        };
+        let target = self.input_at_or_nominal(t, position, next_output);
         let chunk = (self.in_rate * SILENCE_CHUNK_S) as i64;
         let n = (target.floor() as i64 - self.fed as i64).clamp(0, chunk) as u64;
         if n > 0 {
             self.fed += n;
-            self.pending_skip = 0;
-            self.break_pending = true;
+            self.pending_skip += n;
+            self.idle_padded = true;
         }
         n
     }
 
     /// Takes the next ring input and, for a packet, says how to feed it. `position` is the
     /// resampler's current `position()` and `next_output` the index of the next output frame
-    /// it will produce (both used only to place a new segment).
+    /// it will produce (used to place sound after a clock discontinuity).
     pub fn push(&mut self, input: ClockInput, position: f64, next_output: u64) -> Feed {
-        let p = match input {
+        let mut p = match input {
             ClockInput::SegmentBreak(reason) => {
                 match reason {
                     BreakReason::PositionGap {
@@ -372,48 +425,46 @@ impl DriftController {
                     } => self.gap_ok = true,
                     // The positions of the next packet show what happened.
                     BreakReason::BadStamp | BreakReason::Overflow => {}
-                    _ => self.break_pending = true,
+                    reason => {
+                        self.break_pending = true;
+                        self.phase_step_pending = reason == BreakReason::PhaseStep;
+                    }
                 }
                 return Feed::Drop;
             }
             ClockInput::Packet(p) => p,
         };
+        let (mut skip, mut trim) = (0, 0);
         if let Some(at) = self.paused_at {
-            // Sound stamped (or, stampless, fitted) before the pause point is still queued
-            // pre-pause sound.
-            let before = match p.qpc {
-                Some(q) => q < at,
-                None => self
-                    .fitted_qpc_s(p.device_frame)
-                    .is_some_and(|t| t < at as f64 / self.ticks),
+            let Some(before) = self.frames_before(&p, at) else {
+                return Feed::Drop;
             };
-            if !before {
+            if before == 0 {
                 return Feed::Drop;
             }
-        } else if let (Some((from, to)), Some(q)) = (self.last_pause, p.qpc)
-            && q >= from
-            && q < to
+            trim = u64::from(p.frames - before);
+            p.frames = before;
+        } else if let Some(to) = self.last_resume
+            && let Some(q) = p.qpc.filter(|&q| q < to)
         {
-            return Feed::Drop;
+            let before = self.frames_before(&p, to).expect("stamped packet");
+            if before == p.frames {
+                return Feed::Drop;
+            }
+            skip = u64::from(before);
+            p.frames -= before;
+            p.device_frame += skip;
+            p.qpc = Some(q + (skip as f64 * self.frame_period() * self.ticks).round() as i64);
         }
         let gap_ok = std::mem::take(&mut self.gap_ok);
-        let expected = if self.break_pending {
-            None
-        } else {
-            self.seg.as_ref().map(|s| s.next_device)
-        };
-        match expected {
-            Some(e) if p.device_frame == e => {
-                self.add_point(p);
-                let skip = self.feed_packet(p.frames as u64, 0);
-                Feed::Frames { silence: 0, skip }
-            }
-            Some(e)
-                if p.device_frame > e
-                    && ((p.device_frame - e) as f64) <= MAX_HOLE_S * self.in_rate
-                    && (gap_ok || self.stamp_consistent(&p)) =>
-            {
-                self.fill_hole(p)
+        let expected = self.seg.as_ref().map(|s| s.next_device).filter(|&e| {
+            !self.break_pending
+                && (!self.idle_padded || p.device_frame == e && self.stamp_consistent(&p))
+        });
+        self.idle_padded = false;
+        let feed = match expected {
+            Some(e) if p.device_frame == e || self.is_hole(&p, e, gap_ok) => {
+                self.feed_in_segment(p, p.device_frame - e, position, next_output)
             }
             _ if p.qpc.is_some() => self.start_segment(p, position, next_output),
             _ => {
@@ -422,7 +473,33 @@ impl DriftController {
                 self.gap_ok = gap_ok;
                 Feed::Drop
             }
+        };
+        match feed {
+            Feed::Frames {
+                silence,
+                skip: overlap,
+                fade_frames,
+                ..
+            } => Feed::Frames {
+                silence,
+                skip: skip + overlap,
+                trim,
+                fade_frames,
+            },
+            Feed::Drop => Feed::Drop,
         }
+    }
+
+    fn frame_period(&self) -> f64 {
+        1.0 / self.in_rate + self.seg.as_ref().map_or(self.c_prior, |s| s.c)
+    }
+
+    fn frames_before(&self, p: &PacketStamp, boundary: i64) -> Option<u32> {
+        let seconds = match p.qpc {
+            Some(q) => (boundary as i128 - q as i128) as f64 / self.ticks,
+            None => boundary as f64 / self.ticks - self.fitted_qpc_s(p.device_frame)?,
+        };
+        Some(((seconds / self.frame_period()).ceil() as u32).min(p.frames))
     }
 
     /// QPC seconds of device frame `d` on the current segment's fitted line.
@@ -434,7 +511,7 @@ impl DriftController {
 
     /// Input index whose fitted time is QPC second `t` (`None` without a usable segment).
     fn input_at(&self, t: f64) -> Option<f64> {
-        if self.break_pending {
+        if self.break_pending || self.idle_padded {
             return None;
         }
         let s = self.seg.as_ref()?;
@@ -442,19 +519,34 @@ impl DriftController {
         Some(s.i0 as f64 + x)
     }
 
-    /// Input index due at output frame `k` (`None` before a segment or while a break is
-    /// pending).
+    /// Input index due at output frame `k` (`None` before a segment, during idle padding,
+    /// or while a break is pending).
     pub fn input_due(&self, k: u64) -> Option<f64> {
         self.input_at(self.due_qpc_s(k))
     }
 
+    fn input_at_or_nominal(&self, t: f64, position: f64, next_output: u64) -> f64 {
+        self.input_at(t)
+            .unwrap_or_else(|| position + (t - self.due_qpc_s(next_output)) * self.in_rate)
+    }
+
     fn stamp_consistent(&self, p: &PacketStamp) -> bool {
-        match p.qpc {
-            None => true,
-            Some(q) => self
-                .fitted_qpc_s(p.device_frame)
-                .is_some_and(|t| (q as f64 / self.ticks - t).abs() <= PHASE_CONSISTENT_S),
+        p.qpc
+            .zip(self.fitted_qpc_s(p.device_frame))
+            .is_some_and(|(q, t)| (q as f64 / self.ticks - t).abs() <= PHASE_CONSISTENT_S)
+    }
+
+    fn is_hole(&self, p: &PacketStamp, expected: u64, gap_ok: bool) -> bool {
+        if p.device_frame <= expected {
+            return false;
         }
+        let gap = p.device_frame - expected;
+        gap as f64 <= MAX_HOLE_S * self.in_rate
+            && if p.qpc.is_some() {
+                gap_ok || self.stamp_consistent(p)
+            } else {
+                gap <= MAX_STAMPLESS_HOLE_PACKETS * u64::from(p.frames)
+            }
     }
 
     /// Silence and skip that put the next fed frame at input index `want`.
@@ -468,21 +560,45 @@ impl DriftController {
         }
     }
 
-    /// A hole of dropped device frames on the same clock: silence of exactly the gap.
-    fn fill_hole(&mut self, p: PacketStamp) -> Feed {
-        let s = self.seg.as_ref().expect("segment");
-        let want = s.i0 + (p.device_frame - s.d0) as i64;
-        self.holes += 1;
-        self.hole_frames += p.device_frame - s.next_device;
-        let (silence, skip) = self.place(want);
-        self.add_point(p);
+    fn feed_in_segment(
+        &mut self,
+        p: PacketStamp,
+        gap: u64,
+        position: f64,
+        next_output: u64,
+    ) -> Feed {
+        let restarted = self.add_point(p);
+        let shift = if restarted {
+            self.phase_error(position, next_output)
+                .filter(|err| err.abs() > SPLICE_PHASE_S * self.in_rate)
+                .map_or(0, |err| err.round() as i64)
+        } else {
+            0
+        };
+        if gap > 0 {
+            self.holes += 1;
+            self.hole_frames += gap;
+        }
+        let (silence, skip) = if gap > 0 || shift != 0 {
+            let s = self.seg.as_mut().expect("segment");
+            s.i0 += shift;
+            let want = s.i0 + (p.device_frame - s.d0) as i64;
+            self.place(want)
+        } else {
+            (0, 0)
+        };
         self.fed += silence;
         let skip = self.feed_packet(p.frames as u64, skip);
-        Feed::Frames { silence, skip }
+        self.frames(silence, skip, shift != 0 || silence > 0)
     }
 
     fn start_segment(&mut self, p: PacketStamp, position: f64, next_output: u64) -> Feed {
         let qpc = p.qpc.expect("a new segment needs a stamp");
+        let contiguous_step = std::mem::take(&mut self.phase_step_pending)
+            && self
+                .seg
+                .as_ref()
+                .is_some_and(|s| s.next_device == p.device_frame);
         self.break_pending = false;
         if let Some(s) = self.seg.as_ref().filter(|s| s.slope_fitted) {
             self.c_prior = s.c;
@@ -494,7 +610,12 @@ impl DriftController {
         let late_s = qpc as f64 / self.ticks - self.due_qpc_s(next_output);
         let mut want = (position + late_s * self.in_rate).round() as i64;
         let fed = self.fed as i64;
-        if self.segments > 1 && (want - fed).abs() <= NEW_SEGMENT_DEADBAND {
+        let contiguous = fed - self.pending_skip as i64;
+        let smooth_step =
+            contiguous_step && (want - contiguous).abs() as f64 <= SPLICE_PHASE_S * self.in_rate;
+        if smooth_step {
+            want = contiguous;
+        } else if self.segments > 1 && (want - fed).abs() <= NEW_SEGMENT_DEADBAND {
             want = fed;
         }
         let (silence, skip) = self.place(want);
@@ -515,7 +636,24 @@ impl DriftController {
         self.add_point(p);
         self.fed += silence;
         let skip = self.feed_packet(p.frames as u64, skip);
-        Feed::Frames { silence, skip }
+        self.frames(
+            silence,
+            skip,
+            !smooth_step && self.segments > 1 && (silence > 0 || skip > 0),
+        )
+    }
+
+    fn frames(&self, silence: u64, skip: u64, splice: bool) -> Feed {
+        Feed::Frames {
+            silence,
+            skip,
+            trim: 0,
+            fade_frames: if splice {
+                (SPLICE_FADE_S * self.in_rate).ceil() as u64
+            } else {
+                0
+            },
+        }
     }
 
     /// Accounts a packet fed with `skip` leading frames dropped (a surplus carries to later
@@ -527,12 +665,13 @@ impl DriftController {
         skip.min(frames)
     }
 
-    fn add_point(&mut self, p: PacketStamp) {
+    /// Updates the fit and reports an offset-step restart.
+    fn add_point(&mut self, p: PacketStamp) -> bool {
         let in_rate = self.in_rate;
         let ticks = self.ticks;
         let s = self.seg.as_mut().expect("segment");
         s.next_device = p.device_frame + p.frames as u64;
-        let Some(qpc) = p.qpc else { return };
+        let Some(qpc) = p.qpc else { return false };
         let x = (p.device_frame - s.d0) as f64;
         let y = (qpc - s.q0) as f64 / ticks - x / in_rate;
         s.points.push_back(Point { x, y });
@@ -544,6 +683,7 @@ impl DriftController {
         {
             s.points.pop_front();
         }
+        let mut restarted = false;
         if ty - s.last_fit_y >= REFIT_EVERY_S || s.points.len() <= 32 {
             s.last_fit_y = ty;
             if s.slope_fitted && s.offset_stepped(in_rate) {
@@ -554,11 +694,13 @@ impl DriftController {
                 s.points
                     .retain(|f| ty - (f.y + f.x / in_rate) <= STEP_CHECK_S);
                 s.restarts += 1;
+                restarted = true;
             }
             if s.fit(in_rate) {
                 self.rejected_fits += 1;
             }
         }
+        restarted
     }
 
     /// Steers the resampler's step so its position follows the fitted clock. Call after each
@@ -610,7 +752,7 @@ impl DriftController {
 
     /// Phase error in input frames: `position` minus the input frame due at the next output
     /// (positive: the resampler is ahead, reading sound captured later than due). `None`
-    /// before the first segment and while a break is pending.
+    /// before the first segment, during idle padding, and while a break is pending.
     pub fn phase_error(&self, position: f64, next_output: u64) -> Option<f64> {
         Some(position - self.input_due(next_output)?)
     }
@@ -880,7 +1022,8 @@ mod tests {
 
         fn resume(&mut self) {
             let q = qpc(self.now());
-            self.ctl.resume(q);
+            self.fed = self.r.position().ceil() as u64;
+            self.ctl.resume_timeline(q, self.fed);
             self.paused_s += (q - self.pause_qpc.take().unwrap()) as f64 / TICKS as f64;
             self.pause_out = None;
         }
@@ -910,9 +1053,15 @@ mod tests {
             while let Some((stamp, t)) = self.queue.pop_front() {
                 let feed = self.push(ClockInput::Packet(stamp));
                 self.last_feed = feed;
-                if let Feed::Frames { silence, skip } = feed {
+                if let Feed::Frames {
+                    silence,
+                    skip,
+                    trim,
+                    ..
+                } = feed
+                {
                     let idx0 = self.fed as f64 + silence as f64 - skip as f64;
-                    self.fed += silence + (stamp.frames as u64).saturating_sub(skip);
+                    self.fed += silence + stamp.frames as u64 - skip - trim;
                     self.map = (idx0, t);
                     assert_eq!(self.fed, self.ctl.fed());
                 }
@@ -1032,6 +1181,41 @@ mod tests {
     }
 
     #[test]
+    fn large_unflagged_offset_steps_splice_after_the_fit_restarts() {
+        for jump in [0.050, -0.050] {
+            let mut sim = Sim::new(200.0, 1.0, 1.003);
+            settle_and_check(&mut sim, 60.0, 1.0, 12.0);
+            sim.offset_s += jump;
+            let mut silence = 0;
+            let mut skip = 0;
+            sim.run(1.0, |s| {
+                let Feed::Frames {
+                    silence: added,
+                    skip: dropped,
+                    ..
+                } = s.last_feed
+                else {
+                    panic!("contiguous packets should keep their segment");
+                };
+                silence += added;
+                skip += dropped;
+            });
+            assert_eq!(sim.ctl.fit_restarts(), 1);
+            assert_eq!(sim.ctl.segments(), 1);
+            assert!(sim.error().abs() < 48.0, "{jump}: {} frames", sim.error());
+            assert!(
+                if jump > 0.0 {
+                    silence > 2300 && skip == 0
+                } else {
+                    skip > 2300 && silence == 0
+                },
+                "{jump}: silence {silence}, skip {skip}"
+            );
+            sim.check();
+        }
+    }
+
+    #[test]
     fn phase_consistent_holes_keep_the_fit_and_get_exact_silence() {
         let mut sim = Sim::new(150.0, 1.0, 1.003);
         settle_and_check(&mut sim, 60.0, 60.0, 12.0);
@@ -1047,7 +1231,7 @@ mod tests {
                 }));
             }
             sim.packet();
-            let Feed::Frames { silence, skip } = sim.last_feed else {
+            let Feed::Frames { silence, skip, .. } = sim.last_feed else {
                 panic!()
             };
             assert_eq!((silence, skip), (lost * PACKET as u64, 0));
@@ -1073,7 +1257,7 @@ mod tests {
             phase_consistent: false,
         }));
         sim.packet();
-        let Feed::Frames { silence, skip } = sim.last_feed else {
+        let Feed::Frames { silence, skip, .. } = sim.last_feed else {
             panic!()
         };
         assert_eq!(skip, 0);
@@ -1121,9 +1305,10 @@ mod tests {
         settle_and_check(&mut sim, 60.0, 300.0, 12.0);
         assert_eq!(sim.ctl.segments(), 1);
         // A stampless hole is a hole.
-        sim.j = sim.j.next_multiple_of(3);
-        sim.j += 2;
-        sim.j = sim.j.next_multiple_of(3);
+        while !sim.j.is_multiple_of(3) {
+            sim.packet();
+        }
+        sim.j += 3;
         sim.packet();
         let Feed::Frames { silence, .. } = sim.last_feed else {
             panic!()
@@ -1143,6 +1328,31 @@ mod tests {
     }
 
     #[test]
+    fn long_stampless_gaps_wait_for_a_new_anchor() {
+        for marker in [
+            None,
+            Some(BreakReason::BadStamp),
+            Some(BreakReason::Overflow),
+        ] {
+            let mut sim = Sim::new(0.0, 1.0, 1.0);
+            sim.run(1.0, |_| {});
+            sim.j += 200;
+            if let Some(reason) = marker {
+                sim.push(ClockInput::SegmentBreak(reason));
+            }
+            let fed = sim.fed;
+            sim.stampless_every = 1;
+            sim.packet();
+            assert_eq!(sim.last_feed, Feed::Drop, "{marker:?}");
+            assert_eq!(sim.fed, fed);
+            sim.stampless_every = 0;
+            sim.packet();
+            assert_eq!(sim.ctl.segments(), 2);
+            assert_eq!(sim.ctl.holes(), (0, 0));
+        }
+    }
+
+    #[test]
     fn block_aligned_pause_with_queued_packets_and_ten_pauses() {
         let mut sim = Sim::new(-200.0, 1.0, 1.003);
         sim.burst = 4;
@@ -1154,7 +1364,8 @@ mod tests {
             }
             sim.pause_at_block();
             let b = sim.pause_out.unwrap();
-            let pad = sim.ctl.pad_for_output(b, LOOKAHEAD as u64 + 64);
+            let due = sim.ctl.input_due(b).unwrap().ceil() as u64;
+            let pad = sim.ctl.pad_input_to(due + LOOKAHEAD as u64 + 64);
             sim.fed += pad;
             sim.produce();
             assert_eq!(sim.next_out, b, "block completes before the pause");
@@ -1202,7 +1413,7 @@ mod tests {
             loop {
                 let n = sim
                     .ctl
-                    .silence_until(qpc(t - 0.03), sim.r.position(), sim.next_out);
+                    .silence_until(qpc(t - 0.2), sim.r.position(), sim.next_out);
                 assert!(n <= 4800);
                 if n == 0 {
                     break;
@@ -1219,6 +1430,45 @@ mod tests {
         assert!(worst < 60.0, "{worst}");
         settle_and_check(&mut sim, 60.0, 60.0, 12.0);
         sim.check();
+    }
+
+    #[test]
+    fn a_delivery_stall_keeps_the_fit_and_skips_only_the_padded_frames() {
+        let mut sim = Sim::new(200.0, 1.0, 1.003);
+        settle_and_check(&mut sim, 60.0, 1.0, 12.0);
+        // Force an early idle fill with a 30 ms cushion during a 100 ms delivery stall.
+        // Packets retain their original stamps and device positions when the delivery resumes.
+        let before = sim.fed;
+        for ms in [44, 61, 84, 100] {
+            sim.fed += sim.ctl.silence_until(
+                qpc(sim.now() + (ms - 30) as f64 / 1000.0),
+                sim.r.position(),
+                sim.next_out,
+            );
+            sim.produce();
+        }
+        let overlap = sim.fed - before;
+        assert!(overlap > u64::from(PACKET));
+        let mut remaining = overlap;
+        for _ in 0..10 {
+            sim.packet();
+            let skip = remaining.min(u64::from(PACKET));
+            assert_eq!(
+                sim.last_feed,
+                Feed::Frames {
+                    silence: 0,
+                    skip,
+                    trim: 0,
+                    fade_frames: 0
+                }
+            );
+            remaining -= skip;
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(sim.fed, before + 10 * u64::from(PACKET));
+        assert_eq!(sim.ctl.segments(), 1);
+        assert_eq!(sim.ctl.holes(), (0, 0));
+        assert!(sim.error().abs() < 12.0, "{} frames", sim.error());
     }
 
     #[test]
@@ -1303,7 +1553,7 @@ mod tests {
         // Sound starts 0.1 s after the gate: 4,800 silent frames lead.
         let mut sim = Sim::new(0.0, 1.0, 1.1);
         sim.packet();
-        let Feed::Frames { silence, skip } = sim.last_feed else {
+        let Feed::Frames { silence, skip, .. } = sim.last_feed else {
             panic!()
         };
         assert_eq!(skip, 0);
@@ -1333,10 +1583,14 @@ mod tests {
                 qpc: Some(row[1]),
                 frames: row[2] as u32,
             };
-            if let Feed::Frames { silence, skip } =
-                ctl.push(ClockInput::Packet(p), r.position(), out)
+            if let Feed::Frames {
+                silence,
+                skip,
+                trim,
+                ..
+            } = ctl.push(ClockInput::Packet(p), r.position(), out)
             {
-                fed += silence + (p.frames as u64).saturating_sub(skip);
+                fed += silence + p.frames as u64 - skip - trim;
             }
             assert_eq!(fed, ctl.fed());
             while r.ipos + LOOKAHEAD < fed as i64 {
@@ -1395,16 +1649,20 @@ mod tests {
                     qpc: Some(qpc(t)),
                     frames: packet,
                 };
-                let Feed::Frames { silence, skip } =
-                    ctl.push(ClockInput::Packet(p), r.position(), produced)
+                let Feed::Frames {
+                    silence,
+                    skip,
+                    trim,
+                    ..
+                } = ctl.push(ClockInput::Packet(p), r.position(), produced)
                 else {
                     panic!()
                 };
                 let map = (fed as f64 + silence as f64 - skip as f64, t);
-                fed += silence + packet as u64 - skip;
+                fed += silence + packet as u64 - skip - trim;
                 out.clear();
                 r.process(&vec![0f32; silence as usize], &mut out);
-                r.process(&input[skip as usize..], &mut out);
+                r.process(&input[skip as usize..input.len() - trim as usize], &mut out);
                 produced += out.len() as u64;
                 ctl.steer(&mut r, produced);
                 if j >= 6000 {

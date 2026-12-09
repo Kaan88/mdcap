@@ -25,10 +25,7 @@ pub struct StepOutOfRange;
 
 impl std::fmt::Display for StepOutOfRange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the resampler step is not within 1% of its nominal value"
-        )
+        write!(f, "the resampler step is not within 1% of its nominal value")
     }
 }
 
@@ -69,10 +66,7 @@ fn kernel(x: f64, cutoff: f64, half: usize) -> f64 {
 /// The number of taps and the cutoff (of the input Nyquist) for a nominal step.
 fn design(nominal_step: f64) -> (usize, f64) {
     let scale = ((nominal_step - 1e-3).ceil() as usize).max(1);
-    (
-        BASE_TAPS * scale,
-        CUTOFF_MARGIN * (1.0 / nominal_step).min(1.0),
-    )
+    (BASE_TAPS * scale, CUTOFF_MARGIN * (1.0 / nominal_step).min(1.0))
 }
 
 /// A streaming resampler for interleaved `f32` frames.
@@ -85,15 +79,39 @@ pub struct Resampler {
     /// Interleaved input history; frame 0 of `buf` is absolute input frame `base`.
     buf: Vec<f32>,
     base: i64,
+    cursor: Cursor,
+    nominal: f64,
+    total_in: i64,
+    fade_in: Option<(i64, i64)>,
+}
+
+#[derive(Clone, Copy)]
+struct Cursor {
     /// Position of the next output frame: `ipos + frac`, with `frac` in `[0, 1)`.
     ipos: i64,
     frac: f64,
     step: f64,
-    nominal: f64,
     target: f64,
     /// Change of `step` per output frame while ramping.
     slew: f64,
-    total_in: i64,
+}
+
+impl Cursor {
+    fn advance(&mut self) {
+        self.frac += self.step;
+        let carry = self.frac.floor();
+        self.ipos += carry as i64;
+        self.frac -= carry;
+        if self.slew != 0.0 {
+            self.step += self.slew;
+            if (self.slew > 0.0 && self.step >= self.target)
+                || (self.slew < 0.0 && self.step <= self.target)
+            {
+                self.step = self.target;
+                self.slew = 0.0;
+            }
+        }
+    }
 }
 
 impl Resampler {
@@ -122,24 +140,27 @@ impl Resampler {
             table,
             buf: vec![0.0; (half - 1) * channels],
             base: -((half - 1) as i64),
-            ipos: 0,
-            frac: 0.0,
-            step: nominal_step,
+            cursor: Cursor {
+                ipos: 0,
+                frac: 0.0,
+                step: nominal_step,
+                target: nominal_step,
+                slew: 0.0,
+            },
             nominal: nominal_step,
-            target: nominal_step,
-            slew: 0.0,
             total_in: 0,
+            fade_in: None,
         }
     }
 
     /// Current step (input frames per output frame).
     pub fn step(&self) -> f64 {
-        self.step
+        self.cursor.step
     }
 
     /// Position of the next output frame in input frames (continuous across packets).
     pub fn position(&self) -> f64 {
-        self.ipos as f64 + self.frac
+        self.cursor.ipos as f64 + self.cursor.frac
     }
 
     /// Moves the step to `target` linearly over `over_output_frames` output frames
@@ -149,25 +170,34 @@ impl Resampler {
         {
             return Err(StepOutOfRange);
         }
-        self.target = target;
+        let cursor = &mut self.cursor;
+        cursor.target = target;
         if over_output_frames == 0 {
-            self.step = target;
-            self.slew = 0.0;
+            cursor.step = target;
+            cursor.slew = 0.0;
         } else {
-            self.slew = (target - self.step) / over_output_frames as f64;
+            cursor.slew = (target - cursor.step) / over_output_frames as f64;
         }
         Ok(())
     }
 
     /// Feeds interleaved input and appends the output that can be computed to `out`.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        self.process_up_to(input, u64::MAX, out);
+    }
+
+    /// Feeds interleaved input and appends at most `max_frames` output frames to `out`.
+    /// Unconsumed input stays buffered. Pass empty input to drain up to another boundary.
+    pub fn process_up_to(&mut self, input: &[f32], max_frames: u64, out: &mut Vec<f32>) {
         assert!(input.len().is_multiple_of(self.channels));
+        let appended_at = self.buf.len();
         self.buf.extend_from_slice(input);
+        self.apply_fade_in(appended_at);
         self.total_in += (input.len() / self.channels) as i64;
         let avail = self.base + (self.buf.len() / self.channels) as i64;
-        self.run(avail, false, out);
+        self.run(avail, false, max_frames, out);
         // Drop history no later output needs.
-        let keep_from = self.ipos - (self.half as i64 - 1);
+        let keep_from = self.cursor.ipos - (self.half as i64 - 1);
         if keep_from > self.base {
             let drop = ((keep_from - self.base) as usize * self.channels).min(self.buf.len());
             self.buf.drain(..drop);
@@ -175,24 +205,91 @@ impl Resampler {
         }
     }
 
+    /// Exclusive input index needed to produce `frames` more output frames without changing
+    /// the current step ramp. Includes the filter's real look-ahead.
+    pub(crate) fn input_end_for_output(&self, frames: u64) -> u64 {
+        if frames == 0 {
+            return 0;
+        }
+        let mut cursor = self.cursor;
+        for _ in 1..frames {
+            cursor.advance();
+        }
+        (cursor.ipos + self.half as i64 + 1) as u64
+    }
+
+    pub(crate) fn lookahead_frames(&self) -> u64 {
+        self.half as u64
+    }
+
+    /// Discards pre-pause PCM and look-ahead while keeping the output cursor and ramp.
+    /// Returns the input index at which fresh PCM can be fed after the cut.
+    pub(crate) fn cut_input(&mut self) -> u64 {
+        let cut = self.cursor.ipos + i64::from(self.cursor.frac > 0.0);
+        self.base = self.cursor.ipos - (self.half as i64 - 1);
+        self.buf.clear();
+        self.buf
+            .resize((cut - self.base) as usize * self.channels, 0.0);
+        self.total_in = cut;
+        self.fade_in = None;
+        cut as u64
+    }
+
+    /// Fades the pending input down at a splice, then fades fresh PCM in after `silence`
+    /// input frames. The fade-in follows input indices across feed calls.
+    pub(crate) fn fade_at_splice(&mut self, silence: u64, fade_frames: i64) {
+        let start = (self.total_in - fade_frames).max(self.cursor.ipos);
+        let span = (self.total_in - start).max(1) as f32;
+        for i in start..self.total_in {
+            let gain = (self.total_in - i - 1) as f32 / span;
+            let offset = (i - self.base) as usize * self.channels;
+            for sample in &mut self.buf[offset..offset + self.channels] {
+                *sample *= gain;
+            }
+        }
+        let first = self.total_in + silence as i64;
+        self.fade_in = Some((first, first + fade_frames));
+    }
+
+    fn apply_fade_in(&mut self, appended_at: usize) {
+        let Some((start, end)) = self.fade_in else {
+            return;
+        };
+        for (i, frame) in self.buf[appended_at..]
+            .chunks_exact_mut(self.channels)
+            .enumerate()
+        {
+            let index = self.total_in + i as i64;
+            if index >= end {
+                self.fade_in = None;
+                break;
+            }
+            if index >= start {
+                let gain = (index - start) as f32 / (end - start) as f32;
+                for sample in frame {
+                    *sample *= gain;
+                }
+            }
+        }
+    }
+
     /// Ends the stream (consuming the resampler): outputs the remaining frames whose position
     /// is inside the input received.
     pub fn finish(mut self, out: &mut Vec<f32>) {
-        self.buf
-            .extend(std::iter::repeat_n(0.0, (self.half + 1) * self.channels));
+        self.buf.extend(std::iter::repeat_n(0.0, (self.half + 1) * self.channels));
         let avail = self.base + (self.buf.len() / self.channels) as i64;
-        self.run(avail, true, out);
+        self.run(avail, true, u64::MAX, out);
     }
 
-    fn run(&mut self, avail: i64, to_end: bool, out: &mut Vec<f32>) {
+    fn run(&mut self, avail: i64, to_end: bool, max_frames: u64, out: &mut Vec<f32>) {
         let ch = self.channels;
         let taps = self.taps;
-        loop {
-            let i = self.ipos;
+        for _ in 0..max_frames {
+            let i = self.cursor.ipos;
             if i + self.half as i64 >= avail || (to_end && i >= self.total_in) {
                 break;
             }
-            let ph = self.frac * PHASES as f64;
+            let ph = self.cursor.frac * PHASES as f64;
             let p = ph as usize;
             let w = (ph - p as f64) as f32;
             let a = &self.table[p * taps..(p + 1) * taps];
@@ -205,19 +302,7 @@ impl Resampler {
                 }
                 out.push(acc);
             }
-            self.frac += self.step;
-            let carry = self.frac.floor();
-            self.ipos += carry as i64;
-            self.frac -= carry;
-            if self.slew != 0.0 {
-                self.step += self.slew;
-                if (self.slew > 0.0 && self.step >= self.target)
-                    || (self.slew < 0.0 && self.step <= self.target)
-                {
-                    self.step = self.target;
-                    self.slew = 0.0;
-                }
-            }
+            self.cursor.advance();
         }
     }
 }
@@ -379,10 +464,7 @@ mod tests {
         r.set_step(s1, ramp).unwrap();
         let mut out = Vec::new();
         r.process(&sine(60000, 440.0, 48000.0), &mut out);
-        let max_jump = out[200..]
-            .windows(2)
-            .map(|w| (w[1] - w[0]).abs())
-            .fold(0f32, f32::max);
+        let max_jump = out[200..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
         let slope = 2.0 * std::f32::consts::PI * 440.0 / 48000.0;
         assert!(max_jump < slope * 1.01, "{max_jump} vs {slope}");
         assert_eq!(r.step(), s1);
@@ -391,11 +473,7 @@ mod tests {
         let (rf, slew) = (ramp as f64, (s1 - s0) / ramp as f64);
         let expect = rf * s0 + slew * rf * (rf - 1.0) / 2.0 + (n - rf) * s1 + 0.0;
         // The ramp's last step already equals s1 at k = ramp, so sum over k < ramp is exact.
-        assert!(
-            (r.position() - expect).abs() < 1e-6,
-            "{} vs {expect}",
-            r.position()
-        );
+        assert!((r.position() - expect).abs() < 1e-6, "{} vs {expect}", r.position());
     }
 
     #[test]
