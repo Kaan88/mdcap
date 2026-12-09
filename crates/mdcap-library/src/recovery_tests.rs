@@ -318,12 +318,68 @@ fn published_clip_with_part_gets_verified_and_journaled() {
     let clip = fs::read(&take.clip).unwrap();
     assert!(take.part.exists() && root.finished().is_empty());
 
-    take.assert_offered(&root, root.pass(&PLENTY), Published::Progressive);
+    let report = recover_with(&root.0, &PLENTY, Instant::now() + TIMEOUT, |step| {
+        assert_ne!(
+            step,
+            Step::ComparingPayload,
+            "a verified copy only needs a table check"
+        );
+        Ok(())
+    })
+    .unwrap();
+    take.assert_offered(&root, report, Published::Progressive);
     assert_eq!(fs::read(&take.clip).unwrap(), clip);
     assert_eq!(
         clip_samples(&take.clip, Published::Progressive),
         fixture_samples(FIXTURE)
     );
+}
+
+#[test]
+fn two_names_for_the_same_fragmented_file_need_no_payload_comparison() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(FIXTURE));
+    fs::hard_link(&take.part, &take.clip).unwrap();
+    let report = recover_with(&root.0, &PLENTY, Instant::now() + TIMEOUT, |step| {
+        assert_ne!(step, Step::ComparingPayload);
+        Ok(())
+    })
+    .unwrap();
+    take.assert_offered(&root, report, Published::Fragmented);
+    assert_eq!(fs::read(&take.clip).unwrap(), FIXTURE);
+}
+
+#[test]
+fn a_matching_receipt_still_requires_matching_sample_tables() {
+    let root = Root::new();
+    let take = Take::interrupted_finish(&root, finish::Step::Published, &PLENTY);
+    let modified_at = fs::metadata(&take.clip).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&take.clip).unwrap();
+    let stts = bytes.windows(4).position(|tag| tag == b"stts").unwrap();
+    let delta = stts + 16;
+    let original = u32::from_be_bytes(bytes[delta..delta + 4].try_into().unwrap());
+    bytes[delta..delta + 4].copy_from_slice(&(original + 1).to_be_bytes());
+    fs::write(&take.clip, &bytes).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&take.clip)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(modified_at))
+        .unwrap();
+    assert!(verified_rewrite::matches(
+        &take.directory,
+        &File::open(&take.part).unwrap(),
+        &File::open(&take.clip).unwrap()
+    ));
+
+    let report = recover_with(&root.0, &PLENTY, Instant::now() + TIMEOUT, |step| {
+        assert_ne!(step, Step::ComparingPayload);
+        Ok(())
+    })
+    .unwrap();
+    assert!(report.recovered.is_empty() && root.finished().is_empty());
+    assert_eq!(report.unrecoverable, [(take.id, "sample table".into())]);
+    assert!(take.marker.exists() && take.part.exists());
 }
 
 #[test]
@@ -335,6 +391,15 @@ fn a_clip_with_different_sample_bytes_preserves_both_files_and_the_marker() {
     let offset = movie.tracks[0].samples[0].offset as usize;
     clip[offset] ^= 1;
     fs::write(&take.clip, &clip).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&take.clip)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(5)),
+        )
+        .unwrap();
 
     for _ in 0..2 {
         assert!(root.pass(&PLENTY).recovered.is_empty());
@@ -415,6 +480,38 @@ fn created_without_part_converges_without_offering_a_clip() {
 }
 
 #[test]
+fn recovery_retires_a_zero_byte_part_without_reporting_damage() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(b""));
+    for _ in 0..2 {
+        let report = root.pass(&PLENTY);
+        assert!(report.recovered.is_empty() && report.unrecoverable.is_empty());
+        assert!(!take.directory.exists() && !take.marker.exists() && !take.clip.exists());
+        assert_eq!(root.deleted(take.id), 1);
+        assert!(root.finished().is_empty());
+    }
+}
+
+#[test]
+fn missing_folder_retires_the_marker_and_records_deletion_once() {
+    for already_deleted in [false, true] {
+        let root = Root::new();
+        let take = Take::abandoned(&root, None);
+        fs::remove_file(take.directory.join("meta.txt")).unwrap();
+        fs::remove_dir(&take.directory).unwrap();
+        if already_deleted {
+            journal_deletion(&root, take.id);
+        }
+        for _ in 0..2 {
+            let report = root.pass(&PLENTY);
+            assert!(report.recovered.is_empty() && report.unrecoverable.is_empty());
+            assert!(!take.marker.exists());
+            assert_eq!(root.deleted(take.id), 1);
+        }
+    }
+}
+
+#[test]
 fn missing_init_offers_no_clip_and_preserves_the_part() {
     let root = Root::new();
     let data = &FIXTURE[init_end(FIXTURE)..];
@@ -472,6 +569,7 @@ fn middle_fragment_damage_publishes_every_original_byte() {
     let length_through_next_fragment = (moofs[3] - mdats[1]) as u32;
     for (at, bytes) in [
         (moofs[1], u32::MAX.to_be_bytes()),
+        (moofs[1], (good.len() as u32).to_be_bytes()),
         (moofs[1] + 4, *b"xxxx"),
         (mdats[1], u32::MAX.to_be_bytes()),
         (mdats[1], length_through_next_fragment.to_be_bytes()),
@@ -516,21 +614,71 @@ fn an_existing_prefix_clip_cannot_retire_a_part_with_middle_damage() {
 }
 
 #[test]
-fn an_eof_tear_bigger_than_a_whole_fragment_preserves_every_byte() {
-    let torn = &FIXTURE[..FIXTURE.len() - 1];
+fn an_eof_tear_in_a_large_last_fragment_rewrites_the_whole_prefix() {
     let last = box_starts(FIXTURE, b"moof")[1];
-    let mut large_tail = torn[..last].to_vec();
-    let padding = (FIXTURE.len() - last + 8) as u32;
-    large_tail.extend(padding.to_be_bytes());
-    large_tail.extend(b"free");
-    large_tail.resize(last + padding as usize, 0);
-    large_tail.extend_from_slice(&torn[last..]);
+    let media = box_starts(FIXTURE, b"mdat")[1];
+    let mut large_tail = FIXTURE.to_vec();
+    let trun = last
+        + FIXTURE[last..media]
+            .windows(4)
+            .rposition(|bytes| bytes == b"trun")
+            .unwrap();
+    let read_u32 = |at: usize| u32::from_be_bytes(FIXTURE[at..at + 4].try_into().unwrap());
+    let count = read_u32(trun + 8) as usize;
+    let last_size = trun + 20 + (count - 1) * 12;
+    let extra = 64 << 10;
+    for at in [media, last_size] {
+        large_tail[at..at + 4].copy_from_slice(&(read_u32(at) + extra).to_be_bytes());
+    }
+    large_tail.resize(FIXTURE.len() + extra as usize - 1, 0);
     let (scan, len) = scan_recording_part(&mut io::Cursor::new(&large_tail)).unwrap();
-    assert!(scan.truncated_at_eof && len - scan.whole_end > scan.largest_fragment);
+    assert!(scan.truncated_at_eof && len - scan.whole_end > last as u64);
     let root = Root::new();
     let take = Take::abandoned(&root, Some(&large_tail));
-    take.assert_offered(&root, root.pass(&PLENTY), Published::Fragmented);
-    assert_eq!(fs::read(&take.clip).unwrap(), large_tail);
+    take.assert_offered(&root, root.pass(&PLENTY), Published::Progressive);
+    assert_eq!(
+        clip_samples(&take.clip, Published::Progressive),
+        fixture_samples(&FIXTURE[..last])
+    );
+}
+
+#[test]
+fn a_torn_moof_body_is_recognized_and_any_complete_video_prefix_is_rewritten() {
+    let moofs = box_starts(FIXTURE, b"moof");
+    let mdats = box_starts(FIXTURE, b"mdat");
+    for (moof, mdat) in moofs.iter().copied().zip(mdats) {
+        for end in moof + 8..mdat {
+            let (scan, _) = scan_recording_part(&mut io::Cursor::new(&FIXTURE[..end])).unwrap();
+            assert!(scan.truncated_at_eof, "cut at {end}");
+            assert_eq!(scan.whole_end, moof as u64);
+        }
+    }
+    let root = Root::new();
+    let cut = moofs[1] + 24;
+    let take = Take::abandoned(&root, Some(&FIXTURE[..cut]));
+    take.assert_offered(&root, root.pass(&PLENTY), Published::Progressive);
+    assert_eq!(
+        clip_samples(&take.clip, Published::Progressive),
+        fixture_samples(&FIXTURE[..moofs[1]])
+    );
+}
+
+#[test]
+fn padding_or_file_type_after_moov_preserves_the_original_bytes() {
+    for kind in [b"free", b"ftyp"] {
+        let last = box_starts(FIXTURE, b"moof")[1];
+        let mut data = FIXTURE[..last].to_vec();
+        data.extend(8u32.to_be_bytes());
+        data.extend(kind);
+        data.extend_from_slice(&FIXTURE[last..FIXTURE.len() - 1]);
+        let (scan, _) = scan_recording_part(&mut io::Cursor::new(&data)).unwrap();
+        assert!(!scan.truncated_at_eof);
+        assert_eq!(scan.problem, Some("unexpected box in a recording"));
+        let root = Root::new();
+        let take = Take::abandoned(&root, Some(&data));
+        take.assert_offered(&root, root.pass(&PLENTY), Published::Fragmented);
+        assert_eq!(fs::read(&take.clip).unwrap(), data);
+    }
 }
 
 #[test]
@@ -948,7 +1096,7 @@ fn sparse_part_reads_samples_at_offsets_past_four_gib() {
             .unwrap();
         assert!(result.status.success(), "{result:?}");
     }
-    let init = init_end(FIXTURE);
+    let init = box_starts(FIXTURE, b"moov")[0];
     let gap = (4u64 << 30) + 12345;
     file.write_all(&FIXTURE[..init]).unwrap();
     file.write_all(b"\0\0\0\x01free").unwrap();

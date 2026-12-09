@@ -34,8 +34,8 @@ use mdcap_mux::{
 
 use crate::{
     CloseReport, FreeSpace, StartedRecording, append, journal_tail,
-    recording::{check_deadline, is_deadline, lock_journal},
-    sync_dir,
+    recording::{check_deadline, discard_empty_recording, is_deadline, lock_journal},
+    sync_dir, verified_rewrite,
 };
 
 /// The name of a finished recording's file.
@@ -123,24 +123,26 @@ pub(crate) enum Step {
 
 /// Finishes the recording once close reports success and the worker has released its share
 /// of the lease. Otherwise the part stays available for recovery when the worker exits.
-/// A part without a usable header or video sample is also left for recovery.
+/// An empty file retires the take and returns `Ok(None)`. Other parts without a usable
+/// header or video sample stay available for recovery.
 pub fn finish_recording(
     root: &Path,
     started: StartedRecording,
     close: &CloseReport,
     space: &dyn FreeSpace,
-) -> io::Result<Finish> {
+) -> io::Result<Option<Finish>> {
     finish_with(root, started, close, space, |_| Ok(()))
 }
 
-/// Finishes and records the video drop counts in the Finished journal entry.
+/// Finishes and records the video drop counts in the Finished journal entry. An empty take
+/// returns `Ok(None)`, as in [`finish_recording`].
 pub fn finish_recording_with_drops(
     root: &Path,
     started: StartedRecording,
     close: &CloseReport,
     space: &dyn FreeSpace,
     drops: RecordingDrops,
-) -> io::Result<Finish> {
+) -> io::Result<Option<Finish>> {
     finish_with_extra(root, started, close, space, drops.journal_fields(), |_| {
         Ok(())
     })
@@ -152,7 +154,7 @@ pub(crate) fn finish_with(
     close: &CloseReport,
     space: &dyn FreeSpace,
     checkpoint: impl Fn(Step) -> io::Result<()>,
-) -> io::Result<Finish> {
+) -> io::Result<Option<Finish>> {
     finish_with_extra(root, started, close, space, Vec::new(), checkpoint)
 }
 
@@ -163,7 +165,7 @@ fn finish_with_extra(
     space: &dyn FreeSpace,
     extra: Vec<String>,
     checkpoint: impl Fn(Step) -> io::Result<()>,
-) -> io::Result<Finish> {
+) -> io::Result<Option<Finish>> {
     if !close.finished || !started.owns_lease_alone() {
         return Err(io::Error::other(
             "The file worker did not drain; the part is left for recovery",
@@ -172,6 +174,10 @@ fn finish_with_extra(
     let directory = started.directory.clone();
     let part = started.part_path();
     let (scan, len) = scan_recording_part(&mut File::open(&part)?)?;
+    if len == 0 {
+        discard_empty_recording(root, started)?;
+        return Ok(None);
+    }
     let scanned =
         movie_of(scan, len).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let options = RewriteOptions {
@@ -192,7 +198,7 @@ fn finish_with_extra(
     }
     checkpoint(Step::PartRetired)?;
     started.retire(root)?;
-    Ok(finished)
+    Ok(Some(finished))
 }
 
 /// The caller holds the journal lock.
@@ -219,6 +225,7 @@ pub(crate) fn retire_part(part: &Path, directory: &Path) -> io::Result<()> {
     // The non-Windows publisher leaves the original hard link in place. Retire it only
     // after the destination is durable and Finished has been journaled.
     crate::remove(part)?;
+    verified_rewrite::remove(directory)?;
     sync_dir(directory)
 }
 
@@ -249,11 +256,14 @@ pub(crate) enum PreparedPart {
     Fragmented(String),
 }
 
-pub(crate) struct RewriteTemp(PathBuf);
+pub(crate) struct RewriteTemp {
+    path: PathBuf,
+    receipt: Option<String>,
+}
 
 impl Drop for RewriteTemp {
     fn drop(&mut self) {
-        let _ = crate::remove(&self.0);
+        let _ = crate::remove(&self.path);
     }
 }
 
@@ -264,7 +274,7 @@ pub(crate) fn prepare_part(
     allow_torn_tail: bool,
     options: &RewriteOptions<'_>,
 ) -> io::Result<PreparedPart> {
-    if !(complete_part(scanned) || allow_torn_tail && small_eof_tear(scanned)) {
+    if !(complete_part(scanned) || allow_torn_tail && scanned.truncated_at_eof) {
         let why = scanned.problem.unwrap_or("unindexed bytes at end of file");
         return Ok(PreparedPart::Fragmented(format!(
             "fragment scan stopped after {} of {} bytes: {why}",
@@ -285,10 +295,6 @@ pub(crate) fn complete_part(part: &Fragmented) -> bool {
     part.problem.is_none() && part.lost_bytes() == 0
 }
 
-pub(crate) fn small_eof_tear(part: &Fragmented) -> bool {
-    part.truncated_at_eof && part.lost_bytes() <= part.largest_fragment
-}
-
 pub(crate) fn publish_part(
     part: &Path,
     directory: &Path,
@@ -297,16 +303,29 @@ pub(crate) fn publish_part(
 ) -> io::Result<Finish> {
     let clip = directory.join(CLIP_FILE);
     let fallback = match prepared {
-        PreparedPart::Progressive(temp) => match crate::publish(&temp.0, &clip, false) {
-            Ok(()) => {
-                sync_dir(directory)?;
-                #[cfg(not(windows))]
-                crate::remove(&temp.0)?;
-                return finish_details(clip, movie, Published::Progressive, None);
+        PreparedPart::Progressive(temp) => {
+            let saved = temp
+                .receipt
+                .as_deref()
+                .is_some_and(|receipt| verified_rewrite::save(directory, receipt).is_ok());
+            match crate::publish(&temp.path, &clip, false) {
+                Ok(()) => {
+                    sync_dir(directory)?;
+                    #[cfg(not(windows))]
+                    crate::remove(&temp.path)?;
+                    return finish_details(clip, movie, Published::Progressive, None);
+                }
+                Err(error) => {
+                    if saved {
+                        verified_rewrite::remove(directory)?;
+                    }
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        return Err(error);
+                    }
+                    format!("could not publish the rewrite: {error}")
+                }
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
-            Err(error) => format!("could not publish the rewrite: {error}"),
-        },
+        }
         PreparedPart::Fragmented(why) => why,
     };
     crate::publish(part, &clip, false)?;
@@ -369,7 +388,10 @@ fn rewrite(
     check()?;
     let (temp, out) = crate::create_sibling_temp(directory, false, &crate::NEXT_TEMP)
         .map_err(skip("create the temp"))?;
-    let temp = RewriteTemp(temp);
+    let mut temp = RewriteTemp {
+        path: temp,
+        receipt: None,
+    };
     let mut out = out;
     let mut src = CheckedReader::new(
         File::open(part).map_err(skip("open the part"))?,
@@ -380,7 +402,7 @@ fn rewrite(
     out.sync_all().map_err(skip("sync the temp"))?;
     drop(out);
     (options.checkpoint)(Step::Written).map_err(Rewrote::Stopped)?;
-    verify(&mut src, &temp.0, movie, &plan, options.deadline)?;
+    temp.receipt = verify(&mut src, &temp.path, movie, &plan, options.deadline)?;
     (options.checkpoint)(Step::Verified).map_err(Rewrote::Stopped)?;
     check()?;
     Ok(temp)
@@ -425,6 +447,10 @@ impl<R> CheckedReader<R> {
     pub(crate) fn new(inner: R, deadline: Option<Instant>) -> Self {
         Self { inner, deadline }
     }
+
+    pub(crate) fn inner(&self) -> &R {
+        &self.inner
+    }
 }
 
 impl<R: Read> Read for CheckedReader<R> {
@@ -449,39 +475,42 @@ fn verify(
     movie: &Movie,
     plan: &Rewrite,
     deadline: Option<Instant>,
-) -> Result<(), Rewrote> {
-    let mut verify = || -> io::Result<()> {
+) -> Result<Option<String>, Rewrote> {
+    let mut verify = || -> io::Result<Option<String>> {
         let file = File::open(temp)?;
         if file.metadata()?.len() != plan.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "wrong length"));
         }
         let mut file = CheckedReader::new(file, deadline);
         let read = read_index(&mut file)?;
-        compare_samples(part, movie, &mut file, &read, Some(plan))
+        compare_samples(movie, &read, Some((part, &mut file)), Some(plan), deadline)?;
+        Ok(verified_rewrite::receipt(part.inner(), file.inner()).ok())
     };
     verify().map_err(skip("verify the rewrite"))
 }
 
-/// Checks that the destination covers every source sample (description, timing and payload).
-/// A newly written temp must also have exactly the samples and offsets the plan specifies.
+/// Checks that the destination covers every source sample. Without payload readers, both
+/// files have a matching verification receipt and must still have the same sample tables.
+/// A newly written temp must also have exactly the offsets the plan specifies.
 pub(crate) fn compare_samples(
-    part: &mut (impl Read + Seek),
     movie: &Movie,
-    clip: &mut (impl Read + Seek),
     dest_movie: &Movie,
+    payloads: Option<(&mut CheckedReader<File>, &mut CheckedReader<File>)>,
     plan: Option<&Rewrite>,
+    deadline: Option<Instant>,
 ) -> io::Result<()> {
     let bad = |why| io::Error::new(io::ErrorKind::InvalidData, why);
     if dest_movie.tracks.len() != movie.tracks.len() {
         return Err(bad("track count"));
     }
-    let mut source = vec![0u8; CHUNK];
-    let mut rewritten = vec![0u8; CHUNK];
+    let exact = plan.is_some() || payloads.is_none();
+    let mut payloads =
+        payloads.map(|(part, clip)| (part, clip, vec![0u8; CHUNK], vec![0u8; CHUNK]));
     for (a, b) in movie.tracks.iter().zip(&dest_movie.tracks) {
         if (a.id, a.kind, a.timescale, a.width, a.height, &a.entry)
             != (b.id, b.kind, b.timescale, b.width, b.height, &b.entry)
             || a.samples.len() > b.samples.len()
-            || (plan.is_some() && a.samples.len() != b.samples.len())
+            || (exact && a.samples.len() != b.samples.len())
         {
             return Err(bad("track description or sample count"));
         }
@@ -489,6 +518,7 @@ pub(crate) fn compare_samples(
         let mut copies = plan.into_iter().flat_map(|plan| &plan.copies).peekable();
         let mut dest = plan.map_or(0, |plan| plan.header.len() as u64);
         for (x, y) in a.samples.iter().zip(&b.samples) {
+            check_deadline(deadline)?;
             if (x.size, x.time, x.duration, x.cto, x.key)
                 != (y.size, y.time, y.duration, y.cto, y.key)
             {
@@ -504,17 +534,19 @@ pub(crate) fn compare_samples(
                     return Err(bad("sample offset"));
                 }
             }
-            part.seek(SeekFrom::Start(x.offset))?;
-            clip.seek(SeekFrom::Start(y.offset))?;
-            let mut left = x.size as usize;
-            while left > 0 {
-                let n = left.min(CHUNK);
-                part.read_exact(&mut source[..n])?;
-                clip.read_exact(&mut rewritten[..n])?;
-                if source[..n] != rewritten[..n] {
-                    return Err(bad("sample bytes"));
+            if let Some((part, clip, source, rewritten)) = &mut payloads {
+                part.seek(SeekFrom::Start(x.offset))?;
+                clip.seek(SeekFrom::Start(y.offset))?;
+                let mut left = x.size as usize;
+                while left > 0 {
+                    let n = left.min(CHUNK);
+                    part.read_exact(&mut source[..n])?;
+                    clip.read_exact(&mut rewritten[..n])?;
+                    if source[..n] != rewritten[..n] {
+                        return Err(bad("sample bytes"));
+                    }
+                    left -= n;
                 }
-                left -= n;
             }
         }
     }

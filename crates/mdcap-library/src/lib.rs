@@ -2144,6 +2144,7 @@ pub use finish::{
 mod recovery;
 pub use recovery::{RecordingRecovery, RecoveredRecording, recover_recordings};
 mod recording;
+mod verified_rewrite;
 pub use recording::{
     ClaimedRecording, PART_FILE, RecordingStart, StartedRecording, UnfinishedRecording,
     claim_recording, discard_empty_recording, start_recording, unfinished_recordings,

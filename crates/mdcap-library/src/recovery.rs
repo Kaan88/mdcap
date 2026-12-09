@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mdcap_model::{ids::CaptureId, journal::Record};
+use mdcap_model::ids::CaptureId;
 use mdcap_mux::{
     Error,
     movie::Movie,
@@ -19,12 +19,14 @@ use crate::{
     CLIP_FILE, Finish, FreeSpace, Published,
     finish::{
         self, CheckedReader, PreparedPart, RewriteOptions, append_finished, compare_samples,
-        complete_part, finish_details, prepare_part, publish_part, retire_part, small_eof_tear,
+        complete_part, finish_details, prepare_part, publish_part, retire_part,
     },
     recording::{
-        ClaimedRecording, PART_FILE, RecordingState, check_deadline, claim_recording_with,
-        is_deadline, lock_journal_until, marker_id, recording_state, retire_marker,
+        ClaimedRecording, PART_FILE, RecordingState, append_deleted, check_deadline,
+        claim_recording_with, is_deadline, lock_journal_until, marker_id, reap_empty_directory,
+        recording_state, retire_marker,
     },
+    verified_rewrite,
 };
 
 // Leave one margin to acquire the lock after a rewrite and one for the durable transaction.
@@ -70,6 +72,7 @@ pub fn recover_recordings(
 enum Step {
     Claimed,
     TempsRemoved,
+    ComparingPayload,
     Finish(finish::Step),
     MarkerRetired,
 }
@@ -182,6 +185,7 @@ fn recover_one(
             let _journal = lock_journal_until(root, lock_deadline)?;
             crate::journal_tail(root)?.0.sync_all()?;
             retire()?;
+            return Ok(None);
         }
         return Err(unrecoverable(
             "recording was deleted and its recovery marker remained",
@@ -227,6 +231,9 @@ fn recover_one(
     }
     check_deadline(Some(deadline))?;
     crate::remove_temps_before(directory, Duration::ZERO, Some(deadline))?;
+    if !has_clip {
+        verified_rewrite::remove(directory)?;
+    }
     checkpoint(Step::TempsRemoved)?;
 
     let budget = Some(lock_deadline);
@@ -235,11 +242,12 @@ fn recover_one(
     } else {
         None
     };
+    let same_file = has_clip && has_part && same_file(&part, &clip)?;
     if has_clip
         && let Some(index) = &part_index
         && !complete_part(index)
-        && !small_eof_tear(index)
-        && !same_file(&part, &clip)?
+        && !index.truncated_at_eof
+        && !same_file
     {
         return Err(unrecoverable(
             "published clip cannot account for bytes beyond the validated part prefix",
@@ -257,10 +265,7 @@ fn recover_one(
             crate::journal_tail(root)?.0.sync_all()?;
             retire_published()?;
         } else {
-            if has_part {
-                retire_part(&part, directory)?;
-            }
-            let removed = reap_empty_directory(directory)?;
+            let removed = reap_empty_directory(directory, has_part)?;
             if claim.state == Unfinished {
                 append_deleted(root, id)?;
             }
@@ -283,9 +288,15 @@ fn recover_one(
             ),
             Err(error) => return Err(error),
         };
-        if let Some(scanned) = &part_index {
+        if !same_file && let Some(scanned) = &part_index {
             let mut source = open(&part)?;
-            compare_samples(&mut source, &scanned.movie, &mut existing, &movie, None)?;
+            let verified = published == Published::Progressive
+                && verified_rewrite::matches(directory, source.inner(), existing.inner());
+            if !verified {
+                checkpoint(Step::ComparingPayload)?;
+            }
+            let payloads = (!verified).then_some((&mut source, &mut existing));
+            compare_samples(&scanned.movie, &movie, payloads, None, budget)?;
         }
         Publication::Existing(finish_details(clip, &movie, published, None)?)
     } else if let Some(scanned) = part_index {
@@ -341,6 +352,9 @@ fn unrecoverable(reason: &'static str) -> io::Error {
 
 fn index_part(path: &Path, deadline: Option<Instant>) -> io::Result<Option<Fragmented>> {
     let (scan, len) = scan_recording_part(&mut CheckedReader::new(File::open(path)?, deadline))?;
+    if len == 0 {
+        return Ok(None);
+    }
     let empty = scan.fragments == 0
         && (scan.problem.is_none() && scan.whole_end == len
             || scan.truncated_at_eof && len - scan.whole_end <= MAX_EMPTY_TAIL);
@@ -355,26 +369,14 @@ fn index_part(path: &Path, deadline: Option<Instant>) -> io::Result<Option<Fragm
     }
 }
 
-// On Unix, no-replace publication hard-links the part before removing its old name.
-// Matching names for the same inode preserve every byte, even beyond a damaged prefix.
+// A hard-link publication can leave both names for the same file, including a damaged tail.
 fn same_file(part: &Path, clip: &Path) -> io::Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let part = fs::metadata(part)?;
-        let clip = fs::metadata(clip)?;
-        Ok((part.dev(), part.ino()) == (clip.dev(), clip.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (part, clip);
-        Ok(false)
-    }
-}
-
-fn append_deleted(root: &Path, id: CaptureId) -> io::Result<()> {
-    let (mut file, tail) = crate::journal_tail(root)?;
-    crate::append(&mut file, &tail, [Record::Deleted { id, extra: vec![] }])
+    let part = File::open(part)?;
+    let clip = File::open(clip)?;
+    Ok(verified_rewrite::file_identity(&part)
+        .ok()
+        .zip(verified_rewrite::file_identity(&clip).ok())
+        .is_some_and(|(a, b)| a == b))
 }
 
 fn ordinary_file(path: &Path) -> io::Result<bool> {
@@ -384,24 +386,6 @@ fn ordinary_file(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-/// Removes only the recording's metadata and its now-empty directory.
-fn reap_empty_directory(directory: &Path) -> io::Result<bool> {
-    for entry in fs::read_dir(directory)? {
-        if entry?.file_name() != "meta.txt" {
-            return Ok(false);
-        }
-    }
-    let meta = directory.join("meta.txt");
-    if ordinary_file(&meta)? {
-        crate::remove(&meta)?;
-    }
-    fs::remove_dir(directory)?;
-    if let Some(day) = directory.parent() {
-        crate::sync_dir(day)?;
-    }
-    Ok(true)
 }
 
 #[cfg(test)]

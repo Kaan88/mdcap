@@ -126,6 +126,37 @@ pub(crate) fn retire_marker(
     Ok(())
 }
 
+/// The caller holds the journal lock.
+pub(crate) fn append_deleted(root: &Path, id: CaptureId) -> io::Result<()> {
+    let (mut file, tail) = journal_tail(root)?;
+    append(&mut file, &tail, [Record::Deleted { id, extra: vec![] }])
+}
+
+/// Removes a known-empty part and reaps its directory when it contains only metadata.
+pub(crate) fn reap_empty_directory(directory: &Path, has_empty_part: bool) -> io::Result<bool> {
+    if has_empty_part {
+        crate::remove(&directory.join(PART_FILE))?;
+        crate::sync_dir(directory)?;
+    }
+    for entry in fs::read_dir(directory)? {
+        if entry?.file_name() != "meta.txt" {
+            return Ok(false);
+        }
+    }
+    let meta = directory.join("meta.txt");
+    match fs::symlink_metadata(&meta) {
+        Ok(info) if info.is_file() && !crate::is_reparse_point(&info) => crate::remove(&meta)?,
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::remove_dir(directory)?;
+    if let Some(day) = directory.parent() {
+        crate::sync_dir(day)?;
+    }
+    Ok(true)
+}
+
 /// Keys this module writes itself; `extra_meta` may not repeat them.
 const RESERVED_KEYS: [&str; 7] = [
     "id",
@@ -271,40 +302,26 @@ pub fn discard_empty_recording(root: &Path, started: StartedRecording) -> io::Re
         return Err(io::Error::other("A published recording cannot be empty"));
     }
     let part = started.part_path();
-    match File::open(&part) {
+    let has_part = match File::open(&part) {
         Ok(mut file) if file.metadata()?.len() != 0 => {
             if !mdcap_mux::reader_frag::is_init_only(&mut file)? {
                 return Err(io::Error::other(
                     "The recording part is not a verified empty file",
                 ));
             }
+            true
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
-    }
+    };
     // Journal the tombstone before unlinking. Keep the lease and the lock through marker removal.
     let _lock = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
-    let (mut journal, tail) = journal_tail(root)?;
-    append(
-        &mut journal,
-        &tail,
-        [Record::Deleted {
-            id: started.id,
-            extra: vec![],
-        }],
-    )?;
-    crate::remove(&part)?;
-    crate::remove(&started.directory.join("meta.txt"))?;
-    fs::remove_dir(&started.directory)?;
-    if let Some(parent) = started.directory.parent() {
-        crate::sync_dir(parent)?;
+    append_deleted(root, started.id)?;
+    if !reap_empty_directory(&started.directory, has_part)? {
+        return Err(io::ErrorKind::DirectoryNotEmpty.into());
     }
-    crate::remove(&started.marker)?;
-    if let Some(tmp) = started.marker.parent() {
-        crate::sync_dir(tmp)?;
-    }
-    Ok(())
+    retire_marker(&started.marker, crate::sync_dir)
 }
 
 /// A recording marker found in `tmp`, as the later recovery step (R3b) needs it.

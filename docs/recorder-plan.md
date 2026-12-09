@@ -31,8 +31,10 @@ R3b publication recovery
 - If `Finished` is journaled and `clip.mp4` exists, retire the marker after checking and removing any remaining part.
 - If `clip.mp4` and the part both exist with no `Finished` entry, validate that the clip covers the part's samples, journal `Finished`, then delete the part. A progressive publication or a non-Windows hard-link publication can leave this state.
 - If `clip.mp4` exists with no part and no `Finished` entry, validate the clip and journal `Finished` before retiring the marker. The fragmented rename can leave this state if finishing is interrupted.
-- A progressive rewrite or cleanup of its source can discard a tail only when the scan identifies an EOF tear and the lost bytes fit within the largest whole fragment. Ambiguous damage keeps every source byte, either by publishing the fragmented file or by leaving the part beside an existing clip.
-- Empty takes receive `Deleted`. Parts with missing init or damage before the first playable fragment stay on disk and are reported to the caller. Give R14e's worker a generous deadline for scanning and verification. Recovery reserves time for the journal and fragmented rename if a rewrite would use up the budget.
+- A progressive rewrite or cleanup of its source can discard a torn fragment that begins immediately after the validated prefix. Ambiguous damage keeps every source byte, either by publishing the fragmented file or by leaving the part beside an existing clip.
+- When both names identify the same file, recovery skips payload comparison. A progressive clip with a matching verification receipt only needs its sample tables checked. The receipt is saved before rename and identifies both files by volume, file ID, size and modification time.
+- Empty takes and unfinished entries whose named directory is gone receive `Deleted`. If that tombstone is already present and the directory is gone, recovery retires the marker quietly. Recording discard and retries for deleted takes with files still present belong to R14c and R14e.
+- Parts with missing init or damage before the first playable fragment stay on disk and are reported to the caller. Give R14e's worker a generous deadline for scanning and verification. Recovery reserves time for the journal and fragmented rename if a rewrite would use up the budget.
 
 ### Protocol additions
 

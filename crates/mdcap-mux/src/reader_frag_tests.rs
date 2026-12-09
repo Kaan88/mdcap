@@ -108,6 +108,21 @@ fn a_torn_tail_is_ignored() {
 }
 
 #[test]
+fn a_torn_fragment_separated_from_the_prefix_is_not_a_discardable_tail() {
+    let fr = frames(Codec::H264, 150, 30, 60, false);
+    let (file, _, _) = record(Codec::H264, &fr, true, Cutting::After(10_000_000));
+    let last = find(&file, &["moof"]).last().unwrap().start;
+    let mut gap = file[..last].to_vec();
+    gap.extend(b"\0\0\0\x08free");
+    gap.extend_from_slice(&file[last..file.len() - 1]);
+
+    let index = read_fragmented_index(&mut Cursor::new(gap)).unwrap();
+    assert_eq!(index.whole_end, last as u64);
+    assert!(index.problem.is_some());
+    assert!(!index.truncated_at_eof);
+}
+
+#[test]
 fn a_header_alone_or_a_finished_file_has_no_fragments_to_read() {
     let fr = frames(Codec::H264, 40, 10, 60, false);
     let (file, w, _) = record(Codec::H264, &fr, false, Cutting::After(10_000_000));

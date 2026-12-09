@@ -33,8 +33,6 @@ pub struct Fragmented {
     pub file_len: u64,
     /// How many whole fragments the movie holds.
     pub fragments: usize,
-    /// Size in bytes of the largest whole fragment.
-    pub largest_fragment: u64,
     /// Whether the scanner found evidence of a tear at physical EOF.
     pub truncated_at_eof: bool,
     /// Why the scan stopped before the end of the file, or `None` when it read it all.
@@ -42,9 +40,7 @@ pub struct Fragmented {
 }
 
 impl Fragmented {
-    /// How many bytes at the end of the file the movie does not cover. Trim and export can
-    /// tell a torn last fragment (small) from damage that cut the clip short mid-file (large,
-    /// compared with the fragments' size).
+    /// How many bytes at the end of the file the movie does not cover.
     pub fn lost_bytes(&self) -> u64 {
         self.file_len - self.whole_end
     }
@@ -62,7 +58,6 @@ pub fn movie_of(scanned: Scanned, file_len: u64) -> Result<Fragmented, Error> {
         whole_end: scanned.whole_end,
         file_len,
         fragments: scanned.fragments,
-        largest_fragment: scanned.largest_fragment,
         truncated_at_eof: scanned.truncated_at_eof,
         problem: scanned.problem,
     })

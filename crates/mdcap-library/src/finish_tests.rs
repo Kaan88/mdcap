@@ -262,7 +262,18 @@ fn finish_publishes_a_verified_progressive_clip_and_retires_part_and_marker() {
     let (id, dir, part) = (started.id, started.directory.clone(), started.part_path());
     let before = payloads(&part, true);
     assert_eq!(before[0].len(), 4);
-    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    let f = finish_recording_with_drops(
+        &root.0,
+        started,
+        &done(),
+        &PLENTY,
+        RecordingDrops {
+            disk: 9,
+            ..RecordingDrops::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(f.published, Published::Progressive);
     assert_eq!(f.fallback, None);
     assert_eq!(f.path, dir.join(CLIP_FILE));
@@ -275,8 +286,29 @@ fn finish_publishes_a_verified_progressive_clip_and_retires_part_and_marker() {
     let state = journal::replay(&fs::read_to_string(root.0.join("journal.txt")).unwrap());
     let c = state.get(id).unwrap();
     assert_eq!(c.finished, Some(journal::Finished::new(4000, f.bytes)));
+    assert!(c.extras.finished.iter().any(|extra| extra == "drop_disk=9"));
     assert_eq!(finished_lines(&root.0), 1);
     assert!(crate::unfinished_recordings(&root.0).unwrap().is_empty());
+}
+
+#[test]
+fn finish_retires_a_zero_byte_part_without_publishing_a_clip() {
+    let root = Root::new();
+    let started = start_fixture(&root.0);
+    let id = started.id;
+    let directory = started.directory.clone();
+    let marker = started.marker.clone();
+    fs::write(started.part_path(), b"").unwrap();
+
+    assert!(
+        finish_recording(&root.0, started, &done(), &PLENTY)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!directory.exists() && !marker.exists());
+    let text = fs::read_to_string(root.0.join("journal.txt")).unwrap();
+    assert!(text.lines().any(|line| matches!(journal::decode_line(line), Ok(Record::Deleted { id: found, .. }) if found == id)));
+    assert_eq!(finished_lines(&root.0), 0);
 }
 
 #[test]
@@ -292,7 +324,9 @@ fn finish_verifies_interleaved_video_and_audio() {
     let before = payloads(&part, true);
     assert_eq!(before.len(), 2);
     assert!(before.iter().all(|samples| !samples.is_empty()));
-    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    let f = finish_recording(&root.0, started, &done(), &PLENTY)
+        .unwrap()
+        .unwrap();
     assert_eq!(f.published, Published::Progressive);
     assert_eq!(payloads(&f.path, false), before);
 }
@@ -304,7 +338,9 @@ fn low_space_publishes_the_fragmented_part_by_rename() {
     let (dir, part) = (started.directory.clone(), started.part_path());
     let raw = fs::read(&part).unwrap();
     let before = payloads(&part, true);
-    let f = finish_recording(&root.0, started, &done(), &Space(SCRATCH_MARGIN)).unwrap();
+    let f = finish_recording(&root.0, started, &done(), &Space(SCRATCH_MARGIN))
+        .unwrap()
+        .unwrap();
     assert_eq!(f.published, Published::Fragmented);
     assert!(f.fallback.unwrap().contains("needed for the rewrite"));
     assert!(!part.exists());
@@ -341,7 +377,9 @@ fn a_damaged_middle_moof_preserves_the_entire_part_as_the_clip() {
     assert_eq!(scan.fragments, 1);
     assert!(scan.whole_end < scan.file_len);
 
-    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    let f = finish_recording(&root.0, started, &done(), &PLENTY)
+        .unwrap()
+        .unwrap();
     assert_eq!(f.published, Published::Fragmented);
     assert!(f.fallback.unwrap().contains(scan.problem.unwrap()));
     assert_eq!(fs::read(&f.path).unwrap(), raw);
@@ -409,6 +447,7 @@ fn finish_after_editing_temp(
         }
         Ok(())
     })
+    .unwrap()
     .unwrap()
 }
 
@@ -564,6 +603,7 @@ fn a_failed_rewrite_publication_can_still_publish_the_part() {
         }
         Ok(())
     })
+    .unwrap()
     .unwrap();
     assert_eq!(f.published, Published::Fragmented);
     assert!(
@@ -660,8 +700,8 @@ fn interrupted_fragmented_publish_leaves_media_for_recovery() {
     }
 }
 
-/// The streaming finish of a part whose fragments lie past 4 GiB. A sparse `free` box after
-/// the header pushes every fragment above the 32-bit range without using the space.
+/// The streaming finish of a part whose fragments lie past 4 GiB. A sparse `free` box before
+/// the moov pushes every fragment above the 32-bit range without using the space.
 #[cfg(windows)]
 #[test]
 fn a_part_with_fragments_past_4_gib_finishes() {
@@ -672,8 +712,8 @@ fn a_part_with_fragments_past_4_gib_finishes() {
     let before = payloads(&part, true);
     // ftyp, then moov: the header ends after the second top-level box.
     let size = |at: usize| u32::from_be_bytes(small[at..at + 4].try_into().unwrap()) as usize;
-    let head = size(0) + size(size(0));
-    assert_eq!(&small[size(0) + 4..size(0) + 8], b"moov");
+    let head = size(0);
+    assert_eq!(&small[head + 4..head + 8], b"moov");
     let gap: u64 = (4 << 30) + 12345;
     fs::remove_file(&part).unwrap();
     let mut f = File::create_new(&part).unwrap();
@@ -705,7 +745,9 @@ fn a_part_with_fragments_past_4_gib_finishes() {
     assert_eq!(payloads(&part, true), before);
 
     let dir = started.directory.clone();
-    let f = finish_recording(&root.0, started, &done(), &PLENTY).unwrap();
+    let f = finish_recording(&root.0, started, &done(), &PLENTY)
+        .unwrap()
+        .unwrap();
     assert_eq!(f.published, Published::Progressive);
     assert!(!part.exists());
     assert_eq!(payloads(&f.path, false), before);
