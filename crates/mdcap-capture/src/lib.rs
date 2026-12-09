@@ -14,12 +14,14 @@ mod jxr;
 mod live;
 mod overlay;
 mod rebuild;
+mod recorder_pipe;
 mod warm;
 
 pub use clipboard::{ClipboardError, publish_clipboard};
 pub use desktop::{
     BackgroundThread, Capture, Clock, Cursor, Display, FrozenPixels, Metadata, Snapshot, Source,
     Window, display_bounds, foreground, foreground_source, pointer_position, process_usage,
+    window_process_created,
 };
 pub use gdi_bench::benchmark_gdi;
 pub use gpu::{GpuCancel, GpuJob, display_idle_ms};
@@ -31,8 +33,14 @@ pub use live::{
     wait_for_live_worker,
 };
 pub use overlay::{
-    EarlyKeys, Event, HiddenSurfaces, Key, Modifiers, Notice, Overlay, Tile, Wake, Witness,
-    activation_count, close_requested, drag_file, next_event, work_area,
+    EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, HiddenSurfaces, Key,
+    Modifiers, Notice, Overlay, Tile, Wake, Witness, activation_count, close_requested, drag_file,
+    next_event, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, rebuild};
+pub use recorder_pipe::{
+    PipeConn, PipeServer, PipeStop, RecorderSingleton, claim_recorder, connect_recorder,
+    current_session_id, current_user_sid, process_identity, process_identity_is_alive,
+    process_identity_of, process_user_sid, recorder_names,
+};
 pub use warm::{Warm, fp16_fixture};

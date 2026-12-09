@@ -458,7 +458,7 @@ impl Recorder {
         (result, effect)
     }
 
-    /// A transport disconnect alone should never be passed as verified picker exit.
+    /// The picker that owns this attempt disconnected, exited, or timed out.
     pub fn client_lost(&mut self, client: Client) -> Option<Effect> {
         let Client::Picker(attempt) = client else {
             return None;

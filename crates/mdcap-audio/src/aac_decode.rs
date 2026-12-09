@@ -73,8 +73,9 @@ pub fn decode(type_: &IMFMediaType, packets: &[AacPacket]) -> (Vec<f32>, Vec<f32
             .unwrap();
         dec.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0).unwrap();
         drain(&dec, &mut pcm);
-        let l = pcm.iter().step_by(2).copied().collect();
-        let r = pcm.iter().skip(1).step_by(2).copied().collect();
+        // Drop the encoder's silent lead-in block so indices are the user's sample numbers.
+        let l = pcm.iter().step_by(2).skip(1024).copied().collect();
+        let r = pcm.iter().skip(1).step_by(2).skip(1024).copied().collect();
         (l, r)
     }
 }
@@ -90,17 +91,20 @@ pub fn burst(seed: u32, len: usize, amp: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Lag in samples (0..max) at which `reference` best matches `decoded` starting at `at`.
-pub fn lag_of(decoded: &[f32], reference: &[f32], at: usize, max: usize) -> (usize, f32) {
+/// Best lag in samples (-8..max) of `reference` in `decoded` from `at`, with the normalised
+/// correlation there (1.0 is a perfect match).
+pub fn lag_of(decoded: &[f32], reference: &[f32], at: usize, max: usize) -> (i64, f32) {
+    let e_ref: f32 = reference.iter().map(|r| r * r).sum();
     let mut best = (0, f32::MIN);
-    for lag in 0..max {
-        let s: f32 = reference
-            .iter()
-            .enumerate()
-            .map(|(i, r)| r * decoded.get(at + lag + i).copied().unwrap_or(0.0))
-            .sum();
-        if s > best.1 {
-            best = (lag, s);
+    for lag in -8..max as i64 {
+        let start = (at as i64 + lag) as usize;
+        let seg = decoded.get(start..start + reference.len());
+        let Some(seg) = seg else { continue };
+        let dot: f32 = reference.iter().zip(seg).map(|(r, d)| r * d).sum();
+        let e_seg: f32 = seg.iter().map(|d| d * d).sum();
+        let score = dot / (e_ref * e_seg).sqrt().max(1e-12);
+        if score > best.1 {
+            best = (lag, score);
         }
     }
     best
