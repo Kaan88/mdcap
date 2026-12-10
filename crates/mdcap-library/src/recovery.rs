@@ -91,7 +91,7 @@ pub fn recover_startup_recordings(
     })
 }
 
-fn offer_path(root: &Path, id: CaptureId) -> PathBuf {
+pub(crate) fn offer_path(root: &Path, id: CaptureId) -> PathBuf {
     root.join("tmp").join(format!("{id}.{OFFER_EXTENSION}"))
 }
 
@@ -136,7 +136,8 @@ pub fn pending_recovery_offers(root: &Path) -> io::Result<Vec<(CaptureId, u64)>>
         .filter_map(|capture| {
             (ids.remove(&capture.id)
                 && capture.kind == CaptureKind::Recording
-                && capture.finished.is_some())
+                && capture.finished.is_some()
+                && !crate::completion::completion_revoked(root, capture.id).unwrap_or(true))
             .then_some((capture.id, capture.time_ms))
         })
         .collect();
@@ -374,6 +375,11 @@ fn recover_one(
     }
     checkpoint(Step::Claimed)?;
     let id = claim.entry.id;
+    if crate::recording::recover_revoked_discard(root, claim, deadline, |step| {
+        checkpoint(Step::Discard(step))
+    })? {
+        return Ok(None);
+    }
     let retire = || {
         retire_marker(&claim.entry.marker, crate::sync_dir)?;
         checkpoint(Step::MarkerRetired)
@@ -629,13 +635,13 @@ fn payload_budget_error() -> io::Error {
 
 /// Lowers the current worker thread's I/O priority for streaming only. The guard ends
 /// before any journal lock acquisition or durable publication transaction.
-struct BackgroundScan {
+pub(crate) struct BackgroundScan {
     #[cfg(windows)]
     entered: bool,
 }
 
 impl BackgroundScan {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         Self {
             #[cfg(windows)]
             entered: {

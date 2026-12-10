@@ -186,9 +186,71 @@ impl Take {
             )]
         );
         self.assert_clean();
+        assert!(
+            crate::pending_completions(&root.0)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == self.id && entry.export)
+        );
         assert!(root.pass(&PLENTY).recovered.is_empty());
         assert_eq!(root.finished().len(), 1);
     }
+}
+
+#[test]
+fn a_legacy_revocation_retires_the_take_and_preserves_unverified_bytes() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(FIXTURE));
+    let revoked = crate::recording::discard_export_revocation(&root.0, take.id);
+    fs::write(&revoked, b"confirmed\n").unwrap();
+    let offer = offer_path(&root.0, take.id);
+    fs::write(&offer, b"").unwrap();
+
+    let report = root.pass(&PLENTY);
+    assert!(
+        report.recovered.is_empty() && report.retry.is_empty(),
+        "{report:?}"
+    );
+    assert!(crate::capture_by_id(&root.0, take.id).unwrap().is_none());
+    assert!(!revoked.exists() && !take.marker.exists() && !offer.exists());
+    assert_eq!(fs::read(&take.part).unwrap(), FIXTURE);
+    assert!(!take.clip.exists());
+}
+
+#[test]
+fn recovering_a_revoked_unfinished_take_preserves_a_replaced_part() {
+    let root = Root::new();
+    let (take, recording) = Take::new(&root, None);
+    let original = crate::recording::write_owned(&take.part, FIXTURE)
+        .unwrap()
+        .unwrap();
+    recording.register(PART_FILE, original);
+    crate::request_recording_discard(&root.0, &recording).unwrap();
+    let intent = crate::recording::discard_intent_path(&root.0, take.id);
+    fs::remove_file(intent).unwrap();
+    let moved = root.0.join("moved.part.mp4");
+    fs::rename(&take.part, &moved).unwrap();
+    fs::write(&take.part, b"replacement").unwrap();
+    let cuts = take.directory.join("cuts.txt");
+    fs::write(&cuts, b"trim").unwrap();
+    recording.release();
+
+    let report = root.pass(&PLENTY);
+    assert!(
+        report.recovered.is_empty() && report.retry.is_empty() && report.unrecoverable.is_empty(),
+        "{report:?}"
+    );
+    assert!(crate::capture_by_id(&root.0, take.id).unwrap().is_none());
+    assert_eq!(fs::read(&take.part).unwrap(), b"replacement");
+    assert!(!cuts.exists(), "discard left a cuts artifact");
+    let log = fs::read_to_string(root.0.join("completion.log")).unwrap();
+    assert!(
+        log.contains("clip.part.mp4") && log.contains("preserved"),
+        "{log}"
+    );
+    assert_eq!(fs::read(moved).unwrap(), FIXTURE);
+    assert!(!take.marker.exists());
+    assert!(!crate::recording::discard_export_revocation(&root.0, take.id).exists());
 }
 
 fn init_end(bytes: &[u8]) -> usize {

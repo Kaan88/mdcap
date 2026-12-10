@@ -77,6 +77,8 @@ const WM_SHOW_MENU: u32 = WM_APP + 2;
 const WM_SERVE: u32 = WM_APP + 3;
 const WM_RECORDING: u32 = WM_APP + 4;
 const RECORDING_TIMER: usize = 78;
+/// One-shot, armed only while a completion notice waits behind an unconfirmed balloon.
+const HELD_BALLOON_TIMER: usize = 79;
 /// The timer that closes the menu in a test.
 const MENU_CLOSE_TIMER: usize = 77;
 /// `PBT_APMSUSPEND`, `PBT_APMRESUMESUSPEND` and `PBT_APMRESUMEAUTOMATIC`.
@@ -94,6 +96,8 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    // Foreground requests are answered even when a nested wait has APP borrowed.
+    static APP_IMAGE: RefCell<Option<Vec<u16>>> = const { RefCell::new(None) };
     /// Requests from second starts, with the counter reading at their arrival, waiting to be
     /// served by the loop (never answered "failed" because the resident was busy).
     static REQUESTS: RefCell<VecDeque<(Request, u64)>> = const { RefCell::new(VecDeque::new()) };
@@ -231,6 +235,13 @@ impl Resident {
             }
         };
         let table = load_table(&config, &mut log);
+        APP_IMAGE.with(|image| {
+            *image.borrow_mut() = config
+                .app
+                .file_name()
+                .filter(|name| name.eq_ignore_ascii_case("mdcap-app.exe"))
+                .and_then(|_| super::single::app_image_path(&config.app));
+        });
         let (rows, notes) = keys::plan(&table);
         for note in notes {
             log.line(&note);
@@ -838,6 +849,21 @@ impl App {
         });
     }
 
+    /// A notice from the completion process. It yields to a balloon already on screen, so a
+    /// recording's stop notice is never covered by "the copy could not be made".
+    fn completion_notice(&mut self, text: &str) {
+        self.log.line(&format!("recording: {text}"));
+        self.balloons.notify_behind(
+            Balloon {
+                text: text.into(),
+                warning: true,
+                open: None,
+            },
+            now_ms(),
+        );
+        self.present_balloon();
+    }
+
     fn queue_balloon(&mut self, notice: Balloon) {
         self.balloons.notify(notice);
         self.present_balloon();
@@ -848,7 +874,25 @@ impl App {
         if self.icon_added {
             let hwnd = self.hwnd;
             self.balloons
-                .present(|notice| Self::show_balloon(hwnd, notice));
+                .present(now_ms(), |notice| Self::show_balloon(hwnd, notice));
+        }
+        // Explorer may never confirm a balloon (Focus Assist): a held notice then takes its
+        // turn when the grace ends, with no other event needed.
+        // SAFETY: the timer belongs to our own window.
+        unsafe {
+            match self.balloons.held_wait(now_ms(), self.icon_added) {
+                Some(ms) => {
+                    SetTimer(
+                        Some(self.hwnd),
+                        HELD_BALLOON_TIMER,
+                        u32::try_from(ms).unwrap_or(u32::MAX),
+                        None,
+                    );
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), HELD_BALLOON_TIMER);
+                }
+            }
         }
     }
 
@@ -886,12 +930,17 @@ impl App {
     fn balloon_event(&mut self, event: u32) {
         if event == NIN_BALLOONSHOW {
             self.balloons.shown();
+            // SAFETY: the confirmation ends the wait on our own window's timer.
+            let _ = unsafe { KillTimer(Some(self.hwnd), HELD_BALLOON_TIMER) };
         } else if event == NIN_BALLOONUSERCLICK {
             if let Some(id) = self.balloons.click() {
                 self.open_recovered(id);
             }
+            // A notice held back for the clicked balloon can be shown now.
+            self.present_balloon();
         } else {
             self.balloons.dismiss();
+            self.present_balloon();
         }
     }
 
@@ -1043,6 +1092,13 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
+        Request::Foreground(_) => false, // Handled synchronously in WM_COPYDATA.
+        Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
+            if let Some(text) = crate::recording::completion_text(&request) {
+                app.completion_notice(text);
+            }
+        })
+        .is_some(),
     }
 }
 
@@ -1321,7 +1377,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             | WM_RECORDING
             | WM_CLOSE
             | WM_DPICHANGED
-    ) || (msg == WM_TIMER && wp.0 == RECORDING_TIMER)
+    ) || (msg == WM_TIMER && matches!(wp.0, RECORDING_TIMER | HELD_BALLOON_TIMER))
         || (msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed));
     if handled && !app_free() {
         // A message sent to us while the app is busy inside a system call: handle it shortly.
@@ -1385,6 +1441,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| a.recorder_events());
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == HELD_BALLOON_TIMER => {
+            // SAFETY: the timer is ours; presenting re-arms it while a notice is still held.
+            let _ = unsafe { KillTimer(Some(hwnd), HELD_BALLOON_TIMER) };
+            with_app(|a| a.present_balloon());
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == RECORDING_TIMER => {
             with_app(|a| {
                 if a.recording.refresh_tip(now_ms()) {
@@ -1438,6 +1500,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Accepted now, served from the queue when the resident is free: a request that
             // arrives during a nested wait is never refused for it.
             let ok = match request {
+                // Answered at once: the editor waits, suspended, until this returns, so the
+                // right to come to the front is handed on before its window exists.
+                Some(Request::Foreground(pid)) => APP_IMAGE.with(|image| {
+                    image
+                        .borrow()
+                        .as_deref()
+                        .is_some_and(|expected| super::single::allow_app_foreground(pid, expected))
+                }),
                 Some(r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.

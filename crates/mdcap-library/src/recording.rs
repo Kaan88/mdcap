@@ -42,8 +42,16 @@ use crate::{
 #[path = "record_discard.rs"]
 mod discard;
 pub(crate) use discard::{
-    DiscardReplay, Step as DiscardStep, recording_discard_id, resume_recording_discard_with,
+    DiscardReplay, Step as DiscardStep, recording_discard_id, recover_revoked_discard,
+    resume_recording_discard_with,
 };
+pub(crate) fn discard_pending(root: &Path, id: CaptureId) -> io::Result<bool> {
+    discard::intent_path(root, id).try_exists()
+}
+
+pub(crate) fn discard_export_revocation(root: &Path, id: CaptureId) -> PathBuf {
+    root.join("tmp").join(format!("{id}.recording-no-export"))
+}
 pub use discard::{
     discard_empty_recording, discard_recording, request_recording_discard, resume_recording_discard,
 };
@@ -171,9 +179,14 @@ impl StartedRecording {
         Arc::strong_count(&self.lease) == 1
     }
 
-    /// Whether a confirmed discard is already durable for this recording.
+    /// Whether a full discard intent has been saved.
     pub fn discard_requested(&self, root: &Path) -> io::Result<bool> {
         discard::intent_path(root, self.id).try_exists()
+    }
+
+    /// Whether the worker has saved a confirmed discard for startup recovery.
+    pub fn discard_revoked(&self, root: &Path) -> io::Result<bool> {
+        discard_export_revocation(root, self.id).try_exists()
     }
 
     /// Removes the marker and syncs its directory while holding the lease. The journal lock
@@ -684,6 +697,49 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
     }
     list.sort_by_key(|r| r.id);
     Ok(list)
+}
+
+/// Probes just the recorder leases. Completion checks this repeatedly during a copy, so
+/// there is no journal read or examination of capture contents here.
+pub(crate) fn any_recording_lease(root: &Path) -> io::Result<bool> {
+    let tmp = root.join("tmp");
+    if !tmp.try_exists()? {
+        return Ok(false);
+    }
+    let _journal = lock_journal_until(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
+    for entry in fs::read_dir(tmp)? {
+        let path = entry?.path();
+        if marker_id(&path).is_some() && lease_held(&path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An unretired marker requires recorder or startup recovery settlement.
+pub(crate) fn recording_marker_present(root: &Path, id: CaptureId) -> io::Result<bool> {
+    root.join("tmp")
+        .join(format!("{id}.{MARKER_EXTENSION}"))
+        .try_exists()
+}
+
+fn lease_held(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !crate::is_reparse_point(&meta) => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// Takes the exclusive lease of a dead recording for recovery, under the journal lock.

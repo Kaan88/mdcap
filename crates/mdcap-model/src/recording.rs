@@ -204,6 +204,12 @@ pub enum Reason {
         detail: String,
         code: Option<i32>,
     },
+    /// The confirmed discard is durable and startup recovery can finish it.
+    DiscardPending {
+        operation: String,
+        detail: String,
+        code: Option<i32>,
+    },
     /// Free space fell below the recorder's floor. The recording ended normally and was kept.
     DiskLow { free_bytes: u64 },
     /// The capture target changed or closed.

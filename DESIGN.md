@@ -652,6 +652,11 @@ Each finished screenshot is also written flat (annotations and redactions burned
 counter). Deleting or moving these files does nothing to the library. The copy can be turned off,
 or limited to captures that were explicitly saved.
 
+An interrupted export can find a moved or deleted copy by file ID on its original NTFS or
+ReFS volume. If the original volume is unavailable or the copy cannot be verified, the export
+stays pending quietly. A per-recording **Copy to Videos again** editor action is a follow-up.
+It will create a new export only when requested for that take.
+
 ### Leaving the tool
 
 | Way | What is produced |
