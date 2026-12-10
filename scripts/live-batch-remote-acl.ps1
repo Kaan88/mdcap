@@ -95,7 +95,7 @@ function Set-RemoteTrustedOwner([string]$Path, [switch]$Tree) {
     if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Refusing to modify ownership on a reparse point: $Path"
     }
-    $extra = if ($Tree) { '/T' }
+    $extra = @(if ($Tree) { '/T' })
     & (Join-Path $env:SystemRoot 'System32\icacls.exe') $Path /setowner '*S-1-5-32-544' @extra /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Failed to set protected ownership: $Path" }
     Assert-RemoteProtected $Path
