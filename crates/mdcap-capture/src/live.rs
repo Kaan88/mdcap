@@ -54,16 +54,35 @@ pub struct LiveSample {
     pub windows: Vec<desktop::Window>,
 }
 
-/// The sRGB view and scene-linear pixels of a display at a live sampling request.
+/// The sRGB view and scene-linear pixels of a sampled display.
 pub struct LiveFrame {
     /// Display bounds in physical desktop coordinates.
     pub bounds: Rect,
     /// Top-down BGRA for the overlay and sRGB output.
     pub bgra: Vec<u8>,
-    /// Top-down half-float linear RGBA.
+    /// Top-down half-float linear RGBA, or empty when the source supplied SDR bytes.
     pub rgba: Vec<u16>,
     /// Reference white on this display, in units of 80 nits.
     pub white: f64,
+}
+
+impl LiveFrame {
+    pub(crate) fn from_float(bounds: Rect, rgba: Vec<u16>, white: f64) -> Self {
+        let table = hdr::srgb_table(white);
+        let threshold = hdr::white_limit(white);
+        let bgra = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| (hdr::pack_float(p, &table, threshold) | 0xff00_0000).to_le_bytes())
+            .collect();
+        Self {
+            bounds,
+            bgra,
+            rgba,
+            white,
+        }
+    }
 }
 
 /// Converts an eight-bit mask sample to half-float opacity.
@@ -106,11 +125,29 @@ pub fn live_hdr(selection: Rect, frames: &[LiveFrame], pieces: &[Rect]) -> Optio
         .checked_mul(selection.h as usize)?
         .checked_mul(4)?;
     let mut words = vec![0; len];
+    let sdr: [u16; 256] = std::array::from_fn(|i| hdr::to_half(hdr::linear(i as u8) * reference));
     for (frame, r) in clipped {
         for y in r.y..r.bottom() {
             let from = offset(frame.bounds, r.x, y);
             let to = offset(selection, r.x, y);
             let n = r.w as usize * 4;
+            if frame.rgba.is_empty() {
+                let src = frame.bgra.get(from..from + n)?;
+                for (dst, pixel) in words[to..to + n]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
+                    dst.copy_from_slice(&[
+                        sdr[pixel[2] as usize],
+                        sdr[pixel[1] as usize],
+                        sdr[pixel[0] as usize],
+                        0x3c00,
+                    ]);
+                }
+                continue;
+            }
             let src = frame.rgba.get(from..from + n)?;
             if reference == frame.white {
                 words[to..to + n].copy_from_slice(src);
@@ -544,20 +581,7 @@ impl Output {
             DXGI_MODE_ROTATION_IDENTITY,
             &deadline,
         )?;
-        let table = hdr::srgb_table(self.white);
-        let threshold = hdr::white_limit(self.white);
-        let bgra = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| (hdr::pack_float(p, &table, threshold) | 0xff00_0000).to_le_bytes())
-            .collect();
-        Ok(LiveFrame {
-            bounds: self.bounds,
-            bgra,
-            rgba,
-            white: self.white,
-        })
+        Ok(LiveFrame::from_float(self.bounds, rgba, self.white))
     }
 }
 
@@ -661,5 +685,33 @@ mod tests {
         assert_eq!(result[0], hdr::to_half(4.0));
         assert_eq!(result[4..8], [0; 4]);
         assert_eq!(result[8], hdr::to_half(3.0));
+    }
+
+    #[test]
+    fn an_hdr_crop_lifts_sdr_display_pixels_from_bgra_when_linear_pixels_are_absent() {
+        use super::*;
+        let hdr = LiveFrame {
+            bounds: Rect::new(-1, 0, 1, 1),
+            white: 3.0,
+            bgra: Vec::new(),
+            rgba: vec![hdr::to_half(4.0), 0, 0, 0x3c00],
+        };
+        let sdr = LiveFrame {
+            bounds: Rect::new(0, 0, 1, 1),
+            white: 1.0,
+            bgra: vec![0, 128, 255, 0],
+            rgba: Vec::new(),
+        };
+        let bounds = Rect::new(-1, 0, 2, 1);
+        let result = live_hdr(bounds, &[hdr, sdr], &[bounds]).unwrap();
+        assert_eq!(
+            &result[4..8],
+            &[
+                hdr::to_half(3.0),
+                hdr::to_half(hdr::linear(128) * 3.0),
+                0,
+                0x3c00
+            ]
+        );
     }
 }

@@ -242,28 +242,33 @@ pub(super) fn picture(
         None => (rect, None),
     };
     let pieces = pieces.unwrap_or(std::slice::from_ref(&rect));
-    if displays.iter().any(|r| {
-        pieces.iter().any(|part| part.intersect(*r).is_some())
-            && !frames.frames.iter().any(|frame| frame.bounds == *r)
-    }) {
-        return Err("Live frame did not cover the selection".into());
-    }
     Ok(Some(Confirmation {
         rect,
         rounded,
-        picture: crop(rect, &frames.frames, pieces)?,
+        picture: crop(rect, &frames.frames, displays, pieces)?,
         label: kind,
     }))
 }
 
-fn crop(selection: Rect, frames: &[LiveFrame], pieces: &[Rect]) -> Result<ExactPicture, String> {
+pub(super) fn crop(
+    selection: Rect,
+    frames: &[LiveFrame],
+    displays: &[Rect],
+    pieces: &[Rect],
+) -> Result<ExactPicture, String> {
+    if displays.iter().any(|r| {
+        pieces.iter().any(|part| part.intersect(*r).is_some())
+            && !frames.iter().any(|frame| frame.bounds == *r)
+    }) {
+        return Err("GPU frame did not cover the selection".into());
+    }
     if selection.is_empty() {
-        return Err("Live selection is empty".into());
+        return Err("GPU selection is empty".into());
     }
     let len = (selection.w as usize)
         .checked_mul(selection.h as usize)
         .and_then(|n| n.checked_mul(4))
-        .ok_or("Live selection is too large")?;
+        .ok_or("GPU selection is too large")?;
     let mut rgba = vec![0; len];
     for (frame, rect) in frames.iter().flat_map(|frame| {
         pieces.iter().filter_map(move |part| {
@@ -281,7 +286,7 @@ fn crop(selection: Rect, frames: &[LiveFrame], pieces: &[Rect]) -> Result<ExactP
             for (src, dst) in frame
                 .bgra
                 .get(from..from + n)
-                .ok_or("Incomplete live frame")?
+                .ok_or("Incomplete GPU frame")?
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -292,7 +297,7 @@ fn crop(selection: Rect, frames: &[LiveFrame], pieces: &[Rect]) -> Result<ExactP
         }
     }
     let image =
-        Image::new(selection.w as u32, selection.h as u32, rgba).ok_or("Invalid live image")?;
+        Image::new(selection.w as u32, selection.h as u32, rgba).ok_or("Invalid GPU image")?;
     let hdr = mdcap_capture::live_hdr(selection, frames, pieces);
     Ok(ExactPicture { image, hdr })
 }
@@ -386,7 +391,14 @@ mod tests {
             white: 1.0,
         };
         let bounds = Rect::new(-1, -1, 3, 1);
-        let picture = crop(bounds, &[frame(-1, 3), frame(1, 9)], &[bounds]).unwrap();
+        let frames = [frame(-1, 3), frame(1, 9)];
+        let picture = crop(
+            bounds,
+            &frames,
+            &frames.each_ref().map(|f| f.bounds),
+            &[bounds],
+        )
+        .unwrap();
         assert_eq!(picture.image.rgba, [1, 2, 3, 255, 0, 0, 0, 0, 1, 2, 9, 255]);
         assert!(picture.hdr.is_none());
     }
@@ -403,7 +415,8 @@ mod tests {
             white: 1.0,
         };
         let pieces = [Rect::new(0, 0, 1, 1), Rect::new(2, 0, 1, 1)];
-        let result = crop(bounds, &[sampled], &pieces).unwrap();
+        let display = sampled.bounds;
+        let result = crop(bounds, &[sampled], &[display], &pieces).unwrap();
         assert_eq!(&result.image.rgba[4..8], &[0; 4]);
         assert!(result.hdr.is_none());
     }

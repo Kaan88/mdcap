@@ -44,6 +44,8 @@ pub(crate) fn hdr_selftest() -> i32 {
     }
 }
 
+const HELD_DEFAULT: &str = "default-path";
+
 fn check_hdr() -> ResultBox<()> {
     use mdcap_capture::{Witness, display_bounds};
     use mdcap_model::geom::Rect;
@@ -78,6 +80,8 @@ fn check_hdr() -> ResultBox<()> {
     }
     cases.extend([
         ("changed".into(), 450, true, None, None),
+        // The default standby path holds the GPU: no --low-memory.
+        ("held-default".into(), 300, false, Some(HELD_DEFAULT), None),
         ("disabled".into(), 450, false, Some("--no-gpu"), None),
         (
             "metadata".into(),
@@ -109,9 +113,11 @@ fn check_hdr() -> ResultBox<()> {
         ),
     ]);
     let faults_only = std::env::var_os("MDCAP_HDR_FAULTS_ONLY").is_some();
+    let only = std::env::var("MDCAP_HDR_CASE").ok();
     for (name, delay, animate, inject, timing_group) in
-        cases.into_iter().filter(|(_, _, _, inject, _)| {
-            !faults_only || matches!(inject, Some("panic-in-preview" | "repaint-failure"))
+        cases.into_iter().filter(|(name, _, _, inject, _)| {
+            (!faults_only || matches!(inject, Some("panic-in-preview" | "repaint-failure")))
+                && only.as_ref().is_none_or(|only| only == name)
         })
     {
         let dir = root.join(&name);
@@ -131,13 +137,9 @@ fn check_hdr() -> ResultBox<()> {
         )?;
         let mut command = Command::new(std::env::current_exe()?);
         command
-            .args([
-                "shot",
-                "--standby",
-                "--no-clipboard",
-                "--hdr-copy-test",
-                "--library",
-            ])
+            .args(["shot", "--standby"])
+            .args((inject != Some(HELD_DEFAULT)).then_some("--low-memory"))
+            .args(["--no-clipboard", "--hdr-copy-test", "--library"])
             .arg(&lib)
             .arg("--folder")
             .arg(&folder)
@@ -147,7 +149,7 @@ fn check_hdr() -> ResultBox<()> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(0x0800_0000);
-        if let Some(flag) = inject {
+        if let Some(flag) = inject.filter(|flag| *flag != HELD_DEFAULT) {
             if flag == "--no-gpu" {
                 command.arg(flag);
             } else {
@@ -166,6 +168,10 @@ fn check_hdr() -> ResultBox<()> {
         stdout.read_line(&mut line)?;
         if FromChild::decode(&line)? != FromChild::Ready {
             return Err("No Ready for HDR test".into());
+        }
+        if inject == Some(HELD_DEFAULT) {
+            // The standby GPU starts after Ready. A sleeping child has had time to finish it.
+            thread::sleep(Duration::from_millis(1500));
         }
         child.stdin.take().ok_or("Missing stdin")?.write_all(
             ToChild::Shot {
@@ -238,13 +244,30 @@ fn check_hdr() -> ResultBox<()> {
             .copied_to
             .as_ref()
             .ok_or("No exported HDR test picture")?;
-        let used_gpu = decision.starts_with("GPU frame used");
+        let used_gpu =
+            decision.starts_with("GPU frame used") || decision.starts_with("Held GPU frame used");
+        if inject == Some(HELD_DEFAULT) {
+            let held = decision
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("held="))
+                .unwrap_or("missing");
+            println!("{name}: held={held}");
+            // An HDR display must use the held frame. SDR keeps the GDI copy by design.
+            if held != "used" && held != "sdr" {
+                mismatches.push(format!(
+                    "Default-path HDR copy did not use the held frame: {decision}"
+                ));
+            }
+        }
         if let Some(group) = timing_group {
             samples[group][0] += usize::from(used_gpu);
             samples[group][1] += 1;
         }
         let original = original_directory(&lib, &capture.id.to_text())?;
-        let expected = if used_gpu {
+        let expected = if decision.starts_with("Held GPU frame used") {
+            fs::read(original.join("exact.png"))? == fs::read(exported)?
+                && original.join("original.png").is_file()
+        } else if used_gpu {
             let png_matches = fs::read(original.join("exact.png"))? == fs::read(exported)?;
             let delivery = measured(decision, "delivery_us=")?;
             let enhancement = measured(decision, "enhancement_start_us=")?;
@@ -988,7 +1011,13 @@ fn standby_windows_ab(root: &Path) -> ResultBox<()> {
     for precreate in [false, true] {
         let mut command = Command::new(std::env::current_exe()?);
         command
-            .args(["shot", "--standby", "--no-clipboard", "--library"])
+            .args([
+                "shot",
+                "--standby",
+                "--low-memory",
+                "--no-clipboard",
+                "--library",
+            ])
             .arg(root.join("library"))
             .arg("--folder")
             .arg(root.join("exports"))
