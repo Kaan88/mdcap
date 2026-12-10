@@ -15,11 +15,24 @@ fn instance_requires_one_valid_value() {
 }
 
 #[test]
-fn automatic_editor_waits_for_active_capture() {
-    let checks = std::cell::Cell::new(0);
-    let waits = std::cell::Cell::new(0);
-    wait_for_editor(|| { checks.set(checks.get() + 1); Ok(checks.get() > 3) }, || waits.set(waits.get() + 1)).unwrap();
-    assert_eq!(waits.get(), 3);
+fn only_an_explicit_busy_answer_defers_the_editor() {
+    for answer in [None, Some(0), Some(1), Some(99)] { assert!(!editor_is_busy(answer)); }
+    assert!(editor_is_busy(Some(2)));
+    for answer in [None, Some(0)] {
+        assert_eq!(wait_for_editor(|| answer, || panic!("legacy tray must not wait")).unwrap(), Some(false));
+    }
+    assert_eq!(wait_for_editor(|| Some(2), || Ok(false)).unwrap(), None);
+}
+#[test]
+fn newer_finished_recording_supersedes_only_an_older_editor() {
+    use mdcap_model::journal::{Capture, CaptureKind, Finished};
+    let old = CaptureId::new(1, 0);
+    let new = CaptureId::new(2, 0);
+    let mut capture = Capture::new(new, 2, CaptureKind::Recording);
+    assert!(!newer_finished_recording(&[capture.clone()], old));
+    capture.finished = Some(Finished::new(100, 200));
+    assert!(newer_finished_recording(&[capture.clone()], old));
+    assert!(!newer_finished_recording(&[capture], new));
 }
 
 #[test]

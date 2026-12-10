@@ -357,7 +357,7 @@ fn run(
                     if send(&conn, Request { session: Some(take.session), id, command: Command::SetDesired { selection: take.selection, desired: desired.clone() } }).is_err() {
                         let _ = events.send(Event::ToggleFailed("Recording pause/resume could not be delivered.".into()));
                         wake();
-                        break;
+                        break 'connected;
                     }
                     toggle_flight = Some((id, take, desired, Instant::now() + REQUEST_TIMEOUT));
                 }

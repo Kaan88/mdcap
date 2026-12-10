@@ -101,6 +101,15 @@ thread_local! {
     /// Requests from second starts, with the counter reading at their arrival, waiting to be
     /// served by the loop (never answered "failed" because the resident was busy).
     static REQUESTS: RefCell<VecDeque<(Request, u64)>> = const { RefCell::new(VecDeque::new()) };
+    static EDITOR_WAITERS: RefCell<Vec<mdcap_recorder_ipc::Signal>> = const { RefCell::new(Vec::new()) };
+}
+
+fn wake_editor_waiters() {
+    EDITOR_WAITERS.with(|waiters| for signal in waiters.borrow_mut().drain(..) { let _ = signal.set(); });
+}
+
+fn editor_ready(queued: bool, active: bool, capture: bool, connecting: bool) -> bool {
+    !(queued || active || capture || connecting)
 }
 
 /// What the resident is started with.
@@ -535,6 +544,7 @@ impl App {
     /// Give the machine an event and carry out what it says, including the events that carrying
     /// it out produces (a start that fails, a write that fails). Log lines are only queued here.
     fn feed(&mut self, event: Event) {
+        let was_busy = self.standby.capture_pending();
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
             let standby_ready = matches!(event, Event::Ready(id) if self.standby.current() == Some(id) && self.standby.word() == "starting");
@@ -587,6 +597,7 @@ impl App {
                 self.start_recovery();
             }
         }
+        if was_busy && !self.standby.capture_pending() { wake_editor_waiters(); }
     }
 
     fn start_role(&mut self, role: Role) {
@@ -821,6 +832,7 @@ impl App {
                 }
             }
             let active = self.recording.active();
+            if !active && !self.watcher.as_ref().is_some_and(|watcher| watcher.connecting()) { wake_editor_waiters(); }
             let timer_needed = self.recording.timer_needed();
             if timer_needed != timer_was_needed {
                 // SAFETY: this timer belongs to our hidden window.
@@ -1096,7 +1108,7 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
-        Request::Foreground(_) | Request::EditorReady => false, // Handled synchronously in WM_COPYDATA.
+        Request::Foreground(_) | Request::EditorReady(_) => false, // Handled synchronously in WM_COPYDATA.
         Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
             if let Some(text) = crate::recording::completion_text(&request) {
                 app.completion_notice(text);
@@ -1216,12 +1228,9 @@ impl Resident {
         }
         if command == Command::ToggleRecording {
             with_app(|a| {
-                if let Some((session, selection, desired)) = displayed_toggle
-                    && a.recording.matches_pause_action(&(session, selection, desired.clone()))
-                    && let Some(watcher) = &a.watcher
-                {
-                    watcher.set_running(super::recording::Stop { session, selection }, desired);
-                }
+                a.recording.dispatch_displayed_toggle(displayed_toggle, |session, selection, desired| {
+                    if let Some(watcher) = &a.watcher { watcher.set_running(super::recording::Stop { session, selection }, desired); }
+                });
             });
             return;
         }
@@ -1472,6 +1481,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 on_request(hwnd, r, at);
             }
+            if with_app(|a| !a.recording.active() && !a.standby.capture_pending() && !a.watcher.as_ref().is_some_and(|w| w.connecting())).unwrap_or(false) { wake_editor_waiters(); }
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -1508,25 +1518,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ok = match request {
                 // Answered at once: the editor waits, suspended, until this returns, so the
                 // right to come to the front is handed on before its window exists.
-                Some(Request::Foreground(pid)) => APP_IMAGE.with(|image| {
+                Some(Request::Foreground(pid)) => usize::from(APP_IMAGE.with(|image| {
                     image
                         .borrow()
                         .as_deref()
                         .is_some_and(|expected| super::single::allow_app_foreground(pid, expected))
-                }),
-                Some(Request::EditorReady) => {
+                })),
+                Some(Request::EditorReady(pid)) => {
                     let queued = REQUESTS.with(|q| !q.borrow().is_empty());
-                    !queued && with_app(|a| {
-                        !a.recording.active() && !a.standby.capture_pending()
-                            && !a.watcher.as_ref().is_some_and(|watcher| watcher.connecting())
-                    }).unwrap_or(false)
+                    let ready = with_app(|a| {
+                        editor_ready(queued, a.recording.active(), a.standby.capture_pending(), a.watcher.as_ref().is_some_and(|watcher| watcher.connecting()))
+                    }).unwrap_or(true);
+                    if ready { 1 } else if let Ok(signal) = mdcap_recorder_ipc::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}")) {
+                        EDITOR_WAITERS.with(|waiters| waiters.borrow_mut().push(signal));
+                        2
+                    } else { 0 }
                 },
                 Some(r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.
-                    unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok()
+                    usize::from(unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok())
                 }
-                None => false,
+                None => 0,
             };
             LRESULT(ok as isize)
         }
@@ -1607,6 +1620,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod recording_tip_tests {
     use super::*;
+    #[test]
+    fn editor_ready_refuses_each_kind_of_pending_capture() {
+        assert!(editor_ready(false, false, false, false));
+        assert!(!editor_ready(true, false, false, false));
+        assert!(!editor_ready(false, true, false, false));
+        assert!(!editor_ready(false, false, true, false));
+        assert!(!editor_ready(false, false, false, true));
+    }
     #[test]
     fn timer_update_contains_only_tooltip_flags() {
         let data = recording_tip_data(HWND::default(), "00:00:01");

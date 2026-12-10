@@ -71,6 +71,17 @@ pub fn find(title: &str, ms: u64) -> Option<HWND> {
 
 /// Send `request` to the resident window `hwnd`; whether it answered that it did it.
 pub fn send(hwnd: HWND, request: &Request) -> bool {
+    send_result(hwnd, request) == Some(1)
+}
+/// Process owning a resident window.
+pub fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+    pid
+}
+
+/// Raw answer, for requests that distinguish a busy resident from an old or absent one.
+pub fn send_result(hwnd: HWND, request: &Request) -> Option<usize> {
     let text = request.encode();
     let data = COPYDATASTRUCT {
         dwData: MAGIC,
@@ -95,7 +106,7 @@ pub fn send(hwnd: HWND, request: &Request) -> bool {
             5_000,
             Some(&mut result),
         );
-        sent.0 != 0 && result == 1
+        (sent.0 != 0).then_some(result)
     }
 }
 

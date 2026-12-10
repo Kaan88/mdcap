@@ -48,6 +48,12 @@ fn kept_duration(end_100ns: u64) -> String {
 }
 
 impl RecordingView {
+    /// Dispatch only the take and direction represented by the menu that was shown.
+    pub fn dispatch_displayed_toggle(&self, displayed: Option<(SessionToken, Selection, DesiredState)>, send: impl FnOnce(SessionToken, Selection, DesiredState)) {
+        if let Some((session, selection, desired)) = displayed
+            && self.matches_pause_action(&(session, selection, desired.clone()))
+        { send(session, selection, desired); }
+    }
     pub fn matches_pause_action(&self, displayed: &(SessionToken, Selection, DesiredState)) -> bool {
         self.pause_action().as_ref() == Some(displayed)
     }
@@ -547,14 +553,21 @@ mod tests {
         view.update(current.clone(), 0);
         let shown = view.pause_action().unwrap();
         assert!(view.matches_pause_action(&shown));
+        let sent = std::cell::Cell::new(false);
+        view.dispatch_displayed_toggle(Some(shown.clone()), |_, _, _| sent.set(true));
+        assert!(sent.replace(false));
         current.phase = Phase::Paused;
         current.sequence += 1;
         view.update(current.clone(), 1);
         assert!(!view.matches_pause_action(&shown));
+        view.dispatch_displayed_toggle(Some(shown.clone()), |_, _, _| sent.set(true));
+        assert!(!sent.get());
         current.phase = Phase::Running;
         current.session = SessionToken(2);
         view.update(current, 2);
         assert!(!view.matches_pause_action(&shown));
+        view.dispatch_displayed_toggle(Some(shown), |_, _, _| sent.set(true));
+        assert!(!sent.get());
     }
     #[test]
     fn record_key_blocks_start_for_armed_and_connecting() {

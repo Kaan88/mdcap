@@ -868,7 +868,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         let value = args.next().and_then(Result::ok);
         match (arg.as_deref(), value) {
             (Ok("--library"), Some(value)) => library = Some(PathBuf::from(value)),
-            (Ok("--instance"), Some(value)) => instance = Some(value),
+            (Ok("--instance"), Some(value)) if instance.is_none() && mdcap::args::valid_instance(&value) => instance = Some(value),
             (Ok("--stop-on-picker-loss"), Some(value)) if value == "1" => {
                 stop_on_picker_loss = true
             }

@@ -466,7 +466,10 @@ keeping a reference in view.
 4. `Win+Shift+R` again, or **Stop**: the file is closed and the trim window opens (a setting can
    make stopping silent: saved, path copied, a notice shown). **Pause** stops frames and sound;
    the file has no gap. The elapsed time stops at the completed pause checkpoint.
-   the recording bar and display pill label the control Pause or Resume according to the
+   R20 completion defers automatic editor opening while another capture is active; a newer
+   completed take supersedes an older deferred editor, and the folder copy proceeds independently.
+   The deferred editor is skipped after 30 minutes; its clip remains in the library.
+   The recording bar and display pill label the control Pause or Resume according to the
    presented recording state. During discard confirmation or transitions it is unavailable.
    A resume requests Running even after an automatic pause; the recorder decides whether the
    target is available. A double-click cannot immediately reverse the request.
