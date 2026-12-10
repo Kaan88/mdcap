@@ -483,10 +483,10 @@ fn run_loop() -> i32 {
         with_app(|a| {
             a.poll_children();
             a.poll_recovery();
+            a.open_pending_editor();
             if a.standby.deadline().is_some_and(|d| now_ms() >= d) {
                 a.feed(Event::Tick);
             }
-            a.open_pending_editor();
             a.log.flush();
         });
     }
@@ -631,24 +631,16 @@ impl App {
         }
     }
 
-    fn editor_admitted(&self, queued: bool) -> bool {
-        !QUITTING.get()
-            && editor_ready(
-                queued,
-                self.recording.active(),
-                self.standby.capture_pending(),
-                self.watcher
-                    .as_ref()
-                    .is_some_and(|watcher| watcher.connecting()),
-            )
-    }
-
     fn open_pending_editor(&mut self) {
         if self.pending_editor.is_none() || QUITTING.get() {
             return;
         }
         let queued = REQUESTS.with_borrow(|requests| !requests.is_empty());
-        if self.editor_admitted(queued)
+        let connecting = self
+            .watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.connecting());
+        if !(queued || self.recording.active() || self.standby.capture_pending() || connecting)
             && let Some(role) = self.pending_editor.take()
         {
             self.launch_role(role);
@@ -1658,6 +1650,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     std::str::from_utf8(bytes).ok().and_then(Request::decode)
                 }
             };
+            // The foreground check uses the same admission decision as completion.
+            // PID zero is internal and asks for a result without registering a waiter.
+            let request = match request {
+                Some(Request::EditorAdmission) if QUITTING.get() => return LRESULT(0),
+                Some(Request::EditorAdmission) => Some(Request::EditorReady(0)),
+                request => request,
+            };
             // Accepted now, served from the queue when the resident is free: a request that
             // arrives during a nested wait is never refused for it.
             let ok = match request {
@@ -1669,14 +1668,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         .as_deref()
                         .is_some_and(|expected| super::single::allow_app_foreground(pid, expected))
                 })),
-                Some(Request::EditorAdmission) => {
-                    let queued = REQUESTS.with_borrow(|q| !q.is_empty());
-                    usize::from(with_app(|a| a.editor_admitted(queued)).unwrap_or(false))
-                }
                 Some(Request::EditorReady(pid)) => {
                     let queued = REQUESTS.with(|q| !q.borrow().is_empty());
-                    let ready = with_app(|a| a.editor_admitted(queued));
+                    let ready = with_app(|a| {
+                        editor_ready(queued, a.recording.active(), a.standby.capture_pending(), a.watcher.as_ref().is_some_and(|watcher| watcher.connecting()))
+                    });
                     editor_reply(ready, || {
+                        if pid == 0 {
+                            return false;
+                        }
                         if let Ok(signal) = mdcap_recorder_ipc::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}")) {
                             EDITOR_WAITERS.with(|waiters| waiters.borrow_mut().push(signal));
                             true
