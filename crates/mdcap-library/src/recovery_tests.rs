@@ -292,6 +292,22 @@ fn finished_clip_retires_the_part_and_marker_without_another_finished_record() {
 }
 
 #[test]
+fn r3b_finished_cleanup_does_not_need_write_access_to_the_clip() {
+    let root = Root::new();
+    let take = Take::interrupted_finish(&root, finish::Step::Journaled, &PLENTY);
+    let report = recover_with(&root.0, &PLENTY, Instant::now() + TIMEOUT, |step| {
+        if step == Step::SyncingMedia {
+            return Err(io::Error::from_raw_os_error(32)); // Windows sharing violation.
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(report.retry.is_empty());
+    take.assert_clean();
+    assert_eq!(root.finished().len(), 1);
+}
+
+#[test]
 fn journaled_recovery_preserves_a_good_part_beside_a_bad_clip() {
     let good = four_fragments();
     let prefix = &good[..box_starts(&good, b"moof")[1]];
@@ -360,15 +376,15 @@ fn published_clip_with_part_gets_verified_and_journaled() {
     let clip = fs::read(&take.clip).unwrap();
     assert!(take.part.exists() && root.finished().is_empty());
 
+    let compared = std::cell::Cell::new(false);
     let report = recover_with(&root.0, &PLENTY, Instant::now() + TIMEOUT, |step| {
-        assert_ne!(
-            step,
-            Step::ComparingPayload,
-            "a verified copy only needs a table check"
-        );
+        if step == Step::ComparingPayload {
+            compared.set(true);
+        }
         Ok(())
     })
     .unwrap();
+    assert!(compared.get());
     take.assert_offered(&root, report, Published::Progressive);
     assert_eq!(fs::read(&take.clip).unwrap(), clip);
     assert_eq!(
@@ -444,7 +460,7 @@ fn startup_keeps_the_offer_across_an_interruption_after_journaling() {
 }
 
 #[test]
-fn an_over_budget_published_pair_has_a_startup_verification_window() {
+fn r3b_startup_compares_a_pair_that_fits_the_full_budget_but_not_the_time_left() {
     let mut data = four_fragments();
     let moof = *box_starts(&data, b"moof").last().unwrap();
     let mdat = *box_starts(&data, b"mdat").last().unwrap();
@@ -468,8 +484,82 @@ fn an_over_budget_published_pair_has_a_startup_verification_window() {
     assert!(
         matches!(bounded.retry.as_slice(), [(id, detail)] if *id == take.id && detail.contains("insufficient time"))
     );
-    let startup = recover_startup_recordings(&root.0, &PLENTY, budget).unwrap();
+    let startup = recover_with_options(
+        &root.0,
+        &PLENTY,
+        Instant::now() + budget,
+        Some(Duration::from_secs(2)),
+        |_| Ok(()),
+    )
+    .unwrap();
     take.assert_offered(&root, startup, Published::Progressive);
+}
+
+#[test]
+fn r3b_startup_comparison_can_outlast_the_budget_without_the_journal_lock() {
+    let root = Root::new();
+    let take = Take::interrupted_finish(&root, finish::Step::Published, &PLENTY);
+    verified_rewrite::remove(&take.directory).unwrap();
+    let budget = Duration::from_millis(900);
+    let deadline = Instant::now() + budget;
+    let report = recover_with_options(&root.0, &PLENTY, deadline, Some(budget), |step| {
+        if step == Step::ComparingPayload {
+            drop(lock_journal_until(
+                &root.0,
+                Instant::now() + Duration::from_millis(100),
+            )?);
+            thread::sleep(
+                (deadline + Duration::from_millis(20)).saturating_duration_since(Instant::now()),
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+    take.assert_offered(&root, report, Published::Progressive);
+}
+
+#[test]
+fn r3b_retires_offer_intents_for_deleted_and_orphaned_captures() {
+    let root = Root::new();
+    let deleted = Take::abandoned(&root, Some(FIXTURE));
+    let pending = Take::abandoned(&root, Some(FIXTURE));
+    let orphan = CaptureId::new(1, 0);
+    journal_deletion(&root, deleted.id);
+    for id in [deleted.id, pending.id, orphan] {
+        fs::write(offer_path(&root.0, id), []).unwrap();
+    }
+
+    assert!(pending_recovery_offers(&root.0).unwrap().is_empty());
+    assert!(!offer_path(&root.0, deleted.id).exists());
+    assert!(!offer_path(&root.0, orphan).exists());
+    assert!(offer_path(&root.0, pending.id).exists());
+    assert!(deleted.marker.exists() && deleted.part.exists());
+}
+
+#[test]
+fn r3b_prepares_the_offer_even_if_the_publication_lock_is_busy() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(FIXTURE));
+    let budget = Duration::from_secs(2);
+    let held = std::cell::RefCell::new(None);
+    let report = recover_with_options(
+        &root.0,
+        &PLENTY,
+        Instant::now() + budget,
+        Some(budget),
+        |step| {
+            if step == Step::SyncingMedia {
+                held.replace(Some(crate::recording::lock_journal(&root.0)?));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(report.timed_out);
+    drop(held);
+    assert!(offer_path(&root.0, take.id).exists());
+    assert!(pending_recovery_offers(&root.0).unwrap().is_empty());
+    assert!(take.part.exists() && !take.clip.exists());
 }
 
 #[test]
@@ -509,11 +599,7 @@ fn a_matching_receipt_still_requires_matching_sample_tables() {
         &File::open(&take.clip).unwrap()
     ));
 
-    let report = recover_with(&root.0, &PLENTY, Instant::now() + TIMEOUT, |step| {
-        assert_ne!(step, Step::ComparingPayload);
-        Ok(())
-    })
-    .unwrap();
+    let report = root.pass(&PLENTY);
     assert!(report.recovered.is_empty() && root.finished().is_empty());
     assert_eq!(report.unrecoverable, [(take.id, "sample table".into())]);
     assert!(take.marker.exists() && take.part.exists());
@@ -546,6 +632,37 @@ fn a_matching_receipt_cannot_hide_wrong_sample_offsets() {
     assert_eq!(report.unrecoverable, [(take.id, "sample offset".into())]);
     assert!(take.part.exists() && take.marker.exists());
     assert!(root.finished().is_empty());
+}
+
+#[test]
+fn r3b_matching_receipt_cannot_hide_changed_sample_bytes() {
+    for checkpoint in [finish::Step::Published, finish::Step::Journaled] {
+        let root = Root::new();
+        let take = Take::interrupted_finish(&root, checkpoint, &PLENTY);
+        let modified = fs::metadata(&take.clip).unwrap().modified().unwrap();
+        let mut clip = fs::read(&take.clip).unwrap();
+        let movie = read_index(&mut io::Cursor::new(&clip)).unwrap();
+        clip[movie.tracks[0].samples[0].offset as usize] ^= 1;
+        fs::write(&take.clip, &clip).unwrap();
+        File::options()
+            .write(true)
+            .open(&take.clip)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert!(verified_rewrite::matches(
+            &take.directory,
+            &File::open(&take.part).unwrap(),
+            &File::open(&take.clip).unwrap()
+        ));
+        let before = root.finished();
+
+        let report = root.pass(&PLENTY);
+        assert_eq!(fs::read(&take.part).unwrap(), FIXTURE);
+        assert!(take.marker.exists());
+        assert_eq!(report.unrecoverable, [(take.id, "sample bytes".into())]);
+        assert_eq!(root.finished(), before);
+    }
 }
 
 #[test]

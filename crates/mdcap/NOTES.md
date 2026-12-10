@@ -11,7 +11,7 @@ real `mdcap-app.exe`.
 | Command line | Started | When |
 |---|---|---|
 | `mdcap-app.exe shot --standby` | in the resident's kill-on-close job, no window, stdin and stdout piped | at start, and after each `done` or failure |
-| `mdcap-app.exe recover-recordings` | in the resident's kill-on-close job, below-normal priority, stdin and stdout piped | after the first standby-ready event |
+| `mdcap-app.exe recover-recordings --ack-offer` | in the resident's kill-on-close job, below-normal priority, stdin and stdout piped | after the first standby-ready event |
 | `mdcap-app.exe ui --open <capture id>` | **outside** the job, no inherited handles | the shot child said `done <id> opened-in-editor`, or the user opens a recovered clip |
 | `mdcap-app.exe pin --add <capture id>` | **outside** the job, no inherited handles | the shot child said `done <id> pinned` |
 

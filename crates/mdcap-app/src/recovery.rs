@@ -6,6 +6,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::mpsc,
     time::Duration,
 };
 
@@ -16,15 +17,21 @@ use mdcap_library::{
 use mdcap_model::ids::CaptureId;
 use mdcap_proto::{
     exit,
-    recovery::{ACKNOWLEDGED, Event},
+    recovery::{ACKNOWLEDGED, Event, OFFER_ACK_ARG},
 };
 
 const BUDGET: Duration = Duration::from_secs(300);
+const ACK_WAIT: Duration = Duration::from_secs(30);
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
     let mut library = None;
     let mut instance = None;
+    let mut offer_ack = false;
     while let Some(flag) = args.next() {
+        if flag == OFFER_ACK_ARG && !offer_ack {
+            offer_ack = true;
+            continue;
+        }
         match (flag.to_str(), args.next()) {
             (Some("--library"), Some(value)) if library.is_none() => {
                 library = Some(PathBuf::from(value))
@@ -43,14 +50,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
     let mut out = io::stdout().lock();
     let result = library
         .map_or_else(mdcap_library::default_root, Ok)
-        .and_then(|root| {
-            recover(
-                &root,
-                instance.as_deref(),
-                &mut out,
-                &mut io::stdin().lock(),
-            )
-        });
+        .and_then(|root| recover(&root, instance.as_deref(), &mut out, offer_ack));
     match result {
         Ok(()) => exit::OK,
         Err(error) => {
@@ -64,7 +64,7 @@ fn recover(
     root: &Path,
     instance: Option<&str>,
     out: &mut impl Write,
-    input: &mut impl Read,
+    offer_ack: bool,
 ) -> io::Result<()> {
     let (mutex, pipe) = mdcap_capture::recorder_names(instance)?;
     if mdcap_capture::recorder_exists(&mutex)? {
@@ -101,7 +101,8 @@ fn recover(
     let report = recover_startup_recordings(root, &SystemFreeSpace, BUDGET)?;
     let mut offered = Vec::new();
     let mut labels = BTreeSet::new();
-    for (id, captured_at) in pending_recovery_offers(root)? {
+    let pending = pending_recovery_offers(root)?;
+    for (id, captured_at) in pending.into_iter().filter(|_| offer_ack) {
         let mut label = mdcap_library::local_fields(captured_at).map_or_else(
             |_| id.to_text(),
             |local| {
@@ -132,27 +133,68 @@ fn recover(
             Event::Diagnostic("startup recovery reached its deadline".into()),
         )?;
     }
+    if !offer_ack {
+        // A legacy resident has no acknowledgement path. Leave the offers for a capable tray.
+        return Ok(());
+    }
     let warnings = emit_new_issues(root, report.unrecoverable, out)?;
     if offered.is_empty() && warnings.is_empty() {
         return Ok(());
     }
     emit(out, Event::OfferReady)?;
-    let mut ack = [0; ACKNOWLEDGED.len()];
-    match input.read_exact(&mut ack) {
-        Ok(()) if ack == ACKNOWLEDGED.as_bytes() => {
-            acknowledge_recovery_offers(root, &offered)?;
-            if !warnings.is_empty() {
-                update_seen_issues(root, &warnings)?;
-            }
-            Ok(())
+    if wait_for_acknowledgement(ACK_WAIT, read_acknowledgement)? {
+        acknowledge_recovery_offers(root, &offered)?;
+        if !warnings.is_empty() {
+            update_seen_issues(root, &warnings)?;
         }
+    }
+    Ok(())
+}
+
+fn read_acknowledgement() -> io::Result<bool> {
+    let mut ack = [0; ACKNOWLEDGED.len()];
+    match io::stdin().lock().read_exact(&mut ack) {
+        Ok(()) if ack == ACKNOWLEDGED.as_bytes() => Ok(true),
         Ok(()) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid recovery acknowledgement",
         )),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn wait_for_acknowledgement(
+    timeout: Duration,
+    read: impl FnOnce() -> io::Result<bool> + Send + 'static,
+) -> io::Result<bool> {
+    let (send, receive) = mpsc::channel();
+    // This is a one-shot child. On timeout the role returns and process exit closes stdin.
+    std::thread::Builder::new()
+        .name("recovery-ack".into())
+        .spawn(move || {
+            let _ = send.send(read());
+        })?;
+    match receive.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("recovery acknowledgement reader exited"))
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn acknowledgement_wait_ends_even_when_the_input_stays_open() {
+    let (release, blocked) = mpsc::channel();
+    let acknowledged = wait_for_acknowledgement(Duration::from_millis(20), move || {
+        let _ = blocked.recv();
+        Ok(true)
+    })
+    .unwrap();
+    assert!(!acknowledged);
+    release.send(()).unwrap();
 }
 
 fn emit(out: &mut impl Write, event: Event) -> io::Result<()> {

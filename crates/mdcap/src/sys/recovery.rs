@@ -11,7 +11,7 @@ pub use crate::recovery::Offer;
 use mdcap_model::ids::CaptureId;
 use mdcap_proto::{
     args::RECOVER_RECORDINGS,
-    recovery::{ACKNOWLEDGED, Event},
+    recovery::{ACKNOWLEDGED, Event, OFFER_ACK_ARG},
 };
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -43,9 +43,10 @@ impl Update {
 impl StartupRecovery {
     pub fn new(instance: Option<String>, library: Option<PathBuf>) -> Self {
         let args = match (instance, library.as_ref()) {
-            (None, None) => Some(vec![RECOVER_RECORDINGS.into()]),
+            (None, None) => Some(vec![RECOVER_RECORDINGS.into(), OFFER_ACK_ARG.into()]),
             (Some(instance), Some(library)) => Some(vec![
                 RECOVER_RECORDINGS.into(),
+                OFFER_ACK_ARG.into(),
                 "--instance".into(),
                 instance,
                 "--library".into(),
@@ -95,11 +96,13 @@ impl StartupRecovery {
     }
 
     pub fn acknowledge(&mut self) -> Result<(), String> {
-        self.worker
+        let (child, _) = self
+            .worker
             .as_mut()
-            .ok_or_else(|| "recovery worker already exited".to_owned())?
-            .0
-            .write(ACKNOWLEDGED)
+            .ok_or_else(|| "recovery worker already exited".to_owned())?;
+        let result = child.write(ACKNOWLEDGED);
+        child.close_input();
+        result
     }
 
     pub fn poll(&mut self) -> Update {

@@ -4,6 +4,7 @@ use mdcap_model::ids::CaptureId;
 
 use super::{ProtoError, VERSION, escape, field_at, open, unescape_field, word};
 
+pub const OFFER_ACK_ARG: &str = "--ack-offer";
 pub const ACKNOWLEDGED: &str = "v1\tacknowledged\n";
 
 #[derive(Debug, PartialEq, Eq)]

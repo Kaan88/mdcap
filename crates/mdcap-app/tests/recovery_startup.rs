@@ -20,7 +20,7 @@ use mdcap_library::{CLIP_FILE, RecordingStart, StartedRecording, start_recording
 use mdcap_model::{geom::Rect, ids::CaptureId, names::Fields};
 use mdcap_proto::{
     args::RECOVER_RECORDINGS,
-    recovery::{ACKNOWLEDGED, Event},
+    recovery::{ACKNOWLEDGED, Event, OFFER_ACK_ARG},
 };
 
 const FIXTURE: &[u8] =
@@ -55,6 +55,7 @@ impl Library {
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 RECOVER_RECORDINGS,
+                OFFER_ACK_ARG,
                 "--instance",
                 &self.instance,
                 "--library",
@@ -122,6 +123,54 @@ impl Drop for Recorder {
 
 fn take(root: &Path, bytes: &[u8]) -> StartedRecording {
     take_at(root, bytes, 10)
+}
+
+#[test]
+fn a_legacy_resident_can_keep_stdin_open_without_waiting_or_consuming_offers() {
+    let root = Library::new();
+    let take = take(&root.path, FIXTURE);
+    let id = take.id;
+    take.release();
+    for _ in 0..2 {
+        let mut child = Recorder(
+            Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    RECOVER_RECORDINGS,
+                    "--instance",
+                    &root.instance,
+                    "--library",
+                ])
+                .arg(&root.path)
+                .stdout(Stdio::piped())
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "helper waited on a legacy resident's input"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            BufReader::new(child.0.stdout.take().unwrap())
+                .lines()
+                .all(|line| {
+                    matches!(Event::decode(&line.unwrap()).unwrap(), Event::Diagnostic(_))
+                })
+        );
+        assert_eq!(
+            mdcap_library::pending_recovery_offers(&root.path).unwrap()[0].0,
+            id
+        );
+    }
 }
 
 fn take_at(root: &Path, bytes: &[u8], time_ms: u64) -> StartedRecording {

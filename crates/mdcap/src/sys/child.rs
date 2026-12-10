@@ -1,8 +1,7 @@
 //! Starting the capture child and talking to it without a thread.
 //!
-//! The child is `mdcap-app.exe shot --standby`, started with no window, suspended, put into the
-//! resident's job object (which kills every child when the resident's handle to it closes, so
-//! no child outlives the resident), then resumed.
+//! The child is `mdcap-app.exe shot --standby`, created suspended with no window inside the
+//! resident's kill-on-close job, then resumed.
 //!
 //! Its standard input is an anonymous pipe: the resident writes one short line to it, which fits
 //! the pipe's buffer, so the write never waits. Its standard output is a named pipe whose
@@ -31,9 +30,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows::Win32::System::Pipes::{
     CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -43,9 +42,9 @@ use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -116,10 +115,10 @@ impl ProcessAttributes {
         // SAFETY: the first call obtains the required allocation size, and the second
         // initializes it in storage that stays live until DeleteProcThreadAttributeList.
         unsafe {
-            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut bytes);
+            let _ = InitializeProcThreadAttributeList(None, 2, None, &mut bytes);
             let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
             let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
-            InitializeProcThreadAttributeList(Some(list), 1, None, &mut bytes)?;
+            InitializeProcThreadAttributeList(Some(list), 2, None, &mut bytes)?;
             Ok(Self {
                 list,
                 _storage: storage,
@@ -162,7 +161,17 @@ impl Child {
     ) -> Result<Child, String> {
         // SAFETY: every handle made here is owned by an `Owned` or passed to the child and then
         // closed; the strings outlive the calls that read them.
-        unsafe { Self::start_inner(app, job, args, flags) }.map_err(|e| e.message().to_string())
+        unsafe {
+            Self::start_inner(
+                app,
+                job,
+                args,
+                flags,
+                #[cfg(test)]
+                |_| Ok(()),
+            )
+        }
+        .map_err(|e| e.message().to_string())
     }
 
     unsafe fn start_inner(
@@ -170,6 +179,7 @@ impl Child {
         job: &Job,
         args: &[&str],
         flags: PROCESS_CREATION_FLAGS,
+        #[cfg(test)] after_create: impl FnOnce(HANDLE) -> windows::core::Result<()>,
     ) -> windows::core::Result<Child> {
         let inherit = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -234,6 +244,7 @@ impl Child {
         });
 
         let inherited = [child_in.raw(), child_out.raw(), child_err.raw()];
+        let jobs = [job.0.raw()];
         let attributes = ProcessAttributes::new()?;
         // Explicitly allow only this child's pipes, even while another child is starting.
         unsafe {
@@ -245,7 +256,16 @@ impl Child {
                 size_of_val(&inherited),
                 None,
                 None,
-            )?
+            )?;
+            UpdateProcThreadAttribute(
+                attributes.list,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                Some(jobs.as_ptr().cast()),
+                size_of_val(&jobs),
+                None,
+                None,
+            )?;
         };
         let startup = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
@@ -287,7 +307,8 @@ impl Child {
         let thread = Owned(info.hThread);
         // From here on, any failure ends the (still suspended) child before the error returns.
         let started = (|| {
-            unsafe { AssignProcessToJobObject(job.0.raw(), process.raw())? };
+            #[cfg(test)]
+            after_create(process.raw())?;
             if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
                 return Err(windows::core::Error::from_thread());
             }
@@ -462,9 +483,13 @@ impl Child {
     /// Close the child's input (so a child blocked reading it sees the end) and wait up to
     /// `ms` milliseconds for it to exit; whether it did.
     pub fn close_and_wait(&mut self, ms: u32) -> bool {
-        self.stdin = None;
+        self.close_input();
         // SAFETY: waits on a process handle we own.
         unsafe { WaitForSingleObject(self.process.raw(), ms) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) fn close_input(&mut self) {
+        self.stdin = None;
     }
 }
 
@@ -574,6 +599,44 @@ impl Drop for Child {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_child_is_in_the_job_at_creation() {
+        use windows::{
+            Win32::{Foundation::E_FAIL, System::JobObjects::IsProcessInJob},
+            core::BOOL,
+        };
+        let app = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/cmd.exe");
+        let job = Job::new().unwrap();
+        // SAFETY: the callback uses the newly created process while its handle is owned.
+        let child = unsafe {
+            Child::start_inner(
+                &app,
+                &job,
+                &["/D", "/Q"],
+                BELOW_NORMAL_PRIORITY_CLASS,
+                |process| {
+                    let mut assigned = BOOL::default();
+                    IsProcessInJob(process, Some(job.0.raw()), &mut assigned)?;
+                    if !assigned.as_bool() {
+                        return Err(windows::core::Error::new(
+                            E_FAIL,
+                            "child was created outside the job",
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+        }
+        .unwrap();
+        drop(job);
+        // SAFETY: the test still owns the process handle.
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.process(), 2_000) },
+            WAIT_OBJECT_0
+        );
+    }
 
     #[test]
     fn recovery_child_does_not_inherit_another_launchs_pipes() {
