@@ -1853,26 +1853,6 @@ pub enum ConfirmedPicture {
     Key,
 }
 
-/// Compatibility entry point for callers committing a confirmed live picture.
-pub fn commit_live_picture(
-    root: &Path,
-    stored: &Stored,
-    rect: Rect,
-    png: &[u8],
-    picture: &str,
-    provenance: &[String],
-) -> io::Result<()> {
-    commit_confirmed_picture(
-        root,
-        stored,
-        rect,
-        png,
-        picture,
-        provenance,
-        ConfirmedPicture::Live,
-    )
-}
-
 /// Commits the selected GPU pixels before they are delivered outside the library.
 pub fn commit_confirmed_picture(
     root: &Path,

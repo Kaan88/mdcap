@@ -69,9 +69,8 @@ Contents: [Goals](#goals) · [The five rules](#the-five-rules) · [Decisions so 
    photographed. Hover is the one part not yet kept while the overlay is up (see
    [The overlay](#the-overlay) and [open question 22](#open-questions)).
 2. **It is there at once.** The picture is taken on the key press, not after a window has opened.
-3. **Captures stay reachable.** Captures are written to disk before external delivery, with the
-   held-GPU crash-window exception in rule 3 below; all stored captures stay reachable, not only
-   the last.
+3. **It never loses a capture.** Every capture is on disk before anything else is tried, and all of
+   them stay reachable, not only the last.
 4. **Recording is good:** smooth up to the display's own rate (143 Hz on the owner's PC), small
    files, a file that survives a crash, sound of the whole system or of one application.
 5. **It matches Snipping Tool feature for feature** where the feature is worth having, and says
@@ -98,9 +97,11 @@ Every part of the design is checked against these.
    copy or any encoder is touched. The held-GPU acquisition is an accepted exception: a native
    driver crash before the original becomes adoptable can lose that capture. The owner's earlier
    measurements put acquisition about 50–70 ms before adoptability. Two unresolved build, acquire
-   or read crashes within seven days disable holding until a fault marker expires; a successful
-   readback clears earlier faults. The sleeping standby
-   builder also executes native GPU code in the capture process. See the measurement below.
+   or read crashes within seven days disable holding until a fault marker expires. Development
+   builds share version 0.0.0; a version change resets the count. Marker phases are not flushed
+   synchronously, so power loss and machine-level crashes may not be counted. A standby builder
+   still running when the key arrives also executes native GPU code in the capture process.
+   See the measurement below.
 4. **Nothing waits on another program.** Calls into other programs and into the system that can
    stall (the clipboard, UI Automation, text recognition, codecs, the audio service) run off the
    interface thread with a time limit, and each has a fallback.
@@ -152,7 +153,7 @@ named in each row.
 
 | Topic | Decision |
 |---|---|
-| Overlay speed against idle memory | **In progress (being implemented).** The sleeping standby `shot` child keeps the GPU device and the duplication ready by default: about 56 MiB idle for resident and child together, about 15.5 ms from key to visible, and the exact GPU frame at the key. The GPU-frame rebuild stays as the fallback when no held frame is available. Overlay windows created in advance stay off. Closes [open question 23](#open-questions); see [Capture](#capture) and [Idle in the tray](#idle-in-the-tray) |
+| Overlay speed against idle memory | **In progress (being implemented).** The sleeping standby `shot` child keeps the GPU device and the duplication ready by default: about 56 MiB idle for resident and child together. The earlier 15.5 ms flip-chain experiment did not prove that the held frame matches the key; that remains unproven pending release measurements. The GPU-frame rebuild stays as the fallback when no held frame is available. Overlay windows created in advance stay off. Closes [open question 23](#open-questions); see [Capture](#capture) and [Idle in the tray](#idle-in-the-tray) |
 | Recording length, size and disk | No length or size cap. When free space on the recording's disk falls to about 1 GB, the recording stops by itself, the file is finished and kept, and a notice says why |
 | Trim preview sound | The trim editor's preview plays the sound, in step with the picture |
 | Default recording quality | High quality, normal colour (4:2:0). Coloured text edges may be slightly soft; accepted |
@@ -730,8 +731,7 @@ picture can be had as well.
   - **What this costs:** a capture finished before the frame arrives waits for it until 300 ms
     after the confirm (after the original is durable, for a quiet key), then uses A. Measured in
     M1 with confirms 150 and 300 ms after the overlay showed: the rebuilt picture 3 times of 3;
-    at 450 ms, once of 3 (the two misses had slow disk writes). Holding a GPU device ready so that
-    the picture is the exact GPU frame at the key was chosen by the owner on 2026-12-05 and is
+    at 450 ms, once of 3 (the two misses had slow disk writes). Holding a GPU device ready in pursuit of the GPU frame at the key was chosen by the owner on 2026-12-05 and is
     in progress ([open question 23](#open-questions)); this rebuild stays as the fallback when
     no held frame is available.
   - **Display asleep.** Duplication gives no frames while the display sleeps, so the GPU step is
@@ -897,8 +897,8 @@ rebuilt rather than taken at the key (see [Colour and HDR](#colour-and-hdr)), an
 for the device. Keeping a device ready was measured again in M1 ([open question 23](#open-questions)).
 
 **Owner's decision of 2026-12-05, in progress (being implemented):** the sleeping standby `shot`
-child keeps the GPU device and the duplication ready by default, so the key gets the exact GPU
-frame and the overlay is visible in about 15.5 ms (measured in M1), at about 56 MiB idle for
+child keeps the GPU device and the duplication ready by default. Whether it yields the exact GPU
+frame at the key remains unproven; the overlay was visible in about 15.5 ms in M1, at about 56 MiB idle for
 resident and child together. The path described next (GDI copy first, the device and
 duplication created behind the overlay, the GPU-frame rebuild) stays as the fallback whenever no
 held frame is available. Overlay windows created in advance stay off.
@@ -1086,11 +1086,11 @@ for it:
   56 to 67 MiB stayed committed after any capture.
 - The GPU device is the one real trade: keeping one ready made the overlay visible in 10 to 20 ms
   (medians, measured in S1) but held 54 to 154 MiB all day. Measured again in M1 with a standby
-  child holding a device and duplication: 15.5 ms median to visible and the exact GPU frame, for
+  child holding a device and duplication: 15.5 ms median to visible, for
   about 56 MiB private (resident and standby together) and processor time while idle. **The
   owner chose on 2026-12-05 to keep one** in the standby child by default (in progress); the
   GDI-first path with the rebuild remains the fallback (see [Capture](#capture)). This trades
-  the idle memory and idle processor targets below for speed and the exact frame.
+  the idle memory and idle processor targets below for speed and a possible held frame.
 
 Both are measured, not assumed: a test starts mdcap, leaves it idle for ten minutes and fails if
 the resident or the standby child used any processor time or grew.
@@ -1116,15 +1116,29 @@ GPU is not needed.
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
 | Executables | under 6 MB together without the helper's encoders | not measured |
 
-Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, static fullscreen
-fixture, scripted real standby captures). Twenty baseline shots and twenty shots deferring acquire
+Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, scripted real
+standby captures). A fullscreen fixture was attempted, but later verification showed that it
+did not cover the interactive desktop, so the outputs were not demonstrated to be static.
+Twenty baseline shots and twenty shots deferring acquire
 until `original.png` was published used the same 300 ms confirmation script. Baseline: 0/20 held
 pictures, 13 no-frame and 7 read deadline misses; key to visible 58.4/63.6/75.1 ms
 (min/median/max). Deferred: 0/20 held pictures, 19 no-frame and 1 acquisition timeout; visible
-62.7/72.7/104.2 ms. The held-frame rate did not meet the owner's 80% threshold, so the deferral
-was reverted and the crash window in rule 3 is accepted. Debug-build readback and timing may not
-represent release performance. Per-shot QPC and visible-time data: [measurement CSV](docs/gpu-standby-measurement.csv)
+62.7/72.7/104.2 ms. Both arms used the held frame 0/20 times, so this debug-build comparison is
+inconclusive about the cost of deferral. The deferral was reverted under the owner's stated rule;
+release measurements are needed before reassessing that decision. Per-shot QPC and visible-time data: [measurement CSV](docs/gpu-standby-measurement.csv)
 (QPC frequency 10 MHz; `present_qpc=0` also covers an acquisition with no image).
+
+Release standby measurement (10 December 2026, one HDR output, stationary desktop, 30 shots
+per arm): current code used 4/30 held frames, Display + Quiet used 1/30, and an experimental
+gate delaying overlay show until acquisition returned used 1/30. The other outcomes were all
+no-frame. Key-to-visible min/median/max was 42.6/48.7/56.1 ms for current code and
+42.7/47.6/91.2 ms for the gated experiment; Quiet has no overlay. The gate was removed and is
+not product behavior. Acquisition returned no image in 24, 28 and 29 shots respectively. The
+only post-key presents (2 in current code, 1 in Quiet) fell between the blit start and one
+refresh after its end. Most misses supplied no present timestamp to compare, so neither overlay
+composition nor the blit can be established as the cause. Runs were sequential and tracing
+adds overhead. The held frame's relationship to the key remains unproven. Per-output QPC data:
+[release measurement CSV](docs/gpu-standby-release-measurement.csv).
 
 ## When things go wrong
 
@@ -1267,11 +1281,13 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
     graphics memory as holding a device, the one S1 found committed by the first window of a
     process with DXGI loaded (see [Programs](#programs)), and buys less. Warm: a standby child holding a device and duplication,
     about 56 MiB private with the resident, 15.6 ms of processor time in the first idle minute
-    (172 ms over five minutes), 15.5 ms median to visible, and the exact GPU frame at the key.
+    (172 ms over five minutes), and 15.5 ms median to visible in the flip-chain experiment. The
+    held frame's exact relationship to the key remains unproven until release measurement.
     The compositor's own load was higher during the warm runs, but the runs do not show that the
     duplication caused it, and a held duplication must be opened again after a display mode
     change (not tested). Separately: the GPU step runs inside the `shot` child, so a native crash
-    in it ends the overlay (the original survives); a separate GPU helper process would contain
+    ends the overlay; the held-acquire exception before original durability is described in rule 3.
+    A separate GPU helper process would contain
     it, estimated at 20 to 35 ms more and 1 to 2 MiB (not built). **Decided by the owner on
     2026-12-05 (in progress):** warm, the standby child holding a device and duplication, by
     default; the GPU-frame rebuild stays as the fallback when no held frame is available; the

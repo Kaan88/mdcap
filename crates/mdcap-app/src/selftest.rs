@@ -260,10 +260,9 @@ fn check_hdr() -> ResultBox<()> {
                 .find_map(|word| word.strip_prefix("held="))
                 .unwrap_or("missing");
             println!("{name}: held={held}");
-            // An untimestamped first frame is a valid fallback on either topology.
-            if held != "no-frame" && held != if selected_hdr { "used" } else { "sdr" } {
+            if !held_matches_topology(held, selected_hdr) {
                 mismatches.push(format!(
-                    "Default-path HDR copy did not use the held frame: {decision}"
+                    "Default-path HDR copy did not use the held frame: {decision}\n{log}"
                 ));
             }
         }
@@ -1118,6 +1117,10 @@ fn summary(values: &mut [u32]) -> String {
     format!("{}/{median:.1}/{}", values[0], values[n - 1])
 }
 
+fn held_matches_topology(held: &str, hdr: bool) -> bool {
+    held == if hdr { "used" } else { "sdr" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,5 +1128,13 @@ mod tests {
     #[test]
     fn timing_table_uses_the_middle_two_samples() {
         assert_eq!(summary(&mut [60, 30, 31, 20]), "20/30.5/60");
+    }
+
+    #[test]
+    fn hdr_selftest_requires_a_used_held_frame() {
+        assert!(held_matches_topology("used", true));
+        assert!(!held_matches_topology("no-frame", true));
+        assert!(!held_matches_topology("sdr", true));
+        assert!(held_matches_topology("sdr", false));
     }
 }

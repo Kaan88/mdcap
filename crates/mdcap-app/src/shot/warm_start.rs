@@ -10,14 +10,14 @@
 //! dies leaves its marker closed ("dead"). Dead markers of this version, younger than seven
 //! days, count as faults. Two or more make later children skip holding the GPU (as with
 //! `--low-memory`). Older dead markers are deleted, other versions' markers are ignored, and a
-//! successful acquisition and readback clears this version's dead markers. A degraded state
-//! clears when its faults expire or the version changes.
+//! successful acquisition does not clear earlier faults. A degraded state clears when its faults
+//! expire or the version changes.
 //! `status.txt` in the same folder records the current state for the tray.
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    os::windows::fs::OpenOptionsExt,
+    io::{Read, Write},
+    os::windows::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -29,6 +29,7 @@ use std::{
 };
 
 const FILE_SHARE_DELETE: u32 = 4;
+const FILE_SHARE_READ: u32 = 1;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KINDS: [&str; 2] = ["gpu-start-", "gpu-held-"];
 const SUFFIX: &str = ".marker";
@@ -64,11 +65,12 @@ impl Marker {
             std::process::id()
         ));
         let mut file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
-            .share_mode(FILE_SHARE_DELETE)
+            .share_mode(FILE_SHARE_DELETE | FILE_SHARE_READ)
             .open(&path)?;
-        file.write_all(b"build")?;
+        file.write_all(b"B")?;
         live.push(path.clone());
         Ok(Self {
             path,
@@ -78,32 +80,41 @@ impl Marker {
 
     pub(super) fn phase(&mut self, phase: &str) {
         if let Some(file) = &mut self.file {
-            let result = (|| {
-                file.seek(SeekFrom::Start(0))?;
-                file.write_all(phase.as_bytes())?;
-                file.set_len(phase.len() as u64)
-            })();
+            let byte = match phase {
+                "" => b'I',
+                "classify" => b'C',
+                "acquire" => b'A',
+                "read" => b'R',
+                "release" => b'D',
+                _ => b'B',
+            };
+            let result = file.seek_write(&[byte], 0).and_then(|n| {
+                if n == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("short phase write"))
+                }
+            });
             if let Err(error) = result {
                 eprintln!("Standby GPU marker phase: {error}");
             }
-        }
-    }
-
-    pub(super) fn acquired(&self) {
-        if let Some(dir) = self.path.parent() {
-            clear_faults(dir);
         }
     }
 }
 
 impl Drop for Marker {
     fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
+        retire_marker(&self.path, &mut self.file, || {});
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|path| *path != self.path);
     }
+}
+
+fn retire_marker(path: &Path, file: &mut Option<File>, after_unlink: impl FnOnce()) {
+    let _ = fs::remove_file(path);
+    after_unlink();
+    drop(file.take());
 }
 
 /// Removes every marker this process still holds. Call on a normal exit: only a process that
@@ -169,15 +180,6 @@ pub(super) fn write_status(dir: &Path, assessment: &Assessment) {
     }
 }
 
-/// Deletes this version's dead markers after the driver worked again.
-fn clear_faults(dir: &Path) {
-    for (path, current, _, _, _) in dead_markers(dir) {
-        if current {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 /// Markers no live process holds: (path, of this version, modified).
 fn dead_markers(dir: &Path) -> Vec<(PathBuf, bool, bool, Option<SystemTime>, bool)> {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -210,7 +212,11 @@ fn dead_markers(dir: &Path) -> Vec<(PathBuf, bool, bool, Option<SystemTime>, boo
                 .ok()?;
             let modified = probe.metadata().and_then(|m| m.modified()).ok();
             let mut phase = [0];
-            let idle = probe.read(&mut phase).ok() == Some(0);
+            let idle = match probe.read(&mut phase).ok() {
+                Some(0) => true,
+                Some(_) => phase[0] == b'I',
+                None => false,
+            };
             drop(probe);
             Some((entry.path(), current, old_enough, modified, idle))
         })
@@ -337,9 +343,6 @@ impl<T: Send + 'static> WarmStart<Option<Background<T>>> {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let result = (|| {
-                if !classify()? {
-                    return Ok(Some((None, None)));
-                }
                 if let Some(dir) = &dir {
                     let assessment = assess(dir, SystemTime::now());
                     write_status(dir, &assessment);
@@ -351,6 +354,19 @@ impl<T: Send + 'static> WarmStart<Option<Background<T>>> {
                     return Err("standby GPU build abandoned".into());
                 }
                 let mut marker = dir.as_deref().and_then(|dir| marker(dir, "gpu-start-"));
+                if let Some(marker) = &mut marker {
+                    marker.phase("classify");
+                }
+                if !classify()? {
+                    if let Some(marker) = &mut marker {
+                        marker.phase("release");
+                    }
+                    drop(marker);
+                    return Ok(Some((None, None)));
+                }
+                if let Some(marker) = &mut marker {
+                    marker.phase("build");
+                }
                 let Some(value) = build(&flag)? else {
                     drop(marker);
                     return Ok(Some((None, None)));
@@ -362,9 +378,23 @@ impl<T: Send + 'static> WarmStart<Option<Background<T>>> {
                 if tx
                     .send(Ok((Some(Background { task: send_task }), None)))
                     .is_ok()
-                    && let Ok(task) = task.recv()
                 {
-                    task(value, marker);
+                    match task.recv() {
+                        Ok(task) => task(value, marker),
+                        Err(_) => {
+                            if let Some(marker) = &mut marker {
+                                marker.phase("release");
+                            }
+                            drop(value);
+                            drop(marker);
+                        }
+                    }
+                } else {
+                    if let Some(marker) = &mut marker {
+                        marker.phase("release");
+                    }
+                    drop(value);
+                    drop(marker);
                 }
                 Ok(None)
             })();
@@ -490,7 +520,25 @@ impl<T: Send + 'static> Bounded<T> {
 mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
+    struct Scratch(PathBuf);
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            for _ in 0..50 {
+                match fs::remove_dir_all(&self.0) {
+                    Ok(()) => return,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+    }
+    fn scratch(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!(
             "mdcap-warm-start-{name}-{}-{}",
             std::process::id(),
@@ -500,7 +548,16 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch(dir)
+    }
+
+    #[test]
+    fn scratch_directories_are_removed_when_the_fixture_ends() {
+        let path = {
+            let dir = scratch("cleanup");
+            dir.to_path_buf()
+        };
+        assert!(!path.exists());
     }
 
     /// What a process that dies leaves: the marker closed but not removed.
@@ -529,6 +586,66 @@ mod tests {
     }
 
     #[test]
+    fn classified_worker_transitions_build_idle_acquire_and_read() {
+        fn phase(dir: &Path) -> u8 {
+            let path = fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "marker")
+                })
+                .unwrap();
+            let file = OpenOptions::new()
+                .read(true)
+                .share_mode(7)
+                .open(path)
+                .unwrap();
+            let mut byte = [0];
+            assert_eq!(file.seek_read(&mut byte, 0).unwrap(), 1);
+            byte[0]
+        }
+        let dir = scratch("phases");
+        let path = dir.to_path_buf();
+        let (built, seen_build) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let start = WarmStart::<Option<Background<()>>>::spawn_classified(
+            Some(&dir),
+            || Ok(true),
+            move |_| {
+                built.send(phase(&path)).unwrap();
+                gate.recv().unwrap();
+                Ok(Some(()))
+            },
+        );
+        assert_eq!(
+            seen_build.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b'B'
+        );
+        resume.send(()).unwrap();
+        let (handle, _) = wait_for(&start).unwrap();
+        assert_eq!(phase(&dir), b'I');
+        let (states, receive) = mpsc::channel();
+        let path = dir.to_path_buf();
+        handle
+            .unwrap()
+            .run(move |(), mut marker| {
+                let marker = marker.as_mut().unwrap();
+                marker.phase("acquire");
+                states.send(phase(&path)).unwrap();
+                marker.phase("read");
+                states.send(phase(&path)).unwrap();
+                marker.phase("");
+                states.send(phase(&path)).unwrap();
+            })
+            .unwrap();
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), b'A');
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), b'R');
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), b'I');
+    }
+
+    #[test]
     fn result_is_delivered_before_slow_marker_cleanup() {
         let (send, receive) = mpsc::channel();
         let (release, gate) = mpsc::channel();
@@ -540,6 +657,24 @@ mod tests {
         assert_eq!(receive.recv_timeout(Duration::from_millis(200)).unwrap(), 7);
         release.send(()).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn marker_is_unlinked_before_its_exclusive_handle_is_closed() {
+        let dir = scratch("unlink-order");
+        let mut marker = Marker::create(&dir, "gpu-start-").unwrap();
+        let path = marker.path.clone();
+        retire_marker(&path, &mut marker.file, || {
+            assert!(
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&path)
+                    .is_err()
+            );
+        });
+        drop(marker);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -595,6 +730,18 @@ mod tests {
         assert_eq!(receive.recv().unwrap(), "no-frame");
         drop(active);
         assert_eq!(assess(&dir, SystemTime::now()).faults, 1);
+    }
+
+    #[test]
+    fn success_between_two_crashes_does_not_erase_fault_history() {
+        let dir = scratch("intermittent");
+        dead(&dir, "gpu-start-");
+        let mut marker = Marker::create(&dir, "gpu-start-").unwrap();
+        marker.phase("read");
+        marker.phase("");
+        drop(marker);
+        dead(&dir, "gpu-start-");
+        assert!(assess(&dir, SystemTime::now()).degraded);
     }
 
     fn markers(dir: &Path) -> usize {
@@ -733,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn two_dead_markers_degrade_until_an_acquisition_succeeds() {
+    fn two_dead_markers_degrade_until_they_expire() {
         let dir = scratch("dead");
         dead(&dir, "gpu-start-");
         let one = assess(&dir, SystemTime::now());
@@ -753,17 +900,16 @@ mod tests {
         let start = WarmStart::spawn(Some(&dir), |_| Ok(()));
         let (_, held) = wait_for(&start).unwrap();
         assert_eq!(assess(&dir, SystemTime::now()).faults, 2);
-        held.as_ref().unwrap().acquired();
         drop(held);
         assert_eq!(
             assess(&dir, SystemTime::now()),
             Assessment {
-                faults: 0,
-                degraded: false
+                faults: 2,
+                degraded: true
             }
         );
         // The other version's marker is left alone until it expires.
-        assert_eq!(markers(&dir), 1);
+        assert_eq!(markers(&dir), 3);
     }
 
     #[test]
@@ -774,6 +920,40 @@ mod tests {
             || Ok(false),
             |_| panic!("SDR must not build GPU resources"),
         );
+        assert!(wait_for(&start).unwrap().0.is_none());
+        assert_eq!(markers(&dir), 0);
+    }
+
+    #[test]
+    fn classification_is_recorded_and_sdr_does_not_retain_the_marker() {
+        let dir = scratch("classify");
+        let path = dir.to_path_buf();
+        let (send, receive) = mpsc::channel();
+        let start = WarmStart::<Option<Background<()>>>::spawn_classified(
+            Some(&dir),
+            move || {
+                let marker = fs::read_dir(&path)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "marker")
+                    })
+                    .unwrap();
+                let file = OpenOptions::new()
+                    .read(true)
+                    .share_mode(7)
+                    .open(marker)
+                    .unwrap();
+                let mut phase = [0];
+                file.seek_read(&mut phase, 0).unwrap();
+                send.send(phase[0]).unwrap();
+                Ok(false)
+            },
+            |_| panic!("SDR must not build"),
+        );
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), b'C');
         assert!(wait_for(&start).unwrap().0.is_none());
         assert_eq!(markers(&dir), 0);
     }
@@ -799,6 +979,40 @@ mod tests {
             receive.recv_timeout(Duration::from_secs(5)).unwrap(),
             caller
         );
+    }
+
+    #[test]
+    fn abandoned_native_value_is_destroyed_in_release_phase() {
+        struct Native(PathBuf, mpsc::Sender<u8>);
+        impl Drop for Native {
+            fn drop(&mut self) {
+                let path = fs::read_dir(&self.0)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|path| path.extension().is_some_and(|e| e == "marker"))
+                    .unwrap();
+                let file = OpenOptions::new()
+                    .read(true)
+                    .share_mode(7)
+                    .open(path)
+                    .unwrap();
+                let mut phase = [0];
+                file.seek_read(&mut phase, 0).unwrap();
+                let _ = self.1.send(phase[0]);
+            }
+        }
+        let dir = scratch("release");
+        let path = dir.to_path_buf();
+        let (send, receive) = mpsc::channel();
+        let start = WarmStart::<Option<Background<Native>>>::spawn_classified(
+            Some(&dir),
+            || Ok(true),
+            move |_| Ok(Some(Native(path, send))),
+        );
+        let (value, _) = wait_for(&start).unwrap();
+        drop(value);
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), b'D');
     }
 
     #[test]
@@ -859,7 +1073,7 @@ mod tests {
     fn a_normal_exit_removes_markers_whose_owner_is_stuck() {
         let dir = scratch("exit");
         let stuck = Marker::create(&dir, "gpu-held-").unwrap();
-        remove_live_markers_where(|path| path.starts_with(&dir));
+        remove_live_markers_where(|path| path.starts_with(&*dir));
         assert_eq!(markers(&dir), 0);
         drop(stuck);
         assert_eq!(assess(&dir, SystemTime::now()).faults, 0);
