@@ -85,21 +85,34 @@ fn main() {
         }
         _ => {}
     }
-    if !matches!(
-        words.as_slice(),
-        [mdcap_proto::args::SHOT, mdcap_proto::args::STANDBY]
-            | [
+    let valid = match (
+        std::env::var_os("MDCAP_FAKE_LIBRARY"),
+        std::env::var_os("MDCAP_FAKE_INSTANCE"),
+    ) {
+        (None, None) => words == [mdcap_proto::args::SHOT, mdcap_proto::args::STANDBY],
+        (Some(library), Some(instance)) => match words.as_slice() {
+            [
                 mdcap_proto::args::SHOT,
                 mdcap_proto::args::STANDBY,
                 "--library",
-                _,
+                lib,
                 "--folder",
-                _,
+                folder,
                 "--recorder-instance",
-                _,
-                "--no-clipboard"
-            ]
-    ) {
+                name,
+                "--no-clipboard",
+            ] => {
+                let library = std::path::Path::new(&library);
+                std::path::Path::new(lib) == library
+                    && std::path::Path::new(folder) == library.join("exports")
+                    && std::ffi::OsStr::new(name) == instance
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if !valid {
+        eprintln!("fake standby arguments do not match the expected resident launch");
         std::process::exit(exit::BAD_ARGUMENTS);
     }
     if let Some(control) = std::env::var_os("MDCAP_FAKE_CONTROL") {

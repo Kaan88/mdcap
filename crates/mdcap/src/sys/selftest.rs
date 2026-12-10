@@ -188,6 +188,8 @@ pub fn run() -> i32 {
         .arg("--log")
         .arg(&run.log)
         .env("MDCAP_FAKE_CONTROL", &run.control)
+        .env("MDCAP_FAKE_LIBRARY", dir.join("library"))
+        .env("MDCAP_FAKE_INSTANCE", &run.instance)
         .env("MDCAP_FAKE_ROLES", dir.join("roles.txt"))
         .env("MDCAP_MENU_CLOSE_MS", if menu { "250" } else { "" })
         .spawn()

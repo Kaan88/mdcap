@@ -23,6 +23,7 @@ use mdcap_model::{
         countdown_wait_ms, decide, next_frame_rate, toggle_sound,
     },
     recording::{Options, ProcessIdentity, Sound, Target},
+    select::parse_size,
 };
 use mdcap_proto::FromChild;
 use std::{
@@ -313,7 +314,15 @@ impl Session {
                 self.options.countdown = !self.options.countdown;
                 None
             }
-            _ => match aim.event(event) {
+            _ => {
+                if matches!(
+                    event,
+                    Event::Down(..) | Event::Key(Key::Window | Key::Full | Key::Nudge(..))
+                ) || (matches!(event, Event::Key(Key::Enter)) && parse_size(&aim.size).is_some())
+                {
+                    aim.wants_last = false;
+                }
+                match aim.event(event) {
                 Some(Action::Copy) => self.try_accept(aim, now_ms, probe, link),
                 Some(Action::Cancel | Action::DisplaysChanged | Action::Discard) => {
                     self.cancel(link)
@@ -323,7 +332,8 @@ impl Session {
                     None
                 }
                 None => None,
-            },
+                }
+            }
         };
         if outcome.is_none() && !aim.dragging() && !matches!(event, Event::Move(..) | Event::Wake) {
             self.retarget(aim, probe, link);
@@ -1294,6 +1304,76 @@ mod tests {
         assert!(aim.last.is_some());
         assert_eq!(aim.selection.rect(), selection);
         assert_eq!(link.0.len(), sent);
+    }
+
+    #[test]
+    fn manual_drag_wins_over_delayed_last_region_before_accept() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options {
+            countdown: false,
+            ..Options::default()
+        });
+        aim.wants_last = true;
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        let selected = aim.selection.rect().unwrap();
+        let old = Rect::new(500, 500, 200, 200);
+        assert!(!apply_history(
+            &mut aim,
+            &mut s,
+            Some(mdcap_model::overlay::RepeatRegion {
+                pieces: vec![old],
+                bounds: old,
+            }),
+            &alive,
+            &mut link
+        ));
+        let out = s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        assert!(
+            matches!(out, Some(Outcome::Decision(dec)) if matches!(dec.target, Target::Region { rect, .. } if rect == selected))
+        );
+    }
+
+    #[test]
+    fn window_key_wins_over_delayed_last_region_before_accept() {
+        let d = displays();
+        let windows = [Window {
+            identity: (77, 5),
+            rect: Rect::new(200, 200, 600, 400),
+            rounded: None,
+            pass_through: None,
+        }];
+        let mut aim = setup(&windows, &d);
+        aim.pointer = Pt::new(300, 300);
+        aim.wants_last = true;
+        let mut link = Fake::default();
+        let mut s = Session::new(Options {
+            countdown: false,
+            ..Options::default()
+        });
+        s.event(&mut aim, Event::Key(Key::Window), 0, &alive, &mut link);
+        let old = Rect::new(500, 500, 200, 200);
+        assert!(!apply_history(
+            &mut aim,
+            &mut s,
+            Some(mdcap_model::overlay::RepeatRegion {
+                pieces: vec![old],
+                bounds: old,
+            }),
+            &alive,
+            &mut link
+        ));
+        let out = s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        assert!(
+            matches!(out, Some(Outcome::Decision(dec)) if matches!(dec.target, Target::Window { handle: 77, .. }))
+        );
     }
 
     #[test]

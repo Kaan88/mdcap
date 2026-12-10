@@ -52,6 +52,7 @@ struct Options {
     standby: bool,
     low_memory: bool,
     precreate_overlay: bool,
+    standby_recording_override: bool,
     inject: Option<Injection>,
 }
 
@@ -187,20 +188,35 @@ fn send_line(line: &str) -> io::Result<()> {
     stdout.flush()
 }
 
+fn with_test_args(args: Vec<OsString>, env: &str) -> Result<Options, String> {
+    let mut opts = parse(
+        test_args(env)?
+            .into_iter()
+            .chain(args.iter().cloned())
+            .collect(),
+    )?;
+    if !opts.no_clipboard || opts.library.is_none() || opts.folder.is_none() {
+        return Err("MDCAP_TEST_ARGS requires --no-clipboard and explicit test directories".into());
+    }
+    if opts.standby {
+        opts.standby_recording_override = parse(args).map_or(true, |cli| {
+            !cli.standby
+                || opts.library != cli.library
+                || opts.recorder_instance != cli.recorder_instance
+                || opts.folder != cli.folder
+                || opts.no_clipboard != cli.no_clipboard
+                || opts.script != cli.script
+        });
+    }
+    Ok(opts)
+}
+
 pub(crate) fn run(args: Vec<OsString>) -> i32 {
     if args == [OsString::from("--selftest")] {
         return crate::selftest::run(None);
     }
     let options = match std::env::var("MDCAP_TEST_ARGS") {
-        Ok(env) => test_args(&env).and_then(|prefix| {
-            let opts = parse(prefix.into_iter().chain(args).collect())?;
-            if !opts.no_clipboard || opts.library.is_none() || opts.folder.is_none() {
-                return Err(
-                    "MDCAP_TEST_ARGS requires --no-clipboard and explicit test directories".into(),
-                );
-            }
-            Ok(opts)
-        }),
+        Ok(env) => with_test_args(args, &env),
         Err(std::env::VarError::NotPresent) => parse(args),
         Err(error) => Err(error.to_string()),
     };
@@ -766,6 +782,11 @@ struct Frozen {
 
 /// The recording picker hands the accepted take to the independent recorder.
 fn record_library(options: &Options) -> ResultBox<PathBuf> {
+    if options.standby_recording_override {
+        return Err(
+            "MDCAP_TEST_ARGS cannot override the resident's standby recording arguments".into(),
+        );
+    }
     match (&options.library, &options.recorder_instance) {
         (Some(root), Some(_)) => Ok(root.clone()),
         (None, None) if !options.no_clipboard => Ok(mdcap_library::default_root()?),
@@ -3770,6 +3791,19 @@ mod tests {
             record_library(&options).unwrap(),
             mdcap_library::default_root().unwrap()
         );
+    }
+
+    #[test]
+    fn standby_test_environment_cannot_change_the_recording_identity() {
+        let flags = "--no-clipboard --library test --folder exports --recorder-instance named";
+        let options = with_test_args(vec!["--standby".into()], flags).unwrap();
+        assert_eq!(options.library.as_deref(), Some(Path::new("test")));
+        assert!(record_library(&options).is_err());
+
+        let cli = "--standby --no-clipboard --library resident --folder resident-exports --recorder-instance resident";
+        let options = with_test_args(test_args(cli).unwrap(), flags).unwrap();
+        assert_eq!(record_library(&options).unwrap(), Path::new("resident"));
+        assert_eq!(options.recorder_instance.as_deref(), Some("resident"));
     }
 
     #[test]

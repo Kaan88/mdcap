@@ -10,6 +10,8 @@ fn start() -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_mdcap-fake-app"))
         .args(["shot", "--standby"])
         .env_remove("MDCAP_FAKE_CONTROL")
+        .env_remove("MDCAP_FAKE_LIBRARY")
+        .env_remove("MDCAP_FAKE_INSTANCE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -71,4 +73,47 @@ fn the_fake_child_refuses_other_arguments() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(mdcap_proto::exit::BAD_ARGUMENTS));
+}
+
+#[test]
+fn the_named_fake_requires_the_expected_library_exports_and_instance() {
+    let root = std::path::Path::new("a test library");
+    let exports = root.join("exports");
+    let named = [
+        "--library",
+        root.to_str().unwrap(),
+        "--folder",
+        exports.to_str().unwrap(),
+        "--recorder-instance",
+        "expected",
+        "--no-clipboard",
+    ];
+    let launch = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mdcap-fake-app"))
+            .args(["shot", "--standby"])
+            .args(extra)
+            .env("MDCAP_FAKE_LIBRARY", root)
+            .env("MDCAP_FAKE_INSTANCE", "expected")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let output = launch(&named);
+    assert!(output.status.success());
+    assert_eq!(
+        FromChild::decode(std::str::from_utf8(&output.stdout).unwrap()),
+        Ok(FromChild::Ready)
+    );
+    assert_eq!(
+        launch(&[]).status.code(),
+        Some(mdcap_proto::exit::BAD_ARGUMENTS)
+    );
+    for field in [1, 3, 5] {
+        let mut wrong = named;
+        wrong[field] = "wrong";
+        assert_eq!(
+            launch(&wrong).status.code(),
+            Some(mdcap_proto::exit::BAD_ARGUMENTS)
+        );
+    }
 }
