@@ -2105,6 +2105,28 @@ fn r16b_deferred_resume_starts_once_and_drops_a_stale_minimize() {
 }
 
 #[test]
+fn r16b_local_resume_ignores_a_queued_minimize_edge() {
+    let mut take = MediaTake::start_window(None, Err(Reason::TargetMinimized));
+    take.drive(|s, settled| settled && s.phase == Phase::Paused);
+    take.host.worker.fixture_window(take.selection, Ok(()), false);
+    take.mailbox.send(WorkerUpdate {
+        selection: take.selection,
+        event: Some(WorkerEvent::TargetMinimized),
+        settled: false,
+        minimized_at: Some(video::availability_ticks()),
+    });
+    take.host.local(ui::Action::ResumeForTest);
+    for update in take.mailbox.take() {
+        take.host.worker_update(update);
+    }
+    assert_eq!(take.host.recorder().status().phase, Phase::Running);
+    take.drive(|s, settled| settled && s.durable.fragments > 0);
+    take.stop();
+    assert_eq!(take.settled().phase, Phase::Finished);
+    take.complete();
+}
+
+#[test]
 fn paused_worker_checkpoints_then_resumes_stops_or_discards() {
     for (resume, discard) in [(true, false), (false, false), (false, true)] {
         let mut take = MediaTake::start(None, None);

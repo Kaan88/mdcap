@@ -425,7 +425,16 @@ mod tests {
         let notice = view.update(paused.clone(), 0).expect("paused notice");
         assert_eq!(notice.text, "Recording paused: the window was minimized or hidden. Restore it, then Resume.");
         assert_eq!(view.tip(), Some("mdcap: Paused (window minimized or hidden) 00:00:01"));
-        assert!(view.update(paused, 1_000).is_none());
+        assert!(view.update(paused.clone(), 1_000).is_none());
+        let mut resumed = paused.clone();
+        resumed.phase = Phase::Running;
+        resumed.reason = None;
+        resumed.sequence += 1;
+        assert!(view.update(resumed.clone(), 2_000).is_none());
+        paused.sequence = resumed.sequence + 1;
+        paused.elapsed_100ns = 20_000_000;
+        assert!(view.update(paused, 3_000).is_none());
+        assert_eq!(view.tip(), Some("mdcap: Paused (window minimized or hidden) 00:00:02"));
     }
 
     use super::*;

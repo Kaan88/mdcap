@@ -42,6 +42,8 @@ pub(super) enum Action {
     Discard,
     Answer(bool, u64),
     Unavailable,
+    #[cfg(test)]
+    ResumeForTest,
 }
 
 type Callback = Box<dyn Fn(Action) + Send>;
@@ -903,6 +905,8 @@ unsafe fn paint(hwnd: HWND) {
                     Some(Action::Stop | Action::Answer(true, _)) => Some(0),
                     Some(Action::Discard | Action::Answer(false, _)) => Some(1),
                     Some(Action::Unavailable) | None => None,
+                    #[cfg(test)]
+                    Some(Action::ResumeForTest) => None,
                 };
                 let view = mdcap_draw::RecordingControls {
                     text: &text,

@@ -37,7 +37,10 @@ use std::{
 
 use mdcap_model::{
     ids::CaptureId,
-    recording::{Client, Command, ControlError, Effect, Recorder, Selection, Status, WorkerEvent},
+    recording::{
+        Client, Command, ControlError, DesiredState, Effect, Reason, Recorder, Selection, Status,
+        WorkerEvent,
+    },
 };
 use mdcap_proto::{
     exit,
@@ -268,8 +271,7 @@ impl<W: Effects> Host<W> {
             return Vec::new();
         }
         let was_idle = self.recorder.status().phase == Phase::Idle;
-        let was_paused = self.recorder.status().desired
-            == Some(mdcap_model::recording::DesiredState::Paused);
+        let was_paused = self.recorder.status().desired == Some(DesiredState::Paused);
         let request = std::str::from_utf8(frame)
             .ok()
             .and_then(|line| decode_request(line).ok());
@@ -284,11 +286,7 @@ impl<W: Effects> Host<W> {
                 }
                 self.worker.validate(command, status)
             });
-        if was_paused
-            && self.recorder.status().desired == Some(mdcap_model::recording::DesiredState::Running)
-        {
-            self.resumed_at = Some(video::availability_ticks());
-        }
+        self.note_resume(was_paused);
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
@@ -432,8 +430,14 @@ impl<W: Effects> Host<W> {
         }
     }
 
+    fn note_resume(&mut self, was_paused: bool) {
+        if was_paused && self.recorder.status().desired == Some(DesiredState::Running) {
+            self.resumed_at = Some(video::availability_ticks());
+        }
+    }
+
     fn local(&mut self, action: ui::Action) -> Vec<Out> {
-        use mdcap_model::recording::{DesiredState, Request, RequestId};
+        use mdcap_model::recording::{Request, RequestId};
         let status = self.recorder.status();
         let Some(selection) = status.selection else {
             return Vec::new();
@@ -464,6 +468,11 @@ impl<W: Effects> Host<W> {
                 confirm,
             },
             ui::Action::Unavailable => unreachable!(),
+            #[cfg(test)]
+            ui::Action::ResumeForTest => Command::SetDesired {
+                selection,
+                desired: DesiredState::Running,
+            },
         };
         self.local_sequence += 1;
         let request = Request {
@@ -475,9 +484,11 @@ impl<W: Effects> Host<W> {
             },
             command,
         };
+        let was_paused = status.desired == Some(DesiredState::Paused);
         let (_, effect) = self.recorder.request_with(request, |command, status| {
             self.worker.validate(command, status)
         });
+        self.note_resume(was_paused);
         self.run(effect);
         let mut out = Vec::new();
         self.push(&mut out);
@@ -503,6 +514,13 @@ impl<W: Effects> Host<W> {
     }
 
     fn apply_worker_event(&mut self, selection: Selection, event: WorkerEvent) -> Option<Effect> {
+        let status = self.recorder.status();
+        if status.selection == Some(selection)
+            && status.reason == Some(Reason::TargetMinimized)
+            && let WorkerEvent::Warning(Some(Reason::Diagnostic { operation, detail, code })) = &event
+        {
+            eprintln!("record: warning during automatic pause: {operation}: {detail} (code {code:?})");
+        }
         let editor = match event {
             WorkerEvent::Published => Some(true),
             WorkerEvent::PrefixKept { .. }

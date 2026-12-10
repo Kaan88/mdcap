@@ -15,11 +15,12 @@ use std::{
     time::Duration,
 };
 use windows::Win32::{
-    Foundation::{HANDLE, HWND, WAIT_OBJECT_0},
+    Foundation::{FILETIME, HANDLE, HWND, WAIT_OBJECT_0},
     System::{
         SystemInformation::GetTickCount64,
         Threading::{
-            CreateEventW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+            CreateEventW, GetProcessTimes, INFINITE, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
         },
     },
     UI::{
@@ -105,7 +106,7 @@ impl WindowTarget {
         &self,
         send: impl Fn(Notification) + Send + 'static,
     ) -> Result<WindowWatch, Reason> {
-        WindowWatch::start(self.handle, self.process.pid, send)
+        WindowWatch::start(self.handle, self.process, send)
     }
 
     pub(super) fn wake_on_close(&self, wake: impl FnOnce() + Send + 'static) {
@@ -161,7 +162,7 @@ thread_local! {
 impl WindowWatch {
     fn start(
         handle: usize,
-        pid: u32,
+        identity: ProcessIdentity,
         send: impl Fn(Notification) + Send + 'static,
     ) -> Result<Self, Reason> {
         let destroyed = Arc::new(AtomicBool::new(false));
@@ -189,7 +190,7 @@ impl WindowWatch {
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                     let mut hooks = Vec::new();
                     let mut hook_error = None;
-                    for (event, process) in hook_events(pid) {
+                    for (event, process) in hook_events(identity.pid) {
                         let hook = SetWinEventHook(
                             event,
                             event,
@@ -207,9 +208,16 @@ impl WindowWatch {
                     }
                     // Some WGC items only signal Closed after a session starts. Waiting
                     // on the target process handles exits even before any media exists.
-                    let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
-                        .ok()
-                        .map(|handle| OwnedHandle::from_raw_handle(handle.0));
+                    let process = match open_target_process(identity) {
+                        Ok(process) => Some(process),
+                        Err(reason) => {
+                            eprintln!(
+                                "record: window process wait unavailable for PID {}: {reason:?}",
+                                identity.pid
+                            );
+                            None
+                        }
+                    };
                     if ready.send(()).is_ok() {
                         if let Some(error) = hook_error {
                             publish(Notification::MonitorFailed(diagnostic(
@@ -262,12 +270,46 @@ impl Drop for WindowWatch {
     }
 }
 
+fn open_target_process(identity: ProcessIdentity) -> Result<OwnedHandle, Reason> {
+    // SAFETY: OpenProcess returns an owned handle, retained for both the identity check and wait.
+    let process = unsafe {
+        let handle = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            identity.pid,
+        )
+        .map_err(|e| diagnostic("open target process", e))?;
+        OwnedHandle::from_raw_handle(handle.0)
+    };
+    let created_at = process_creation_time(&process)
+        .map_err(|e| diagnostic("query target process creation time", e))?;
+    if created_at != identity.created_at {
+        return Err(Reason::TargetClosed);
+    }
+    Ok(process)
+}
+
+fn process_creation_time(process: &impl AsRawHandle) -> windows::core::Result<u64> {
+    let [mut born, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: The borrowed process handle stays live and the output pointers are valid.
+    unsafe {
+        GetProcessTimes(
+            HANDLE(process.as_raw_handle()),
+            &mut born,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )?;
+    }
+    Ok((u64::from(born.dwHighDateTime) << 32) | u64::from(born.dwLowDateTime))
+}
+
 fn hook_events(pid: u32) -> [(u32, u32); 4] {
     [
         (EVENT_SYSTEM_MINIMIZESTART, 0),
         (EVENT_OBJECT_CLOAKED, 0),
         (EVENT_OBJECT_HIDE, pid),
-        (EVENT_OBJECT_DESTROY, 0),
+        (EVENT_OBJECT_DESTROY, pid),
     ]
 }
 
@@ -378,7 +420,7 @@ mod tests {
                 (EVENT_SYSTEM_MINIMIZESTART, 0),
                 (EVENT_OBJECT_CLOAKED, 0),
                 (EVENT_OBJECT_HIDE, 37),
-                (EVENT_OBJECT_DESTROY, 0),
+                (EVENT_OBJECT_DESTROY, 37),
             ]
         );
         assert_eq!(event_ticks(u32::MAX, (1 << 32) + 2), u64::from(u32::MAX));
@@ -386,7 +428,9 @@ mod tests {
 
     #[test]
     fn r16b_monitor_stop_event_joins_the_idle_pump() {
-        let watch = WindowWatch::start(usize::MAX, std::process::id(), |_| {}).unwrap();
+        let (pid, created_at) = mdcap_capture::process_identity().unwrap();
+        let watch =
+            WindowWatch::start(usize::MAX, ProcessIdentity { pid, created_at }, |_| {}).unwrap();
         // SAFETY: The event is kept alive by the monitor.
         unsafe { SetEvent(HANDLE(watch.stop.as_raw_handle())) }.unwrap();
         assert!(watch.done.recv_timeout(Duration::from_secs(1)).is_ok());
@@ -407,7 +451,11 @@ mod tests {
             .spawn()
             .unwrap();
         let (send, received) = mpsc::channel();
-        let watch = WindowWatch::start(usize::MAX, child.id(), move |event| {
+        let identity = ProcessIdentity {
+            pid: child.id(),
+            created_at: process_creation_time(&child).unwrap(),
+        };
+        let watch = WindowWatch::start(usize::MAX, identity, move |event| {
             let _ = send.send(event);
         });
         let killed = child.kill();
@@ -421,6 +469,19 @@ mod tests {
             Ok(Notification::MinimizedAt(_)) => panic!("no window matched"),
             Err(error) => panic!("process exit did not wake the monitor: {error}"),
         }
+    }
+
+    #[test]
+    fn r16b_process_wait_rejects_a_mismatched_creation_time() {
+        let (pid, created_at) = mdcap_capture::process_identity().unwrap();
+        assert!(open_target_process(ProcessIdentity { pid, created_at }).is_ok());
+        assert!(matches!(
+            open_target_process(ProcessIdentity {
+                pid,
+                created_at: created_at ^ 1
+            }),
+            Err(Reason::TargetClosed)
+        ));
     }
 
     #[test]

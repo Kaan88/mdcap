@@ -119,16 +119,19 @@ The recorder drops the negative-start priming packet and leaves the first AAC bl
 R16 stop alignment also applies to uninterrupted takes. The end is rounded up to a whole AAC block at or after both the requested video end and the samples already fed. The last picture holds to that shared endpoint.
 
 R16b installs out-of-context WinEvent hooks at Accept and filters events to the selected HWND and
-its window object. Minimize, cloak and destroy hooks listen across processes so shell actions can
-reach the recorder. The hide hook is process-filtered. The running WGC source can also request the
+its window object. Minimize and cloak hooks listen across processes so shell actions can reach
+the recorder. Hide and destroy are process-filtered. The running WGC source can also request the
 R16 pause when capture observes unavailability. Restore, show and uncloak leave the take paused,
 including after brief hide/re-show transitions. An explicit Resume supersedes older pause edges.
+The tray raises one notice per take. The tooltip and visible bar show the reason on later
+auto-pauses. Diagnostic warnings that arrive during an auto-pause are logged.
 The worker checks
 `IsIconic`, `IsWindowVisible` and `DWMWA_CLOAKED` at Accept and before starting or resuming media.
 An unavailable window at Accept reserves the selected canvas and defers media setup until an explicit
 Resume after restore. A Resume while unavailable sends a new Paused status with `TargetMinimized`
 before media admission opens. WinEvent destruction, WGC item closure and a signaled target-process
-handle use R14d's Stop path. The process wait also covers target exits when WGC does not emit
+handle use R14d's Stop path. The worker verifies the creation time on that same handle before
+using it. The process wait also covers target exits when WGC does not emit
 Closed, including deferred takes. A sealed window pause waits for window, file, sound-loss and control
 events, with a one-shot stall deadline while disk writes are outstanding. Pause checkpoint work
 still uses bounded timed waits, and display/region pauses retain the 200 ms worker cadence. The
