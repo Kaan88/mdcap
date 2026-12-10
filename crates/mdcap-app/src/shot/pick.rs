@@ -69,7 +69,7 @@ fn resolve_link(event: LinkEvent, pending: Option<Outcome>) -> Result<Outcome, S
         (LinkEvent::Failed(_), Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
         (LinkEvent::Failed(reason), _) => Err(reason),
         (LinkEvent::Accepted(_), Some(outcome @ Outcome::Decision(_))) => Ok(outcome),
-        (LinkEvent::Cancelled, Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
+        (LinkEvent::Cancelled, None | Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
         _ => Err("Unexpected recorder response".into()),
     }
 }
@@ -1374,6 +1374,14 @@ mod tests {
         );
         assert_eq!(
             resolve_link(LinkEvent::Failed("lost".into()), Some(Outcome::Cancelled)),
+            Ok(Outcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn external_cancel_ends_visible_picker_without_error() {
+        assert_eq!(
+            resolve_link(LinkEvent::Cancelled, None),
             Ok(Outcome::Cancelled)
         );
     }

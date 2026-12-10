@@ -607,6 +607,16 @@ impl PipeConn {
         self.io(Some(buffer), None, INFINITE, Some(signal))
     }
 
+    /// Block on a pipe read, a command event, or a deadline.
+    pub fn read_or_signal_timeout(
+        &self,
+        buffer: &mut [u8],
+        signal: &Signal,
+        timeout_ms: u32,
+    ) -> io::Result<usize> {
+        self.io(Some(buffer), None, timeout_ms, Some(signal))
+    }
+
     /// Read with a bounded wait, cancelling and settling on timeout.
     pub fn read_timeout(&self, buffer: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
         self.io(Some(buffer), None, timeout_ms, None)
@@ -951,11 +961,7 @@ mod tests {
         }
         .unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::launcher_probe_parent",
-            ])
+            .args(["--ignored", "--exact", "tests::launcher_probe_parent"])
             .env("MDCAP_LAUNCH_PREFIX", &prefix)
             .env("MDCAP_LAUNCH_JOB", &job_name)
             .creation_flags(CREATE_NO_WINDOW.0)
@@ -993,11 +999,7 @@ mod tests {
         // SAFETY: the named test job's handle is owned and closed locally.
         let job = Handle(unsafe { CreateJobObjectW(None, PCWSTR(wide_name.as_ptr())) }.unwrap());
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::launcher_probe_parent",
-            ])
+            .args(["--ignored", "--exact", "tests::launcher_probe_parent"])
             .env("MDCAP_LAUNCH_PREFIX", &prefix)
             .env("MDCAP_LAUNCH_JOB", &name)
             .env("MDCAP_LAUNCH_FALLBACK", "yes")
@@ -1049,11 +1051,7 @@ mod tests {
         }
         .unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::launcher_probe_parent",
-            ])
+            .args(["--ignored", "--exact", "tests::launcher_probe_parent"])
             .env("MDCAP_LAUNCH_PREFIX", &prefix)
             .env("MDCAP_LAUNCH_JOB", &name)
             .env("MDCAP_LAUNCH_DENIED", "yes")
@@ -1402,4 +1400,3 @@ mod tests {
         assert!(!process_identity_is_alive(identity));
     }
 }
-

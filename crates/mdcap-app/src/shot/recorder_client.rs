@@ -476,6 +476,16 @@ impl<T: Transport> Protocol<T> {
         Ok(())
     }
 
+    fn externally_cancelled(&self, attempt: AttemptId) -> bool {
+        self.status.as_ref().is_some_and(|status| {
+            status.phase == Phase::Cancelled
+                && Some(status.session) == self.session
+                && status
+                    .selection
+                    .is_some_and(|selection| selection.attempt == attempt)
+        })
+    }
+
     /// After sending Accept the picker waits for the reply: a slow reservation must not be
     /// reported as a failure while a recording is being created.
     fn accept_and_wait(
@@ -692,12 +702,18 @@ fn drive_with_heartbeat<T: Transport>(
         }
         if target.is_some() && heartbeat.elapsed() >= interval && ui_active() {
             protocol.command(Command::Snapshot)?;
+            if protocol.externally_cancelled(attempt) {
+                return Ok(LinkEvent::Cancelled);
+            }
             protocol.check_status()?;
             heartbeat = Instant::now();
         }
         match protocol.transport.receive(POLL)? {
             Some(FromRecorder::Status(status)) => {
                 protocol.remember(status)?;
+                if protocol.externally_cancelled(attempt) {
+                    return Ok(LinkEvent::Cancelled);
+                }
                 protocol.check_status()?;
             }
             Some(FromRecorder::ProtocolError(error)) => {
@@ -1265,6 +1281,43 @@ mod tests {
         let result =
             protocol.stop_late_accept_until(selection, Instant::now() + Duration::from_millis(20));
         assert!(matches!(result, Err(reason) if reason.contains("state is unknown")));
+    }
+
+    #[test]
+    fn matching_external_cancel_ends_the_link() {
+        struct ExternalCancel {
+            fake: FakeTransport,
+            armed: bool,
+            emitted: bool,
+        }
+        impl Transport for ExternalCancel {
+            fn send(&mut self, request: &Request) -> Result<(), String> {
+                self.armed |= matches!(request.command, Command::Arm { .. });
+                self.fake.send(request)
+            }
+            fn receive(&mut self, timeout: Duration) -> Result<Option<FromRecorder>, String> {
+                if self.armed && !self.emitted && self.fake.outgoing.is_empty() {
+                    self.emitted = true;
+                    let mut status = self.fake.host.recorder().status().clone();
+                    status.phase = Phase::Cancelled;
+                    status.sequence += 1;
+                    return Ok(Some(FromRecorder::Status(status)));
+                }
+                self.fake.receive(timeout)
+            }
+        }
+        let (sender, inputs) = mpsc::channel();
+        sender.send(Input::Arm(8)).unwrap();
+        let event = drive(
+            ExternalCancel {
+                fake: FakeTransport::new(Shared::default()),
+                armed: false,
+                emitted: false,
+            },
+            inputs,
+        )
+        .unwrap();
+        assert!(matches!(event, LinkEvent::Cancelled));
     }
 
     #[test]
