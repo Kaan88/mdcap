@@ -388,20 +388,11 @@ impl Transport {
             return;
         }
         self.bounds = bounds;
-        let Some(worker) = &self.worker else { return };
-        worker.set_bounds(bounds);
-        // A resize does not seek, so the clock runs on. Pictures made for the old bounds
-        // would be shown letterboxed or clipped, so they are dropped, and the one on
-        // screen is made again from the decoded sample it came from.
-        self.queue.retain(|frame| frame.bounds == bounds);
-        if let Some(frame) = &self.displayed {
-            worker.request(Action::Reconvert(frame.id), bounds);
-        } else if !self.seeking {
-            self.seek(cx, self.position);
-            return;
+        // Rebuild from the current time so pictures prefetched at the old size
+        // are decoded again. An in-flight seek applies the latest size on reply.
+        if !self.seeking {
+            self.seek(cx, self.media_time_now(cx.now()));
         }
-        self.refill();
-        self.schedule(cx);
     }
 
     fn seek(&mut self, cx: &mut Cx<'_, Msg>, target: i64) {
@@ -457,17 +448,16 @@ impl Transport {
         self.pending_seek.take()
     }
 
+    fn seek_answer(&mut self, frame: &Frame) {
+        // The requested time may be inside this picture's span or precede the
+        // first decoded picture (a late track start or damaged GOP).
+        self.position = self.position.max(frame.pts).clamp(0, self.duration);
+    }
+
     fn show(&mut self, frame: Frame) {
         if !self.slider.dragging() && self.duration > 0 {
             self.slider
                 .set((frame.pts as f64 / self.duration as f64) as f32);
-        }
-        if let Some(worker) = &self.worker {
-            worker.displayed(frame.id);
-            // The bounds moved while this picture was on its way.
-            if frame.bounds != self.bounds {
-                worker.request(Action::Reconvert(frame.id), self.bounds);
-            }
         }
         self.displayed = Some(frame);
     }
@@ -484,7 +474,7 @@ impl Transport {
         }
         self.play = !self.play;
         if !self.play {
-            if let Some(frame) = &self.displayed {
+            if !self.seeking && let Some(frame) = &self.displayed {
                 self.position = frame.pts.clamp(0, self.duration);
             }
             self.stop_clock(cx);
@@ -657,6 +647,12 @@ impl Shell {
             return;
         }
         let seeked = matches!(reply.action, Action::Seek(_));
+        if seeked && reply.result.is_err()
+            && let Some(target) = transport.pending_seek.take()
+        {
+            transport.seek(cx, target);
+            return;
+        }
         let redraw = match (reply.action, reply.result) {
             (_, Err(error)) => {
                 self.playback_failed(cx, error);
@@ -664,6 +660,11 @@ impl Shell {
             }
             (Action::Seek(_), Ok(frame)) => {
                 if let Some(frame) = frame {
+                    if frame.bounds != transport.bounds {
+                        transport.seek(cx, transport.pending_seek.unwrap_or(transport.position));
+                        return;
+                    }
+                    transport.seek_answer(&frame);
                     transport.show(frame);
                 }
                 if let Some(target) = transport.answered() {
@@ -683,17 +684,6 @@ impl Shell {
                 transport.refill();
                 transport.schedule(cx);
                 false
-            }
-            (Action::Reconvert(id), Ok(frame)) => {
-                // Another picture may have replaced the one this was asked for.
-                let shown = transport
-                    .displayed
-                    .as_ref()
-                    .is_some_and(|displayed| displayed.id == id);
-                if let (true, Some(frame)) = (shown, frame) {
-                    transport.show(frame);
-                }
-                shown
             }
         };
         if redraw {
@@ -1012,7 +1002,11 @@ impl Shell {
                 } else if self.grab.is_some() {
                     self.release_handle(cx);
                 } else if self.transport.slider.release() {
-                    self.transport.start_clock(cx);
+                    if let Some(target) = self.transport.pending_seek.take() {
+                        self.transport.seek(cx, target);
+                    } else {
+                        self.transport.start_clock(cx);
+                    }
                     cx.request_redraw_all();
                 }
             }
@@ -1777,7 +1771,13 @@ mod tests {
                 if let Some(backend) = backend {
                     assert_eq!(first.backend, backend);
                 }
-                eprintln!("Media Foundation {:?} for {size:?}", first.backend);
+                use mdcap_media::decoder::PicturePath;
+                match first.backend {
+                    Backend::Dxva => assert_eq!(first.path, PicturePath::VideoProcessor),
+                    Backend::Software => assert_eq!(first.path, PicturePath::Processor),
+                    Backend::HardwareMft => {}
+                }
+                eprintln!("Media Foundation {:?} via {:?} for {size:?}", first.backend, first.path);
                 if !fragmented {
                     firsts.push((first.backend, first.picture.pixels.clone()));
                 }
@@ -1834,7 +1834,7 @@ mod tests {
             // reference: neither path may carry a systematic shift, and both stay
             // close to it. The absolute part is looser than rounding because the video
             // processor's chroma filter differs from swscale's on hard colour edges.
-            if firsts.len() == 2 {
+            if !fragmented {
                 let reference = media_tool("ffmpeg.exe")
                     .args([
                         "-v",
@@ -1916,7 +1916,8 @@ mod tests {
                     recv.recv_timeout(Duration::from_secs(15)).unwrap().result
                 };
                 let backend = seek(clip.duration).unwrap().unwrap().backend;
-                assert!(matches!(seek(0), Err(Failure::Playback(_))));
+                let recovered = seek(0).unwrap().unwrap();
+                assert!(recovered.pts > reference[0]);
                 assert_eq!(seek(clip.duration).unwrap().unwrap().backend, backend);
             }
         }
