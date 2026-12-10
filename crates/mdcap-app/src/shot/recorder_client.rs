@@ -470,7 +470,14 @@ impl<T: Transport> Protocol<T> {
                 Phase::Failed | Phase::Cancelled | Phase::Discarded
             )
         {
-            return Err(format!("Recorder stopped: {:?}", status.reason));
+            return Err(status
+                .reason
+                .as_ref()
+                .and_then(mdcap_model::recording::Reason::window_start_notice)
+                .map_or_else(
+                    || format!("Recorder stopped: {:?}", status.reason),
+                    str::to_owned,
+                ));
         }
         Ok(())
     }

@@ -219,7 +219,7 @@ pub struct SourceStats {
     pub timeouts: u64,
     /// Frames that were already queued behind the one delivered (the consumer was late).
     pub queued_behind: u64,
-    /// Frames that used the unscaled fallback after a scaling failure.
+    /// Frames skipped or copied unscaled after a window scaling failure.
     pub scaling_failures: u64,
 }
 

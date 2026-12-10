@@ -165,7 +165,8 @@ impl CapturePipeline for Pipeline {
             if capture_closed(&error, self.display.is_some()) {
                 Reason::TargetClosed
             } else {
-                diagnostic("start capture", error)
+                mdcap_media::reason_for_error(&error)
+                    .unwrap_or_else(|| diagnostic("start capture", error))
             }
         })?;
         self.gate = Some(gate);

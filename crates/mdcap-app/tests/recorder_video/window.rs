@@ -7,13 +7,17 @@ use windows::{
             BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
         },
         System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::*,
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
 
 const WIDTH: usize = 400;
 const HEIGHT: usize = 300;
+const RESIZE: u32 = WM_APP + 1;
 
 struct TestWindow {
     handle: usize,
@@ -26,6 +30,9 @@ impl TestWindow {
         let thread = thread::spawn(move || {
             // SAFETY: This thread owns the test window and pumps its messages.
             unsafe {
+                let previous =
+                    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                assert!(!previous.0.is_null());
                 let instance = GetModuleHandleW(None).unwrap().into();
                 let class = w!("mdcap R14d recorder test");
                 RegisterClassW(&WNDCLASSW {
@@ -68,19 +75,23 @@ impl TestWindow {
         HWND(self.handle as *mut _)
     }
 
-    fn arm(&self, recorder: &mut Recorder) -> Selection {
+    fn target(&self) -> Target {
         let pid = std::process::id();
+        Target::Window {
+            handle: self.handle as u64,
+            process: ProcessIdentity {
+                pid,
+                created_at: mdcap_capture::window_process_created(self.handle, pid).unwrap(),
+            },
+        }
+    }
+
+    fn arm(&self, recorder: &mut Recorder) -> Selection {
         let mut selection = recorder.arm(display_id(), None);
         selection.generation += 1;
         let status = recorder.request(Command::Retarget {
             selection,
-            target: Target::Window {
-                handle: self.handle as u64,
-                process: ProcessIdentity {
-                    pid,
-                    created_at: mdcap_capture::window_process_created(self.handle, pid).unwrap(),
-                },
-            },
+            target: self.target(),
         });
         if status.phase != Phase::Armed {
             recorder.until(|s| s.selection == Some(selection) && s.phase == Phase::Armed);
@@ -90,18 +101,15 @@ impl TestWindow {
 
     fn resize(&self, width: i32, height: i32) {
         // SAFETY: The owner thread is pumping and the window lives until Drop.
-        unsafe {
-            SetWindowPos(
+        let result = unsafe {
+            SendMessageW(
                 self.hwnd(),
-                None,
-                0,
-                0,
-                width,
-                height,
-                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                RESIZE,
+                Some(WPARAM(width as usize)),
+                Some(LPARAM(height as isize)),
             )
-        }
-        .unwrap();
+        };
+        assert_eq!(result.0, 1);
     }
 }
 
@@ -116,6 +124,18 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
     // SAFETY: Runs on the test window thread, and pairs GDI paint and brush calls.
     unsafe {
         match msg {
+            RESIZE => LRESULT(isize::from(
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    w.0 as i32,
+                    l.0 as i32,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .is_ok(),
+            )),
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
@@ -244,5 +264,36 @@ fn live_window_closed_before_accept_discards_empty() {
     assert!(find_file(&recorder.root, CLIP_FILE).is_none());
     assert!(find_file(&recorder.root, PART_FILE).is_none());
     assert!(unfinished_recordings(&recorder.root).unwrap().is_empty());
+    recorder.disconnect_and_wait();
+}
+
+#[test]
+#[ignore = "requires a Windows desktop"]
+fn live_window_hidden_before_accept_reports_minimized() {
+    let window = TestWindow::spawn();
+    let mut recorder = Recorder::spawn();
+    let selection = window.arm(&mut recorder);
+    // SAFETY: The test window remains alive and its owner thread pumps messages.
+    assert!(unsafe { ShowWindow(window.hwnd(), SW_HIDE) }.as_bool());
+    recorder.accept(selection);
+    let failed = recorder.until(|s| s.phase == Phase::Failed);
+    assert_eq!(failed.reason, Some(Reason::TargetMinimized));
+    assert!(find_file(&recorder.root, CLIP_FILE).is_none());
+    recorder.disconnect_and_wait();
+}
+
+#[test]
+#[ignore = "requires a Windows desktop"]
+fn live_window_closed_before_retarget_reports_closed() {
+    let window = TestWindow::spawn();
+    let target = window.target();
+    let mut recorder = Recorder::spawn();
+    let mut selection = recorder.arm(display_id(), None);
+    selection.generation += 1;
+    drop(window);
+    recorder.request(Command::Retarget { selection, target });
+    let failed = recorder.until(|s| s.phase == Phase::Failed);
+    assert_eq!(failed.reason, Some(Reason::TargetClosed));
+    assert_eq!(failed.capture_id, None);
     recorder.disconnect_and_wait();
 }
