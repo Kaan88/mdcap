@@ -89,7 +89,7 @@ fn prime<F, C>(
         }
         first = false;
         match acquire(wait, phase)? {
-            ImageStatus::Empty | ImageStatus::PointerOnly => {}
+            ImageStatus::Empty | ImageStatus::PointerOnly | ImageStatus::Unclear => {}
             ImageStatus::Image(frame, presented) => {
                 phase("read");
                 let copy = keep(&frame);
@@ -440,12 +440,7 @@ impl Warm {
                         return Err(KeyFrameError::LostDetail("output description changed"));
                     }
                     let status = image_once(&duplication, 0).map_err(KeyFrameError::from_native)?;
-                    let arrived = match status {
-                        ImageStatus::Image(frame, presented) => Some((frame, presented)),
-                        // Nothing presented since the last acquisition, which took the copy.
-                        ImageStatus::Empty | ImageStatus::PointerOnly => None,
-                    };
-                    let pick = at_key(arrived, output.primed, key);
+                    let pick = at_key(status, output.primed, key);
                     source = pick.label();
                     let format = if output.float {
                         DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -467,7 +462,10 @@ impl Warm {
                             stage(&adapter.device, &adapter.context, &copy)
                                 .map_err(KeyFrameError::from_native)?
                         }
-                        KeyPick::AfterKey | KeyPick::NoCopy => return Err(KeyFrameError::NoFrame),
+                        KeyPick::AfterKey
+                        | KeyPick::Unclear
+                        | KeyPick::CopyAfterKey
+                        | KeyPick::NoCopy => return Err(KeyFrameError::NoFrame),
                     };
                     drop(duplication);
                     Ok(staging)
@@ -621,6 +619,11 @@ enum KeyPick<F, C> {
     Copy(C),
     /// The screen changed after the key: no key-time image for this output.
     AfterKey,
+    /// A frame without an image whose metadata does not show that nothing was presented: the
+    /// copy may be stale, so this output has no key-time image.
+    Unclear,
+    /// Nothing new, but the copy was presented after the key, so it is not the key's screen.
+    CopyAfterKey,
     /// Nothing new, but the standby start got no copy: as before the copy existed.
     NoCopy,
 }
@@ -631,26 +634,34 @@ impl<F, C> KeyPick<F, C> {
             Self::Fresh(_) => "fresh",
             Self::Copy(_) => "copy",
             Self::AfterKey => "after-key",
+            Self::Unclear => "unclear",
+            Self::CopyAfterKey => "copy-after-key",
             Self::NoCopy => "no-copy",
         }
     }
 }
 
-/// `arrived` is what the zero-timeout acquisition at the key returned: an image and its present
-/// time, or nothing new (a timeout or a pointer-only frame). `copy` is the image taken when the
-/// standby started, with its present time. DXGI accumulates every present since the last
+/// `arrived` is what the zero-timeout acquisition at the key returned. `copy` is the image taken
+/// when the standby started, with its present time. DXGI accumulates every present since the last
 /// acquisition into the next image, so an image presented no later than the key is the screen at
-/// the key, and no image means the copy still is.
-fn at_key<F, C>(arrived: Option<(F, u64)>, copy: Option<(C, u64)>, key: u64) -> KeyPick<F, C> {
+/// the key. Only a timeout or a true pointer-only frame (no present time and no accumulated
+/// frames) means nothing was presented since the copy; a frame with mixed metadata proves
+/// neither, so it falls back like a present after the key. The cold path (`gpu::image`, the
+/// prime) still never takes any frame without an image as the screen.
+fn at_key<F, C>(arrived: ImageStatus<F>, copy: Option<(C, u64)>, key: u64) -> KeyPick<F, C> {
     match (arrived, copy) {
-        (Some((frame, presented)), _) if presented != 0 && presented <= key => {
+        (ImageStatus::Image(frame, presented), _) if presented != 0 && presented <= key => {
             KeyPick::Fresh(frame)
         }
-        (Some(_), _) => KeyPick::AfterKey,
-        (None, Some((copy, presented))) if presented != 0 && presented <= key => {
+        (ImageStatus::Image(..), _) => KeyPick::AfterKey,
+        (ImageStatus::Unclear, _) => KeyPick::Unclear,
+        (ImageStatus::Empty | ImageStatus::PointerOnly, Some((copy, presented)))
+            if presented != 0 && presented <= key =>
+        {
             KeyPick::Copy(copy)
         }
-        (None, _) => KeyPick::NoCopy,
+        (ImageStatus::Empty | ImageStatus::PointerOnly, Some(_)) => KeyPick::CopyAfterKey,
+        (ImageStatus::Empty | ImageStatus::PointerOnly, None) => KeyPick::NoCopy,
     }
 }
 
@@ -1162,46 +1173,112 @@ mod tests {
     const KEY: u64 = 1_000;
     const COPY: Option<(&str, u64)> = Some(("startup copy", 400));
 
+    /// What `image_once_phased` returns for an acquisition's metadata; `None` is a timeout.
+    fn acquired(metadata: Option<(i64, u32)>) -> ImageStatus<&'static str> {
+        match metadata {
+            None => ImageStatus::Empty,
+            Some((present, frames)) if crate::gpu::carries_image(present, frames) => {
+                ImageStatus::Image("new", present as u64)
+            }
+            Some((present, frames)) => crate::gpu::without_image(present, frames),
+        }
+    }
+
+    #[test]
+    fn only_a_timeout_or_a_true_pointer_only_frame_uses_the_startup_copy() {
+        let late = KEY as i64 + 1;
+        // (acquisition at the key, decision) with a copy presented before the key.
+        let table = [
+            (None, "copy"),
+            (Some((0, 0)), "copy"),
+            // Mixed metadata proves neither an image nor that nothing changed: fall back.
+            (Some((900, 0)), "unclear"),
+            (Some((late, 0)), "unclear"),
+            (Some((0, 1)), "unclear"),
+            (Some((0, 3)), "unclear"),
+            (Some((900, 1)), "fresh"),
+            (Some((KEY as i64, 2)), "fresh"),
+            (Some((late, 1)), "after-key"),
+        ];
+        for (metadata, expected) in table {
+            let pick = at_key(acquired(metadata), COPY, KEY);
+            assert_eq!(pick.label(), expected, "{metadata:?}");
+            // Only the copy decision hands out the copy, and only a fresh one a frame.
+            assert_eq!(matches!(pick, KeyPick::Copy(_)), expected == "copy");
+            assert_eq!(matches!(pick, KeyPick::Fresh(_)), expected == "fresh");
+        }
+        // Without a copy nothing new is `no-copy`, and the mixed pairs still fall back.
+        for (metadata, expected) in [
+            (None, "no-copy"),
+            (Some((0, 0)), "no-copy"),
+            (Some((900, 0)), "unclear"),
+            (Some((0, 1)), "unclear"),
+        ] {
+            assert_eq!(
+                at_key(acquired(metadata), None::<(&str, u64)>, KEY).label(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn nothing_new_at_the_key_uses_the_startup_copy() {
-        // A timeout and a pointer-only frame both arrive as `None`.
-        assert_eq!(
-            at_key::<(), _>(None, COPY, KEY),
-            KeyPick::Copy("startup copy")
-        );
+        for nothing in [ImageStatus::Empty, ImageStatus::PointerOnly] {
+            assert_eq!(
+                at_key::<(), _>(nothing, COPY, KEY),
+                KeyPick::Copy("startup copy")
+            );
+        }
         // A copy is never newer than the key; if it were, it could not be the key's screen.
         assert_eq!(
-            at_key::<(), _>(None, Some(("copy", KEY + 1)), KEY),
-            KeyPick::NoCopy
+            at_key::<(), _>(ImageStatus::Empty, Some(("copy", KEY + 1)), KEY),
+            KeyPick::CopyAfterKey
         );
+        assert_eq!(KeyPick::<(), ()>::CopyAfterKey.label(), "copy-after-key");
     }
 
     #[test]
     fn a_frame_presented_by_the_key_replaces_the_startup_copy() {
-        assert_eq!(at_key(Some(("new", 900)), COPY, KEY), KeyPick::Fresh("new"));
-        assert_eq!(at_key(Some(("new", KEY)), COPY, KEY), KeyPick::Fresh("new"));
+        assert_eq!(
+            at_key(ImageStatus::Image("new", 900), COPY, KEY),
+            KeyPick::Fresh("new")
+        );
+        assert_eq!(
+            at_key(ImageStatus::Image("new", KEY), COPY, KEY),
+            KeyPick::Fresh("new")
+        );
     }
 
     #[test]
-    fn a_frame_presented_after_the_key_falls_back_even_with_a_copy() {
+    fn a_frame_presented_after_the_key_or_with_unclear_metadata_falls_back_even_with_a_copy() {
         assert_eq!(
-            at_key(Some(("late", KEY + 1)), COPY, KEY),
+            at_key(ImageStatus::Image("late", KEY + 1), COPY, KEY),
             KeyPick::AfterKey
         );
-        // A pointer-only frame has no present time; it never counts as an image.
-        assert_eq!(at_key(Some(("pointer", 0)), COPY, KEY), KeyPick::AfterKey);
+        // An image without a present time is never taken as the key's screen.
+        assert_eq!(
+            at_key(ImageStatus::Image("unstamped", 0), COPY, KEY),
+            KeyPick::AfterKey
+        );
+        assert_eq!(
+            at_key::<(), _>(ImageStatus::Unclear, COPY, KEY),
+            KeyPick::Unclear
+        );
         assert_eq!(KeyPick::<(), ()>::AfterKey.label(), "after-key");
     }
 
     #[test]
     fn without_a_startup_copy_the_key_behaves_as_before() {
-        assert_eq!(at_key::<(), &str>(None, None, KEY), KeyPick::NoCopy);
         assert_eq!(
-            at_key(Some(("new", 900)), None::<((), u64)>, KEY),
+            at_key::<(), &str>(ImageStatus::Empty, None, KEY),
+            KeyPick::NoCopy
+        );
+        assert_eq!(
+            at_key(ImageStatus::Image("new", 900), None::<((), u64)>, KEY),
             KeyPick::Fresh("new")
         );
         assert_eq!(
-            at_key(Some(((), KEY + 1)), None::<((), u64)>, KEY),
+            at_key(ImageStatus::Image((), KEY + 1), None::<((), u64)>, KEY),
             KeyPick::AfterKey
         );
     }
@@ -1211,8 +1288,11 @@ mod tests {
         // The selected output still has its copy while an unselected one changed after the key;
         // which outputs matter is decided later from the selection (shot.rs).
         let outputs = [
-            (None, COPY),
-            (Some(("late", KEY + 5)), Some(("other copy", 400))),
+            (ImageStatus::Empty, COPY),
+            (
+                ImageStatus::Image("late", KEY + 5),
+                Some(("other copy", 400)),
+            ),
         ];
         let picks: Vec<_> = outputs
             .into_iter()

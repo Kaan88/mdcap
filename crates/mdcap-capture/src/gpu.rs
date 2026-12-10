@@ -330,13 +330,29 @@ impl Drop for Acquired {
 /// One `AcquireNextFrame` result. `Image` carries the frame and its `LastPresentTime`.
 pub(crate) enum ImageStatus<F = Acquired> {
     Image(F, u64),
+    /// A frame with neither a present time nor accumulated frames: only the pointer changed.
     PointerOnly,
+    /// A frame without an image whose metadata disagrees: a present time with no accumulated
+    /// frames, or accumulated frames with no present time. It is not an image, and it is not
+    /// proof that nothing was presented either.
+    Unclear,
+    /// The wait timed out: nothing new since the last acquisition.
     Empty,
 }
 
 /// A pointer-only acquisition is not a desktop image, even on the first acquisition.
 pub(crate) fn carries_image(last_present: i64, accumulated: u32) -> bool {
     last_present != 0 && accumulated > 0
+}
+
+/// Classifies a frame that does not [carry an image](carries_image). Only a frame with neither a
+/// present time nor accumulated frames is pointer-only; the mixed pairs are [`ImageStatus::Unclear`].
+pub(crate) fn without_image<F>(last_present: i64, accumulated: u32) -> ImageStatus<F> {
+    if last_present == 0 && accumulated == 0 {
+        ImageStatus::PointerOnly
+    } else {
+        ImageStatus::Unclear
+    }
 }
 
 pub(crate) fn image_once(
@@ -365,7 +381,7 @@ pub(crate) fn image_once_phased(
         if !carries_image(info.LastPresentTime, info.AccumulatedFrames) {
             phase("release");
             dup.ReleaseFrame()?;
-            return Ok(ImageStatus::PointerOnly);
+            return Ok(without_image(info.LastPresentTime, info.AccumulatedFrames));
         }
         let texture = resource
             .ok_or_else(|| {
@@ -405,7 +421,7 @@ pub(crate) fn image(
         first = false;
         match image_once(dup, timeout).map_err(context("AcquireNextFrame"))? {
             ImageStatus::Empty => {}
-            ImageStatus::PointerOnly => *pointers += 1,
+            ImageStatus::PointerOnly | ImageStatus::Unclear => *pointers += 1,
             ImageStatus::Image(frame, _) => {
                 deadline.remaining()?;
                 return Ok(frame);
