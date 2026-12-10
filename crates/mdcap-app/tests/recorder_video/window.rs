@@ -4,7 +4,8 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
+            BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
+            PAINTSTRUCT, UpdateWindow,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -18,14 +19,19 @@ use windows::{
 const WIDTH: usize = 400;
 const HEIGHT: usize = 300;
 const RESIZE: u32 = WM_APP + 1;
+const FLASH: u32 = WM_APP + 2;
 
-struct TestWindow {
+pub(super) struct TestWindow {
     handle: usize,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl TestWindow {
     fn spawn() -> Self {
+        Self::open(100, 100, false)
+    }
+
+    pub(super) fn open(x: i32, y: i32, topmost: bool) -> Self {
         let (send, ready) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
             // SAFETY: This thread owns the test window and pumps its messages.
@@ -43,12 +49,17 @@ impl TestWindow {
                     ..Default::default()
                 });
                 let hwnd = CreateWindowExW(
-                    WS_EX_NOACTIVATE,
+                    WS_EX_NOACTIVATE
+                        | if topmost {
+                            WS_EX_TOPMOST
+                        } else {
+                            WINDOW_EX_STYLE(0)
+                        },
                     class,
                     class,
                     WS_POPUP,
-                    100,
-                    100,
+                    x,
+                    y,
                     WIDTH as i32,
                     HEIGHT as i32,
                     None,
@@ -73,6 +84,12 @@ impl TestWindow {
 
     fn hwnd(&self) -> HWND {
         HWND(self.handle as *mut _)
+    }
+
+    pub(super) fn flash(&self, visible: bool) {
+        let painted =
+            unsafe { SendMessageW(self.hwnd(), FLASH, Some(WPARAM(visible.into())), None) };
+        assert_eq!(painted.0, 1);
     }
 
     fn target(&self) -> Target {
@@ -124,6 +141,11 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
     // SAFETY: Runs on the test window thread, and pairs GDI paint and brush calls.
     unsafe {
         match msg {
+            FLASH => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, w.0 as isize);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(isize::from(UpdateWindow(hwnd).as_bool()))
+            }
             RESIZE => LRESULT(isize::from(
                 SetWindowPos(
                     hwnd,
@@ -141,7 +163,12 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 let dc = BeginPaint(hwnd, &mut paint);
                 let mut bounds = RECT::default();
                 let _ = GetClientRect(hwnd, &mut bounds);
-                for (i, rgb) in [0x0000ff, 0x00ff00, 0xff0000].into_iter().enumerate() {
+                let colours = if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                    [0x0000ff, 0x00ff00, 0xff0000]
+                } else {
+                    [0xffffff; 3]
+                };
+                for (i, rgb) in colours.into_iter().enumerate() {
                     let rect = RECT {
                         left: bounds.right * i as i32 / 3,
                         right: bounds.right * (i as i32 + 1) / 3,

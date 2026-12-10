@@ -11,6 +11,18 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
 };
 
+/// The user's Videos/Screen Recordings folder, including redirected known folders.
+pub fn recordings_folder() -> io::Result<PathBuf> {
+    // SAFETY: The shell allocates the returned string with the COM allocator.
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DONT_VERIFY, None)
+            .map_err(io::Error::other)?;
+        let value = path.to_string();
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(PathBuf::from(value.map_err(io::Error::other)?).join("Screen Recordings"))
+    }
+}
+
 /// Gets the user's real Pictures directory and appends `Screenshots` without creating it.
 pub fn default_folder() -> io::Result<PathBuf> {
     // SAFETY: The shell returns an owned string, read before freeing it with its matching allocator.
@@ -23,17 +35,6 @@ pub fn default_folder() -> io::Result<PathBuf> {
     }
 }
 
-/// Gets the user's Videos known folder without creating the recordings folder.
-pub fn default_recording_folder() -> io::Result<PathBuf> {
-    // SAFETY: The shell returns an owned string which is freed with its matching allocator.
-    unsafe {
-        let path = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DONT_VERIFY, None)
-            .map_err(io::Error::other)?;
-        let value = path.to_string();
-        CoTaskMemFree(Some(path.0.cast()));
-        Ok(PathBuf::from(value.map_err(io::Error::other)?).join("Screen Recordings"))
-    }
-}
 
 /// The name of a recording's flat copy, without its extension: the default template filled
 /// from the recording's time and source, as the screenshot copy is named.
@@ -93,7 +94,7 @@ mod tests {
         if let Ok(path) = default_folder() {
             assert!(path.ends_with("Screenshots"));
         }
-        if let Ok(path) = default_recording_folder() {
+        if let Ok(path) = recordings_folder() {
             assert!(path.ends_with("Screen Recordings"));
         }
     }

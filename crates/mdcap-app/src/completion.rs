@@ -83,7 +83,7 @@ impl Settings {
                 instance,
             },
             None => Self {
-                destination: mdcap_library::default_recording_folder()?,
+                destination: mdcap_library::recordings_folder()?,
                 editor,
                 instance,
             },

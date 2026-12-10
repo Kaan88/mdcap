@@ -18,7 +18,7 @@ journal, the clipboard, the folder copy, the notice), with the durability order,
 and the picture rebuild described below. **Not built yet:** every annotation tool, size
 presets, freeform, scrolling, "window alone", the pointer layer, Save as, pin, text
 recognition, Record, the main window and screenshot editor (the thumbnail click remains a stub).
-The recording editor has a shell but no playback or trim yet. Unbuilt keys and menu items say
+The recording editor plays, seeks and trims one kept range (`cuts.txt`; no sound or export yet). Unbuilt keys and menu items say
 "not built yet". The pure crates are listed under
 [Crates](#crates). Statements about how Windows behaves that the
 spikes measured on the owner's PC say so and give the number; the others are still from
@@ -508,9 +508,13 @@ keeping a reference in view.
   offers since build 20348 (Microsoft's documentation also gives 20438 in one place; not tested). AAC in the MP4. A
   sound level mark on the bar shows that sound is arriving. Measured in S5 with two test tones:
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
-  0.6 ms within a run, but the fixed offset between sound and the render clock was between about 5
-  and 13 ms and differed from run to run, so **the recorder measures the offset in each recording**
-  and does not assume one.
+  0.6 ms within a run; the fixed offset between the loopback stamps and the render clock was
+  between about 5 and 13 ms and differed from run to run. **The recorder places sound by the
+  loopback stamps and accepts that offset**: in R15's live flash-and-click tests the sound sat
+  about +9 ms (steady stream) or about +1 ms (stream started during the take) from the render
+  clock, inside the 20 ms budget, which those tests check for display and region takes, live,
+  finished and recovered. The recorder cannot see another program's render clock, so it does not
+  correct for the offset; each take's log records the loopback delivery delay and clock fit.
 - **Placing the sound in time** (S5, second round). The system-mix "discontinuities" were not lost
   sound: the flag came only on the first packet, and the gaps and overlaps came from placing every
   packet by its QPC timestamp, which jittered by about ±40 frames while the device position moved
@@ -554,7 +558,7 @@ The arrows step frame by frame. The preview plays the sound, in step with the pi
 - **MP4, exact (post-v1):** the kept parts are encoded again on the GPU (fast for short clips), in the
   recording's codec or another of the three; H.264 here is the way to make a copy that plays
   anywhere from an AV1 recording.
-- **MP4, without re-encoding:** cuts snap to the nearest key frames (about a second apart); no
+- **MP4, without re-encoding:** the start snaps to the preceding keyframe and the end to a decode-safe frame boundary; no
   quality is lost and it is instant.
 - **Animated WebP (post-v1):** made in the helper program, with a choice of size, frame rate and quality,
   and the resulting file size shown before it is written.
@@ -779,7 +783,7 @@ picture can be had as well.
 - A recording opens in the trim editor instead.
 - Settings is a page of the same window (the toolkit's inline settings form), reached from the
   gear in the title row: Keys, Screenshots, Recording, Library, Appearance, About.
-- The window follows the toolkit's look: its own title row, Mica behind the chrome, light, dark
+- The window follows the toolkit's look: its own title row, acrylic behind the chrome (flat colours when unfocused, under high contrast or with transparency off), light, dark
   or the system's.
 
 ## Architecture

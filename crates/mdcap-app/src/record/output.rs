@@ -1,6 +1,7 @@
 //! The recording's mux, durable file queue, and progress acknowledgments.
 
 use super::*;
+use mdcap_audio::AacPacket;
 use mdcap_library::{RecEvent, RecFileWorker};
 use mdcap_media::encoder::EncodedFrame;
 use mdcap_model::recording::DurableProgress;
@@ -43,6 +44,10 @@ impl Output {
         self.mux.skipped()
     }
 
+    pub(super) fn has_video(&self) -> bool {
+        self.mux.movie().video().is_some()
+    }
+
     pub(super) fn writable(&self) -> bool {
         let status = self.file.status();
         status.failed.is_none() && !status.stalled
@@ -60,6 +65,10 @@ impl Output {
             })
             .map_err(|e| diagnostic("mux video", e))?;
         self.queue(bytes)
+    }
+
+    pub(super) fn push_audio(&mut self, packet: &AacPacket) {
+        self.mux.push_audio(&packet.data, packet.time_100ns);
     }
 
     pub(super) fn finish(&mut self, end: Option<i64>) -> Result<(), Reason> {
