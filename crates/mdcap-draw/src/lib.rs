@@ -1046,19 +1046,23 @@ mod tests {
     #[test]
     fn painted_hover_is_contained_in_the_device_hit_rectangle() {
         let mut draw = Draw::recording(true);
-        for dpi in [120, 144, 168] {
-            let w = (650 * dpi + 48) / 96;
-            let h = (44 * dpi + 48) / 96;
+        for dpi in [106, 120, 144, 168] {
+          for logical_width in [300, 650, 651, 652, 653] {
+            let w = (logical_width * dpi + 48) / 96;
+            let h = (recording_controls_height(logical_width) * dpi + 48) / 96;
             let mut view = RecordingControls { text: "0:12", short_text: "0:12", minimal_text: "0:12", sound_level: None, confirm: false, pause_label: Some("Pause"), hover: None, pressed: None };
             let base = draw.recording_controls(Rect::new(0, 0, w, h), dpi as u32, &view).unwrap();
             view.hover = Some(2);
             let hover = draw.recording_controls(Rect::new(0, 0, w, h), dpi as u32, &view).unwrap();
             let hit = recording_control_buttons_px(w, h, dpi as u32)[2];
             let mut changed = 0;
+            let mut min_x = w; let mut min_y = h; let mut max_x = 0; let mut max_y = 0;
             for (i, (a, b)) in base.bgra.as_chunks::<4>().0.iter().zip(hover.bgra.as_chunks::<4>().0.iter()).enumerate() {
-                if a != b { let p = Pt::new(i as i32 % w, i as i32 / w); assert!(hit.contains(p), "{dpi} {p:?} {hit:?}"); changed += 1; }
+                if a != b { let p = Pt::new(i as i32 % w, i as i32 / w); assert!(hit.contains(p), "{dpi} {p:?} {hit:?}"); min_x = min_x.min(p.x); min_y = min_y.min(p.y); max_x = max_x.max(p.x); max_y = max_y.max(p.y); changed += 1; }
             }
             assert!(changed > 0);
+            assert_eq!((min_x, min_y, max_x + 1, max_y + 1), (hit.x, hit.y, hit.right(), hit.bottom()), "{dpi}");
+          }
         }
     }
     #[test]

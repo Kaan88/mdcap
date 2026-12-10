@@ -111,6 +111,9 @@ fn wake_editor_waiters() {
 fn editor_ready(queued: bool, active: bool, capture: bool, connecting: bool) -> bool {
     !(queued || active || capture || connecting)
 }
+fn editor_reply(ready: Option<bool>, register: impl FnOnce() -> bool) -> usize {
+    if ready.unwrap_or(true) { 1 } else if register() { 2 } else { 0 }
+}
 
 /// What the resident is started with.
 pub struct Config {
@@ -1528,11 +1531,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let queued = REQUESTS.with(|q| !q.borrow().is_empty());
                     let ready = with_app(|a| {
                         editor_ready(queued, a.recording.active(), a.standby.capture_pending(), a.watcher.as_ref().is_some_and(|watcher| watcher.connecting()))
-                    }).unwrap_or(true);
-                    if ready { 1 } else if let Ok(signal) = mdcap_recorder_ipc::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}")) {
-                        EDITOR_WAITERS.with(|waiters| waiters.borrow_mut().push(signal));
-                        2
-                    } else { 0 }
+                    });
+                    editor_reply(ready, || {
+                        if let Ok(signal) = mdcap_recorder_ipc::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}")) {
+                            EDITOR_WAITERS.with(|waiters| waiters.borrow_mut().push(signal));
+                            true
+                        } else { false }
+                    })
                 },
                 Some(r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
@@ -1627,6 +1632,10 @@ mod recording_tip_tests {
         assert!(!editor_ready(false, true, false, false));
         assert!(!editor_ready(false, false, true, false));
         assert!(!editor_ready(false, false, false, true));
+        assert_eq!(editor_reply(Some(false), || true), 2);
+        assert_eq!(editor_reply(Some(false), || false), 0);
+        assert_eq!(editor_reply(None, || panic!("unknown tray state must not wait")), 1);
+        assert_eq!(editor_reply(Some(true), || panic!("ready tray must not register")), 1);
     }
     #[test]
     fn timer_update_contains_only_tooltip_flags() {
