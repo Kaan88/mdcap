@@ -776,6 +776,9 @@ unsafe fn place() {
 }
 unsafe extern "system" fn edge_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        if msg == WM_CLOSE {
+            return LRESULT(0);
+        }
         if msg == WM_MOUSEACTIVATE {
             return LRESULT(MA_NOACTIVATE as isize);
         }

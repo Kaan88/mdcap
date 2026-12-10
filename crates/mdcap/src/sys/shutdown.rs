@@ -76,37 +76,36 @@ fn running() -> Result<Running, String> {
     Ok(running)
 }
 
-/// Exit codes for Setup: 0 already closed, 10 closed with a local resident to
-/// restart on update, 1 still running, 2 unable to verify.
+/// Exit codes for Setup: 0 closed, 1 still running, 2 unable to verify.
+/// Add 10 if the local resident acknowledged quit.
 pub(super) fn for_setup(title: &str) -> i32 {
     match quit_and_wait(title) {
-        Ok(Some(true)) => 10,
-        Ok(Some(false)) => 0,
-        Ok(None) => 1,
-        Err(error) => {
+        Ok((acknowledged, still_running)) => i32::from(acknowledged) * 10 + i32::from(still_running),
+        Err((acknowledged, error)) => {
             super::console();
             eprintln!("mdcap: {error}");
-            2
+            2 + i32::from(acknowledged) * 10
         }
     }
 }
 
-fn quit_and_wait(title: &str) -> Result<Option<bool>, String> {
+fn quit_and_wait(title: &str) -> Result<(bool, bool), (bool, String)> {
     let until = Instant::now() + Duration::from_secs(12);
-    let mut state = running()?;
-    let had_resident = !state.local_residents.is_empty();
-    if had_resident
+    let mut state = running().map_err(|error| (false, error))?;
+    let acknowledged = if !state.local_residents.is_empty()
         && let Some(hwnd) = single::find(title, 2_000)
         && state.local_residents.contains(&single::window_pid(hwnd))
     {
-        let _ = single::send(hwnd, &Request::Quit);
-    }
+        single::send(hwnd, &Request::Quit)
+    } else {
+        false
+    };
     while state.any {
         if Instant::now() >= until {
-            return Ok(None);
+            return Ok((acknowledged, true));
         }
         thread::sleep(Duration::from_millis(200));
-        state = running()?;
+        state = running().map_err(|error| (acknowledged, error))?;
     }
-    Ok(Some(had_resident))
+    Ok((acknowledged, false))
 }

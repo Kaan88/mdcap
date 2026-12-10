@@ -843,8 +843,8 @@ pub fn next_event(timeout: Option<u32>) -> Result<Event> {
             WM_HOTKEY => BINDINGS
                 .get(message.wParam.0)
                 .map_or(Event::Wake, |b| Event::Key(b.2)),
-            WM_QUIT | WM_CLOSE | WM_DISPLAYCHANGE => Event::Close,
-            WAKE => Event::Wake,
+            WM_QUIT | WM_DISPLAYCHANGE => Event::Close,
+            WM_CLOSE | WAKE => Event::Wake,
             _ => {
                 DispatchMessageW(&message);
                 Event::Wake
@@ -912,7 +912,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
             LRESULT(0)
         }
-        WM_CLOSE | WM_DISPLAYCHANGE => {
+        WM_CLOSE => LRESULT(0),
+        WM_DISPLAYCHANGE => {
             CLOSE_REQUESTED.set(true);
             // SAFETY: This posts a wake to the current GUI thread without borrowed data.
             unsafe {
@@ -1220,18 +1221,20 @@ mod tests {
     }
 
     #[test]
-    fn pending_sent_closes_become_model_events_without_relying_on_posted_windows_messages() {
+    fn sent_display_change_closes_but_external_close_is_ignored() {
         let _ = Wake::current();
-        for message in [WM_DISPLAYCHANGE, WM_CLOSE] {
-            // SAFETY: The two branches ignore HWND and use only the calling thread's queue.
-            unsafe {
-                window_proc(HWND::default(), message, WPARAM(0), LPARAM(0));
-            }
-            assert!(close_requested());
-            assert!(matches!(next_event(Some(0)).unwrap(), Event::Close));
+        // SAFETY: Both branches ignore HWND and use only the calling thread's queue.
+        unsafe {
+            window_proc(HWND::default(), WM_CLOSE, WPARAM(0), LPARAM(0));
             assert!(!close_requested());
+            PostThreadMessageW(GetCurrentThreadId(), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
             assert!(matches!(next_event(Some(0)).unwrap(), Event::Wake));
+            window_proc(HWND::default(), WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
         }
+        assert!(close_requested());
+        assert!(matches!(next_event(Some(0)).unwrap(), Event::Close));
+        assert!(!close_requested());
+        assert!(matches!(next_event(Some(0)).unwrap(), Event::Wake));
     }
 
     #[test]

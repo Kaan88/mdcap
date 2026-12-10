@@ -5,7 +5,11 @@ mdcap is a screenshot and screen-recording tool for Windows 11 x64. Start
 and tray menu ready and launches `mdcap-app.exe` for capture, recording and
 editing.
 
-See the [beta release notes](docs/release-notes/0.1.0-beta.1.md) and the
+The Windows 11 x64 build includes its Visual C++ runtime. The capture library
+and local state are in `%LOCALAPPDATA%\mdcap`. The optional hotkey table is
+`%APPDATA%\mdcap\keys.txt`. Uninstall preserves those files and exports.
+
+See the [beta release notes](docs/release-notes/0.1.0.md) and the
 [release guide](docs/RELEASE.md).
 
 ## Hub

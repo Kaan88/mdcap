@@ -9,6 +9,7 @@
 
 pub mod child;
 pub mod log;
+pub mod maintenance;
 pub mod recording;
 pub mod recovery;
 pub mod registry;
@@ -249,15 +250,34 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
             }
         }
         Command::Run => match single::claim(&mutex) {
-            Ok(Some(_held)) => resident::Resident::run(resident::Config {
-                keys_given: options.keys.is_some(),
-                keys: options.keys.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_keys),
-                app: options.app.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_app),
-                log: options.log.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_log),
-                title,
-                instance: options.instance,
-                recovery_library: options.library.map(|path| PathBuf::from(absolute(&path))),
-            }),
+            Ok(Some(_held)) => {
+                let _launch = match maintenance::launch() {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        console();
+                        eprintln!("mdcap cannot start during setup or while its launch gate is unavailable: {error}");
+                        return 1;
+                    }
+                };
+                if options.instance.is_none()
+                    && let Ok(value) = maintenance::restart_value()
+                {
+                    let _ = registry::write(
+                        maintenance::REGISTRY_KEY,
+                        &value,
+                        &crate::takeover::Val::Absent,
+                    );
+                }
+                resident::Resident::run(resident::Config {
+                    keys_given: options.keys.is_some(),
+                    keys: options.keys.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_keys),
+                    app: options.app.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_app),
+                    log: options.log.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_log),
+                    title,
+                    instance: options.instance,
+                    recovery_library: options.library.map(|path| PathBuf::from(absolute(&path))),
+                })
+            }
             Ok(None) => match single::find(&title, 2_000) {
                 Some(hwnd) if single::send(hwnd, &Request::Menu) => 0,
                 _ => 1,

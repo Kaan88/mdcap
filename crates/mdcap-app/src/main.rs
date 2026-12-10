@@ -20,6 +20,14 @@ mod shot;
 mod ui;
 
 fn main() {
+    #[cfg(windows)]
+    let _launch = match mdcap::sys::maintenance::launch() {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("mdcap-app cannot start during setup or while its launch gate is unavailable: {error}");
+            std::process::exit(1);
+        }
+    };
     let mut args = std::env::args_os().skip(1);
     let status = match args
         .next()

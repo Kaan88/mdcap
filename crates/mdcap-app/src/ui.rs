@@ -162,35 +162,17 @@ struct SaveProgress {
     status: SaveStatus,
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum ExportClose {
-    #[default]
-    Idle,
-    Waiting,
-    TimedOut,
-}
-
 #[derive(Default)]
 struct CloseProgress {
     requested: bool,
     force_trim: bool,
-    export: ExportClose,
 }
 
 impl CloseProgress {
     fn can_close(&self, save: &SaveProgress, exporting: bool) -> bool {
         self.requested
             && (save.status == SaveStatus::Saved || self.force_trim)
-            && (!exporting || self.export == ExportClose::TimedOut)
-    }
-
-    fn begin_export_wait(&mut self, cancel: &AtomicBool) -> bool {
-        if self.export != ExportClose::Idle {
-            return false;
-        }
-        self.export = ExportClose::Waiting;
-        cancel.store(true, Ordering::Relaxed);
-        true
+            && !exporting
     }
 
     fn waiting_for_save(&self, save: &SaveProgress) -> bool {
@@ -423,8 +405,6 @@ const OPEN_DEADLINE: &str = "open recording deadline";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const SAVE_DEADLINE: &str = "close after saving trim";
 const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
-const CLOSE_EXPORT: &str = "close export";
-const CLOSE_EXPORT_WAIT: Duration = Duration::from_secs(3);
 const DEFAULT_REFRESH: Duration = Duration::from_nanos(16_666_667);
 /// With sound, a play holds its first picture until the device's first reading, but no
 /// longer than this; then it runs on the silent clock.
@@ -1350,7 +1330,20 @@ impl Shell {
         self.begin_close(cx, false);
     }
 
+    fn allows_close(&mut self) -> bool {
+        if self.exporting.is_some() {
+            self.export_note = Some("Export in progress. Wait for it to finish before closing.".into());
+            false
+        } else {
+            true
+        }
+    }
+
     fn begin_close(&mut self, cx: &mut Cx<'_, Msg>, force_trim: bool) {
+        if !self.allows_close() {
+            cx.request_redraw_all();
+            return;
+        }
         let was_waiting = self.closing.waiting_for_save(&self.save);
         self.pause_for_close(cx.now(), force_trim);
         cx.cancel_timer(PRESENT);
@@ -1363,11 +1356,6 @@ impl Shell {
         }
         if self.closing.waiting_for_save(&self.save) && !was_waiting {
             cx.timer_at(SAVE_DEADLINE, cx.now() + SAVE_TIMEOUT);
-        }
-        if let Some(cancel) = &self.exporting
-            && self.closing.begin_export_wait(cancel)
-        {
-            cx.timer_at(CLOSE_EXPORT, cx.now() + CLOSE_EXPORT_WAIT);
         }
         self.finish_close_if_ready(cx);
         cx.request_redraw_all();
@@ -1927,12 +1915,6 @@ impl App for Shell {
                     .exporting
                     .take()
                     .is_some_and(|c| c.load(Ordering::Relaxed));
-                if self.closing.requested {
-                    cx.cancel_timer(CLOSE_EXPORT);
-                    self.finish_close_if_ready(cx);
-                    cx.request_redraw_all();
-                    return;
-                }
                 if self.export_range.take().is_none() {
                     cx.request_redraw_all();
                     return;
@@ -2022,11 +2004,7 @@ impl App for Shell {
         self.transport.presented(report);
     }
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
-        if name == CLOSE_EXPORT && self.closing.export == ExportClose::Waiting {
-            self.closing.export = ExportClose::TimedOut;
-            self.finish_close_if_ready(cx);
-            cx.request_redraw_all();
-        } else if name == PRESENT {
+        if name == PRESENT {
             self.transport.refresh(cx);
             self.kick_thumbs(cx);
         }
@@ -2331,6 +2309,8 @@ impl Shell {
         } else if let Some(cancel) = &self.exporting {
             let status = if cancel.load(Ordering::Relaxed) {
                 "Cancelling export…".into()
+            } else if let Some(note) = &self.export_note {
+                note.clone()
             } else {
                 format!("Exporting {}% — press Cancel to stop", self.export_progress)
             };
@@ -2512,16 +2492,6 @@ pub fn run(args: Vec<OsString>) -> i32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    #[test]
-    fn close_requests_cancel_once_and_has_a_bounded_deadline() {
-        let cancel = AtomicBool::new(false);
-        let mut closing = CloseProgress::default();
-        assert!(closing.begin_export_wait(&cancel));
-        assert!(cancel.load(Ordering::Relaxed));
-        assert!(!closing.begin_export_wait(&cancel));
-        assert_eq!(CLOSE_EXPORT_WAIT, Duration::from_secs(3));
-    }
-
     fn editor_playing_sound(now: Instant) -> Shell {
         let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), LIGHT);
         let transport = &mut shell.transport;
@@ -2566,32 +2536,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sound_stays_paused_until_the_trim_and_export_close_gates_are_clear() {
+    fn external_close_during_export_shows_feedback_without_cancelling() {
+        let mut shell = editor_playing_sound(Instant::now());
+        let cancel = Arc::new(AtomicBool::new(false));
+        shell.exporting = Some(Arc::clone(&cancel));
+        assert!(!shell.allows_close());
+        assert!(!shell.closing.requested);
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(shell.footer_status().unwrap().contains("before closing"));
+        shell.exporting = None;
+        assert!(shell.allows_close());
+    }
+
+    #[test]
+    fn sound_stays_paused_until_the_trim_close_gate_is_clear() {
         let now = Instant::now();
         let mut shell = editor_playing_sound(now);
         shell.save = SaveProgress {
             edit: 2,
             status: SaveStatus::Saving,
         };
-        let exporting = Arc::new(AtomicBool::new(false));
-        shell.exporting = Some(Arc::clone(&exporting));
         shell.pause_for_close(now, false);
-        assert!(shell.closing.begin_export_wait(&exporting));
-        assert!(exporting.load(Ordering::Relaxed));
-        assert!(!shell.closing.can_close(&shell.save, true));
+        assert!(!shell.closing.can_close(&shell.save, false));
         assert!(!shell.save.acknowledge(1, &Ok(())));
         assert!(shell.save.acknowledge(2, &Ok(())));
-        assert!(
-            !shell.closing.can_close(&shell.save, true),
-            "export still pending"
-        );
-        shell.closing.export = ExportClose::TimedOut;
-        assert!(shell.closing.can_close(&shell.save, true));
+        assert!(shell.closing.can_close(&shell.save, false));
 
         shell.save.status = SaveStatus::Conflict;
         assert!(
             !shell.closing.can_close(&shell.save, false),
-            "trim still pending after export"
+            "trim still pending"
         );
         shell.pause_for_close(now, true);
         assert!(shell.closing.can_close(&shell.save, false));
@@ -2607,8 +2581,6 @@ pub(crate) mod tests {
             requested: true,
             ..CloseProgress::default()
         };
-        let cancel = AtomicBool::new(false);
-        assert!(closing.begin_export_wait(&cancel));
         let mut save = SaveProgress {
             edit: 2,
             status: SaveStatus::Saving,
@@ -2636,21 +2608,9 @@ pub(crate) mod tests {
         );
         assert!(closing.can_close(&save, false));
         closing.force_trim = false;
-        closing.export = ExportClose::TimedOut;
-        assert!(
-            !closing.can_close(&save, true),
-            "export timed out but save failed"
-        );
         save.status = SaveStatus::Saving;
         save.edit = 3;
-        assert!(
-            !closing.can_close(&save, true),
-            "export timed out but save is still pending"
-        );
         assert!(save.acknowledge(3, &Ok(())));
-        assert!(closing.can_close(&save, true));
-
-        closing.export = ExportClose::Waiting;
         assert!(
             !closing.can_close(&save, true),
             "save completed before export"

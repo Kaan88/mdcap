@@ -136,7 +136,7 @@ pub fn saved(backup: &Path) -> Result<Vec<Saved>, String> {
         )
     })?;
     let (saved, bad) = takeover::read_backup(&text);
-    if !bad.is_empty() || saved.is_empty() || !takeover::only_known(&saved) {
+    if !bad.is_empty() || !takeover::complete_backup(&saved) {
         return Err(format!(
             "the backup {} is damaged; to undo by hand:\n{}",
             backup.display(),
@@ -168,7 +168,9 @@ pub fn restore(backup: &Path) -> Result<Vec<String>, String> {
     if failed {
         return Err(done.join("\n"));
     }
-    let _ = std::fs::remove_file(backup);
+    std::fs::remove_file(backup).map_err(|error| {
+        format!("The Windows keys were restored, but the backup {} could not be removed: {error}", backup.display())
+    })?;
     Ok(done)
 }
 

@@ -221,13 +221,13 @@ pub fn read_backup(text: &str) -> (Vec<Saved>, Vec<usize>) {
     (saved, bad)
 }
 
-/// Whether a backup names only values the takeover changes, so restoring it can never write
-/// anywhere else in the registry even if the file was edited.
-pub fn only_known(saved: &[Saved]) -> bool {
+/// Require each takeover value exactly once before any registry write.
+pub fn complete_backup(saved: &[Saved]) -> bool {
     let known = changes();
-    saved
-        .iter()
-        .all(|s| known.iter().any(|c| c.key == s.key && c.value == s.value))
+    saved.len() == known.len()
+        && known.iter().all(|c| {
+            saved.iter().filter(|s| c.key == s.key && c.value == s.value).count() == 1
+        })
 }
 
 /// The message box text before taking the keys: what changes (with the values now), that
@@ -356,7 +356,9 @@ mod tests {
         );
         assert_eq!(read_backup(&text), (saved.clone(), vec![]));
         assert_eq!(read_backup(&text.replace('\n', "\r\n")).0, saved);
-        assert!(only_known(&saved));
+        assert!(complete_backup(&saved));
+        assert!(!complete_backup(&saved[..1]));
+        assert!(!complete_backup(&[saved[0].clone(), saved[0].clone()]));
     }
 
     #[test]
@@ -373,7 +375,7 @@ mod tests {
         );
         assert_eq!(bad, vec![3, 4, 6]);
         assert!(
-            !only_known(&saved),
+            !complete_backup(&saved),
             "an edited file naming another value is refused"
         );
         assert_eq!(read_backup(""), (vec![], vec![]));

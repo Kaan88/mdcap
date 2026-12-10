@@ -292,7 +292,7 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         assert!(
             done_rx
-                .recv_timeout(super::super::CLOSE_EXPORT_WAIT)
+                .recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap()
                 .is_err()
         );

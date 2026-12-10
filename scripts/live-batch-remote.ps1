@@ -318,7 +318,9 @@ function Send-Source {
         Invoke-LauncherProcess $git @('-C', $repo, 'archive', '--format=tar', "--output=$archive", $data.Commit) $deadline | Out-Null
         Invoke-LauncherProcess $tarExe @('-xf', $archive, '-C', $source) $deadline | Out-Null
         $config = Join-Path $source '.cargo\config.toml'
-        if (Test-Path -LiteralPath (Join-Path $source '.cargo')) { throw 'Archived source has its own .cargo directory; reconcile it with the vendor configuration.' }
+        if (Test-Path -LiteralPath (Join-Path $source '.cargo\config')) { throw 'Rename the legacy Cargo config to config.toml before adding the vendor configuration.' }
+        $existingConfig = if (Test-Path -LiteralPath $config -PathType Leaf) { [IO.File]::ReadAllText($config) } else { '' }
+        if ($existingConfig -match '(?m)^\s*\[\s*source(?:\.|\s*\])') { throw 'Reconcile the archived Cargo source configuration with the vendor configuration.' }
         foreach ($required in 'live-batch-task.ps1', 'live-batch-remote-acl.ps1', 'live-batch-disk.ps1', 'live-batch-retire.ps1') {
             if (!(Test-Path -LiteralPath (Join-Path $source "scripts\$required") -PathType Leaf)) {
                 throw 'The selected commit predates the ProgramData deployment protocol.'
@@ -328,7 +330,7 @@ function Send-Source {
         $replaceConfig = Invoke-LauncherProcess $cargoExe @('vendor', '--locked', '--versioned-dirs', 'vendor') $deadline -Cargo -Directory $source
         if ($replaceConfig -notmatch '(?m)^\[source\.vendored-sources\]\s*$') { throw 'Cargo did not print source-replacement configuration.' }
         [IO.Directory]::CreateDirectory((Split-Path -Parent $config)) | Out-Null
-        [IO.File]::WriteAllText($config, $replaceConfig)
+        [IO.File]::WriteAllText($config, $existingConfig + "`n" + $replaceConfig)
         Invoke-LauncherProcess $tarExe @('-czf', $bundle, '-C', $source, '.') $deadline | Out-Null
         $hash = (Get-FileHash -LiteralPath $bundle).Hash
         Invoke-Scp @($bundle, (Get-ScpPath $remoteTar)) $deadline

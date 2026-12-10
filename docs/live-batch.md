@@ -102,7 +102,7 @@ SSH key, a known laptop host key, access to the pinned private Cargo
 dependency, Git and Cargo. The launcher uses Windows `System32\tar.exe`
 on both machines and prefers Windows OpenSSH on the reference PC, even when
 launched from Git Bash. It archives the chosen commit, vendors the locked dependencies under `vendor`,
-writes Cargo's source replacements to the staged `.cargo/config.toml`, and
+appends Cargo's source replacements to the staged `.cargo/config.toml`, and
 uploads a tarball. The laptop builds and tests with `--offline --locked`.
 Source, targets, logs and VHDs stay on C: under the dedicated root
 `C:\ProgramData\mdcap-live-batch\laptop`. A custom `-RemoteRoot` must be a

@@ -2,11 +2,11 @@
 #ifndef AppVersion
   #error Pass /DAppVersion from the workspace version
 #endif
-#define Dash Pos("-", AppVersion)
-#if Dash > 0
-  #define NumericVersion Copy(AppVersion, 1, Dash - 1)
-#else
-  #define NumericVersion AppVersion
+#ifndef ResidentExe
+  #define ResidentExe "..\..\target\release\mdcap.exe"
+#endif
+#ifndef AppExe
+  #define AppExe "..\..\target\release\mdcap-app.exe"
 #endif
 #define AppGuid "F4461865-8F2D-44DD-9603-B7F0EB28112D"
 
@@ -16,7 +16,7 @@ AppName=mdcap
 AppVersion={#AppVersion}
 AppPublisher=Kaan88
 AppPublisherURL=https://github.com/Kaan88/mdcap
-VersionInfoVersion={#NumericVersion}.0
+VersionInfoVersion={#AppVersion}.0
 VersionInfoTextVersion={#AppVersion}
 VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\mdcap
@@ -41,8 +41,8 @@ WizardStyle=modern
 Name: "startup"; Description: "Start mdcap when I sign in"
 
 [Files]
-Source: "..\..\target\release\mdcap.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\target\release\mdcap-app.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ResidentExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\mdcap"; Filename: "{app}\mdcap.exe"
@@ -52,7 +52,6 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "mdcap"; Flags: deletevalue; Tasks: not startup
 
 [Run]
-Filename: "{app}\mdcap.exe"; Flags: nowait runasoriginaluser; Check: RestartResident
 Filename: "{app}\mdcap.exe"; Description: "Start mdcap"; Flags: nowait postinstall skipifsilent; Check: IsFirstInstall
 
 [Code]
@@ -61,10 +60,57 @@ const
   BusyMessage = 'mdcap is still running. Finish any capture, recording or recovery, close the editor, and quit mdcap in any other sign-in sessions. Then try again.';
   MediaWarning = 'Windows Media Foundation is missing. Screenshots are available. Install the Media Feature Pack in Windows Optional features to record or play recordings.';
 var
-  Updating, WasRunning, DeleteCaptures, RestoredKeys: Boolean;
+  Updating, RestoredKeys: Boolean;
+  LaunchGate: THandle;
 
-function GetFileAttributes(Path: String): Cardinal;
-  external 'GetFileAttributesW@kernel32.dll stdcall';
+function GetCurrentProcessId: Cardinal;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function ProcessIdToSessionId(ProcessId: Cardinal; var SessionId: Cardinal): Boolean;
+  external 'ProcessIdToSessionId@kernel32.dll stdcall';
+function CreateGateFile(Path: String; Access, Share: Cardinal; Security: LongWord;
+  Creation, Flags: Cardinal; Template: THandle): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function RestartValue: String;
+var
+  Session: Cardinal;
+begin
+  if not ProcessIdToSessionId(GetCurrentProcessId, Session) then
+    RaiseException('Could not identify the Windows session for mdcap restart.');
+  Result := 'RestartAfterSetup-' + IntToStr(Session);
+end;
+
+function HoldLaunchGate: Boolean;
+var
+  DataRoot: String;
+begin
+  if LaunchGate <> 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  DataRoot := ExpandConstant('{localappdata}\mdcap');
+  Result := False;
+  if not ForceDirectories(DataRoot) then
+    Exit;
+  // OPEN_ALWAYS and no sharing. Both app executables keep shared handles for
+  // their lifetime, so a launch racing the preflight makes Setup fail safely.
+  LaunchGate := CreateGateFile(DataRoot + '\setup.lock', $C0000000, 0, 0, 4, $80, 0);
+  Result := LaunchGate <> THandle(-1);
+  if not Result then
+    LaunchGate := 0;
+end;
+
+procedure ReleaseLaunchGate;
+begin
+  if LaunchGate <> 0 then
+  begin
+    CloseHandle(LaunchGate);
+    LaunchGate := 0;
+  end;
+end;
 
 function StopMdcap(Uninstalling: Boolean): String;
 var
@@ -84,15 +130,23 @@ begin
   if Exec(Exe, '--quit --wait', '', SW_HIDE, ewWaitUntilTerminated, QuitCode) then
   begin
     Log('mdcap --quit --wait returned ' + IntToStr(QuitCode));
-    case QuitCode of
-      0: Exit;
-      10:
-        begin
-          WasRunning := True;
-          Exit;
-        end;
-      1: Result := BusyMessage;
+    if (QuitCode >= 10) and (QuitCode <= 12) then
+    begin
+      if not Uninstalling and not RegWriteDWordValue(HKCU, 'Software\mdcap', RestartValue, 1) then
+      begin
+        Result := 'Could not save mdcap restart history. Try again.';
+        Exit;
+      end;
+      QuitCode := QuitCode - 10;
     end;
+    if QuitCode = 0 then
+    begin
+      if not HoldLaunchGate then
+        Result := 'Could not lock mdcap for maintenance. Close any newly launched copy and try again.';
+      Exit;
+    end;
+    if QuitCode = 1 then
+      Result := BusyMessage;
   end
   else
     Log('Could not start mdcap --quit: ' + SysErrorMessage(QuitCode));
@@ -113,50 +167,53 @@ begin
     Log(Result);
 end;
 
-function RestartResident: Boolean;
-begin
-  Result := Updating and WasRunning;
-end;
-
 function IsFirstInstall: Boolean;
 begin
-  Result := not Updating;
+  Result := not Updating and not IsAdmin;
+end;
+
+procedure DeinitializeSetup;
+begin
+  ReleaseLaunchGate;
+end;
+
+procedure DeinitializeUninstall;
+begin
+  ReleaseLaunchGate;
 end;
 
 procedure CurStepChanged(Step: TSetupStep);
+var
+  Pending: Cardinal;
+  LaunchCode: Integer;
+  Value: String;
 begin
-  if (Step = ssPostInstall) and not FileExists(ExpandConstant('{sys}\mfplat.dll')) then
+  if Step <> ssPostInstall then
+    Exit;
+  ReleaseLaunchGate;
+  Value := RestartValue;
+  if Updating then
+  begin
+    if RegQueryDWordValue(HKCU, 'Software\mdcap', Value, Pending) and (Pending = 1) then
+    begin
+      if IsAdmin then
+      begin
+        Log('Skipping mdcap restart because Setup is elevated.');
+        RegDeleteValue(HKCU, 'Software\mdcap', Value);
+      end
+      else if ExecAsOriginalUser(ExpandConstant('{app}\mdcap.exe'), '', '', SW_SHOWNORMAL, ewNoWait, LaunchCode) then
+        RegDeleteValue(HKCU, 'Software\mdcap', Value)
+      else
+        Log('Could not restart mdcap: ' + SysErrorMessage(LaunchCode));
+    end;
+  end
+  else
+    RegDeleteValue(HKCU, 'Software\mdcap', Value);
+  if not FileExists(ExpandConstant('{sys}\mfplat.dll')) then
   begin
     Log(MediaWarning);
     if not WizardSilent then
       MsgBox(MediaWarning, mbInformation, MB_OK);
-  end;
-end;
-
-function CaptureDeletionChoice: Boolean;
-var
-  Form: TSetupForm;
-  Choice: TNewCheckBox;
-  ContinueButton: TNewButton;
-begin
-  Form := CreateCustomForm(ScaleX(360), ScaleY(96), False, True);
-  try
-    Form.Caption := 'mdcap capture library';
-    Form.Position := poScreenCenter;
-    Choice := TNewCheckBox.Create(Form);
-    Choice.Parent := Form;
-    Choice.SetBounds(ScaleX(16), ScaleY(16), ScaleX(325), ScaleY(22));
-    Choice.Caption := 'Also delete my captures from the mdcap library';
-    Choice.Checked := False;
-    ContinueButton := TNewButton.Create(Form);
-    ContinueButton.Parent := Form;
-    ContinueButton.SetBounds(ScaleX(251), ScaleY(56), ScaleX(93), ScaleY(26));
-    ContinueButton.Caption := 'Continue';
-    ContinueButton.Default := True;
-    ContinueButton.ModalResult := mrOk;
-    Result := (Form.ShowModal = mrOk) and Choice.Checked;
-  finally
-    Form.Free;
   end;
 end;
 
@@ -169,15 +226,12 @@ end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
-  ErrorText, DataRoot, LibraryPath: String;
+  ErrorText, DataRoot: String;
   Code: Integer;
 begin
   DataRoot := ExpandConstant('{localappdata}\mdcap');
-  LibraryPath := DataRoot + '\library';
   if Step = usUninstall then
   begin
-    if not UninstallSilent and DirExists(LibraryPath) then
-      DeleteCaptures := CaptureDeletionChoice;
     ErrorText := StopMdcap(True);
     if ErrorText <> '' then
     begin
@@ -186,7 +240,7 @@ begin
     end;
     if FileExists(DataRoot + '\takeover-backup.txt') then
     begin
-      if not Exec(ExpandConstant('{app}\mdcap.exe'), '--restore', '', SW_HIDE, ewWaitUntilTerminated, Code)
+      if not ExecAndLogOutput(ExpandConstant('{app}\mdcap.exe'), '--restore', '', SW_HIDE, ewWaitUntilTerminated, Code, nil)
         or (Code <> 0) then
       begin
         UninstallError('Could not restore the Windows screenshot keys. Run mdcap.exe --restore for details, then retry uninstalling.');
@@ -197,13 +251,6 @@ begin
   end;
   if Step = usPostUninstall then
   begin
-    if DeleteCaptures and DirExists(LibraryPath) then
-    begin
-      // DelTree does not traverse links in the library. Guard its parent as well.
-      if ((GetFileAttributes(DataRoot) and $400) <> 0)
-        or not DelTree(LibraryPath, True, True, True) then
-        UninstallError('Some or all of the mdcap capture library could not be deleted.');
-    end;
     if RestoredKeys then
     begin
       Log('Windows screenshot key settings restored. Sign out and back in to reload the shell settings.');

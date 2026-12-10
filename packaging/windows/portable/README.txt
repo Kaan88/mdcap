@@ -1,8 +1,8 @@
-mdcap for Windows 11 x64
+mdcap for Windows 11 x64, build 22000 or later
 
 Extract this ZIP into one folder. Keep mdcap.exe and mdcap-app.exe together
 and start mdcap.exe to open the tray icon. The portable build does not add
-itself to sign-in startup.
+itself to sign-in startup. Both executables include their Visual C++ runtime.
 
 The capture library and local state live in %LOCALAPPDATA%\mdcap.
 The optional hotkey table is %APPDATA%\mdcap\keys.txt. Copies exported

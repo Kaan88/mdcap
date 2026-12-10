@@ -24,7 +24,7 @@
 //! while it is borrowed (a message sent to us while we wait inside a system call) is posted
 //! again to be handled a moment later.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -101,11 +101,22 @@ thread_local! {
     /// Requests from second starts, with the counter reading at their arrival, waiting to be
     /// served by the loop (never answered "failed" because the resident was busy).
     static REQUESTS: RefCell<VecDeque<(Request, u64)>> = const { RefCell::new(VecDeque::new()) };
+    static QUITTING: Cell<bool> = const { Cell::new(false) };
     static EDITOR_WAITERS: RefCell<Vec<mdcap_recorder_ipc::Signal>> = const { RefCell::new(Vec::new()) };
 }
 
 fn wake_editor_waiters() {
     EDITOR_WAITERS.with(|waiters| for signal in waiters.borrow_mut().drain(..) { let _ = signal.set(); });
+}
+
+fn begin_quit() -> bool {
+    let capture_queued =
+        REQUESTS.with_borrow(|queue| queue.iter().any(|(r, _)| matches!(r, Request::Capture(_))));
+    !capture_queued && !QUITTING.replace(true)
+}
+
+fn admits(request: &Request) -> bool {
+    !QUITTING.get() || !matches!(request, Request::Capture(_))
 }
 
 fn editor_ready(queued: bool, active: bool, capture: bool, connecting: bool) -> bool {
@@ -988,6 +999,9 @@ impl App {
 
     /// A capture asked for by a key, the tray or `--capture`; `qpc` was read first.
     fn capture(&mut self, shot: Shot, source: &str) {
+        if QUITTING.get() {
+            return;
+        }
         if matches!(
             shot.mode,
             mdcap_model::keytable::Mode::Record | mdcap_model::keytable::Mode::RecordLastRegion
@@ -1076,6 +1090,7 @@ impl App {
         let current = self.standby.current();
         if self.recording.active()
             || self.watcher.as_ref().is_some_and(|w| w.connecting())
+            || !recorder_stopped(self.instance.as_deref())
             || self.standby.capture_pending()
             || self.recovery.running()
             || self
@@ -1136,7 +1151,7 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             // SAFETY: posts to our own window.
             unsafe { PostMessageW(Some(hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) }.is_ok()
         }
-        Request::Quit => with_app(App::prepare_quit).unwrap_or(false) && close_window(hwnd),
+        Request::Quit => request_quit(hwnd, false),
         Request::Capture(mode) => {
             let qpc = stamp;
             with_app(|a| {
@@ -1427,8 +1442,31 @@ fn finish_registry(hwnd: HWND, what: &str, result: Result<Vec<String>, String>, 
     with_app(|a| a.register_all(what));
 }
 
-fn close_window(hwnd: HWND) -> bool {
+fn recorder_stopped(instance: Option<&str>) -> bool {
+    use mdcap_recorder_ipc::{recorder_exists, recorder_names};
+    recorder_names(instance)
+        .and_then(|(mutex, _)| recorder_exists(&mutex))
+        .is_ok_and(|exists| !exists)
+}
+
+fn request_quit(hwnd: HWND, hub_close: bool) -> bool {
+    if !begin_quit() {
+        return false;
+    }
+    if !with_app(App::prepare_quit).unwrap_or(false) {
+        QUITTING.set(false);
+        return false;
+    }
     with_app(|a| {
+        if hub_close && a.instance.is_none() {
+            use super::maintenance::{REGISTRY_KEY, restart_value};
+            let saved = restart_value().map_err(|error| error.to_string()).and_then(|value| {
+                super::registry::write(REGISTRY_KEY, &value, &takeover::Val::Dword(1))
+            });
+            if let Err(error) = saved {
+                a.log.line(&format!("could not save Hub restart acknowledgement: {error}"));
+            }
+        }
         if let Some(watcher) = &a.watcher {
             watcher.shutdown();
         }
@@ -1596,12 +1634,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     })
                 },
                 Some(Request::Quit) => usize::from(on_request(hwnd, Request::Quit, stamp)),
-                Some(r) => {
+                Some(r) if admits(&r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.
-                    usize::from(unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok())
+                    let posted = unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok();
+                    if !posted {
+                        REQUESTS.with_borrow_mut(|q| q.pop_back());
+                    }
+                    usize::from(posted)
                 }
-                None => 0,
+                _ => 0,
             };
             LRESULT(ok as isize)
         }
@@ -1635,9 +1677,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
-        // Hub may send WM_CLOSE even to the hidden tray window. Let Setup decide when to
-        // request shutdown, so it can check whether it needs to restart the resident.
-        WM_CLOSE => LRESULT(0),
+        WM_CLOSE => {
+            request_quit(hwnd, true);
+            LRESULT(0)
+        }
         WM_DESTROY => {
             with_app(|a| {
                 a.unregister_all(false);
@@ -1715,7 +1758,7 @@ mod tests {
             menu_close_ms: None,
             recording: crate::recording::RecordingView::default(),
             watcher: None,
-            instance: None,
+            instance: Some("quit-tests".into()),
             recovery: StartupRecovery::new(Some("quit-test".into()), None),
             recovered: Vec::new(),
             balloons: Balloons::default(),
@@ -1778,6 +1821,22 @@ mod tests {
     }
 
     #[test]
+    fn lost_recorder_status_still_blocks_quit_while_the_recorder_holds_its_singleton() {
+        use mdcap_recorder_ipc::{claim_recorder, recorder_names};
+
+        let mut app = ready_standby();
+        app.instance = Some(format!("quit-detached-recorder-{}", std::process::id()));
+        let (name, _) = recorder_names(app.instance.as_deref()).unwrap();
+        let recorder = claim_recorder(&name).unwrap().unwrap();
+        app.recording.contact_lost();
+        assert!(!app.recording.active());
+        assert!(!app.prepare_quit());
+        assert_eq!(app.standby.word(), "ready");
+        drop(recorder);
+        assert!(app.prepare_quit());
+    }
+
+    #[test]
     fn editor_ready_refuses_each_kind_of_pending_capture() {
         assert!(editor_ready(false, false, false, false));
         assert!(!editor_ready(true, false, false, false));
@@ -1788,6 +1847,19 @@ mod tests {
         assert_eq!(editor_reply(Some(false), || false), 0);
         assert_eq!(editor_reply(None, || panic!("unknown tray state must not wait")), 1);
         assert_eq!(editor_reply(Some(true), || panic!("ready tray must not register")), 1);
+    }
+
+    #[test]
+    fn acknowledged_capture_blocks_quit_and_quit_blocks_new_captures() {
+        let capture = Request::Capture(mdcap_model::keytable::Mode::Select);
+        REQUESTS.with_borrow_mut(|queue| queue.push_back((capture.clone(), 0)));
+        assert!(!begin_quit());
+        assert!(admits(&capture));
+        REQUESTS.with_borrow_mut(VecDeque::clear);
+        assert!(begin_quit());
+        assert!(!admits(&capture));
+        assert!(!begin_quit());
+        QUITTING.set(false);
     }
     #[test]
     fn timer_update_contains_only_tooltip_flags() {

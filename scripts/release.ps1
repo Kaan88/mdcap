@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z')]
+    [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+\z')]
     [string]$Version,
 
     [ValidatePattern('\AKaan88/(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}\z')]
@@ -38,10 +38,21 @@ try {
     if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
     if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'Inno Setup 6 ISCC.exe was not found.' }
 
-    & cargo build --release --locked -p mdcap -p mdcap-app
+    $artifactPaths = @{}
+    & cargo build --release --locked -p mdcap -p mdcap-app --message-format=json-render-diagnostics |
+        ForEach-Object {
+            $message = ConvertFrom-Json -InputObject $_
+            if ($message.reason -eq 'compiler-artifact' -and $message.executable -and
+                $message.target.name -in @('mdcap', 'mdcap-app')) {
+                $artifactPaths[$message.target.name] = $message.executable
+            }
+        }
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)." }
 
-    $executables = @('target/release/mdcap.exe', 'target/release/mdcap-app.exe')
+    $executables = @(foreach ($name in 'mdcap', 'mdcap-app') {
+        if (-not $artifactPaths.ContainsKey($name)) { throw "Cargo did not report $name.exe." }
+        $artifactPaths[$name]
+    })
     foreach ($exe in $executables) {
         $file = Get-Item -LiteralPath $exe
         $info = $file.VersionInfo
@@ -60,14 +71,13 @@ try {
         }
     }
 
-    & $iscc "/DAppVersion=$Version" $installerScript
-    if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)." }
-
     $setupName = "mdcap-Setup-$Version.exe"
     $zipName = "mdcap-$Version-windows-x64.zip"
     $stage = "target/release-package/$Version"
     New-Item -ItemType Directory -Force $stage, dist | Out-Null
-    Copy-Item -LiteralPath "target/installer/$setupName" -Destination "$stage/$setupName" -Force
+    & $iscc "/DAppVersion=$Version" "/DResidentExe=$($executables[0])" "/DAppExe=$($executables[1])" `
+        "/O$(Join-Path $root $stage)" $installerScript
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)." }
     Copy-Item -LiteralPath $notesSource -Destination "$stage/$notesName" -Force
     Compress-Archive -LiteralPath ($executables + 'packaging/windows/portable/README.txt') `
         -DestinationPath "$stage/$zipName" -CompressionLevel Optimal -Force
@@ -80,7 +90,7 @@ try {
     $global:LASTEXITCODE = 0
     & ./tools/write-hub-txt.ps1 -App mdcap -Repo $repoName -Version $Version -Notes $notes `
         -NotesFile $notesName -Kind setup -Exe mdcap.exe -Uninstall $uninstallKey `
-        -Wait @('mdcap.exe', 'mdcap-app.exe') -Files $files -Out "$stage/hub.txt"
+        -Wait @('mdcap.exe', 'mdcap-app.exe') -Files $files -Out (Join-Path $root "$stage/hub.txt")
     if ($LASTEXITCODE -ne 0) { throw "Hub manifest generation failed ($LASTEXITCODE)." }
 
     $assetNames = @($setupName, $zipName, $notesName, 'hub.txt')
@@ -97,7 +107,7 @@ try {
     $assets = ($assetNames | ForEach-Object { "dist/$_" }) -join ' '
     Write-Host ''
     Write-Host 'Publication command for the release owner:'
-    Write-Host "gh release create v$Version --repo $Repo --verify-tag --latest --title `"mdcap $Version`" --notes-file dist/$notesName $assets"
+    Write-Host "gh release create v$Version --repo $Repo --verify-tag --latest --title `"mdcap $Version beta`" --notes-file dist/$notesName $assets"
 } finally {
     Pop-Location
 }

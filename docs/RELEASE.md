@@ -2,8 +2,8 @@
 
 Use an x64 Windows build machine with the Rust MSVC toolchain, Visual Studio
 Build Tools with the Windows SDK (`rc.exe`), and Inno Setup 6. The build reads
-both executable versions from Cargo and embeds the icon at
-`packaging/windows/mdcap.ico`. Replace that file when the final logo is ready.
+both executable versions from Cargo, links the Visual C++ runtime statically
+and embeds the owner's icon at `packaging/windows/mdcap.ico`.
 
 ## Build and verify
 
@@ -14,24 +14,26 @@ both executable versions from Cargo and embeds the icon at
 3. From the repository root, build and assemble the release.
 
    ```powershell
-   ./scripts/release.ps1 -Version 0.1.0-beta.1 -Repo Kaan88/mdcap
+   ./scripts/release.ps1 -Version 0.1.0 -Repo Kaan88/mdcap
    ```
 
 4. In `dist/`, check the setup EXE, portable ZIP, release notes, `hub.txt`
    and `SHA256SUMS`. The ZIP should contain `mdcap.exe`, `mdcap-app.exe`
    and `README.txt`. Compare the manifest's setup hash and byte count to
    the actual file. Compare the manifest shape with Hub's checked-in setup
-   samples. [Hub manifest rules](https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md)
+   samples. Use `dumpbin /dependents` on both executables to check for
+   Visual C++ runtime DLL imports. [Hub manifest rules](https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md)
 5. Test on a separate Windows 11 laptop. Cover interactive and silent first
    install, silent updates with the resident idle and already stopped, the
    startup task checked and unchecked, and install/uninstall attempts
-   during an active capture or recording. Check editor and recovery work,
-   Windows key restoration, and the capture deletion checkbox. Test the
+   during an active capture or recording. Check editor exports, recovery,
+   elevated Setup, Windows key restoration and data preservation. Test the
    Media Foundation warning on Windows N.
 
 For an offline build, run `cargo vendor --locked --versioned-dirs vendor`
-while online. Save the source replacement configuration that Cargo prints
-to `.cargo/config.toml` alongside the archived workspace and `vendor/`.
+while online. Append the source replacement configuration that Cargo prints
+to the existing `.cargo/config.toml` alongside the archived workspace and
+`vendor/`. Keep the x64 static CRT setting in that file.
 Extract it on the offline machine and use
 `cargo build --offline --release --locked -p mdcap -p mdcap-app`.
 
@@ -47,12 +49,15 @@ Extract it on the offline machine and use
   the installing account. Quit any same-account copies in other sessions if
   they prevent an update. The wait also covers detached editors, recorders
   and completion workers. Setup and uninstall abort if that check fails.
+  Both executables share the launch gate, and Setup holds it exclusively
+  across file replacement. Hub's close request uses the same guarded quit.
+  Acknowledged quits are remembered across update retries. Elevated Setup
+  logs and skips automatic restart.
 - Uninstall restores saved Windows key settings through `--restore` if a
   takeover backup exists. The command writes the registry and leaves
   Explorer running. Sign out and back in to reload the shell settings.
-- Uninstall keeps the capture library and settings by default. The interactive
-  checkbox deletes `%LOCALAPPDATA%\mdcap\library` when selected. Settings
-  and copies already exported to Pictures or Videos are kept.
+- Uninstall preserves the capture library, settings and exported captures.
+  Local data lives in `%LOCALAPPDATA%\mdcap`.
 
 ## Publish by hand
 
@@ -60,7 +65,9 @@ The release script assembles files and prints a `gh release create` command.
 After the artifacts pass the laptop checks, the release owner can tag the
 tested commit as `v<version>`, push the tag to `Kaan88/mdcap`, and run that
 command from the repository root. Upload `hub.txt` and the notes under their
-exact generated names. Keep the beta suffix in the tag and asset versions.
+exact generated names. Use plain numeric versions for betas, starting at
+`0.1.0`, because Hub compares the executable's fixed numeric version. Put
+the beta label in the title and notes.
 For Hub's `releases/latest` URL, publish as a regular GitHub release marked
 `--latest`. GitHub's draft and prerelease flags hide a release from that URL.
 
