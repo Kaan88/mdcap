@@ -1021,6 +1021,66 @@ fn failed_worker_creation_leaves_no_published_client() {
 }
 
 #[test]
+fn silent_new_connection_is_released_before_registration() {
+    let instance = format!(
+        "silent-client-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let (_, name) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+    let mut server = mdcap_capture::PipeServer::bind(&name).unwrap();
+    let client = mdcap_capture::connect_recorder(&name, 0).unwrap();
+    let conn = server.accept().unwrap();
+    let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
+    assert!(attach(1, conn, &inputs, |worker| thread::Builder::new()
+        .spawn(worker)));
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Connected(1, _, _))
+    ));
+    let gone = matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Gone(1))
+    );
+    client.shutdown();
+    assert!(gone, "silent client retained the recorder");
+}
+
+#[test]
+fn snapshot_alone_does_not_register_a_client() {
+    let instance = format!(
+        "snapshot-client-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let (_, name) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+    let mut server = mdcap_capture::PipeServer::bind(&name).unwrap();
+    let client = mdcap_capture::connect_recorder(&name, 0).unwrap();
+    let conn = server.accept().unwrap();
+    let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
+    assert!(attach(1, conn, &inputs, |worker| thread::Builder::new()
+        .spawn(worker)));
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Connected(1, _, _))
+    ));
+    let mut peer = TestClient::new(1);
+    client
+        .write_all(peer.line(Command::Snapshot).as_bytes())
+        .unwrap();
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Frame(1, _))
+    ));
+    let gone = matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Gone(1))
+    );
+    client.shutdown();
+    assert!(gone, "snapshot-only client retained the recorder");
+}
+
+#[test]
 fn a_full_input_queue_rejects_a_new_connection_without_blocking() {
     let instance = format!(
         "full-queue-test-{}-{}",

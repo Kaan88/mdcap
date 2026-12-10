@@ -24,6 +24,7 @@ pub struct RecordingView {
     last_draw_ms: Option<u64>,
     tip: Option<String>,
     notices: Vec<(u128, u8)>,
+    contact_unknown: bool,
 }
 
 fn kept_duration(end_100ns: u64) -> String {
@@ -180,21 +181,33 @@ impl RecordingView {
             if self.notices.contains(&key) {
                 None
             } else {
+                if self.notices.len() >= 64 {
+                    self.notices.remove(0);
+                }
                 self.notices.push(key);
                 Some(notice)
             }
         });
         let was_active = self.active();
+        let was_unknown = self.contact_unknown;
+        self.contact_unknown = false;
         self.status = Some(status);
         if !self.active() {
             self.tip = None;
             self.last_draw_ms = None;
-        } else if !was_active {
+        } else if !was_active || was_unknown {
+            self.last_draw_ms = None;
             self.refresh_tip(now_ms);
         }
         notice
     }
     pub fn disconnect(&mut self) {
+        if self.active() {
+            self.contact_unknown = true;
+            self.tip = Some("mdcap: recording status unknown".into());
+            self.last_draw_ms = None;
+            return;
+        }
         self.status = None;
         self.tip = None;
         self.last_draw_ms = None;
@@ -254,6 +267,9 @@ impl RecordingView {
         if !self.active() {
             let changed = self.tip.take().is_some();
             return changed;
+        }
+        if self.contact_unknown {
+            return false;
         }
         if self
             .last_draw_ms
@@ -323,6 +339,32 @@ mod tests {
                 .contains("controls")
         );
         assert!(view.update(value, 1).is_none());
+    }
+
+    #[test]
+    fn notice_history_is_bounded_across_sessions() {
+        let mut view = RecordingView::default();
+        for session in 1..=100 {
+            let mut value = status(Phase::Stopping);
+            value.session = SessionToken(session);
+            value.reason = Some(Reason::DiskLow { free_bytes: 1 });
+            assert!(view.update(value, 0).is_some());
+        }
+        assert_eq!(view.notices.len(), 64);
+    }
+
+    #[test]
+    fn active_disconnect_marks_recording_status_unknown_until_reattached() {
+        let mut view = RecordingView::default();
+        let mut value = status(Phase::Running);
+        view.update(value.clone(), 0);
+        view.disconnect();
+        assert!(view.active());
+        assert_eq!(view.tip(), Some("mdcap: recording status unknown"));
+        assert!(!view.refresh_tip(5_000));
+        value.sequence += 1;
+        view.update(value, 6_000);
+        assert!(view.tip().unwrap().contains("recording 00:"));
     }
     fn status(phase: Phase) -> Status {
         let mut s = Recorder::new(SessionToken(1)).status().clone();

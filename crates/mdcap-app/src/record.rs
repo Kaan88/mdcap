@@ -550,6 +550,11 @@ enum Input {
     Ui,
 }
 
+#[cfg(not(test))]
+const INITIAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const INITIAL_COMMAND_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Start both workers before publishing the connection. The reader waits until Connected
 /// is queued so that a fast peer cannot send frames or leave before the host sees it.
 fn attach(
@@ -585,13 +590,43 @@ fn attach(
         }
         let mut framer = Framer::default();
         let mut buffer = [0u8; 4096];
+        let deadline = Instant::now() + INITIAL_COMMAND_TIMEOUT;
+        let mut registered = false;
         loop {
-            let n = match reader.read(&mut buffer) {
+            let result = if registered {
+                reader.read(&mut buffer)
+            } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    Err(io::ErrorKind::TimedOut.into())
+                } else {
+                    reader.read_timeout(
+                        &mut buffer,
+                        remaining
+                            .as_millis()
+                            .saturating_add(1)
+                            .min(u128::from(u32::MAX - 1)) as u32,
+                    )
+                }
+            };
+            let n = match result {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
             let (frames, overflow) = framer.push(&buffer[..n]);
             for frame in frames {
+                registered |= std::str::from_utf8(&frame)
+                    .ok()
+                    .and_then(|line| decode_request(line).ok())
+                    .is_some_and(|request| {
+                        !matches!(
+                            request.command,
+                            Command::Snapshot
+                                | Command::CheckLibrary { .. }
+                                | Command::Malformed
+                                | Command::Unsupported
+                        )
+                    });
                 if incoming.send(Input::Frame(id, frame)).is_err() {
                     return;
                 }

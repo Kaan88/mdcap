@@ -28,6 +28,7 @@ pub enum Event {
     Disconnected,
     Error(String),
     StopFailed(String),
+    ContactLost,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Stop {
@@ -198,6 +199,7 @@ fn run(
     let mut pending = None;
     let mut retries = 0u8;
     let mut retrying = false;
+    let mut uncertain = false;
     loop {
         iterations.fetch_add(1, Ordering::Relaxed);
         if !alive.load(Ordering::Acquire) {
@@ -205,6 +207,11 @@ fn run(
         }
         if !attempt {
             connecting.store(false, Ordering::Release);
+            if retries == 0 && retrying && uncertain {
+                uncertain = false;
+                let _ = events.send(Event::ContactLost);
+                wake();
+            }
             if retries == 0 && retrying && pending.take().is_some() {
                 let _ = events.send(Event::StopFailed(
                     "Stop was not acknowledged after reconnecting".into(),
@@ -429,6 +436,7 @@ fn run(
                             Err(_) => None,
                         };
                         if let Some(status) = status {
+                            uncertain = false;
                             if let Some((_, stop, _)) = in_flight
                                 && !stop_still_needed(&status, stop)
                             {
@@ -498,6 +506,20 @@ fn run(
             && events.send(Event::Disconnected).is_ok()
             && alive.load(Ordering::Acquire)
         {
+            if retry_disconnect
+                && latest.as_ref().is_some_and(|s| {
+                    !matches!(
+                        s.phase,
+                        Phase::Idle
+                            | Phase::Finished
+                            | Phase::Cancelled
+                            | Phase::Discarded
+                            | Phase::Failed
+                    )
+                })
+            {
+                uncertain = true;
+            }
             wake();
         }
     }
@@ -1025,6 +1047,27 @@ mod tests {
         assert_eq!(next_status(&watcher).session, first.session);
         drop(watcher);
         drop(fake);
+    }
+    #[test]
+    fn exhausted_recovery_reports_unknown_active_recording() {
+        let (name, up) = names();
+        let fake = Fake::new(&name, running(), false);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        next_status(&watcher);
+        fake.disconnect();
+        drop(fake);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut notified = false;
+        while Instant::now() < deadline {
+            if matches!(
+                watcher.events.recv_timeout(Duration::from_millis(100)),
+                Ok(Event::ContactLost)
+            ) {
+                notified = true;
+                break;
+            }
+        }
+        assert!(notified, "lost active recording was not reported");
     }
     #[test]
     fn repeated_handshake_failures_stop_retrying_and_return_to_idle() {

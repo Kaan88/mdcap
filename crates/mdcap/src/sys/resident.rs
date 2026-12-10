@@ -776,6 +776,11 @@ impl App {
                     }
                 }
                 super::recording::Event::Disconnected => self.recording.disconnect(),
+                super::recording::Event::ContactLost => {
+                    self.recording_notice(
+                        "Lost contact with the recorder. Recording may still be active.",
+                    );
+                }
                 super::recording::Event::Error(error) => {
                     self.log.line(&format!("recording: {error}"))
                 }
@@ -795,7 +800,12 @@ impl App {
                     }
                 }
             }
-            if active != was_active {
+            if active != was_active
+                || matches!(
+                    self.recording.tip(),
+                    Some("mdcap: recording status unknown")
+                )
+            {
                 self.tray(false);
             }
         }
