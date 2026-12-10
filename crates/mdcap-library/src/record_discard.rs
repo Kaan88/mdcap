@@ -67,10 +67,31 @@ pub fn request_recording_discard(root: &Path, started: &StartedRecording) -> io:
 fn revoke_export(root: &Path, started: &StartedRecording) -> io::Result<()> {
     let tmp = root.join("tmp");
     if ordinary_file(&started.marker)? && safe_capture_directory(root, &tmp)? {
-        let revocation = discard_export_revocation(root, started.id);
-        if !ordinary_file(&revocation)? {
-            crate::write_new(&revocation, b"confirmed\n")?;
+        let relative = discard_relative(root, &started.directory, started.id)?;
+        let mut lease = started.lease.as_ref();
+        lease.rewind()?;
+        if marker_directory(root, &mut lease, started.id)?.as_ref() != Some(&started.directory) {
+            return Err(io::Error::other(
+                "The discard does not match its recording lease",
+            ));
         }
+        // Record the live worker's evidence before waiting for the publication or journal
+        // lock. Startup cannot reconstruct the identities of files by their names alone.
+        let revocation = discard_export_revocation(root, started.id);
+        if ordinary_file(&revocation)? {
+            let text = read_intent_text(&revocation)?;
+            if text != "confirmed\n"
+                && !parse_intent(&text, started.id)?
+                    .is_some_and(|intent| !intent.empty && intent.relative == relative)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Conflicting discard revocation",
+                ));
+            }
+        }
+        let evidence = started_intent(started, relative, false);
+        save_intent(&revocation, &evidence)?;
         sync_dir(&tmp)?;
     }
     Ok(())
@@ -140,13 +161,7 @@ fn install_intent(
     if !safe_capture_directory(root, &tmp)? {
         return Err(io::Error::other("The recording lease directory is missing"));
     }
-    let relative = started
-        .directory
-        .strip_prefix(root)
-        .ok()
-        .and_then(Path::to_str)
-        .filter(|text| reserved_path(text, started.id).is_some())
-        .ok_or_else(|| io::Error::other("Invalid recording discard path"))?;
+    let relative = discard_relative(root, &started.directory, started.id)?;
     let mut lease = started.lease.as_ref();
     lease.rewind()?;
     if marker_directory(root, &mut lease, started.id)?.as_ref() != Some(&started.directory) {
@@ -163,17 +178,7 @@ fn install_intent(
         }
         intent
     } else {
-        let mut intent = Intent {
-            relative: relative.to_owned(),
-            empty,
-            files: started
-                .owned
-                .lock()
-                .expect("recording inventory lock")
-                .iter()
-                .map(|(&name, &identity)| (name.to_owned(), identity))
-                .collect(),
-        };
+        let mut intent = started_intent(started, relative, empty);
         if started.has_unverified_media() {
             return Err(io::Error::other(
                 "The recording media has no verified file identity",
@@ -194,21 +199,46 @@ fn install_intent(
                 }
             }
         }
-        let mut text = format!(
-            "1\n{}\n{relative}\n",
-            if empty { "empty" } else { "confirmed" }
-        );
-        for (name, OwnedFile(volume, id, created)) in &intent.files {
-            text.push_str(&format!("{name} {volume} {id} {created}\n"));
-        }
-        if text.len() > MAX_INTENT_BYTES {
-            return Err(io::Error::other("Recording discard inventory is too large"));
-        }
-        replace_small(&path, text.as_bytes())?;
+        save_intent(&path, &intent)?;
         intent
     };
     sync_dir(&tmp)?;
     Ok(intent)
+}
+
+fn started_intent(started: &StartedRecording, relative: &str, empty: bool) -> Intent {
+    Intent {
+        relative: relative.to_owned(),
+        empty,
+        files: started
+            .owned
+            .lock()
+            .expect("recording inventory lock")
+            .iter()
+            .map(|(&name, &identity)| (name.to_owned(), identity))
+            .collect(),
+    }
+}
+
+fn discard_relative<'a>(root: &Path, directory: &'a Path, id: CaptureId) -> io::Result<&'a str> {
+    directory
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .filter(|text| reserved_path(text, id).is_some())
+        .ok_or_else(|| io::Error::other("Invalid recording discard path"))
+}
+
+fn save_intent(path: &Path, intent: &Intent) -> io::Result<()> {
+    let mode = if intent.empty { "empty" } else { "confirmed" };
+    let mut text = format!("1\n{mode}\n{}\n", intent.relative);
+    for (name, OwnedFile(volume, id, created)) in &intent.files {
+        text.push_str(&format!("{name} {volume} {id} {created}\n"));
+    }
+    if text.len() > MAX_INTENT_BYTES {
+        return Err(io::Error::other("Recording discard inventory is too large"));
+    }
+    replace_small(path, text.as_bytes())
 }
 
 fn check_marker_path(root: &Path, started: &StartedRecording) -> io::Result<()> {
@@ -342,7 +372,7 @@ fn retire_intent(root: &Path, id: CaptureId) -> io::Result<()> {
     sync_dir(&root.join("tmp"))
 }
 
-fn read_intent(path: &Path, id: CaptureId) -> io::Result<Option<Intent>> {
+fn read_intent_text(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     File::open(path)?
         .take(MAX_INTENT_BYTES as u64 + 1)
@@ -353,6 +383,14 @@ fn read_intent(path: &Path, id: CaptureId) -> io::Result<Option<Intent>> {
             "Recording discard path is too long",
         ));
     }
+    Ok(text)
+}
+
+fn read_intent(path: &Path, id: CaptureId) -> io::Result<Option<Intent>> {
+    parse_intent(&read_intent_text(path)?, id)
+}
+
+fn parse_intent(text: &str, id: CaptureId) -> io::Result<Option<Intent>> {
     let bad = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -396,6 +434,83 @@ fn read_intent(path: &Path, id: CaptureId) -> io::Result<Option<Intent>> {
         empty,
         files,
     }))
+}
+
+/// Replay a confirmed discard whose recorder could save only the revocation. The existing
+/// recovery claim already owns the marker lease.
+pub(crate) fn recover_revoked_discard(
+    root: &Path,
+    claim: &ClaimedRecording,
+    deadline: Instant,
+    checkpoint: impl Fn(Step) -> io::Result<()>,
+) -> io::Result<bool> {
+    let id = claim.entry.id;
+    let revocation = discard_export_revocation(root, id);
+    if !ordinary_file(&revocation)? {
+        return Ok(false);
+    }
+    let _publication = crate::completion::publication_lock_until(root, id, deadline)?;
+    let _journal = lock_journal_until(root, deadline)?;
+    let ids = read_ids(root, Some(deadline))?;
+    if !ids.owns_recording(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Discard does not name a journaled recording",
+        ));
+    }
+    let directory = claim.entry.directory.as_deref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Discard has no valid recording directory",
+        )
+    })?;
+    let relative = discard_relative(root, directory, id)?;
+    let text = read_intent_text(&revocation)?;
+    let mut intent = if text == "confirmed\n" {
+        // Old revocations prove the choice to discard but have no file identities.
+        Intent {
+            relative: relative.into(),
+            empty: false,
+            files: BTreeMap::new(),
+        }
+    } else {
+        parse_intent(&text, id)?
+            .filter(|intent| !intent.empty && intent.relative == relative)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Discard does not match its recording lease",
+                )
+            })?
+    };
+    if safe_capture_directory(root, directory)? {
+        let mut verified = BTreeMap::new();
+        for (name, identity) in intent.files {
+            check_deadline(Some(deadline))?;
+            match open_owned_for_removal(&directory.join(&name), identity) {
+                Ok(Some(_)) => {
+                    verified.insert(name, identity);
+                }
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Err(error) => return Err(error),
+            }
+        }
+        intent.files = verified;
+    }
+    save_intent(&intent_path(root, id), &intent)?;
+    sync_dir(&root.join("tmp"))?;
+    checkpoint(Step::Intent)?;
+    complete(
+        root,
+        id,
+        &claim.entry.marker,
+        directory,
+        &intent,
+        &ids,
+        checkpoint,
+    )?;
+    Ok(true)
 }
 
 /// The caller holds the journal lock and lease. Keep the intent until cleanup is durable.
@@ -465,6 +580,7 @@ fn complete(
     }
     checkpoint(Step::FilesRemoved)?;
     let tmp = root.join("tmp");
+    remove(&crate::recovery::offer_path(root, id))?;
     remove(&discard_export_revocation(root, id))?;
     remove(marker)?;
     sync_dir(&tmp)?;

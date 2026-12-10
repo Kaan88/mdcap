@@ -311,10 +311,9 @@ fn coordinate(
             log("not copied to the Videos folder: not enough space; it will be tried again");
             Some(Notice::LowSpace)
         }
-        Err(error) if error.kind() == io::ErrorKind::TimedOut => None,
         Err(error) => {
             log(&format!("folder copy: {error}"));
-            Some(Notice::Failed)
+            (error.kind() != io::ErrorKind::TimedOut).then_some(Notice::Failed)
         }
     };
     notice.into_iter().collect()
@@ -377,7 +376,10 @@ fn retry(root: &Path, settings: &Settings, completed: Option<CaptureId>) -> io::
     }
     match ExportLock::acquire(root) {
         Ok(lock) => drain_exports(&lock, root, settings, None),
-        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            log(root, &format!("retrying folder copies: {error}"));
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
@@ -420,11 +422,15 @@ fn drain_exports(
                     ),
                 ),
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(()),
-                Err(error) => log(
-                    root,
-                    &format!("{}: pending folder copy: {error}", pending.id),
-                ),
+                Err(error) => {
+                    log(
+                        root,
+                        &format!("{}: pending folder copy: {error}", pending.id),
+                    );
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        return Ok(());
+                    }
+                }
             }
         }
     }

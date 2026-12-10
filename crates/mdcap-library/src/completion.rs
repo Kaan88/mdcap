@@ -439,36 +439,52 @@ fn export_with(
                 }
             }
             #[cfg(windows)]
-            if !matches!(previous.identity, INCOMPLETE | UNAVAILABLE) {
+            let restart = if !matches!(previous.identity, INCOMPLETE | UNAVAILABLE) {
                 use crate::disk::{FileLookup, find_file_by_id, volume_root};
                 let volume = previous
                     .volume_root
                     .clone()
                     .or_else(|| saved.ancestors().find_map(volume_root));
                 if let Some(volume) = volume {
-                    match find_file_by_id(&volume, previous.identity) {
+                    match find_file_by_id(&volume, previous.identity, length) {
                         FileLookup::Found(path)
-                            if path
-                                .file_name()
-                                .is_some_and(|name| name != previous.stage.as_str()) =>
+                            if !previous.renamed
+                                && path
+                                    .file_name()
+                                    .is_some_and(|name| name == previous.stage.as_str()) =>
                         {
-                            return record_export(
+                            retire_moved_stage(&receipt, &previous, &path)?;
+                            true
+                        }
+                        FileLookup::Found(path) => {
+                            return finish_export(
                                 root,
                                 directory,
                                 id,
-                                Some(&path),
+                                &path,
                                 wait,
                                 &mut checkpoint,
                             );
                         }
+                        FileLookup::Recycled => {
+                            return record_export(root, directory, id, None, wait, &mut checkpoint);
+                        }
                         FileLookup::Missing if previous.renamed => {
                             return record_export(root, directory, id, None, wait, &mut checkpoint);
                         }
-                        _ => {}
+                        _ => false,
                     }
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            #[cfg(not(windows))]
+            let restart = false;
+            if !restart {
+                return defer_destination(root, &receipt, id, previous);
             }
-            return defer_destination(root, &receipt, id, previous);
         } else if !available {
             save_detached_cleanup(&receipt, id, &previous)?;
         }
@@ -575,6 +591,19 @@ fn export_with(
             Err(error) => return Err(error),
         }
     }
+}
+
+#[cfg(windows)]
+fn retire_moved_stage(receipt: &Path, previous: &Intent, path: &Path) -> io::Result<()> {
+    let parent = path.parent().expect("a file ID resolves to a file path");
+    let mut stage = previous.clone();
+    stage.target.clear();
+    stage.destination = Some(parent.to_path_buf());
+    stage.destination_identity = Some(directory_identity(parent)?);
+    // If interrupted during deletion, the durable receipt still describes an unpublished
+    // stage, so an absent file is enough to start the copy over.
+    write_receipt(receipt, &stage)?;
+    remove_owned_stage(parent, &stage)
 }
 
 fn export_publish_directory(destination: &Path) -> PathBuf {

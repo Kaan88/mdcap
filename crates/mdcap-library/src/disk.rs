@@ -166,12 +166,13 @@ pub(super) fn volume_root(path: &Path) -> Option<PathBuf> {
 
 pub(super) enum FileLookup {
     Found(PathBuf),
+    Recycled,
     Missing,
     Unavailable,
 }
 
 /// Only a successful lookup on a verified original volume can establish that a file is gone.
-pub(super) fn find_file_by_id(volume: &Path, expected: (u64, u128)) -> FileLookup {
+pub(super) fn find_file_by_id(volume: &Path, expected: (u64, u128), length: u64) -> FileLookup {
     let open = || {
         OpenOptions::new()
             .read(true)
@@ -251,20 +252,50 @@ pub(super) fn find_file_by_id(volume: &Path, expected: (u64, u128)) -> FileLooku
 
     if !file
         .metadata()
-        .is_ok_and(|meta| meta.is_file() && !crate::is_reparse_point(&meta))
+        .is_ok_and(|meta| meta.is_file() && meta.len() == length && !crate::is_reparse_point(&meta))
         || file_identity(&file).ok() != Some(expected)
     {
         return FileLookup::Unavailable;
     }
+    let Some(relative) = file_path(&file, VOLUME_NAME_NONE) else {
+        return FileLookup::Unavailable;
+    };
+    if is_recycle_bin_path(&relative) {
+        return FileLookup::Recycled;
+    }
+    file_path(&file, VOLUME_NAME_DOS)
+        .or_else(|| file_path(&file, VOLUME_NAME_GUID))
+        .map_or(FileLookup::Unavailable, FileLookup::Found)
+}
+
+fn file_path(file: &File, format: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<PathBuf> {
     let mut name = vec![0; 32_768];
     // SAFETY: The handle is still live and the buffer is writable.
-    let count = unsafe {
-        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut name, VOLUME_NAME_DOS)
-    } as usize;
-    if count == 0 || count >= name.len() {
-        return FileLookup::Unavailable;
-    }
-    FileLookup::Found(std::ffi::OsString::from_wide(&name[..count]).into())
+    let count =
+        unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut name, format) }
+            as usize;
+    (count != 0 && count < name.len()).then(|| std::ffi::OsString::from_wide(&name[..count]).into())
+}
+
+fn is_recycle_bin_path(path: &Path) -> bool {
+    use std::path::Component;
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::RootDir))
+        && matches!(components.next(), Some(Component::Normal(name)) if name.eq_ignore_ascii_case("$Recycle.Bin"))
+}
+
+#[cfg(test)]
+#[test]
+fn the_recycle_bin_must_be_at_the_root_of_the_volume() {
+    assert!(is_recycle_bin_path(Path::new(
+        r"\$recycle.BIN\S-1-5\$Rclip.mp4"
+    )));
+    assert!(!is_recycle_bin_path(Path::new(
+        r"\Videos\$Recycle.Bin\clip.mp4"
+    )));
+    assert!(!is_recycle_bin_path(Path::new(
+        r"\$Recycle.Bin backup\clip.mp4"
+    )));
 }
 
 /// Whether a file system keeps a file's ID when the file is renamed inside a volume. FAT and

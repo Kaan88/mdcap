@@ -91,7 +91,7 @@ pub fn recover_startup_recordings(
     })
 }
 
-fn offer_path(root: &Path, id: CaptureId) -> PathBuf {
+pub(crate) fn offer_path(root: &Path, id: CaptureId) -> PathBuf {
     root.join("tmp").join(format!("{id}.{OFFER_EXTENSION}"))
 }
 
@@ -375,6 +375,11 @@ fn recover_one(
     }
     checkpoint(Step::Claimed)?;
     let id = claim.entry.id;
+    if crate::recording::recover_revoked_discard(root, claim, deadline, |step| {
+        checkpoint(Step::Discard(step))
+    })? {
+        return Ok(None);
+    }
     let retire = || {
         retire_marker(&claim.entry.marker, crate::sync_dir)?;
         checkpoint(Step::MarkerRetired)

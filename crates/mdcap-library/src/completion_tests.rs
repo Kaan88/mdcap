@@ -974,7 +974,54 @@ fn the_original_volume_finds_a_moved_export_by_file_id() {
         found.canonicalize().unwrap(),
         moved_clip.canonicalize().unwrap()
     );
+    assert_eq!(fs::metadata(&moved_clip).unwrap().file_attributes() & 2, 0);
     assert!(!f.dest.exists());
+    assert_eq!(f.exported(), 1);
+}
+
+#[test]
+fn a_file_id_match_with_a_changed_length_stays_pending() {
+    let f = Fixture::new();
+    assert!(
+        f.export(
+            &Space(PLENTY, true),
+            stable_identity,
+            crash_at(Step::Renamed)
+        )
+        .is_err()
+    );
+    let moved = f.root.join("changed.mp4");
+    fs::rename(f.dest.join("clip.mp4"), &moved).unwrap();
+    File::options()
+        .write(true)
+        .open(&moved)
+        .unwrap()
+        .set_len(LENGTH + 1)
+        .unwrap();
+    assert_eq!(f.run(PLENTY).unwrap(), ExportOutcome::DeferredDestination);
+    assert_eq!(f.exported(), 0);
+    assert!(f.receipt().exists());
+}
+
+#[test]
+fn a_moved_unpublished_stage_is_removed_and_the_export_starts_fresh() {
+    let f = Fixture::new();
+    assert!(
+        f.export(
+            &Space(PLENTY, true),
+            stable_identity,
+            crash_at(Step::Target)
+        )
+        .is_err()
+    );
+    let old = f.root.join("moved-original-folder");
+    let stage = fixture_stage_name(&f);
+    fs::rename(&f.dest, &old).unwrap();
+    assert_eq!(
+        f.run(PLENTY).unwrap(),
+        ExportOutcome::Exported(f.dest.join("clip.mp4"))
+    );
+    assert!(!old.join(stage).exists());
     assert_eq!(f.exported(), 1);
 }
 

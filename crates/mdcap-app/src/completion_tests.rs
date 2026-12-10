@@ -165,6 +165,21 @@ fn low_space_is_pending_with_one_notice_and_the_editor_still_opens() {
 }
 
 #[test]
+fn a_timed_out_copy_is_logged_without_a_notice() {
+    let lines = lines();
+    let notices = coordinate(
+        &note(&lines),
+        false,
+        true,
+        || Ok(()),
+        || Ok(()),
+        || Err(io::Error::new(io::ErrorKind::TimedOut, "test timeout")),
+    );
+    assert!(notices.is_empty());
+    assert_eq!(*lines.borrow(), ["folder copy: test timeout"]);
+}
+
+#[test]
 fn a_copy_deferred_for_recording_is_quiet() {
     let lines = lines();
     let notices = coordinate(

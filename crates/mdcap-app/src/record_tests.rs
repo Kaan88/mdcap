@@ -2048,6 +2048,22 @@ fn a_confirmed_discard_whose_intent_fails_stays_out_of_completion() {
     take.host.worker_update(published);
     assert_eq!(take.settled().phase, Phase::Failed);
     drop(take.host);
+    // The recorder bounds its worker join. Keep the journal locked until the worker's
+    // final attempt has failed and released the take's lease.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let marker = take.root.join("tmp").join(format!("{id}.recording"));
+    let lease = std::fs::File::open(&marker).unwrap();
+    loop {
+        match lease.try_lock_shared() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                assert!(Instant::now() < deadline, "discard worker kept its lease");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("checking discard lease: {error}"),
+        }
+    }
+    drop(lease);
     drop(journal);
     assert!(
         take.root
@@ -2055,12 +2071,7 @@ fn a_confirmed_discard_whose_intent_fails_stays_out_of_completion() {
             .join(format!("{id}.recording-no-export"))
             .is_file()
     );
-    assert!(
-        take.root
-            .join("tmp")
-            .join(format!("{id}.recording"))
-            .is_file()
-    );
+    assert!(marker.is_file());
     assert!(
         !take
             .root
@@ -2071,6 +2082,41 @@ fn a_confirmed_discard_whose_intent_fails_stays_out_of_completion() {
     let pending = mdcap_library::pending_completions(&take.root).unwrap();
     assert!(!pending.iter().any(|work| work.id == id), "{pending:?}");
     assert!(!take.root.join("exports").exists());
+    let offer = take
+        .root
+        .join("tmp")
+        .join(format!("{id}.recording-recovery-offer"));
+    std::fs::write(&offer, b"").unwrap();
+    let report = mdcap_library::recover_startup_recordings(
+        &take.root,
+        &mdcap_library::SystemFreeSpace,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(
+        report.recovered.is_empty() && report.retry.is_empty() && report.unrecoverable.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        mdcap_library::capture_by_id(&take.root, id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !files(&take.root)
+            .iter()
+            .any(|path| path.file_name().unwrap() == mdcap_library::CLIP_FILE)
+    );
+    assert!(!offer.exists());
+    for extension in ["recording", "recording-no-export", "recording-discard"] {
+        assert!(
+            !take
+                .root
+                .join("tmp")
+                .join(format!("{id}.{extension}"))
+                .exists()
+        );
+    }
     std::fs::remove_dir_all(take.root).unwrap();
 }
 
