@@ -963,6 +963,7 @@ impl Recorder {
             }
             Completion::Discarded => {
                 self.status.phase = Phase::Discarded;
+                self.status.discard_confirmation = None;
                 self.status.kept_100ns = None;
                 None
             }

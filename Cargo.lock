@@ -1231,6 +1231,7 @@ dependencies = [
  "mdcap-capture",
  "mdcap-clip",
  "mdcap-draw",
+ "mdcap-dsp",
  "mdcap-library",
  "mdcap-media",
  "mdcap-model",

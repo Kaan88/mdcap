@@ -28,7 +28,7 @@
 
 use crate::source::{
     BorderOutcome, CaptureSource, Frame, Pending, Pixel, Session, SourceError, SourceStats, Target,
-    ThreadState, create_device, crop_texture, find_output, one_pixel_box, other,
+    ThreadState, create_device, crop_texture, every_composition, find_output, one_pixel_box, other,
     pin_capture_runtime, poll_border, qpc_ticks, request_border, stage,
 };
 use mdcap_model::{geom::Rect, recording::Reason};
@@ -374,6 +374,7 @@ impl WindowSource {
                 .session
                 .SetIsCursorCaptureEnabled(options.pointer)
                 .map_err(stage("Pointer setting"))?;
+            every_composition(&guard.session);
             let (tx, arrived) = mpsc::sync_channel(1);
             guard.tokens.0 = Some(
                 guard

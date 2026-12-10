@@ -47,3 +47,11 @@ With content-sized scaling, the same test widened the window to 800 x 300 and al
 800 x 300 scaler texture with 960,000 bytes of pixel payload. Local usage rose from 32,706,560 to
 35,946,496 bytes on that run. The live test also verified that a simulated processor refusal
 skips the resized frame and capture resumes when the size is supported again.
+
+Both WGC sources set `MinUpdateInterval` to zero (R15). Without it WGC delivered at most about
+60 pictures a second on the 143.975 Hz reference display: every third composition, 20.84 ms
+apart, with an independent phase per session. A change could then be stamped up to two refreshes
+after the compositor showed it, and the recorder's 120 fps and display-rate options were out of
+reach. With the setting the R15 live test's own probe session and the recorder saw the flash in
+the same composition, with equal `SystemRelativeTime`. Builds before Windows 11 24H2 lack the
+setting and keep the default.

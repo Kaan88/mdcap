@@ -50,7 +50,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -151,7 +151,6 @@ impl Stream {
 /// The editor's side of the sound worker.
 pub(super) struct Sound {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
     /// Disconnected when the worker has ended.
     ended: Option<Receiver<()>>,
 }
@@ -190,9 +189,9 @@ impl Sound {
                 }
             })
             .map_err(|e| e.to_string())?;
+        super::track_worker(thread);
         Ok(Self {
             shared,
-            thread: Some(thread),
             ended: Some(ended),
         })
     }
@@ -259,7 +258,6 @@ impl Sound {
     pub fn detached() -> Self {
         Self {
             shared: Arc::new(Shared::new().unwrap()),
-            thread: None,
             ended: None,
         }
     }
@@ -286,28 +284,24 @@ impl Sound {
     pub fn written(&self) -> Vec<Written> {
         self.shared.tap.lock().unwrap().clone()
     }
-    pub fn finish(&mut self, deadline: Instant) {
+    pub fn close_completion(mut self) -> Option<Receiver<()>> {
         self.close();
-        let Some(thread) = self.thread.take() else {
-            return;
-        };
-        let timed_out = self.ended.take().is_some_and(|ended| {
-            ended.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                == Err(RecvTimeoutError::Timeout)
-        });
-        if thread.is_finished() {
-            let _ = thread.join();
-        } else if timed_out {
-            eprintln!(
-                "preview sound: the worker is still in a device call; it ends with the process"
-            );
-        }
+        self.ended.take()
     }
 }
 
 impl Drop for Sound {
     fn drop(&mut self) {
-        self.finish(Instant::now() + super::PREVIEW_CLOSE_WAIT);
+        self.close();
+    }
+}
+
+/// Used after the window loop exits. A stalled worker remains tracked for process exit.
+pub(super) fn wait_for_close(ended: Receiver<()>, deadline: Instant) {
+    if ended.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        == Err(RecvTimeoutError::Timeout)
+    {
+        eprintln!("preview sound: the worker is still in a device call; it ends with the process");
     }
 }
 
@@ -454,9 +448,9 @@ struct Feed {
 
 impl Feed {
     fn queued_end(&self) -> u64 {
-        self.queued
-            .back()
-            .map_or(self.written, |(first, samples)| first + (samples.len() / 2) as u64)
+        self.queued.back().map_or(self.written, |(first, samples)| {
+            first + (samples.len() / 2) as u64
+        })
     }
 
     /// Puts a decoded block at its own time: sound before the run's start, or already
@@ -920,13 +914,21 @@ fn serve(shared: &Shared, parts: &mut impl WorkerIo, status: &Status<'_>) {
         let result = if let Some(recovering) = start.take() {
             current.running = false;
             current.heard_run = false;
-            parts.begin(
-                || if recovering { current.now(Instant::now()) } else { current.fallback.pts },
-                run,
-            ).map(|running| {
-                current.running = running;
-                None
-            })
+            parts
+                .begin(
+                    || {
+                        if recovering {
+                            current.now(Instant::now())
+                        } else {
+                            current.fallback.pts
+                        }
+                    },
+                    run,
+                )
+                .map(|running| {
+                    current.running = running;
+                    None
+                })
         } else {
             match parts.wait(Some(WATCH)) {
                 Woken::Wake => continue,
@@ -967,11 +969,18 @@ mod tests {
     const RATE: u32 = 1000;
 
     fn uncancelled(range: Option<Range>) -> Run<'static> {
-        Run { range, current: &|| true }
+        Run {
+            range,
+            current: &|| true,
+        }
     }
 
     fn clock_at(pts: i64) -> PreviewClock {
-        PreviewClock { started: Instant::now(), pts, lead: Duration::ZERO }
+        PreviewClock {
+            started: Instant::now(),
+            pts,
+            lead: Duration::ZERO,
+        }
     }
 
     enum TestWake {
@@ -1172,7 +1181,9 @@ mod tests {
             Ok(self.queued)
         }
         fn write(&mut self, stereo: &[f32], current: &dyn Fn() -> bool) -> Result<bool, String> {
-            if !current() { return Ok(false); }
+            if !current() {
+                return Ok(false);
+            }
             self.log.push(format!("write {}", stereo.len() / 2));
             self.queued += stereo.len() / 2;
             self.written.extend_from_slice(stereo);
@@ -1521,7 +1532,10 @@ mod tests {
     #[test]
     fn a_seek_during_a_blocked_read_cancels_old_pcm_and_start() {
         let sound = Sound::detached();
-        let range = Range { start: 0, end: 10_000_000 };
+        let range = Range {
+            start: 0,
+            end: 10_000_000,
+        };
         sound.play(clock_at(0), range);
         let (entered, waiting) = mpsc::channel();
         let (resume, blocked) = mpsc::channel();
@@ -1530,7 +1544,10 @@ mod tests {
             let worker = scope.spawn(move || {
                 let track = track(0);
                 let mut player = Player::new(&track, FakeDecoder::default());
-                let mut output = FakeOutput { capacity: 60, ..FakeOutput::default() };
+                let mut output = FakeOutput {
+                    capacity: 60,
+                    ..FakeOutput::default()
+                };
                 let mut first_read = true;
                 let mut read = |s: &Sample| {
                     if std::mem::take(&mut first_read) {
@@ -1539,11 +1556,30 @@ mod tests {
                     }
                     Ok(vec![s.offset as u8])
                 };
-                let old = Run { range: Some(range), current: &|| shared.current(1) };
+                let old = Run {
+                    range: Some(range),
+                    current: &|| shared.current(1),
+                };
                 assert!(!player.begin(0, &mut output, &mut read, old).unwrap());
-                assert!(output.log.iter().all(|call| call == "halt"), "{:?}", output.log);
-                let new = Run { range: Some(range), current: &|| shared.current(2) };
-                assert!(player.begin(4_000_000, &mut output, &mut |s| Ok(vec![s.offset as u8]), new).unwrap());
+                assert!(
+                    output.log.iter().all(|call| call == "halt"),
+                    "{:?}",
+                    output.log
+                );
+                let new = Run {
+                    range: Some(range),
+                    current: &|| shared.current(2),
+                };
+                assert!(
+                    player
+                        .begin(
+                            4_000_000,
+                            &mut output,
+                            &mut |s| Ok(vec![s.offset as u8]),
+                            new
+                        )
+                        .unwrap()
+                );
                 assert_eq!(output.written[20], 5.0);
             });
             waiting.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1556,11 +1592,20 @@ mod tests {
     #[test]
     fn a_new_range_flushes_priming_before_start_and_masks_the_new_buffer() {
         let sound = std::rc::Rc::new(Sound::detached());
-        let whole = Range { start: 0, end: 10_000_000 };
-        let shortened = Range { start: 0, end: 600_000 };
+        let whole = Range {
+            start: 0,
+            end: 10_000_000,
+        };
+        let shortened = Range {
+            start: 0,
+            end: 600_000,
+        };
         sound.play(clock_at(0), whole);
         let editing = std::rc::Rc::clone(&sound);
-        let old = Run { range: Some(whole), current: &|| sound.is_current(1) };
+        let old = Run {
+            range: Some(whole),
+            current: &|| sound.is_current(1),
+        };
         let mut output = FakeOutput {
             capacity: 100,
             after_write: Some(Box::new(move || {
@@ -1576,7 +1621,10 @@ mod tests {
         assert!(!output.running);
         assert!(output.log.iter().all(|call| call != "start"));
         output.after_write = None;
-        let new = Run { range: Some(shortened), current: &|| sound.is_current(2) };
+        let new = Run {
+            range: Some(shortened),
+            current: &|| sound.is_current(2),
+        };
         assert!(player.begin(250_000, &mut output, &mut read, new).unwrap());
         assert!(output.written[20] > 0.0);
         assert!(output.written[70..].iter().all(|&s| s == 0.0));
@@ -1587,10 +1635,22 @@ mod tests {
         let sound = Sound::detached();
         let track = track(0);
         let mut player = Player::new(&track, FakeDecoder::default());
-        let mut output = FakeOutput { capacity: 100, ..FakeOutput::default() };
-        let original = Range { start: 0, end: 10_000_000 };
-        let trimmed = Range { start: 0, end: 600_000 };
-        let old = Run { range: Some(original), current: &|| sound.is_current(1) };
+        let mut output = FakeOutput {
+            capacity: 100,
+            ..FakeOutput::default()
+        };
+        let original = Range {
+            start: 0,
+            end: 10_000_000,
+        };
+        let trimmed = Range {
+            start: 0,
+            end: 600_000,
+        };
+        let old = Run {
+            range: Some(original),
+            current: &|| sound.is_current(1),
+        };
         let mut read = |s: &Sample| Ok(vec![s.offset as u8]);
         sound.play(clock_at(0), original);
         assert!(player.begin(0, &mut output, &mut read, old).unwrap());
@@ -1599,7 +1659,10 @@ mod tests {
         assert!(output.written[120..].iter().any(|&s| s > 0.0));
         sound.play(clock_at(250_000), trimmed);
         assert!(!(old.current)());
-        let new = Run { range: Some(trimmed), current: &|| sound.is_current(2) };
+        let new = Run {
+            range: Some(trimmed),
+            current: &|| sound.is_current(2),
+        };
         assert!(player.begin(250_000, &mut output, &mut read, new).unwrap());
         assert!(output.written[20] > 0.0);
         assert!(output.written[70..].iter().all(|&s| s == 0.0));
@@ -1613,19 +1676,23 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let (alive, ended) = mpsc::channel();
         sound.ended = Some(ended);
-        sound.thread = Some(thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let _alive = alive;
             let _command = shared.command.lock().unwrap();
             locked.send(()).unwrap();
             let _ = blocked.recv_timeout(Duration::from_secs(2));
-        }));
+        });
         wait_for_lock.recv_timeout(Duration::from_secs(2)).unwrap();
         let shared = Arc::clone(&sound.shared);
         let now = Instant::now();
-        sound.finish(now + Duration::from_millis(20));
+        wait_for_close(
+            sound.close_completion().unwrap(),
+            now + Duration::from_millis(20),
+        );
         assert!(now.elapsed() < Duration::from_secs(1));
         assert!(shared.closed.load(Ordering::Acquire));
         release.send(()).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1657,9 +1724,16 @@ mod tests {
     fn long_silence_keeps_only_the_next_pcm_block_in_memory() {
         let track = track(3_600 * u64::from(RATE));
         let mut player = Player::new(&track, FakeDecoder::default());
-        let mut output = FakeOutput { capacity: 60, ..FakeOutput::default() };
+        let mut output = FakeOutput {
+            capacity: 60,
+            ..FakeOutput::default()
+        };
         let mut read = |s: &Sample| Ok(vec![s.offset as u8]);
-        assert!(player.begin(0, &mut output, &mut read, uncancelled(None)).unwrap());
+        assert!(
+            player
+                .begin(0, &mut output, &mut read, uncancelled(None))
+                .unwrap()
+        );
         let feed = player.feed.as_ref().unwrap();
         let (first, samples) = &feed.queued[0];
         assert_eq!(*first, 3_600 * u64::from(RATE));
@@ -1670,6 +1744,11 @@ mod tests {
     #[test]
     fn unsupported_audio_and_no_audio_are_distinct() {
         assert!(matches!(Stream::find(&Movie { tracks: vec![] }), Ok(None)));
-        assert!(Stream::find(&Movie { tracks: vec![track(0)] }).is_err());
+        assert!(
+            Stream::find(&Movie {
+                tracks: vec![track(0)]
+            })
+            .is_err()
+        );
     }
 }

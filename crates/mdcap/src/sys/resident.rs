@@ -33,9 +33,7 @@ use mdcap_model::{
     keytable::{After, KeyTable},
 };
 use mdcap_proto::{FromChild, ToChild};
-use windows::Win32::Foundation::{
-    HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
@@ -194,7 +192,7 @@ struct App {
     paused: bool,
     standby: Standby,
     children: Vec<(ChildId, Child)>,
-    job: Job,
+    job: std::sync::Arc<Job>,
     dpi: u32,
     app: PathBuf,
     icons: Icons,
@@ -225,7 +223,7 @@ impl Resident {
             config.app.display()
         ));
         let job = match Job::new() {
-            Ok(j) => j,
+            Ok(j) => std::sync::Arc::new(j),
             Err(e) => {
                 log.line(&format!("start failed: no job object: {}", e.message()));
                 return 1;
@@ -419,18 +417,22 @@ fn run_loop() -> i32 {
         let r = unsafe {
             MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
-        let n = handles.len() as u32;
         if r == WAIT_FAILED {
             with_app(|a| {
                 a.log.line("loop: the wait failed; quitting");
                 a.log.flush();
             });
             return 1;
-        } else if r.0 == WAIT_OBJECT_0.0 + n {
+        } else {
             let mut msg = MSG::default();
             // SAFETY: the usual message pump on this thread's queue.
             unsafe {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                // A signalled pipe can win the wait over messages. Give both a turn
+                // on each wake, including when one side has a large backlog.
+                for _ in 0..64 {
+                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        break;
+                    }
                     if msg.message == WM_QUIT {
                         return msg.wParam.0 as i32;
                     }
@@ -457,32 +459,34 @@ impl App {
             .map(|(_, child)| child)
             .flat_map(|child| child.wait_handles().into_iter().map(|(handle, _)| handle))
             .chain(self.recovery.wait_handles())
+            .chain(self.log.wait_handle())
             .collect()
     }
 
     fn start_recovery(&mut self) {
-        match self.recovery.standby_ready(&self.app, &self.job) {
-            Ok(Some(pid)) => self
-                .log
-                .line(&format!("recording recovery: started pid {pid}")),
-            Ok(None) => {}
-            Err(error) => self
-                .log
-                .line(&format!("recording recovery: could not start: {error}")),
+        if let Err(error) = self.recovery.standby_ready(&self.app, &self.job) {
+            self.log
+                .line(&format!("recording recovery: could not start: {error}"));
         }
     }
 
     fn poll_recovery(&mut self) {
         let mut update = self.recovery.poll();
+        if let Some(pid) = update.started {
+            self.log
+                .line(&format!("recording recovery: started pid {pid}"));
+        }
         for detail in std::mem::take(&mut update.log) {
             self.log.line(&detail);
         }
-        if let Some(code) = update.exit {
-            if code != 0 {
-                self.log.line(&format!(
-                    "recording recovery: worker exited with code {code}"
-                ));
-            }
+        if let Some(code) = update.exit
+            && code != 0
+        {
+            self.log.line(&format!(
+                "recording recovery: worker exited with code {code}"
+            ));
+        }
+        if update.ready {
             self.recorder_events();
             if let Some(mut offer) = update.offer(self.recording.live_capture()) {
                 let open = offer.clips.first().map(|(id, _)| *id);
@@ -500,6 +504,11 @@ impl App {
                     warning: offer.warning,
                     open,
                 });
+            }
+            if let Err(error) = self.recovery.acknowledge() {
+                self.log.line(&format!(
+                    "recording recovery: could not acknowledge the offer: {error}"
+                ));
             }
         }
     }
@@ -583,9 +592,12 @@ impl App {
 
     fn open_recovered(&mut self, id: CaptureId) {
         self.recorder_events();
-        if let Some(role) =
-            crate::recovery::editor_for(id, &self.recovered, self.recording.live_capture())
-        {
+        if let Some(role) = crate::recovery::editor_for(
+            id,
+            &self.recovered,
+            self.recording.live_capture(),
+            self.recovery.library(),
+        ) {
             self.start_role(role);
         }
     }
@@ -978,7 +990,7 @@ impl App {
             }
         }
         self.log.line("quit");
-        self.log.flush();
+        self.log.finish();
     }
 }
 
