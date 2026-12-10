@@ -53,6 +53,8 @@ public static class LiveBatchDesktop {
     [DllImport("user32.dll", SetLastError=true)] static extern bool SetPhysicalCursorPos(int x, int y);
     [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
     [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool GetUserObjectInformation(IntPtr desktop, int index, StringBuilder name, int size, out int needed);
     [DllImport("wtsapi32.dll", CharSet=CharSet.Unicode)]
@@ -84,6 +86,10 @@ public static class LiveBatchDesktop {
         var current = Cursor();
         if ((current.X != point.X || current.Y != point.Y) &&
             !SetPhysicalCursorPos(point.X, point.Y)) throw new Win32Exception();
+    }
+    public static void WakeDisplay() {
+        SetThreadExecutionState(2); // ES_DISPLAY_REQUIRED, one reset
+        PostMessage(new IntPtr(0xffff), 0x0112, new IntPtr(0xf170), new IntPtr(-1));
     }
 
     [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);

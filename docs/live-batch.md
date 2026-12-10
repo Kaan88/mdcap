@@ -44,9 +44,9 @@ the table even when `-Phase` is supplied out of order. `-Skip` takes precedence.
 | Stage | Estimate | Evidence |
 |---|---:|---|
 | release build | 12 min local cold, 5 min laptop cold | One locked workspace release build before live stages. Individual Cargo test targets may still need their release harness compiled. |
-| regression | 24 min | The checked-in inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `c307e97`. It runs 43 exact assertion tests in crate/file order. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change and live controls repeat three times. Some tests also repeat takes internally. |
+| regression | 28 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 44 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change and live controls repeat three times. Some tests also repeat takes internally. |
 | r26 | 23 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, three disk-pressure cases, five-minute idle and playback. |
-| gpu-held | 0 min | Reference PC only. Hook for GPU arm D, held-frame arms A–C, flip-model/HDR video and held-duplication idle cost. |
+| gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |
 | r19c | 5 min | Three live controls runs, minimize/restore, four PNGs from the live layered-window painter at current DPI, and two deferred-editor scenarios. The first waits while a second display take runs and opens after that take is discarded. In the second case the newer take finishes and only its editor opens. |
 
 ### Laptop through SSH
@@ -80,13 +80,24 @@ timeouts to Never and restoring the exact prior indices. Override with
 `-AllowPowerChange:$false`. The batch itself defaults to leaving power
 settings alone. Lid behavior is reported and is left to the current plan.
 
-The laptop's verified mode is 1920 × 1080 at 100 Hz without HDR. R26 HDR and
-GPU-held rows are marked **this PC only** in the laptop plan. Run the separate
-reference-PC invocation from its interactive desktop when authorized.
+The laptop's verified mode is 1920 × 1080 at 100 Hz without HDR. The laptop
+plan takes **about 61 minutes**. R26 HDR, the real WGC HDR conversion check,
+and GPU-held work run on **this PC only**. Run the separate reference-PC
+invocation from its interactive desktop when authorized. Its plan takes
+**about 72 minutes**, including the local cold build estimate.
 
 ```powershell
 .\scripts\live-batch.ps1 -Phase r26,gpu-held -DesignHardware -AllowPowerChange
 ```
+
+The GPU phase requires an enabled HDR output at origin (0, 0) at
+3440 × 1440 because the measurement script uses physical coordinates for
+that output. Leave the desktop still and keep your normal Night light and
+colour-management settings for the paired BitBlt check. The phase writes
+`gpu-held/held-frame-shots.csv` in the run directory and labels the rows with
+the machine, case and commit. The new CSV records startup GDI timing and
+settling, acquisition mode, memory and the D timing and display-off flags.
+The file in `docs` remains the previous baseline.
 
 If the SSH connection drops, the task continues in the interactive session.
 Use `-Resume <request-id>` to resume polling and retrieve logs. The launcher
@@ -140,6 +151,11 @@ on the machine.
 - ffprobe checks that the kept clip decodes. Edge uses its own profile and
   reports a positive video clock in its app-window title. Legacy Windows
   Media Player is launched via command line and remains a hand-check.
+- A/B and AcquireOnly report used, startup copy, fresh and copy-mismatch
+  counts. BitBlt compares the RGB bytes of each per-output capture with its
+  crop from a virtual-desktop capture. If successive per-output captures
+  disagree, the changed pair needs review. Arm D verifies that the marker
+  acknowledged each change and fails any shot that still used a startup copy.
 
 ### Regression exclusions
 
@@ -169,6 +185,10 @@ on the machine.
   and a UWP app, including minimize/restore and stop.
 - [ ] Physically unplug a sound device during a sound-enabled take and
   check the warning, recovery and playable output.
+- [ ] On the reference PC, confirm the display physically goes dark and
+  wakes up in arm D's display-off cases. Review the copy/fresh rates and
+  memory with AcquireOnly. Check a flip-model app and real HDR video
+  separately for their presentation behavior.
 - [ ] Exercise hide-to-tray with Teams, Slack, Discord and Steam.
 - [ ] On mixed-DPI monitors, move the capture or target between displays
   and check geometry, text, pause and resume.

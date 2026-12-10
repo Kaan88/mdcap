@@ -8,6 +8,8 @@ function Invoke-R26 {
     Invoke-BatchTest $windowTest 'r26'
     if ($DesignHardware) {
         [void](Invoke-BatchStage 'r26' 'hdr-display' 0.5 { Invoke-Evidence 'hdr' 120 } -Timing)
+        $hdrTest = $regression | Where-Object Scope -eq 'hdr'
+        Invoke-BatchTest $hdrTest 'r26'
     } else {
         Add-BatchRow 'r26' 'hdr-display' SKIPPED 'this PC only (DESIGN reference hardware)' 0
     }
@@ -60,6 +62,10 @@ function Invoke-LimitedDisk([string]$Mode) {
         Invoke-Evidence $Mode 120
     } finally {
         Remove-Item Env:MDCAP_R26_VHD, Env:MDCAP_R26_VHD_TOKEN -ErrorAction SilentlyContinue
+        $diskLog = Join-Path $mount "$Mode\recorder.log"
+        if (Test-Path -LiteralPath $diskLog -PathType Leaf) {
+            Copy-Item -LiteralPath $diskLog -Destination (Join-Path $itemPath 'recorder.log') -ErrorAction Continue
+        }
         if (Test-Path -LiteralPath $vhd -PathType Leaf) {
             if ((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 $mountvol = (Get-Command mountvol.exe -ErrorAction Stop).Source

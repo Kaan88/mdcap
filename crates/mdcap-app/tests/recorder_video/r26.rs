@@ -18,6 +18,18 @@ fn evidence() {
         "paused" => crash(&output, 3, true),
         "low-disk" | "short-scratch" | "enospc" => disk_take(&output, &mode),
         "r19c-deferred" => super::r19c::deferred(&output),
+        "gpu-held-precheck" => {
+            let hdr = mdcap_capture::Warm::hdr_outputs().unwrap();
+            if hdr.is_empty() {
+                println!("R26_RESULT=SKIPPED No enabled HDR output; this PC only");
+                return;
+            }
+            assert!(
+                hdr.contains(&Rect::new(0, 0, 3440, 1440)),
+                "the held-frame script needs the reference HDR output at 3440x1440, origin (0, 0); found {hdr:?}"
+            );
+            println!("held-frame reference HDR output present; HDR bounds {hdr:?}");
+        }
         _ => panic!("unknown stage {mode}"),
     }
 }
@@ -181,7 +193,10 @@ fn display_take(output: &Path, hdr: bool) {
     );
     let mut motion = Motion::start(display.rect);
     let mut recorder = Recorder::spawn_in(Some(output.join("library")), true);
-    let selection = start(&mut recorder, display.id, None, FrameRate::Display);
+    let selection = recorder.arm(display.id, None);
+    let accepted_at = Instant::now();
+    recorder.accept_with(selection, options(FrameRate::Display));
+    recorder.until(|s| s.phase == Phase::Running);
     let clock = Instant::now();
     let duration = Duration::from_secs(if hdr { 15 } else { 600 });
     let mut next = Duration::ZERO;
@@ -269,8 +284,9 @@ fn display_take(output: &Path, hdr: bool) {
         .find(|line| line.contains("WGC coalesces"))
         .expect("capture pipeline counters");
     println!("{counters}");
+    let first_from_accept = clock.duration_since(accepted_at).as_secs_f64() + first_time;
     println!(
-        "first_flush_seconds={first_time:.3} steady_durable_lag_p95_seconds={p95:.3} steady_samples={}; 1.5 s plan target",
+        "first_flush_from_running_s={first_time:.3} first_flush_from_accept_s={first_from_accept:.3} steady_durable_lag_p95_seconds={p95:.3} steady_samples={}; 1.5 s plan target",
         lag.len()
     );
     println!(

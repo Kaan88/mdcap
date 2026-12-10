@@ -214,6 +214,7 @@ function Invoke-BatchTest($Test, [string]$Stage) {
     $endpoints = if ([int]$Test.Endpoints -gt 0) { @([LiveBatchAudio]::Endpoints()).Count } else { 0 }
     $reason = if ($tools.Count) { 'Missing ' + ($tools -join ', ') }
     elseif ($endpoints -lt [int]$Test.Endpoints) { "$($Test.Endpoints) active render endpoint(s) required; found $endpoints" }
+    if ($Test.Scope -eq 'hdr' -and !$DesignHardware) { $reason = 'this PC only (requires the reference HDR desktop)' }
     $r17 = $Test.Test -match '::live_r17_'
     $endpoint = $null
     if (!$reason -and $r17 -and $R17Endpoint) {
@@ -253,6 +254,11 @@ function Invoke-BatchTest($Test, [string]$Stage) {
                     throw 'Cargo did not report one passing exact test.'
                 }
             }
+            $stderr = if (Test-Path -LiteralPath $script:lastCommandStderr) {
+                Get-Content -LiteralPath $script:lastCommandStderr -Raw
+            }
+            $reportedSkip = [regex]::Match("$log`n$stderr", '(?m)^SKIP(?:PED)?[: ]+([^\r\n]+)')
+            if ($reportedSkip.Success) { Set-StageOutcome SKIPPED $reportedSkip.Groups[1].Value }
         } -Timing)
     }
 }
@@ -292,7 +298,7 @@ function Write-BatchSummary {
     $report = [System.Collections.Generic.List[string]]::new()
     $report.Add('# mdcap live batch')
     $report.Add('')
-    $report.Add("Machine **$env:COMPUTERNAME** · $hardware · commit $SourceCommit")
+    $report.Add("Machine **$env:COMPUTERNAME** / $hardware / commit $SourceCommit")
     $report.Add('')
     $report.Add('| Phase | Stage | Status | Seconds | Host CPU % before | Details | Logs |')
     $report.Add('|---|---|---|---:|---:|---|---|')
@@ -309,3 +315,4 @@ function Write-BatchSummary {
 }
 
 . (Join-Path $PSScriptRoot 'live-batch-r26.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-gpu-held.ps1')

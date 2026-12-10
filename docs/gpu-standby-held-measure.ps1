@@ -78,17 +78,19 @@ public static class Held {
         }
     }
     // A small window that changes colour each time `trigger` appears, until `stop` exists.
-    public static void Marker(Rectangle where, string trigger, string stop) {
+    public static void Marker(Rectangle where, string trigger, string stop, string ready) {
         var f = new Anim { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual,
             Bounds = where, TopMost = true, ShowInTaskbar = false, BackColor = Color.FromArgb(255, 200, 60, 40) };
         f.Show();
+        System.IO.File.WriteAllText(ready, "ready");
         int n = 0;
         while (!System.IO.File.Exists(stop)) {
             if (System.IO.File.Exists(trigger)) {
-                System.IO.File.Delete(trigger);
                 n++;
                 f.BackColor = (n % 2 == 1) ? Color.FromArgb(255, 40, 160, 220) : Color.FromArgb(255, 200, 60, 40);
-                f.Refresh(); DwmFlush();
+                f.Refresh();
+                System.IO.File.Delete(trigger);
+                DwmFlush();
             }
             Application.DoEvents(); Thread.Sleep(20);
         }
@@ -160,8 +162,9 @@ if ($Cover) {
 }
 if ($Marker) {
     $stop = Join-Path $Work "marker.stop"; $trigger = Join-Path $Work "recolour"
-    Remove-Item $stop, $trigger -ErrorAction SilentlyContinue
-    [Held]::Marker([System.Drawing.Rectangle]::new(200, 200, 200, 200), $trigger, $stop)
+    $readyFile = Join-Path $Work "marker.ready"
+    Remove-Item $stop, $trigger, $readyFile -ErrorAction SilentlyContinue
+    [Held]::Marker([System.Drawing.Rectangle]::new(200, 200, 200, 200), $trigger, $stop, $readyFile)
     return
 }
 if ($Animate) {
@@ -218,13 +221,19 @@ for ($n = 1; $n -le $Count; $n++) {
         # Let the standby start finish its copy, then change the screen once.
         Start-Sleep -Milliseconds 1000
         if ($DisplayOff) { [Held]::DisplayOff(); Start-Sleep -Milliseconds 2000 }
-        New-Item -ItemType File -Force (Join-Path $Work "recolour") | Out-Null
-        $changed = 1
+        $changeFile = Join-Path $Work "recolour"
+        New-Item -ItemType File -Force $changeFile | Out-Null
         $wait = $gap * 1000
         if ($DisplayOff) { $wait = [Math]::Max(0, $wait - 2000) }
         Start-Sleep -Milliseconds $wait
         # A key press would wake the display; a pointer nudge stands in for it.
         if ($DisplayOff) { [Held]::KeepDisplayOn() }
+        $markerDeadline = [DateTime]::UtcNow.AddSeconds(3)
+        while ((Test-Path -LiteralPath $changeFile) -and [DateTime]::UtcNow -lt $markerDeadline) {
+            Start-Sleep -Milliseconds 20
+        }
+        if (Test-Path -LiteralPath $changeFile) { throw 'Arm D marker did not acknowledge its colour change' }
+        $changed = 1
     } else {
         Start-Sleep -Milliseconds 2000
     }

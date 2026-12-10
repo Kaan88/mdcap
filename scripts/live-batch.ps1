@@ -15,7 +15,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$estimates = [ordered]@{ regression = 24; r26 = 23; 'gpu-held' = 0; r19c = 5 }
+$estimates = [ordered]@{ regression = 28; r26 = 23; 'gpu-held' = 37; r19c = 5 }
 $selected = @($estimates.Keys | Where-Object {
     (!$Phase -or $_ -in $Phase) -and $_ -notin $Skip
 })
@@ -31,13 +31,14 @@ if ($DryRun) {
     $total = $buildEstimate
     foreach ($name in $selected) {
         $note = switch ($name) {
-            regression { 'main ignored assertions, each exact and individually logged' }
+            regression { 'ordinary workspace suite, then exact ignored assertions' }
             r26 { 'native 10 min, four kill/recovery cases, editor, window, disk, idle, playback; HDR this PC only' }
-            'gpu-held' { 'this PC only; hook pending' }
+            'gpu-held' { 'THIS PC ONLY: A/B, BitBlt, D 2/60/600 s and display-off, AcquireOnly, warm tests' }
             r19c { 'controls x3, minimize, bar/pill screenshots at current scale, deferred editors' }
         }
-        '{0,-14} ~{1,2} min  {2}' -f $name, $estimates[$name], $note
-        $total += $estimates[$name]
+        $minutes = if ($name -eq 'gpu-held' -and !$DesignHardware) { 0 } else { $estimates[$name] }
+        '{0,-14} ~{1,2} min  {2}' -f $name, $minutes, $note
+        $total += $minutes
     }
     "Estimated total: ~$total min (plus human checks)"
     if ($AllowPowerChange) {
@@ -66,9 +67,8 @@ $originalPath = $env:PATH
 if (!$Preflight) {
     $env:PATH += ';' + (($bundlePaths | Where-Object { Test-Path -LiteralPath $_ -PathType Container }) -join ';')
 }
-$baseline = Get-LiveBatchPreflight
 if ($Preflight) {
-    $baseline | ConvertTo-Json -Depth 7
+    Get-LiveBatchPreflight | ConvertTo-Json -Depth 7
     return
 }
 
@@ -82,13 +82,14 @@ if (!$SourceCommit) {
 }
 if (!$SourceCommit) { $SourceCommit = 'unknown' }
 
-$baseline | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $run 'preflight.json') -Encoding UTF8
 $rows = [System.Collections.Generic.List[object]]::new()
 $cursor = $null
 $audio = $null
 $power = $null
 $exitCode = 0
 try {
+    $baseline = Get-LiveBatchPreflight
+    $baseline | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $run 'preflight.json') -Encoding UTF8
     if (!$baseline.Interactive -or !$baseline.Unlocked) {
         throw 'Run in a signed-in, unlocked interactive Windows session. For SSH use the remote launcher.'
     }
@@ -122,14 +123,18 @@ try {
     foreach ($name in $selected) {
         try { switch ($name) {
             regression {
-                foreach ($entry in $regression) { Invoke-BatchTest $entry 'regression' }
+                [void](Invoke-BatchStage 'regression' 'ordinary-workspace' 4 {
+                    Invoke-BatchCommand $cargo (@('test', '--workspace') + $cargoFlags) -Cargo -TimeoutSeconds 1200
+                } -Timing)
+                foreach ($entry in $regression) {
+                    if ($entry.Scope -eq 'gpu-held') {
+                        Add-BatchRow 'regression' $entry.Test SKIPPED 'Covered by the gpu-held phase, this PC only' 0
+                    } else { Invoke-BatchTest $entry 'regression' }
+                }
             }
             r26 { Invoke-R26 }
             'gpu-held' {
-                # TODO after gpu-held merges: GPU arm D, held-frame arms A-C, flip-model
-                # app/HDR video, and held-duplication idle cost. This PC only.
-                $reason = if ($DesignHardware) { 'GPU-held hook pending branch integration' } else { 'this PC only (DESIGN reference hardware)' }
-                Add-BatchRow $name 'hook' 'SKIPPED' $reason 0
+                Invoke-GpuHeld
             }
             r19c {
                 foreach ($entry in $regression | Where-Object { $_.Test -match 'live_controls_are_excluded_and_do_not_activate|minimized_window_hides_and_restores_recording_bar' }) {
