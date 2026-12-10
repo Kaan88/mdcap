@@ -1,14 +1,18 @@
 //! Recorder-owned, capture-excluded controls. This thread and its timer exist only during a take.
 use mdcap_model::{
-    geom::Rect,
+    geom::{Pt, Rect},
     recording::{Status, Target},
 };
 use std::{
     cell::RefCell,
     ffi::c_void,
     io, ptr,
-    sync::{Arc, Mutex, mpsc},
-    thread::{self, JoinHandle},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 use windows::{
@@ -23,7 +27,8 @@ use windows::{
                 ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             },
             Shell::{
-                QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+                QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE,
+                QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
             },
             WindowsAndMessaging::*,
         },
@@ -35,7 +40,8 @@ use windows::{
 pub(super) enum Action {
     Stop,
     Discard,
-    Answer(bool),
+    Answer(bool, u64),
+    Unavailable,
 }
 
 type Callback = Box<dyn Fn(Action) + Send>;
@@ -44,6 +50,7 @@ const CLOSE_CONTROLS: u32 = WM_APP + 2;
 const POSITION_CHANGED: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const FLIP_GUARD: Duration = Duration::from_millis(300);
+const PRESENTATION_RETRY: Duration = Duration::from_secs(2);
 #[repr(C)]
 struct OsVersion {
     size: u32,
@@ -78,26 +85,34 @@ struct State {
     bar: HWND,
     edges: Vec<HWND>,
     scale: i32,
-    confirm_visible: bool,
+    confirm_visible: Option<u64>,
     flipped: Instant,
     pressed: Option<Action>,
     hover: Option<Action>,
     draw: mdcap_draw::Draw,
     bar_rect: Rect,
-    edge_rects: Vec<Rect>,
+    edge_rects: Vec<Option<Rect>>,
     shown: bool,
+    closing: Arc<AtomicBool>,
+    failed: bool,
+    presentation_failure_since: Option<Instant>,
+    sound_enabled: bool,
 }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+#[cfg(test)]
+thread_local! { static TEST_PRESENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 
 pub(super) struct Controls {
     status: Arc<Mutex<Status>>,
     hwnd: isize,
-    thread: Option<JoinHandle<()>>,
+    closing: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 impl Controls {
     pub(super) fn start(
         target: Target,
         status: Status,
+        sound_enabled: bool,
         callback: impl Fn(Action) + Send + 'static,
     ) -> io::Result<Self> {
         if !current_build().is_some_and(exclusion_supported) {
@@ -107,11 +122,22 @@ impl Controls {
         }
         let status = Arc::new(Mutex::new(status));
         let shared = status.clone();
+        let closing = Arc::new(AtomicBool::new(false));
+        let thread_closing = closing.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("record-controls".into())
             .spawn(move || {
-                let result = unsafe { run(target, shared, Box::new(callback), &tx) };
+                let result = unsafe {
+                    run(
+                        target,
+                        shared,
+                        Box::new(callback),
+                        thread_closing,
+                        sound_enabled,
+                        &tx,
+                    )
+                };
                 if let Err(error) = result {
                     let _ = tx.try_send(Err(error.to_string()));
                 }
@@ -120,6 +146,7 @@ impl Controls {
             Ok(Ok(hwnd)) => Ok(Self {
                 status,
                 hwnd,
+                closing,
                 thread: Some(thread),
             }),
             Ok(Err(error)) => {
@@ -134,8 +161,10 @@ impl Controls {
     }
     pub(super) fn update(&self, status: Status) {
         let mut old = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        let changed =
-            old.discard_confirmation != status.discard_confirmation || old.phase != status.phase;
+        let changed = old.discard_confirmation != status.discard_confirmation
+            || old.phase != status.phase
+            || old.sound_warning != status.sound_warning
+            || old.sound_level.is_some() != status.sound_level.is_some();
         *old = status;
         drop(old);
         if changed {
@@ -152,6 +181,8 @@ impl Controls {
 }
 impl Drop for Controls {
     fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        let _ = self.thread.take();
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(self.hwnd as *mut _)),
@@ -159,9 +190,6 @@ impl Drop for Controls {
                 WPARAM(0),
                 LPARAM(0),
             );
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
         }
     }
 }
@@ -190,24 +218,61 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} GB", bytes as f64 / 1073741824.0)
     }
 }
-fn action_at(x: i32, scale: i32, width: i32, confirm: bool) -> Option<Action> {
+fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
+    let paused = if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" };
+    let warning = if status.sound_warning.is_some() { "Sound warning  " } else { "" };
+    let sound = if !sound_enabled {
+        "off".into()
+    } else {
+        status
+            .sound_level
+            .map_or_else(|| "--".into(), |level| format!("{level}%"))
+    };
+    if compact {
+        return format!("{paused}{warning}{} Sound {sound}", format_time(status.elapsed_100ns));
+    }
+    format!(
+        "{paused}{warning}{}  {}  Drops {}  Safe up to {}  Sound {}",
+        format_time(status.elapsed_100ns),
+        format_size(status.durable.bytes),
+        status.dropped_frames,
+        format_time(status.durable.end_100ns),
+        sound
+    )
+}
+fn action_at(
+    x: i32,
+    y: i32,
+    scale: i32,
+    width: i32,
+    height: i32,
+    confirm: Option<u64>,
+) -> Option<Action> {
     let x = x * 96 / scale.max(1);
-    let left = (width * 96 / scale.max(1) - 200).max(0);
-    if (left..left + 85).contains(&x) {
-        Some(if confirm {
-            Action::Answer(true)
-        } else {
-            Action::Stop
-        })
-    } else if (left + 85..left + 200).contains(&x) {
-        Some(if confirm {
-            Action::Answer(false)
-        } else {
-            Action::Discard
-        })
+    let y = y * 96 / scale.max(1);
+    let buttons = mdcap_draw::recording_control_buttons(
+        width * 96 / scale.max(1),
+        height * 96 / scale.max(1),
+    );
+    if buttons[0].contains(Pt::new(x, y)) {
+        Some(confirm.map_or(Action::Stop, |id| Action::Answer(true, id)))
+    } else if buttons[1].contains(Pt::new(x, y)) {
+        Some(confirm.map_or(Action::Discard, |id| Action::Answer(false, id)))
     } else {
         None
     }
+}
+fn accept_presented_confirmation(displayed: &mut Option<u64>, next: Option<u64>, presented: bool) -> bool {
+    if presented && *displayed != next {
+        *displayed = next;
+        true
+    } else {
+        false
+    }
+}
+
+fn checked_click(pressed: Option<Action>, hit: Option<Action>, displayed: Option<u64>, current: Option<u64>, failed: bool) -> Option<Action> {
+    if !failed && displayed == current { pressed.filter(|action| Some(*action) == hit) } else { None }
 }
 fn bounds(target: Target) -> Option<(Rect, mdcap_capture::Display)> {
     match target {
@@ -237,6 +302,7 @@ fn bounds(target: Target) -> Option<(Rect, mdcap_capture::Display)> {
                 return None;
             }
             let hwnd = HWND(handle as usize as *mut _);
+            if IsIconic(hwnd).as_bool() { return None; }
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != process.pid {
@@ -280,9 +346,28 @@ fn bar_position(target: Target, r: Rect, display: Rect, w: i32, h: i32, gap: i32
     } else if above >= display.y {
         above
     } else {
+        let right = r.x + r.w + gap;
+        let left = r.x - gap - w;
+        let side_y =
+            r.y.clamp(display.y, (display.y + display.h - h).max(display.y));
+        if right >= display.x && right + w <= display.x + display.w {
+            return (right, side_y);
+        }
+        if left >= display.x && left + w <= display.x + display.w {
+            return (left, side_y);
+        }
         display.y
     };
     (clamp_x(r.x), y)
+}
+fn frame_edges(r: Rect, work: Rect, t: i32) -> [Option<Rect>; 4] {
+    [
+        Rect::new(r.x - t, r.y - t, r.w + 2 * t, t),
+        Rect::new(r.x - t, r.y + r.h, r.w + 2 * t, t),
+        Rect::new(r.x - t, r.y, t, r.h),
+        Rect::new(r.x + r.w, r.y, t, r.h),
+    ]
+    .map(|rect| rect.intersect(work))
 }
 unsafe fn create(class: PCWSTR, transparent: bool) -> windows::core::Result<HWND> {
     unsafe {
@@ -324,6 +409,8 @@ unsafe fn run(
     target: Target,
     status: Arc<Mutex<Status>>,
     callback: Callback,
+    closing: Arc<AtomicBool>,
+    sound_enabled: bool,
     tx: &mpsc::SyncSender<Result<isize, String>>,
 ) -> windows::core::Result<()> {
     unsafe {
@@ -331,11 +418,11 @@ unsafe fn run(
         let instance = GetModuleHandleW(None)?.into();
         for (name, proc) in [
             (
-                w!("mdcap-record-bar"),
+                w!("mdcap record-bar"),
                 Some(bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
             ),
             (
-                w!("mdcap-record-edge"),
+                w!("mdcap record-edge"),
                 Some(edge_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
             ),
         ] {
@@ -350,11 +437,11 @@ unsafe fn run(
                 return Err(windows::core::Error::from_thread());
             }
         }
-        let bar = create(w!("mdcap-record-bar"), false)?;
+        let bar = create(w!("mdcap record-bar"), false)?;
         let mut edges = Vec::new();
         if !matches!(target, Target::Display(_)) {
             for _ in 0..4 {
-                match create(w!("mdcap-record-edge"), true) {
+                match create(w!("mdcap record-edge"), true) {
                     Ok(edge) => edges.push(edge),
                     Err(e) => {
                         for edge in edges {
@@ -373,7 +460,7 @@ unsafe fn run(
             bar,
             edges,
             scale: 96,
-            confirm_visible: false,
+            confirm_visible: None,
             flipped: Instant::now()
                 .checked_sub(FLIP_GUARD)
                 .unwrap_or_else(Instant::now),
@@ -383,16 +470,29 @@ unsafe fn run(
             bar_rect: Rect::new(0, 0, 1, 1),
             edge_rects: Vec::new(),
             shown: false,
+            closing,
+            failed: false,
+            presentation_failure_since: None,
+            sound_enabled,
         }));
-        let hook = SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            None,
-            Some(win_event),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
+        let hook = if let Target::Window { process, .. } = target {
+            let hook = SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(win_event),
+                process.pid,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if hook.0.is_null() {
+                cleanup();
+                return Err(windows::core::Error::from_thread());
+            }
+            Some(hook)
+        } else {
+            None
+        };
         let foreground_hook = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -402,9 +502,18 @@ unsafe fn run(
             0,
             WINEVENT_OUTOFCONTEXT,
         );
+        if foreground_hook.0.is_null() {
+            if let Some(hook) = hook {
+                let _ = UnhookWinEvent(hook);
+            }
+            cleanup();
+            return Err(windows::core::Error::from_thread());
+        }
         place();
         if SetTimer(Some(bar), 1, 1000, None) == 0 {
-            let _ = UnhookWinEvent(hook);
+            if let Some(hook) = hook {
+                let _ = UnhookWinEvent(hook);
+            }
             let _ = UnhookWinEvent(foreground_hook);
             cleanup();
             return Err(windows::core::Error::from_thread());
@@ -415,7 +524,9 @@ unsafe fn run(
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = UnhookWinEvent(hook);
+        if let Some(hook) = hook {
+            let _ = UnhookWinEvent(hook);
+        }
         let _ = UnhookWinEvent(foreground_hook);
         cleanup();
         Ok(())
@@ -450,18 +561,62 @@ unsafe fn cleanup() {
         });
     }
 }
+fn usable_bar(work: Rect, dpi: i32) -> bool {
+    let width = work.w * 96 / dpi.max(1);
+    width >= 140 && work.h >= (mdcap_draw::recording_controls_height(width) * dpi + 95) / 96
+}
+
+fn suppress_controls(_target: Target, state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+    state == QUNS_PRESENTATION_MODE || state == QUNS_RUNNING_D3D_FULL_SCREEN
+}
+
+unsafe fn controls_failed(s: &mut State) {
+    if s.failed {
+        return;
+    }
+    s.failed = true;
+    s.pressed = None;
+    unsafe {
+        let _ = ShowWindow(s.bar, SW_HIDE);
+        for edge in &s.edges {
+            let _ = ShowWindow(*edge, SW_HIDE);
+        }
+    }
+    s.shown = false;
+    (s.callback)(Action::Unavailable);
+}
+
+unsafe fn hide_temporarily(s: &mut State) {
+    s.pressed = None;
+    unsafe {
+        let _ = ShowWindow(s.bar, SW_HIDE);
+        for edge in &s.edges { let _ = ShowWindow(*edge, SW_HIDE); }
+    }
+    s.shown = false;
+}
+
+unsafe fn presentation_failed_at(s: &mut State, now: Instant) {
+    let first = *s.presentation_failure_since.get_or_insert(now);
+    if now.saturating_duration_since(first) >= PRESENTATION_RETRY {
+        unsafe { controls_failed(s); }
+    } else {
+        // Force placement and edge presentation to be retried on the next timer tick.
+        s.bar_rect = Rect::new(0, 0, 1, 1);
+        s.edge_rects.clear();
+        unsafe { hide_temporarily(s); }
+    }
+}
+
 unsafe fn place() {
     unsafe {
         STATE.with_borrow_mut(|slot| {
             let Some(s) = slot else { return };
+            if s.failed {
+                return;
+            }
             let Some((r, display)) = bounds(s.target) else {
-                if s.shown {
-                    let _ = ShowWindow(s.bar, SW_HIDE);
-                    for edge in &s.edges {
-                        let _ = ShowWindow(*edge, SW_HIDE);
-                    }
-                    s.shown = false;
-                }
+                s.presentation_failure_since = None;
+                hide_temporarily(s);
                 return;
             };
             let native = RECT {
@@ -486,18 +641,24 @@ unsafe fn place() {
                 display.rect
             };
             let dpi = display.dpi.max(96) as i32;
+            if !usable_bar(work, dpi) {
+                s.presentation_failure_since = None;
+                hide_temporarily(s);
+                return;
+            }
             if dpi != s.scale {
                 s.bar_rect = Rect::new(0, 0, 1, 1);
                 s.edge_rects.clear();
             }
             s.scale = dpi;
             let unit = |v: i32| (v * dpi + 48) / 96;
-            let (w, h) = (unit(650).min(work.w), unit(44).min(work.h));
+            let w = unit(650).min(work.w);
+            let h = unit(mdcap_draw::recording_controls_height(w * 96 / dpi));
             let (x, y) = bar_position(s.target, r, work, w, h, unit(8));
             let new_bar = Rect::new(x, y, w, h);
             if s.bar_rect != new_bar {
                 s.bar_rect = new_bar;
-                let _ = SetWindowPos(
+                if SetWindowPos(
                     s.bar,
                     None,
                     x,
@@ -505,49 +666,65 @@ unsafe fn place() {
                     w,
                     h,
                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
-                );
+                )
+                .is_err()
+                {
+                    presentation_failed_at(s, Instant::now());
+                    return;
+                }
                 let _ = InvalidateRect(Some(s.bar), None, false);
             }
             let t = unit(2).max(1);
-            let new_edges = [
-                (r.x - t, r.y - t, r.w + 2 * t, t),
-                (r.x - t, r.y + r.h, r.w + 2 * t, t),
-                (r.x - t, r.y, t, r.h),
-                (r.x + r.w, r.y, t, r.h),
-            ];
-            for (i, (hwnd, (x, y, w, h))) in s.edges.iter().zip(new_edges).enumerate() {
-                let next = Rect::new(x, y, w, h);
+            let new_edges = frame_edges(r, work, t);
+            let mut edge_failed = false;
+            for (i, (hwnd, next)) in s.edges.iter().zip(new_edges).enumerate() {
                 if s.edge_rects.get(i) == Some(&next) {
                     continue;
                 }
-                let _ = SetWindowPos(
+                let Some(next) = next else {
+                    let _ = ShowWindow(*hwnd, SW_HIDE);
+                    continue;
+                };
+                if SetWindowPos(
                     *hwnd,
                     None,
-                    x,
-                    y,
-                    w,
-                    h,
+                    next.x,
+                    next.y,
+                    next.w,
+                    next.h,
                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
-                );
-                if let Some(sprite) =
-                    s.draw
-                        .recording_edge(Rect::new(x, y, w, h), dpi as u32, w > h)
+                )
+                .is_err()
+                    || !s
+                        .draw
+                        .recording_edge(next, dpi as u32, next.w > next.h)
+                        .is_some_and(|sprite| present(*hwnd, &sprite).is_ok())
                 {
-                    let _ = present(*hwnd, &sprite);
+                    edge_failed = true;
+                    break;
+                }
+                if s.shown {
+                    let _ = ShowWindow(*hwnd, SW_SHOWNOACTIVATE);
                 }
             }
-            s.edge_rects = new_edges
-                .into_iter()
-                .map(|(x, y, w, h)| Rect::new(x, y, w, h))
-                .collect();
-            let hidden = matches!(s.target, Target::Display(_))
-                && SHQueryUserNotificationState().is_ok_and(|state| {
-                    state == QUNS_PRESENTATION_MODE || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                });
+            if edge_failed {
+                presentation_failed_at(s, Instant::now());
+                return;
+            }
+            s.edge_rects = new_edges.into_iter().collect();
+            let hidden = SHQueryUserNotificationState()
+                .is_ok_and(|state| suppress_controls(s.target, state));
             if s.shown == hidden {
                 let _ = ShowWindow(s.bar, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
-                for edge in &s.edges {
-                    let _ = ShowWindow(*edge, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                for (edge, rect) in s.edges.iter().zip(&s.edge_rects) {
+                    let _ = ShowWindow(
+                        *edge,
+                        if hidden || rect.is_none() {
+                            SW_HIDE
+                        } else {
+                            SW_SHOWNOACTIVATE
+                        },
+                    );
                 }
                 s.shown = !hidden;
             }
@@ -573,6 +750,14 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER => {
+                if STATE.with_borrow(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|s| s.closing.load(Ordering::Acquire))
+                }) {
+                    PostQuitMessage(0);
+                    return LRESULT(0);
+                }
+                place();
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
@@ -587,18 +772,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             STATUS_CHANGED => {
                 STATE.with_borrow_mut(|slot| {
                     if let Some(s) = slot {
-                        let confirm = s
-                            .status
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .discard_confirmation
-                            .is_some();
-                        if confirm != s.confirm_visible {
-                            s.confirm_visible = confirm;
-                            s.flipped = Instant::now();
-                            s.pressed = None;
-                            let _ = SetWindowTextW(hwnd, if confirm { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else { w!("mdcap recording controls: Stop, Discard") });
-                        }
+                        s.pressed = None;
                     }
                 });
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -615,8 +789,10 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     if let Some(s) = slot {
                         s.hover = action_at(
                             (l.0 as u32 & 0xffff) as i16 as i32,
+                            ((l.0 as u32 >> 16) & 0xffff) as i16 as i32,
                             s.scale,
                             s.bar_rect.w,
+                            s.bar_rect.h,
                             s.confirm_visible,
                         );
                     }
@@ -645,12 +821,15 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             WM_LBUTTONDOWN => {
                 STATE.with_borrow_mut(|slot| {
                     if let Some(s) = slot
+                        && !s.failed
                         && s.flipped.elapsed() >= FLIP_GUARD
                     {
                         s.pressed = action_at(
                             (l.0 as u32 & 0xffff) as i16 as i32,
+                            ((l.0 as u32 >> 16) & 0xffff) as i16 as i32,
                             s.scale,
                             s.bar_rect.w,
+                            s.bar_rect.h,
                             s.confirm_visible,
                         );
                         if s.pressed.is_some() {
@@ -666,18 +845,19 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     if let Some(s) = slot {
                         let hit = action_at(
                             (l.0 as u32 & 0xffff) as i16 as i32,
+                            ((l.0 as u32 >> 16) & 0xffff) as i16 as i32,
                             s.scale,
                             s.bar_rect.w,
+                            s.bar_rect.h,
                             s.confirm_visible,
                         );
-                        if let Some(action) =
-                            s.pressed.take().filter(|pressed| Some(*pressed) == hit)
+                        let current = s
+                            .status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .discard_confirmation;
+                        if let Some(action) = checked_click(s.pressed.take(), hit, s.confirm_visible, current, s.failed)
                         {
-                            if action == Action::Discard {
-                                s.confirm_visible = true;
-                                s.flipped = Instant::now();
-                                let _ = SetWindowTextW(hwnd, w!("mdcap recording controls: Discard recording? Discard, Keep recording"));
-                            }
                             (s.callback)(action);
                         }
                     }
@@ -707,48 +887,45 @@ unsafe fn paint(hwnd: HWND) {
         let _ = EndPaint(hwnd, &ps);
         STATE.with_borrow_mut(|slot| {
             if let Some(s) = slot {
-                let status = s.status.lock().unwrap_or_else(|e| e.into_inner());
-                let text = if s.confirm_visible {
+                let status = s.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let confirm = status.discard_confirmation;
+                let text = if confirm.is_some() {
                     "Discard recording?".to_string()
                 } else {
-                    format!(
-                        "{}{}{}  {}  Drops {}  Safe up to {}",
-                        if status.phase == mdcap_model::recording::Phase::Paused {
-                            "Paused  "
-                        } else {
-                            ""
-                        },
-                        if status.sound_warning.is_some() {
-                            "Sound warning  "
-                        } else {
-                            ""
-                        },
-                        format_time(status.elapsed_100ns),
-                        format_size(status.durable.bytes),
-                        status.dropped_frames,
-                        format_time(status.durable.end_100ns)
-                    )
+                    status_text(&status, s.sound_enabled, s.bar_rect.w * 96 / s.scale.max(1) < 360)
                 };
                 let index = |action| match action {
-                    Some(Action::Stop | Action::Answer(true)) => Some(0),
-                    Some(Action::Discard | Action::Answer(false)) => Some(1),
-                    None => None,
+                    Some(Action::Stop | Action::Answer(true, _)) => Some(0),
+                    Some(Action::Discard | Action::Answer(false, _)) => Some(1),
+                    Some(Action::Unavailable) | None => None,
                 };
                 let view = mdcap_draw::RecordingControls {
                     text: &text,
                     sound_level: status.sound_level,
-                    confirm: s.confirm_visible,
+                    confirm: confirm.is_some(),
+
                     hover: index(s.hover),
                     pressed: index(s.pressed),
                 };
-                if let Some(sprite) = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view) {
-                    let _ = present(hwnd, &sprite);
+                let presented = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view)
+                    .is_some_and(|sprite| present(hwnd, &sprite).is_ok());
+                let flipped = accept_presented_confirmation(&mut s.confirm_visible, confirm, presented);
+                if !presented { presentation_failed_at(s, Instant::now()); }
+                else { s.presentation_failure_since = None; }
+                if presented && flipped {
+                    s.flipped = Instant::now();
+                    s.pressed = None;
+                    let _ = SetWindowTextW(hwnd, if confirm.is_some() { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else { w!("mdcap recording controls: Stop, Discard") });
                 }
             }
         });
     }
 }
 unsafe fn present(hwnd: HWND, sprite: &mdcap_draw::Sprite) -> windows::core::Result<()> {
+    #[cfg(test)]
+    if let Some(ok) = TEST_PRESENT.get() {
+        return if ok { Ok(()) } else { Err(windows::core::Error::from_hresult(windows::core::HRESULT(-1))) };
+    }
     unsafe {
         let rect = sprite.rect;
         let info = BITMAPINFO {
@@ -807,6 +984,104 @@ unsafe fn present(hwnd: HWND, sprite: &mdcap_draw::Sprite) -> windows::core::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_state() -> (State, mpsc::Receiver<Action>) {
+        let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3)).status().clone();
+        let (tx, rx) = mpsc::channel();
+        let state = State {
+            target: Target::Display(1), status: Arc::new(Mutex::new(status)), callback: Box::new(move |action| { let _ = tx.send(action); }),
+            bar: HWND::default(), edges: vec![], scale: 96, confirm_visible: None,
+            flipped: Instant::now(), pressed: None, hover: None, draw: mdcap_draw::Draw::recording(true),
+            bar_rect: Rect::new(0, 0, 650, 44), edge_rects: vec![], shown: true,
+            closing: Arc::new(AtomicBool::new(false)), failed: false, presentation_failure_since: None, sound_enabled: false,
+        };
+        (state, rx)
+    }
+    #[test]
+    fn transient_presentation_failure_retries_before_reporting_unavailable() {
+        let (mut state, rx) = test_state();
+        let now = Instant::now();
+        unsafe { presentation_failed_at(&mut state, now); }
+        assert!(!state.failed && !state.shown && rx.try_recv().is_err());
+        unsafe { presentation_failed_at(&mut state, now + Duration::from_secs(1)); }
+        assert!(!state.failed && rx.try_recv().is_err());
+        unsafe { presentation_failed_at(&mut state, now + PRESENTATION_RETRY); }
+        assert!(state.failed);
+        assert_eq!(rx.try_recv().unwrap(), Action::Unavailable);
+    }
+    #[test]
+    fn closing_controls_does_not_join_a_stuck_ui_thread() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let ui = thread::spawn(move || { let _ = blocked.recv(); });
+        let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3)).status().clone();
+        let controls = Controls { status: Arc::new(Mutex::new(status)), hwnd: 0, closing: Arc::new(AtomicBool::new(false)), thread: Some(ui) };
+        let (done, completed) = mpsc::channel();
+        let dropper = thread::spawn(move || { drop(controls); let _ = done.send(()); });
+        let returned = completed.recv_timeout(Duration::from_millis(300)).is_ok();
+        let _ = release.send(());
+        dropper.join().unwrap();
+        assert!(returned, "dropping controls waited for a stuck UI thread");
+    }
+    #[test]
+    fn failed_presentation_does_not_change_the_hit_map() {
+        let (state, _) = test_state();
+        state.status.lock().unwrap().discard_confirmation = Some(7);
+        STATE.replace(Some(state));
+        TEST_PRESENT.set(Some(false));
+        unsafe { paint(HWND::default()); }
+        STATE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().confirm_visible, None));
+        TEST_PRESENT.set(Some(true));
+        unsafe { paint(HWND::default()); }
+        STATE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().confirm_visible, Some(7)));
+        TEST_PRESENT.set(None);
+        STATE.replace(None);
+    }
+
+    #[test]
+    fn stale_displayed_confirmation_cannot_answer_new_prompt() {
+        let (mut state, rx) = test_state();
+        state.confirm_visible = Some(7);
+        state.pressed = Some(Action::Answer(true, 7));
+        state.status.lock().unwrap().discard_confirmation = Some(8);
+        STATE.replace(Some(state));
+        let point = LPARAM((20 << 16) | 460);
+        unsafe { bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point); }
+        assert!(rx.try_recv().is_err());
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.pressed = Some(Action::Answer(true, 7));
+            state.status.lock().unwrap().discard_confirmation = Some(7);
+        });
+        unsafe { bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point); }
+        assert_eq!(rx.try_recv().unwrap(), Action::Answer(true, 7));
+        STATE.replace(None);
+    }
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn minimized_window_hides_and_restores_recording_bar() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!("mdcap minimize test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 500, 300, None, None, Some(GetModuleHandleW(None).unwrap().into()), None).unwrap();
+            let (pid, created_at) = mdcap_capture::process_identity().unwrap();
+            let target = Target::Window { handle: hwnd.0 as usize as u64, process: mdcap_model::recording::ProcessIdentity { pid, created_at } };
+            let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3)).status().clone();
+            let (tx, rx) = mpsc::channel();
+            let controls = Controls::start(target, status, false, move |action| { let _ = tx.send(action); }).unwrap();
+            let bar = HWND(controls.hwnd as *mut _);
+            let wait = |visible: bool| {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while IsWindowVisible(bar).as_bool() != visible && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
+                IsWindowVisible(bar).as_bool() == visible
+            };
+            assert!(wait(true));
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            let hidden = wait(false);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let restored = wait(true);
+            drop(controls);
+            let _ = DestroyWindow(hwnd);
+            assert!(hidden && restored, "bar did not return after restore");
+            assert!(!rx.try_iter().any(|action| action == Action::Unavailable));
+        }
+    }
     #[test]
     fn formatting() {
         assert_eq!(format_time(0), "0:00");
@@ -815,19 +1090,95 @@ mod tests {
         assert_eq!(format_size(1048576), "1.0 MB");
     }
     #[test]
+    fn narrow_high_dpi_bar_uses_compact_layout() {
+        assert!(usable_bar(Rect::new(0, 0, 480, 1000), 288));
+        assert!(!usable_bar(Rect::new(0, 0, 300, 1000), 288));
+        assert!(usable_bar(Rect::new(0, 0, 1080, 1000), 288));
+        assert_eq!(mdcap_draw::recording_controls_height(160), 132);
+        assert_eq!(
+            action_at(240, 180, 288, 480, 396, Some(9)),
+            Some(Action::Answer(true, 9))
+        );
+        assert_eq!(
+            action_at(240, 312, 288, 480, 396, Some(9)),
+            Some(Action::Answer(false, 9))
+        );
+    }
+    #[test]
+    fn presentation_suppresses_controls_for_every_target() {
+        let targets = [
+            Target::Display(1),
+            Target::Region {
+                display: 1,
+                rect: Rect::new(0, 0, 100, 100),
+            },
+        ];
+        for target in targets {
+            assert!(suppress_controls(target, QUNS_PRESENTATION_MODE));
+            assert!(suppress_controls(target, QUNS_RUNNING_D3D_FULL_SCREEN));
+        }
+    }
+    #[test]
+    fn placement_uses_side_space_and_clips_frame_to_work_area() {
+        let work = Rect::new(0, 0, 1920, 1040);
+        let target = Target::Region {
+            display: 1,
+            rect: Rect::new(0, 0, 400, 1040),
+        };
+        assert_eq!(
+            bar_position(target, Rect::new(0, 0, 400, 1040), work, 650, 44, 8),
+            (408, 0)
+        );
+        let edges = frame_edges(Rect::new(0, 0, 400, 1040), work, 2);
+        assert!(edges[0].is_none());
+        assert!(edges[1].is_none());
+        assert!(edges[2].is_none());
+        assert_eq!(edges[3], Some(Rect::new(400, 0, 2, 1040)));
+    }
+    #[test]
+    fn status_text_reflects_sound_level() {
+        let mut status =
+            mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1))
+                .status()
+                .clone();
+        assert!(status_text(&status, false, false).contains("Sound off"));
+        assert!(status_text(&status, true, false).contains("Sound --"));
+        status.sound_level = Some(74);
+        assert!(status_text(&status, true, false).contains("Sound 74%"));
+        assert_eq!(status_text(&status, true, true), "0:00 Sound 74%");
+        status.phase = mdcap_model::recording::Phase::Paused;
+        status.elapsed_100ns = 120_000_000;
+        status.sound_warning = Some("lost".into());
+        for compact in [false, true] {
+            let text = status_text(&status, true, compact);
+            assert!(text.contains("Paused") && text.contains("Sound warning") && text.contains("0:12"));
+        }
+    }
+    #[test]
     fn excludes_only_on_supported_windows_builds() {
         assert!(!exclusion_supported(19040));
         assert!(exclusion_supported(19041));
     }
     #[test]
     fn buttons_confirm_and_cancel() {
-        assert_eq!(action_at(460, 96, 650, false), Some(Action::Stop));
-        assert_eq!(action_at(550, 96, 650, false), Some(Action::Discard));
-        assert_eq!(action_at(690, 144, 975, true), Some(Action::Answer(true)));
-        assert_eq!(action_at(550, 96, 650, true), Some(Action::Answer(false)));
-        assert_eq!(action_at(100, 96, 650, true), None);
-        assert_eq!(action_at(160, 96, 300, false), Some(Action::Stop));
-        assert_eq!(action_at(250, 96, 300, true), Some(Action::Answer(false)));
+        assert_eq!(action_at(460, 20, 96, 650, 44, None), Some(Action::Stop));
+        assert_eq!(action_at(532, 20, 96, 650, 44, None), None);
+        assert_eq!(action_at(460, 0, 96, 650, 44, None), None);
+        assert_eq!(action_at(550, 20, 96, 650, 44, None), Some(Action::Discard));
+        assert_eq!(
+            action_at(690, 30, 144, 975, 66, Some(7)),
+            Some(Action::Answer(true, 7))
+        );
+        assert_eq!(
+            action_at(550, 20, 96, 650, 44, Some(7)),
+            Some(Action::Answer(false, 7))
+        );
+        assert_eq!(action_at(100, 20, 96, 650, 44, Some(7)), None);
+        assert_eq!(action_at(160, 60, 96, 300, 132, None), Some(Action::Stop));
+        assert_eq!(
+            action_at(250, 100, 96, 300, 132, Some(7)),
+            Some(Action::Answer(false, 7))
+        );
     }
     #[test]
     fn bar_uses_target_display_and_stays_on_screen() {

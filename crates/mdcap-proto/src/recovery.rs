@@ -13,6 +13,7 @@ pub enum Event {
     Unrecoverable { id: CaptureId, detail: String },
     Diagnostic(String),
     OfferReady,
+    ControlsUnavailableStop,
 }
 
 impl Event {
@@ -26,6 +27,7 @@ impl Event {
             }
             Self::Diagnostic(detail) => format!("{VERSION}\tdiagnostic\t{}\n", escape(detail)),
             Self::OfferReady => format!("{VERSION}\toffer-ready\n"),
+            Self::ControlsUnavailableStop => format!("{VERSION}\tcontrols-unavailable-stop\n"),
         }
     }
 
@@ -56,6 +58,7 @@ impl Event {
             }),
             "diagnostic" => Ok(Self::Diagnostic(unescape_field(&fields, 1, "detail")?)),
             "offer-ready" => Ok(Self::OfferReady),
+            "controls-unavailable-stop" => Ok(Self::ControlsUnavailableStop),
             message => Err(ProtoError::UnknownMessage(message.into())),
         }
     }

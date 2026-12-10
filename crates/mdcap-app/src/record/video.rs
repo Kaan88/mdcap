@@ -70,6 +70,7 @@ impl Worker {
         Self::spawn_with(root, updates, fail::Hooks::default())
     }
 
+    /// A worker on the real pipeline with one fault injected.
     #[cfg(test)]
     pub(super) fn spawn_fault(
         root: &Path,
@@ -79,6 +80,7 @@ impl Worker {
         Self::spawn_with(root, updates, fail::Hooks::inject(fault))
     }
 
+    /// A worker on the fixture pipeline.
     #[cfg(test)]
     pub(super) fn spawn_fixture(
         root: &Path,
@@ -107,6 +109,7 @@ impl Worker {
                     drops: RecordingDrops::default(),
                     running: None,
                     published: false,
+                    discard_confirmed: false,
                     hooks,
                 }
                 .run(effects, updates);
@@ -215,6 +218,7 @@ struct Session {
     drops: RecordingDrops,
     running: Option<Selection>,
     published: bool,
+    discard_confirmed: bool,
     hooks: fail::Hooks,
 }
 
@@ -272,11 +276,20 @@ impl Session {
                 }
             }
         }
-        if self.published
-            && let Some(recording) = self.recording.take()
-            && let Err(error) = recording.retire_published(&self.root)
-        {
-            eprintln!("record: {error}");
+        if let Some(recording) = self.recording.take() {
+            if self.discard_confirmed {
+                // A failed discard may have left only the export revocation. Retry the
+                // full intent before releasing the lease so startup can finish the discard.
+                if !recording.discard_requested(&self.root).unwrap_or(false)
+                    && let Err(error) = request_recording_discard(&self.root, &recording)
+                {
+                    eprintln!("record: {error}");
+                }
+            } else if self.published
+                && let Err(error) = recording.retire_published(&self.root)
+            {
+                eprintln!("record: {error}");
+            }
         }
     }
 
@@ -323,7 +336,13 @@ impl Session {
                     }
                     PreparedSource::Display { .. } => None,
                 };
-                let started = reserve(&self.root, self.identity, bounds, options)?;
+                let started = reserve(
+                    &self.root,
+                    self.identity,
+                    bounds,
+                    options,
+                    target.source_metadata(),
+                )?;
                 self.prepared_window = prepared_window;
                 let id = started.id;
                 self.recording = Some(started);
@@ -397,12 +416,22 @@ impl Session {
             }
             Effect::Discard | Effect::DiscardEmpty => {
                 self.running = None;
+                self.discard_confirmed |= effect == Effect::Discard;
                 self.prepared_window = None;
                 if effect == Effect::Discard
                     && let Some(recording) = &self.recording
                 {
-                    request_recording_discard(&self.root, recording)
-                        .map_err(|e| io_diagnostic("request discard", e))?;
+                    request_recording_discard(&self.root, recording).map_err(|error| {
+                        if recording.discard_revoked(&self.root).unwrap_or(false) {
+                            Reason::DiscardPending {
+                                operation: "request discard".into(),
+                                detail: error.to_string(),
+                                code: error.raw_os_error(),
+                            }
+                        } else {
+                            io_diagnostic("request discard", error)
+                        }
+                    })?;
                 }
                 self.close_pipeline(notify, true);
                 if let Some(recording) = &self.recording {
@@ -429,9 +458,10 @@ impl Session {
                     // The volume may still be stuck in the writer. Leave its lease and files alone.
                     return Ok(None);
                 }
-                // Salvage is available when there is no durable discard intent.
+                // Either durable record authorizes startup to finish the discard.
                 if self.recording.as_ref().is_some_and(|recording| {
                     recording.discard_requested(&self.root).unwrap_or(true)
+                        || recording.discard_revoked(&self.root).unwrap_or(true)
                 }) {
                     self.close_pipeline(notify, true);
                     return Ok(None);
@@ -554,6 +584,22 @@ enum PreparedSource {
 }
 
 impl PreparedTarget {
+    fn source_metadata(&self) -> mdcap_capture::Source {
+        let handle = match self.request {
+            Target::Window { handle, .. } => handle as usize,
+            Target::Display(_) | Target::Region { .. } => {
+                let foreground = mdcap_capture::foreground();
+                if !mdcap_capture::recording_window_bounds(foreground)
+                    .is_ok_and(|bounds| bounds.intersect(self.bounds).is_some())
+                {
+                    return mdcap_capture::Source::default();
+                }
+                foreground
+            }
+        };
+        mdcap_capture::foreground_source(handle)
+    }
+
     fn resolve(request: Target) -> Result<Self, Reason> {
         let (id, region) = match request {
             Target::Display(id) => (id, None),
@@ -620,13 +666,17 @@ pub(super) fn reserve(
     identity: Option<(u32, u64)>,
     bounds: Rect,
     options: Options,
+    source: mdcap_capture::Source,
 ) -> Result<StartedRecording, Reason> {
     std::fs::create_dir_all(root).map_err(|e| io_diagnostic("reserve", e))?;
     ensure_free_space(root, &SystemFreeSpace).map_err(|e| diagnostic("free space", e))?;
     let time_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    let fields = mdcap_library::local_fields(time_ms).map_err(|e| io_diagnostic("reserve", e))?;
+    let mut fields =
+        mdcap_library::local_fields(time_ms).map_err(|e| io_diagnostic("reserve", e))?;
+    fields.app = source.app;
+    fields.title = source.title;
     let mut extra = format!(
         "codec={:?}\nframe_rate={:?}\ncursor={}\n",
         options.codec,
