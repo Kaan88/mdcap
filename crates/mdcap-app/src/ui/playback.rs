@@ -31,59 +31,73 @@ use std::{
 /// many decoder surfaces.
 pub(super) const QUEUE_DEPTH: usize = 3;
 
-/// The preview's time base while a recording plays: the recording timestamp that was on
-/// screen when the monotonic clock `started`. Timestamps are in 100 ns units, as in the
-/// file. While it runs the clock never goes backwards: a picture that arrives late is
-/// dropped, and the time it should have had is kept.
+/// The preview's time base while a recording plays: the recording timestamp that was
+/// heard (or, without sound, on screen) when the monotonic clock read `started`.
+/// Timestamps are in 100 ns units, as in the file. While it runs the clock does not go
+/// backwards, except once at the start of a play with sound, by the device's start-up
+/// delay (see below): a picture that arrives late is dropped, and the time it should have
+/// had is kept.
 ///
-/// # R24 seam: sound is to drive this clock
+/// # Sound drives this clock (R24)
 ///
-/// R22 plays video alone, so the clock is a plain mapping from [`Instant`] to recording
-/// time with no state of its own. Everything that asks "where are we now" reads it, and
-/// nothing else keeps a time base. R24 adds sound, and sound must not get a second clock
-/// beside this one:
+/// There is one clock, not one for the picture and one for the sound:
 ///
-/// 1. **The audio device becomes the master.** `IAudioClock::GetPosition` on the render
-///    stream, mapped into recording timestamps by the placement of the first packet, is
-///    to answer [`media_time_now`](PreviewClock::media_time_now). What is heard cannot
-///    drift against the device's own clock, and neither can the picture once it reads
-///    that number. The struct is `Copy` and has no behaviour today, so replacing its two
-///    methods with that reading (behind a small `Clock` the interface owns and lends the
-///    worker) changes no caller.
-/// 2. **Video leads by the measured present latency.** A picture drawn at a tick is
-///    scanned out some blanks later. [`due`](PreviewClock::due) is where that offset
-///    belongs: a frame is due `latency` *before* its timestamp, with the latency measured
-///    from the tick that drew it to the compositor's blank that showed it (the blank grid
-///    is `mdcap_media::preview_timing::composition_timing`; the host's `Presented` report
-///    says which frame was shown). R22 asks for no lead, because with video alone the
-///    picture is its own reference.
+/// 1. **The audio device is the master.** While sound plays, the sound worker
+///    (`ui/sound.rs`) reads `IAudioClock::GetPosition` on its render stream, with the
+///    counter reading that comes with it, and publishes the mapping as a `PreviewClock`
+///    at each of the engine's periods. The interface adopts the newest at each refresh
+///    (`Transport::sync_clock`), so what is shown cannot drift from what is heard. Until
+///    the device has begun to play (its position still 0), and whenever there is no
+///    sound, no device or the device failed, the interface keeps its own mapping, started
+///    from [`Instant`] at play or continued from the last one the device gave: that is
+///    the silent clock R22 used.
+/// 2. **Video leads by the present latency.** A picture drawn at a tick reaches the
+///    screen some blanks later. With sound, [`due`](PreviewClock::due) is `lead` *before*
+///    the time the clock reads a picture's timestamp, and [`shown`](PreviewClock::shown)
+///    is the timestamp that should be on screen for a picture drawn now. The interface
+///    measures `lead` from the host's `Presented` reports on the compositor's blank grid
+///    (`Transport::presented`). Without sound it is zero: the picture is its own
+///    reference, and clips without sound play exactly as in R22.
 /// 3. **One publication point.** The worker learns the clock only through
-///    [`Worker::set_clock`], which the interface calls from one place when the clock
-///    starts, the monitor changes, or the clock stops. R24 keeps that call and passes the
-///    mapping the interface itself uses, so "too late to be worth converting"
-///    (`Work::wanted`) and "due now" (`Transport::schedule` in `ui.rs`) cannot disagree.
-/// 4. **What does not change.** A seek or a pause stops the clock and drops queued
-///    pictures by generation. R24 flushes the render stream in those same two places
-///    (`Transport::seek` and `Transport::toggle`), not on a path of its own.
-#[derive(Clone, Copy)]
+///    [`Worker::set_clock`], which the interface calls from `Transport::schedule` when the
+///    clock starts, is re-anchored by the device, the monitor changes, or the clock
+///    stops. "Too late to be worth converting" (`Work::wanted`) and "due now"
+///    (`Transport::schedule` in `ui.rs`) therefore read the same mapping.
+/// 4. **Seek and pause.** Both stop the clock, drop queued pictures by generation, and
+///    start a new sound generation, which halts and resets the render stream before
+///    anything else (`Transport::seek` and `Transport::toggle` through `stop_clock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PreviewClock {
     pub started: Instant,
     pub pts: i64,
+    /// How long a drawn picture takes to reach the screen; zero without sound.
+    pub lead: Duration,
 }
 
 impl PreviewClock {
-    /// The recording timestamp at a monotonic instant, including while video falls behind.
-    /// The worker's dropping and the interface's scheduling both read this one mapping.
+    /// The recording timestamp heard at a monotonic instant, including while video falls
+    /// behind.
     pub fn media_time_now(self, now: Instant) -> i64 {
         let elapsed = now.saturating_duration_since(self.started).as_nanos() / 100;
         self.pts
             .saturating_add(elapsed.min(i64::MAX as u128) as i64)
     }
 
-    /// When the picture with this timestamp is due: the instant at which the clock reads
-    /// that time. R24 subtracts the measured present latency here.
-    pub fn due(self, pts: i64) -> Instant {
+    /// The timestamp that should be on screen when a picture drawn at `now` is seen. The
+    /// worker's dropping and the interface's choice of picture both read this.
+    pub fn shown(self, now: Instant) -> i64 {
+        self.media_time_now(now + self.lead)
+    }
+
+    /// When the clock reads this timestamp.
+    pub fn at(self, pts: i64) -> Instant {
         self.started + Duration::from_nanos((pts.saturating_sub(self.pts).max(0) as u64).saturating_mul(100))
+    }
+
+    /// When the picture with this timestamp is due: `lead` before the clock reads it.
+    pub fn due(self, pts: i64) -> Instant {
+        let at = self.at(pts);
+        at.checked_sub(self.lead).unwrap_or(at)
     }
 }
 
@@ -187,7 +201,7 @@ impl Work {
         // Allow one refresh for conversion and delivery near the playhead.
         Some(
             clock
-                .media_time_now(Instant::now())
+                .shown(Instant::now())
                 .saturating_sub((refresh.as_nanos() / 100) as i64),
         )
     }

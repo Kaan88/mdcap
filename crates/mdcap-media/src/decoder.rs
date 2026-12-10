@@ -43,10 +43,10 @@ pub enum Backend {
     Software,
 }
 
-struct MediaFoundation;
+pub(crate) struct MediaFoundation;
 
 impl MediaFoundation {
-    fn start() -> Result<Self> {
+    pub(crate) fn start() -> Result<Self> {
         // SAFETY: Called on the worker and balanced on this same thread.
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
