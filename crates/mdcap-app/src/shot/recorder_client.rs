@@ -377,12 +377,6 @@ impl Transport for PipeTransport {
             Err(RecvTimeoutError::Disconnected) => Err("Recorder disconnected".into()),
         }
     }
-    fn send_accept(&mut self, request: &Request) -> Result<(), String> {
-        let line = encode_request(request).map_err(|e| e.to_string())?;
-        self.pipe
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("Recorder disconnected: {e}"))
-    }
 }
 
 struct Protocol<T> {
@@ -542,6 +536,14 @@ impl<T: Transport> Protocol<T> {
     /// Queue Stop after an Accept whose reservation is late. Keep the connection alive until
     /// the recorder acknowledges the stop, so the picker cannot report failure and orphan it.
     fn stop_late_accept(&mut self, selection: Selection) -> Result<(), String> {
+        self.stop_late_accept_until(selection, Instant::now() + WAIT)
+    }
+
+    fn stop_late_accept_until(
+        &mut self,
+        selection: Selection,
+        deadline: Instant,
+    ) -> Result<(), String> {
         self.id.sequence += 1;
         let id = self.id;
         self.transport.send_accept(&Request {
@@ -553,7 +555,11 @@ impl<T: Transport> Protocol<T> {
             },
         })?;
         loop {
-            match self.transport.receive(WAIT)? {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Recorder did not acknowledge Stop; recording state is unknown".into());
+            }
+            match self.transport.receive(remaining)? {
                 Some(FromRecorder::Reply(reply)) if reply.request == id => {
                     return reply
                         .result
@@ -1237,6 +1243,28 @@ mod tests {
                 .is_none()
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn late_stop_without_acknowledgement_has_a_deadline() {
+        struct Silent;
+        impl Transport for Silent {
+            fn send(&mut self, _: &Request) -> Result<(), String> {
+                Ok(())
+            }
+            fn receive(&mut self, timeout: Duration) -> Result<Option<FromRecorder>, String> {
+                thread::sleep(timeout);
+                Ok(None)
+            }
+        }
+        let mut protocol = Protocol::new(Silent);
+        let selection = Selection {
+            attempt: AttemptId(1),
+            generation: 1,
+        };
+        let result =
+            protocol.stop_late_accept_until(selection, Instant::now() + Duration::from_millis(20));
+        assert!(matches!(result, Err(reason) if reason.contains("state is unknown")));
     }
 
     #[test]
