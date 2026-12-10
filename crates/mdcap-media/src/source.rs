@@ -465,9 +465,20 @@ impl WgcSource {
 
     /// Allocates the capture session and device without capturing any frames.
     pub fn prepare(options: SourceOptions) -> Result<Self, SourceError> {
+        Self::prepare_checked(options, |_| true)
+    }
+
+    /// Binds only if the caller recognizes the selected physical monitor.
+    pub fn prepare_checked(
+        options: SourceOptions,
+        matches_monitor: impl Fn(windows::Win32::Graphics::Gdi::HMONITOR) -> bool,
+    ) -> Result<Self, SourceError> {
         let thread = ThreadState::enter();
         pin_capture_runtime()?;
         let found = find_output(options.target)?;
+        if !matches_monitor(found.monitor) {
+            return Err(SourceError::GeometryChanged);
+        }
         let crop = match options.target {
             Target::Display(_) => None,
             Target::Region(want) | Target::DisplayRegion { region: want, .. } => Some(
@@ -483,6 +494,9 @@ impl WgcSource {
             let item: GraphicsCaptureItem = interop
                 .CreateForMonitor(found.monitor)
                 .map_err(stage("Capture display"))?;
+            if !matches_monitor(found.monitor) {
+                return Err(SourceError::GeometryChanged);
+            }
             let size = item.Size().map_err(stage("Capture size"))?;
             if (size.Width, size.Height) != (found.bounds.w, found.bounds.h) {
                 return Err(SourceError::GeometryChanged);
@@ -808,12 +822,8 @@ impl CaptureSource for WgcSource {
             }
             let _ = self.arrived.recv_timeout(left);
         };
-        let content = frame.ContentSize().map_err(stage("Frame size"))?;
-        if (content.Width as u32, content.Height as u32) != self.item_size {
-            return Err(SourceError::GeometryChanged);
-        }
         // A frame already waiting behind this one means the consumer was late.
-        if let Ok(Some(more)) = self.try_next() {
+        if let Some(more) = self.try_next()? {
             // Take the newest and hand back the older one's slot at once.
             self.stats.queued_behind += 1;
             let discarded_qpc = self.frame_qpc(&frame)?;
@@ -840,6 +850,10 @@ impl WgcSource {
         frame: Direct3D11CaptureFrame,
         discarded_qpc: Option<i64>,
     ) -> Result<Option<Frame<'_>>, SourceError> {
+        let content = frame.ContentSize().map_err(stage("Frame size"))?;
+        if (content.Width as u32, content.Height as u32) != self.item_size {
+            return Err(SourceError::GeometryChanged);
+        }
         let qpc = self.frame_qpc(&frame)?;
         let access: IDirect3DDxgiInterfaceAccess = frame
             .Surface()

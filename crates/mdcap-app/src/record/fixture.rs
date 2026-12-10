@@ -14,6 +14,7 @@ pub(super) fn target(request: Target) -> PreparedTarget {
     PreparedTarget {
         request,
         source: PreparedSource::Display {
+            id: 1,
             display,
             capture: mdcap_media::Target::Display(display),
         },
@@ -67,7 +68,7 @@ impl Fixture {
             key_requested: true,
         };
         self.frames += 1;
-        self.output.push(&frame)
+        self.output.push(&frame, frame.key_requested)
     }
 }
 

@@ -624,7 +624,7 @@ fn finish_waits_for_the_recording_journal_lock() {
     let root = Root::new();
     let started = recorded(&root.0);
     let root = &root.0;
-    let journal = lock_journal(root).unwrap();
+    let journal = crate::recording::lock_journal(root).unwrap();
     let (published, after_publish) = mpsc::channel();
     let (finished, after_finish) = mpsc::channel();
 
@@ -651,6 +651,32 @@ fn finish_waits_for_the_recording_journal_lock() {
             .unwrap();
     });
     assert_eq!(finished_lines(root), 1);
+}
+
+#[test]
+fn finish_leaves_a_published_clip_for_recovery_on_lock_timeout() {
+    use crate::recording::lock_journal;
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let marker = started.marker.clone();
+    let clip = started.directory.join(CLIP_FILE);
+    let journal = lock_journal(&root.0).unwrap();
+    let (send, result) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            send.send(finish_with(&root.0, started, &done(), &PLENTY, |_| Ok(())))
+                .unwrap();
+        });
+        let before_unlock = result.recv_timeout(Duration::from_secs(8));
+        drop(journal);
+        assert_eq!(
+            before_unlock.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    });
+    assert!(clip.is_file());
+    assert!(marker.is_file());
+    assert_eq!(finished_lines(&root.0), 0);
 }
 
 #[test]

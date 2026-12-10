@@ -436,6 +436,7 @@ struct PreparedTarget {
 
 enum PreparedSource {
     Display {
+        id: u64,
         display: Rect,
         capture: mdcap_media::Target,
     },
@@ -459,7 +460,7 @@ impl PreparedTarget {
         let display = mdcap_capture::displays()
             .map_err(|e| diagnostic("enumerate displays", e))?
             .into_iter()
-            .find(|display| display.id == id)
+            .find(|display| id != 0 && display.id == id)
             .ok_or_else(|| diagnostic("target", "The selected display is unavailable"))?
             .rect;
         let local = Rect::new(0, 0, display.w, display.h);
@@ -481,7 +482,7 @@ impl PreparedTarget {
         };
         Ok(Self {
             request,
-            source: PreparedSource::Display { display, capture },
+            source: PreparedSource::Display { id, display, capture },
             bounds,
         })
     }

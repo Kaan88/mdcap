@@ -266,11 +266,11 @@ fn with_physical_display_coordinates<T>(operation: impl FnOnce() -> T) -> T {
 }
 
 /// The initial refresh rate, SDR white, and device identity of a physical display.
-pub fn recording_display_mode(bounds: Rect) -> Result<(u32, f64, crate::RecordingDisplay)> {
+pub fn recording_display_mode(bounds: Rect) -> Result<(u32, Option<f64>, crate::RecordingDisplay)> {
     with_physical_display_coordinates(|| physical_display_mode(bounds))
 }
 
-fn physical_display_mode(bounds: Rect) -> Result<(u32, f64, crate::RecordingDisplay)> {
+fn physical_display_mode(bounds: Rect) -> Result<(u32, Option<f64>, crate::RecordingDisplay)> {
     let rect = RECT {
         left: bounds.x,
         top: bounds.y,
@@ -300,8 +300,8 @@ fn physical_display_mode(bounds: Rect) -> Result<(u32, f64, crate::RecordingDisp
     let orientation = unsafe { mode.Anonymous1.Anonymous2.dmDisplayOrientation };
     let display = crate::RecordingDisplay::new(device.DeviceID, bounds, orientation);
     let white = match display.sample() {
-        crate::RecordingDisplaySample::Present { white: Some(white) } => white,
-        _ => 1.0,
+        crate::RecordingDisplaySample::Present { white } => white,
+        _ => None,
     };
     Ok((mode.dmDisplayFrequency, white, display))
 }
@@ -728,13 +728,14 @@ unsafe extern "system" fn display(
         (&mut *(target.0 as *mut Vec<Display>)).push(Display {
             rect: physical(*rect),
             dpi,
-            id: monitor_id(monitor),
+            id: recording_monitor_id(monitor),
         });
     }
     BOOL(1)
 }
 
-fn monitor_id(monitor: HMONITOR) -> u64 {
+/// Returns the picker fingerprint for this monitor, or zero if it cannot be identified.
+pub fn recording_monitor_id(monitor: HMONITOR) -> u64 {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: The output structure remains valid throughout the call.

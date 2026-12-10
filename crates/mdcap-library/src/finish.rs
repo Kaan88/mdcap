@@ -34,7 +34,10 @@ use mdcap_mux::{
 
 use crate::{
     CloseReport, FreeSpace, StartedRecording, append, journal_tail,
-    recording::{check_deadline, discard_empty_recording, is_deadline, lock_journal},
+    recording::{
+        RESERVATION_LOCK_WAIT, check_deadline, discard_empty_recording, is_deadline,
+        lock_reservation,
+    },
     sync_dir, verified_rewrite,
 };
 
@@ -262,7 +265,7 @@ fn finish_scanned(
     let finished = publish_part(&part, directory, &scanned.movie, prepared)?;
     checkpoint(Step::Published)?;
     {
-        let _lock = lock_journal(root)?;
+        let _lock = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
         append_finished(root, started.id, &finished, extra)?;
     }
     checkpoint(Step::Journaled)?;

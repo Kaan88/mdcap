@@ -16,6 +16,7 @@ pub(super) struct Output {
     file: RecFileWorker,
     events: mpsc::Receiver<RecEvent>,
     durable: DurableProgress,
+    fragment_video_bytes: usize,
 }
 
 impl Output {
@@ -29,6 +30,7 @@ impl Output {
             file,
             events,
             durable: DurableProgress::default(),
+            fragment_video_bytes: 0,
         }
     }
 
@@ -53,7 +55,14 @@ impl Output {
         status.failed.is_none() && !status.stalled
     }
 
-    pub(super) fn push(&mut self, frame: &EncodedFrame) -> Result<(), Reason> {
+    pub(super) fn push(&mut self, frame: &EncodedFrame, cut_here: bool) -> Result<(), Reason> {
+        // Prevent a driver that stops producing keys from growing the current GOP indefinitely.
+        const MAX_FRAGMENT_VIDEO_BYTES: usize = 64 * 1024 * 1024;
+        if !(frame.key && cut_here)
+            && self.fragment_video_bytes.saturating_add(frame.data.len()) > MAX_FRAGMENT_VIDEO_BYTES
+        {
+            return Err(diagnostic("mux video", "No key frame before the fragment size limit"));
+        }
         let bytes = self
             .mux
             .push_video(VideoSample {
@@ -61,9 +70,13 @@ impl Output {
                 time: frame.time,
                 decode_time: None,
                 key: frame.key,
-                cut_here: frame.key_requested,
+                cut_here,
             })
             .map_err(|e| diagnostic("mux video", e))?;
+        if !bytes.is_empty() {
+            self.fragment_video_bytes = 0;
+        }
+        self.fragment_video_bytes += frame.data.len();
         self.queue(bytes)
     }
 

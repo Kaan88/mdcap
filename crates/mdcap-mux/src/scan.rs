@@ -346,6 +346,12 @@ impl Scan {
         self.found(self.movie.clone())
     }
 
+    pub(crate) fn has_fragment_defaults(&self) -> bool {
+        self.movie.as_ref().is_some_and(|movie| {
+            movie.tracks.iter().all(|track| self.trex.iter().any(|entry| entry.id == track.id))
+        })
+    }
+
     /// Like [`Scan::result`], without copying the sample records.
     pub fn into_result(mut self) -> Scanned {
         let movie = self.movie.take();

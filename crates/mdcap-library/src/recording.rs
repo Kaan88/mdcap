@@ -50,7 +50,7 @@ pub(crate) const MARKER_EXTENSION: &str = "recording";
 
 /// The name of the fragmented file while it is being written (created by R2, not here).
 pub const PART_FILE: &str = "clip.part.mp4";
-const RESERVATION_LOCK_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const RESERVATION_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// What the recorder knows when a start is accepted.
 pub struct RecordingStart<'a> {
@@ -136,7 +136,7 @@ impl StartedRecording {
         root: &Path,
         sync_dir: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        let _journal = lock_journal(root)?;
+        let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
         retire_marker(&self.marker, sync_dir)?;
         drop(self.lease);
         Ok(())
@@ -307,7 +307,7 @@ pub(crate) fn start_with(
     })
 }
 
-fn lock_reservation(root: &Path, deadline: Instant) -> io::Result<File> {
+pub(crate) fn lock_reservation(root: &Path, deadline: Instant) -> io::Result<File> {
     crate::lock_until(root, deadline).map_err(|error| {
         if error.kind() == io::ErrorKind::WouldBlock {
             io::Error::new(
@@ -408,8 +408,7 @@ impl JournalIds {
 /// an existing marker, so those probes must use nonblocking `try_lock*` calls.
 pub(crate) fn lock_journal(root: &Path) -> io::Result<File> {
     let file = open_journal_lock(root)?;
-    // Finish and recovery queue behind the current holder. A reservation uses the bounded
-    // lock above so the recorder can report a failed start.
+    // Reads without a recovery deadline queue behind the current holder.
     file.lock()?;
     Ok(file)
 }
@@ -439,7 +438,7 @@ pub(crate) fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
     }
 }
 
-/// The deadline variant is for recovery. Normal recording operations queue with `lock_journal`.
+/// Acquires the journal lock within the recovery deadline.
 pub(crate) fn lock_journal_until(root: &Path, deadline: Instant) -> io::Result<File> {
     check_deadline(Some(deadline))?;
     let file = open_journal_lock(root)?;
