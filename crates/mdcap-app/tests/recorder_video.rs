@@ -26,6 +26,9 @@ use mdcap_proto::recording::{
 const TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTTER_TOOLS: &str = r"C:\Program Files\Shutter Encoder\app\Library";
 
+#[path = "recorder_video/window.rs"]
+mod window;
+
 struct Reader(PipeConn);
 
 impl Read for Reader {
@@ -190,16 +193,21 @@ impl Recorder {
 
     fn until(&self, ready: impl Fn(&Status) -> bool) -> Status {
         let deadline = Instant::now() + TIMEOUT;
+        let mut last = None;
         loop {
             if let FromRecorder::Status(status) = self
                 .incoming
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap()
+                .unwrap_or_else(|e| panic!("Waiting for recorder status: {e}; last: {last:?}"))
             {
                 if ready(&status) {
                     return status;
                 }
-                assert_ne!(status.phase, Phase::Failed, "{:?}", status.reason);
+                assert!(
+                    !matches!(status.phase, Phase::Failed | Phase::Discarded | Phase::Finished | Phase::Cancelled),
+                    "Unexpected terminal status: {status:?}"
+                );
+                last = Some(status);
             }
         }
     }

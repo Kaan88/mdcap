@@ -208,6 +208,7 @@ fn acquire_desktop(
                 }
                 if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
                     return Ok(LateFrame {
+                        acquired_qpc: None,
                         outputs: vec![Output {
                             rect,
                             gdi: Vec::new(),
@@ -240,6 +241,7 @@ fn acquire_desktop(
                 let acquired = image(&dup, &time, &mut pointer_frames).map_err(|e| {
                     format!("{e} acquiring desktop image (opened at {opened} ms, {pointer_frames} pointer-only)")
                 })?;
+                let acquired_qpc = Some(clock.now());
                 time.remaining()?;
                 let gdi = late_gdi(clock, rect)?;
                 let sampled_at = Instant::now();
@@ -253,6 +255,7 @@ fn acquire_desktop(
                 })?;
                 time.remaining()?;
                 return Ok(LateFrame {
+                    acquired_qpc,
                     outputs: vec![Output {
                         rect,
                         gdi,
@@ -299,25 +302,96 @@ pub(crate) fn d3d(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11Device
         .ok_or_else(|| "D3D11 did not return a device and context".into())
 }
 
-pub(crate) struct Acquired<'a> {
-    dup: &'a IDXGIOutputDuplication,
+pub(crate) struct Acquired {
+    dup: Option<IDXGIOutputDuplication>,
     pub(crate) texture: ID3D11Texture2D,
 }
 
-impl Drop for Acquired<'_> {
-    fn drop(&mut self) {
+impl Acquired {
+    pub(crate) fn release(mut self) -> windows::core::Result<()> {
+        self.release_frame()
+    }
+
+    fn release_frame(&mut self) -> windows::core::Result<()> {
         // SAFETY: This object owns exactly one acquired frame.
-        unsafe {
-            let _ = self.dup.ReleaseFrame();
+        match self.dup.take() {
+            Some(dup) => unsafe { dup.ReleaseFrame() },
+            None => Ok(()),
         }
     }
 }
 
-pub(crate) fn image<'a>(
-    dup: &'a IDXGIOutputDuplication,
+impl Drop for Acquired {
+    fn drop(&mut self) {
+        let _ = self.release_frame();
+    }
+}
+
+pub(crate) enum ImageStatus {
+    Image(Acquired, u64),
+    PointerOnly,
+    Empty,
+}
+
+/// Whether an acquired frame carries a desktop image. A duplication's first frame is the whole
+/// desktop even when nothing has presented since it opened, which DXGI reports as a zero
+/// LastPresentTime on a static desktop.
+pub(crate) fn carries_image(last_present: i64, first: bool) -> bool {
+    last_present != 0 || first
+}
+
+pub(crate) fn image_once(
+    dup: &IDXGIOutputDuplication,
+    timeout: u32,
+) -> windows::core::Result<ImageStatus> {
+    image_once_as(dup, timeout, false)
+}
+
+/// Like [`image_once`], for the first acquisition after the duplication opened.
+pub(crate) fn image_once_as(
+    dup: &IDXGIOutputDuplication,
+    timeout: u32,
+    first: bool,
+) -> windows::core::Result<ImageStatus> {
+    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+    let mut resource = None;
+    // SAFETY: The caller serializes acquisition and release. The output buffers are writable.
+    unsafe {
+        match dup.AcquireNextFrame(timeout, &mut info, &mut resource) {
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(ImageStatus::Empty),
+            Err(e) => return Err(e),
+            Ok(()) => {}
+        }
+        if !carries_image(info.LastPresentTime, first) {
+            dup.ReleaseFrame()?;
+            return Ok(ImageStatus::PointerOnly);
+        }
+        let texture = resource
+            .ok_or_else(|| {
+                windows::core::Error::new(DXGI_ERROR_INVALID_CALL, "DXGI returned no texture")
+            })
+            .and_then(|resource| resource.cast());
+        match texture {
+            Ok(texture) => Ok(ImageStatus::Image(
+                Acquired {
+                    dup: Some(dup.clone()),
+                    texture,
+                },
+                info.LastPresentTime as u64,
+            )),
+            Err(error) => {
+                let _ = dup.ReleaseFrame();
+                Err(error)
+            }
+        }
+    }
+}
+
+pub(crate) fn image(
+    dup: &IDXGIOutputDuplication,
     deadline: &Deadline<'_>,
     pointers: &mut u32,
-) -> Result<Acquired<'a>, String> {
+) -> Result<Acquired, String> {
     let mut first = true;
     loop {
         let remaining = deadline.remaining()?;
@@ -327,36 +401,12 @@ pub(crate) fn image<'a>(
             remaining.as_millis().min(20) as u32
         };
         first = false;
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
-        // SAFETY: The duplication is on its owner thread and the buffers are live writable outputs.
-        unsafe {
-            match dup.AcquireNextFrame(timeout, &mut info, &mut resource) {
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
-                Err(e) => return Err(context("AcquireNextFrame")(e)),
-                Ok(()) => {}
-            }
-            if let Err(error) = deadline.remaining() {
-                let _ = dup.ReleaseFrame();
-                return Err(error);
-            }
-            if info.LastPresentTime == 0 {
-                *pointers += 1;
-                dup.ReleaseFrame()
-                    .map_err(context("Release pointer-only frame"))?;
-                continue;
-            }
-            let texture = resource
-                .ok_or_else(|| "DXGI returned no texture".to_string())
-                .and_then(|r: IDXGIResource| {
-                    r.cast::<ID3D11Texture2D>().map_err(context("DXGI texture"))
-                });
-            match texture {
-                Ok(texture) => return Ok(Acquired { dup, texture }),
-                Err(e) => {
-                    let _ = dup.ReleaseFrame();
-                    return Err(e);
-                }
+        match image_once(dup, timeout).map_err(context("AcquireNextFrame"))? {
+            ImageStatus::Empty => {}
+            ImageStatus::PointerOnly => *pointers += 1,
+            ImageStatus::Image(frame, _) => {
+                deadline.remaining()?;
+                return Ok(frame);
             }
         }
     }
@@ -370,25 +420,52 @@ pub(crate) fn readback(
     rotation: DXGI_MODE_ROTATION,
     deadline: &Deadline<'_>,
 ) -> Result<Vec<u16>, String> {
+    readback_as(
+        dev,
+        ctx,
+        tex,
+        rect,
+        rotation,
+        deadline,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+    )
+}
+
+fn readback_as<T: Copy + Default>(
+    dev: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+    rect: Rect,
+    rotation: DXGI_MODE_ROTATION,
+    deadline: &Deadline<'_>,
+    format: DXGI_FORMAT,
+) -> Result<Vec<T>, String> {
     // SAFETY: The acquired texture remains valid throughout the staging copy. Map is paired with Unmap.
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
-        let turns = match rotation {
-            DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => 0,
-            DXGI_MODE_ROTATION_ROTATE90 => 1,
-            DXGI_MODE_ROTATION_ROTATE180 => 2,
-            DXGI_MODE_ROTATION_ROTATE270 => 3,
-            _ => return Err("Unexpected output rotation".into()),
-        };
+        let turns = turns(rotation)?;
         let (w, h) = (desc.Width as usize, desc.Height as usize);
         let (out_w, out_h) = if turns % 2 == 0 { (w, h) } else { (h, w) };
-        if desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
-            || (out_w, out_h) != (rect.w as usize, rect.h as usize)
-        {
-            return Err("Duplication did not return the expected FP16 display dimensions".into());
+        if desc.Format != format || (out_w, out_h) != (rect.w as usize, rect.h as usize) {
+            return Err("GPU texture format or dimensions did not match the display".into());
         }
         deadline.remaining()?;
+        let staging = stage(dev, ctx, tex).map_err(context("Create staging texture"))?;
+        map_staging(ctx, &staging, rotation, deadline)
+    }
+}
+
+/// Queues a copy of `tex` into a new CPU-readable texture, so the source can be released at once.
+pub(crate) fn stage(
+    dev: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+) -> windows::core::Result<ID3D11Texture2D> {
+    // SAFETY: The source texture is live while the copy is queued.
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
         let desc = D3D11_TEXTURE2D_DESC {
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
@@ -397,23 +474,40 @@ pub(crate) fn readback(
             ..desc
         };
         let mut staging = None;
-        dev.CreateTexture2D(&desc, None, Some(&mut staging))
-            .map_err(context("Create staging texture"))?;
-        let staging: ID3D11Texture2D = staging.ok_or("No staging texture")?;
+        dev.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging: ID3D11Texture2D = staging.ok_or_else(|| {
+            windows::core::Error::new(DXGI_ERROR_INVALID_CALL, "No staging texture")
+        })?;
+        ctx.CopyResource(&staging, tex);
+        ctx.Flush();
+        Ok(staging)
+    }
+}
+
+/// Reads a staging texture filled by [`stage`], checking the deadline while the copy drains.
+pub(crate) fn map_staging<T: Copy + Default>(
+    ctx: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    rotation: DXGI_MODE_ROTATION,
+    deadline: &Deadline<'_>,
+) -> Result<Vec<T>, String> {
+    // SAFETY: The staging texture is CPU-readable. Map is paired with Unmap.
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        staging.GetDesc(&mut desc);
+        let turns = turns(rotation)?;
+        let (w, h) = (desc.Width as usize, desc.Height as usize);
         let mut result = vec![
-            0_u16;
+            T::default();
             w.checked_mul(h)
                 .and_then(|n| n.checked_mul(4))
                 .ok_or("Oversized display")?
         ];
-        deadline.remaining()?;
-        ctx.CopyResource(&staging, tex);
-        ctx.Flush();
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         loop {
             deadline.remaining()?;
             match ctx.Map(
-                &staging,
+                staging,
                 0,
                 D3D11_MAP_READ,
                 D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
@@ -430,19 +524,51 @@ pub(crate) fn readback(
             if y % 32 == 0
                 && let Err(error) = deadline.remaining()
             {
-                ctx.Unmap(&staging, 0);
+                ctx.Unmap(staging, 0);
                 return Err(error);
             }
             ptr::copy_nonoverlapping(
                 (map.pData.cast::<u8>()).add(y * map.RowPitch as usize),
                 row.as_mut_ptr().cast(),
-                w * 8,
+                std::mem::size_of_val(row),
             );
         }
-        ctx.Unmap(&staging, 0);
+        ctx.Unmap(staging, 0);
         deadline.remaining()?;
         Ok(rotate(result, w, h, turns))
     }
+}
+
+fn turns(rotation: DXGI_MODE_ROTATION) -> Result<u8, String> {
+    Ok(match rotation {
+        DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => 0,
+        DXGI_MODE_ROTATION_ROTATE90 => 1,
+        DXGI_MODE_ROTATION_ROTATE180 => 2,
+        DXGI_MODE_ROTATION_ROTATE270 => 3,
+        _ => return Err("Unexpected output rotation".into()),
+    })
+}
+
+/// Checks an acquired texture against the display before it is staged.
+pub(crate) fn matches_display(
+    tex: &ID3D11Texture2D,
+    rect: Rect,
+    rotation: DXGI_MODE_ROTATION,
+    format: DXGI_FORMAT,
+) -> Result<(), String> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: The texture is live and GetDesc writes the local descriptor.
+    unsafe { tex.GetDesc(&mut desc) };
+    let (w, h) = (desc.Width as usize, desc.Height as usize);
+    let (out_w, out_h) = if turns(rotation)? % 2 == 0 {
+        (w, h)
+    } else {
+        (h, w)
+    };
+    if desc.Format != format || (out_w, out_h) != (rect.w as usize, rect.h as usize) {
+        return Err("GPU texture format or dimensions did not match the display".into());
+    }
+    Ok(())
 }
 
 fn display_paths() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
@@ -678,6 +804,15 @@ mod tests {
             display.sample_paths(&[path], &[mode(0, 0, 1920, 1080)], lookup, white),
             GeometryChanged,
         );
+    }
+
+    #[test]
+    fn a_first_frame_with_no_present_time_still_carries_the_desktop() {
+        assert!(carries_image(0, true));
+        assert!(carries_image(42, true));
+        assert!(carries_image(42, false));
+        // Later, a zero present time means only the pointer moved.
+        assert!(!carries_image(0, false));
     }
 
     #[test]
