@@ -24,6 +24,7 @@ const INPUT_CREDIT_WAIT: Duration = Duration::from_millis(5);
 const FINAL_INPUT_WAIT: Duration = Duration::from_millis(100);
 const ENCODER_DRAIN: Duration = Duration::from_secs(2);
 const CHECKPOINT_KEY_WAIT: Duration = Duration::from_millis(50);
+const KEY_WAIT_FALLBACK_LIMIT: u8 = 2;
 const KEY_DEADLINE: Duration = Duration::from_secs(10);
 const AUDIO_PROGRESS_LIMIT: Duration = Duration::from_secs(2);
 const REPORT_EVERY: u64 = HNS_PER_SEC / 4;
@@ -52,6 +53,7 @@ pub(super) struct Pipeline {
     last_input_pts: Option<u64>,
     missed_keys: u64,
     checkpoint: Option<PendingKey>,
+    key_wait: KeyWait,
     last_counted_picture: Option<i64>,
     drops: RecordingDrops,
     recovered_credits: u64,
@@ -73,7 +75,6 @@ impl Pipeline {
         hooks: &fail::Hooks,
         prepared_window: Option<Result<WindowSource, Reason>>,
     ) -> Result<Self, Reason> {
-        crate::mf::require().map_err(|detail| diagnostic("prepare recording", detail))?;
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
         let audio_setup = (options.sound == Sound::System).then(|| {
             AudioSetup::begin(
@@ -217,6 +218,7 @@ impl Pipeline {
             last_input_pts: None,
             missed_keys: 0,
             checkpoint: None,
+            key_wait: KeyWait::default(),
             last_counted_picture: None,
             drops: RecordingDrops::default(),
             recovered_credits: 0,
@@ -500,11 +502,11 @@ impl Pipeline {
         }
         // The lease stays live through submit. R8 copies into its own MFT sample pool.
         let texture = self.latest.as_ref().unwrap().texture();
-        let (result, forced) = submit_picture(emit.key, |key, wait| {
+        let (result, forced) = self.key_wait.submit(emit.key, |key, wait| {
             self.encoder
                 .submit_with_key_wait(texture, time, key, wait, &mut self.outputs)
         });
-        if emit.key && !forced {
+        if emit.key && !forced && self.key_wait.can_retry() {
             self.pacer.force_key();
         }
         if matches!(result, Ok(Submit::Accepted)) && forced {
@@ -532,7 +534,7 @@ impl Pipeline {
 
     fn drop_picture(&mut self, key: bool, count_drop: bool) {
         self.pacer.note_queue_drops(u64::from(count_drop));
-        if key {
+        if key && self.key_wait.can_retry() {
             self.pacer.force_key();
         }
     }
@@ -646,20 +648,40 @@ impl Pipeline {
     }
 }
 
-fn submit_picture(
-    key: bool,
-    mut submit: impl FnMut(bool, Duration) -> Result<Submit, EncoderError>,
-) -> (Result<Submit, EncoderError>, bool) {
-    let wait = if key {
-        CHECKPOINT_KEY_WAIT
-    } else {
-        Duration::ZERO
-    };
-    match submit(key, wait) {
-        // A buffered transform can require another input to release the preceding
-        // picture. Give it that input only after allowing ordinary output to drain.
-        Ok(Submit::KeyWait) if key => (submit(false, Duration::ZERO), false),
-        outcome => (outcome, key),
+#[derive(Default)]
+struct KeyWait {
+    fallbacks: u8,
+}
+
+impl KeyWait {
+    fn can_retry(&self) -> bool {
+        self.fallbacks < KEY_WAIT_FALLBACK_LIMIT
+    }
+
+    fn submit(
+        &mut self,
+        key: bool,
+        mut submit: impl FnMut(bool, Duration) -> Result<Submit, EncoderError>,
+    ) -> (Result<Submit, EncoderError>, bool) {
+        let wait = if key && self.can_retry() {
+            CHECKPOINT_KEY_WAIT
+        } else {
+            Duration::ZERO
+        };
+        match submit(key, wait) {
+            // A transform that continually needs another input cannot benefit from
+            // repeated waits. After two fallbacks, let regular IDRs cut checkpoints
+            // and only force a scheduled key if the encoder has drained on its own.
+            Ok(Submit::KeyWait) if key => {
+                self.fallbacks = self.fallbacks.saturating_add(1);
+                (submit(false, Duration::ZERO), false)
+            }
+            Ok(Submit::Accepted) if key => {
+                self.fallbacks = 0;
+                (Ok(Submit::Accepted), true)
+            }
+            outcome => (outcome, key),
+        }
     }
 }
 
@@ -764,7 +786,7 @@ mod tests {
 
     #[test]
     fn a_picture_held_longer_than_the_credit_wait_does_not_starve_checkpoints() {
-        let (result, forced) = submit_picture(true, |key, wait| {
+        let (result, forced) = KeyWait::default().submit(true, |key, wait| {
             Ok(if key && wait < Duration::from_millis(30) {
                 Submit::KeyWait
             } else {
@@ -785,12 +807,39 @@ mod tests {
             held = false;
             Ok(Submit::Accepted)
         };
-        let (result, forced) = submit_picture(true, &mut submit);
+        let mut key_wait = KeyWait::default();
+        let (result, forced) = key_wait.submit(true, &mut submit);
         assert!(matches!(result, Ok(Submit::Accepted)));
         assert!(!forced);
-        let (result, forced) = submit_picture(true, submit);
+        let (result, forced) = key_wait.submit(true, submit);
         assert!(matches!(result, Ok(Submit::Accepted)));
         assert!(forced);
+    }
+
+    #[test]
+    fn an_encoder_that_always_holds_one_picture_keeps_feeding_at_display_rate() {
+        let mut key_wait = KeyWait::default();
+        let mut held = false;
+        let mut output = 0;
+        let mut spent_waiting = Duration::ZERO;
+        let mut submit = |key, wait| {
+            if key && held {
+                spent_waiting += wait;
+                return Ok(Submit::KeyWait);
+            }
+            // Each input releases the previous picture while taking its place.
+            output += u32::from(held);
+            held = true;
+            Ok(Submit::Accepted)
+        };
+        for _ in 0..120 {
+            // Ask on every picture to bound the cost even under continuous key pressure.
+            let (result, _) = key_wait.submit(true, &mut submit);
+            assert!(matches!(result, Ok(Submit::Accepted)));
+        }
+        assert_eq!(output, 119);
+        assert_eq!(spent_waiting, 2 * CHECKPOINT_KEY_WAIT);
+        assert!(!key_wait.can_retry());
     }
 
     #[test]

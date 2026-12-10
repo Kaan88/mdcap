@@ -1495,6 +1495,20 @@ impl MediaTake {
 }
 
 #[test]
+fn missing_media_foundation_fails_before_creating_a_reservation() {
+    let mut take = MediaTake::start(None, Some(video::InjectedFault::MissingMediaFoundation));
+    let status = take.settled();
+    assert_eq!(status.phase, Phase::Failed);
+    assert!(matches!(
+        status.reason,
+        Some(Reason::Diagnostic { detail, .. })
+            if detail == mdcap_model::recording::MEDIA_FEATURE_PACK_REQUIRED
+    ));
+    assert_eq!(status.capture_id, None);
+    assert!(!take.root.exists(), "{:?}", files(&take.root));
+}
+
+#[test]
 fn stop_waits_for_slow_sink_and_publishes_every_sample() {
     let mut take = MediaTake::start(None, Some(video::InjectedFault::SlowStop));
     take.drive(|s, settled| settled && s.phase == Phase::Running);
@@ -1620,7 +1634,8 @@ fn faults_keep_prefix_and_report_reason(display: Option<u64>, fault: video::Inje
         | InjectedFault::SlowLiveDisk
         | InjectedFault::NoInitialIdr
         | InjectedFault::InvalidAudioConfig
-        | InjectedFault::FinalAudioFailure => {
+        | InjectedFault::FinalAudioFailure
+        | InjectedFault::MissingMediaFoundation => {
             unreachable!()
         }
     }

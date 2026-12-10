@@ -520,7 +520,9 @@ keeping a reference in view.
   clock, inside the 20 ms budget, which those tests check for display and region takes, live,
   finished and recovered. The recorder cannot see another program's render clock, so it does not
   correct for the offset. Each take's log records the loopback delivery delay and clock fit.
-  Retain AAC priming once all recording and playback paths support its edit-list timing.
+  The owner accepted the current AAC priming behavior based on R15's measurements. Drop the
+  negative-start priming packet and leave the first AAC block (about 21 ms) silent.
+  Preserving the packet with edit-list timing is a possible future improvement.
 - **Placing the sound in time** (S5, second round). The system-mix "discontinuities" were not lost
   sound: the flag came only on the first packet, and the gaps and overlaps came from placing every
   packet by its QPC timestamp, which jittered by about ±40 frames while the device position moved

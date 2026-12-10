@@ -46,6 +46,22 @@ pub(super) struct Hooks {
 }
 
 impl Hooks {
+    pub(super) fn require_media_foundation(&self) -> Result<(), Reason> {
+        #[cfg(test)]
+        {
+            if self.has_fault(InjectedFault::MissingMediaFoundation) {
+                return Err(diagnostic(
+                    "prepare recording",
+                    mdcap_model::recording::MEDIA_FEATURE_PACK_REQUIRED,
+                ));
+            }
+            if self.is_fixture() {
+                return Ok(());
+            }
+        }
+        crate::mf::require().map_err(|detail| diagnostic("prepare recording", detail))
+    }
+
     pub(super) fn start_file(
         &self,
         recording: &StartedRecording,
@@ -153,6 +169,7 @@ pub(in crate::record) enum InjectedFault {
     NoInitialIdr,
     InvalidAudioConfig,
     FinalAudioFailure,
+    MissingMediaFoundation,
 }
 
 #[cfg(test)]

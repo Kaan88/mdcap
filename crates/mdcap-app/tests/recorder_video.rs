@@ -27,19 +27,39 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTTER_TOOLS: &str = r"C:\Program Files\Shutter Encoder\app\Library";
 
 #[cfg(target_env = "msvc")]
+fn is_media_foundation_dll(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("mf") && name.ends_with(".dll")
+}
+
+#[cfg(target_env = "msvc")]
+#[test]
+fn media_foundation_import_guard_covers_the_dll_family() {
+    for name in [
+        "mf.dll",
+        "MFPlat.DLL",
+        "mfreadwrite.dll",
+        "mfuuid.dll",
+        "mfcore.dll",
+    ] {
+        assert!(is_media_foundation_dll(name), "{name}");
+    }
+    assert!(!is_media_foundation_dll("d3d11.dll"));
+}
+
+#[cfg(target_env = "msvc")]
 #[test]
 fn the_shared_screenshot_executable_delay_loads_media_foundation() {
     let executable = std::fs::read(env!("CARGO_BIN_EXE_mdcap-app")).unwrap();
     let imports = mdcap::pe::imports(&executable).unwrap();
-    let media_foundation = |name: &str| {
-        matches!(
-            name.to_ascii_lowercase().as_str(),
-            "mf.dll" | "mfplat.dll" | "mfreadwrite.dll" | "mfuuid.dll"
-        )
-    };
+    let eager: Vec<_> = imports
+        .normal
+        .iter()
+        .filter(|name| is_media_foundation_dll(name))
+        .collect();
     assert!(
-        !imports.normal.iter().any(|name| media_foundation(name)),
-        "{imports:?}"
+        eager.is_empty(),
+        "Media Foundation DLLs in the normal import table: {eager:?}"
     );
     assert!(
         imports

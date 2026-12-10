@@ -283,6 +283,7 @@ impl Session {
                 None
             }
             Effect::Reserve { target, options } => {
+                self.hooks.require_media_foundation()?;
                 let target = self
                     .target
                     .as_ref()

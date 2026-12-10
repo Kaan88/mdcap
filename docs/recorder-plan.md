@@ -90,13 +90,15 @@ R14d uses R6's BGRA8 window source and fixes the visible size at WGC session set
 
 R14e starts the `recover-recordings` child at below-normal priority inside the resident's kill-on-close job when standby first reports ready. The child probes the recorder singleton and control pipe, then uses the marker lease for each take. The ordinary pass has a five-minute deadline. Comparing payloads against an existing published clip can run past the deadline in the child while it holds no journal lock. The final journal transaction has a bounded lock wait. Scanning and rewriting use background I/O priority. Journal-locked work uses ordinary I/O priority. A live recorder can defer the pass until the next resident startup. Named resident test instances can pass `--instance` and `--library` together to use their own namespace and temporary library.
 
-The shared MSVC executable delay-loads `mfplat.dll`. Recorder and editor workers probe System32
-before their first Media Foundation call and report **Media Feature Pack required** if the
-platform is unavailable (6.13).
+The shared MSVC executable delay-loads `mfplat.dll`. The recorder probes System32 before
+reserving a take. Editor workers probe before their first Media Foundation call. Each reports
+**Media Feature Pack required** if the platform is unavailable (6.13).
 
 Disk admission refusal counts a drop and postpones the checkpoint request. The key deadline
 begins on encoder acceptance. A forced key gets up to 50 ms for preceding output. An encoder
-that still holds a picture can receive an unforced input to continue draining. The v1 disk
+that still holds a picture can receive an unforced input to continue draining. After two
+consecutive fallbacks, scheduled key attempts use no wait and regular IDRs can cut the pending
+checkpoint. A successful forced submission restores the wait. The v1 disk
 watchdog observes durable batch completions and allows 20 seconds without one (11.5).
 The crash scanner keeps structurally complete surviving fragments, including bytes beyond the
 last live ack (11.3). Live finish enforces the acknowledged cutoff. Persisting the acknowledged
@@ -110,9 +112,9 @@ Clicking the active recovery notice opens its most recent recovered clip. The tr
 
 R15 runs loopback, clock fit, resampling and AAC on an audio worker thread. The loopback opens at Accept so sound playing before the gate is staged in its ring. The common QPC gate trims it. Audio setup gets up to one additional second once video is ready. The media worker takes AAC packets without blocking and holds encoded pictures in a reorder queue until sound reaches their time, at most 400 ms or 32 MB. At stop the video end is rounded up to a whole AAC block, the worker drains late packets for the endpoint delivery window, pads the tail with silence and drains the encoder. Both tracks end at the same instant. A sound setup failure records video only. The capture-excluded bar shows sound loss during the take and the tray reports it after admission closes.
 
-The owner chose to retain AAC priming (18.5). The current recording format continues dropping
-the negative-start packet until recording, recovery, rewrite, trim/export and editor playback
-can all read and preserve its edit-list timing.
+The owner accepted the current AAC priming behavior (18.5) based on R15's measurements.
+The recorder drops the negative-start priming packet and leaves the first AAC block
+(1,024 samples, about 21 ms) silent.
 
 R15 sync measurement (10 December 2026, reference desktop, 143.975 Hz, Sound BlasterX G6). An earlier test measured the clip's click minus flash and saw the sound 20 to 110 ms early. Traces of both tracks against absolute QPC showed the recorder placed every AAC sample within 1 ms of its loopback stamp and every picture at its WGC `SystemRelativeTime`. The test's reference was wrong: it took the paint call as the flash time, but the compositor shows a GDI paint 10 to 35 ms later. The trace also found a recorder fault: WGC without `MinUpdateInterval` delivers at most about 60 pictures a second, every third composition at 144 Hz. Each session has its own phase, so a change could be stamped up to two refreshes late, and the 120 fps and display-rate options could not be reached. The sources now ask for every composition, as the S4 and S6 spikes did; the pacer applies the ceiling. The live test now takes the flash time from its own WGC session and the click time from a line fitted to the render clock's position reports. Its error is the clip's offset minus that reference offset. Across twelve display and region takes the error was +9.4 to +9.9 ms when the click stream was already playing at the gate. It was -0.5 to +1.0 ms (once -5.9 ms) when the stream started after the gate. Each take was checked live and again finished or recovered, with the same result. One earlier run with a single render-clock reading as the reference gave +17.1 ms. The +9 ms is the loopback stamps' offset from the render clock (S5: 5 to 13 ms). A new render stream's first two or three loopback packets carry stamps about 8 ms earlier than the steady ones. That step is under the ring's one-second threshold, so R11 slews it out at 500 ppm or less over about 20 s instead of splicing.
 
@@ -190,6 +192,8 @@ v1 omits these items that DESIGN.md or FEATURES.md list for M3; each needs the o
 - HEVC and AV1, codec choice UI, level-6.0 fallbacks.
 - HDR10 (P010, PQ/BT.2020 colour boxes).
 - Per-app sound (process loopback), app picker, browser isolation check.
+- Preserve the AAC priming packet with edit-list timing across recording, recovery, rewrite,
+  trim, export and editor playback.
 - Multi-range trim, exact export, exact audio splices, single-frame export, animated WebP.
 - Forced CFR, rate fallback offers.
 - Compositor-drop evidence, build-22000 floor matrix, hardware power-cut tests, physical device-change test.
