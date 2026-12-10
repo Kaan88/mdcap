@@ -409,14 +409,9 @@ impl std::fmt::Display for KeyFrameError {
     }
 }
 
-fn at_key<T>(image: Option<(T, u64)>, key: u64, opened: u64) -> Result<T, KeyFrameError> {
+fn at_key<T>(image: Option<(T, u64)>, key: u64, _opened: u64) -> Result<T, KeyFrameError> {
     match image {
-        Some((frame, presented))
-            if (presented != 0 && presented <= key)
-                || (presented == 0 && opened != 0 && opened <= key) =>
-        {
-            Ok(frame)
-        }
+        Some((frame, presented)) if presented != 0 && presented <= key => Ok(frame),
         _ => Err(KeyFrameError::NoFrame),
     }
 }
@@ -835,7 +830,7 @@ mod tests {
             Err(KeyFrameError::NoFrame)
         );
         assert_eq!(at_key(Some(((), 0)), 100, 101), Err(KeyFrameError::NoFrame));
-        assert_eq!(at_key(Some(((), 0)), 100, 100), Ok(()));
+        assert_eq!(at_key(Some(((), 0)), 100, 100), Err(KeyFrameError::NoFrame));
         assert_eq!(at_key(Some(((), 0)), 100, 0), Err(KeyFrameError::NoFrame));
         assert_eq!(at_key::<()>(None, 100, 90), Err(KeyFrameError::NoFrame));
     }
