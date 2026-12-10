@@ -10,8 +10,8 @@ mod warm_start;
 
 use mdcap_capture::{
     BackgroundThread, Capture, ClipboardError, Clock, Display, EarlyKeys, Event, FrozenPixels,
-    HiddenSurfaces, KeyFrame, KeyFrameError, LiveFrame, Notice, Overlay, Snapshot, Tile, Wake,
-    Warm, activation_count, display_bounds, foreground, next_event, publish_clipboard,
+    HiddenSurfaces, KeyFrameError, LiveFrame, Notice, Overlay, Snapshot, Tile, Wake, Warm,
+    activation_count, display_bounds, foreground, next_event, publish_clipboard,
 };
 use mdcap_clip::{formats::Formats, pixels::Pixels};
 use mdcap_draw::{Bar, Button, Draw, Look, Sprite};
@@ -323,7 +323,8 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
 type LiveWorkers = Arc<Mutex<Vec<thread::JoinHandle<()>>>>;
 
 /// The standby build: `None` inside means no HDR output, so nothing is held.
-type WarmSlot = Result<Option<warm_start::WarmStart<Option<Warm>>>, HeldMiss>;
+type WarmSlot =
+    Result<Option<warm_start::WarmStart<Option<warm_start::Background<Warm>>>>, HeldMiss>;
 
 /// Starts the standby GPU in the background, unless this child must not hold it or earlier
 /// children died in driver work. See warm_start.rs for the marker policy.
@@ -337,21 +338,9 @@ fn start_warm(options: &Options) -> WarmSlot {
         .map_or_else(mdcap_library::default_root, Ok)
         .ok()
         .map(|root| root.join("standby"));
-    if let Some(dir) = &markers {
-        let assessment = warm_start::assess(dir, SystemTime::now());
-        warm_start::write_status(dir, &assessment);
-        if assessment.degraded {
-            return Err(HeldMiss::new(
-                "degraded",
-                format!(
-                    "{} recent standby children died in GPU work; holding is off",
-                    assessment.faults
-                ),
-            ));
-        }
-    }
-    Ok(Some(warm_start::WarmStart::spawn(
+    Ok(Some(warm_start::WarmStart::spawn_classified(
         markers.as_deref(),
+        Warm::hdr_present,
         |abandoned| {
             // On an SDR-only system nothing is held: the GDI copy is already exact.
             Warm::hdr_only_unless(abandoned)
@@ -393,12 +382,28 @@ impl std::fmt::Display for HeldMiss {
     }
 }
 
-type HeldFrame = Result<Option<KeyFrame>, HeldMiss>;
+type ReadResult = (Instant, Result<Vec<LiveFrame>, String>);
+type ReadRequest = (Arc<AtomicBool>, mpsc::Sender<ReadResult>);
+
+/// A staged frame remains on the GPU worker until read or abandoned.
+struct HeldLease {
+    bounds: Vec<Rect>,
+    acquired: u64,
+    read: mpsc::Sender<ReadRequest>,
+}
+
+impl HeldLease {
+    fn matches(&self, displays: &[Rect]) -> bool {
+        self.bounds.len() == displays.len() && displays.iter().all(|r| self.bounds.contains(r))
+    }
+}
+
+type HeldFrame = Result<Option<HeldLease>, HeldMiss>;
 
 /// The key's held-frame acquire: decided at once, or running on a helper thread.
 enum HeldStart {
     Decided(HeldFrame),
-    Acquiring(warm_start::Bounded<Result<KeyFrame, KeyFrameError>>),
+    Acquiring(warm_start::Bounded<Result<HeldLease, KeyFrameError>>),
 }
 
 impl HeldStart {
@@ -413,16 +418,65 @@ impl HeldStart {
         let taken = start.take();
         drop(start);
         match taken {
-            Err(detail) => Self::Decided(Err(HeldMiss::new("starting", detail))),
+            Err(detail) => {
+                let kind = if detail.starts_with("degraded:") {
+                    "degraded"
+                } else if detail.contains("still starting") {
+                    "starting"
+                } else {
+                    "failed"
+                };
+                Self::Decided(Err(HeldMiss::new(kind, detail)))
+            }
             Ok((None, _)) => Self::Decided(Err(HeldMiss::new(
                 "sdr",
                 "no HDR output; the GDI copy is exact",
             ))),
-            Ok((Some(warm), marker)) => {
+            Ok((Some(warm), _)) => {
                 Self::Acquiring(warm_start::Bounded::spawn(FREEZE_LIMIT, move |cancel| {
-                    let frame = warm.freeze(clock, key, cancel);
-                    drop(marker);
-                    frame
+                    let (send, receive) = mpsc::channel();
+                    // The builder owns Warm and every native object until its final release.
+                    let flag = Arc::clone(&cancel);
+                    warm.run(move |warm, marker| {
+                        let frame = warm.freeze(clock, key, &flag);
+                        if matches!(frame, Err(KeyFrameError::NoFrame))
+                            && let Some(marker) = &marker
+                        {
+                            marker.acquired();
+                        }
+                        match frame {
+                            Ok(frame) => {
+                                let (read, requests) = mpsc::channel::<ReadRequest>();
+                                let lease = HeldLease {
+                                    bounds: frame.bounds(),
+                                    acquired: frame.acquired,
+                                    read,
+                                };
+                                if send.send(Ok(lease)).is_ok()
+                                    && let Ok((cancel, result)) = requests.recv()
+                                {
+                                    let frames = frame.read(&cancel);
+                                    let completed = Instant::now();
+                                    if frames.is_ok()
+                                        && let Some(marker) = &marker
+                                    {
+                                        marker.acquired();
+                                    }
+                                    let _ = result.send((completed, frames));
+                                } else {
+                                    drop(frame);
+                                }
+                            }
+                            Err(error) => {
+                                let _ = send.send(Err(error));
+                            }
+                        }
+                        drop(marker);
+                    })
+                    .map_err(KeyFrameError::Failed)?;
+                    receive
+                        .recv()
+                        .map_err(|_| KeyFrameError::Failed("standby GPU worker stopped".into()))?
                 }))
             }
         }
@@ -2102,30 +2156,32 @@ type HeldPicture = Result<Option<(Vec<LiveFrame>, u32)>, HeldMiss>;
 /// The held frame's staged copy being read on its own thread. The duplications were released
 /// at the key, so the rebuild path can open its own while this runs.
 enum HeldJob {
-    Done(HeldPicture),
+    Done(HeldPicture, Option<Instant>),
     Reading {
-        frames: mpsc::Receiver<Result<Vec<LiveFrame>, String>>,
+        frames: mpsc::Receiver<ReadResult>,
         cancel: Arc<AtomicBool>,
         acquired_us: u32,
     },
 }
 
 impl HeldJob {
-    fn start(held: Result<Option<KeyFrame>, HeldMiss>, worker: &Worker) -> Self {
+    fn start(held: Result<Option<HeldLease>, HeldMiss>, worker: &Worker) -> Self {
         let frame = match held {
             Ok(Some(frame)) => frame,
-            other => return Self::Done(other.map(|_| None)),
+            other => return Self::Done(other.map(|_| None), None),
         };
         if !worker.run_gpu || worker.cancelled.load(Ordering::Acquire) {
-            return Self::Done(Err(HeldMiss::new("off", "GPU disabled for this shot")));
+            return Self::Done(
+                Err(HeldMiss::new("off", "GPU disabled for this shot")),
+                None,
+            );
         }
         let acquired_us = worker.clock.us(worker.key, frame.acquired);
         let cancel = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancel);
         let (send, frames) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = send.send(frame.read(&flag));
-        });
+        if frame.read.send((Arc::clone(&cancel), send)).is_err() {
+            return Self::Done(Err(HeldMiss::new("read", "held GPU worker stopped")), None);
+        }
         Self::Reading {
             frames,
             cancel,
@@ -2139,7 +2195,7 @@ impl HeldJob {
 
     fn picture(&self) -> Option<&HeldPicture> {
         match self {
-            Self::Done(picture) => Some(picture),
+            Self::Done(picture, _) => Some(picture),
             Self::Reading { .. } => None,
         }
     }
@@ -2152,6 +2208,15 @@ impl HeldJob {
     /// Waits for the read until `deadline`, then cancels it and reports the miss.
     fn finish(&mut self, deadline: Instant) -> &HeldPicture {
         self.wait(Some(deadline));
+        if matches!(self, Self::Done(_, Some(completed)) if *completed > deadline) {
+            *self = Self::Done(
+                Err(HeldMiss::new(
+                    "read",
+                    "held GPU readback missed the confirm deadline",
+                )),
+                None,
+            );
+        }
         self.picture().expect("held read finished")
     }
 
@@ -2159,7 +2224,7 @@ impl HeldJob {
     fn cancel(&mut self) {
         if let Self::Reading { cancel, .. } = self {
             cancel.store(true, Ordering::Release);
-            *self = Self::Done(Err(HeldMiss::new("cancelled", "shot cancelled")));
+            *self = Self::Done(Err(HeldMiss::new("cancelled", "shot cancelled")), None);
         }
     }
 
@@ -2188,12 +2253,23 @@ impl HeldJob {
                     mpsc::RecvTimeoutError::Disconnected => "held GPU worker stopped".into(),
                 }),
         };
+        let (completed, received) = match received {
+            Ok((time, _)) if deadline.is_some_and(|deadline| time > deadline) => {
+                cancel.store(true, Ordering::Release);
+                (
+                    None,
+                    Err("held GPU readback missed the confirm deadline".into()),
+                )
+            }
+            Ok((time, result)) => (Some(time), Ok(result)),
+            Err(error) => (None, Err(error)),
+        };
         let picture = match received {
             Ok(Ok(frames)) => Ok(Some((frames, *acquired_us))),
             Ok(Err(detail)) => Err(HeldMiss::new("read", detail)),
             Err(detail) => Err(HeldMiss::new("read", detail)),
         };
-        *self = Self::Done(picture);
+        *self = Self::Done(picture, completed);
         true
     }
 }
@@ -2209,6 +2285,16 @@ fn choose_key_picture(
     rebuild: impl FnOnce() -> (Option<hdr::ExactPicture>, String, Option<u32>),
 ) -> (Option<hdr::ExactPicture>, String, Option<u32>, &'static str) {
     let (kind, reason) = match held {
+        // A timed-out acquisition can still own the duplication. Starting another one is not
+        // reliable until that worker returns, so preserve the original GDI picture.
+        Err(miss) if miss.kind == "timeout" => {
+            return (
+                None,
+                format!("Held GPU unavailable ({miss}); GDI copy used"),
+                None,
+                "timeout",
+            );
+        }
         // SDR pixels are already exact in the GDI copy, so no exact.png is written for them.
         Ok(Some((frames, _)))
             if !frames.iter().any(|frame| {
@@ -2249,7 +2335,7 @@ fn write_shot(
     frozen: &Frozen,
     worker: Worker,
     commit: &Commit,
-    held: Result<Option<KeyFrame>, HeldMiss>,
+    held: Result<Option<HeldLease>, HeldMiss>,
 ) -> ResultBox<Report> {
     let Frozen {
         pixels,
@@ -2326,19 +2412,16 @@ fn write_shot(
                 {
                     let _ = worker.preview.send(hdr::Preview {
                         control: None,
-                        pictures: Ok(frames
-                            .iter()
-                            .map(|frame| (frame.bounds, frame.bgra.clone()))
-                            .collect()),
+                        pictures: Ok(held_preview(frames)),
                     });
                     worker.wake.post();
                 }
-                Some(Err(_)) => gpu.rebuild_available_now(),
                 _ => {}
             }
         }
         let waiting = held.pending()
             || !matches!(held.picture(), Some(Ok(Some(_))))
+                && !matches!(held.picture(), Some(Err(miss)) if miss.kind == "timeout")
                 && gpu.update(
                     &interest,
                     *worker
@@ -2515,6 +2598,9 @@ fn write_shot(
                     Err(error) if matches!(kind, mdcap_library::ConfirmedPicture::Live) => {
                         // A live picture differs from the hotkey copy: say so, deliver nothing.
                         provenance_update.pop();
+                        provenance_update.push("picture_file=original.png".into());
+                        outcome = Outcome::Cancelled;
+                        final_rect = None;
                         logs.push(format!("Could not store the live picture: {error}"));
                         picture_source.push_str(&format!(
                             " confirmed_store_failed=\"{error}\" delivered=none"
@@ -2531,6 +2617,7 @@ fn write_shot(
                         // The GDI original is already durable and shows the same key-time
                         // desktop: deliver it rather than nothing.
                         provenance_update.pop();
+                        provenance_update.push("picture_file=original.png".into());
                         logs.push(format!(
                             "Could not store the confirmed GPU picture: {error}"
                         ));
@@ -2714,6 +2801,14 @@ fn write_shot(
         failure,
         thumbnail,
     })
+}
+
+fn held_preview(frames: &[LiveFrame]) -> Vec<(Rect, Vec<u8>)> {
+    frames
+        .iter()
+        .filter(|frame| !frame.rgba.is_empty())
+        .map(|frame| (frame.bounds, frame.bgra.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -3093,6 +3188,15 @@ mod tests {
     }
 
     #[test]
+    fn held_preview_leaves_sdr_displays_on_the_gdi_picture() {
+        let sdr = Rect::new(0, 0, 2, 1);
+        let hdr = Rect::new(2, 0, 2, 1);
+        let pictures = held_preview(&[frame(sdr, false), frame(hdr, true)]);
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].0, hdr);
+    }
+
+    #[test]
     fn missing_lost_and_incomplete_held_frames_all_use_the_rebuild_and_count_the_reason() {
         let display = Rect::new(0, 0, 2, 1);
         for (held, expected) in [
@@ -3101,7 +3205,6 @@ mod tests {
                 "no-frame",
             ),
             (Err(HeldMiss::key_frame(&KeyFrameError::Lost)), "lost"),
-            (Err(HeldMiss::new("timeout", "exceeded 60 ms")), "timeout"),
             (Err(HeldMiss::new("starting", "still starting")), "starting"),
             (Ok(Some((Vec::new(), 4))), "crop"),
         ] {
@@ -3115,6 +3218,17 @@ mod tests {
             assert_eq!(elapsed, Some(230));
             assert_eq!(kind, expected);
         }
+    }
+
+    #[test]
+    fn timed_out_held_acquire_does_not_compete_for_its_duplication() {
+        let display = Rect::new(0, 0, 2, 1);
+        let held = Err(HeldMiss::new("timeout", "exceeded 60 ms"));
+        let (_, info, _, kind) = choose_key_picture(&held, display, &[display], &[display], || {
+            panic!("duplication may still be held")
+        });
+        assert_eq!(kind, "timeout");
+        assert!(info.contains("GDI copy used"));
     }
 
     #[test]
@@ -3159,9 +3273,28 @@ mod tests {
             cancel,
             acquired_us: 9,
         };
-        send.send(Ok(vec![frame(Rect::new(0, 0, 2, 1), true)]))
+        send.send((Instant::now(), Ok(vec![frame(Rect::new(0, 0, 2, 1), true)])))
             .unwrap();
         assert!(job.poll());
         assert!(matches!(job.picture(), Some(Ok(Some((_, 9))))));
+    }
+
+    #[test]
+    fn queued_or_polled_read_after_deadline_is_rejected() {
+        for poll_first in [false, true] {
+            let (send, frames) = mpsc::channel();
+            let mut job = HeldJob::Reading {
+                frames,
+                cancel: Arc::new(AtomicBool::new(false)),
+                acquired_us: 0,
+            };
+            let deadline = Instant::now();
+            send.send((deadline + Duration::from_millis(1), Ok(vec![])))
+                .unwrap();
+            if poll_first {
+                assert!(job.poll());
+            }
+            assert!(job.finish(deadline).is_err());
+        }
     }
 }

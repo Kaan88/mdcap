@@ -28,8 +28,8 @@ pub use hdr::{Exact, FrameDecision, LateFrame, PrepareError, Reconstruction};
 pub use hover::hover_probe;
 pub use jxr::encode_jxr;
 pub use live::{
-    LiveCapture, LiveFrame, LiveNotice, LiveSample, half_opacity, live_hdr, terminate_shot_process,
-    wait_for_live_worker,
+    LiveCapture, LiveFrame, LiveNotice, LiveSample, half_opacity, live_hdr, live_hdr_ordered,
+    terminate_shot_process, wait_for_live_worker,
 };
 pub use mdcap_recorder_ipc::{
     PipeConn, PipeServer, PipeStop, RecorderProcess, RecorderSingleton, Signal, claim_recorder,

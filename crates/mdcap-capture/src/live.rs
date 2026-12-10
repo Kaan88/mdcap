@@ -92,14 +92,29 @@ pub fn half_opacity(alpha: u8) -> u16 {
 
 /// Normalizes a live crop to the first intersected HDR display's white.
 pub fn live_hdr(selection: Rect, frames: &[LiveFrame], pieces: &[Rect]) -> Option<Vec<u16>> {
+    let order: Vec<_> = frames.iter().map(|frame| frame.bounds).collect();
+    live_hdr_ordered(selection, frames, pieces, &order)
+}
+
+/// Converts using the first selected HDR display in the supplied Windows display order.
+pub fn live_hdr_ordered(
+    selection: Rect,
+    frames: &[LiveFrame],
+    pieces: &[Rect],
+    order: &[Rect],
+) -> Option<Vec<u16>> {
     let clipped = frames.iter().flat_map(|frame| {
         pieces.iter().filter_map(move |part| {
             Some((frame, frame.bounds.intersect(*part)?.intersect(selection)?))
         })
     });
-    let reference = clipped
-        .clone()
-        .find_map(|(frame, _)| (frame.white > 1.0).then_some(frame.white))
+    let reference = order
+        .iter()
+        .find_map(|bounds| {
+            clipped.clone().find_map(|(frame, _)| {
+                (frame.bounds == *bounds && !frame.rgba.is_empty()).then_some(frame.white)
+            })
+        })
         .unwrap_or(1.0);
     let offset = |bounds: Rect, x: i32, y: i32| {
         ((y - bounds.y) as usize * bounds.w as usize + (x - bounds.x) as usize) * 4
@@ -713,5 +728,27 @@ mod tests {
                 0x3c00
             ]
         );
+    }
+
+    #[test]
+    fn hdr_reference_uses_display_order_and_accepts_white_one() {
+        use super::*;
+        let make = |x, white, red| LiveFrame {
+            bounds: Rect::new(x, 0, 1, 1),
+            white,
+            bgra: vec![0; 4],
+            rgba: vec![hdr::to_half(red), 0, 0, 0x3c00],
+        };
+        let frames = [make(1, 3.0, 4.0), make(0, 1.0, 2.0)];
+        let bounds = Rect::new(0, 0, 2, 1);
+        let result = live_hdr_ordered(
+            bounds,
+            &frames,
+            &[bounds],
+            &[frames[1].bounds, frames[0].bounds],
+        )
+        .unwrap();
+        assert_eq!(result[0], hdr::to_half(2.0));
+        assert_eq!(result[4], hdr::to_half(4.0 / 3.0));
     }
 }

@@ -66,6 +66,45 @@ pub struct Warm {
 }
 
 impl Warm {
+    /// Classifies attached outputs without creating a D3D device or duplication.
+    pub fn hdr_present() -> Result<bool, String> {
+        Ok(!Self::hdr_outputs()?.is_empty())
+    }
+
+    /// Returns the physical bounds of attached HDR outputs without creating a D3D device.
+    pub fn hdr_outputs() -> Result<Vec<Rect>, String> {
+        // SAFETY: The factory and output interfaces are local to this thread.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| e.to_string())?;
+            let mut attached = false;
+            let mut hdr = Vec::new();
+            for i in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(i) else {
+                    break;
+                };
+                for j in 0.. {
+                    let Ok(output) = adapter.EnumOutputs(j) else {
+                        break;
+                    };
+                    let output: IDXGIOutput6 = output.cast().map_err(|e| e.to_string())?;
+                    let desc = output.GetDesc1().map_err(|e| e.to_string())?;
+                    if desc.AttachedToDesktop.as_bool() {
+                        attached = true;
+                        if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                            hdr.push(desktop::physical(desc.DesktopCoordinates));
+                        }
+                    }
+                }
+            }
+            if attached {
+                Ok(hdr)
+            } else {
+                Err("No attached output".into())
+            }
+        }
+    }
+
     /// Opens devices for the attached outputs without creating a window.
     pub fn new(hold_duplication: bool) -> Result<Self, String> {
         Self::new_unless(hold_duplication, &AtomicBool::new(false))
@@ -356,6 +395,11 @@ fn at_key<T>(image: Option<(T, u64)>, key: u64) -> Result<T, KeyFrameError> {
 }
 
 impl KeyFrame {
+    /// Display bounds represented by this staged frame.
+    pub fn bounds(&self) -> Vec<Rect> {
+        self.outputs.iter().map(|output| output.rect).collect()
+    }
+
     /// Rejects a partial or obsolete desktop before opening the captured picture.
     pub fn matches(&self, displays: &[Rect]) -> bool {
         self.outputs.len() == displays.len()

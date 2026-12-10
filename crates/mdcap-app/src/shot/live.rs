@@ -298,7 +298,7 @@ pub(super) fn crop(
     }
     let image =
         Image::new(selection.w as u32, selection.h as u32, rgba).ok_or("Invalid GPU image")?;
-    let hdr = mdcap_capture::live_hdr(selection, frames, pieces);
+    let hdr = mdcap_capture::live_hdr_ordered(selection, frames, pieces, displays);
     Ok(ExactPicture { image, hdr })
 }
 

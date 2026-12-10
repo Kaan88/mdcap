@@ -1853,6 +1853,26 @@ pub enum ConfirmedPicture {
     Key,
 }
 
+/// Compatibility entry point for callers committing a confirmed live picture.
+pub fn commit_live_picture(
+    root: &Path,
+    stored: &Stored,
+    rect: Rect,
+    png: &[u8],
+    picture: &str,
+    provenance: &[String],
+) -> io::Result<()> {
+    commit_confirmed_picture(
+        root,
+        stored,
+        rect,
+        png,
+        picture,
+        provenance,
+        ConfirmedPicture::Live,
+    )
+}
+
 /// Commits the selected GPU pixels before they are delivered outside the library.
 pub fn commit_confirmed_picture(
     root: &Path,
@@ -2417,6 +2437,39 @@ mod tests {
         assert!(entry.used);
         assert!(entry.extras.used.contains(&"picture_file=exact.png".into()));
         assert!(entry.extras.used.contains(&"outcome=confirmed-key".into()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fallback_replaces_a_previously_published_picture_and_clears_selection() {
+        let root = test_root("fallback-provenance");
+        let rect = Rect::new(0, 0, 1, 1);
+        let stored = store_fast(&root, &sample(rect, &[rect]), &[0]).unwrap();
+        finish(
+            &root,
+            &stored,
+            Some(rect),
+            "confirmed-live",
+            None,
+            "live",
+            &["picture_file=exact.png".into()],
+        )
+        .unwrap();
+        finish(
+            &root,
+            &stored,
+            None,
+            "cancelled",
+            None,
+            "live failed",
+            &["picture_file=original.png".into()],
+        )
+        .unwrap();
+        let meta = fs::read_to_string(stored.directory.join("meta.txt")).unwrap();
+        assert!(meta.contains("picture_file=original.png"));
+        assert!(!meta.contains("picture_file=exact.png"));
+        let state = journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
+        assert!(!state.get(stored.id).unwrap().used);
         fs::remove_dir_all(root).unwrap();
     }
 

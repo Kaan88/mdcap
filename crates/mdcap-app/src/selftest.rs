@@ -64,6 +64,9 @@ fn check_hdr() -> ResultBox<()> {
         .find(|r| r.w > 500 && r.h > 350)
         .ok_or("No usable desktop display")?;
     let region = Rect::new(display.x + 30, display.bottom() - 236, 340, 160);
+    let selected_hdr = mdcap_capture::Warm::hdr_outputs()?
+        .iter()
+        .any(|output| output.intersect(region).is_some());
     let mut mismatches = Vec::new();
     let mut samples = [[0; 2]; 3];
     let mut cases = Vec::new();
@@ -114,12 +117,17 @@ fn check_hdr() -> ResultBox<()> {
     ]);
     let faults_only = std::env::var_os("MDCAP_HDR_FAULTS_ONLY").is_some();
     let only = std::env::var("MDCAP_HDR_CASE").ok();
-    for (name, delay, animate, inject, timing_group) in
-        cases.into_iter().filter(|(name, _, _, inject, _)| {
+    let selected: Vec<_> = cases
+        .into_iter()
+        .filter(|(name, _, _, inject, _)| {
             (!faults_only || matches!(inject, Some("panic-in-preview" | "repaint-failure")))
                 && only.as_ref().is_none_or(|only| only == name)
         })
-    {
+        .collect();
+    if selected.is_empty() {
+        return Err("HDR selftest selected no cases".into());
+    }
+    for (name, delay, animate, inject, timing_group) in selected {
         let dir = root.join(&name);
         fs::create_dir_all(&dir)?;
         let lib = dir.join("library");
@@ -252,8 +260,8 @@ fn check_hdr() -> ResultBox<()> {
                 .find_map(|word| word.strip_prefix("held="))
                 .unwrap_or("missing");
             println!("{name}: held={held}");
-            // An HDR display must use the held frame. SDR keeps the GDI copy by design.
-            if held != "used" && held != "sdr" {
+            // An untimestamped first frame is a valid fallback on either topology.
+            if held != "no-frame" && held != if selected_hdr { "used" } else { "sdr" } {
                 mismatches.push(format!(
                     "Default-path HDR copy did not use the held frame: {decision}"
                 ));

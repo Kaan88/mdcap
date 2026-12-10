@@ -4,13 +4,14 @@
 //! device never delays or kills the standby itself. The build runs on its own thread. At the
 //! key the child uses it only if it already finished; otherwise the shot takes the rebuild path.
 //!
-//! Two marker files record driver work in `<library>/standby`: `gpu-start-*` while the build
-//! runs, and `gpu-held-*` from a finished build until the key's acquire returns. Each is held
+//! One marker records each attempt in `<library>/standby`, from GPU device creation through
+//! acquisition and readback. It is held
 //! open by its owner and removed when the work ends or the child exits normally. A process that
 //! dies leaves its marker closed ("dead"). Dead markers of this version, younger than seven
 //! days, count as faults. Two or more make later children skip holding the GPU (as with
 //! `--low-memory`). Older dead markers are deleted, other versions' markers are ignored, and a
-//! successful build deletes this version's dead markers, so the state recovers on its own.
+//! successful acquisition and readback clears this version's dead markers. A degraded state
+//! clears when its faults expire or the version changes.
 //! `status.txt` in the same folder records the current state for the tray.
 
 use std::{
@@ -37,6 +38,7 @@ const FAULTS_TO_DEGRADE: usize = 2;
 
 /// Markers this process holds open, removed on a normal exit even if their owner is stuck.
 static LIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static EXITING: AtomicBool = AtomicBool::new(false);
 
 /// A marker held open by this process. Dropping it removes the file.
 #[derive(Debug)]
@@ -47,6 +49,10 @@ pub(super) struct Marker {
 
 impl Marker {
     fn create(dir: &Path, kind: &str) -> std::io::Result<Self> {
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if EXITING.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("standby is exiting"));
+        }
         fs::create_dir_all(dir)?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -61,13 +67,17 @@ impl Marker {
             .create_new(true)
             .share_mode(FILE_SHARE_DELETE)
             .open(&path)?;
-        LIVE.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(path.clone());
+        live.push(path.clone());
         Ok(Self {
             path,
             file: Some(file),
         })
+    }
+
+    pub(super) fn acquired(&self) {
+        if let Some(dir) = self.path.parent() {
+            clear_faults(dir);
+        }
     }
 }
 
@@ -84,6 +94,7 @@ impl Drop for Marker {
 /// Removes every marker this process still holds. Call on a normal exit: only a process that
 /// dies may leave a marker behind.
 pub(super) fn remove_live_markers() {
+    EXITING.store(true, Ordering::Release);
     remove_live_markers_where(|_| true);
 }
 
@@ -113,9 +124,9 @@ pub(super) fn assess(dir: &Path, now: SystemTime) -> Assessment {
     let mut faults = 0;
     for (path, current, modified) in dead_markers(dir) {
         let age = modified.and_then(|m| now.duration_since(m).ok());
-        if age.is_some_and(|age| age > EXPIRY) {
+        if age.is_some_and(|age| age >= EXPIRY) {
             let _ = fs::remove_file(&path);
-        } else if current {
+        } else if current && age.is_some() {
             faults += 1;
         }
     }
@@ -130,7 +141,7 @@ pub(super) fn write_status(dir: &Path, assessment: &Assessment) {
     let state = if assessment.degraded {
         "degraded"
     } else {
-        "on"
+        "eligible"
     };
     let text = format!(
         "gpu_hold={state}\nfaults={}\nversion={VERSION}\n",
@@ -150,13 +161,6 @@ fn clear_faults(dir: &Path) {
             let _ = fs::remove_file(path);
         }
     }
-    write_status(
-        dir,
-        &Assessment {
-            faults: 0,
-            degraded: false,
-        },
-    );
 }
 
 /// Markers no live process holds: (path, of this version, modified).
@@ -172,7 +176,14 @@ fn dead_markers(dir: &Path) -> Vec<(PathBuf, bool, Option<SystemTime>)> {
             if !name.ends_with(SUFFIX) {
                 return None;
             }
-            let current = name[kind.len()..].starts_with(&format!("v{VERSION}-"));
+            let stem = name[kind.len()..].strip_suffix(SUFFIX)?;
+            let mut parts = stem.rsplitn(3, '-');
+            let nanos = parts.next()?;
+            let pid = parts.next()?;
+            let version = parts.next()?;
+            let current = version == format!("v{VERSION}")
+                && pid.parse::<u32>().is_ok()
+                && nanos.parse::<u128>().is_ok();
             // A live owner holds its marker open, so only a dead one can be opened exclusively.
             let probe = OpenOptions::new()
                 .read(true)
@@ -195,9 +206,8 @@ pub(super) struct WarmStart<T> {
 }
 
 impl<T: Send + 'static> WarmStart<T> {
-    /// Starts `build` on a background thread. With a marker folder, the build is recorded there
-    /// and a successful build hands back a `gpu-held` marker to keep until the key's acquire
-    /// returns.
+    /// Starts a simulated build on a background thread for the marker tests.
+    #[cfg(test)]
     pub(super) fn spawn(
         markers: Option<&Path>,
         build: impl FnOnce(&AtomicBool) -> Result<T, String> + Send + 'static,
@@ -208,15 +218,7 @@ impl<T: Send + 'static> WarmStart<T> {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let start = dir.as_deref().and_then(|dir| marker(dir, "gpu-start-"));
-            let result = build(&flag).map(|value| {
-                let held = dir.as_deref().and_then(|dir| {
-                    let held = marker(dir, "gpu-held-");
-                    clear_faults(dir);
-                    held
-                });
-                (value, held)
-            });
-            drop(start);
+            let result = build(&flag).map(|value| (value, start));
             let _ = tx.send(result);
         });
         Self { rx, abandoned }
@@ -230,6 +232,73 @@ impl<T: Send + 'static> WarmStart<T> {
             Err(mpsc::TryRecvError::Empty) => Err("standby GPU still starting at the key".into()),
             Err(mpsc::TryRecvError::Disconnected) => Err("standby GPU builder stopped".into()),
         }
+    }
+}
+
+type Task<T> = Box<dyn FnOnce(T, Option<Marker>) + Send>;
+
+/// A handle to a value whose destruction stays on its builder thread.
+pub(super) struct Background<T> {
+    task: mpsc::Sender<Task<T>>,
+}
+
+impl<T> Background<T> {
+    pub(super) fn run(
+        self,
+        work: impl FnOnce(T, Option<Marker>) + Send + 'static,
+    ) -> Result<(), String> {
+        self.task
+            .send(Box::new(work))
+            .map_err(|_| "standby GPU worker stopped".into())
+    }
+}
+
+impl<T: Send + 'static> WarmStart<Option<Background<T>>> {
+    /// Classifies before creating a crash marker, then assesses and builds on this worker.
+    pub(super) fn spawn_classified(
+        markers: Option<&Path>,
+        classify: impl FnOnce() -> Result<bool, String> + Send + 'static,
+        build: impl FnOnce(&AtomicBool) -> Result<Option<T>, String> + Send + 'static,
+    ) -> Self {
+        let dir = markers.map(Path::to_path_buf);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&abandoned);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = (|| {
+                if !classify()? {
+                    return Ok((None, None));
+                }
+                if let Some(dir) = &dir {
+                    let assessment = assess(dir, SystemTime::now());
+                    write_status(dir, &assessment);
+                    if assessment.degraded {
+                        return Err(format!("degraded: {} recent GPU faults", assessment.faults));
+                    }
+                }
+                if flag.load(Ordering::Acquire) {
+                    return Err("standby GPU build abandoned".into());
+                }
+                let marker = dir.as_deref().and_then(|dir| marker(dir, "gpu-start-"));
+                let Some(value) = build(&flag)? else {
+                    drop(marker);
+                    return Ok((None, None));
+                };
+                let (send_task, task) = mpsc::channel::<Task<T>>();
+                if tx
+                    .send(Ok((Some(Background { task: send_task }), None)))
+                    .is_ok()
+                    && let Ok(task) = task.recv()
+                {
+                    task(value, marker);
+                }
+                Err(String::new())
+            })();
+            if !matches!(&result, Err(error) if error.is_empty()) {
+                let _ = tx.send(result);
+            }
+        });
+        Self { rx, abandoned }
     }
 }
 
@@ -266,7 +335,7 @@ pub(super) fn writer_then_held<W, H>(
 
 /// A driver call running on a helper thread with a deadline fixed when it started.
 pub(super) struct Bounded<T> {
-    rx: mpsc::Receiver<T>,
+    rx: mpsc::Receiver<(Instant, T)>,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     limit: Duration,
@@ -276,18 +345,20 @@ impl<T: Send + 'static> Bounded<T> {
     /// Starts `work` without waiting for it.
     pub(super) fn spawn(
         limit: Duration,
-        work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+        work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
+        let deadline = Instant::now() + limit;
         thread::spawn(move || {
-            let _ = tx.send(work(&flag));
+            let result = work(flag);
+            let _ = tx.send((Instant::now(), result));
         });
         Self {
             rx,
             cancel,
-            deadline: Instant::now() + limit,
+            deadline,
             limit,
         }
     }
@@ -295,7 +366,8 @@ impl<T: Send + 'static> Bounded<T> {
     /// Waits until the deadline set at start. On timeout the helper is told to stop at its next
     /// checkpoint and left to finish on its own.
     pub(super) fn collect(self) -> Result<T, String> {
-        self.rx
+        let (completed, value) = self
+            .rx
             .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
             .map_err(|error| {
                 self.cancel.store(true, Ordering::Release);
@@ -305,7 +377,12 @@ impl<T: Send + 'static> Bounded<T> {
                     }
                     mpsc::RecvTimeoutError::Disconnected => "helper thread stopped".into(),
                 }
-            })
+            })?;
+        if completed > self.deadline {
+            self.cancel.store(true, Ordering::Release);
+            return Err(format!("exceeded {} ms", self.limit.as_millis()));
+        }
+        Ok(value)
     }
 }
 
@@ -406,6 +483,16 @@ mod tests {
     }
 
     #[test]
+    fn queued_completion_after_deadline_is_rejected() {
+        let job = Bounded::spawn(Duration::from_millis(10), |_| {
+            thread::sleep(Duration::from_millis(30));
+            7
+        });
+        thread::sleep(Duration::from_millis(60));
+        assert!(job.collect().unwrap_err().contains("exceeded"));
+    }
+
+    #[test]
     fn an_unfinished_build_is_not_waited_for_and_is_abandoned() {
         let dir = scratch("pending");
         let (release, gate) = mpsc::channel::<()>();
@@ -435,15 +522,10 @@ mod tests {
         assert_eq!(assess(&dir, SystemTime::now()).faults, 0);
         drop(held);
         assert_eq!(markers(&dir), 0);
-        assert!(
-            fs::read_to_string(dir.join("status.txt"))
-                .unwrap()
-                .contains("gpu_hold=on")
-        );
     }
 
     #[test]
-    fn two_dead_markers_degrade_and_a_successful_build_recovers() {
+    fn two_dead_markers_degrade_until_an_acquisition_succeeds() {
         let dir = scratch("dead");
         dead(&dir, "gpu-start-");
         let one = assess(&dir, SystemTime::now());
@@ -462,6 +544,8 @@ mod tests {
         assert_eq!(assess(&dir, SystemTime::now()).faults, 2);
         let start = WarmStart::spawn(Some(&dir), |_| Ok(()));
         let (_, held) = wait_for(&start).unwrap();
+        assert_eq!(assess(&dir, SystemTime::now()).faults, 2);
+        held.as_ref().unwrap().acquired();
         drop(held);
         assert_eq!(
             assess(&dir, SystemTime::now()),
@@ -472,6 +556,79 @@ mod tests {
         );
         // The other version's marker is left alone until it expires.
         assert_eq!(markers(&dir), 1);
+    }
+
+    #[test]
+    fn sdr_classification_creates_no_marker_or_build() {
+        let dir = scratch("sdr");
+        let start = WarmStart::<Option<Background<()>>>::spawn_classified(
+            Some(&dir),
+            || Ok(false),
+            |_| panic!("SDR must not build GPU resources"),
+        );
+        assert!(wait_for(&start).unwrap().0.is_none());
+        assert_eq!(markers(&dir), 0);
+    }
+
+    #[test]
+    fn abandoned_native_value_is_destroyed_on_the_builder_thread() {
+        struct Native(mpsc::Sender<thread::ThreadId>);
+        impl Drop for Native {
+            fn drop(&mut self) {
+                let _ = self.0.send(thread::current().id());
+            }
+        }
+        let caller = thread::current().id();
+        let (send, receive) = mpsc::channel();
+        let start = WarmStart::<Option<Background<Native>>>::spawn_classified(
+            None,
+            || Ok(true),
+            move |_| Ok(Some(Native(send))),
+        );
+        let (value, _) = wait_for(&start).unwrap();
+        drop(value);
+        assert_ne!(
+            receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+            caller
+        );
+    }
+
+    #[test]
+    fn classified_build_keeps_one_marker_and_respects_degraded_gate() {
+        let dir = scratch("classified");
+        let start = WarmStart::<Option<Background<()>>>::spawn_classified(
+            Some(&dir),
+            || Ok(true),
+            |_| Ok(Some(())),
+        );
+        let (handle, marker) = wait_for(&start).unwrap();
+        assert!(marker.is_none());
+        assert_eq!(markers(&dir), 1);
+        drop(handle);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while markers(&dir) != 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(markers(&dir), 0);
+        dead(&dir, "gpu-start-");
+        dead(&dir, "gpu-held-");
+        let start = WarmStart::<Option<Background<()>>>::spawn_classified(
+            Some(&dir),
+            || Ok(true),
+            |_| panic!("degraded build must not run"),
+        );
+        assert!(wait_for(&start).err().unwrap().contains("degraded"));
+    }
+
+    #[test]
+    fn prerelease_version_does_not_match_release_version() {
+        let dir = scratch("version");
+        fs::write(
+            dir.join(format!("gpu-start-v{VERSION}-beta-1-2{SUFFIX}")),
+            "",
+        )
+        .unwrap();
+        assert_eq!(assess(&dir, SystemTime::now()).faults, 0);
     }
 
     #[test]
