@@ -2,6 +2,10 @@
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
+#[path = "../src/mf.rs"]
+mod mf;
+
+#[cfg(windows)]
 #[allow(dead_code, unused_imports)] // Only the live test is used in this binary.
 #[path = "../src/ui.rs"]
 mod ui;

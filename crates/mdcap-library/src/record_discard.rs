@@ -5,11 +5,25 @@ use crate::{is_reparse_point, remove, replace_small, safe_capture_directory, syn
 use std::io::Seek;
 
 const EXTENSION: &str = "recording-discard";
+const MAX_INTENT_BYTES: usize = 32 * 1024;
+const NAMES: [&str; 4] = [
+    PART_FILE,
+    crate::CLIP_FILE,
+    "meta.txt",
+    crate::verified_rewrite::RECEIPT,
+];
+
+struct Intent {
+    relative: String,
+    empty: bool,
+    files: BTreeMap<String, OwnedFile>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Intent,
     Deleted,
+    FileRemoved,
     FilesRemoved,
     MarkerRemoved,
     IntentRemoved,
@@ -19,9 +33,10 @@ pub(crate) enum DiscardReplay {
     Pending,
     Completed,
     OrphanRetired,
+    LegacyRetired,
 }
 
-pub(super) fn intent_path(root: &Path, id: CaptureId) -> PathBuf {
+pub(crate) fn intent_path(root: &Path, id: CaptureId) -> PathBuf {
     root.join("tmp").join(format!("{id}.{EXTENSION}"))
 }
 
@@ -32,12 +47,12 @@ pub fn request_recording_discard(root: &Path, started: &StartedRecording) -> io:
     let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
     let ids = read_ids(root, None)?;
     if !ordinary_file(&started.marker)?
-        && ids.created.get(&started.id) == Some(&CaptureKind::Recording)
+        && ids.owns_recording(started.id)
         && ids.deleted.contains(&started.id)
     {
         return Ok(());
     }
-    install_intent(root, started, &ids)
+    install_intent(root, started, &ids, false).map(|_| ())
 }
 
 pub(crate) fn recording_discard_id(path: &Path) -> Option<CaptureId> {
@@ -70,30 +85,31 @@ fn discard_with(
             "The file worker still holds the recording lease",
         ));
     }
-    let exists = safe_capture_directory(root, &started.directory)?;
-    if empty && exists {
-        verify_empty(started)?;
-    }
-
     let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
     let ids = read_ids(root, None)?;
     if !ordinary_file(&started.marker)? {
         return finish_intent_without_marker(root, started.id, &ids);
     }
-    install_intent(root, started, &ids)?;
+    let intent = install_intent(root, started, &ids, empty)?;
     checkpoint(Step::Intent)?;
     complete(
         root,
         started.id,
         &started.marker,
         &started.directory,
+        &intent,
         &ids,
         checkpoint,
     )
 }
 
-fn install_intent(root: &Path, started: &StartedRecording, ids: &JournalIds) -> io::Result<()> {
-    if ids.created.get(&started.id) != Some(&CaptureKind::Recording) {
+fn install_intent(
+    root: &Path,
+    started: &StartedRecording,
+    ids: &JournalIds,
+    empty: bool,
+) -> io::Result<Intent> {
+    if !ids.owns_recording(started.id) {
         return Err(io::Error::other(
             "The discard does not name a journaled recording",
         ));
@@ -116,15 +132,61 @@ fn install_intent(root: &Path, started: &StartedRecording, ids: &JournalIds) -> 
             "The discard does not match its recording lease",
         ));
     }
-    let intent = intent_path(root, started.id);
-    if ordinary_file(&intent)? {
-        if read_intent(&intent)? != relative {
+    let path = intent_path(root, started.id);
+    let intent = if ordinary_file(&path)? {
+        let intent = read_intent(&path, started.id)?
+            .ok_or_else(|| io::Error::other("Legacy discard intent awaits recovery"))?;
+        if intent.relative != relative || intent.empty != empty {
             return Err(io::Error::other("Conflicting recording discard intent"));
         }
+        intent
     } else {
-        replace_small(&intent, relative.as_bytes())?;
-    }
-    sync_dir(&tmp)
+        let mut intent = Intent {
+            relative: relative.to_owned(),
+            empty,
+            files: started
+                .owned
+                .lock()
+                .expect("recording inventory lock")
+                .iter()
+                .map(|(&name, &identity)| (name.to_owned(), identity))
+                .collect(),
+        };
+        if started.has_unverified_media() {
+            return Err(io::Error::other(
+                "The recording media has no verified file identity",
+            ));
+        }
+        if safe_capture_directory(root, &started.directory)? {
+            if empty {
+                verify_empty(&started.directory, &intent, None)?;
+            }
+            for entry in fs::read_dir(&started.directory)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if let Some(name) = name.to_str().filter(|name| is_cuts_artifact(name))
+                    && let Ok(Some(file)) = open_for_removal(&entry.path())
+                    && let Ok(identity) = OwnedFile::of(&file)
+                {
+                    intent.files.insert(name.to_owned(), identity);
+                }
+            }
+        }
+        let mut text = format!(
+            "1\n{}\n{relative}\n",
+            if empty { "empty" } else { "confirmed" }
+        );
+        for (name, OwnedFile(volume, id, created)) in &intent.files {
+            text.push_str(&format!("{name} {volume} {id} {created}\n"));
+        }
+        if text.len() > MAX_INTENT_BYTES {
+            return Err(io::Error::other("Recording discard inventory is too large"));
+        }
+        replace_small(&path, text.as_bytes())?;
+        intent
+    };
+    sync_dir(&tmp)?;
+    Ok(intent)
 }
 
 fn check_marker_path(root: &Path, started: &StartedRecording) -> io::Result<()> {
@@ -140,18 +202,28 @@ fn check_marker_path(root: &Path, started: &StartedRecording) -> io::Result<()> 
     Ok(())
 }
 
-fn verify_empty(started: &StartedRecording) -> io::Result<()> {
-    if started.directory.join(crate::CLIP_FILE).try_exists()? {
+fn verify_empty(directory: &Path, intent: &Intent, open_part: Option<&File>) -> io::Result<()> {
+    if ordinary_file(&directory.join(crate::CLIP_FILE))? {
         return Err(io::Error::other("A published recording cannot be empty"));
     }
-    let part = started.part_path();
-    if ordinary_file(&part)? {
-        let mut file = File::open(part)?;
-        if file.metadata()?.len() != 0 && !mdcap_mux::reader_frag::is_init_only(&mut file)? {
-            return Err(io::Error::other(
-                "The recording part is not a verified empty file",
-            ));
+    let part = directory.join(PART_FILE);
+    let mut file = match open_part {
+        Some(file) => file.try_clone()?,
+        None if ordinary_file(&part)? => {
+            let file = File::open(&part)?;
+            if intent.files.get(PART_FILE).copied() != Some(OwnedFile::of(&file)?) {
+                return Err(io::Error::other(
+                    "The empty part is not owned by this recording",
+                ));
+            }
+            file
         }
+        None => return Ok(()),
+    };
+    if file.metadata()?.len() != 0 && !mdcap_mux::reader_frag::is_init_only(&mut file)? {
+        return Err(io::Error::other(
+            "The recording part is not a verified empty file",
+        ));
     }
     Ok(())
 }
@@ -197,9 +269,21 @@ pub(crate) fn resume_recording_discard_with(
         Err(fs::TryLockError::WouldBlock) => return Ok(DiscardReplay::Pending),
         Err(fs::TryLockError::Error(error)) => return Err(error),
     }
-    let path = read_intent(&intent)?;
+    let ids = read_ids(root, deadline)?;
+    if !ids.owns_recording(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "discard intent does not name a journaled recording",
+        ));
+    }
+    let Some(intent) = read_intent(&intent, id)? else {
+        // A legacy intent has no file identities. Let the ordinary recovery path
+        // examine the marker and media without applying the old deletion request.
+        retire_intent(root, id)?;
+        return Ok(DiscardReplay::LegacyRetired);
+    };
     let marked_directory = marker_directory(root, &mut lease, id)?;
-    let directory = reserved_path(&path, id)
+    let directory = reserved_path(&intent.relative, id)
         .map(|path| root.join(path))
         .filter(|directory| marked_directory.as_ref() == Some(directory))
         .ok_or_else(|| {
@@ -208,19 +292,13 @@ pub(crate) fn resume_recording_discard_with(
                 "recording discard intent does not match its lease marker",
             )
         })?;
-    let ids = read_ids(root, deadline)?;
-    if ids.created.get(&id) != Some(&CaptureKind::Recording) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "discard intent does not name a journaled recording",
-        ));
-    }
-    complete(root, id, &marker, &directory, &ids, checkpoint)?;
+    sync_dir(&tmp)?;
+    complete(root, id, &marker, &directory, &intent, &ids, checkpoint)?;
     Ok(DiscardReplay::Completed)
 }
 
 fn finish_intent_without_marker(root: &Path, id: CaptureId, ids: &JournalIds) -> io::Result<()> {
-    if ids.created.get(&id) != Some(&CaptureKind::Recording) || !ids.deleted.contains(&id) {
+    if !ids.owns_recording(id) || !ids.deleted.contains(&id) {
         return Err(io::Error::other(
             "The discard is missing its recording marker",
         ));
@@ -235,16 +313,60 @@ fn retire_intent(root: &Path, id: CaptureId) -> io::Result<()> {
     sync_dir(&root.join("tmp"))
 }
 
-fn read_intent(path: &Path) -> io::Result<String> {
+fn read_intent(path: &Path, id: CaptureId) -> io::Result<Option<Intent>> {
     let mut text = String::new();
-    File::open(path)?.take(4097).read_to_string(&mut text)?;
-    if text.len() > 4096 {
+    File::open(path)?
+        .take(MAX_INTENT_BYTES as u64 + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > MAX_INTENT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Recording discard path is too long",
         ));
     }
-    Ok(text)
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unverified recording discard intent",
+        )
+    };
+    let mut lines = text.lines();
+    let first = lines.next();
+    if first != Some("1") {
+        if first.is_some_and(|line| reserved_path(line, id).is_some()) && lines.next().is_none() {
+            return Ok(None);
+        }
+        return Err(bad());
+    }
+    let empty = match lines.next() {
+        Some("empty") => true,
+        Some("confirmed") => false,
+        _ => return Err(bad()),
+    };
+    let relative = lines.next().ok_or_else(bad)?.to_owned();
+    let mut files = BTreeMap::new();
+    for line in lines {
+        let mut fields = line.split_whitespace();
+        let name = fields.next().ok_or_else(bad)?;
+        if !NAMES.contains(&name) && !is_cuts_artifact(name) {
+            return Err(bad());
+        }
+        let volume = fields.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
+        let id = fields.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
+        let created = fields.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
+        if fields.next().is_some()
+            || files
+                .insert(name.to_owned(), OwnedFile(volume, id, created))
+                .is_some()
+        {
+            return Err(bad());
+        }
+    }
+    Ok(Some(Intent {
+        relative,
+        empty,
+        files,
+    }))
 }
 
 /// The caller holds the journal lock and lease. Keep the intent until cleanup is durable.
@@ -253,40 +375,56 @@ fn complete(
     id: CaptureId,
     marker: &Path,
     directory: &Path,
+    intent: &Intent,
     ids: &JournalIds,
     checkpoint: impl Fn(Step) -> io::Result<()>,
 ) -> io::Result<()> {
+    let exists = safe_capture_directory(root, directory)?;
+    let deleted = ids.deleted.contains(&id);
+    let mut removals = Vec::new();
+    if exists {
+        if !deleted {
+            for name in NAMES {
+                ordinary_file(&directory.join(name))?;
+            }
+        }
+        for (name, &identity) in &intent.files {
+            let path = directory.join(name);
+            if deleted
+                && fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| !meta.is_file() || is_reparse_point(&meta))
+            {
+                continue;
+            }
+            match open_owned_for_removal(&path, identity) {
+                Ok(Some(file)) => removals.push((name, path, file)),
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    if !deleted {
+                        return Err(io::Error::other(error));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if intent.empty && !deleted {
+            let part = removals
+                .iter()
+                .find(|(name, _, _)| name.as_str() == PART_FILE);
+            verify_empty(directory, intent, part.map(|(_, _, file)| file))?;
+        }
+    }
     let (mut journal, tail) = journal_tail(root)?;
-    if !ids.deleted.contains(&id) {
+    if !deleted {
         append(&mut journal, &tail, [Record::Deleted { id, extra: vec![] }])?;
     } else {
         journal.sync_all()?;
     }
     checkpoint(Step::Deleted)?;
-    if safe_capture_directory(root, directory)? {
-        for name in [
-            PART_FILE,
-            crate::CLIP_FILE,
-            "meta.txt",
-            crate::verified_rewrite::RECEIPT,
-        ] {
-            let file = directory.join(name);
-            if ordinary_file(&file)? {
-                remove(&file)?;
-            }
-        }
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            if !entry.file_name().to_str().is_some_and(is_cuts_artifact) {
-                continue;
-            }
-            let path = entry.path();
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_file() && !is_reparse_point(&meta) => remove(&path)?,
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+    if exists {
+        for (_, path, file) in removals {
+            remove_owned_handle(&path, file)?;
+            checkpoint(Step::FileRemoved)?;
         }
         sync_dir(directory)?;
         match fs::remove_dir(directory) {
@@ -302,6 +440,59 @@ fn complete(
     checkpoint(Step::MarkerRemoved)?;
     retire_intent(root, id)?;
     checkpoint(Step::IntentRemoved)
+}
+
+fn open_for_removal(path: &Path) -> io::Result<Option<File>> {
+    #[cfg(windows)]
+    let opened = crate::disk::open_for_removal(path);
+    #[cfg(not(windows))]
+    let opened = File::open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Recording file was replaced or is unverified: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(Some(file))
+}
+
+fn open_owned_for_removal(path: &Path, expected: OwnedFile) -> io::Result<Option<File>> {
+    let file = open_for_removal(path)?;
+    if file
+        .as_ref()
+        .is_some_and(|file| OwnedFile::of(file).ok() != Some(expected))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Recording file was replaced or is unverified: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+fn remove_owned_handle(_path: &Path, file: File) -> io::Result<()> {
+    #[cfg(windows)]
+    return crate::disk::remove_by_handle(&file);
+    #[cfg(not(windows))]
+    return remove(_path);
+}
+
+pub(crate) fn remove_owned(path: &Path, expected: OwnedFile) -> io::Result<()> {
+    if let Some(file) = open_owned_for_removal(path, expected)? {
+        remove_owned_handle(path, file)?;
+    }
+    Ok(())
 }
 
 fn is_cuts_artifact(name: &str) -> bool {
@@ -360,7 +551,7 @@ mod tests {
             return;
         };
         let point = std::env::var(CHILD_POINT).unwrap();
-        let empty = point == "empty-intent";
+        let empty = matches!(point.as_str(), "empty-intent" | "empty-restored");
         let started = start_recording(
             &root,
             &RecordingStart {
@@ -386,19 +577,24 @@ mod tests {
         }
         fs::create_dir(started.directory.join("cuts.txt.123.1.tmp")).unwrap();
         if empty {
-            File::create(started.part_path()).unwrap();
+            let file = File::create(started.part_path()).unwrap();
+            started.register(PART_FILE, OwnedFile::of(&file).unwrap());
         } else {
-            fs::write(started.part_path(), b"unpublished media").unwrap();
-            fs::write(started.directory.join(crate::CLIP_FILE), b"published media").unwrap();
-            fs::write(
-                started.directory.join(crate::verified_rewrite::RECEIPT),
-                b"receipt",
-            )
-            .unwrap();
+            for (name, data) in [
+                (PART_FILE, &b"unpublished media"[..]),
+                (crate::CLIP_FILE, &b"published media"[..]),
+                (crate::verified_rewrite::RECEIPT, &b"receipt"[..]),
+            ] {
+                let owned = write_owned(&started.directory.join(name), data)
+                    .unwrap()
+                    .unwrap();
+                started.register(name, owned);
+            }
         }
         discard_with(&root, &started, empty, |step| {
             let stop_at = match point.as_str() {
-                "deleted" => Step::Deleted,
+                "deleted" | "foreign-after-deleted" => Step::Deleted,
+                "file-removed" => Step::FileRemoved,
                 "marker-removed" => Step::MarkerRemoved,
                 _ => Step::Intent,
             };
@@ -424,7 +620,15 @@ mod tests {
 
     #[test]
     fn interrupted_recording_discard_replays_the_intent_and_preserves_other_files() {
-        for point in ["intent", "deleted", "marker-removed", "empty-intent"] {
+        for point in [
+            "intent",
+            "deleted",
+            "file-removed",
+            "foreign-after-deleted",
+            "marker-removed",
+            "empty-intent",
+            "empty-restored",
+        ] {
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -460,8 +664,15 @@ mod tests {
                 intent.is_file(),
                 "the discard intent must survive the crash"
             );
-            let capture = root.join(fs::read_to_string(&intent).unwrap());
+            let capture = root.join(read_intent(&intent, id).unwrap().unwrap().relative);
             let marker = root.join("tmp").join(format!("{id}.{MARKER_EXTENSION}"));
+            let foreign = capture.join(crate::CLIP_FILE);
+            if point == "foreign-after-deleted" {
+                fs::rename(&foreign, capture.join("renamed-original")).unwrap();
+                fs::write(&foreign, b"foreign clip after tombstone").unwrap();
+                fs::rename(capture.join("cuts.txt"), capture.join("renamed-cuts")).unwrap();
+                fs::write(capture.join("cuts.txt"), b"foreign cuts after tombstone").unwrap();
+            }
             if point == "marker-removed" {
                 assert!(
                     !marker.exists(),
@@ -486,7 +697,19 @@ mod tests {
                     expected
                 );
             };
-            assert_deleted(usize::from(matches!(point, "deleted" | "marker-removed")));
+            assert_deleted(usize::from(matches!(
+                point,
+                "deleted" | "file-removed" | "foreign-after-deleted" | "marker-removed"
+            )));
+            if point == "empty-restored" {
+                let part = capture.join(PART_FILE);
+                fs::write(&part, b"restored media").unwrap();
+                assert!(resume_recording_discard(&root, id, None).is_err());
+                assert_eq!(fs::read(part).unwrap(), b"restored media");
+                assert_deleted(0);
+                fs::remove_dir_all(root).unwrap();
+                continue;
+            }
             if point != "deleted" {
                 let report = crate::recover_recordings(
                     &root,
@@ -513,10 +736,20 @@ mod tests {
                 "meta.txt",
                 crate::verified_rewrite::RECEIPT,
             ] {
-                assert!(!capture.join(name).exists(), "{point}: {name}");
+                let path = capture.join(name);
+                if point == "foreign-after-deleted" && path == foreign {
+                    assert_eq!(fs::read(path).unwrap(), b"foreign clip after tombstone");
+                } else {
+                    assert!(!path.exists(), "{point}: {name}");
+                }
             }
             for name in CUTS_ARTIFACTS {
-                assert!(!capture.join(name).exists(), "{point}: {name}");
+                let path = capture.join(name);
+                if point == "foreign-after-deleted" && *name == "cuts.txt" {
+                    assert_eq!(fs::read(path).unwrap(), b"foreign cuts after tombstone");
+                } else {
+                    assert!(!path.exists(), "{point}: {name}");
+                }
             }
             for name in OTHER_FILES {
                 assert_eq!(
