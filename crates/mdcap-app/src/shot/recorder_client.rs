@@ -1595,6 +1595,79 @@ mod tests {
     }
 
     #[test]
+    fn lost_accept_reply_reconnects_and_stops_the_same_take() {
+        use std::io::{BufRead, BufReader, Read};
+        struct Reader(PipeConn);
+        impl Read for Reader {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                self.0.read(bytes)
+            }
+        }
+        let instance = format!("accept-reconcile-{}", std::process::id());
+        let (_, name) = recorder_names(Some(&instance)).unwrap();
+        let mut server = mdcap_capture::PipeServer::bind(&name).unwrap();
+        let stop = server.stop_handle();
+        let shared = Shared::default();
+        let host_shared = shared.clone();
+        let serving = thread::spawn(move || {
+            let mut host = Host::new(SessionToken(42), FakeReserve(host_shared), Instant::now());
+            for client in 1..=2 {
+                let Ok(conn) = server.accept() else {
+                    break;
+                };
+                host.connected(client);
+                let mut reader = BufReader::new(Reader(conn.clone()));
+                loop {
+                    let mut frame = String::new();
+                    if reader.read_line(&mut frame).unwrap() == 0 {
+                        break;
+                    }
+                    let request = decode_request(&frame).unwrap();
+                    let outputs = host.frame(client, frame.as_bytes(), Instant::now(), || None);
+                    if matches!(request.command, Command::Accept { .. }) {
+                        conn.shutdown();
+                        break;
+                    }
+                    for output in outputs {
+                        if let Out::To { line, .. } = output {
+                            conn.write_all_timeout(line.as_bytes(), 500).unwrap();
+                        }
+                    }
+                    if matches!(request.command, Command::SetDesired { .. }) {
+                        break;
+                    }
+                }
+                host.disconnected(client, Instant::now());
+            }
+        });
+        let pipe = connect_recorder(&name, 1000).unwrap();
+        let mut protocol = Protocol::new(PipeTransport::named(pipe, name));
+        let snapshot = protocol.command(Command::Snapshot).unwrap();
+        protocol.session = Some(snapshot.session);
+        let selection = Selection {
+            attempt: AttemptId(123),
+            generation: 1,
+        };
+        protocol
+            .command(Command::Arm {
+                attempt: selection.attempt,
+                monitor: 8,
+            })
+            .unwrap();
+        let result = protocol.finish_accept(
+            selection,
+            Options::default(),
+            Instant::now() + Duration::from_secs(2),
+        );
+        if !matches!(&result, Err(reason) if reason.contains("take was stopped")) {
+            let _ = stop.stop();
+        }
+        serving.join().unwrap();
+        assert!(matches!(result, Err(reason) if reason.contains("take was stopped")));
+        assert_eq!(shared.reservations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn stopped_reservation_is_not_announced_as_started() {
         let mut protocol = Protocol::new(FakeTransport::new(Shared::default()));
         let selection = Selection {
