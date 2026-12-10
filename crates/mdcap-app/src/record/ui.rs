@@ -94,6 +94,7 @@ struct State {
     shown: bool,
     closing: Arc<AtomicBool>,
     failed: bool,
+    sound_enabled: bool,
 }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 
@@ -106,6 +107,7 @@ impl Controls {
     pub(super) fn start(
         target: Target,
         status: Status,
+        sound_enabled: bool,
         callback: impl Fn(Action) + Send + 'static,
     ) -> io::Result<Self> {
         if !current_build().is_some_and(exclusion_supported) {
@@ -121,8 +123,16 @@ impl Controls {
         let thread = thread::Builder::new()
             .name("record-controls".into())
             .spawn(move || {
-                let result =
-                    unsafe { run(target, shared, Box::new(callback), thread_closing, &tx) };
+                let result = unsafe {
+                    run(
+                        target,
+                        shared,
+                        Box::new(callback),
+                        thread_closing,
+                        sound_enabled,
+                        &tx,
+                    )
+                };
                 if let Err(error) = result {
                     let _ = tx.try_send(Err(error.to_string()));
                 }
@@ -199,16 +209,24 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} GB", bytes as f64 / 1073741824.0)
     }
 }
-fn status_text(status: &Status) -> String {
+fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
+    let sound = if !sound_enabled {
+        "off".into()
+    } else {
+        status
+            .sound_level
+            .map_or_else(|| "--".into(), |level| format!("{level}%"))
+    };
+    if compact {
+        return format!("{} Sound {sound}", format_time(status.elapsed_100ns));
+    }
     format!(
         "{}  {}  Drops {}  Safe up to {}  Sound {}",
         format_time(status.elapsed_100ns),
         format_size(status.durable.bytes),
         status.dropped_frames,
         format_time(status.durable.end_100ns),
-        status
-            .sound_level
-            .map_or_else(|| "--".into(), |level| format!("{level}%"))
+        sound
     )
 }
 fn action_at(
@@ -368,6 +386,7 @@ unsafe fn run(
     status: Arc<Mutex<Status>>,
     callback: Callback,
     closing: Arc<AtomicBool>,
+    sound_enabled: bool,
     tx: &mpsc::SyncSender<Result<isize, String>>,
 ) -> windows::core::Result<()> {
     unsafe {
@@ -429,6 +448,7 @@ unsafe fn run(
             shown: false,
             closing,
             failed: false,
+            sound_enabled,
         }));
         let hook = if let Target::Window { process, .. } = target {
             let hook = SetWinEventHook(
@@ -827,7 +847,7 @@ unsafe fn paint(hwnd: HWND) {
                 let text = if confirm.is_some() {
                     "Discard recording?".to_string()
                 } else {
-                    status_text(&status)
+                    status_text(&status, s.sound_enabled, s.bar_rect.w * 96 / s.scale.max(1) < 360)
                 };
                 let index = |action| match action {
                     Some(Action::Stop | Action::Answer(true, _)) => Some(0),
@@ -971,9 +991,11 @@ mod tests {
             mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1))
                 .status()
                 .clone();
-        assert!(status_text(&status).contains("Sound --"));
+        assert!(status_text(&status, false, false).contains("Sound off"));
+        assert!(status_text(&status, true, false).contains("Sound --"));
         status.sound_level = Some(74);
-        assert!(status_text(&status).contains("Sound 74%"));
+        assert!(status_text(&status, true, false).contains("Sound 74%"));
+        assert_eq!(status_text(&status, true, true), "0:00 Sound 74%");
     }
     #[test]
     fn excludes_only_on_supported_windows_builds() {

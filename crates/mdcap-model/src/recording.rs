@@ -438,6 +438,11 @@ impl Recorder {
         &self.status
     }
 
+    /// The accepted recording options, if a take has been accepted.
+    pub fn options(&self) -> Option<Options> {
+        self.options
+    }
+
     /// The current target, including retargets accepted by the state machine.
     pub fn target(&self) -> Option<Target> {
         self.target

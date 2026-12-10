@@ -862,13 +862,18 @@ fn serve_with<W: Effects>(
                 let sender = inputs.clone();
                 let actions = ui_actions.clone();
                 let initial_status = status.clone();
+                let sound_enabled = host
+                    .recorder
+                    .options()
+                    .is_some_and(|options| options.sound != mdcap_model::recording::Sound::Off);
                 let (ready_tx, ready_rx) = mpsc::sync_channel(1);
                 std::thread::spawn(move || {
-                    let result = ui::Controls::start(target, initial_status, move |action| {
-                        if actions.send(action).is_ok() {
-                            let _ = sender.try_send(Input::Ui);
-                        }
-                    });
+                    let result =
+                        ui::Controls::start(target, initial_status, sound_enabled, move |action| {
+                            if actions.send(action).is_ok() {
+                                let _ = sender.try_send(Input::Ui);
+                            }
+                        });
                     let _ = ready_tx.send(result);
                 });
                 controls_starting = Some((ready_rx, Instant::now() + Duration::from_secs(5)));
