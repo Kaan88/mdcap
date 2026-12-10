@@ -324,6 +324,76 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
 }
 
 #[test]
+fn replayed_recovery_spawns_a_detached_completion_that_exports() {
+    let root = Library::new();
+    let take = take(&root.path, FIXTURE);
+    let id = take.id;
+    take.release();
+    // Simulate a startup that recovered the clip and exited before handing it off.
+    mdcap_library::recover_startup_recordings(&root.path, &mdcap_library::SystemFreeSpace, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        mdcap_library::pending_recovery_offers(&root.path).unwrap()[0].0,
+        id
+    );
+    assert!(!root.path.join("exports").exists());
+
+    // The real helper calls completion::spawn and immediately drops the process handle.
+    assert_recovered(&root.startup(), id);
+    assert_detached_export(&root, id);
+}
+
+#[test]
+fn startup_retries_a_finished_recording_with_only_a_journal_obligation() {
+    let root = Library::new();
+    let take = take(&root.path, FIXTURE);
+    let id = take.id;
+    let close = mdcap_library::CloseReport {
+        status: mdcap_library::RecFileStatus::default(),
+        finished: true,
+    };
+    let finished =
+        mdcap_library::finish_recording(&root.path, take, &close, &mdcap_library::SystemFreeSpace)
+            .unwrap()
+            .unwrap();
+    // Reproduce the state after both writing the legacy marker and starting completion failed.
+    fs::remove_file(finished.path.with_file_name(mdcap_library::PENDING)).unwrap();
+    assert!(
+        mdcap_library::pending_recovery_offers(&root.path)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(root.startup().is_empty());
+    assert_detached_export(&root, id);
+}
+
+fn assert_detached_export(root: &Library, id: CaptureId) {
+    let deadline = Instant::now() + TIMEOUT;
+    let destination = root.path.join("exports");
+    loop {
+        let log = fs::read_to_string(root.path.join("journal.txt")).unwrap();
+        if let Some(copy) =
+            log.lines()
+                .find_map(|line| match mdcap_model::journal::decode_line(line) {
+                    Ok(mdcap_model::journal::Record::Exported {
+                        id: found, path, ..
+                    }) if found == id => Some(PathBuf::from(path)),
+                    _ => None,
+                })
+        {
+            assert_eq!(copy.parent(), Some(destination.as_path()));
+            let clip = mdcap_library::recording_clip(&root.path, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(fs::read(copy).unwrap(), fs::read(clip).unwrap());
+            break;
+        }
+        assert!(Instant::now() < deadline, "completion never exported {id}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn startup_replays_offers_and_warnings_until_they_are_acknowledged() {
     let root = Library::new();
     let first = take(&root.path, FIXTURE);
@@ -362,7 +432,9 @@ fn startup_labels_use_journal_time_when_the_clock_moves_back() {
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         time.year, time.month, time.day, time.hour, time.minute, time.second
     );
-    assert!(matches!(&events[0], Event::Recovered(found, label) if *found == id && *label == expected));
+    assert!(
+        matches!(&events[0], Event::Recovered(found, label) if *found == id && *label == expected)
+    );
 }
 
 #[test]

@@ -9,7 +9,8 @@ use std::{
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use mdcap_library::{CLIP_FILE, PENDING, RecordingStart, mark_export_pending, start_recording};
@@ -111,7 +112,9 @@ impl Library {
             .unwrap()
             .lines()
             .filter_map(|line| match journal::decode_line(line) {
-                Ok(Record::Exported { id: found, path, .. }) if found == id => Some(path),
+                Ok(Record::Exported {
+                    id: found, path, ..
+                }) if found == id => Some(path),
                 _ => None,
             })
             .collect()
@@ -152,6 +155,64 @@ fn the_completion_process_copies_a_recording_once_and_journals_it_once() {
     assert_eq!(library.exports(), exports);
     assert_eq!(library.exported(id).len(), 1);
     assert!(!directory.join(PENDING).exists());
+}
+
+#[test]
+fn explicit_completion_honors_the_thumbnail_attempt_limit() {
+    let library = Library::new("thumbnail-limit");
+    let (id, directory) = library.finished(true);
+    let count = directory.join(mdcap_library::THUMBNAIL_FAILURES);
+    let limit = mdcap_library::THUMBNAIL_ATTEMPTS.to_string();
+    fs::write(&count, &limit).unwrap();
+
+    library.complete(&["--id", &id.to_text()]);
+    assert_eq!(fs::read_to_string(count).unwrap(), limit);
+    assert!(!library.log().contains("thumbnail"));
+    assert_eq!(library.exported(id).len(), 1);
+}
+
+#[test]
+fn an_empty_retry_creates_no_library_or_export_lock() {
+    let library = Library::new("empty-retry");
+    library.complete(&["--retry"]);
+    assert!(!library.root.exists());
+}
+
+#[test]
+fn a_denied_destination_keeps_the_original_and_the_export_obligation() {
+    let library = Library::new("denied-folder");
+    let (id, directory) = library.finished(true);
+    fs::write(library.root.join("exports"), b"not a directory").unwrap();
+    library.complete(&["--id", &id.to_text()]);
+    assert_eq!(fs::read(directory.join(CLIP_FILE)).unwrap(), CLIP);
+    assert!(directory.join(PENDING).exists());
+    assert!(library.exported(id).is_empty());
+    assert!(library.log().contains("folder copy"));
+}
+
+#[test]
+fn a_busy_copy_lock_releases_an_already_scheduled_retry() {
+    let library = Library::new("locked-retry");
+    let (id, _) = library.finished(true);
+    let lock = mdcap_library::ExportLock::acquire(&library.root).unwrap();
+    let mut retry = Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
+        .arg("complete")
+        .arg("--library")
+        .arg(&library.root)
+        .args(["--instance", &library.instance, "--retry"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !library.log().contains("thumbnail") {
+        assert!(Instant::now() < deadline && retry.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(150));
+    let waiting = retry.try_wait().unwrap().is_none();
+    drop(lock);
+    assert!(retry.wait().unwrap().success());
+    assert!(waiting);
+    assert_eq!(library.exported(id).len(), 1);
 }
 
 #[test]

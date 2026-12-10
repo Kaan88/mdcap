@@ -2214,14 +2214,6 @@ fn publish(temp: &Path, path: &Path, replace: bool) -> io::Result<()> {
         },
         core::PCWSTR,
     };
-    // Absolute `\\?\` forms reach past `MAX_PATH`. Where one cannot be made (a folder that
-    // denies the walk) the paths are used as given, which is what the rename always did.
-    let temp = temp.canonicalize().unwrap_or_else(|_| temp.to_path_buf());
-    let path = path
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .zip(path.file_name())
-        .map_or_else(|| path.to_path_buf(), |(parent, name)| parent.join(name));
     let temp: Vec<_> = temp.as_os_str().encode_wide().chain([0]).collect();
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     if temp[..temp.len() - 1].contains(&0) || path[..path.len() - 1].contains(&0) {
@@ -2286,9 +2278,9 @@ pub use recovery::{
 mod completion;
 pub use completion::{
     ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,
-    THUMBNAIL_ATTEMPTS, THUMBNAIL_FAILURES, completion_log, ensure_export_pending,
-    export_recording, mark_export_pending, note_thumbnail_failure, pending_completions,
-    recording_in_progress, sweep_export_stages,
+    THUMBNAIL_ATTEMPTS, THUMBNAIL_FAILURES, claim_thumbnail, completion_log, export_recording,
+    has_export_receipts, mark_export_pending, note_thumbnail_failure, pending_completions,
+    recording_in_progress, sweep_export_stages, thumbnail_needed,
 };
 mod recording;
 mod verified_rewrite;

@@ -92,13 +92,28 @@ fn pending_write_failure_does_not_prevent_finished_journal() {
     let bad_parent = root.0.join("not-a-directory");
     fs::write(&bad_parent, b"file").unwrap();
     let finish = Finish {
-        path: bad_parent.join(CLIP_FILE), published: Published::Fragmented,
-        duration_ms: 10, duration_100ns: 100_000, bytes: 5, fallback: None,
+        path: bad_parent.join(CLIP_FILE),
+        published: Published::Fragmented,
+        duration_ms: 10,
+        duration_100ns: 100_000,
+        bytes: 5,
+        fallback: None,
     };
-    let _lock = lock_journal(&root.0).unwrap();
-    append_finished(&root.0, take.id, &finish, Vec::new()).unwrap();
+    fs::write(take.directory.join(CLIP_FILE), b"video").unwrap();
+    let id = take.id;
+    {
+        let _lock = lock_journal(&root.0).unwrap();
+        append_finished(&root.0, id, &finish, Vec::new()).unwrap();
+    }
+    take.release();
     let text = fs::read_to_string(root.0.join("journal.txt")).unwrap();
-    assert!(text.lines().any(|line| matches!(journal::decode_line(line), Ok(Record::Finished { id, .. }) if id == take.id)));
+    assert!(text.lines().any(|line| matches!(journal::decode_line(line), Ok(Record::Finished { id: found, .. }) if found == id)));
+    assert!(
+        crate::pending_completions(&root.0)
+            .unwrap()
+            .iter()
+            .any(|pending| pending.id == id && pending.export)
+    );
 }
 
 fn done() -> CloseReport {

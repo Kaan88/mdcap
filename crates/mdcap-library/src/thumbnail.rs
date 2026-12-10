@@ -1,12 +1,11 @@
 //! Obtain a real video frame from the Windows thumbnail provider on a worker thread.
+use mdcap_model::{ids::CaptureId, journal::CaptureKind};
 use std::{
-    fs,
-    io::{self, Write},
+    io,
     os::windows::ffi::OsStrExt,
     path::Path,
     time::{Duration, Instant},
 };
-use mdcap_model::{ids::CaptureId, journal::CaptureKind};
 use windows::{
     Win32::{
         Foundation::SIZE,
@@ -17,7 +16,7 @@ use windows::{
     core::PCWSTR,
 };
 
-use crate::completion::{THUMBNAIL, THUMBNAIL_TEMP};
+use crate::completion::THUMBNAIL;
 
 /// How long the frame may wait for the journal lock, which other writers hold briefly.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -52,7 +51,10 @@ pub(crate) fn shell_path(path: &Path) -> io::Result<Vec<u16>> {
     let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
     let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
     let mut plain = if absolute.starts_with(&unc) {
-        r"\\".encode_utf16().chain(absolute[unc.len()..].iter().copied()).collect()
+        r"\\"
+            .encode_utf16()
+            .chain(absolute[unc.len()..].iter().copied())
+            .collect()
     } else if absolute.starts_with(&verbatim) {
         absolute[verbatim.len()..].to_vec()
     } else {
@@ -73,8 +75,7 @@ fn frame(clip: &[u16]) -> io::Result<Vec<u8>> {
     // initialized; the bitmap they return is owned here and deleted below.
     let (factory, bitmap) = unsafe {
         let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(PCWSTR(clip.as_ptr()), None)
-                .map_err(io::Error::other)?;
+            SHCreateItemFromParsingName(PCWSTR(clip.as_ptr()), None).map_err(io::Error::other)?;
         let bitmap = factory
             .GetImage(SIZE { cx: 320, cy: 180 }, SIIGBF_THUMBNAILONLY)
             .map_err(io::Error::other)?;
@@ -156,15 +157,10 @@ fn publish(root: &Path, directory: &Path, id: CaptureId, png: &[u8]) -> io::Resu
     if gone {
         return Err(io::Error::other("Recording is no longer available"));
     }
-    let temp = directory.join(THUMBNAIL_TEMP);
-    let written = (|| {
-        let mut output = fs::File::create(&temp)?;
-        output.write_all(png)?;
-        output.sync_all()?;
-        drop(output);
-        crate::publish(&temp, &directory.join(THUMBNAIL), true)
-    })();
-    let _ = fs::remove_file(&temp);
-    written?;
+    match crate::write_through(directory, &directory.join(THUMBNAIL), png, false, false) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    }
     crate::sync_dir(directory)
 }

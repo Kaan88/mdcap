@@ -27,6 +27,7 @@ impl Effects for FakeWorker {
                     Some((1234, 5678)),
                     Rect::new(0, 0, 1, 1),
                     options,
+                    mdcap_capture::Source::default(),
                 ) {
                     Ok(lease) => {
                         let id = lease.id;
@@ -815,8 +816,14 @@ fn failed_recorder_waits_for_quiesce_after_client_leaves() {
     host.worker_update(update(Some(WorkerEvent::Flushed(progress)), false));
     assert_eq!(host.recorder().status().durable, progress);
     assert!(!host.should_exit(now));
-    host.worker_update(update(None, true));
+    host.worker_update(update(
+        Some(WorkerEvent::PrefixKept {
+            end_100ns: progress.end_100ns,
+        }),
+        true,
+    ));
     assert!(host.should_exit(now));
+    assert_eq!(host.completion, Some((CaptureId::new(1, 0), false)));
 }
 
 #[test]
@@ -1221,7 +1228,7 @@ fn a_broken_pipe_during_discard_confirmation_keeps_the_recording() {
         let root = root.clone();
         thread::spawn(move || {
             serve_with(&root, Some(&instance), None, |root, updates| {
-                video::Worker::spawn_fixture(root, updates, None, None)
+                video::Worker::spawn_fixture(root, updates, None)
             })
         })
     };
@@ -1326,23 +1333,13 @@ impl MediaTake {
     }
 
     fn start_in(root: PathBuf, display: Option<u64>, fault: Option<video::InjectedFault>) -> Self {
-        Self::start_with(root, display, fault, None)
-    }
-
-    /// The same, with a hand-off that stands in for the completion process.
-    fn start_with(
-        root: PathBuf,
-        display: Option<u64>,
-        fault: Option<video::InjectedFault>,
-        launcher: Option<Launcher>,
-    ) -> Self {
         use mdcap_model::recording::FrameRate;
 
         let (tx, updates) = mpsc::sync_channel(MAX_INPUTS);
         let worker = if display.is_some() {
-            video::Worker::spawn_fault(&root, tx, fault.unwrap(), launcher)
+            video::Worker::spawn_fault(&root, tx, fault.unwrap())
         } else {
-            video::Worker::spawn_fixture(&root, tx, fault, launcher)
+            video::Worker::spawn_fixture(&root, tx, fault)
         }
         .unwrap();
         let mut take = Self {
@@ -1469,29 +1466,64 @@ fn stop_waits_for_slow_sink_and_publishes_every_sample() {
 }
 
 #[test]
-fn a_published_recording_is_reported_before_its_completion_starts() {
+fn reservation_journals_the_source_program_and_title() {
     let root = scratch();
-    let (handed, start) = mpsc::channel();
-    let (release, running) = mpsc::channel();
-    let launcher: Launcher = Box::new(move |_: &Path, id: CaptureId| {
-        handed.send(id).unwrap();
-        // Completion keeps running until the test lets it finish.
-        let _ = running.recv();
-    });
-    let mut take = MediaTake::start_with(root, None, None, Some(launcher));
+    let take = video::reserve(
+        &root,
+        None,
+        Rect::new(0, 0, 10, 10),
+        Options::default(),
+        mdcap_capture::Source {
+            app: "Editor".into(),
+            title: "Notes".into(),
+        },
+    )
+    .unwrap();
+    let capture = mdcap_library::capture_by_id(&root, take.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(capture.app, "Editor");
+    assert_eq!(capture.title, "Notes");
+    take.release();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_accepted_publication_queues_completion_without_pending_worker_work() {
+    let mut take = MediaTake::start(None, None);
     take.drive(|s, settled| settled && s.phase == Phase::Running);
     take.stop();
 
-    // `Published` reaches the host and makes the recording Finished while completion
-    // is still running.
     let done = take.drive(|s, _| s.phase == Phase::Finished);
     let id = done.capture_id.unwrap();
-    assert_eq!(start.recv_timeout(Duration::from_secs(1)).unwrap(), id);
-    assert_eq!(take.host.pending, 1, "only the hand-off is still in progress");
+    assert_eq!(take.host.completion, Some((id, true)));
+    assert_eq!(take.host.pending, 0);
+    take.complete();
+}
 
-    // Once it returns the effect settles, and the recorder can exit normally.
-    release.send(()).unwrap();
-    assert_eq!(take.settled().phase, Phase::Finished);
+#[test]
+fn a_confirmed_discard_rejects_publication_and_never_queues_completion() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.phase == Phase::Running);
+    let journal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(take.root.join("journal.lock"))
+        .unwrap();
+    journal.lock().unwrap();
+    take.stop();
+    take.drive(|s, _| s.phase == Phase::Finalizing);
+    take.discard();
+    assert_eq!(take.host.recorder().status().phase, Phase::Discarding);
+    drop(journal);
+    assert_eq!(take.settled().phase, Phase::Discarded);
+    assert!(take.host.completion.is_none());
+    assert!(!take.root.join("exports").exists());
+    assert!(
+        mdcap_library::pending_completions(&take.root)
+            .unwrap()
+            .is_empty()
+    );
     take.complete();
 }
 
@@ -1673,6 +1705,10 @@ fn stop_fault_quiesces_and_publishes(display: Option<u64>) {
     let movie = take.movie();
     let track = movie.video().unwrap();
     assert_eq!(done.kept_100ns, Some(track.end_100ns() as u64));
+    assert_eq!(
+        take.host.completion,
+        Some((done.capture_id.unwrap(), false))
+    );
     assert!(done.durable.fragments > failed.durable.fragments);
     if display.is_none() {
         assert_eq!(done.durable.fragments, failed.durable.fragments + 2);

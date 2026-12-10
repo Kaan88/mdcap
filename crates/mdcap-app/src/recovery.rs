@@ -106,7 +106,19 @@ fn recover(
     let report = recover_startup_recordings(root, &SystemFreeSpace, BUDGET)?;
     let mut offered = Vec::new();
     let mut labels = BTreeSet::new();
-    for (id, captured_at) in pending_recovery_offers(root)? {
+    let pending = pending_recovery_offers(root)?;
+    // A finished take whose completion launcher failed has no recovery offer. Its export
+    // obligation (and any cleanup receipt) is still eligible for a quiet retry.
+    if complete
+        && pending.is_empty()
+        && let Err(error) = crate::completion::spawn_retry(root, instance)
+    {
+        emit(
+            out,
+            Event::Diagnostic(format!("cannot start completion retry: {error}")),
+        )?;
+    }
+    for (id, captured_at) in pending {
         // An earlier startup may have recovered this clip and exited before starting
         // completion. Replaying the offer also retries completion, without opening an editor.
         if complete && let Err(error) = crate::completion::spawn(root, id, instance, false) {
@@ -295,7 +307,9 @@ fn update_seen_issues(root: &Path, acknowledged: &[CaptureId]) -> io::Result<BTr
                 Err(error) => return Err(error),
             }
         };
-        let written = file.write_all(new.as_bytes()).and_then(|()| file.sync_all());
+        let written = file
+            .write_all(new.as_bytes())
+            .and_then(|()| file.sync_all());
         drop(file);
         if let Err(error) = written.and_then(|()| mdcap_library::replace_file(&temp, &path)) {
             let _ = fs::remove_file(&temp);

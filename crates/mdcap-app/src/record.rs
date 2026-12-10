@@ -36,9 +36,7 @@ use std::{
 
 use mdcap_model::{
     ids::CaptureId,
-    recording::{
-        Client, Command, ControlError, Effect, Recorder, Selection, Status, WorkerEvent,
-    },
+    recording::{Client, Command, ControlError, Effect, Recorder, Selection, Status, WorkerEvent},
 };
 use mdcap_proto::{
     exit,
@@ -127,6 +125,7 @@ pub(crate) struct Host<W: Effects> {
     exit: bool,
     pushed: u64,
     local_sequence: u64,
+    completion: Option<(CaptureId, bool)>,
 }
 
 impl<W: Effects> Host<W> {
@@ -144,6 +143,7 @@ impl<W: Effects> Host<W> {
             exit: false,
             pushed,
             local_sequence: 0,
+            completion: None,
         }
     }
 
@@ -297,8 +297,7 @@ impl<W: Effects> Host<W> {
             match self.worker.dispatch(selection, next) {
                 Dispatch::Pending => self.pending += 1,
                 Dispatch::Done(event) => {
-                    effect = event
-                        .and_then(|event| self.recorder.worker(selection, event).ok().flatten());
+                    effect = event.and_then(|event| self.apply_worker_event(selection, event));
                 }
             }
         }
@@ -352,11 +351,26 @@ impl<W: Effects> Host<W> {
         }
         let effect = update
             .event
-            .and_then(|event| self.recorder.worker(update.selection, event).ok().flatten());
+            .and_then(|event| self.apply_worker_event(update.selection, event));
         self.run(effect);
         let mut out = Vec::new();
         self.push(&mut out);
         out
+    }
+
+    fn apply_worker_event(&mut self, selection: Selection, event: WorkerEvent) -> Option<Effect> {
+        let editor = match event {
+            WorkerEvent::Published => Some(true),
+            WorkerEvent::PrefixKept { .. } => Some(false),
+            _ => None,
+        };
+        let effect = self.recorder.worker(selection, event).ok()?;
+        if let Some(editor) = editor
+            && let Some(id) = self.recorder.status().capture_id
+        {
+            self.completion = Some((id, editor));
+        }
+        effect
     }
 
     /// Exit only once workers settle and no active clients remain; flush passive watchers.
@@ -645,12 +659,6 @@ impl Completion {
         }
     }
 
-    /// The worker's hand-off for each published recording.
-    fn launcher(&self) -> Launcher {
-        let instance = self.instance.clone();
-        Box::new(move |root, id| crate::completion::launch(root, id, instance.as_deref()))
-    }
-
     /// One pass over what earlier completions left undone, at every recorder start.
     fn retry(&self, root: &Path) {
         if let Err(error) = crate::completion::spawn_retry(root, self.instance.as_deref()) {
@@ -659,17 +667,10 @@ impl Completion {
     }
 }
 
-/// Hands one published recording to the completion process. It returns as soon as that
-/// process is started; the recorder never waits for the work itself.
-pub(crate) type Launcher = Box<dyn FnMut(&Path, CaptureId) + Send>;
-
 /// Run the recorder until it should exit.
 pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
     let completion = Completion::new(instance);
-    let launcher = completion.launcher();
-    serve_with(library, instance, Some(&completion), move |root, updates| {
-        video::Worker::spawn(root, updates, launcher)
-    })
+    serve_with(library, instance, Some(&completion), video::Worker::spawn)
 }
 
 fn serve_with<W: Effects>(
@@ -685,7 +686,7 @@ fn serve_with<W: Effects>(
             return exit::FAILED;
         }
     };
-    let _singleton = match mdcap_capture::claim_recorder(&mutex) {
+    let singleton = match mdcap_capture::claim_recorder(&mutex) {
         Ok(Some(singleton)) => singleton,
         Ok(None) => {
             eprintln!("record: a recorder is already running");
@@ -874,7 +875,9 @@ fn serve_with<W: Effects>(
             controls.take();
             controls_attempted = false;
         }
-        if host.should_exit(Instant::now()) {
+        if host.should_exit(Instant::now())
+            || (completion.is_some() && host.completion.is_some() && host.pending == 0)
+        {
             break;
         }
     }
@@ -900,6 +903,18 @@ fn serve_with<W: Effects>(
         }
     }
     drop(inputs);
+    let handoff = host.completion;
+    // Another recorder can start as soon as this pipe closes. The finished take remains
+    // leased until its media worker retires it, including during a winning discard.
+    drop(singleton);
+    drop(host);
+    if let Some(completion) = completion {
+        if let Some((id, editor)) = handoff {
+            crate::completion::launch(library, id, completion.instance.as_deref(), editor);
+        } else {
+            completion.retry(library);
+        }
+    }
     exit::OK
 }
 

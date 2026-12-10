@@ -29,6 +29,7 @@ pub(super) fn intent_path(root: &Path, id: CaptureId) -> PathBuf {
 /// once the recording lease is no longer held.
 pub fn request_recording_discard(root: &Path, started: &StartedRecording) -> io::Result<()> {
     check_marker_path(root, started)?;
+    let _publication = crate::completion::publication_lock(root, started.id)?;
     let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
     let ids = read_ids(root, None)?;
     if !ordinary_file(&started.marker)?
@@ -75,6 +76,7 @@ fn discard_with(
         verify_empty(started)?;
     }
 
+    let _publication = crate::completion::publication_lock(root, started.id)?;
     let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
     let ids = read_ids(root, None)?;
     if !ordinary_file(&started.marker)? {
@@ -178,6 +180,10 @@ pub(crate) fn resume_recording_discard_with(
     if !safe_capture_directory(root, &tmp)? {
         return Ok(DiscardReplay::Pending);
     }
+    if !ordinary_file(&intent)? {
+        return Ok(DiscardReplay::Pending);
+    }
+    let _publication = crate::completion::publication_lock(root, id)?;
     let _journal = match deadline {
         Some(deadline) => lock_journal_until(root, deadline)?,
         None => lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?,
@@ -264,8 +270,7 @@ fn complete(
     }
     checkpoint(Step::Deleted)?;
     if safe_capture_directory(root, directory)? {
-        // The folder copy's stage, if an export was under way, goes with the recording.
-        crate::completion::remove_export_stage(directory);
+        crate::completion::preserve_export_cleanup(root, directory, id)?;
         for name in [
             PART_FILE,
             crate::CLIP_FILE,
@@ -274,6 +279,7 @@ fn complete(
             crate::completion::THUMBNAIL,
             crate::completion::THUMBNAIL_TEMP,
             crate::completion::THUMBNAIL_FAILURES,
+            crate::completion::THUMBNAIL_LOCK,
             crate::completion::LEGACY_THUMBNAIL_MARKER,
             crate::verified_rewrite::RECEIPT,
         ] {

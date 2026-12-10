@@ -278,13 +278,14 @@ pub(crate) fn append_finished(
     root: &Path,
     id: CaptureId,
     finish: &Finish,
-    extra: Vec<String>,
+    mut extra: Vec<String>,
 ) -> io::Result<()> {
     let directory = finish
         .path
         .parent()
         .ok_or_else(|| io::Error::other("Finished clip has no directory"))?;
-    // The intent is secondary to `Finished`: losing it costs the folder copy, not the recording.
+    extra.push(crate::completion::EXPORT_OWED.into());
+    // Finished durably records the obligation even when the mutable sidecar cannot be written.
     if let Err(error) = crate::mark_export_pending(directory) {
         crate::completion_log(
             root,

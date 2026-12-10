@@ -5,14 +5,20 @@
 //! class and title, and sends it the request as a `WM_COPYDATA` message, waiting up to five
 //! seconds for the answer (so `--status` has written its file when the second start exits).
 
+use std::{os::windows::ffi::OsStrExt, path::Path};
+
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM};
+use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, WM_COPYDATA,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 use super::{Owned, wide};
 use crate::args::Request;
@@ -93,8 +99,75 @@ pub fn send(hwnd: HWND, request: &Request) -> bool {
     }
 }
 
-/// Give a newly launched editor the foreground right when Windows permits it.
-pub fn allow_foreground(pid: u32) {
+/// Give a child we just started the foreground right when Windows permits it.
+pub fn allow_foreground(pid: u32) -> bool {
     // SAFETY: This API takes only a process ID.
-    let _ = unsafe { AllowSetForegroundWindow(pid) };
+    unsafe { AllowSetForegroundWindow(pid) }.is_ok()
+}
+
+/// Resolve the configured executable before opening the resident window. Use the same path
+/// form as QueryFullProcessImageNameW, including for an app installed on a UNC share.
+pub(super) fn app_image_path(app: &Path) -> Option<Vec<u16>> {
+    let absolute = app
+        .canonicalize()
+        .or_else(|_| std::path::absolute(app))
+        .ok()?;
+    let path: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    Some(if let Some(tail) = path.strip_prefix(unc.as_slice()) {
+        r"\\".encode_utf16().chain(tail.iter().copied()).collect()
+    } else {
+        path.strip_prefix(verbatim.as_slice())
+            .unwrap_or(&path)
+            .to_vec()
+    })
+}
+
+/// A foreground request is accepted only for a process running our configured executable.
+pub(super) fn allow_app_foreground(pid: u32, expected: &[u16]) -> bool {
+    let Some(_process) = app_process(pid, expected) else {
+        return false;
+    };
+    allow_foreground(pid)
+}
+
+fn app_process(pid: u32, expected: &[u16]) -> Option<Owned> {
+    // SAFETY: A successful open returns a handle owned by this caller. The query's output
+    // buffer is writable, and holding the handle keeps the PID from being reused.
+    let process =
+        Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+    let mut path = vec![0; 32_768];
+    let mut length = path.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            process.raw(),
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+        .ok()?;
+        (CompareStringOrdinal(expected, &path[..length as usize], true) == CSTR_EQUAL)
+            .then_some(process)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_requests_match_the_full_process_image() {
+        let exe = std::env::current_exe().unwrap();
+        let expected = app_image_path(&exe).unwrap();
+        let same_name_elsewhere = exe
+            .parent()
+            .unwrap()
+            .join("other")
+            .join(exe.file_name().unwrap());
+        let other = app_image_path(&same_name_elsewhere).unwrap();
+        assert!(app_process(std::process::id(), &expected).is_some());
+        assert!(app_process(std::process::id(), &other).is_none());
+        assert!(app_process(0, &expected).is_none());
+    }
 }

@@ -4,29 +4,24 @@
 //! intent to copy it to the user's folder exactly once. A completion process carries the intent
 //! out in steps, each of which a crash can interrupt, and a later attempt reconciles:
 //!
-//! 1. Under the journal lock: the recording is finished, not discarded and not yet exported,
-//!    and `export.pending` is read. Its first form only says `pending`; it is replaced by an
-//!    intent that names the stage before that stage exists.
-//! 2. With no lock held: the space check, the copy to the hidden stage and its sync.
-//! 3. Under the journal lock: check again, record the final name in the intent, rename the
-//!    stage to it (never over a file that exists) and journal `Exported`.
+//! 1. Check the finished recording under the journal lock.
+//! 2. Allocate a new hidden stage, record its identity in a library receipt and copy and
+//!    sync it outside the journal lock. The mutable receipt survives capture discard.
+//! 3. While holding the recording's publication lock, recheck standing, persist the chosen
+//!    name, rename and sync the destination, then journal `Exported`.
 //!
 //! After an interruption a stage that is not whole is deleted and made again. A stage that is
-//! whole is renamed. When the stage is gone and the final file has the clip's length, the
-//! rename happened and only `Exported` is missing; when both are gone the clip is copied
-//! again. File IDs are compared only on volumes that keep them across a rename.
+//! whole is renamed. If the stage is gone, a matching final copy in the original destination
+//! can be journaled. If the destination or the copy cannot be verified, retain the receipt.
 //!
 //! The journal lock is never held across the copy, its sync or the space check, so a
 //! screenshot never waits on an export. One library-wide lock (`tmp/export.lock`, an
 //! [`ExportLock`]) runs exports one at a time, so two copies never count on the same free
-//! space; the copy also checks the space again as it goes and gives up to `Pending` when a
-//! recording or anything else takes it. A copy is attempted only while `export.pending`
-//! exists, so a recording finished before this step existed is never copied.
+//! space. A copy on the recording volume yields when another recording starts. A copy is
+//! attempted only with a durable obligation in `Finished` or a legacy `export.pending`.
 //!
-//! Where a volume gives no file ID that survives a rename (FAT, exFAT), a final file is taken
-//! for this export's copy by its name and its length alone. A file of exactly the clip's
-//! length put at that name by someone else between the rename and an interruption would be
-//! taken for the copy; the window is the few milliseconds before `Exported` is journaled.
+//! Where a volume gives no file ID that survives a rename (FAT, exFAT), confirm the final
+//! name with a bounded-memory comparison of the file and the library clip.
 //!
 //! Completion failures are appended to `<library>/completion.log`: completion runs where
 //! nothing reads a standard error.
@@ -41,8 +36,9 @@ use mdcap_model::{
     names,
 };
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::{self, File},
+    hash::{BuildHasher, RandomState},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -50,6 +46,7 @@ use std::{
 
 /// The intent file beside a clip whose folder copy is still owed.
 pub const PENDING: &str = "export.pending";
+pub(crate) const EXPORT_OWED: &str = "export=pending";
 /// The frame the shell gives for a finished clip.
 pub const THUMBNAIL: &str = "thumb.png";
 /// The thumbnail's temporary while it is written.
@@ -57,6 +54,7 @@ pub const THUMBNAIL_TEMP: &str = "thumb.pending.png";
 /// How many times getting a clip's thumbnail has failed; after [`THUMBNAIL_ATTEMPTS`] no pass
 /// asks again.
 pub const THUMBNAIL_FAILURES: &str = "thumb.attempts";
+pub(crate) const THUMBNAIL_LOCK: &str = "thumb.lock";
 /// The marker an earlier build wrote after one failure. It is ignored, so those clips are asked
 /// for a frame again; a discard still removes it.
 pub const LEGACY_THUMBNAIL_MARKER: &str = "thumb.unavailable";
@@ -89,6 +87,10 @@ pub enum ExportOutcome {
     Exported(PathBuf),
     /// Still pending: the folder's volume has not room for the copy, or lost it during it.
     Pending,
+    /// Still pending: a recording needs this volume.
+    DeferredForRecording,
+    /// The original destination or a previously published copy cannot be verified.
+    DeferredDestination,
     /// The recording has no `export.pending`: nothing asked for a copy.
     NotPending,
 }
@@ -107,7 +109,7 @@ pub struct PendingCompletion {
 /// The points of an export at which a test can stop it, as a crash would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// The intent names the stage; the stage does not exist yet.
+    /// The stage is created and its identity is recorded before it is filled.
     Intent,
     /// The stage is written and synced.
     Staged,
@@ -163,10 +165,15 @@ pub fn mark_export_pending(directory: &Path) -> io::Result<()> {
 /// capture that a discard is removing.
 pub fn note_thumbnail_failure(root: &Path, directory: &Path, id: CaptureId) -> io::Result<()> {
     let _lock = lock(root, LOCK_WAIT)?;
-    if !matches!(standing(root, id)?, Standing::Owed | Standing::Exported(_)) {
+    if !matches!(
+        standing(root, id)?,
+        Standing::Owed(_) | Standing::Exported(_)
+    ) {
         return Ok(());
     }
-    let failures = thumbnail_failures(directory).saturating_add(1);
+    let failures = thumbnail_failures(directory)?
+        .saturating_add(1)
+        .min(THUMBNAIL_ATTEMPTS);
     write_through(
         directory,
         &directory.join(THUMBNAIL_FAILURES),
@@ -176,29 +183,50 @@ pub fn note_thumbnail_failure(root: &Path, directory: &Path, id: CaptureId) -> i
     )
 }
 
-/// Failed thumbnail attempts so far; an unreadable count is taken as none.
-fn thumbnail_failures(directory: &Path) -> u32 {
-    fs::read_to_string(directory.join(THUMBNAIL_FAILURES))
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0)
+fn thumbnail_failures(directory: &Path) -> io::Result<u32> {
+    match fs::read_to_string(directory.join(THUMBNAIL_FAILURES)) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
 }
 
-/// The second chance for the intent a finish failed to write: under the journal lock, and only
-/// for a recording that is finished, not discarded and not yet exported.
-pub fn ensure_export_pending(root: &Path, directory: &Path, id: CaptureId) -> io::Result<()> {
-    let _lock = lock(root, LOCK_WAIT)?;
-    if matches!(standing(root, id)?, Standing::Owed) {
-        mark_export_pending(directory)?;
+pub fn thumbnail_needed(directory: &Path) -> io::Result<bool> {
+    Ok(!directory.join(THUMBNAIL).try_exists()?
+        && thumbnail_failures(directory)? < THUMBNAIL_ATTEMPTS)
+}
+
+/// Excludes overlapping thumbnail attempts for a clip. Keep the handle through the attempt
+/// and through recording its result.
+pub fn claim_thumbnail(root: &Path, directory: &Path, id: CaptureId) -> io::Result<Option<File>> {
+    let _journal = lock(root, LOCK_WAIT)?;
+    if !thumbnail_needed(directory)?
+        || !matches!(
+            standing(root, id)?,
+            Standing::Owed(_) | Standing::Exported(_)
+        )
+    {
+        return Ok(None);
     }
-    Ok(())
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(THUMBNAIL_LOCK))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// Whether a recording is being made in this library now (its recorder holds its lease).
 pub fn recording_in_progress(root: &Path) -> io::Result<bool> {
-    Ok(crate::unfinished_recordings(root)?
-        .iter()
-        .any(|recording| recording.leased))
+    crate::recording::any_recording_lease(root)
 }
 
 /// One pass over the journal and the capture folders: the finished recordings whose
@@ -216,11 +244,16 @@ pub fn pending_completions(root: &Path) -> io::Result<Vec<PendingCompletion>> {
             "The capture journal belongs to a newer mdcap",
         ));
     }
-    let finished: BTreeSet<CaptureId> = replay
+    let finished: BTreeMap<CaptureId, bool> = replay
         .captures
         .iter()
         .filter(|capture| capture.kind == CaptureKind::Recording && capture.finished.is_some())
-        .map(|capture| capture.id)
+        .map(|capture| {
+            (
+                capture.id,
+                capture.copied_to.is_none() && export_owed(capture),
+            )
+        })
         .collect();
     let mut pending = Vec::new();
     collect_pending(root, root, 0, &finished, &mut pending);
@@ -233,7 +266,7 @@ fn collect_pending(
     root: &Path,
     path: &Path,
     depth: usize,
-    finished: &BTreeSet<CaptureId>,
+    finished: &BTreeMap<CaptureId, bool>,
     out: &mut Vec<PendingCompletion>,
 ) {
     let Ok(entries) = fs::read_dir(path) else {
@@ -254,14 +287,17 @@ fn collect_pending(
             let Some(id) = crate::capture_dir_id(&name) else {
                 continue;
             };
-            if !finished.contains(&id)
-                || crate::recording::discard_pending(root, id).unwrap_or(true)
-            {
+            let Some(&owed) = finished.get(&id) else {
+                continue;
+            };
+            if crate::recording::discard_pending(root, id).unwrap_or(true) {
                 continue;
             }
-            let export = path.join(PENDING).is_file() && path.join(CLIP_FILE).is_file();
-            let thumbnail = !path.join(THUMBNAIL).is_file()
-                && thumbnail_failures(&path) < THUMBNAIL_ATTEMPTS;
+            let export = (owed || path.join(PENDING).is_file()) && path.join(CLIP_FILE).is_file();
+            let thumbnail = thumbnail_needed(&path).unwrap_or_else(|error| {
+                completion_log(root, &format!("{id}: thumbnail count: {error}"));
+                false
+            });
             if export || thumbnail {
                 out.push(PendingCompletion {
                     id,
@@ -306,7 +342,7 @@ pub fn export_recording(
 // The test seams (identity, wait, checkpoint) are what take this past seven arguments.
 #[allow(clippy::too_many_arguments)]
 fn export_with(
-    _exporting: &ExportLock,
+    exporting: &ExportLock,
     root: &Path,
     directory: &Path,
     id: CaptureId,
@@ -317,142 +353,221 @@ fn export_with(
     wait: Duration,
     mut checkpoint: impl FnMut(Step) -> io::Result<()>,
 ) -> io::Result<ExportOutcome> {
-    if !is_leaf(stem) {
+    exporting.check_root(root)?;
+    if !is_leaf(&format!("{stem} ({MAX_NAMES}).mp4")) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Invalid recording name",
         ));
     }
+    let destination = std::path::absolute(destination)?;
     let clip = directory.join(CLIP_FILE);
     let pending = directory.join(PENDING);
-    let (length, mut intent) = {
-        // (1) Locked: the journal's answer and the intent. Nothing slow happens here.
-        let _lock = lock(root, wait)?;
-        let standing = standing(root, id)?;
-        if !matches!(standing, Standing::Owed) {
-            return Ok(finished_with(standing, destination, directory));
-        }
-        if !pending.is_file() {
-            return Ok(ExportOutcome::NotPending);
-        }
-        let length = fs::metadata(&clip)?.len();
-        let intent = match read_intent(&pending)? {
-            Some(intent) => intent,
-            None => {
-                // The stage is named before it can exist, so a later attempt always knows
-                // which file in the folder is this export's.
-                let intent = Intent::staging(id, destination);
-                write_intent(directory, &pending, &intent)?;
-                intent
-            }
-        };
-        (length, intent)
+    let receipt = receipt_path(root, id);
+    let initial = {
+        let _journal = lock(root, wait)?;
+        standing(root, id)?
     };
-    let mut taken = Vec::new();
-    let mut stage_guard = Stage::default();
-    for _ in 0..MAX_COPIES {
-        let stage = destination.join(&intent.stage);
-        if intent.identity == INCOMPLETE {
-            // Unlocked: the space check, the copy and its sync.
-            fs::create_dir_all(destination)?;
-            crate::remove(&stage)?; // Left by an interrupted copy.
-            checkpoint(Step::Intent)?;
-            // On the library's own volume the copy must leave room for the next recording.
-            let margin = if space.same_volume(root, destination) {
-                START_FREE_BYTES
-            } else {
-                OTHER_VOLUME_MARGIN
-            };
-            if space.free_bytes(destination)? < length.saturating_add(margin) {
-                return Ok(ExportOutcome::Pending);
-            }
-            stage_guard.arm(&stage);
-            if !stage_copy(&clip, &stage, length, |left| {
-                Ok(space.free_bytes(destination)? >= left.saturating_add(margin))
-            })? {
-                // Something else took the space while the copy ran: the stage goes.
-                return Ok(ExportOutcome::Pending);
-            }
-            intent.identity = identity(&File::open(&stage)?).unwrap_or(UNAVAILABLE);
-        }
-        checkpoint(Step::Staged)?;
-        if !is_our_copy(&stage, length, intent.identity, identity)? {
-            // There is no whole stage: the rename already happened, or the copy is simply
-            // gone and has to be made again.
-            crate::remove(&stage)?;
-            let target = destination.join(&intent.target);
-            if !intent.target.is_empty()
-                && is_our_copy(&target, length, intent.identity, identity)?
-            {
-                // The rename happened before the interruption; only `Exported` is missing.
-                let _lock = lock(root, wait)?;
-                let standing = standing(root, id)?;
-                return Ok(match standing {
-                    Standing::Owed => {
-                        crate::reveal(&target)?;
-                        sync_dir(destination)?;
-                        journal_exported(root, id, &target)?;
-                        let _ = fs::remove_file(&pending);
-                        ExportOutcome::Exported(target)
-                    }
-                    _ => finished_with(standing, destination, directory),
-                });
-            }
-            // Both the stage and the final file are gone: copy again.
-            let _lock = lock(root, wait)?;
-            let standing = standing(root, id)?;
-            if !matches!(standing, Standing::Owed) {
-                return Ok(finished_with(standing, destination, directory));
-            }
-            intent = Intent::staging(id, destination);
-            write_intent(directory, &pending, &intent)?;
-            taken.clear();
-            continue;
-        }
-        // The stage is whole: give it a name nothing in the folder has.
-        intent.target = free_name(stem, destination, &mut taken)?;
-        let target = destination.join(&intent.target);
-        // (2) One locked step: check again, record the name, rename, journal `Exported`.
-        let published = {
-            let _lock = lock(root, wait)?;
-            let standing = standing(root, id)?;
-            if !matches!(standing, Standing::Owed) {
-                stage_guard.disarm();
-                crate::remove(&stage)?;
-                return Ok(finished_with(standing, destination, directory));
-            }
-            write_intent(directory, &pending, &intent)?;
-            // The intent is complete: from here a failure keeps the stage for the retry.
-            stage_guard.disarm();
-            checkpoint(Step::Target)?;
-            match crate::publish(&stage, &target, false) {
-                Ok(()) => {
-                    checkpoint(Step::Renamed)?;
-                    crate::reveal(&target)?;
-                    sync_dir(destination)?;
-                    journal_exported(root, id, &target)?;
-                    checkpoint(Step::Exported)?;
-                    let _ = fs::remove_file(&pending);
-                    true
-                }
-                // The name was taken in the window between the search and the rename.
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-                Err(error) => return Err(error),
-            }
-        };
-        if published {
-            return Ok(ExportOutcome::Exported(target));
-        }
-        taken.push(intent.target.clone());
+    let Standing::Owed(durable) = initial else {
+        return finish_inactive(initial, root, directory, id);
+    };
+    if !durable && !pending.is_file() && !receipt.is_file() {
+        return Ok(ExportOutcome::NotPending);
     }
-    Err(io::Error::other("The export stage keeps disappearing"))
+    // The first check runs before any destination mutation, including reconciliation.
+    if space.same_volume(root, &destination) && recording_in_progress(root)? {
+        return Ok(ExportOutcome::DeferredForRecording);
+    }
+    let length = fs::metadata(&clip)?.len();
+    let mut intent = match load_intent(root, directory, id) {
+        Err(error) if durable && !receipt.try_exists()? => {
+            completion_log(root, &format!("{id}: legacy pending marker: {error}"));
+            None
+        }
+        intent => intent?,
+    };
+    if let Some(previous) = &intent {
+        let saved = previous.destination.as_deref().unwrap_or(&destination);
+        if !destination_available(saved, previous.destination_identity)? {
+            return Ok(ExportOutcome::DeferredDestination);
+        }
+        let stage = saved.join(&previous.stage);
+        let owned = owned_stage(&stage, previous, identity)?;
+        if !owned {
+            if !previous.target.is_empty() {
+                let target = saved.join(&previous.target);
+                if renamed_copy(&clip, &target, length, previous.identity, identity)? {
+                    let _publication = publication_lock(root, id)?;
+                    let current = {
+                        let _journal = lock(root, wait)?;
+                        standing(root, id)?
+                    };
+                    if !matches!(current, Standing::Owed(_)) {
+                        return finish_inactive(current, root, directory, id);
+                    }
+                    return finish_export(root, directory, id, &target, wait, &mut checkpoint);
+                }
+                // The source may already have been published and subsequently moved.
+                // Keep the receipt rather than guess and produce a duplicate.
+                return Ok(ExportOutcome::DeferredDestination);
+            }
+            intent = None;
+        } else if previous.identity == INCOMPLETE
+            || fs::metadata(&stage)?.len() != length
+            || !same_directory(saved, &destination)
+        {
+            remove_owned_stage(saved, previous)?;
+            intent = None;
+        }
+    }
+    let mut guard = Stage::default();
+    let mut intent = if let Some(intent) = intent {
+        intent
+    } else {
+        fs::create_dir_all(&destination)?;
+        let shared = space.same_volume(root, &destination);
+        let margin = if shared {
+            START_FREE_BYTES
+        } else {
+            OTHER_VOLUME_MARGIN
+        };
+        let room = |left: u64| {
+            let available = space.free_bytes(&destination)?;
+            Ok(if shared && recording_in_progress(root)? {
+                Some(ExportOutcome::DeferredForRecording)
+            } else if available < left.saturating_add(margin) {
+                Some(ExportOutcome::Pending)
+            } else {
+                None
+            })
+        };
+        if let Some(outcome) = room(length)? {
+            return Ok(outcome);
+        }
+        let destination_identity = directory_identity(&destination)?;
+        let (path, mut file) = allocate_stage(&destination, id)?;
+        let owned = named_identity(&file)?;
+        guard.arm(&path, owned);
+        let mut intent = Intent {
+            stage: path.file_name().unwrap().to_string_lossy().into_owned(),
+            stage_identity: Some(owned),
+            destination_identity: Some(destination_identity),
+            ..Intent::staging(id, &destination)
+        };
+        write_receipt(&receipt, &intent)?;
+        checkpoint(Step::Intent)?;
+        if let Some(outcome) = stage_copy(&clip, &mut file, length, room)? {
+            return Ok(outcome);
+        }
+        // Ensure the file's name and data are durable before recording a chosen final name.
+        sync_dir(&destination)?;
+        intent.identity = identity(&file).unwrap_or(UNAVAILABLE);
+        intent
+    };
+    checkpoint(Step::Staged)?;
+    let destination = intent
+        .destination
+        .as_deref()
+        .unwrap_or(&destination)
+        .to_path_buf();
+    let stage = destination.join(&intent.stage);
+    let publish_directory = export_publish_directory(&destination);
+
+    // Discard and publication serialize per recording. The journal is held only for the
+    // local standing checks and event append. Destination operations may take much longer.
+    let _publication = publication_lock(root, id)?;
+    let standing = {
+        let _journal = lock(root, wait)?;
+        standing(root, id)?
+    };
+    if !matches!(standing, Standing::Owed(_)) {
+        return finish_inactive(standing, root, directory, id);
+    }
+    let mut taken = Vec::new();
+    loop {
+        intent.target = free_name(stem, &destination, &mut taken)?;
+        let target = destination.join(&intent.target);
+        let publish_stage = publish_directory.join(&intent.stage);
+        let publish_target = publish_directory.join(&intent.target);
+        write_receipt(&receipt, &intent)?;
+        // The receipt now remembers a synced stage and the final name across a crash.
+        guard.disarm();
+        checkpoint(Step::Target)?;
+        if !owned_stage(&stage, &intent, identity)? {
+            return Ok(ExportOutcome::DeferredDestination);
+        }
+        match crate::publish(&publish_stage, &publish_target, false) {
+            Ok(()) => return finish_export(root, directory, id, &target, wait, &mut checkpoint),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                taken.push(intent.target.clone());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn export_publish_directory(destination: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(path) = destination.canonicalize() {
+        return path;
+    }
+    destination.to_path_buf()
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    a == b
+        || a.canonicalize()
+            .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
+fn destination_available(path: &Path, expected: Option<Identity>) -> io::Result<bool> {
+    match directory_identity(path) {
+        Ok(actual) => Ok(expected.is_none_or(|expected| expected == actual)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotConnected
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn finish_export(
+    root: &Path,
+    directory: &Path,
+    id: CaptureId,
+    target: &Path,
+    wait: Duration,
+    checkpoint: &mut impl FnMut(Step) -> io::Result<()>,
+) -> io::Result<ExportOutcome> {
+    checkpoint(Step::Renamed)?;
+    let parent = target.parent().expect("the export has a parent");
+    let name = target.file_name().expect("the export has a filename");
+    crate::reveal(&export_publish_directory(parent).join(name))?;
+    sync_dir(parent)?;
+    let _lock = lock(root, wait)?;
+    let standing = standing(root, id)?;
+    if !matches!(standing, Standing::Owed(_)) {
+        drop(_lock);
+        return finish_inactive(standing, root, directory, id);
+    }
+    journal_exported(root, id, target)?;
+    checkpoint(Step::Exported)?;
+    let _ = crate::remove(&directory.join(PENDING));
+    let _ = crate::remove(&receipt_path(root, id));
+    Ok(ExportOutcome::Exported(target.to_path_buf()))
 }
 
 /// The journal's answer for a recording whose export is attempted. The caller holds the
 /// journal lock.
 enum Standing {
     /// Finished, not discarded and not yet exported.
-    Owed,
+    Owed(bool),
+    /// The host still owns the recording and can accept a discard.
+    Leased,
     /// Already journaled as exported, whatever the folder holds.
     Exported(String),
     /// Discarded, deleted or not a finished recording: nothing will ever be exported.
@@ -463,35 +578,50 @@ fn standing(root: &Path, id: CaptureId) -> io::Result<Standing> {
     if crate::recording::discard_pending(root, id)? {
         return Ok(Standing::Gone);
     }
+    if crate::recording::recording_lease_held(root, id)? {
+        return Ok(Standing::Leased);
+    }
     Ok(match crate::capture_by_id(root, id)? {
-        Some(capture)
-            if capture.kind == CaptureKind::Recording && capture.finished.is_some() =>
-        {
+        Some(capture) if capture.kind == CaptureKind::Recording && capture.finished.is_some() => {
             match capture.copied_to {
                 Some(path) => Standing::Exported(path),
-                None => Standing::Owed,
+                None => Standing::Owed(export_owed(&capture)),
             }
         }
         _ => Standing::Gone,
     })
 }
 
-/// Ends an export that nothing will retry (the recording is exported, discarded or deleted):
-/// its stage and its intent go. The caller holds the journal lock.
-fn finished_with(
+fn export_owed(capture: &journal::Capture) -> bool {
+    capture
+        .extras
+        .finished
+        .iter()
+        .any(|field| field == EXPORT_OWED)
+}
+
+/// Retires work for an exported or discarded recording. A receipt remains until its
+/// destination is reachable so the verified stage can be cleaned up later.
+fn finish_inactive(
     standing: Standing,
-    destination: &Path,
+    root: &Path,
     directory: &Path,
-) -> ExportOutcome {
-    let pending = directory.join(PENDING);
-    if let Ok(Some(intent)) = read_intent(&pending) {
-        let _ = crate::remove(&destination.join(intent.stage));
+    id: CaptureId,
+) -> io::Result<ExportOutcome> {
+    if matches!(standing, Standing::Leased) {
+        return Ok(ExportOutcome::DeferredForRecording);
     }
-    let _ = crate::remove(&pending);
-    match standing {
+    if let Some(intent) = load_intent(root, directory, id)?
+        && !cleanup_intent(&intent)?
+    {
+        return Ok(ExportOutcome::DeferredDestination);
+    }
+    crate::remove(&directory.join(PENDING))?;
+    crate::remove(&receipt_path(root, id))?;
+    Ok(match standing {
         Standing::Exported(path) => ExportOutcome::Exported(PathBuf::from(path)),
         _ => ExportOutcome::NotPending,
-    }
+    })
 }
 
 fn journal_exported(root: &Path, id: CaptureId, target: &Path) -> io::Result<()> {
@@ -509,17 +639,15 @@ fn journal_exported(root: &Path, id: CaptureId, target: &Path) -> io::Result<()>
 
 /// Copies exactly `length` bytes into a new hidden stage and syncs it, in bounded pieces and
 /// at background I/O priority. No journal lock is held. Every [`SPACE_CHECK_CHUNKS`] chunks and
-/// at the end, `room` is asked whether the volume still has room for the bytes left (and the
-/// margin); `false` when it had not and the copy stopped.
+/// at the end, `room` can give a reason to defer before the stage is synced.
 fn stage_copy(
     clip: &Path,
-    stage: &Path,
+    output: &mut File,
     length: u64,
-    room: impl Fn(u64) -> io::Result<bool>,
-) -> io::Result<bool> {
+    room: impl Fn(u64) -> io::Result<Option<ExportOutcome>>,
+) -> io::Result<Option<ExportOutcome>> {
     let _background = crate::recovery::BackgroundScan::enter();
     let mut input = File::open(clip)?;
-    let mut output = crate::create_temp(stage, true)?;
     let mut buffer = vec![0u8; CHUNK as usize];
     let mut left = length;
     let mut chunks = 0u64;
@@ -529,12 +657,14 @@ fn stage_copy(
         output.write_all(piece)?;
         left -= piece.len() as u64;
         chunks += 1;
-        if (chunks.is_multiple_of(SPACE_CHECK_CHUNKS) || left == 0) && !room(left)? {
-            return Ok(false);
+        if (chunks.is_multiple_of(SPACE_CHECK_CHUNKS) || left == 0)
+            && let Some(outcome) = room(left)?
+        {
+            return Ok(Some(outcome));
         }
     }
     output.sync_all()?;
-    Ok(true)
+    Ok(None)
 }
 
 /// The first `stem.mp4`, `stem (2).mp4` ... that the folder does not hold. Names found taken
@@ -565,34 +695,110 @@ fn is_leaf(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
-        && name.len() <= 200
-        && !name.contains(['/', '\\', '\n', '\r', '\0'])
+        && name.encode_utf16().count() <= 255
+        && !name.ends_with([' ', '.'])
+        && !name.contains([
+            '/', '\\', ':', '*', '?', '<', '>', '|', '"', '\n', '\r', '\0',
+        ])
 }
 
-/// Whether a file is the one an intent recorded. The length is checked by the caller; a file
-/// ID counts only when the volume gave one at both ends, because elsewhere a rename can
-/// change it.
-fn same_file(expected: Identity, actual: Option<Identity>) -> bool {
-    match (expected, actual) {
-        (UNAVAILABLE, _) | (_, None) => true,
-        (expected, Some(actual)) => expected == actual,
-    }
-}
-
-/// Whether the file is this export's whole copy. A file that is there but cannot be opened is
-/// an error, not a missing copy.
-fn is_our_copy(
-    path: &Path,
+/// A renamed copy needs a matching stable ID or a byte-for-byte match on volumes where a
+/// rename changes file IDs. A same-length replacement alone is insufficient.
+fn renamed_copy(
+    clip: &Path,
+    target: &Path,
     length: u64,
     expected: Identity,
     identity: fn(&File) -> Option<Identity>,
 ) -> io::Result<bool> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
+    let Some(mut file) = open_ordinary(target)? else {
+        return Ok(false);
     };
-    Ok(file.metadata()?.len() == length && same_file(expected, identity(&file)))
+    if file.metadata()?.len() != length || expected == INCOMPLETE {
+        return Ok(false);
+    }
+    if expected != UNAVAILABLE
+        && let Some(actual) = identity(&file)
+    {
+        return Ok(actual == expected);
+    }
+    let _background = crate::recovery::BackgroundScan::enter();
+    let mut source = File::open(clip)?;
+    let mut left = length;
+    let mut a = vec![0; CHUNK as usize];
+    let mut b = vec![0; CHUNK as usize];
+    while left > 0 {
+        let count = left.min(CHUNK) as usize;
+        source.read_exact(&mut a[..count])?;
+        file.read_exact(&mut b[..count])?;
+        if a[..count] != b[..count] {
+            return Ok(false);
+        }
+        left -= count as u64;
+    }
+    Ok(true)
+}
+
+fn open_ordinary(path: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !crate::is_reparse_point(&meta) => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn owned_stage(
+    path: &Path,
+    intent: &Intent,
+    identity: fn(&File) -> Option<Identity>,
+) -> io::Result<bool> {
+    let Some(file) = open_ordinary(path)? else {
+        return Ok(false);
+    };
+    Ok(if let Some(expected) = intent.stage_identity {
+        named_identity(&file)? == expected
+    } else {
+        identity(&file) == Some(intent.identity)
+            && !matches!(intent.identity, INCOMPLETE | UNAVAILABLE)
+    })
+}
+
+fn remove_owned_stage(directory: &Path, intent: &Intent) -> io::Result<()> {
+    let path = directory.join(&intent.stage);
+    if let Some(expected) = intent.stage_identity {
+        remove_identified(&path, expected)?;
+    } else if let Some(file) = open_ordinary(&path)?
+        && !matches!(intent.identity, INCOMPLETE | UNAVAILABLE)
+        && stable_identity(&file) == Some(intent.identity)
+    {
+        remove_identified(&path, named_identity(&file)?)?;
+    }
+    Ok(())
+}
+
+fn allocate_stage(destination: &Path, id: CaptureId) -> io::Result<(PathBuf, File)> {
+    let random = RandomState::new();
+    for n in 0..MAX_COPIES {
+        let stage = destination.join(format!(
+            "{STAGE_PREFIX}{id}-{:016x}{STAGE_SUFFIX}",
+            random.hash_one(n)
+        ));
+        match crate::create_temp(&stage, true) {
+            Ok(file) => return Ok((stage, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not allocate an export stage",
+    ))
 }
 
 /// The library's export lock (`tmp/export.lock`): exports run one at a time, so no two copies
@@ -600,9 +806,20 @@ fn is_our_copy(
 pub struct ExportLock {
     /// Held only for its lock: closing it releases the lock.
     _held: File,
+    root: PathBuf,
 }
 
 impl ExportLock {
+    fn check_root(&self, root: &Path) -> io::Result<()> {
+        if self.root != std::path::absolute(root)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Export lock is for another library",
+            ));
+        }
+        Ok(())
+    }
+
     fn open(root: &Path) -> io::Result<File> {
         let path = root.join("tmp").join(EXPORT_LOCK);
         fs::create_dir_all(path.parent().expect("a lock has a parent"))?;
@@ -618,76 +835,124 @@ impl ExportLock {
     pub fn acquire(root: &Path) -> io::Result<Self> {
         let file = Self::open(root)?;
         file.lock()?;
-        Ok(Self { _held: file })
+        Ok(Self {
+            _held: file,
+            root: std::path::absolute(root)?,
+        })
     }
 
     /// The lock, or `None` while another export holds it.
     pub fn try_acquire(root: &Path) -> io::Result<Option<Self>> {
         let file = Self::open(root)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _held: file })),
+            Ok(()) => Ok(Some(Self {
+                _held: file,
+                root: std::path::absolute(root)?,
+            })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => Err(error),
         }
     }
 }
 
-/// Removes the hidden stages in `destination` that no recording's intent still owns: left by
-/// an export whose recording was deleted, or by an earlier build. Run by the holder of the
-/// export lock, so no export is writing one.
-pub fn sweep_export_stages(
-    _exporting: &ExportLock,
-    root: &Path,
-    destination: &Path,
-) -> io::Result<usize> {
-    let entries = match fs::read_dir(destination) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
+/// Serializes publish and discard for one take without holding the journal on foreign I/O.
+pub(crate) fn publication_lock(root: &Path, id: CaptureId) -> io::Result<File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("tmp").join(format!("{id}.export-publish.lock")))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Cleans only stages named in local, durable export receipts. A filename in another
+/// library's destination, regardless of its age, says nothing about who created it.
+pub fn sweep_export_stages(exporting: &ExportLock, root: &Path) -> io::Result<usize> {
+    exporting.check_root(root)?;
     let mut removed = 0;
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some(id) = name
-            .strip_prefix(STAGE_PREFIX)
-            .and_then(|rest| rest.strip_suffix(STAGE_SUFFIX))
-            .and_then(CaptureId::parse)
-        else {
-            continue;
-        };
-        let owned = crate::recording_clip(root, id)?
-            .and_then(|clip| clip.parent().map(|directory| directory.join(PENDING)))
-            .and_then(|pending| read_intent(&pending).ok().flatten())
-            .is_some_and(|intent| intent.stage == name);
-        if !owned && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            crate::remove(&entry.path())?;
-            removed += 1;
+    for entry in fs::read_dir(root.join("tmp"))? {
+        let done = entry.and_then(|entry| {
+            let receipt = entry.path();
+            let Some(id) = receipt_id(&receipt) else {
+                return Ok(false);
+            };
+            let _publication = publication_lock(root, id)?;
+            let standing = {
+                let _journal = lock(root, LOCK_WAIT)?;
+                standing(root, id)?
+            };
+            if !matches!(standing, Standing::Gone | Standing::Exported(_)) {
+                return Ok(false);
+            }
+            if let Some(intent) = read_intent(&receipt, id)?
+                && !cleanup_intent(&intent)?
+            {
+                return Ok(false);
+            }
+            crate::remove(&receipt)?;
+            Ok(true)
+        });
+        match done {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => completion_log(root, &format!("leftover copy: {error}")),
         }
     }
     Ok(removed)
 }
 
-/// Removes the stage an intent in `directory` names, wherever its export put it. Called by a
-/// discard under the journal lock; an export still writing the stage keeps it open, and that
-/// export drops it itself when it finds the recording gone.
-pub(crate) fn remove_export_stage(directory: &Path) {
-    if let Ok(Some(intent)) = read_intent(&directory.join(PENDING))
-        && let Some(destination) = &intent.destination
-    {
-        let _ = crate::remove(&destination.join(&intent.stage));
+fn cleanup_intent(intent: &Intent) -> io::Result<bool> {
+    let Some(destination) = &intent.destination else {
+        // Legacy receipts without a destination cannot establish a cleanup path.
+        return Ok(true);
+    };
+    if intent.stage_identity.is_none() && matches!(intent.identity, INCOMPLETE | UNAVAILABLE) {
+        return Ok(true);
     }
+    if !destination_available(destination, intent.destination_identity)? {
+        return Ok(false);
+    }
+    remove_owned_stage(destination, intent)?;
+    Ok(true)
 }
 
-/// Removes the stage when dropped, for as long as the intent does not yet name a final file.
+/// Moves a legacy stage receipt into local cleanup tracking before discard deletes the
+/// capture directory. New receipts already live under tmp and survive discard by design.
+pub(crate) fn preserve_export_cleanup(
+    root: &Path,
+    directory: &Path,
+    id: CaptureId,
+) -> io::Result<()> {
+    let receipt = receipt_path(root, id);
+    if receipt.try_exists()? {
+        return Ok(());
+    }
+    match read_intent(&directory.join(PENDING), id) {
+        Ok(Some(intent))
+            if intent.destination.is_some()
+                && !matches!(intent.identity, INCOMPLETE | UNAVAILABLE) =>
+        {
+            write_receipt(&receipt, &intent)?;
+        }
+        Err(error) => completion_log(
+            root,
+            &format!("{id}: unreadable legacy export intent: {error}"),
+        ),
+        _ => {}
+    }
+    Ok(())
+}
+
 #[derive(Default)]
-struct Stage(Option<PathBuf>);
+struct Stage(Option<(PathBuf, Identity)>);
 
 impl Stage {
-    fn arm(&mut self, stage: &Path) {
-        self.0 = Some(stage.to_path_buf());
+    fn arm(&mut self, path: &Path, identity: Identity) {
+        self.0 = Some((path.to_path_buf(), identity));
     }
+
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -695,8 +960,8 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        if let Some(stage) = &self.0 {
-            let _ = fs::remove_file(stage);
+        if let Some((path, identity)) = &self.0 {
+            let _ = remove_identified(path, *identity);
         }
     }
 }
@@ -745,6 +1010,10 @@ const UNAVAILABLE: Identity = (0, 0);
 const STAGE_PREFIX: &str = ".mdcap-export-";
 const STAGE_SUFFIX: &str = ".tmp";
 
+fn stage_name(id: CaptureId) -> String {
+    format!("{STAGE_PREFIX}{id}{STAGE_SUFFIX}")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Intent {
     /// The hidden temporary in the destination, named before it exists.
@@ -756,15 +1025,21 @@ struct Intent {
     target: String,
     /// The stage's identity once it is whole, `INCOMPLETE` before.
     identity: Identity,
+    /// Identity of the created stage at its original name, including on FAT volumes.
+    stage_identity: Option<Identity>,
+    /// Identity of the destination directory, so a remounted drive cannot redirect cleanup.
+    destination_identity: Option<Identity>,
 }
 
 impl Intent {
     fn staging(id: CaptureId, destination: &Path) -> Self {
         Self {
-            stage: format!("{STAGE_PREFIX}{id}{STAGE_SUFFIX}"),
+            stage: stage_name(id),
             destination: Some(destination.to_path_buf()),
             target: String::new(),
             identity: INCOMPLETE,
+            stage_identity: None,
+            destination_identity: None,
         }
     }
 
@@ -776,6 +1051,13 @@ impl Intent {
         if let Some(destination) = self.destination.as_ref().and_then(|d| d.to_str()) {
             text.push_str(destination);
             text.push('\n');
+        }
+        if let (Some((stage_volume, stage_file)), Some((dir_volume, dir_file))) =
+            (self.stage_identity, self.destination_identity)
+        {
+            text.push_str(&format!(
+                "{stage_volume} {stage_file} {dir_volume} {dir_file}\n"
+            ));
         }
         text
     }
@@ -791,6 +1073,25 @@ impl Intent {
         let volume = lines.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
         let file = lines.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
         let destination = lines.next().map(PathBuf::from);
+        let ownership = lines
+            .next()
+            .map(|line| {
+                let mut fields = line.split_ascii_whitespace();
+                let mut next = || fields.next().ok_or_else(bad);
+                let stage = (
+                    next()?.parse().map_err(|_| bad())?,
+                    next()?.parse().map_err(|_| bad())?,
+                );
+                let destination = (
+                    next()?.parse().map_err(|_| bad())?,
+                    next()?.parse().map_err(|_| bad())?,
+                );
+                if fields.next().is_some() {
+                    return Err(bad());
+                }
+                Ok((stage, destination))
+            })
+            .transpose()?;
         if lines.next().is_some()
             || destination
                 .as_ref()
@@ -806,21 +1107,105 @@ impl Intent {
             destination,
             target: target.to_owned(),
             identity: (volume, file),
+            stage_identity: ownership.map(|(stage, _)| stage),
+            destination_identity: ownership.map(|(_, destination)| destination),
         }))
     }
 }
 
-fn read_intent(pending: &Path) -> io::Result<Option<Intent>> {
+fn read_intent(pending: &Path, id: CaptureId) -> io::Result<Option<Intent>> {
     match fs::read_to_string(pending) {
-        Ok(data) => Intent::parse(&data),
+        Ok(data) => {
+            let intent = Intent::parse(&data)?;
+            if let Some(intent) = &intent {
+                let valid = if intent.stage_identity.is_some() {
+                    intent
+                        .stage
+                        .strip_prefix(&format!("{STAGE_PREFIX}{id}-"))
+                        .and_then(|tail| tail.strip_suffix(STAGE_SUFFIX))
+                        .is_some_and(|nonce| {
+                            nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                } else {
+                    intent.stage == stage_name(id)
+                };
+                if !valid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Export stage does not match its recording",
+                    ));
+                }
+            }
+            Ok(intent)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-fn write_intent(directory: &Path, pending: &Path, intent: &Intent) -> io::Result<()> {
-    write_through(directory, pending, intent.encode().as_bytes(), true, false)?;
+fn load_intent(root: &Path, directory: &Path, id: CaptureId) -> io::Result<Option<Intent>> {
+    match read_intent(&receipt_path(root, id), id)? {
+        Some(intent) => Ok(Some(intent)),
+        None => read_intent(&directory.join(PENDING), id),
+    }
+}
+
+const RECEIPT_EXTENSION: &str = "export-stage";
+
+fn receipt_path(root: &Path, id: CaptureId) -> PathBuf {
+    root.join("tmp").join(format!("{id}.{RECEIPT_EXTENSION}"))
+}
+
+fn receipt_id(path: &Path) -> Option<CaptureId> {
+    if path.extension()? != RECEIPT_EXTENSION {
+        return None;
+    }
+    let text = path.file_stem()?.to_str()?;
+    CaptureId::parse(text).filter(|id| id.to_text() == text)
+}
+
+/// Whether a retry has actual cleanup work, before it creates or takes the export lock.
+pub fn has_export_receipts(root: &Path) -> io::Result<bool> {
+    let entries = match fs::read_dir(root.join("tmp")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(entries
+        .filter_map(Result::ok)
+        .any(|entry| receipt_id(&entry.path()).is_some()))
+}
+
+fn write_receipt(path: &Path, intent: &Intent) -> io::Result<()> {
+    let directory = path.parent().expect("a receipt has a parent");
+    write_through(directory, path, intent.encode().as_bytes(), true, false)?;
     sync_dir(directory)
+}
+
+#[cfg(windows)]
+use crate::disk::{directory_identity, named_identity, remove_identified};
+
+#[cfg(not(windows))]
+fn directory_identity(path: &Path) -> io::Result<Identity> {
+    named_identity(&File::open(path)?)
+}
+
+#[cfg(not(windows))]
+fn named_identity(file: &File) -> io::Result<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), u128::from(meta.ino())))
+}
+
+#[cfg(not(windows))]
+fn remove_identified(path: &Path, expected: Identity) -> io::Result<bool> {
+    if let Some(file) = open_ordinary(path)?
+        && named_identity(&file)? == expected
+    {
+        crate::remove(path)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(windows)]
@@ -830,11 +1215,9 @@ fn stable_identity(file: &File) -> Option<Identity> {
 
 #[cfg(not(windows))]
 fn stable_identity(file: &File) -> Option<Identity> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata().ok()?;
-    Some((meta.dev() as u64, u128::from(meta.ino())))
+    named_identity(file).ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[path = "completion_tests.rs"]
 mod tests;

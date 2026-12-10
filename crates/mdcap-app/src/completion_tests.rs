@@ -30,10 +30,20 @@ fn the_command_line_names_one_recording_a_frame_or_a_retry() {
     assert!(matches!(retry.job, Job::Retry));
 
     // A recovered clip is completed without opening the editor.
-    let quiet = parse(words(&["--library", "lib", "--no-editor", "--id", &id.to_text()])).unwrap();
+    let quiet = parse(words(&[
+        "--library",
+        "lib",
+        "--no-editor",
+        "--id",
+        &id.to_text(),
+    ]))
+    .unwrap();
     assert!(matches!(quiet.job, Job::One(found) if found == id));
     assert!(!quiet.editor);
-    assert!(one.editor, "a recording the user stopped opens in the editor");
+    assert!(
+        one.editor,
+        "a recording the user stopped opens in the editor"
+    );
 
     for bad in [
         words(&[]),
@@ -45,7 +55,14 @@ fn the_command_line_names_one_recording_a_frame_or_a_retry() {
         words(&["--library", "lib", "--retry", "--id", &id.to_text()]),
         words(&["--library", "lib", "--retry", "--thumbnail"]),
         words(&["--library", "lib", "--retry", "--no-editor"]),
-        words(&["--library", "lib", "--thumbnail", "--id", &id.to_text(), "--no-editor"]),
+        words(&[
+            "--library",
+            "lib",
+            "--thumbnail",
+            "--id",
+            &id.to_text(),
+            "--no-editor",
+        ]),
         words(&[
             "--library",
             "lib",
@@ -91,17 +108,15 @@ fn one_completion_runs_the_frame_the_copy_and_the_editor_in_order() {
         false,
         || ran.step("frame", Ok(())),
         || ran.step("editor", Ok(())),
-        || {
-            ran.step(
-                "copy",
-                Ok(ExportOutcome::Exported(PathBuf::from("copy"))),
-            )
-        },
+        || ran.step("copy", Ok(ExportOutcome::Exported(PathBuf::from("copy")))),
     );
     // The editor never waits for a copy that can take minutes.
     assert_eq!(ran.0.borrow().as_slice(), ["frame", "editor", "copy"]);
     assert!(notices.is_empty());
-    assert!(lines.borrow().is_empty(), "nothing failed, nothing is logged");
+    assert!(
+        lines.borrow().is_empty(),
+        "nothing failed, nothing is logged"
+    );
 }
 
 #[test]
@@ -147,6 +162,21 @@ fn low_space_is_pending_with_one_notice_and_the_editor_still_opens() {
     assert_eq!(notices, [Notice::LowSpace]);
     assert_eq!(ran.0.borrow().as_slice(), ["editor"]);
     assert_eq!(lines.borrow().len(), 1);
+}
+
+#[test]
+fn a_copy_deferred_for_recording_is_quiet() {
+    let lines = lines();
+    let notices = coordinate(
+        &note(&lines),
+        false,
+        true,
+        || panic!("the clip already has a thumbnail"),
+        || panic!("no editor was requested"),
+        || Ok(ExportOutcome::DeferredForRecording),
+    );
+    assert!(notices.is_empty());
+    assert!(lines.borrow().is_empty());
 }
 
 #[test]

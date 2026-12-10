@@ -95,6 +95,8 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    // Foreground requests are answered even when a nested wait has APP borrowed.
+    static APP_IMAGE: RefCell<Option<Vec<u16>>> = const { RefCell::new(None) };
     /// Requests from second starts, with the counter reading at their arrival, waiting to be
     /// served by the loop (never answered "failed" because the resident was busy).
     static REQUESTS: RefCell<VecDeque<(Request, u64)>> = const { RefCell::new(VecDeque::new()) };
@@ -232,6 +234,13 @@ impl Resident {
             }
         };
         let table = load_table(&config, &mut log);
+        APP_IMAGE.with(|image| {
+            *image.borrow_mut() = config
+                .app
+                .file_name()
+                .filter(|name| name.eq_ignore_ascii_case("mdcap-app.exe"))
+                .and_then(|_| super::single::app_image_path(&config.app));
+        });
         let (rows, notes) = keys::plan(&table);
         for note in notes {
             log.line(&note);
@@ -855,7 +864,7 @@ impl App {
         // turn when the grace ends, with no other event needed.
         // SAFETY: the timer belongs to our own window.
         unsafe {
-            match self.balloons.held_wait(now_ms()) {
+            match self.balloons.held_wait(now_ms(), self.icon_added) {
                 Some(ms) => {
                     SetTimer(
                         Some(self.hwnd),
@@ -905,6 +914,8 @@ impl App {
     fn balloon_event(&mut self, event: u32) {
         if event == NIN_BALLOONSHOW {
             self.balloons.shown();
+            // SAFETY: the confirmation ends the wait on our own window's timer.
+            let _ = unsafe { KillTimer(Some(self.hwnd), HELD_BALLOON_TIMER) };
         } else if event == NIN_BALLOONUSERCLICK {
             if let Some(id) = self.balloons.click() {
                 self.open_recovered(id);
@@ -1065,10 +1076,7 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
-        Request::Foreground(pid) => {
-            super::single::allow_foreground(pid);
-            true
-        }
+        Request::Foreground(_) => false, // Handled synchronously in WM_COPYDATA.
         Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
             if let Some(text) = crate::recording::completion_text(&request) {
                 app.completion_notice(text);
@@ -1447,10 +1455,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ok = match request {
                 // Answered at once: the editor waits, suspended, until this returns, so the
                 // right to come to the front is handed on before its window exists.
-                Some(Request::Foreground(pid)) => {
-                    super::single::allow_foreground(pid);
-                    true
-                }
+                Some(Request::Foreground(pid)) => APP_IMAGE.with(|image| {
+                    image
+                        .borrow()
+                        .as_deref()
+                        .is_some_and(|expected| super::single::allow_app_foreground(pid, expected))
+                }),
                 Some(r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.

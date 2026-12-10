@@ -626,7 +626,7 @@ impl Process {
                     return Ok(Process {
                         pid: info.dwProcessId,
                         process: Owned(info.hProcess),
-                        thread: Some(Owned(info.hThread)),
+                        thread: suspended.then_some(Owned(info.hThread)),
                     });
                 }
                 Err(e) => error = Some(e),
@@ -642,7 +642,9 @@ impl Process {
         if let Some(thread) = self.thread.take() {
             // SAFETY: the thread handle is the process's first thread, owned here.
             if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
-                return Err(std::io::Error::last_os_error());
+                let error = std::io::Error::last_os_error();
+                self.kill();
+                return Err(error);
             }
         }
         Ok(())
@@ -836,6 +838,58 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_running_process_leaves_it_running() {
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+
+        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let args = ["/D", "/Q", "/C", "ping", "-n", "3", "127.0.0.1"].map(String::from);
+        let process = Process::start(&shell, &args, Priority::Background, false).unwrap();
+        // SAFETY: the subprocess is ours and the returned observation handle is owned here.
+        let watch = Owned(
+            unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    false,
+                    process.pid,
+                )
+            }
+            .unwrap(),
+        );
+        drop(process);
+        // SAFETY: the observation handle stays open through the wait and exit code query.
+        assert_eq!(
+            unsafe { WaitForSingleObject(watch.raw(), 10_000) },
+            WAIT_OBJECT_0
+        );
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(watch.raw(), &mut code) }.unwrap();
+        assert_eq!(code, 0, "dropping Process terminated the child");
+    }
+
+    #[test]
+    fn a_failed_resume_terminates_the_suspended_process() {
+        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let args = ["/D", "/Q", "/C", "exit", "0"].map(String::from);
+        let mut process = Process::start(&shell, &args, Priority::Normal, true).unwrap();
+        // SAFETY: This event is owned by the test. ResumeThread will reject its handle.
+        process.thread = Some(Owned(
+            unsafe { CreateEventW(None, true, false, None) }.unwrap(),
+        ));
+        assert!(process.resume().is_err());
+        let terminated = process.wait(std::time::Duration::from_secs(1)).unwrap();
+        if !terminated {
+            process.kill();
+        }
+        assert!(terminated, "a failed resume left the child suspended");
+    }
+
+    #[test]
     fn a_detached_process_holds_none_of_its_starters_handles() {
         use std::time::Duration;
         // An inheritable pipe, as a caller's output pipe is in its child: the read end sees
@@ -873,7 +927,11 @@ mod tests {
         slow.kill();
         assert!(slow.wait(Duration::from_secs(10)).unwrap());
         // A broken pipe (or an empty read): nobody else held the write end.
-        assert_eq!(outcome.map(|(_, got)| got), Ok(0), "the child inherited the pipe");
+        assert_eq!(
+            outcome.map(|(_, got)| got),
+            Ok(0),
+            "the child inherited the pipe"
+        );
         drop(read);
     }
 
@@ -884,16 +942,24 @@ mod tests {
             .join("System32")
             .join("cmd.exe");
         let args = |list: &[&str]| list.iter().map(|a| String::from(*a)).collect::<Vec<_>>();
-        let quick =
-            Process::start(&shell, &args(&["/D", "/Q", "/C", "exit", "3"]), Priority::Background, false)
-                .unwrap();
+        let quick = Process::start(
+            &shell,
+            &args(&["/D", "/Q", "/C", "exit", "3"]),
+            Priority::Background,
+            false,
+        )
+        .unwrap();
         assert!(quick.wait(Duration::from_secs(10)).unwrap());
         assert_eq!(quick.exit_code().unwrap(), 3);
 
         // A suspended process does nothing until it is resumed.
-        let mut held =
-            Process::start(&shell, &args(&["/D", "/Q", "/C", "exit", "0"]), Priority::Normal, true)
-                .unwrap();
+        let mut held = Process::start(
+            &shell,
+            &args(&["/D", "/Q", "/C", "exit", "0"]),
+            Priority::Normal,
+            true,
+        )
+        .unwrap();
         assert!(!held.wait(Duration::from_millis(200)).unwrap());
         held.resume().unwrap();
         assert!(held.wait(Duration::from_secs(10)).unwrap());

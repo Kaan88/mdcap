@@ -523,6 +523,33 @@ fn live_display_accept_stop() {
         done.durable.fragments,
     );
     recorder.disconnect_and_wait();
+    let id = done.capture_id.unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let exports: Vec<_> = recorder
+            .records()
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Exported {
+                    id: actual, path, ..
+                } if actual == id => Some(PathBuf::from(path)),
+                _ => None,
+            })
+            .collect();
+        if let [export] = exports.as_slice() {
+            use std::os::windows::fs::MetadataExt;
+            assert_eq!(
+                export.parent(),
+                Some(recorder.root.join("exports").as_path())
+            );
+            assert_eq!(fs::metadata(export).unwrap().file_attributes() & 2, 0);
+            assert_eq!(fs::read(export).unwrap(), fs::read(&clip).unwrap());
+            break;
+        }
+        assert!(exports.is_empty(), "multiple exports for {id}: {exports:?}");
+        assert!(Instant::now() < deadline, "completion did not export {id}");
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[test]

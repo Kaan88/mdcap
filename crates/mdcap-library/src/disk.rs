@@ -7,7 +7,10 @@ use std::{
     path::Path,
 };
 use windows::{
-    Win32::{Foundation::{HANDLE, MAX_PATH}, Storage::FileSystem::*},
+    Win32::{
+        Foundation::{HANDLE, MAX_PATH},
+        Storage::FileSystem::*,
+    },
     core::PCWSTR,
 };
 
@@ -62,6 +65,67 @@ pub(super) fn file_identity(file: &File) -> io::Result<(u64, u128)> {
     ))
 }
 
+/// An identity for an existing name, even on volumes where renaming changes the ID.
+pub(super) fn named_identity(file: &File) -> io::Result<(u64, u128)> {
+    if let Ok(identity) = file_identity(file)
+        && identity.1 != 0
+    {
+        return Ok(identity);
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The file owns the handle and the output structure is writable.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(os_error)?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if index == 0 {
+        return Err(io::Error::other("The volume returned no file identity"));
+    }
+    Ok((u64::from(info.dwVolumeSerialNumber), u128::from(index)))
+}
+
+pub(super) fn directory_identity(path: &Path) -> io::Result<(u64, u128)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)?;
+    named_identity(&file)
+}
+
+/// Delete the verified file through its handle. Replacing the pathname after the open
+/// cannot redirect the deletion to a different file.
+pub(super) fn remove_identified(path: &Path, expected: (u64, u128)) -> io::Result<bool> {
+    let file = match OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0 | DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || crate::is_reparse_point(&metadata)
+        || named_identity(&file)? != expected
+    {
+        return Ok(false);
+    }
+    let disposition = FILE_DISPOSITION_INFO {
+        DeleteFile: true,
+    };
+    // SAFETY: The live handle has DELETE access and disposition is initialized and sized.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(os_error)?;
+    Ok(true)
+}
+
 /// The file's identity when its volume keeps file IDs across a rename, so that a renamed file
 /// can be recognised again. `None` on a volume where a rename may change the ID (FAT, exFAT)
 /// and when neither the file system nor the ID can be read.
@@ -79,7 +143,10 @@ pub(super) fn stable_file_identity(file: &File) -> Option<(u64, u128)> {
         )
     }
     .ok()?;
-    let len = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
+    let len = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
     keeps_file_ids(&String::from_utf16_lossy(&name[..len]))
         .then(|| file_identity(file).ok())
         .flatten()
@@ -88,7 +155,9 @@ pub(super) fn stable_file_identity(file: &File) -> Option<(u64, u128)> {
 /// Whether a file system keeps a file's ID when the file is renamed inside a volume. FAT and
 /// exFAT derive the ID from the directory entry, which a rename can move.
 pub(super) fn keeps_file_ids(file_system: &str) -> bool {
-    ["NTFS", "ReFS"].iter().any(|s| s.eq_ignore_ascii_case(file_system))
+    ["NTFS", "ReFS"]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(file_system))
 }
 
 fn volume(path: &Path) -> io::Result<Vec<u16>> {
@@ -104,19 +173,7 @@ fn volume(path: &Path) -> io::Result<Vec<u16>> {
 }
 
 fn wide(path: &Path) -> io::Result<Vec<u16>> {
-    let absolute =
-        path.canonicalize().or_else(|_| {
-            let parent = path
-                .parent()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Path has no parent"))?
-                .canonicalize()?;
-            Ok::<_, io::Error>(parent.join(
-                path.file_name().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "Path has no name")
-                })?,
-            ))
-        })?;
-    let mut path: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
     if path.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

@@ -56,12 +56,8 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn spawn(
-        root: &Path,
-        updates: mpsc::SyncSender<Input>,
-        launcher: Launcher,
-    ) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::default(), Some(launcher))
+    pub(super) fn spawn(root: &Path, updates: mpsc::SyncSender<Input>) -> io::Result<Self> {
+        Self::spawn_with(root, updates, fail::Hooks::default())
     }
 
     /// A worker on the real pipeline with one fault injected.
@@ -70,9 +66,8 @@ impl Worker {
         root: &Path,
         updates: mpsc::SyncSender<Input>,
         fault: InjectedFault,
-        launcher: Option<Launcher>,
     ) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::inject(fault), launcher)
+        Self::spawn_with(root, updates, fail::Hooks::inject(fault))
     }
 
     /// A worker on the fixture pipeline.
@@ -81,16 +76,14 @@ impl Worker {
         root: &Path,
         updates: mpsc::SyncSender<Input>,
         fault: Option<InjectedFault>,
-        launcher: Option<Launcher>,
     ) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::fixture(fault), launcher)
+        Self::spawn_with(root, updates, fail::Hooks::fixture(fault))
     }
 
     fn spawn_with(
         root: &Path,
         updates: mpsc::SyncSender<Input>,
         hooks: fail::Hooks,
-        launcher: Option<Launcher>,
     ) -> io::Result<Self> {
         let (send, effects) = mpsc::channel();
         let root = root.to_owned();
@@ -108,7 +101,6 @@ impl Worker {
                     drops: RecordingDrops::default(),
                     running: None,
                     published: false,
-                    launcher,
                     hooks,
                 }
                 .run(effects, updates);
@@ -170,8 +162,6 @@ struct Session {
     drops: RecordingDrops,
     running: Option<Selection>,
     published: bool,
-    /// How a published recording is handed to the completion process; `None` completes nothing.
-    launcher: Option<Launcher>,
     hooks: fail::Hooks,
 }
 
@@ -251,7 +241,13 @@ impl Session {
                     .as_ref()
                     .filter(|prepared| prepared.request == target)
                     .ok_or_else(|| diagnostic("reserve", "The target is unavailable"))?;
-                let started = reserve(&self.root, self.identity, target.bounds, options)?;
+                let started = reserve(
+                    &self.root,
+                    self.identity,
+                    target.bounds,
+                    options,
+                    target.source_metadata(),
+                )?;
                 let id = started.id;
                 self.recording = Some(started);
                 self.reservation_made = true;
@@ -312,14 +308,7 @@ impl Session {
             }
             Effect::Finalize => {
                 self.publish()?;
-                // The recording is durable: say so first. Its completion (thumbnail, folder
-                // copy, editor) runs in a process of its own and is never waited for here, so
-                // this effect settles at once and the recorder can exit.
-                notify(Published);
-                if let (Some(recording), Some(launcher)) = (&self.recording, &mut self.launcher) {
-                    launcher(&self.root, recording.id);
-                }
-                None
+                Some(Published)
             }
             Effect::Discard | Effect::DiscardEmpty => {
                 self.running = None;
@@ -462,6 +451,22 @@ enum PreparedSource {
 }
 
 impl PreparedTarget {
+    fn source_metadata(&self) -> mdcap_capture::Source {
+        let handle = match self.request {
+            Target::Window { handle, .. } => handle as usize,
+            Target::Display(_) | Target::Region { .. } => {
+                let foreground = mdcap_capture::foreground();
+                if !mdcap_capture::recording_window_bounds(foreground)
+                    .is_ok_and(|bounds| bounds.intersect(self.bounds).is_some())
+                {
+                    return mdcap_capture::Source::default();
+                }
+                foreground
+            }
+        };
+        mdcap_capture::foreground_source(handle)
+    }
+
     fn resolve(request: Target) -> Result<Self, Reason> {
         let (id, region) = match request {
             Target::Display(id) => (id, None),
@@ -511,13 +516,17 @@ pub(super) fn reserve(
     identity: Option<(u32, u64)>,
     bounds: Rect,
     options: Options,
+    source: mdcap_capture::Source,
 ) -> Result<StartedRecording, Reason> {
     std::fs::create_dir_all(root).map_err(|e| io_diagnostic("reserve", e))?;
     ensure_free_space(root, &SystemFreeSpace).map_err(|e| diagnostic("free space", e))?;
     let time_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    let fields = mdcap_library::local_fields(time_ms).map_err(|e| io_diagnostic("reserve", e))?;
+    let mut fields =
+        mdcap_library::local_fields(time_ms).map_err(|e| io_diagnostic("reserve", e))?;
+    fields.app = source.app;
+    fields.title = source.title;
     let mut extra = format!(
         "codec={:?}\nframe_rate={:?}\ncursor={}\n",
         options.codec,

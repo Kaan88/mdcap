@@ -612,6 +612,47 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
     Ok(list)
 }
 
+/// Probes just the recorder leases. Completion checks this repeatedly during a copy, so
+/// there is no journal read or examination of capture contents here.
+pub(crate) fn any_recording_lease(root: &Path) -> io::Result<bool> {
+    let tmp = root.join("tmp");
+    if !tmp.try_exists()? {
+        return Ok(false);
+    }
+    let _journal = lock_journal(root)?;
+    for entry in fs::read_dir(tmp)? {
+        let path = entry?.path();
+        if marker_id(&path).is_some() && lease_held(&path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks a take's own lease before exposing its finished files to completion.
+pub(crate) fn recording_lease_held(root: &Path, id: CaptureId) -> io::Result<bool> {
+    lease_held(&root.join("tmp").join(format!("{id}.{MARKER_EXTENSION}")))
+}
+
+fn lease_held(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !crate::is_reparse_point(&meta) => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 /// Takes the exclusive lease of a dead recording for recovery, under the journal lock.
 /// `None` when the marker is gone, a discard is pending, or someone else holds the lease.
 pub fn claim_recording(root: &Path, id: CaptureId) -> io::Result<Option<ClaimedRecording>> {
