@@ -14,6 +14,7 @@
 //!   --app <file>       the capture child instead of mdcap-app.exe beside mdcap.exe
 //!   --log <file>       the log instead of %LOCALAPPDATA%\mdcap\log\resident.log
 //!   --instance <name>  a separate resident (its own mutex and window), for tests
+//!   --library <dir>   an isolated recovery library, requires --instance
 //! ```
 //!
 //! A request travels to the running instance as the text of a `WM_COPYDATA` message
@@ -35,6 +36,8 @@ pub struct Options {
     pub log: Option<String>,
     /// `--instance`: a name that keeps a test resident apart from the real one.
     pub instance: Option<String>,
+    /// `--library`: an explicit recovery library for a named test instance.
+    pub library: Option<String>,
 }
 
 /// What the command line asks for.
@@ -128,6 +131,7 @@ where
             "--keys" => options.keys = Some(value("--keys")?),
             "--app" => options.app = Some(value("--app")?),
             "--log" => options.log = Some(value("--log")?),
+            "--library" => options.library = Some(value("--library")?),
             "--instance" => {
                 let name = value("--instance")?;
                 if !name
@@ -157,6 +161,9 @@ where
         }
         i += 1;
     }
+    if options.library.is_some() && options.instance.is_none() {
+        return Err("--library requires an isolated --instance".into());
+    }
     Ok((command.unwrap_or(Command::Run), options))
 }
 
@@ -184,6 +191,16 @@ mod tests {
             parse(Vec::<String>::new()).unwrap(),
             (Command::Run, Options::default())
         );
+    }
+
+    #[test]
+    fn recovery_library_requires_an_isolated_instance() {
+        assert!(parse(["--library", "test library"]).is_err());
+        let (command, options) =
+            parse(["--library", "test library", "--instance", "r14e"]).unwrap();
+        assert_eq!(command, Command::Run);
+        assert_eq!(options.instance.as_deref(), Some("r14e"));
+        assert_eq!(options.library.as_deref(), Some("test library"));
     }
 
     #[test]
