@@ -400,6 +400,36 @@ fn local_confirm_discards_the_take() {
 }
 
 #[test]
+fn controls_failure_survives_a_later_warning_and_wire_roundtrip() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    accept(&mut host, &mut client);
+    host.local(ui::Action::Unavailable);
+    host.worker_update(WorkerUpdate {
+        selection: SELECTION,
+        settled: false,
+        event: Some(WorkerEvent::Warning(Some(Reason::Diagnostic {
+            operation: "capture border".into(),
+            detail: "denied".into(),
+            code: None,
+        }))),
+    });
+    let status = host.recorder().status().clone();
+    assert!(status.controls_unavailable);
+    assert!(
+        matches!(&status.reason, Some(Reason::Diagnostic { operation, .. }) if operation == "capture border")
+    );
+    let encoded = FromRecorder::Status(status.clone()).encode().unwrap();
+    assert_eq!(
+        FromRecorder::decode(&encoded).unwrap(),
+        FromRecorder::Status(status)
+    );
+}
+
+#[test]
 fn stale_local_confirmation_cannot_discard_a_new_prompt() {
     let root = scratch();
     let mut host = host(&root);

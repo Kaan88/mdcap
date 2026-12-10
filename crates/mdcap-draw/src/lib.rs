@@ -683,15 +683,6 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                 pal.text,
                 (left - 38.0).max(0.0),
             );
-            if !state.confirm && left > 330.0 {
-                for (i, h) in [5.0, 9.0, 13.0, 9.0, 5.0].into_iter().enumerate() {
-                    p.rbox(
-                        BoxRect::new(r.x + left - 32.0 + i as f32 * 5.0, r.cy() - h / 2.0, 3.0, h),
-                        1.0,
-                        pal.faint,
-                    );
-                }
-            }
             for i in 0..2 {
                 let slot = BoxRect::new(
                     r.x + left + if i == 0 { 0.0 } else { 85.0 },

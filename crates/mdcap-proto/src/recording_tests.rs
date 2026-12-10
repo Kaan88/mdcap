@@ -75,6 +75,7 @@ fn populated_status(phase: Phase) -> Status {
             code: Some(i32::MIN),
         }),
         sound_level: None,
+        controls_unavailable: false,
         kept_100ns: None,
     }
 }
@@ -675,6 +676,7 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
         }),
         kept_100ns: None,
         sound_level: None,
+        controls_unavailable: false,
     };
     for (line, expected) in [
         (

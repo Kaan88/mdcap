@@ -318,6 +318,19 @@ impl<W: Effects> Host<W> {
         let Some(selection) = status.selection else {
             return Vec::new();
         };
+        if action == ui::Action::Unavailable {
+            return self.worker_update(WorkerUpdate {
+                selection,
+                settled: false,
+                event: Some(WorkerEvent::Warning(Some(
+                    mdcap_model::recording::Reason::Diagnostic {
+                        operation: "recording controls".into(),
+                        detail: "controls could not be presented safely".into(),
+                        code: None,
+                    },
+                ))),
+            });
+        }
         let command = match action {
             ui::Action::Stop => Command::SetDesired {
                 selection,
@@ -329,6 +342,7 @@ impl<W: Effects> Host<W> {
                 confirmation,
                 confirm,
             },
+            ui::Action::Unavailable => unreachable!(),
         };
         self.local_sequence += 1;
         let request = Request {

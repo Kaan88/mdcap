@@ -49,7 +49,25 @@ impl RecordingView {
         let diagnostic = |operation: &str, detail: &str, code: Option<i32>| {
             format!("{operation}: {detail} (code {code:?})")
         };
-        let notice = match (&status.phase, &status.reason, status.kept_100ns) {
+        let notice =
+            if status.controls_unavailable
+                && matches!(
+                    status.phase,
+                    Phase::Starting | Phase::Running | Phase::Paused
+                )
+                && !self.notices.contains(&(status.session.0, 7))
+            {
+                Some((
+                    7,
+                    Notice {
+                        text:
+                            "Recording controls could not be shown. Use the tray to stop recording."
+                                .into(),
+                        detail: None,
+                    },
+                ))
+            } else {
+                match (&status.phase, &status.reason, status.kept_100ns) {
             (
                 Phase::Failed,
                 Some(Reason::DiscardFailed {
@@ -155,7 +173,8 @@ impl RecordingView {
                 },
             )),
             _ => None,
-        };
+        }
+            };
         let notice = notice.and_then(|(kind, notice)| {
             let key = (status.session.0, kind);
             if self.notices.contains(&key) {
@@ -276,6 +295,25 @@ mod tests {
         value.reason = Some(Reason::Diagnostic {
             operation: "recording controls".into(),
             detail: "exclusion unavailable".into(),
+            code: None,
+        });
+        assert!(
+            view.update(value.clone(), 0)
+                .unwrap()
+                .text
+                .contains("controls")
+        );
+        assert!(view.update(value, 1).is_none());
+    }
+
+    #[test]
+    fn retained_controls_failure_is_not_hidden_by_other_warning() {
+        let mut view = RecordingView::default();
+        let mut value = status(Phase::Running);
+        value.controls_unavailable = true;
+        value.reason = Some(Reason::Diagnostic {
+            operation: "capture border".into(),
+            detail: "denied".into(),
             code: None,
         });
         assert!(

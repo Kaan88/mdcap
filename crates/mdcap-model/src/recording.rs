@@ -265,6 +265,8 @@ pub struct Status {
     pub kept_100ns: Option<u64>,
     /// Recent sound level in percent (0 to 100), when the recording has sound.
     pub sound_level: Option<u8>,
+    /// The recorder could not provide usable on-screen controls during this take.
+    pub controls_unavailable: bool,
 }
 
 impl Status {
@@ -418,6 +420,7 @@ impl Recorder {
                 reason: None,
                 kept_100ns: None,
                 sound_level: None,
+                controls_unavailable: false,
             },
             initial_monitor: None,
             target: None,
@@ -925,6 +928,10 @@ impl Recorder {
                         | Phase::Finalizing
                 ) =>
             {
+                if matches!(&reason, Some(Reason::Diagnostic { operation, .. }) if operation == "recording controls")
+                {
+                    self.status.controls_unavailable = true;
+                }
                 // A warning update never erases a typed notice the user has yet to see.
                 let current = self.status.reason.as_ref();
                 let keep = if reason.is_some() {
