@@ -66,8 +66,20 @@ function Assert-RemoteDirectoryAcl([string]$Path, [string]$Reader = '', [switch]
     if ($Reader) {
         $expected = @((New-RemoteDirectoryAcl $Reader -Output:$Output).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
         $observed = @( $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) )
+        # Windows turns a noninherited OWNER RIGHTS ACE inherit-only when the owner changes,
+        # and .NET then omits it. The owner is Administrators or SYSTEM (checked above), so a
+        # missing OWNER RIGHTS entry grants the interactive account nothing. Compare every
+        # other entry exactly, and allow OWNER RIGHTS only as the expected read-permissions grant.
+        $ownerRights = 'S-1-3-4'
         $properties = 'IdentityReference','FileSystemRights','AccessControlType','InheritanceFlags','PropagationFlags','IsInherited'
-        if (Compare-Object $expected $observed -Property $properties) { throw "Unexpected account grants on $Path" }
+        $expectedRest = @($expected | Where-Object { $_.IdentityReference.Value -ne $ownerRights })
+        $observedRest = @($observed | Where-Object { $_.IdentityReference.Value -ne $ownerRights })
+        $ownerGrant = @($expected | Where-Object { $_.IdentityReference.Value -eq $ownerRights })
+        $ownerSeen = @($observed | Where-Object { $_.IdentityReference.Value -eq $ownerRights })
+        if (Compare-Object $expectedRest $observedRest -Property $properties) { throw "Unexpected account grants on $Path" }
+        if ($ownerSeen.Count -gt 1 -or ($ownerSeen.Count -eq 1 -and (Compare-Object $ownerGrant $ownerSeen -Property $properties))) {
+            throw "Unexpected account grants on $Path"
+        }
     }
 }
 
