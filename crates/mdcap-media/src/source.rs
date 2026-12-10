@@ -234,13 +234,17 @@ pub trait CaptureSource {
     /// The size of the pictures delivered (even for a region), in pixels.
     fn size(&self) -> (u32, u32);
     /// The visible size of the pictures: `size` less at most one padded pixel each way.
-    fn visible_size(&self) -> (u32, u32) { self.size() }
+    fn visible_size(&self) -> (u32, u32) {
+        self.size()
+    }
     /// Where the border request stands. It changes as the answer arrives.
     fn border(&self) -> &BorderOutcome;
     /// Counters since the source was opened.
     fn stats(&self) -> SourceStats;
     /// Capture timestamps for pictures skipped independently of a returned frame.
-    fn take_lost_frames(&mut self) -> Vec<i64> { Vec::new() }
+    fn take_lost_frames(&mut self) -> Vec<i64> {
+        Vec::new()
+    }
     /// Waits up to `timeout` for the next picture; `None` if none came in time. A pending
     /// border answer is handled here.
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, SourceError>;
@@ -659,7 +663,11 @@ pub(crate) fn create_device(
 /// shown, which counts against the 20 ms sound sync budget. The pacer applies the ceiling.
 /// Builds before Windows 11 24H2 lack the setting and keep the default.
 pub(crate) fn every_composition(session: &GraphicsCaptureSession) {
-    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+    if let Err(error) = session.SetMinUpdateInterval(TimeSpan { Duration: 0 }) {
+        eprintln!(
+            "record: requesting every WGC composition failed; system cadence retained: {error}"
+        );
+    }
 }
 
 /// Starts the borderless access request without waiting, when asked.

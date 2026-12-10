@@ -108,12 +108,7 @@ impl Loopback {
                         ring: ring.clone(),
                         failure: failure.clone(),
                     };
-                    let result = capture(&stop, &level, &ring, ready_tx);
-                    if let Err(e) = &result {
-                        *failure.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(e.to_string());
-                    }
-                    result
+                    capture(&stop, &level, &ring, &failure, ready_tx)
                 })?
         };
         match ready_rx.recv() {
@@ -184,12 +179,20 @@ impl Loopback {
 
     /// Stops, leaves what was captured in the ring (also after a failure, whose error is
     /// then returned) and reports the counters.
-    pub fn stop(mut self) -> AudioResult<Counters> {
+    pub fn stop(self) -> AudioResult<Counters> {
+        self.stop_report().0
+    }
+
+    /// Stops the capture and separately reports an error that interrupted packet delivery.
+    pub fn stop_report(mut self) -> (AudioResult<Counters>, Option<String>) {
         self.stop.store(true, Ordering::SeqCst);
-        match self.thread.take() {
-            Some(t) => t.join().map_err(|_| "the audio thread panicked")?,
+        let result = match self.thread.take() {
+            Some(t) => t
+                .join()
+                .unwrap_or_else(|_| Err("the audio thread panicked".into())),
             None => Err("already stopped".into()),
-        }
+        };
+        (result, self.failure())
     }
 }
 
@@ -249,6 +252,7 @@ fn capture(
     stop: &AtomicBool,
     level: &Level,
     ring: &Ring,
+    failure: &Mutex<Option<String>>,
     ready: mpsc::Sender<Ready>,
 ) -> AudioResult<Counters> {
     let setup = || -> AudioResult<_> {
@@ -371,6 +375,9 @@ fn capture(
         }
         Ok(())
     })();
+    if let Err(error) = &run {
+        *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
+    }
     let stopped = unsafe { client.Stop() }.map_err(Into::into);
     run.and(stopped)?;
     let mut counters = segmenter.counters.clone();

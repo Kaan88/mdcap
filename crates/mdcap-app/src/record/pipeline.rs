@@ -1,7 +1,7 @@
 //! Capture, pacing, encoding and durable fragment submission on the media worker.
 
 use super::*;
-use audio::{Audio, Message, Reorder, SoundLoss};
+use audio::{Audio, AudioSetup, Message, Reorder, SoundLoss};
 use display::{Change, DisplayWatch};
 use mdcap_capture::Clock;
 use mdcap_media::{
@@ -24,6 +24,7 @@ const INPUT_CREDIT_WAIT: Duration = Duration::from_millis(5);
 const FINAL_INPUT_WAIT: Duration = Duration::from_millis(100);
 const ENCODER_DRAIN: Duration = Duration::from_secs(2);
 const KEY_DEADLINE: Duration = Duration::from_secs(3);
+const AUDIO_PROGRESS_LIMIT: Duration = Duration::from_secs(2);
 const REPORT_EVERY: u64 = HNS_PER_SEC / 4;
 
 pub(super) struct Pipeline {
@@ -37,6 +38,7 @@ pub(super) struct Pipeline {
     pacer: Pacer,
     output: Output,
     audio: Option<Audio>,
+    audio_progress: Instant,
     sound_lost: SoundLoss,
     reorder: Reorder,
     clock: Clock,
@@ -66,9 +68,15 @@ impl Pipeline {
         recording: &StartedRecording,
         hooks: &fail::Hooks,
     ) -> Result<Self, Reason> {
+        let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
+        let audio_setup = (options.sound == Sound::System).then(|| AudioSetup::begin(clock));
         let source: Box<dyn CaptureSource>;
         let (refresh, white, display) = match &target.source {
-            PreparedSource::Display { id, display, capture } => {
+            PreparedSource::Display {
+                id,
+                display,
+                capture,
+            } => {
                 let (refresh, white, watched) = mdcap_capture::recording_display_mode(*display)
                     .map_err(|e| diagnostic("display mode", e))?;
                 source = Box::new(
@@ -84,7 +92,9 @@ impl Pipeline {
                     .map_err(|e| diagnostic("prepare capture", e))?,
                 );
                 if white.is_none() {
-                    eprintln!("record: SDR white unavailable; using 80 nits for display conversion");
+                    eprintln!(
+                        "record: SDR white unavailable; using 80 nits for display conversion"
+                    );
                 }
                 (refresh, white.unwrap_or(1.0), Some(watched))
             }
@@ -107,7 +117,11 @@ impl Pipeline {
             FrameRate::Fps120 => (Ceiling::Fps(120), 120),
             FrameRate::Display if refresh > 1 => {
                 // A followed window can move to a faster display after H.264 negotiation.
-                let pace = if display.is_none() { Ceiling::Fps(refresh) } else { Ceiling::Display };
+                let pace = if display.is_none() {
+                    Ceiling::Fps(refresh)
+                } else {
+                    Ceiling::Display
+                };
                 (pace, refresh)
             }
             FrameRate::Display => return Err(diagnostic("display mode", "Unknown refresh rate")),
@@ -124,28 +138,23 @@ impl Pipeline {
         ) = visible;
         let encoder = Encoder::new(source.device(), &encoder_options)
             .map_err(|e| diagnostic("prepare H.264", e))?;
-        let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
         // A sound request the machine cannot honour (no endpoint, no AAC encoder, a hung
         // audio stack) warns and continues as a video-only take instead of failing Accept.
-        let (audio, sound_lost) = match (options.sound == Sound::System)
-            .then(|| Audio::prepare(clock))
+        let (mut audio, mut sound_lost) = match audio_setup
+            .map(|setup| setup.and_then(AudioSetup::complete))
             .transpose()
         {
             Ok(audio) => (audio, None),
             Err(reason) => (None, Some(reason)),
         };
-        let mux = FragmentWriter::new_at(
-            VideoFormat {
-                codec: Codec::H264,
-                colour: ColourBoxes {
-                    colour: Some(Colour::bt709()),
-                    ..Default::default()
-                },
-            },
-            audio.as_ref().map(|audio| audio.config.as_slice()),
-            Cutting::Caller,
-            0,
-        )
+        let mux = match new_mux(audio.as_ref().map(|audio| audio.config.as_slice())) {
+            Err(mdcap_mux::Error::BadAudioConfig) if audio.is_some() => {
+                audio = None;
+                sound_lost = Some(diagnostic("prepare AAC", mdcap_mux::Error::BadAudioConfig));
+                new_mux(None)
+            }
+            result => result,
+        }
         .and_then(|mux| mux.with_nominal_frame_duration((HNS_PER_SEC / u64::from(fps)) as i64))
         .map_err(|e| diagnostic("prepare MP4", e))?
         .with_visible_size(visible.0, visible.1);
@@ -165,6 +174,7 @@ impl Pipeline {
             pacer: Pacer::new(ceiling).expect("positive FPS"),
             output: Output::new(mux, file, events),
             audio,
+            audio_progress: Instant::now(),
             sound_lost: SoundLoss::new(sound_lost),
             reorder: Reorder::default(),
             clock,
@@ -209,6 +219,7 @@ impl CapturePipeline for Pipeline {
             self.lose_sound(reason);
         }
         self.gate = Some(gate);
+        self.audio_progress = Instant::now();
         self.encoder_pending = true;
         Ok(())
     }
@@ -235,8 +246,15 @@ impl CapturePipeline for Pipeline {
         self.mux_outputs()?;
         self.report_audio_warning(notify);
         result.map_err(|e| diagnostic("poll encoder", e))?;
-        if self.checkpoint.as_ref().is_some_and(|key| key.requested.elapsed() >= KEY_DEADLINE) {
-            return Err(diagnostic("encode video", "The encoder did not produce a checkpoint key frame"));
+        if self
+            .checkpoint
+            .as_ref()
+            .is_some_and(|key| key.requested.elapsed() >= KEY_DEADLINE)
+        {
+            return Err(diagnostic(
+                "encode video",
+                "The encoder did not produce a checkpoint key frame",
+            ));
         }
         let now = self.clock.hundred_ns(gate, self.clock.now());
         match self.display.as_ref().and_then(DisplayWatch::change) {
@@ -273,7 +291,11 @@ impl CapturePipeline for Pipeline {
             let Some(time) = capture_time(self.clock, gate, frame.qpc, first) else {
                 return Ok(true);
             };
-            if self.latest.as_ref().is_some_and(|latest| frame.qpc <= latest.qpc) {
+            if self
+                .latest
+                .as_ref()
+                .is_some_and(|latest| frame.qpc <= latest.qpc)
+            {
                 return Ok(true);
             }
             let decision = self.pacer.offer(time);
@@ -348,14 +370,19 @@ impl CapturePipeline for Pipeline {
         self.drain_encoder()?;
         if let Some(audio) = self.audio.take()
             && self.output.has_video()
-            && let Err(reason) = audio.drain(|packet| self.output.push_audio(&packet))
+            && let Err(reason) = audio.drain(|packet| {
+                self.output.push_audio(&packet);
+            })
         {
             self.lose_sound(reason);
         }
         self.report_audio_warning(notify);
         self.flush_reorder()?;
         if self.accepted > 0 && !self.output.has_video() {
-            return Err(diagnostic("encode video", "The encoder did not produce an initial IDR"));
+            return Err(diagnostic(
+                "encode video",
+                "The encoder did not produce an initial IDR",
+            ));
         }
         self.output.finish(Some(end))?;
         self.report(elapsed, notify);
@@ -456,7 +483,13 @@ impl Pipeline {
             // checkpoint pending and give the transform its input without a key request.
             Ok(Submit::KeyWait) => {
                 self.pacer.force_key();
-                self.encoder.submit_with_key_wait(texture, time, false, Duration::ZERO, &mut self.outputs)
+                self.encoder.submit_with_key_wait(
+                    texture,
+                    time,
+                    false,
+                    Duration::ZERO,
+                    &mut self.outputs,
+                )
             }
             other => other,
         };
@@ -490,7 +523,7 @@ impl Pipeline {
             self.missed_keys = missed;
             self.pacer.force_key();
         }
-        if self.output.has_video() {
+        if self.gate.is_some() && self.output.has_video() {
             self.poll_audio();
         }
         if self.audio.is_none() {
@@ -524,14 +557,20 @@ impl Pipeline {
         for _ in 0..32 {
             let reason = match audio.packets.try_recv() {
                 Ok(Message::Packet(packet)) => {
-                    self.reorder.audio_packet(&packet);
-                    self.output.push_audio(&packet);
+                    self.audio_progress = Instant::now();
+                    if self.output.push_audio(&packet) {
+                        self.reorder.audio_packet(&packet);
+                    }
                     continue;
                 }
                 Ok(Message::Failed(reason)) => reason,
-                // Only after stop; `drain` reads it.
-                Ok(Message::Done) | Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) if self.gate.is_none() => return,
+                Ok(Message::Done) => diagnostic("audio worker", "Sound ended before Stop"),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if self.audio_progress.elapsed() < AUDIO_PROGRESS_LIMIT {
+                        return;
+                    }
+                    diagnostic("audio worker", "No system sound packets reached the recorder")
+                }
                 Err(error) => diagnostic("audio worker", error),
             };
             self.lose_sound(reason);
@@ -554,7 +593,13 @@ impl Pipeline {
 
     fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
         if let Some(reason) = self.sound_lost.report() {
-            notify(WorkerEvent::Warning(Some(reason)));
+            let detail = match reason {
+                Reason::Diagnostic {
+                    operation, detail, ..
+                } => format!("{operation}: {detail}"),
+                reason => format!("{reason:?}"),
+            };
+            notify(WorkerEvent::SoundWarning(detail));
         }
     }
 
@@ -570,6 +615,21 @@ impl Pipeline {
             ));
         }
     }
+}
+
+fn new_mux(config: Option<&[u8]>) -> Result<FragmentWriter, mdcap_mux::Error> {
+    FragmentWriter::new_at(
+        VideoFormat {
+            codec: Codec::H264,
+            colour: ColourBoxes {
+                colour: Some(Colour::bt709()),
+                ..Default::default()
+            },
+        },
+        config,
+        Cutting::Caller,
+        0,
+    )
 }
 
 struct PendingKey {
@@ -628,9 +688,15 @@ mod tests {
 
     #[test]
     fn a_natural_idr_only_satisfies_a_checkpoint_at_or_after_its_target() {
-        let pending = PendingKey { time: 100, requested: Instant::now() };
+        let pending = PendingKey {
+            time: 100,
+            requested: Instant::now(),
+        };
         let mut frame = EncodedFrame {
-            data: Vec::new(), time: 99, key: true, key_requested: false,
+            data: Vec::new(),
+            time: 99,
+            key: true,
+            key_requested: false,
         };
         assert!(!pending.matches(&frame));
         frame.time = 101;

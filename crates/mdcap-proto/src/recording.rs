@@ -425,7 +425,7 @@ impl Line {
     }
 
     fn status(&mut self, status: &Status) -> Result<(), FrameError> {
-        let tail = match (status.sound_level, status.kept_100ns) {
+        let mut tail = match (status.sound_level, status.kept_100ns) {
             (level, Some(end)) => {
                 let level =
                     level.map_or_else(|| "-".to_owned(), |level| level.min(100).to_string());
@@ -434,6 +434,14 @@ impl Line {
             (Some(level), None) => format!("\t{}", level.min(100)),
             (None, None) => String::new(),
         };
+        if let Some(warning) = &status.sound_warning {
+            use std::fmt::Write;
+            if tail.is_empty() {
+                tail.push_str("\t-");
+            }
+            let (warning, _) = escaped_prefix(warning, 512);
+            let _ = write!(tail, "\tsound-warning\t{}", escape(warning));
+        }
         self.field(status.session.0);
         self.field(status.sequence);
         match status.selection {
@@ -776,6 +784,11 @@ impl<'line> Fields<'_, 'line> {
                 .first()
                 .and_then(|field| field.parse::<u8>().ok())
                 .map(|level| level.min(100)),
+            sound_warning: match self.0 {
+                [_, "kept", _, "sound-warning", warning, ..]
+                | [_, "sound-warning", warning, ..] => super::unescape(warning),
+                _ => None,
+            },
             kept_100ns: match self.0 {
                 [_, "kept", duration, ..] => duration.parse().ok().filter(|&end| end > 0),
                 _ => None,

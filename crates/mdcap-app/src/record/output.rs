@@ -6,7 +6,7 @@ use mdcap_library::{RecEvent, RecFileWorker};
 use mdcap_media::encoder::EncodedFrame;
 use mdcap_model::recording::DurableProgress;
 use mdcap_mux::{
-    fragment::{FragmentWriter, VIDEO_TIMESCALE, VideoSample},
+    fragment::{AudioOutcome, FragmentWriter, VIDEO_TIMESCALE, VideoSample},
     movie::to_100ns,
     sink::FragmentBatch,
 };
@@ -61,7 +61,10 @@ impl Output {
         if !(frame.key && cut_here)
             && self.fragment_video_bytes.saturating_add(frame.data.len()) > MAX_FRAGMENT_VIDEO_BYTES
         {
-            return Err(diagnostic("mux video", "No key frame before the fragment size limit"));
+            return Err(diagnostic(
+                "mux video",
+                "No key frame before the fragment size limit",
+            ));
         }
         let bytes = self
             .mux
@@ -80,8 +83,20 @@ impl Output {
         self.queue(bytes)
     }
 
-    pub(super) fn push_audio(&mut self, packet: &AacPacket) {
-        self.mux.push_audio(&packet.data, packet.time_100ns);
+    pub(super) fn push_audio(&mut self, packet: &AacPacket) -> bool {
+        match self.mux.push_audio(&packet.data, packet.time_100ns) {
+            AudioOutcome::Accepted => true,
+            AudioOutcome::Dropped(reason) => {
+                let drops = self.mux.dropped_audio();
+                if drops.is_power_of_two() {
+                    eprintln!(
+                        "record: {drops} AAC packets dropped by mux; last reason: {reason:?}"
+                    );
+                }
+                false
+            }
+            AudioOutcome::Trimmed | AudioOutcome::Ignored => false,
+        }
     }
 
     pub(super) fn finish(&mut self, end: Option<i64>) -> Result<(), Reason> {
