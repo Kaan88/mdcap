@@ -39,8 +39,14 @@ if ($DryRun) {
 
 . (Join-Path $PSScriptRoot 'live-batch-poll.ps1')
 
-$ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
-$scp = (Get-Command scp.exe -ErrorAction Stop).Source
+function Get-WindowsOpenSshExecutable([string]$Name) {
+    $inbox = Join-Path $env:SystemRoot "System32\OpenSSH\$Name.exe"
+    if (Test-Path -LiteralPath $inbox -PathType Leaf) { return $inbox }
+    return (Get-Command "$Name.exe" -CommandType Application -ErrorAction Stop).Source
+}
+
+$ssh = Get-WindowsOpenSshExecutable 'ssh'
+$scp = Get-WindowsOpenSshExecutable 'scp'
 $sshOptions = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10',
     '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2')
 $peer = "$SshUser@$ComputerName"
@@ -129,7 +135,8 @@ function Invoke-Remote([string]$Body) {
         [Environment]::NewLine + $Body + [Environment]::NewLine + '} catch { [Console]::Error.WriteLine($_); exit 1 }'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($remoteCode))
     if ($encoded.Length -gt 7400) { throw 'SSH payload exceeds the cmd command length.' }
-    Invoke-Ssh "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    # cmd expands SystemRoot on the laptop, independently of this PC's environment.
+    Invoke-Ssh ('"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {0}' -f $encoded)
 }
 
 function Invoke-HostAction([string]$Action) {
@@ -168,7 +175,7 @@ function Wait-Request([string]$Kind, [int]$Minutes) {
     do {
         # The default SSH shell is cmd. The PID check detects a killed task
         # without waiting for the scheduler's overall execution deadline.
-        $reply = Invoke-Ssh ('if exist {0} (echo DONE&type {0}) else (if exist {1} (echo STARTED&type {1}&echo.&for /f %p in ({1}) do @tasklist.exe /FI "PID eq %p" /FO CSV /NH) else (echo STARTING))' -f $done, $started)
+        $reply = Invoke-Ssh ('if exist {0} (echo DONE&type {0}) else (if exist {1} (echo STARTED&type {1}&echo.&for /f %p in ({1}) do @"%SystemRoot%\System32\tasklist.exe" /FI "PID eq %p" /FO CSV /NH) else (echo STARTING))' -f $done, $started)
         $poll = ConvertFrom-BatchPoll $reply
         switch ($poll.State) {
             Done { return [pscustomobject]@{ ExitCode = $poll.ExitCode; Failure = $null } }
@@ -216,6 +223,8 @@ if (`$d.Clean) { [IO.File]::WriteAllText((Join-Path `$d.Control 'clean.request')
 }
 
 function Send-Source {
+    # Git Bash puts GNU tar first on PATH. It interprets C: as a remote archive host.
+    $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     $stage = Join-Path $temp "mdcap-live-batch-$id"
     $source = Join-Path $stage 'src'
@@ -225,7 +234,7 @@ function Send-Source {
         $bundle = Join-Path $stage 'source.tar.gz'
         & git.exe -C $repo archive --format=tar "--output=$archive" $data.Commit
         if ($LASTEXITCODE -ne 0) { throw 'git archive failed.' }
-        & tar.exe -xf $archive -C $source
+        & $tarExe -xf $archive -C $source
         if ($LASTEXITCODE -ne 0) { throw 'Source archive extraction failed.' }
         $config = Join-Path $source '.cargo\config.toml'
         if (Test-Path -LiteralPath (Join-Path $source '.cargo')) { throw 'Archived source has its own .cargo directory; reconcile it with the vendor configuration.' }
@@ -260,7 +269,7 @@ function Send-Source {
         }
         [IO.Directory]::CreateDirectory((Split-Path -Parent $config)) | Out-Null
         [IO.File]::WriteAllText($config, $replaceConfig)
-        & tar.exe -czf $bundle -C $source .
+        & $tarExe -czf $bundle -C $source .
         if ($LASTEXITCODE -ne 0) { throw 'Vendored archive compression failed.' }
         Invoke-Scp @($bundle, (Get-ScpPath $remoteTar))
     } finally {

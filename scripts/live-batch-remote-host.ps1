@@ -103,7 +103,7 @@ function Start-RequestTask([string]$Name, [switch]$Recovery) {
     $taskAction = New-ScheduledTaskAction -Execute $ps -Argument $params
     # No trigger. A request runs only after this explicit /Run.
     Register-ScheduledTask -TaskPath '\' -TaskName $Name -Action $taskAction -Principal $principal -Settings $settings | Out-Null
-    & schtasks.exe /Run /TN "\$Name"
+    & (Join-Path $env:SystemRoot 'System32\schtasks.exe') /Run /TN "\$Name"
     if ($LASTEXITCODE -ne 0) { throw "Could not start interactive task $Name. Verify that $($config.RunAs) is signed in." }
 }
 
@@ -181,7 +181,7 @@ switch ($Action) {
         [IO.Directory]::CreateDirectory($staging) | Out-Null
         [IO.Directory]::CreateDirectory($source) | Out-Null
         try {
-            & tar.exe -xzf $tar -C $staging
+            & (Join-Path $env:SystemRoot 'System32\tar.exe') -xzf $tar -C $staging
             if ($LASTEXITCODE -ne 0) { throw 'Vendored source extraction failed.' }
             Assert-PlainPath (Join-Path $source 'target')
             foreach ($required in 'live-batch-task.ps1', 'live-batch-restore.ps1', 'live-batch-parse.ps1') {
@@ -209,7 +209,7 @@ switch ($Action) {
                 }
             }
             $excluded = if ($vendorCached) { @('target', 'vendor') } else { @('target') }
-            & robocopy.exe $staging $source /MIR /XJ /SL /XD @excluded /R:2 /W:1 /NFL /NDL /NJH /NJS
+            & (Join-Path $env:SystemRoot 'System32\robocopy.exe') $staging $source /MIR /XJ /SL /XD @excluded /R:2 /W:1 /NFL /NDL /NJH /NJS
             if ($LASTEXITCODE -ge 8) { throw "Source synchronization failed (robocopy $LASTEXITCODE)." }
             [IO.File]::WriteAllText($vendorStamp, $lockHash)
             [IO.File]::Delete($tar)

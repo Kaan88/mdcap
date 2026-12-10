@@ -83,6 +83,7 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
     }
     $issues = [System.Collections.Generic.List[string]]::new()
     $logFile = Join-Path $RunDirectory 'vhd-cleanup.log'
+    $mountvol = Join-Path $env:SystemRoot 'System32\mountvol.exe'
     # A failure at one step must not prevent trying the other steps.
     try {
         Invoke-BatchRetry {
@@ -92,11 +93,11 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
             if ($mountedLabel -and $mountedLabel -ne $Entry.Label) {
                 throw "Unexpected volume label at $mount"
             }
-            $mountedVolume = @(& mountvol.exe "$mount\" /L)
+            $mountedVolume = @(& $mountvol "$mount\" /L)
             if ($LASTEXITCODE -ne 0 -or ($mountedVolume -join ' ') -notmatch 'Volume\{[0-9a-f-]{36}\}') {
                 throw "Could not identify the batch volume mount at $mount"
             }
-            [IO.File]::AppendAllLines($logFile, [string[]]@(& mountvol.exe "$mount\" /D))
+            [IO.File]::AppendAllLines($logFile, [string[]]@(& $mountvol "$mount\" /D))
             if ($LASTEXITCODE -ne 0) { throw "mountvol could not remove $mount" }
         }
     } catch { $issues.Add("unmount: $($_.Exception.Message)") }

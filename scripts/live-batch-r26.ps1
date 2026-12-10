@@ -34,7 +34,7 @@ function Invoke-LimitedDisk([string]$Mode) {
     $mount = $paths.Mount
     Assert-PlainBatchPath $vhd
     Assert-PlainBatchPath $mount
-    $diskpart = (Get-Command diskpart.exe -ErrorAction Stop).Source
+    $diskpart = Join-Path $env:SystemRoot 'System32\diskpart.exe'
     $token = [guid]::NewGuid().ToString('N')
     $label = 'MD' + $token.Substring(0, 8)
     if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($vhd)).AvailableFreeSpace -lt 4GB) {

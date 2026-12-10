@@ -70,9 +70,10 @@ The defaults target `kaank@192.168.1.161`, with
 ```
 
 Use a commit containing the batch scripts. The reference PC needs the default
-SSH key and a known laptop host key, access to the pinned private Cargo
-dependency, and `git`, `tar`, Cargo and OpenSSH client tools. The launcher
-archives the chosen commit, vendors the locked dependencies under `vendor`,
+SSH key, a known laptop host key, access to the pinned private Cargo
+dependency, Git and Cargo. The launcher uses Windows `System32\tar.exe`
+on both machines and prefers Windows OpenSSH on the reference PC, even when
+launched from Git Bash. It archives the chosen commit, vendors the locked dependencies under `vendor`,
 writes Cargo's source replacements to the staged `.cargo/config.toml`, and
 uploads a tarball. The laptop builds and tests with `--offline --locked`.
 Source, target, logs and VHDs use C: under `C:\Users\kaank\mdcap-batch`.
