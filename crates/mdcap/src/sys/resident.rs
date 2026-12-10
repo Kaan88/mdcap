@@ -1031,6 +1031,11 @@ impl Resident {
         let Some((mut items, close_ms, recovered)) = with_app(|a| {
             let taken = super::backup_path().exists();
             let items = menu::build(&MenuState {
+                recording_can_stop: matches!(
+                    a.recording
+                        .key_action(a.watcher.as_ref().is_some_and(|w| w.connecting()), false),
+                    crate::recording::KeyAction::Stop(..)
+                ),
                 rows: &a.rows,
                 paused: a.paused,
                 windows_keys_taken: taken,
@@ -1104,6 +1109,24 @@ impl Resident {
         let Some(command) = Command::from_id(chosen) else {
             return;
         };
+        if command == Command::Record
+            && with_app(|a| {
+                let connecting = a.watcher.as_ref().is_some_and(|w| w.connecting());
+                if let crate::recording::KeyAction::Stop(session, selection) =
+                    a.recording.key_action(connecting, false)
+                {
+                    if let Some(watcher) = &a.watcher {
+                        watcher.stop(super::recording::Stop { session, selection });
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+        {
+            return;
+        }
         let select_after = with_app(|a| a.select_after()).unwrap_or(After::AsSetting);
         if let Some((mode, after)) = command.capture(select_after) {
             with_app(|a| a.capture(Shot { mode, after, qpc }, "menu"));

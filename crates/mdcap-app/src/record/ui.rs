@@ -745,13 +745,12 @@ unsafe fn paint(hwnd: HWND) {
                     hover: index(s.hover),
                     pressed: index(s.pressed),
                 };
-                if let Some(sprite) = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view) {
-                    if present(hwnd, &sprite).is_ok() && s.confirm_visible != confirm {
-                        s.confirm_visible = confirm;
-                        s.flipped = Instant::now();
-                        s.pressed = None;
-                        let _ = SetWindowTextW(hwnd, if confirm.is_some() { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else { w!("mdcap recording controls: Stop, Discard") });
-                    }
+                if let Some(sprite) = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view)
+                    && present(hwnd, &sprite).is_ok() && s.confirm_visible != confirm {
+                    s.confirm_visible = confirm;
+                    s.flipped = Instant::now();
+                    s.pressed = None;
+                    let _ = SetWindowTextW(hwnd, if confirm.is_some() { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else { w!("mdcap recording controls: Stop, Discard") });
                 }
             }
         });
