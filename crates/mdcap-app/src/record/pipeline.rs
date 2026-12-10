@@ -121,12 +121,19 @@ pub(super) struct Pipeline {
 }
 
 impl Pipeline {
+    pub(super) fn set_paused_waker(&mut self, wake: impl Fn() + Clone + Send + 'static) {
+        self.output.set_file_waker(wake.clone());
+        if let Some(audio) = &self.audio {
+            audio.wake_on_capture_end(wake);
+        }
+    }
+
     pub(super) fn prepare(
         target: &PreparedTarget,
         options: Options,
         recording: &StartedRecording,
         hooks: &fail::Hooks,
-        prepared_window: Option<Result<WindowSource, Reason>>,
+        prepared_window: Option<WindowSource>,
     ) -> Result<Self, Reason> {
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
         let audio_setup = (options.sound == Sound::System).then(|| {
@@ -188,7 +195,7 @@ impl Pipeline {
             PreparedSource::Window(_) => {
                 let window = prepared_window.ok_or_else(|| {
                     diagnostic("prepare capture", "The window session is missing")
-                })??;
+                })?;
                 let refresh = if options.frame_rate == FrameRate::Display {
                     let (refresh, _, _) =
                         mdcap_capture::recording_display_mode(window.initial_display())
@@ -323,11 +330,13 @@ impl CapturePipeline for Pipeline {
         self.segment.is_some() && self.paused_end.is_none() && self.pause_seal.is_none()
     }
 
-    fn step_wait(&self) -> Duration {
+    fn step_wait(&self) -> Option<Duration> {
         if self.pause_seal.is_some() {
-            CAPTURE_WAIT
+            Some(CAPTURE_WAIT)
+        } else if !self.admitting() && !self.display_capture {
+            self.output.stall_wait()
         } else {
-            admission_wait(self.admitting())
+            Some(admission_wait(self.admitting()))
         }
     }
 
@@ -373,8 +382,6 @@ impl CapturePipeline for Pipeline {
         if let Some(retry) = self.pacer.retry_key(now) {
             self.submit(retry, None, INPUT_CREDIT_WAIT)?;
         }
-        // Window availability events are handled in R16b. Until then a missing picture
-        // follows the normal pacer tick path.
         let frame = match self.source.next_frame(CAPTURE_WAIT) {
             Ok(frame) => frame,
             Err(error) if capture_closed(&error, self.display_capture) => {
@@ -420,6 +427,10 @@ impl CapturePipeline for Pipeline {
                 tick_while_waiting_for_capture(&mut self.pacer, self.resume_key, now)
             }
         } else {
+            if self.source.take_window_event() == Some(mdcap_media::WindowEvent::Minimized) {
+                notify(WorkerEvent::TargetMinimized);
+                return Ok(true);
+            }
             let now = segment.at(audio::qpc(self.clock));
             tick_while_waiting_for_capture(&mut self.pacer, self.resume_key, now)
         };
@@ -456,6 +467,9 @@ impl CapturePipeline for Pipeline {
     fn pause(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
         if let Some(seal) = &mut self.pause_seal {
             seal.resume_requested = false;
+            return Ok(());
+        }
+        if self.paused_end.is_some() {
             return Ok(());
         }
         let Some(segment) = self.segment else {
@@ -509,6 +523,10 @@ impl CapturePipeline for Pipeline {
             }
             if matches!(error, SourceError::DeviceLost) {
                 return Err(diagnostic("resume capture", error));
+            }
+            if matches!(error, SourceError::WindowUnavailable) {
+                notify(WorkerEvent::TargetMinimized);
+                return Ok(());
             }
             // A replacement pool is installed only after it starts. The old session
             // can still deliver fresh frames after a transient replacement error.
@@ -733,6 +751,9 @@ impl Pipeline {
             self.sound_lost.lose(audio::paused_endpoint_loss());
         }
         self.report_audio_warning(notify);
+        if !self.display_capture {
+            return Ok(true);
+        }
         match self.source.check_target() {
             Ok(()) => Ok(true),
             Err(error) if capture_closed(&error, self.display_capture) => {
@@ -902,7 +923,7 @@ impl Pipeline {
         self.sound_lost.lose(reason);
     }
 
-    fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
+    pub(super) fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
         if let Some(reason) = self.sound_lost.report() {
             let detail = match reason {
                 Reason::Diagnostic {
@@ -1294,19 +1315,22 @@ mod tests {
         for effect in [
             Effect::PrepareMedia(Options::default()),
             Effect::StartAdmission,
+            Effect::ResumeAdmission,
         ] {
             assert_eq!(
                 fail::effect_failure(effect, Reason::TargetClosed),
                 WorkerEvent::TargetClosed
             );
-            assert_eq!(
-                fail::effect_failure(effect, Reason::TargetMinimized),
-                WorkerEvent::StartWindowUnavailable
-            );
             let fault = diagnostic("capture", SourceError::DeviceLost);
             assert_eq!(
                 fail::effect_failure(effect, fault.clone()),
                 WorkerEvent::Failed(fault)
+            );
+        }
+        for effect in [Effect::StartAdmission, Effect::ResumeAdmission] {
+            assert_eq!(
+                fail::effect_failure(effect, Reason::TargetMinimized),
+                WorkerEvent::TargetMinimized
             );
         }
     }

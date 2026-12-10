@@ -70,6 +70,7 @@ impl RecordingView {
             old.session != status.session
                 || old.elapsed_100ns != status.elapsed_100ns
                 || old.phase != status.phase
+                || (old.reason != status.reason && status.phase == Phase::Paused)
         });
         let refresh_paused = status.phase == Phase::Paused && changed;
         if changed {
@@ -204,17 +205,10 @@ impl RecordingView {
                     },
                 ))
             }
-            (
-                Phase::Stopping | Phase::Discarding | Phase::Discarded,
-                Some(Reason::TargetMinimized),
-                _,
-            ) => Some((
+            (Phase::Paused, Some(Reason::TargetMinimized), _) => Some((
                 8,
                 Notice {
-                    text: Reason::TargetMinimized
-                        .window_start_notice()
-                        .unwrap()
-                        .into(),
+                    text: "Recording paused: the window was minimized or hidden. Restore it, then Resume.".into(),
                     detail: None,
                 },
             )),
@@ -408,7 +402,11 @@ impl RecordingView {
         let seconds = (s.elapsed_100ns / 10_000).saturating_add(extra_ms) / 1000;
         self.last_draw_ms = Some(now_ms);
         let activity = if s.phase == Phase::Paused {
-            "Paused"
+            if s.reason == Some(Reason::TargetMinimized) {
+                "Paused (window minimized or hidden)"
+            } else {
+                "Paused"
+            }
         } else {
             "recording"
         };
@@ -429,6 +427,27 @@ impl RecordingView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn r16b_window_pause_has_a_tip_and_one_notice() {
+        let mut view = RecordingView::default();
+        let mut paused = status(Phase::Paused);
+        paused.reason = Some(Reason::TargetMinimized);
+        paused.elapsed_100ns = 10_000_000;
+        let notice = view.update(paused.clone(), 0).expect("paused notice");
+        assert_eq!(notice.text, "Recording paused: the window was minimized or hidden. Restore it, then Resume.");
+        assert_eq!(view.tip(), Some("mdcap: Paused (window minimized or hidden) 00:00:01"));
+        assert!(view.update(paused.clone(), 1_000).is_none());
+        let mut resumed = paused.clone();
+        resumed.phase = Phase::Running;
+        resumed.reason = None;
+        resumed.sequence += 1;
+        assert!(view.update(resumed.clone(), 2_000).is_none());
+        paused.sequence = resumed.sequence + 1;
+        paused.elapsed_100ns = 20_000_000;
+        assert!(view.update(paused, 3_000).is_none());
+        assert_eq!(view.tip(), Some("mdcap: Paused (window minimized or hidden) 00:00:02"));
+    }
+
     use super::*;
     use mdcap_model::{
         keytable::Mode,
@@ -697,23 +716,12 @@ mod tests {
 
     #[test]
     fn a_window_unavailable_at_start_gets_a_plain_notice() {
-        for (reason, expected) in [
-            (
-                Reason::TargetClosed,
-                "The window closed before recording started.",
-            ),
-            (
-                Reason::TargetMinimized,
-                "The window is minimized or hidden. Restore it to start recording.",
-            ),
-        ] {
-            let mut view = RecordingView::default();
-            let mut failed = status(Phase::Failed);
-            failed.reason = Some(reason);
-            let notice = view.update(failed, 0).unwrap();
-            assert_eq!(notice.text, expected);
-            assert_eq!(notice.detail, None);
-        }
+        let mut view = RecordingView::default();
+        let mut failed = status(Phase::Failed);
+        failed.reason = Some(Reason::TargetClosed);
+        let notice = view.update(failed, 0).unwrap();
+        assert_eq!(notice.text, "The window closed before recording started.");
+        assert_eq!(notice.detail, None);
     }
     #[test]
     fn terminal_status_clears_old_recording_tooltip() {
