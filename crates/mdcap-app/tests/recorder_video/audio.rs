@@ -40,6 +40,12 @@ impl Click {
         }
     }
 
+    fn play(self) {
+        self.trigger.send(()).unwrap();
+        self.due.recv_timeout(TIMEOUT).unwrap();
+        self.render.join().unwrap().expect("render clock fit");
+    }
+
     /// Flashes the window when the click reaches the render clock's play position, and
     /// returns the reference A/V offset in 100 ns units: when the click was due on the render
     /// clock minus when the compositor first showed the flash (`probe`).
@@ -800,6 +806,85 @@ fn live_r16_flash_and_click(pause: Duration, playback_before_gate: &[bool]) {
             println!("FFmpeg unavailable; skipped decoded flash/click offset");
         }
     }
+}
+
+#[test]
+#[ignore = "requires a Windows desktop, default render endpoint, hardware H.264 and FFmpeg"]
+fn live_r16b_window_minimize_restore_resume() {
+    let window = TestWindow::open(90, 90, false);
+    let mut recorder = Recorder::spawn_logged();
+    let selection = window.arm(&mut recorder);
+    accept_sound(&mut recorder, selection, Sound::System);
+    let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level.is_some());
+
+    window.minimize_from_another_process();
+    let paused = recorder.until(|s| {
+        s.phase == Phase::Paused
+            && s.durable.end_100ns > before.durable.end_100ns
+            && s.durable.end_100ns == s.elapsed_100ns
+    });
+    assert_eq!(paused.reason, Some(Reason::TargetMinimized));
+    desire(&mut recorder, selection, DesiredState::Running);
+    recorder.until(|s| {
+        s.phase == Phase::Paused
+            && s.reason == Some(Reason::TargetMinimized)
+            && s.sequence > paused.sequence
+    });
+
+    let paused_wall = Instant::now();
+    window.restore();
+    window.flash(true);
+    Click::start(false).play();
+    thread::sleep(Duration::from_secs(3).saturating_sub(paused_wall.elapsed()));
+    let restored = recorder.request(Command::Snapshot);
+    assert_eq!(restored.phase, Phase::Paused);
+    assert_eq!(restored.reason, Some(Reason::TargetMinimized));
+    assert_eq!(restored.elapsed_100ns, paused.elapsed_100ns);
+    assert_eq!(restored.durable, paused.durable);
+
+    let resumed = Instant::now();
+    desire(&mut recorder, selection, DesiredState::Running);
+    let running = recorder.until(|s| {
+        s.phase == Phase::Running && s.elapsed_100ns > paused.elapsed_100ns + 3_000_000
+    });
+    assert_eq!(running.reason, None);
+    desire(&mut recorder, selection, DesiredState::Stopped);
+    let active_wall = resumed.elapsed();
+    let done = recorder.until(|s| s.phase == Phase::Finished);
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    let video = movie.video().unwrap();
+    let audio = audio_track(&movie);
+    assert_eq!(video.end_100ns(), audio.end_100ns());
+    assert_eq!(video.end_100ns() as u64, done.durable.end_100ns);
+    let active_after = (done.durable.end_100ns - paused.elapsed_100ns) as f64 / 10_000_000.0;
+    assert!(active_after <= active_wall.as_secs_f64() + 0.2);
+    assert!(active_after < resumed.duration_since(paused_wall).as_secs_f64());
+
+    let boundary = mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, video.timescale);
+    let resumed_index = video
+        .samples
+        .iter()
+        .position(|s| s.time == boundary && s.key)
+        .unwrap();
+    let luma = frame_luma(&clip, 120, 120);
+    assert_eq!(luma.len(), video.samples.len());
+    assert_eq!(
+        luma[resumed_index].0 - luma[resumed_index - 1].0,
+        u64::from(video.samples[resumed_index - 1].duration)
+    );
+    assert!(luma[resumed_index - 1].1 < 235.0);
+    assert!(luma[resumed_index].1 > 235.0, "first resumed picture was stale");
+    let decoded = decoded_sound(&clip);
+    assert_eq!(decoded.len() as u64, audio.end());
+    assert_eq!(click_onset(&decoded), None, "the pause-only signal leaked into the clip");
+    assert!(audio.samples.windows(2).all(|pair| {
+        pair[0].time + u64::from(pair[0].duration) == pair[1].time
+    }));
+    check_duration(&clip, done.durable.end_100ns);
+    recorder.assert_pause_counters(1, true);
+    println!("pause wall ≥3 s; active after resume {active_after:.3} s; gapless A/V");
+    recorder.disconnect_and_wait();
 }
 
 #[test]

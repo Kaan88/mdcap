@@ -250,6 +250,10 @@ pub trait CaptureSource {
     fn take_lost_frames(&mut self) -> Vec<i64> {
         Vec::new()
     }
+    /// Availability changes already observed while acquiring pictures.
+    fn take_window_event(&mut self) -> Option<crate::window::WindowEvent> {
+        None
+    }
     /// Waits up to `timeout` for the next picture; `None` if none came in time. A pending
     /// border answer is handled here.
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, SourceError>;

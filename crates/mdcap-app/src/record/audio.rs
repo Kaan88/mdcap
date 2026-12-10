@@ -292,6 +292,10 @@ impl Audio {
         self.ring.is_closed()
     }
 
+    pub(super) fn wake_on_capture_end(&self, wake: impl FnOnce() + Send + 'static) {
+        self.ring.wake_on_close(wake);
+    }
+
     /// Submits the packets left at stop, up to the worker's `Done`. Bounded by
     /// [`BOUNDARY_TIMEOUT`], so video never waits longer than that for sound.
     pub(super) fn drain(
