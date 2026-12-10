@@ -30,8 +30,13 @@ function Get-BatchStagePlan([string[]]$Phases, [object[]]$Inventory, [string[]]$
                 'desktop-D', 'display-off-D', 'acquire-only-A', 'acquire-only-B'
             }
             r19c { 'bar-and-pill', 'deferred-editor' }
+            'product-record' {
+                $Inventory | Where-Object Scope -eq 'product-record' | ForEach-Object { $_.Test }
+                'product-route'
+            }
         })
         foreach ($test in $Inventory) {
+            if ($test.Scope -eq 'product-record') { continue }
             if ($name -eq 'regression' -and $test.Scope -eq 'gpu-held') {
                 $items += $test.Test
                 continue

@@ -1,0 +1,145 @@
+function Get-ProductRecordJournal([string]$Path) {
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        Get-Content -LiteralPath $Path -Encoding UTF8 | ForEach-Object { ,($_ -split "`t") }
+    }
+}
+
+function Get-ProductRecordStandby([string]$Resident, [string]$Name) {
+    $statusPath = Join-Path $itemPath "$Name-status.txt"
+    Invoke-BatchCommand $Resident @('--status', $statusPath)
+    $status = Get-Content -LiteralPath $statusPath -Raw
+    $standby = [regex]::Match($status, '(?m)^standby_pid=([1-9]\d*)\r?$')
+    if ($status -notmatch '(?m)^standby=ready\r?$' -or !$standby.Success) {
+        throw "Expected a ready standby helper. See $Name-status.txt."
+    }
+    return [int]$standby.Groups[1].Value
+}
+
+function Invoke-ProductRecordRoute {
+    if ($env:MDCAP_TEST_ARGS) { throw 'Clear MDCAP_TEST_ARGS for the product route.' }
+    $root = Join-Path $env:LOCALAPPDATA 'mdcap\library'
+    $journal = Join-Path $root 'journal.txt'
+    $videos = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyVideos, 'DoNotVerify')
+    if (!$videos) { throw 'The disposable profile has no Videos known folder.' }
+    $exports = Join-Path $videos 'Screen Recordings'
+    if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $exports)) {
+        throw 'The product route requires a fresh disposable profile with no mdcap library or Screen Recordings directory.'
+    }
+    $ffmpeg = Get-BatchTool 'ffmpeg'
+    $ffprobe = Get-BatchTool 'ffprobe'
+    if (!$ffmpeg -or !$ffprobe) { throw 'The product route requires ffmpeg and ffprobe.' }
+
+    $resident = Join-Path $targetDir 'release\mdcap.exe'
+    $app = Join-Path $targetDir 'release\mdcap-app.exe'
+    $residentLog = Join-Path $env:LOCALAPPDATA 'mdcap\log\resident.log'
+    $cases = @(
+        @{ Name = 'tray-region-bar'; Count = 1; Intent = 'menu: capture record$'; Steps = 'Use tray Record, drag a region in the picker and accept. Stop with the bar.' }
+        @{ Name = 'key-window-key'; Count = 1; Intent = 'hotkey: capture record$'; Steps = 'Press the configured Record hotkey, choose a window and accept. Stop by physically pressing the same key again.' }
+        @{ Name = 'tray-display-tray'; Count = 1; Intent = 'menu: capture record$'; Steps = 'Use tray Record, choose a display and accept. Stop with the native tray menu.' }
+        @{ Name = 'last-region'; Count = 1; Intent = 'hotkey: capture record-last-region$'; Steps = 'Press the configured RecordLastRegion hotkey, confirm the screenshot region was restored, then accept and stop.' }
+        @{ Name = 'cancel'; Count = 0; Intent = 'menu: capture record$'; Steps = 'Use tray Record and press Escape before Accept.' }
+        @{ Name = 'back-to-back'; Count = 2; Intent = 'menu: capture record$'; Steps = 'Use tray Record for two takes. As soon as the first Stop finishes, start the second without waiting for the first editor or copy. Leave the second editor open.' }
+    )
+
+    $process = Start-Process -FilePath $resident -PassThru -WindowStyle Hidden
+    try {
+        Write-Host 'Use the checklist in docs/live-batch.md. Start and stop from the tray or physical hotkeys as prompted.'
+        [void](Read-Host 'Verify the configured keys are held and take the baseline region screenshot before continuing')
+        $standby = Get-ProductRecordStandby $resident 'baseline'
+        foreach ($case in $cases) {
+            $name = $case.Name
+            $before = @(Get-ProductRecordJournal $journal | ForEach-Object { $_[1] })
+            $oldCopies = @(Get-ChildItem -LiteralPath $exports -Filter '*.mp4' -File -ErrorAction SilentlyContinue |
+                ForEach-Object FullName)
+            $oldLogCount = @(Get-Content -LiteralPath $residentLog).Count
+            Write-Host "[$name] $($case.Steps)"
+            [void](Read-Host 'Wait for the tray to rearm and the expected copy to finish. Leave the automatic editor open and press Enter')
+
+            $nextStandby = Get-ProductRecordStandby $resident $name
+            if ($nextStandby -eq $standby) { throw "$name did not start a fresh standby helper." }
+            $oldPicker = Get-Process -Id $standby -ErrorAction SilentlyContinue
+            if ($oldPicker -and $oldPicker.ProcessName -eq 'mdcap-app' -and !$oldPicker.WaitForExit(2000)) {
+                throw "$name left the previous picker running."
+            }
+            $standby = $nextStandby
+            $log = @(Get-Content -LiteralPath $residentLog | Select-Object -Skip $oldLogCount)
+            $log | Set-Content -LiteralPath (Join-Path $itemPath "$name-resident.log") -Encoding UTF8
+            if (@($log -match $case.Intent).Count -ne [Math]::Max(1, $case.Count)) {
+                throw "$name did not log the expected start route."
+            }
+            if ($name -eq 'key-window-key') {
+                $keys = @($log | Select-String 'hotkey: (\S+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+                if ($keys.Count -ne 2 -or $keys[0] -ne $keys[1]) {
+                    throw 'Expected the same record hotkey for Start and Stop.'
+                }
+            }
+            if ($name -eq 'tray-display-tray' -and !($log -match 'menu: shown for \d+ ms, chose 110$')) {
+                throw 'The native menu did not report Stop recording.'
+            }
+            $rows = @(Get-ProductRecordJournal $journal)
+            $created = @($rows | Where-Object { $_[0] -eq 'created' -and $_[3] -eq 'recording' -and $_[1] -notin $before })
+            $copies = @(Get-ChildItem -LiteralPath $exports -Filter '*.mp4' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notin $oldCopies })
+            if ($created.Count -ne $case.Count -or $copies.Count -ne $case.Count) {
+                throw "$name expected $($case.Count) new recordings and Videos copies. Found $($created.Count) and $($copies.Count)."
+            }
+            if (!$case.Count) {
+                if (!($log -match 'capture done: id=- outcome=cancelled')) {
+                    throw 'The cancelled picker did not report Done(Cancelled).'
+                }
+                continue
+            }
+
+            $exportsSeen = @()
+            foreach ($entry in $created) {
+                $id = $entry[1]
+                if ($id -notmatch '^\d{20}-[a-f0-9]{16}$' -or
+                    !($log -match "capture done: id=$id outcome=recording-started")) {
+                    throw "$name did not report the reserved ID $id."
+                }
+                $take = @($rows | Where-Object { $_[1] -eq $id })
+                $finished = @($take | Where-Object { $_[0] -eq 'finished' })
+                $exported = @($take | Where-Object { $_[0] -eq 'exported' })
+                $clips = @(Get-ChildItem -LiteralPath $root -Recurse -Filter 'clip.mp4' -File |
+                    Where-Object { $_.Directory.Name -match "^\d{6}-$id$" })
+                if ($finished.Count -ne 1 -or $exported.Count -ne 1 -or $clips.Count -ne 1 -or
+                    @($take | Where-Object { $_[0] -eq 'deleted' }).Count) {
+                    throw "$id did not have exactly one finished clip and one completed copy."
+                }
+                $clip = $clips[0].FullName
+                if ([int64]$finished[0][2] -le 0 -or [int64]$finished[0][3] -ne $clips[0].Length) {
+                    throw "$id has a zero duration or a clip size that disagrees with Finished."
+                }
+                $copy = $exported[0][2].Replace('\\', '\')
+                if ($copy -in $exportsSeen -or $copy -notin $copies.FullName -or
+                    (Get-FileHash -LiteralPath $clip).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+                    throw "The Videos copy for $id is missing, shared with another ID, or differs from the library clip."
+                }
+                $exportsSeen += $copy
+                Invoke-BatchCommand $ffprobe @('-v', 'error', '-select_streams', 'v:0',
+                    '-show_entries', 'stream=codec_name', '-of', 'default=nw=1', $clip)
+                if ((Get-Content -LiteralPath $script:lastCommandStdout -Raw) -notmatch '(?m)^codec_name=h264\r?$') {
+                    throw "$id has no H.264 video stream."
+                }
+                Invoke-BatchCommand $ffmpeg @('-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode', '-i', $clip,
+                    '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-')
+                "$name $id $clip -> $copy" | Add-Content -LiteralPath (Join-Path $itemPath 'verified-clips.txt') -Encoding UTF8
+            }
+
+            # A newer finished take can supersede the first editor in the back-to-back case.
+            $latestId = $created[-1][1]
+            $editor = @(Get-CimInstance Win32_Process -Filter "Name='mdcap-app.exe'" | Where-Object {
+                $_.SessionId -eq $process.SessionId -and $_.ExecutablePath -eq $app -and
+                $_.CommandLine -match "\sui\s+--open\s+$latestId\s+--library\s"
+            })
+            if ($editor.Count -ne 1) { throw "Expected one automatic editor for $latestId." }
+            $editor.CommandLine | Set-Content -LiteralPath (Join-Path $itemPath "$name-editor.txt") -Encoding UTF8
+        }
+        [void](Read-Host 'Take the post-recording screenshot, complete the remaining hand checks and close the editors')
+        Set-StageOutcome REVIEW 'Verified route logs, standby rearm, recording IDs, MP4 decode, Videos copies and editor command lines. Record the physical input, focus, controls, playback and lifecycle hand checks.'
+    } finally {
+        try {
+            if (!$process.HasExited) { Invoke-BatchCommand $resident @('--quit') }
+        } finally { $process.Dispose() }
+    }
+}

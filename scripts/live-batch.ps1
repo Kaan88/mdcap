@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Phase,
-    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Skip,
+    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c', 'product-record')][string[]]$Phase,
+    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c', 'product-record')][string[]]$Skip,
     [ValidateNotNullOrEmpty()][string[]]$Only,
     [string]$Out,
     [switch]$DryRun,
@@ -12,22 +12,27 @@ param(
     [switch]$StorageOnly,
     [switch]$DesignHardware,
     [string]$R17Endpoint,
-    [string]$RequestControl
+    [string]$RequestControl,
+    [switch]$ProductRecordProfile
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$estimates = [ordered]@{ regression = 28; r26 = 32; 'gpu-held' = 37; r19c = 5 }
+$estimates = [ordered]@{ regression = 28; r26 = 32; 'gpu-held' = 37; r19c = 5; 'product-record' = 1 }
 $selected = @($estimates.Keys | Where-Object {
     (!$Phase -or $_ -in $Phase) -and $_ -notin $Skip
 })
 $hardware = if ($DesignHardware) { 'DESIGN reference requested (see measured modes per stage)' } else { 'other hardware' }
+if ($ProductRecordProfile -and ($RequestControl -or 'product-record' -notin $Phase)) {
+    throw '-ProductRecordProfile requires a local interactive -Phase product-record run.'
+}
 . (Join-Path $PSScriptRoot 'live-batch-stages.ps1')
 if (!$Restore -and !$Preflight) {
-    $regression = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
+    $inventory = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
+    $regression = @($inventory | Where-Object Scope -ne 'product-record')
     if ($Only) {
-        $stagePlan = @(Get-BatchStagePlan $selected $regression $Only)
+        $stagePlan = @(Get-BatchStagePlan $selected $inventory $Only)
         if (!$stagePlan.Count) { throw "No stages matched -Only $($Only -join ', ') in the selected phases." }
         $selected = @($selected | Where-Object { $_ -in $stagePlan.Phase })
     }
@@ -52,6 +57,7 @@ if ($DryRun) {
             r26 { 'native 10 min, four kill/recovery cases, editor, window, disk, idle, full decode; HDR this PC only' }
             'gpu-held' { 'THIS PC ONLY: A/B, BitBlt, D 2/60/600 s and display-off, AcquireOnly, warm tests' }
             r19c { 'controls x3, minimize, bar/pill screenshots at current scale, deferred editors' }
+            'product-record' { 'scripted picker selftest and operator-driven default tray/hotkey route' }
         }
         $minutes = if ($name -eq 'gpu-held' -and !$DesignHardware) { 0 } else { $estimates[$name] }
         '{0,-14} ~{1,2} min  {2}' -f $name, $minutes, $note
@@ -81,6 +87,7 @@ if (!$Restore -and !$Preflight -and ($env:CARGO_TARGET_DIR -or $env:CARGO_BUILD_
 
 . (Join-Path $PSScriptRoot 'live-batch-support.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-disk.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-product-record.ps1')
 Add-Type -Path (Join-Path $PSScriptRoot 'live-batch-native.cs')
 if ($Restore) {
     $restoreLock = Lock-BatchUserSession
@@ -212,6 +219,20 @@ try {
                 [void](Invoke-BatchStage 'r19c' 'deferred-editor' 2 {
                     Invoke-Evidence 'r19c-deferred' 180
                 } -Timing)
+            }
+            'product-record' {
+                foreach ($entry in $inventory | Where-Object Scope -eq 'product-record') {
+                    [void](Invoke-BatchStage 'product-record' $entry.Test 1 {
+                        Invoke-BatchCommand (Join-Path $targetDir 'release\mdcap-app.exe') @('--selftest', $entry.Test)
+                    })
+                }
+                [void](Invoke-BatchStage 'product-record' 'product-route' 0 {
+                    if ($ProductRecordProfile) {
+                        Invoke-ProductRecordRoute
+                    } else {
+                        Set-StageOutcome REVIEW 'Run product-route interactively in a disposable Windows profile. See docs/live-batch.md.'
+                    }
+                })
             }
         } } catch {
             Add-BatchRow $name 'phase-error' FAIL $_.Exception.Message 0

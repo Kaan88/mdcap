@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'live-batch-remote-acl.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-retire.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-r26.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-product-record.ps1')
 Add-Type -Path (Join-Path $PSScriptRoot 'live-batch-native.cs')
 
 function Assert-Equal($Actual, $Expected, [string]$Case) {
@@ -197,6 +198,9 @@ $picked = @(Get-BatchStagePlan @('regression', 'r26', 'r19c') $inventory @('r26/
 Assert-Equal $picked.Count 2 'Only selects individual stage rows'
 Assert-Equal $picked[0].Item 'mdcap-app-audio-live_r17_default_render_change_keeps_one_track-2' 'Only selects a specific repeat'
 Assert-Equal $picked[1].Item 'low-disk' 'Only selects a specific disk stage'
+$product = @(Get-BatchStagePlan @('regression', 'product-record') $inventory @('record_picker', 'product-route'))
+Assert-Equal ($product.Phase -join ',') 'product-record,product-record' 'product stages stay out of ignored regression'
+Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product-route' 'scripted picker precedes the product route'
 
 & {
     function Get-ItemProperty {
@@ -221,8 +225,19 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('mdcap-batch-unit-' + [guid]::N
 $fakeRun = Join-Path $scratch '20261210-120000-000-123'
 $imagePaths = Get-BatchVhdPaths $fakeRun 'low-disk'
 $journal = Join-Path $fakeRun 'restore.json'
+$productJournal = Join-Path $scratch 'product-journal.txt'
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $imagePaths.Image))
+    $productId = '00000000000000000001-0000000000000000'
+    [IO.File]::WriteAllLines($productJournal, @(
+        "mdcap-journal 1`tchecksum",
+        "created`t$productId`t1`trecording`t320`t240",
+        "finished`t$productId`t2000`t1024"
+    ))
+    $productRows = @(Get-ProductRecordJournal $productJournal)
+    $productCreated = @($productRows | Where-Object { $_[0] -eq 'created' -and $_[3] -eq 'recording' })
+    Assert-Equal $productCreated.Count 1 'one recording row in the product journal'
+    Assert-Equal $productCreated[0][1] $productId 'product journal preserves the capture ID field'
     $legacy = Join-Path $scratch 'legacy-layout'
     $legacyPath = 'C:\Users\kaank\mdcap-batch'
     $oldId = '20261210-170439-0b23c528'
@@ -388,7 +403,7 @@ try {
         } finally { $held.Dispose() }
     }
 } finally {
-    foreach ($file in @($imagePaths.Image, $journal, (Join-Path $fakeRun 'vhd-cleanup.log'))) {
+    foreach ($file in @($imagePaths.Image, $journal, $productJournal, (Join-Path $fakeRun 'vhd-cleanup.log'))) {
         [IO.File]::Delete($file)
     }
     foreach ($directory in @((Split-Path -Parent $imagePaths.Image), (Join-Path $fakeRun 'r26'), $fakeRun, $scratch)) {

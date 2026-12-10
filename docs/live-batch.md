@@ -76,6 +76,71 @@ leaves the 30-minute take off.
 | r26 / long-take | Optional, 30 min plus publish and decode | Thirty-minute display take with private-byte and handle-count trends. |
 | gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |
 | r19c | 5 min | Three live controls runs, minimize/restore, four PNGs from the live layered-window painter at current DPI, and two deferred-editor scenarios. The first waits while a second display take runs and opens after that take is discarded. In the second case the newer take finishes and only its editor opens. |
+| product-record | 1 min plus operator time | Isolated `record_picker` selftest, then the default-instance tray and hotkey route. The product route reports REVIEW in unattended runs. |
+
+### Product recording route
+
+The `record_picker` stage runs `mdcap-app --selftest record_picker`, which
+uses a named recorder and scripted region acceptance and cancellation. It
+checks the Done outcome and focus. The existing regression, R19c and R26
+stages cover recorder controls, deferred editors and failure paths.
+
+Run the product stage from a fresh disposable laptop Windows account with
+its own Videos folder. Use a local PowerShell console in that account with
+the checkout, Rust and media tools available. The stage starts the built
+resident with ordinary startup arguments and uses the signed-in profile's
+library and Videos known folder. Keep test environment overrides cleared.
+
+```powershell
+.\scripts\live-batch.ps1 -Phase product-record -DryRun
+.\scripts\live-batch.ps1 -Phase product-record -ProductRecordProfile
+```
+
+- [ ] Configure a physically available Record hotkey and a separate
+  `record-last-region` row in `%APPDATA%\mdcap\keys.txt` before the run.
+  Keep a screenshot region key available. Include a physical **Win+Shift+R**
+  pass after approved Windows-key takeover and Explorer reload. Check that
+  the resident reports the key held and that the physical key opens mdcap.
+  Recheck after sign-out and sign-in, sleep and unlock, and Explorer restart.
+  Restore Windows keys afterward, reload Explorer and verify Windows owns
+  its shortcuts again. Run ownership and lifecycle checks separately if
+  they would interrupt the batch.
+- [ ] Take a baseline region screenshot. Run the prompts for tray → region
+  → bar Stop, physical record key → window → second key Stop, and tray →
+  display → tray Stop. Record for a few seconds with motion and sound in
+  each take. Confirm the picker closes while recording continues, and that
+  recording does not activate a capture window. The native tray popup can
+  take focus when the operator opens it. Confirm the frame, bar and display
+  pill are absent from the decoded clips.
+- [ ] Start with the physical RecordLastRegion key and confirm the previous
+  screenshot region is restored. Cancel the next picker before Accept and
+  confirm the picker and recorder controls close. Run two takes in quick
+  succession. Keep each expected automatic editor open at the prompt and
+  confirm it shows the take's timeline and can preview and trim. Where a
+  newer take defers the earlier editor, verify the earlier Videos copy
+  still completes and the older editor is skipped if the newer take finishes.
+- [ ] Take another comparable screenshot. Compare output and focus with the
+  baseline, and inspect the resident log's `pixels_ms` and `visible_ms` for
+  standby timing before and after recording. Play the resulting MP4 in
+  Windows Media Player and Edge and check picture and sound.
+- [ ] Check early Stop while the picker is arming and across Accept. Check
+  a Stop menu left open over a superseded take and confirm its command
+  cannot stop the next one. Check watcher reconnect and tray/key Stop
+  with controls unavailable, or the recorder's existing failsafe if both
+  paths are lost. Cover recorder-busy refusal, missing media support and
+  start refusal on low space using controlled laptop setups. Use the
+  existing named R26 disk cases for deterministic disk coverage.
+
+The product harness saves resident log excerpts and standby status per
+case. It checks recorded start routes, the tray and hotkey Stop log entries,
+picker retirement, a fresh ready standby PID, one
+Created/Finished ID and one byte-identical journaled Videos copy per
+successful take, full MP4 decode, and the automatic editor command line
+for the matching ID. The back-to-back case verifies both clips and the
+newest editor. Cancel must report Done(Cancelled) with no new recording
+or Videos copy. Physical input, focus, control exclusion, player behavior,
+failure and shell lifecycle checks remain operator observations and the
+stage stays REVIEW. Record those observations alongside the stage results.
 
 ### Laptop through SSH
 
