@@ -266,6 +266,25 @@ pub struct RecordingControls<'a> {
     pub pressed: Option<usize>,
 }
 
+/// Logical size and button bounds shared by the painter and the window's hit testing.
+pub fn recording_controls_height(width: i32) -> i32 {
+    if width < 360 { 132 } else { 44 }
+}
+pub fn recording_control_buttons(width: i32, height: i32) -> [Rect; 2] {
+    if width < 360 {
+        [
+            Rect::new(4, 48, width - 8, 36),
+            Rect::new(4, 92, width - 8, 36),
+        ]
+    } else {
+        let left = width - 200;
+        [
+            Rect::new(left, 4, 80, height - 8),
+            Rect::new(left + 85, 4, 110, height - 8),
+        ]
+    }
+}
+
 /// The toolkit font and glyph caches for one capture. Create after the first frozen frame.
 pub struct Draw {
     gfx: Gfx,
@@ -667,9 +686,11 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
         Art::RecordingControls(state) => {
             p.frame(r, 8.0, pal.popup, pal.popup_line);
             let left = (r.w - 200.0).max(0.0);
+            let compact = r.w < 360.0;
+            let text_y = if compact { r.y + 22.0 } else { r.cy() };
             if !state.confirm {
                 p.rbox(
-                    BoxRect::new(r.x + 12.0, r.cy() - 5.0, 10.0, 10.0),
+                    BoxRect::new(r.x + 12.0, text_y - 5.0, 10.0, 10.0),
                     5.0,
                     RECORD_RED,
                 );
@@ -678,17 +699,18 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                 Face::Ui,
                 12.0,
                 r.x + if state.confirm { 12.0 } else { 29.0 },
-                r.cy(),
+                text_y,
                 state.text,
                 pal.text,
-                (left - 38.0).max(0.0),
+                (if compact { r.w } else { left } - 38.0).max(0.0),
             );
             for i in 0..2 {
+                let hit = recording_control_buttons(r.w as i32, r.h as i32)[i];
                 let slot = BoxRect::new(
-                    r.x + left + if i == 0 { 0.0 } else { 85.0 },
-                    r.y + 4.0,
-                    if i == 0 { 80.0 } else { 110.0 },
-                    r.h - 8.0,
+                    r.x + hit.x as f32,
+                    r.y + hit.y as f32,
+                    hit.w as f32,
+                    hit.h as f32,
                 );
                 if state.hover == Some(i) || state.pressed == Some(i) {
                     p.rbox(

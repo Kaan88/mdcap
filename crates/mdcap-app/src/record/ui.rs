@@ -1,6 +1,6 @@
 //! Recorder-owned, capture-excluded controls. This thread and its timer exist only during a take.
 use mdcap_model::{
-    geom::Rect,
+    geom::{Pt, Rect},
     recording::{Status, Target},
 };
 use std::{
@@ -220,13 +220,13 @@ fn action_at(
 ) -> Option<Action> {
     let x = x * 96 / scale.max(1);
     let y = y * 96 / scale.max(1);
-    if !(4..height * 96 / scale.max(1) - 4).contains(&y) {
-        return None;
-    }
-    let left = (width * 96 / scale.max(1) - 200).max(0);
-    if (left..left + 80).contains(&x) {
+    let buttons = mdcap_draw::recording_control_buttons(
+        width * 96 / scale.max(1),
+        height * 96 / scale.max(1),
+    );
+    if buttons[0].contains(Pt::new(x, y)) {
         Some(confirm.map_or(Action::Stop, |id| Action::Answer(true, id)))
-    } else if (left + 85..left + 195).contains(&x) {
+    } else if buttons[1].contains(Pt::new(x, y)) {
         Some(confirm.map_or(Action::Discard, |id| Action::Answer(false, id)))
     } else {
         None
@@ -516,7 +516,8 @@ unsafe fn cleanup() {
     }
 }
 fn usable_bar(work: Rect, dpi: i32) -> bool {
-    work.w >= (360 * dpi + 95) / 96 && work.h >= (44 * dpi + 95) / 96
+    let width = work.w * 96 / dpi.max(1);
+    width >= 140 && work.h >= (mdcap_draw::recording_controls_height(width) * dpi + 95) / 96
 }
 
 unsafe fn controls_failed(s: &mut State) {
@@ -578,7 +579,8 @@ unsafe fn place() {
             }
             s.scale = dpi;
             let unit = |v: i32| (v * dpi + 48) / 96;
-            let (w, h) = (unit(650).min(work.w), unit(44).min(work.h));
+            let w = unit(650).min(work.w);
+            let h = unit(mdcap_draw::recording_controls_height(w * 96 / dpi));
             let (x, y) = bar_position(s.target, r, work, w, h, unit(8));
             let new_bar = Rect::new(x, y, w, h);
             if s.bar_rect != new_bar {
@@ -914,9 +916,19 @@ mod tests {
         assert_eq!(format_size(1048576), "1.0 MB");
     }
     #[test]
-    fn narrow_high_dpi_bar_uses_safe_fallback() {
-        assert!(!usable_bar(Rect::new(0, 0, 480, 1000), 288));
+    fn narrow_high_dpi_bar_uses_compact_layout() {
+        assert!(usable_bar(Rect::new(0, 0, 480, 1000), 288));
+        assert!(!usable_bar(Rect::new(0, 0, 300, 1000), 288));
         assert!(usable_bar(Rect::new(0, 0, 1080, 1000), 288));
+        assert_eq!(mdcap_draw::recording_controls_height(160), 132);
+        assert_eq!(
+            action_at(240, 180, 288, 480, 396, Some(9)),
+            Some(Action::Answer(true, 9))
+        );
+        assert_eq!(
+            action_at(240, 312, 288, 480, 396, Some(9)),
+            Some(Action::Answer(false, 9))
+        );
     }
     #[test]
     fn placement_uses_side_space_and_clips_frame_to_work_area() {
@@ -965,9 +977,9 @@ mod tests {
             Some(Action::Answer(false, 7))
         );
         assert_eq!(action_at(100, 20, 96, 650, 44, Some(7)), None);
-        assert_eq!(action_at(160, 20, 96, 300, 44, None), Some(Action::Stop));
+        assert_eq!(action_at(160, 60, 96, 300, 132, None), Some(Action::Stop));
         assert_eq!(
-            action_at(250, 20, 96, 300, 44, Some(7)),
+            action_at(250, 100, 96, 300, 132, Some(7)),
             Some(Action::Answer(false, 7))
         );
     }
