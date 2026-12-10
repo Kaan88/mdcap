@@ -422,12 +422,48 @@ Rules:
   tokens) are marked. "Redact all" puts a redaction on each; each can be removed again.
 - **Engine.** Recognition is an interface with one implementation at first: the engine built into
   Windows (`Windows.Media.Ocr`), which runs offline and reads the languages installed on the PC.
-  It is fair on ordinary text and weak on small or stylised text; the helper program can later
-  hold a better model behind the same interface. The patterns for sensitive text and the QR
-  reader are written by hand (bounded jobs, the toolkit's house style).
+  It is fair on ordinary text and weak on small or stylised text. The helper program can later
+  host a better model behind the same interface. The barcode reader uses the pure-Rust rxing
+  decoders. Sensitive-text rules use format checks, checksums, entropy and optional user regexes.
 
 Recognition runs only when asked for (the owner did not want history searched by text), so no
 capture is read in the background.
+
+### Calling recognition from the overlay and editor
+
+- On Ctrl+T or **Select Text**, snapshot the current selection from the frozen image or the
+  editor preview. Use the same SDR appearance the user sees, composite any transparency and
+  convert the crop to top-down, tightly packed luminance. Prepare large images on a background
+  thread. Keep the source generation and crop origin with the job. Each process that uses
+  recognition owns one `Recognizer`, constructed with `WindowsOcr` and a `SensitiveDetector`.
+- Start a `Request` with the image, preferred BCP 47 tag and a wall-clock timeout. Query
+  `WindowsOcr::installed_languages` on a background thread when populating language choices.
+  Windows OCR tries the requested installed tag, then related tags, the Windows profile,
+  then another installed language. The result reports the language used. If the image exceeds
+  the Windows OCR dimension limit, the UI can retry with a scaled image and apply the inverse
+  scale to the results. QR and barcode results can still be returned if OCR reports an error.
+- Poll `Job::poll` from the UI's normal update loop, requesting a future wakeup while a job
+  is pending. Cancel or drop the job when the crop or source changes or the view closes.
+  Accept only a result for the current source generation. A timed-out or cancelled job
+  returns promptly to the UI. A native decoder call can take longer to unwind, so a
+  replacement request can briefly receive `Busy`. Retry on a later wakeup.
+- Offset word and line rectangles and code quads by the crop origin, then apply the same
+  display transform as the image. Boxes are in original image pixels, including when Windows
+  reports rotated text. `Text::lines` is in reading order, using whitespace gutters and the
+  recognizer language's layout direction. Use the logical word indices for selection.
+  `Text::copy_words` joins the selected range for Ctrl+C. `Text::copy_all` implements
+  Ctrl+A then Ctrl+C and preserves line breaks.
+- Show each code's decoded text and offer **Copy**. For an inspected link, show the full
+  canonical target, the destination host where present, and any flags before offering a
+  separate open action. Launch only `InspectedLink::target` after confirmation. Inspection
+  is offline. Shortener detection uses a local host list and look-alike detection uses
+  Unicode confusables and script information. Barcode outlines can be approximate or
+  unavailable depending on the decoder.
+- **Redact all** turns each suggested region into a regular redaction object in the source
+  image coordinate system. Use one undo transaction and allow individual removal. Keep the
+  normal export path that burns redactions into output pixels. Suggestions use whole OCR
+  word boxes or their union within a line. User regexes are compiled when settings change
+  and run on each logical line. OCR misses and unusual formats still need visual review.
 
 ## Pins
 
@@ -915,13 +951,14 @@ mdcap/
   crates/
     mdcap-model      no system calls: selection geometry, snapping, annotation objects and their
                      text format, undo, the library's journal, limits, name templates, key table,
-                     the patterns for sensitive text, the QR reader, frame joining for scrolling
+                     frame joining for scrolling
     mdcap-draw       objects, overlay controls, strip, timeline drawn with the toolkit's Painter;
                      pixel tests as the toolkit does them
     mdcap-capture    the system's edge: GDI screen copy, DXGI duplication, Windows.Graphics.Capture, pointer,
                      window and element rectangles, HDR conversion
     mdcap-media      the system's edge: Media Foundation encoders and decoder, WASAPI loopback,
                      the fragmented MP4 muxer (the muxer itself is pure and tested without a GPU)
+    mdcap-recognize  on-demand Windows OCR, code decoding, link inspection and sensitive-text regions
     mdcap-codec      the helper's side: the third-party encoders, each behind a feature
     mdcap-proto      frames of the pipes
     mdcap-clip       the clipboard formats' bytes, built without the system
