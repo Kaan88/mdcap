@@ -49,6 +49,26 @@ fn kept_duration(end_100ns: u64) -> String {
 }
 
 impl RecordingView {
+    /// Dispatch only the take and direction represented by the menu that was shown.
+    pub fn dispatch_displayed_toggle(&self, displayed: Option<(SessionToken, Selection, DesiredState)>, send: impl FnOnce(SessionToken, Selection, DesiredState)) {
+        if let Some((session, selection, desired)) = displayed
+            && self.matches_pause_action(&(session, selection, desired.clone()))
+        { send(session, selection, desired); }
+    }
+    pub fn matches_pause_action(&self, displayed: &(SessionToken, Selection, DesiredState)) -> bool {
+        self.pause_action().as_ref() == Some(displayed)
+    }
+    pub fn pause_action(&self) -> Option<(SessionToken, Selection, DesiredState)> {
+        if self.contact_unknown { return None; }
+        let status = self.status.as_ref()?;
+        if status.discard_confirmation.is_some() || status.desired == Some(DesiredState::Stopped) { return None; }
+        let desired = match status.phase {
+            Phase::Running => DesiredState::Paused,
+            Phase::Paused => DesiredState::Running,
+            _ => return None,
+        };
+        Some((status.session, status.selection?, desired))
+    }
     pub fn update(&mut self, status: Status, now_ms: u64) -> Option<Notice> {
         if let Some(old) = &self.status
             && old.session == status.session
@@ -544,6 +564,30 @@ mod tests {
             generation: 1,
         });
         s
+    }
+
+    #[test]
+    fn displayed_toggle_is_revalidated_against_direction_and_take() {
+        let mut view = RecordingView::default();
+        let mut current = status(Phase::Running);
+        view.update(current.clone(), 0);
+        let shown = view.pause_action().unwrap();
+        assert!(view.matches_pause_action(&shown));
+        let sent = std::cell::Cell::new(false);
+        view.dispatch_displayed_toggle(Some(shown.clone()), |_, _, _| sent.set(true));
+        assert!(sent.replace(false));
+        current.phase = Phase::Paused;
+        current.sequence += 1;
+        view.update(current.clone(), 1);
+        assert!(!view.matches_pause_action(&shown));
+        view.dispatch_displayed_toggle(Some(shown.clone()), |_, _, _| sent.set(true));
+        assert!(!sent.get());
+        current.phase = Phase::Running;
+        current.session = SessionToken(2);
+        view.update(current, 2);
+        assert!(!view.matches_pause_action(&shown));
+        view.dispatch_displayed_toggle(Some(shown), |_, _, _| sent.set(true));
+        assert!(!sent.get());
     }
     #[test]
     fn record_key_blocks_start_for_armed_and_connecting() {

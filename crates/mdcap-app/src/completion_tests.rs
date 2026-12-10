@@ -6,6 +6,37 @@ fn words(line: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
+fn instance_requires_one_valid_value() {
+    for args in [
+        words(&["--library", "lib", "--retry", "--instance"]),
+        words(&["--library", "lib", "--retry", "--instance", ""]),
+        words(&["--library", "lib", "--retry", "--instance", "one", "--instance", "two"]),
+    ] { assert!(parse(args).is_err()); }
+}
+
+#[test]
+fn only_an_explicit_busy_answer_defers_the_editor() {
+    for answer in [None, Some(0), Some(1), Some(99)] { assert!(!editor_is_busy(answer)); }
+    assert!(editor_is_busy(Some(2)));
+    for answer in [None, Some(0)] {
+        assert_eq!(wait_for_editor(|| answer, || panic!("legacy tray must not wait")).unwrap(), Some(false));
+    }
+    assert_eq!(wait_for_editor(|| Some(2), || Ok(Some(false))).unwrap(), None);
+    assert_eq!(wait_for_editor(|| Some(2), || Ok(None)).unwrap(), Some(true));
+}
+#[test]
+fn newer_finished_recording_supersedes_only_an_older_editor() {
+    use mdcap_model::journal::{Capture, CaptureKind, Finished};
+    let old = CaptureId::new(1, 0);
+    let new = CaptureId::new(2, 0);
+    let mut capture = Capture::new(new, 2, CaptureKind::Recording);
+    assert!(!newer_finished_recording(&[capture.clone()], old));
+    capture.finished = Some(Finished::new(100, 200));
+    assert!(newer_finished_recording(&[capture.clone()], old));
+    assert!(!newer_finished_recording(&[capture], new));
+}
+
+#[test]
 fn the_command_line_names_one_recording_a_frame_or_a_retry() {
     let id = CaptureId::new(1733311333000, 7);
     let one = parse(words(&["--library", r"C:\lib", "--id", &id.to_text()])).unwrap();

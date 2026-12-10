@@ -3,6 +3,7 @@
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command as Process, Output},
     sync::mpsc,
@@ -118,6 +119,7 @@ impl Recorder {
         let root = library.unwrap_or_else(|| std::env::temp_dir().join(&instance));
         let (_, pipe) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
         let mut command = Process::new(env!("CARGO_BIN_EXE_mdcap-app"));
+        command.creation_flags(0x0800_0000);
         if log {
             fs::create_dir_all(&root).unwrap();
             command.stderr(File::create(root.join("recorder.log")).unwrap());
@@ -836,7 +838,7 @@ fn live_controls_are_excluded_and_do_not_activate() {
             Graphics::Gdi::*,
             System::LibraryLoader::GetModuleHandleW,
             UI::{
-                HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+                HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext},
                 WindowsAndMessaging::*,
             },
         },
@@ -871,11 +873,14 @@ fn live_controls_are_excluded_and_do_not_activate() {
             r
         }
     }
-    unsafe fn click(hwnd: HWND, x: i32) {
+    unsafe fn click(hwnd: HWND, button: usize) {
         unsafe {
             let r = rect(hwnd);
-            let x = x * (r.right - r.left) / 650;
-            let y = (r.bottom - r.top) / 2;
+            let buttons = mdcap_draw::recording_control_buttons_px(r.right-r.left, r.bottom-r.top, GetDpiForWindow(hwnd));
+            let slot = buttons[button];
+            assert!(slot.w > 0 && slot.h > 0, "button unavailable: {slot:?}");
+            let x = slot.x + slot.w / 2;
+            let y = slot.y + slot.h / 2;
             let _ = SendMessageW(
                 hwnd,
                 WM_LBUTTONDOWN,
@@ -985,7 +990,7 @@ fn live_controls_are_excluded_and_do_not_activate() {
             (d.w / 2) & !1,
             (d.h / 3) & !1,
         );
-        let mut region_recorder = Recorder::spawn();
+        let mut region_recorder = Recorder::spawn_logged();
         let _region_selection = region_recorder.start(display.id, Some(region));
         let region_bar = bar_for(region_recorder.child.id());
         let region_bar_rect = rect(region_bar);
@@ -1022,7 +1027,14 @@ fn live_controls_are_excluded_and_do_not_activate() {
         let from =
             display_recorder.request(Command::Snapshot).elapsed_100ns as f64 / 10_000_000.0 + 0.5;
         thread::sleep(Duration::from_secs(3));
-        assert_eq!(GetForegroundWindow(), foreground);
+        let actual = GetForegroundWindow();
+        if actual != foreground {
+            let mut class = [0u16; 256];
+            let len = GetClassNameW(actual, &mut class) as usize;
+            let mut pid = 0;
+            GetWindowThreadProcessId(actual, Some(&mut pid));
+            panic!("foreground changed from {foreground:?} to {actual:?}, class {:?}, pid {pid}", String::from_utf16_lossy(&class[..len]));
+        }
         assert_eq!(
             SendMessageW(
                 region_bar,
@@ -1032,23 +1044,42 @@ fn live_controls_are_excluded_and_do_not_activate() {
             ),
             LRESULT(MA_NOACTIVATE as isize)
         );
-        click(region_bar, 550);
+        click(region_bar, 2);
+        region_recorder.until(|s| s.phase == Phase::Paused);
+        let deadline = Instant::now() + TIMEOUT;
+        while !region_recorder.log().contains("record: pause source frames") {
+            assert!(Instant::now() < deadline, "pause checkpoint did not finish");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // The checkpoint notification follows the log entry on the recorder thread.
+        thread::sleep(Duration::from_millis(300));
+        let paused = region_recorder.request(Command::Snapshot);
+        assert_eq!(paused.phase, Phase::Paused);
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(region_recorder.request(Command::Snapshot).elapsed_100ns, paused.elapsed_100ns);
+        click(region_bar, 2);
+        let resumed = region_recorder.until(|s| s.phase == Phase::Running);
+        region_recorder.until(|s| s.elapsed_100ns > resumed.elapsed_100ns);
+        // Allow the controls thread to present the resumed state before the next click.
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(GetForegroundWindow(), foreground);
+        click(region_bar, 1);
         let confirming = region_recorder.until(|s| s.discard_confirmation.is_some());
         assert_eq!(confirming.phase, Phase::Running);
-        click(region_bar, 460);
+        click(region_bar, 0);
         let guarded = region_recorder.request(Command::Snapshot);
         assert_eq!(guarded.phase, Phase::Running);
         assert!(guarded.discard_confirmation.is_some());
         thread::sleep(Duration::from_millis(350));
-        click(region_bar, 550);
+        click(region_bar, 1);
         region_recorder.until(|s| s.discard_confirmation.is_none());
         thread::sleep(Duration::from_millis(350));
         assert_eq!(GetForegroundWindow(), foreground);
         region_recorder.disconnect();
         thread::sleep(Duration::from_millis(100));
-        click(region_bar, 460);
+        click(region_bar, 0);
         region_recorder.disconnect_and_wait();
-        click(display_bar, 460);
+        click(display_bar, 0);
         display_recorder.until(|s| s.phase == Phase::Finished);
         assert_eq!(GetForegroundWindow(), foreground);
         let clip = find_file(&display_recorder.root, CLIP_FILE).unwrap();
