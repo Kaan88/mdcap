@@ -8,6 +8,7 @@ param(
     [string]$Out = (Join-Path $env:LOCALAPPDATA 'mdcap\live-batch-remote'),
     [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Phase,
     [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Skip,
+    [ValidateNotNullOrEmpty()][string[]]$Only,
     [ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Resume,
     [ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Restore,
     [switch]$Clean,
@@ -33,6 +34,7 @@ if ($DryRun) {
     $plan = @{ DryRun = $true; Offline = $true; OnAcOnly = $true }
     if ($Phase) { $plan.Phase = $Phase }
     if ($Skip) { $plan.Skip = $Skip }
+    if ($Only) { $plan.Only = $Only }
     & (Join-Path $PSScriptRoot 'live-batch.ps1') @plan
     return
 }
@@ -62,6 +64,7 @@ $sshLog = Join-Path $destination 'launcher-local.log'
 $data = [ordered]@{
     Control = $control; Source = "$RemoteRoot\src"; Runs = "$RemoteRoot\runs"
     RunAs = $RunAs; Phases = @($Phase | Where-Object { $_ }); Skipped = @($Skip | Where-Object { $_ })
+    Only = @($Only | Where-Object { $_ })
     Commit = ''; Endpoint = 'CABLE Input'; Clean = [bool]$Clean
 }
 
@@ -95,7 +98,7 @@ function ConvertTo-NativeArgument([string]$Argument) {
     return '"' + ($Argument -replace '(\\+)$', '$1$1' -replace '(\\*)"', '$1$1\"') + '"'
 }
 
-function Invoke-Ssh([string]$Command) {
+function Invoke-Ssh([string]$Command, [switch]$StartupPoll) {
     $launch = [Diagnostics.ProcessStartInfo]::new($ssh)
     $launch.Arguments = ((@('-n') + $sshOptions + @($peer, $Command)) | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
     $launch.UseShellExecute = $false
@@ -119,6 +122,9 @@ function Invoke-Ssh([string]$Command) {
         if ($detail) { Write-ConnectionLog $detail }
         if ($process.ExitCode -ne 0) {
             Write-ConnectionLog "SSH exit $($process.ExitCode) $output"
+            # cmd can race the creation of started.lock and exit with a sharing
+            # violation. Wait for the usual deadline rather than losing observation.
+            if ($StartupPoll -and $process.ExitCode -eq 32) { return 'STARTING' }
             $message = "SSH exit $($process.ExitCode) for $id. $detail $output"
             if ($process.ExitCode -eq 255) { Stop-ForConnectionLoss $message }
             throw $message
@@ -141,6 +147,21 @@ function Invoke-Remote([string]$Body) {
 
 function Invoke-HostAction([string]$Action) {
     Invoke-Remote "& '$control\host.ps1' -Root '$RemoteRoot' -Request '$id' -Action '$Action' -OlderThanDays $OlderThanDays"
+}
+
+function Test-RemotePendingJournal {
+    $body = @"
+`$pointer = '$control\run-path.txt'
+if ([IO.File]::Exists(`$pointer)) {
+    `$run = [IO.Path]::GetFullPath([IO.File]::ReadAllText(`$pointer).Trim())
+    if ((Split-Path -Parent `$run) -ne '$RemoteRoot\runs' -or (Split-Path -Leaf `$run) -notmatch '^\d{8}-\d{6}-\d{3}-\d+$') {
+        throw 'Run pointer is outside the requested root.'
+    }
+    if ([IO.File]::Exists((Join-Path `$run 'restore.json'))) { 'PENDING'; return }
+}
+'CLEAR'
+"@
+    return (Invoke-Remote $body) -eq 'PENDING'
 }
 
 function Get-ScpPath([string]$Path) { "${peer}:$($Path.Replace('\', '/'))" }
@@ -175,7 +196,7 @@ function Wait-Request([string]$Kind, [int]$Minutes) {
     do {
         # The default SSH shell is cmd. The PID check detects a killed task
         # without waiting for the scheduler's overall execution deadline.
-        $reply = Invoke-Ssh ('if exist {0} (echo DONE&type {0}) else (if exist {1} (echo STARTED&type {1}&echo.&for /f %p in ({1}) do @"%SystemRoot%\System32\tasklist.exe" /FI "PID eq %p" /FO CSV /NH) else (echo STARTING))' -f $done, $started)
+        $reply = Invoke-Ssh ('if exist {0} (echo DONE&type {0}) else (if exist {1} (echo STARTED&type {1}&echo.&for /f %p in ({1}) do @"%SystemRoot%\System32\tasklist.exe" /FI "PID eq %p" /FO CSV /NH) else (echo STARTING))' -f $done, $started) -StartupPoll:(!$observedStart)
         $poll = ConvertFrom-BatchPoll $reply
         switch ($poll.State) {
             Done { return [pscustomobject]@{ ExitCode = $poll.ExitCode; Failure = $null } }
@@ -242,6 +263,9 @@ function Send-Source {
             if (!(Test-Path -LiteralPath (Join-Path $source "scripts\$required") -PathType Leaf)) {
                 throw 'The selected commit predates the reviewed live-batch task and recovery protocol.'
             }
+        }
+        if ($Only -and !(Test-Path -LiteralPath (Join-Path $source 'scripts\live-batch-stages.ps1') -PathType Leaf)) {
+            throw 'The selected commit does not support -Only.'
         }
         $cargoExe = (Get-Command cargo.exe -ErrorAction Stop).Source
         $vendorLog = Join-Path $stage 'vendor.stderr.log'
@@ -332,9 +356,6 @@ try {
         $code = $result.ExitCode
         $failure = $result.Failure
         $needRestore = $code -ne 0 -and !$Resume
-        if ($code -ne 0 -and $Resume) {
-            Write-Warning "For pending desktop recovery, run $(Format-RequestCommand 'Restore')"
-        }
     }
 } catch {
     $failure = $_.Exception.Message
@@ -379,6 +400,9 @@ try {
     if ($known -and !$leavePending -and (!$couldHaveTask -or $finalizeTask)) {
         try {
             if (!$Clean) {
+                if ($Resume -and $code -ne 0 -and (Test-RemotePendingJournal)) {
+                    Write-Warning "For pending desktop recovery, run $(Format-RequestCommand 'Restore')"
+                }
                 Invoke-HostAction Retrieve | Out-Null
                 Invoke-Scp @((Get-ScpPath "$control\logs.zip"), $destination)
             }

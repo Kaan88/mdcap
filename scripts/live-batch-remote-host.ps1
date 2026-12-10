@@ -152,7 +152,7 @@ function New-LogsArchive {
         $writer = [IO.StreamWriter]::new($archive.CreateEntry('retained-files.csv').Open())
         try { foreach ($line in $manifest) { $writer.WriteLine($line) } } finally { $writer.Dispose() }
     } finally { $archive.Dispose() }
-    if ([IO.File]::Exists($final)) { [IO.File]::Replace($pending, $final, $null) }
+    if ([IO.File]::Exists($final)) { [IO.File]::Replace($pending, $final, [NullString]::Value) }
     else { [IO.File]::Move($pending, $final) }
 }
 

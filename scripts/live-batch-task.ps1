@@ -40,6 +40,7 @@ try {
         }
         if ($config.Phases) { $arguments.Phase = @($config.Phases) }
         if ($config.Skipped) { $arguments.Skip = @($config.Skipped) }
+        if ($config.PSObject.Properties['Only'] -and $config.Only) { $arguments.Only = @($config.Only) }
         & $jobScript @arguments *> $log
     }
     $code = $LASTEXITCODE

@@ -143,7 +143,8 @@ function Set-StageOutcome($Status, $Message) {
     $script:stageReason = $Message
 }
 
-function Invoke-BatchStage($Stage, $Item, [double]$Estimated, [scriptblock]$Action, [switch]$Timing) {
+function Invoke-BatchStage($Stage, $Item, [double]$Estimated, [scriptblock]$Action, [switch]$Timing, [switch]$Prerequisite) {
+    if (!$Prerequisite -and !(Test-BatchStageSelected $Stage $Item $Only)) { return }
     $itemPath = Join-Path $run (Join-Path $Stage $Item)
     [IO.Directory]::CreateDirectory($itemPath) | Out-Null
     $relative = "$Stage/$Item"
@@ -158,7 +159,8 @@ function Invoke-BatchStage($Stage, $Item, [double]$Estimated, [scriptblock]$Acti
         }
         & $Action
     } catch {
-        Set-StageOutcome FAIL $_.Exception.Message
+        $status = if ($_.Exception.Data['BatchStatus'] -eq 'ERROR') { 'ERROR' } else { 'FAIL' }
+        Set-StageOutcome $status $_.Exception.Message
         [IO.File]::WriteAllText((Join-Path $itemPath 'exception.txt'), ($_ | Out-String))
     } finally {
         $timer.Stop()
@@ -209,6 +211,8 @@ function Stop-BatchCommand($Command) {
 function Invoke-BatchCommand {
     param([string]$Exe, [string[]]$Arguments, [switch]$Cargo, [int]$TimeoutSeconds = 180)
     $command = Start-BatchCommand $Exe $Arguments -Cargo:$Cargo
+    $script:lastCommandStdout = "$($command.Prefix).stdout.log"
+    $script:lastCommandStderr = "$($command.Prefix).stderr.log"
     try {
         $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
         while (!$command.Process.WaitForExit(200)) {
@@ -217,9 +221,34 @@ function Invoke-BatchCommand {
         if ($command.Process.ExitCode -ne 0) {
             throw "Exit $($command.Process.ExitCode). See $($command.Prefix).*"
         }
-        $script:lastCommandStdout = "$($command.Prefix).stdout.log"
-        $script:lastCommandStderr = "$($command.Prefix).stderr.log"
     } finally { Stop-BatchCommand $command }
+}
+
+function Assert-BatchExactTest([string]$Log, [string]$TestName) {
+    $started = [regex]::Match($Log, '(?m)^running (\d+) tests?[ \t]*\r?$')
+    if (!$started.Success -or $started.Groups[1].Value -ne '1') {
+        $errorText = if ($started.Success) { "Harness selected $($started.Groups[1].Value) tests." } else { 'The test harness did not start.' }
+        $exception = [InvalidOperationException]::new("$errorText Expected exactly one ignored test named $TestName. See the command logs.")
+        $exception.Data['BatchStatus'] = 'ERROR'
+        throw $exception
+    }
+}
+
+function Invoke-BatchExactTest([string[]]$Arguments, [string]$TestName, [int]$TimeoutSeconds) {
+    $script:lastCommandStdout = $null
+    $commandError = $null
+    try { Invoke-BatchCommand $cargo ($Arguments + @('--', '--ignored', '--exact', $TestName, '--nocapture')) -Cargo -TimeoutSeconds $TimeoutSeconds }
+    catch { $commandError = $_ }
+    $log = if ($script:lastCommandStdout -and (Test-Path -LiteralPath $script:lastCommandStdout -PathType Leaf)) {
+        Get-Content -LiteralPath $script:lastCommandStdout -Raw
+    } else { '' }
+    Assert-BatchExactTest $log $TestName
+    if ($commandError) { throw $commandError }
+    if ($log -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored') {
+        $exception = [InvalidOperationException]::new("Cargo did not report one passing exact test named $TestName. See the command logs.")
+        $exception.Data['BatchStatus'] = 'ERROR'
+        throw $exception
+    }
 }
 
 function Invoke-BatchTest($Test, [string]$Stage) {
@@ -227,6 +256,10 @@ function Invoke-BatchTest($Test, [string]$Stage) {
         Add-BatchRow $Stage 'missing-test-entry' FAIL 'The expected test was not found in the inventory.' 0
         return
     }
+    $repeats = @(1..([int]$Test.Repeat) | Where-Object {
+        Test-BatchStageSelected $Stage (Get-BatchTestStageName $Test $_) $Only
+    })
+    if (!$repeats.Count) { return }
     try {
         $tools = @($Test.Tools -split ' ' | Where-Object { $_ -and !(Get-BatchTool $_) })
         $endpoints = if ([int]$Test.Endpoints -gt 0) { @([LiveBatchAudio]::Endpoints()).Count } else { 0 }
@@ -247,35 +280,28 @@ function Invoke-BatchTest($Test, [string]$Stage) {
         Add-BatchRow $Stage "$($Test.Crate)-$($Test.Test)-setup" FAIL $_.Exception.Message 0
         return
     }
-    for ($repeat = 1; $repeat -le [int]$Test.Repeat; $repeat++) {
-        $item = $Test.Crate + '-' + ($Test.Test -replace '::', '-') + "-$repeat"
+    foreach ($repeat in $repeats) {
+        $item = Get-BatchTestStageName $Test $repeat
         if ($reason) {
             Add-BatchRow $Stage $item SKIPPED $reason 0
             continue
         }
         [void](Invoke-BatchStage $Stage $item 0.5 {
-            $argsList = @('test') + $cargoFlags + @('-p', $Test.Crate) + ($Test.Target -split ' ') +
-                @('--', '--ignored', '--exact', $Test.Test, '--nocapture')
+            $argsList = @('test') + $cargoFlags + @('-p', $Test.Crate) + ($Test.Target -split ' ')
             if ($r17) {
                 $defaults = [LiveBatchAudio]::Defaults()
                 $previous = $env:MDCAP_R17_RENDER_ID
                 try {
                     $env:MDCAP_R17_RENDER_ID = $endpoint
-                    Invoke-BatchCommand $cargo $argsList -Cargo -TimeoutSeconds 600
+                    Invoke-BatchExactTest $argsList $Test.Test 600
                 } finally {
                     $env:MDCAP_R17_RENDER_ID = $previous
                     [LiveBatchAudio]::Restore($defaults)
                 }
             } else {
-                Invoke-BatchCommand $cargo $argsList -Cargo -TimeoutSeconds 600
+                Invoke-BatchExactTest $argsList $Test.Test 600
             }
             $log = Get-Content -LiteralPath $script:lastCommandStdout -Raw
-            if ($log -notmatch ('(?m)^test ' + [regex]::Escape($Test.Test) + ' \.\.\. ok\s*$')) {
-                # Nocapture can put output between the test name and its trailing "ok".
-                if ($log -notmatch '(?m)^running 1 test\s*$' -or $log -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored') {
-                    throw 'Cargo did not report one passing exact test.'
-                }
-            }
             $stderr = if (Test-Path -LiteralPath $script:lastCommandStderr) {
                 Get-Content -LiteralPath $script:lastCommandStderr -Raw
             }
@@ -290,12 +316,8 @@ function Invoke-Evidence([string]$Mode, [int]$Seconds) {
     $env:MDCAP_R26_OUT = $itemPath
     if ($DesignHardware) { $env:MDCAP_R26_DESIGN_HARDWARE = '1' }
     try {
-        Invoke-BatchCommand $cargo (@('test') + $cargoFlags + @('-p', 'mdcap-app', '--test', 'recorder_video',
-            '--', '--ignored', '--exact', 'r26::evidence', '--nocapture')) -Cargo -TimeoutSeconds $Seconds
+        Invoke-BatchExactTest (@('test') + $cargoFlags + @('-p', 'mdcap-app', '--test', 'recorder_video')) 'r26::evidence' $Seconds
         $log = Get-Content -LiteralPath $script:lastCommandStdout -Raw
-        if ($log -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored') {
-            throw 'Cargo did not report one passing exact R26 evidence test.'
-        }
         $marker = [regex]::Match($log, '(?m)^R26_RESULT=(SKIPPED|REVIEW) ([^\r\n]+)')
         if ($marker.Success) { Set-StageOutcome $marker.Groups[1].Value $marker.Groups[2].Value }
     } finally {
@@ -306,8 +328,7 @@ function Invoke-Evidence([string]$Mode, [int]$Seconds) {
 function Invoke-ControlScreens {
     $env:MDCAP_R26_OUT = $itemPath
     try {
-        Invoke-BatchCommand $cargo (@('test') + $cargoFlags + @('-p', 'mdcap-app', '--bin', 'mdcap-app',
-            '--', '--ignored', '--exact', 'record::ui::live_batch::screenshots', '--nocapture')) -Cargo -TimeoutSeconds 120
+        Invoke-BatchExactTest (@('test') + $cargoFlags + @('-p', 'mdcap-app', '--bin', 'mdcap-app')) 'record::ui::live_batch::screenshots' 120
         $images = @(Get-ChildItem -LiteralPath $itemPath -Filter '*.png' -File)
         if ($images.Count -ne 4) { throw 'Expected four bar and pill PNGs in the evidence folder.' }
         $images.Name -join ", " | Set-Content -LiteralPath (Join-Path $itemPath 'images.txt') -Encoding UTF8
@@ -330,7 +351,7 @@ function Write-BatchSummary {
         $report.Add("| $($row.Phase) | $($row.Item) | $($row.Status) | $($row.Seconds) | $($row.HostCpuPctBefore) | $details | $link |")
     }
     $report.Add('')
-    $report.Add('PASS is an automated assertion. SKIPPED records a prerequisite or hook. REVIEW requires a hand-check or additional evidence. See docs/live-batch.md.')
+    $report.Add('PASS is an automated assertion. ERROR is a batch or harness error. SKIPPED records a prerequisite or hook. REVIEW requires a hand-check or additional evidence. See docs/live-batch.md.')
     [IO.File]::WriteAllLines((Join-Path $run 'summary.md'), $report)
     $csv = @($rows | ConvertTo-Csv -NoTypeInformation)
     [IO.File]::WriteAllLines((Join-Path $run 'summary.csv'), $csv)

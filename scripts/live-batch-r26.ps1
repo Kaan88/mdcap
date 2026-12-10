@@ -8,12 +8,13 @@ function Invoke-R26 {
     Invoke-BatchTest $windowTest 'r26'
     if ($DesignHardware) {
         [void](Invoke-BatchStage 'r26' 'hdr-display' 0.5 { Invoke-Evidence 'hdr' 120 } -Timing)
-        $hdrTest = $regression | Where-Object Scope -eq 'hdr'
-        Invoke-BatchTest $hdrTest 'r26'
-    } else {
+    } elseif (Test-BatchStageSelected 'r26' 'hdr-display' $Only) {
         Add-BatchRow 'r26' 'hdr-display' SKIPPED 'this PC only (DESIGN reference hardware)' 0
     }
+    $hdrTest = $regression | Where-Object Scope -eq 'hdr'
+    Invoke-BatchTest $hdrTest 'r26'
     foreach ($diskMode in @('low-disk', 'short-scratch', 'enospc')) {
+        if (!(Test-BatchStageSelected 'r26' $diskMode $Only)) { continue }
         if ($baseline.Administrator) {
             [void](Invoke-BatchStage 'r26' $diskMode 1 { Invoke-LimitedDisk $diskMode } -Timing)
         } else {
@@ -22,10 +23,12 @@ function Invoke-R26 {
     }
     [void](Invoke-BatchStage 'r26' 'idle-5min' 5.5 { Measure-ResidentIdle } -Timing)
     [void](Invoke-BatchStage 'r26' 'media-probe' 0.5 { Test-PublishedMedia } -Timing)
-    $playbackClip = Find-EvidenceClip
-    if ($playbackClip) {
-        Add-BatchRow 'r26' 'manual-playback' REVIEW "Open on this machine in Edge and Windows Media Player: $playbackClip" 0
-    } else { Add-BatchRow 'r26' 'manual-playback' SKIPPED 'No published clip' 0 }
+    if (Test-BatchStageSelected 'r26' 'manual-playback' $Only) {
+        $playbackClip = Find-EvidenceClip
+        if ($playbackClip) {
+            Add-BatchRow 'r26' 'manual-playback' REVIEW "Open on this machine in Edge and Windows Media Player: $playbackClip" 0
+        } else { Add-BatchRow 'r26' 'manual-playback' SKIPPED 'No published clip' 0 }
+    }
 }
 
 function Invoke-LimitedDisk([string]$Mode) {

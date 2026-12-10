@@ -33,7 +33,7 @@ function Write-BatchJournal([string]$RunDirectory, $State) {
         $file.Write($bytes, 0, $bytes.Length)
         $file.Flush($true)
     } finally { $file.Dispose() }
-    if ([IO.File]::Exists($path)) { [IO.File]::Replace($pending, $path, $null) }
+    if ([IO.File]::Exists($path)) { [IO.File]::Replace($pending, $path, [NullString]::Value) }
     else { [IO.File]::Move($pending, $path) }
 }
 

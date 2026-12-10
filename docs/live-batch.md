@@ -50,6 +50,16 @@ When called from pwsh, it checks the scripts with Windows PowerShell 5.1 too.
 Phase order follows the table. `-Skip` takes precedence over `-Phase`.
 `-Out` names a parent directory. Every actual run gets a new timestamped child.
 
+Use `-Only` with an item name or wildcard from the summary, optionally
+qualified by phase, to rerun individual stages. The build and required
+hardware gates still run. Select the stages that produce inputs when
+rerunning a dependent check, for example `steady,recovered-editor`.
+
+```powershell
+.\scripts\live-batch.ps1 -Phase r26 -Only low-disk -DryRun
+.\scripts\live-batch-remote.ps1 -Phase regression -Only '*encoder-hardware_tests*' -DryRun
+```
+
 | Stage | Estimate | Evidence |
 |---|---:|---|
 | release build | 20 min local cold, 15 min laptop cold | One locked workspace release build before live stages, with a 90-minute limit. Individual Cargo test targets may still need their release harness compiled. |
@@ -98,6 +108,13 @@ The launcher retrieves one `logs.zip` with summaries, CSVs, logs and
 small permitted artefacts. The archive includes a manifest of recordings
 and other evidence left on the laptop. It excludes test temp data, VHDs,
 browser profiles and full libraries. The batch launches no playback apps.
+To unpack the ZIP from the request's output directory, use Windows tar.
+Git Bash's GNU tar cannot extract this ZIP.
+
+```powershell
+New-Item -ItemType Directory -Force logs | Out-Null
+& (Join-Path $env:SystemRoot 'System32\tar.exe') -xf .\logs.zip -C .\logs
+```
 
 The laptop's verified mode is 1920 × 1080 at 100 Hz without HDR. The laptop
 plan takes **about 71 minutes**. R26 HDR, the real WGC HDR conversion check,
@@ -147,7 +164,9 @@ VHD journal at exit and on restore.
 Start with `summary.md` and use `summary.csv` to filter by machine, phase,
 stage and status. Each attempted row links to commands, stdout/stderr, any
 exception and evidence files. A nonzero run status means at least one
-failure, including a build, phase or restoration error. A skip states the
+failure, including a build, phase or restoration error. `ERROR` marks a
+batch or harness problem such as an exact test selector matching zero tests.
+A skip states the
 missing prerequisite. A review row needs a human check or a stronger
 measurement. For timing-sensitive rows, `HostCpuPctBefore` captures total
 system load before the attempt. Use it to interpret timing with other work

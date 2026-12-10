@@ -90,7 +90,7 @@ function Invoke-GpuHeld {
     }
     $enabled = Invoke-BatchStage 'gpu-held' 'hardware-gate' 0.5 {
         Invoke-Evidence 'gpu-held-precheck' 120
-    }
+    } -Prerequisite
     if (!$enabled) { return }
     $measureScript = Join-Path $repo 'docs\gpu-standby-held-measure.ps1'
     $mdcapApp = Join-Path $targetDir 'release\mdcap-app.exe'
@@ -101,10 +101,8 @@ function Invoke-GpuHeld {
         } -Timing)
     }
     [void](Invoke-BatchStage 'gpu-held' 'bitblt-determinism' 1 {
-        Invoke-BatchCommand $cargo (@('test') + $cargoFlags + @('-p', 'mdcap-capture', '--lib', '--',
-            '--ignored', '--exact', 'warm::tests::per_output_bitblt_matches_the_virtual_desktop_crop', '--nocapture')) -Cargo
+        Invoke-BatchExactTest (@('test') + $cargoFlags + @('-p', 'mdcap-capture', '--lib')) 'warm::tests::per_output_bitblt_matches_the_virtual_desktop_crop' 180
         $log = Get-Content -LiteralPath $script:lastCommandStdout -Raw
-        if ($log -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored') { throw 'The exact BitBlt check did not pass.' }
         $review = [regex]::Match($log, '(?m)^R26_RESULT=REVIEW ([^\r\n]+)')
         if ($review.Success) { Set-StageOutcome REVIEW $review.Groups[1].Value }
     } -Timing)

@@ -2,6 +2,7 @@
 param(
     [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Phase,
     [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Skip,
+    [ValidateNotNullOrEmpty()][string[]]$Only,
     [string]$Out,
     [switch]$DryRun,
     [switch]$Preflight,
@@ -22,6 +23,15 @@ $selected = @($estimates.Keys | Where-Object {
     (!$Phase -or $_ -in $Phase) -and $_ -notin $Skip
 })
 $hardware = if ($DesignHardware) { 'DESIGN reference hardware (owner-confirmed)' } else { 'other hardware' }
+. (Join-Path $PSScriptRoot 'live-batch-stages.ps1')
+if (!$Restore -and !$Preflight) {
+    $regression = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
+    if ($Only) {
+        $stagePlan = @(Get-BatchStagePlan $selected $regression $Only)
+        if (!$stagePlan.Count) { throw "No stages matched -Only $($Only -join ', ') in the selected phases." }
+        $selected = @($selected | Where-Object { $_ -in $stagePlan.Phase })
+    }
+}
 if ($DryRun) {
     & (Join-Path $PSScriptRoot 'live-batch-parse.ps1')
     if ($Restore) {
@@ -47,7 +57,13 @@ if ($DryRun) {
         '{0,-14} ~{1,2} min  {2}' -f $name, $minutes, $note
         $total += $minutes
     }
-    "Estimated total: ~$total min (plus human checks)"
+    if ($Only) {
+        'Selected stages (release build and required hardware gates still run):'
+        foreach ($stage in $stagePlan) { "  $($stage.Phase)/$($stage.Item)" }
+        "Full-phase estimate before filtering: ~$total min"
+    } else {
+        "Estimated total: ~$total min (plus human checks)"
+    }
     'Keep-awake request lasts only for the batch process. Keep the lid open and the desktop unlocked.'
     if ($OnAcOnly) { 'AC power and 15 GiB free on C: are required.' }
     return
@@ -145,10 +161,9 @@ try {
     $buildEstimate = if ($Offline) { 15 } else { 20 }
     $build = Invoke-BatchStage 'build' 'release' $buildEstimate {
         Invoke-BatchCommand $cargo (@('build', '--workspace') + $cargoFlags) -Cargo -TimeoutSeconds 5400
-    }
+    } -Prerequisite
     if (!$build) { throw 'Release build failed. See build-release logs.' }
 
-    $regression = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
     foreach ($name in $selected) {
         try { switch ($name) {
             regression {
@@ -157,7 +172,9 @@ try {
                 } -Timing)
                 foreach ($entry in $regression) {
                     if ($entry.Scope -eq 'gpu-held') {
-                        Add-BatchRow 'regression' $entry.Test SKIPPED 'Covered by the gpu-held phase, this PC only' 0
+                        if (Test-BatchStageSelected 'regression' $entry.Test $Only) {
+                            Add-BatchRow 'regression' $entry.Test SKIPPED 'Covered by the gpu-held phase, this PC only' 0
+                        }
                     } else { Invoke-BatchTest $entry 'regression' }
                 }
             }
@@ -201,7 +218,7 @@ try {
     }
     $env:PATH = $originalPath
     if (Test-Path variable:oldOffline) { $env:CARGO_NET_OFFLINE = $oldOffline }
-    if (@($rows | Where-Object Status -eq FAIL).Count) { $exitCode = 1 }
+    if (@($rows | Where-Object { $_.Status -in 'FAIL', 'ERROR' }).Count) { $exitCode = 1 }
     Write-BatchSummary
 }
 Write-Host "Batch results in $run"

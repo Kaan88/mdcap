@@ -3,6 +3,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'live-batch-poll.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-stages.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-support.ps1')
 
 function Assert-Equal($Actual, $Expected, [string]$Case) {
@@ -21,6 +22,19 @@ Assert-Equal (ConvertFrom-BatchPoll ($prefix + 'ERROR: Access is denied.')).Stat
 Assert-Equal (ConvertFrom-BatchPoll 'STARTED').State 'Unknown' 'truncated reply is inconclusive'
 Assert-Equal (ConvertFrom-BatchPoll ('STARTING ' + $crlf)).State 'Starting' 'missing start marker'
 Assert-Equal (ConvertFrom-BatchPoll ('DONE ' + $crlf + '17 ' + $crlf)).ExitCode 17 'DONE exit code'
+
+$zeroTests = "running 0 tests`r`ntest result: ok. 0 passed; 0 failed; 0 ignored; 59 filtered out`r`n"
+$batchError = $null
+try { Assert-BatchExactTest $zeroTests 'encoder::hardware_tests::example' }
+catch { $batchError = $_.Exception.Data['BatchStatus'] }
+Assert-Equal $batchError 'ERROR' 'zero selected tests are a batch error'
+Assert-BatchExactTest "running 1 test`r`ntest result: FAILED. 0 passed; 1 failed" 'example'
+
+$inventory = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
+$picked = @(Get-BatchStagePlan @('regression', 'r26', 'r19c') $inventory @('r26/low-disk', 'regression/*live_r17*-2'))
+Assert-Equal $picked.Count 2 'Only selects individual stage rows'
+Assert-Equal $picked[0].Item 'mdcap-app-audio-live_r17_default_render_change_keeps_one_track-2' 'Only selects a specific repeat'
+Assert-Equal $picked[1].Item 'low-disk' 'Only selects a specific disk stage'
 
 & {
     function Get-ItemProperty {
@@ -47,7 +61,9 @@ $imagePaths = Get-BatchVhdPaths $fakeRun 'low-disk'
 $journal = Join-Path $fakeRun 'restore.json'
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $imagePaths.Image))
-    [IO.File]::WriteAllText($journal, '{}')
+    Write-BatchJournal $fakeRun @{ Vhds = @() }
+    Write-BatchJournal $fakeRun @{ Vhds = @('fixture') }
+    Assert-Equal ((Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json).Vhds[0]) 'fixture' 'atomic journal replacement in Windows PowerShell'
     & {
         $swept = [System.Collections.Generic.List[string]]::new()
         function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly) {
