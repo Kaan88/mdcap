@@ -12,6 +12,7 @@
 
 use crate::Error;
 use crate::movie::{self, Kind, Movie, Rewrite, Sample, Track};
+use std::sync::Arc;
 
 /// Which way a cut moves to the nearest key frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +119,7 @@ pub fn cut(m: &Movie, keep: &[(i64, i64)], snap: Snap) -> Result<Cut, Error> {
 /// at or before the out point. Reordered pictures are kept only when their presentation
 /// prefix is also a decode-order prefix.
 pub struct FrameBoundaries {
-    keys: Vec<(i64, usize)>,
+    keys: Arc<[(i64, usize)]>,
     ends: Vec<(i64, usize)>,
     tree: Vec<usize>,
     base: usize,
@@ -127,9 +128,33 @@ pub struct FrameBoundaries {
 impl FrameBoundaries {
     /// Builds the lookup off the window thread.
     pub fn new(video: &Track) -> Self {
+        Self::build(video, None, || true).expect("uncancellable boundary build")
+    }
+
+    /// Builds the lookup with the video's clean points sorted by (PTS in 100 ns, sample index).
+    /// Returns `None` if the caller cancels indexing.
+    pub fn with_clean_points(
+        video: &Track,
+        keys: Arc<[(i64, usize)]>,
+        current: impl Fn() -> bool,
+    ) -> Option<Self> {
+        Self::build(video, Some(keys), current)
+    }
+
+    fn build(
+        video: &Track,
+        shared_keys: Option<Arc<[(i64, usize)]>>,
+        current: impl Fn() -> bool,
+    ) -> Option<Self> {
+        if !current() {
+            return None;
+        }
         let samples = &video.samples;
         let mut suffix = vec![u64::MAX; samples.len() + 1];
         for i in (0..samples.len()).rev() {
+            if i % 4096 == 0 && !current() {
+                return None;
+            }
             suffix[i] = suffix[i + 1].min(presentation_time(&samples[i]));
         }
         let mut presentation_end = 0;
@@ -139,9 +164,13 @@ impl FrameBoundaries {
         // boundary. An end is safe exactly when that picture precedes the chosen key.
         let mut stack: Vec<(u64, usize)> = Vec::new();
         let mut bad = Vec::new();
+        let mut any_bad = false;
         for i in 0..samples.len() {
+            if i % 4096 == 0 && !current() {
+                return None;
+            }
             let pts = presentation_time(&samples[i]);
-            if samples[i].key {
+            if shared_keys.is_none() && samples[i].key {
                 keys.push((movie::to_100ns(pts, video.timescale), i));
             }
             presentation_end =
@@ -156,30 +185,41 @@ impl FrameBoundaries {
                 suffix[i + 1]
             };
             let n = stack.partition_point(|&(p, _)| p >= suffix[i + 1]);
-            bad.push(n.checked_sub(1).map_or(0, |j| stack[j].1));
+            let last_bad = n.checked_sub(1).map_or(0, |j| stack[j].1);
+            bad.push(last_bad);
+            any_bad |= last_bad != 0;
             ends.push((movie::to_100ns(boundary, video.timescale), i + 1));
         }
-        keys.sort_unstable();
-        if bad.iter().all(|&x| x == 0) {
-            return Self {
+        let keys = shared_keys.unwrap_or_else(|| {
+            keys.sort_unstable();
+            keys.into()
+        });
+        if !any_bad {
+            return current().then_some(Self {
                 keys,
                 ends,
                 tree: Vec::new(),
                 base: 0,
-            };
+            });
+        }
+        if !current() {
+            return None;
         }
         let base = bad.len().max(1).next_power_of_two();
         let mut tree = vec![usize::MAX; base * 2];
         tree[base..base + bad.len()].copy_from_slice(&bad);
         for i in (1..base).rev() {
+            if i % 4096 == 0 && !current() {
+                return None;
+            }
             tree[i] = tree[2 * i].min(tree[2 * i + 1]);
         }
-        Self {
+        current().then_some(Self {
             keys,
             ends,
             tree,
             base,
-        }
+        })
     }
 
     pub fn bounds(&self, start: i64, end: i64) -> Result<(usize, usize, i64, i64), Error> {

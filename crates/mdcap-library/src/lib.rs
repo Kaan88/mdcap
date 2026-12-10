@@ -2327,9 +2327,23 @@ pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::C
     Ok(replay.get(id).cloned())
 }
 
-/// Finds a recording's published clip, matching its ID in the local-date tree.
+/// Finds the candidate clip path for a live recording in the local-date tree.
+/// The file may not have been published yet.
 pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>> {
-    if !capture_by_id(root, id)?.is_some_and(|capture| capture.kind == CaptureKind::Recording) {
+    let Some(capture) = capture_by_id(root, id)? else {
+        return Ok(None);
+    };
+    recording_clip_path(root, &capture, || Ok(()))
+}
+
+/// Finds the candidate path using a capture from the caller's journal snapshot.
+/// Calls `check` before walking each directory and inspecting its entries.
+pub fn recording_clip_path(
+    root: &Path,
+    capture: &journal::Capture,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
+    if capture.kind != CaptureKind::Recording {
         return Ok(None);
     }
     fn find(
@@ -2337,13 +2351,16 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
         depth: usize,
         id: CaptureId,
         found: &mut Option<PathBuf>,
+        check: &impl Fn() -> io::Result<()>,
     ) -> io::Result<()> {
+        check()?;
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
         for entry in entries {
+            check()?;
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -2355,7 +2372,11 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
             if !matches {
                 continue;
             }
-            let metadata = fs::symlink_metadata(entry.path())?;
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             if !metadata.is_dir() || is_reparse_point(&metadata) {
                 continue;
             }
@@ -2365,13 +2386,13 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
                 }
                 *found = Some(entry.path().join(CLIP_FILE));
             } else {
-                find(&entry.path(), depth + 1, id, found)?;
+                find(&entry.path(), depth + 1, id, found, check)?;
             }
         }
         Ok(())
     }
     let mut found = None;
-    find(root, 0, id, &mut found)?;
+    find(root, 0, capture.id, &mut found, &check)?;
     Ok(found)
 }
 

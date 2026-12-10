@@ -4,6 +4,40 @@ use crate::test_support::*;
 
 const SEC: i64 = 10_000_000;
 
+#[test]
+fn export_boundaries_reuse_clean_points_and_cancel_mid_build() {
+    use std::cell::Cell;
+
+    let movie = regular(20, 5);
+    let video = movie.video().unwrap();
+    let keys: Arc<[(i64, usize)]> = video
+        .samples
+        .iter()
+        .enumerate()
+        .filter(|(_, sample)| sample.key)
+        .map(|(i, sample)| {
+            (
+                movie::to_100ns(presentation_time(sample), video.timescale),
+                i,
+            )
+        })
+        .collect();
+    let old = FrameBoundaries::new(video);
+    let shared = FrameBoundaries::with_clean_points(video, Arc::clone(&keys), || true).unwrap();
+    assert!(Arc::ptr_eq(&shared.keys, &keys));
+    assert_eq!(shared.bounds(SEC, 2 * SEC), old.bounds(SEC, 2 * SEC));
+
+    let checks = Cell::new(0);
+    assert!(
+        FrameBoundaries::with_clean_points(video, keys, || {
+            checks.set(checks.get() + 1);
+            checks.get() < 2
+        })
+        .is_none()
+    );
+    assert_eq!(checks.get(), 2);
+}
+
 fn regular(n: u64, gop: u64) -> Movie {
     // 10 frames a second on a 1000 timescale, a key frame every `gop`; sound of 50 ms frames.
     let v = (0..n)
