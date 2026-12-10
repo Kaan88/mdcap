@@ -1940,6 +1940,11 @@ pub fn finish(
     append(&mut journal, &before, [record].into_iter().chain(exported))
 }
 
+/// Publishes a PNG to a new file atomically, preserving any existing destination.
+pub fn save_png_as(path: &Path, image: &Image) -> io::Result<()> {
+    write_new(path, &png(image)?)
+}
+
 /// Writes a flat PNG without replacing existing files. Uses the model's default name template.
 pub fn save(root: &Path, folder: &Path, fields: &Fields, png: &[u8]) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
@@ -2331,9 +2336,13 @@ pub use paths::{default_folder, local_fields, recording_export_stem, recordings_
 
 /// Looks up a live capture and its kind in the journal. Deleted IDs are absent.
 pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::Capture>> {
+    Ok(read_captures(root)?.get(id).cloned())
+}
+
+fn read_captures(root: &Path) -> io::Result<journal::Replayed> {
     let bytes = match fs::read(root.join("journal.txt")) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(journal::Replayed::default()),
         Err(e) => return Err(e),
     };
     let replay = journal::replay(&String::from_utf8_lossy(&bytes));
@@ -2342,8 +2351,11 @@ pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::C
             "The capture journal belongs to a newer mdcap",
         ));
     }
-    Ok(replay.get(id).cloned())
+    Ok(replay)
 }
+
+mod history;
+pub use history::{HistoryEntry, history, screenshot_by_capture, screenshot_picture};
 
 /// Finds the candidate clip path for a live recording in the local-date tree.
 /// The file may not have been published yet.
@@ -2368,53 +2380,13 @@ pub fn recording_clip_path(
     if recording::discard_intent_path(root, id).try_exists()? {
         return Ok(None);
     }
-    fn find(
-        path: &Path,
-        depth: usize,
-        id: CaptureId,
-        found: &mut Option<PathBuf>,
-        check: &impl Fn() -> io::Result<()>,
-    ) -> io::Result<()> {
-        check()?;
-        let entries = match fs::read_dir(path) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        for entry in entries {
-            check()?;
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let matches = if depth == 3 {
-                capture_dir_id(name) == Some(id)
-            } else {
-                digits(name, if depth == 0 { 4 } else { 2 })
-            };
-            if !matches {
-                continue;
-            }
-            let metadata = match fs::symlink_metadata(entry.path()) {
-                Ok(metadata) => metadata,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            if !metadata.is_dir() || is_reparse_point(&metadata) {
-                continue;
-            }
-            if depth == 3 {
-                if found.is_some() {
-                    return Err(io::Error::other("Duplicate recording directories"));
-                }
-                *found = Some(entry.path().join(CLIP_FILE));
-            } else {
-                find(&entry.path(), depth + 1, id, found, check)?;
-            }
+    let mut found = None;
+    history::walk_capture_dirs(root, 0, &check, &mut |candidate, directory| {
+        if candidate == id && found.replace(directory.join(CLIP_FILE)).is_some() {
+            return Err(io::Error::other("Duplicate recording directories"));
         }
         Ok(())
-    }
-    let mut found = None;
-    find(root, 0, id, &mut found, &check)?;
+    })?;
     if recording::discard_intent_path(root, id).try_exists()? {
         return Ok(None);
     }
