@@ -12,6 +12,11 @@ if ($LASTEXITCODE -ne 0 -or !$integrity.Success -or $adminEnabled -or [int]$inte
 }
 . (Join-Path $PSScriptRoot 'live-batch-remote-acl.ps1')
 $request = Get-RemoteBatchRequest $Control
+if ($request.Config.PSObject.Properties['PreflightRemote'] -and $request.Config.PreflightRemote) {
+    throw 'A remote preflight request must not execute the worker.'
+}
+$env:TEMP = $request.Temp
+$env:TMP = $request.Temp
 if ((Split-Path -Parent $PSScriptRoot) -ne $request.Source) { throw 'Worker does not match its protected deployment.' }
 $leaf = Split-Path -Leaf $Control
 if ($leaf -notmatch '^request-(\d{8}-\d{6}-[a-f0-9]{8})$') { throw 'Invalid request directory.' }

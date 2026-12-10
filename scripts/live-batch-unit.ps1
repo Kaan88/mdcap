@@ -86,6 +86,43 @@ $firstCommit = '1' * 40
 $secondCommit = '2' * 40
 $testRoot = 'C:\ProgramData\mdcap-live-batch\test'
 Assert-RemoteSeedPath $testRoot
+$tempRoot = 'C:\ProgramData\mdcap-live-batch\laptop'
+$shortTemp = Get-RemoteBatchTempPath $tempRoot '20261210-170439-0b23c528'
+Assert-Equal $shortTemp "$tempRoot\t\0b23c528" 'short TEMP derives from the request ID'
+Assert-Equal $shortTemp.Length 49 'default TEMP path length'
+foreach ($candidate in @(
+    @{ Root = $tempRoot; Request = '..\0b23c528' },
+    @{ Root = "$tempRoot-with-too-many-characters"; Request = '20261210-170439-0b23c528' }
+)) {
+    $rejected = $false
+    try { Get-RemoteBatchTempPath $candidate.Root $candidate.Request | Out-Null }
+    catch { $rejected = $true }
+    Assert-Equal $rejected $true 'invalid or overlong TEMP path rejected'
+}
+
+& {
+    $path = Join-Path $PSScriptRoot 'live-batch-remote-host.ps1'
+    $tokens = $null
+    $errors = $null
+    $hostAst = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+    $actions = $hostAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.SwitchStatementAst] -and $node.Condition.Extent.Text -eq '$Action'
+    }, $true)
+    $preflight = @($actions.Clauses | Where-Object { $_.Item1.Extent.Text -eq 'Preflight' })[0].Item2.Extent.Text
+    $runPreflight = [scriptblock]::Create($preflight.Substring(1, $preflight.Length - 2))
+    $preflightRequest = $true
+    $mainTask = 'fixture'
+    $trace = [Collections.Generic.List[string]]::new()
+    function Initialize-RequestWorker { $trace.Add('prepare') }
+    function Register-RequestTask([string]$Name) { $trace.Add("register $Name") }
+    function Get-RequestTask([string]$Name) { [pscustomobject]@{ State = 'Ready' } }
+    function Start-RequestTask { throw 'Preflight must not start the scheduled task.' }
+    function New-RequestStorage { throw 'Preflight must not provision VHDs.' }
+    & $runPreflight | Out-Null
+    Assert-Equal ($trace -join ',') 'prepare,register fixture' 'preflight verifies task registration without starting it'
+}
+
 $testSid = 'S-1-5-21-1-2-3-1001'
 foreach ($output in $false, $true) {
     $acl = New-RemoteDirectoryAcl $testSid -Output:$output

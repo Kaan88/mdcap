@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Request,
-    [Parameter(Mandatory)][ValidateSet('Claim','Deploy','Start','Finish','CancelMain','Restore','Retrieve','Clean','Release','Check','Pending','RetireOldRoot','PollMain','PollRestore','StorageCleanup')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Claim','Deploy','Start','Finish','CancelMain','Restore','Retrieve','Clean','Release','Check','Pending','RetireOldRoot','PollMain','PollRestore','StorageCleanup','Preflight','DiscardPreflight')][string]$Action,
     [ValidateRange(1,365)][int]$OlderThanDays = 7,
     [switch]$RetryRecovery
 )
@@ -21,6 +21,7 @@ $configPath = Join-Path $control 'config.json'
 Assert-RemoteProtected $configPath
 $config = [IO.File]::ReadAllText($configPath) | ConvertFrom-Json
 if ($config.Request -ne $Request -or $config.RunAs -notmatch '^[a-zA-Z0-9_.-]+\\[a-zA-Z0-9_.-]+$') { throw 'Invalid protected request configuration.' }
+$preflightRequest = $config.PSObject.Properties['PreflightRemote'] -and $config.PreflightRemote
 $runSid = [Security.Principal.NTAccount]::new($config.RunAs).Translate([Security.Principal.SecurityIdentifier])
 $deployments = Join-Path $Root 'deployments'
 $source = if ($config.Commit) { Get-RemoteDeploymentPath $Root $config.Commit }
@@ -146,7 +147,35 @@ function Assert-Deployment {
     Assert-RemoteProtected (Join-Path $source 'scripts')
 }
 
-function Start-RequestTask([string]$Name, [switch]$Recovery) {
+function New-RequestTemp {
+    $temp = Get-RemoteBatchTempPath $Root $Request
+    $parent = Split-Path -Parent $temp
+    if (![IO.Directory]::Exists($parent)) { New-RemoteProtectedDirectory $parent $runSid.Value }
+    Assert-RemoteDirectoryAcl $parent $runSid.Value
+    if ((Test-Path -LiteralPath $temp) -or (Test-Path -LiteralPath "$temp.owner")) {
+        throw "The short TEMP slot already exists: $temp"
+    }
+    Write-RemoteProtectedText "$temp.owner" $Request
+    New-RemoteProtectedDirectory $temp $runSid.Value -Output
+}
+
+function Clear-RequestTemp([string]$RequestId = $Request) {
+    $parent = Join-Path $Root 't'
+    if (!(Test-Path -LiteralPath $parent)) { return }
+    Assert-RemoteDirectoryAcl $parent $runSid.Value
+    $temp = Get-RemoteBatchTempPath $Root $RequestId
+    $marker = "$temp.owner"
+    if (!(Test-Path -LiteralPath $marker)) { return }
+    Assert-RemoteProtected $marker
+    if ([IO.File]::ReadAllText($marker) -cne $RequestId) { return }
+    if (Test-Path -LiteralPath $temp) {
+        Assert-RemoteDirectoryAcl $temp $runSid.Value -Output
+        [LiveBatchTree]::Remove($temp)
+    }
+    [IO.File]::Delete($marker)
+}
+
+function Register-RequestTask([string]$Name, [switch]$Recovery) {
     Assert-Deployment
     $worker = Join-Path $source 'scripts\live-batch-task.ps1'
     Assert-RemoteProtected $worker
@@ -158,8 +187,22 @@ function Start-RequestTask([string]$Name, [switch]$Recovery) {
     $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit $limit -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $taskAction = New-ScheduledTaskAction -Execute $ps -Argument $params
     Register-ScheduledTask -TaskPath '\' -TaskName $Name -Action $taskAction -Principal $principal -Settings $settings | Out-Null
+}
+
+function Start-RequestTask([string]$Name, [switch]$Recovery) {
+    if ($preflightRequest) { throw 'A remote preflight task cannot be started by the launcher.' }
+    Register-RequestTask $Name -Recovery:$Recovery
     & (Join-Path $env:SystemRoot 'System32\schtasks.exe') /Run /TN "\$Name"
     if ($LASTEXITCODE -ne 0) { throw "Could not start interactive task $Name. Verify that $($config.RunAs) is signed in." }
+}
+
+function Initialize-RequestWorker {
+    Assert-Lease
+    Assert-Deployment
+    if ([LiveBatchDesktop]::ACLine() -ne 'Online') { throw 'Laptop requires AC power.' }
+    if ((Get-RequestTask $mainTask) -or (Test-Path -LiteralPath $state)) { throw 'Request has already been prepared.' }
+    New-RemoteProtectedDirectory $state $runSid.Value -Output
+    New-RequestTemp
 }
 
 function Clear-RequestStorage {
@@ -359,16 +402,37 @@ try {
                 [IO.File]::Delete($tar)
             }
             Start {
-                Assert-Lease
-                Assert-Deployment
-                if ([LiveBatchDesktop]::ACLine() -ne 'Online') { throw 'Laptop requires AC power.' }
-                if ((Get-RequestTask $mainTask) -or (Test-Path -LiteralPath $state)) { throw 'Request has already started.' }
-                New-RemoteProtectedDirectory $state $runSid.Value -Output
+                if ($preflightRequest) { throw 'A preflight request cannot start the worker.' }
+                Initialize-RequestWorker
                 New-RequestStorage
                 Start-RequestTask $mainTask
             }
+            Preflight {
+                if (!$preflightRequest) { throw 'Expected a remote preflight request.' }
+                Initialize-RequestWorker
+                Register-RequestTask $mainTask
+                $registration = Get-RequestTask $mainTask
+                if (!$registration -or $registration.State -ne 'Ready') { throw 'The preflight task was not registered in the Ready state.' }
+                'Remote deployment and limited task registration verified.'
+            }
+            DiscardPreflight {
+                if (!$preflightRequest) { throw 'Refusing to discard a live request.' }
+                if ((Get-RunPath) -or [IO.File]::Exists($diskJournal)) { throw 'The preflight request unexpectedly contains live state.' }
+                Remove-RequestTask $mainTask
+                Clear-RequestTemp
+                $discard = Join-Path $runs ".incoming-$Request"
+                [IO.Directory]::Move($control, $discard)
+                if ([IO.File]::Exists($lease)) {
+                    Assert-RemoteProtected $lease
+                    if ([IO.File]::ReadAllText($lease) -ceq $Request) { [IO.File]::Delete($lease) }
+                }
+                [LiveBatchTree]::Remove($discard)
+                'Removed the preflight task and request.'
+            }
             Check {
-                if ([IO.File]::Exists((Join-Path $state 'restore-complete.txt')) -or
+                if ($preflightRequest) {
+                    'PREFLIGHT'
+                } elseif ([IO.File]::Exists((Join-Path $state 'restore-complete.txt')) -or
                     [IO.File]::Exists((Join-Path $state 'restore-started.lock')) -or (Get-RequestTask $restoreTask)) {
                     'RESTORE'
                 } else { 'MAIN' }
@@ -462,6 +526,7 @@ try {
                             (Test-Path -LiteralPath (Join-Path $entry.FullName 'retiring-legacy'))) { continue }
                         $oldRun = Get-RunPath $entry.FullName
                         if ($oldRun -and (Test-Path -LiteralPath (Join-Path $oldRun 'restore.json'))) { continue }
+                        Clear-RequestTemp $old
                         [LiveBatchTree]::Remove($entry.FullName)
                     } catch { Write-Warning $_.Exception.Message }
                 }
@@ -491,6 +556,8 @@ try {
                     if ((Get-RequestTask $mainTask) -or (Get-RequestTask $restoreTask) -or [IO.File]::Exists($diskJournal)) {
                         throw 'A task or storage cleanup is still pending. Keeping the deployment lease.'
                     }
+                    $runDirectory = Get-RunPath
+                    if (!$runDirectory -or ![IO.File]::Exists((Join-Path $runDirectory 'restore.json'))) { Clear-RequestTemp }
                     [IO.File]::Delete($lease)
                 }
             }

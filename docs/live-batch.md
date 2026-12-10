@@ -85,8 +85,17 @@ The defaults target `kaank@192.168.1.161`, with
 
 ```powershell
 .\scripts\live-batch-remote.ps1 -Commit HEAD -Skip gpu-held -DryRun
+.\scripts\live-batch-remote.ps1 -Commit <prepared-commit> -PreflightRemote
 .\scripts\live-batch-remote.ps1 -Commit <prepared-commit> -Skip gpu-held
 ```
+
+Run `-PreflightRemote` for the same commit before a real launch. It connects
+over SSH, checks the root and ACLs, uploads and verifies the vendored archive,
+deploys the source, and verifies registration of the triggerless limited task.
+It removes the task and temporary request before returning and keeps the
+commit's protected deployment for reuse. It stops before starting the worker,
+building, or provisioning VHDs. If the connection drops and the launcher
+reports pending preflight cleanup, use the printed `-Resume` command.
 
 Use a commit containing the batch scripts. The reference PC needs the default
 SSH key, a known laptop host key, access to the pinned private Cargo
@@ -103,6 +112,11 @@ disabled. SYSTEM and Administrators have full control. The interactive account
 has read/execute access to scripts and configuration, and can write to run
 state, Cargo build output and its dedicated VHD volumes. Windows Defender
 settings and exclusions are left alone.
+The limited worker and its tools use a request-owned `TEMP` and `TMP` under
+`t\<short-id>` (49 characters with the default root). The same protected
+output ACL applies there. Cleanup removes it after the task and any pending
+desktop recovery finish. Choose a short custom root so the full TEMP path
+stays within 50 characters.
 Each resolved commit gets its own protected source and default Cargo target.
 Rerunning the same commit reuses its build. Launching another revision
 uses its own build and intermediate files. Packaging and upload share a

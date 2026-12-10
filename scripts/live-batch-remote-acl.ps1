@@ -137,6 +137,13 @@ function Get-RemoteDeploymentPath([string]$Root, [string]$Commit) {
     Join-Path $Root "deployments\$Commit"
 }
 
+function Get-RemoteBatchTempPath([string]$Root, [string]$Request) {
+    if ($Request -cnotmatch '^\d{8}-\d{6}-([a-f0-9]{8})$') { throw 'Invalid request ID for TEMP.' }
+    $path = Join-Path $Root "t\$($Matches[1])"
+    if ($path.Length -gt 50) { throw "RemoteRoot is too long for the worker TEMP path: $path" }
+    return $path
+}
+
 function Get-RemoteBatchRequest([string]$Control) {
     $full = [IO.Path]::GetFullPath($Control)
     $runs = Split-Path -Parent $full
@@ -158,7 +165,12 @@ function Get-RemoteBatchRequest([string]$Control) {
     Assert-RemoteDirectoryAcl $source $sid
     $state = Join-Path $full 'state'
     Assert-RemoteDirectoryAcl $state $sid -Output
-    [pscustomobject]@{ Config = $request; Source = $source; State = $state }
+    $temp = Get-RemoteBatchTempPath $root $request.Request
+    Assert-RemoteDirectoryAcl (Split-Path -Parent $temp) $sid
+    Assert-RemoteProtected "$temp.owner"
+    if ([IO.File]::ReadAllText("$temp.owner") -cne $request.Request) { throw 'Unexpected TEMP ownership marker.' }
+    Assert-RemoteDirectoryAcl $temp $sid -Output
+    [pscustomobject]@{ Config = $request; Source = $source; State = $state; Temp = $temp }
 }
 
 function Publish-BatchRunPointer([string]$State, [string]$Run) {

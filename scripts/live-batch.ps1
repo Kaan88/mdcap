@@ -121,8 +121,11 @@ Assert-PlainBatchPath $outputRoot
 $run = Join-Path $outputRoot ('{0:yyyyMMdd-HHmmss-fff}-{1}' -f [DateTime]::Now, $PID)
 New-Item -ItemType Directory -Path $run | Out-Null
 Assert-PlainBatchPath $run
-$runTemp = Join-Path $run 'tmp'
-[IO.Directory]::CreateDirectory($runTemp) | Out-Null
+$runTemp = if ($RequestControl) { $request.Temp } else {
+    $path = Join-Path $run 'tmp'
+    [IO.Directory]::CreateDirectory($path) | Out-Null
+    $path
+}
 if (!$SourceCommit) {
     $git = Get-Command git.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($git) {

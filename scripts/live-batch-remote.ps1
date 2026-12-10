@@ -14,6 +14,7 @@ param(
     [ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Restore,
     [switch]$Clean,
     [switch]$RetireOldRoot,
+    [switch]$PreflightRemote,
     [ValidateRange(1,365)][int]$OlderThanDays = 7,
     [ValidateRange(1, 245)][int]$TimeoutMinutes = 240,
     [switch]$DryRun
@@ -22,12 +23,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 if ($RemoteRoot -match '(?:^|\\)\.\.?(?:\\|$)') { throw 'RemoteRoot must be a dedicated C: directory.' }
-if (@(@($Resume, $Restore, $Clean, $RetireOldRoot) | Where-Object { $_ }).Count -gt 1) {
-    throw 'Choose one of -Resume, -Restore, -Clean, or -RetireOldRoot.'
+if (@(@($Resume, $Restore, $Clean, $RetireOldRoot, $PreflightRemote) | Where-Object { $_ }).Count -gt 1) {
+    throw 'Choose one of -Resume, -Restore, -Clean, -RetireOldRoot, or -PreflightRemote.'
 }
 if ($DryRun) {
     "Remote $SshUser@$ComputerName, interactive user $RunAs, root $RemoteRoot"
-    if ($Resume -or $Restore -or $Clean -or $RetireOldRoot) { & (Join-Path $PSScriptRoot 'live-batch-parse.ps1') }
+    if ($Resume -or $Restore -or $Clean -or $RetireOldRoot -or $PreflightRemote) { & (Join-Path $PSScriptRoot 'live-batch-parse.ps1') }
+    if ($PreflightRemote) {
+        "Preflight plan for $Commit. Verify protected root and ACLs, upload and verify the archive, deploy, register the limited task, then remove the task and request. The worker will not start."
+        return
+    }
     if ($RetireOldRoot) { 'Verify the inactive C:\Users\kaank\mdcap-batch layout, then remove only allowlisted batch files and report what remains.'; return }
     if ($Resume) { "Resume polling request $Resume at $RemoteRoot and retrieve its logs archive."; return }
     if ($Restore) { "Delete the request task, restore request $Restore, and retrieve recovery logs."; return }
@@ -76,6 +81,7 @@ $data = [ordered]@{
     RunAs = $RunAs; Phases = @($Phase | Where-Object { $_ }); Skipped = @($Skip | Where-Object { $_ })
     Only = @($Only | Where-Object { $_ })
     Commit = ''; Endpoint = 'CABLE Input'; Clean = [bool]$Clean; RetireOldRoot = [bool]$RetireOldRoot
+    PreflightRemote = [bool]$PreflightRemote
 }
 $hostInputs = [ordered]@{
     'host.ps1' = 'live-batch-remote-host.ps1'
@@ -353,6 +359,10 @@ try {
     if ($Resume -or $Restore) {
         $requestState = Invoke-HostAction Check
         $known = $true
+        if ($requestState -eq 'PREFLIGHT') {
+            if ($Restore) { throw 'A preflight request has no desktop state to restore. Use -Resume to remove it.' }
+            $PreflightRemote = $true
+        }
         if ($Resume -and $requestState -eq 'RESTORE') { $resumeKind = 'restore-' }
     } else {
         if (!$Clean -and !$RetireOldRoot) {
@@ -374,6 +384,13 @@ try {
         $code = 0
     } elseif ($Clean) {
         Invoke-HostAction Clean | Write-Host
+        $code = 0
+    } elseif ($PreflightRemote) {
+        if (!$Resume) {
+            Send-Source
+            Invoke-HostAction Deploy | Write-Host
+            Invoke-HostAction Preflight | Write-Host
+        }
         $code = 0
     } elseif ($Restore) {
         # The operator explicitly requested recovery, including stopping this task.
@@ -403,6 +420,15 @@ try {
     $failure = $_.Exception.Message
     $leavePending = (Test-ConnectionLoss $_.Exception) -or ($couldHaveTask -and !$finalizeTask)
 } finally {
+    if ($PreflightRemote -and $known) {
+        try { Invoke-HostAction DiscardPreflight | Write-Host }
+        catch {
+            Write-ConnectionLog $_.Exception.Message
+            $code = 1
+            Write-Warning "Could not verify cleanup of preflight request $id. $($_.Exception.Message)"
+            Write-Host (Format-RequestCommand 'Resume')
+        }
+    }
     if ($finalizeTask -and !$leavePending) {
         $observingRecovery = $false
         try {
@@ -450,7 +476,7 @@ try {
             }
         }
     }
-    if ($known -and !$RetireOldRoot -and !$leavePending -and (!$couldHaveTask -or $finalizeTask)) {
+    if ($known -and !$RetireOldRoot -and !$PreflightRemote -and !$leavePending -and (!$couldHaveTask -or $finalizeTask)) {
         try {
             if (!$Clean) {
                 if ($Resume -and $code -ne 0 -and (Test-RemotePendingJournal)) {
@@ -481,7 +507,9 @@ try {
         }
     }
 }
-if ($leavePending -and $RetireOldRoot) {
+if ($leavePending -and $PreflightRemote) {
+    Write-Warning "Connection lost during remote preflight for request $id. No interactive task start was requested."
+} elseif ($leavePending -and $RetireOldRoot) {
     Write-Warning 'Retirement result is unknown. Inspect the legacy root before retrying.'
 } elseif ($leavePending) {
     Write-Warning 'Remote observation stopped. Resume with the command below.'
