@@ -354,7 +354,7 @@ fn start_warm(options: &Options) -> WarmSlot {
         markers.as_deref(),
         |abandoned| {
             // On an SDR-only system nothing is held: the GDI copy is already exact.
-            Warm::new_unless(true, abandoned).map(|warm| warm.has_hdr().then_some(warm))
+            Warm::hdr_only_unless(abandoned)
         },
     )))
 }

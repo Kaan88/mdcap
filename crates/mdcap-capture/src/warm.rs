@@ -74,11 +74,24 @@ impl Warm {
     /// Like [`Warm::new`], but stops before opening a duplication once `abandoned` is set, so a
     /// build nobody will use never holds an output another duplication in this process needs.
     pub fn new_unless(hold_duplication: bool, abandoned: &AtomicBool) -> Result<Self, String> {
+        Self::build(hold_duplication, abandoned, false)?.ok_or_else(|| "No attached output".into())
+    }
+
+    /// Classifies all attached outputs before creating any device or duplication.
+    pub fn hdr_only_unless(abandoned: &AtomicBool) -> Result<Option<Self>, String> {
+        Self::build(true, abandoned, true)
+    }
+
+    fn build(
+        hold_duplication: bool,
+        abandoned: &AtomicBool,
+        hdr_only: bool,
+    ) -> Result<Option<Self>, String> {
         // SAFETY: Per-monitor awareness applies to this thread. DXGI owns the queried interfaces.
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| e.to_string())?;
-            let mut adapters = Vec::new();
+            let mut topology = Vec::new();
             for index in 0.. {
                 let Ok(adapter) = factory.EnumAdapters1(index) else {
                     break;
@@ -106,6 +119,23 @@ impl Warm {
                 if outputs.is_empty() {
                     continue;
                 }
+                topology.push((adapter, outputs));
+            }
+            if topology.is_empty() {
+                return Err("No attached output".into());
+            }
+            if hdr_only
+                && !topology
+                    .iter()
+                    .any(|(_, outputs)| outputs.iter().any(|output| output.float))
+            {
+                return Ok(None);
+            }
+            let mut adapters = Vec::new();
+            for (adapter, mut outputs) in topology {
+                if abandoned.load(Ordering::Acquire) {
+                    return Err("Standby GPU build abandoned".into());
+                }
                 let (device, context) = d3d(&adapter)?;
                 if hold_duplication {
                     for output in &mut outputs {
@@ -124,11 +154,11 @@ impl Warm {
             if adapters.is_empty() {
                 return Err("No attached output".into());
             }
-            Ok(Self {
+            Ok(Some(Self {
                 factory,
                 adapters,
                 hold_duplication,
-            })
+            }))
         }
     }
 
@@ -320,7 +350,7 @@ impl std::fmt::Display for KeyFrameError {
 
 fn at_key<T>(image: Option<(T, u64)>, key: u64) -> Result<T, KeyFrameError> {
     match image {
-        Some((frame, presented)) if presented <= key => Ok(frame),
+        Some((frame, presented)) if presented != 0 && presented <= key => Ok(frame),
         _ => Err(KeyFrameError::NoFrame),
     }
 }
@@ -566,10 +596,8 @@ pub fn fp16_fixture() -> Result<String, String> {
 mod tests {
     use super::*;
 
-    /// Live: the sleeping child's held duplication, first acquired at the key, supplies the
-    /// desktop even when nothing presented since it opened (LastPresentTime == 0). The frame is
-    /// staged and every duplication released before freeze returns, so the rebuild path can open
-    /// its own duplication of the same output while the staged copy is read.
+    /// Live: after the first held acquire, every duplication is released so the rebuild path
+    /// can open the outputs again, including when the frame's timestamp is unproven.
     #[test]
     fn first_held_acquire_on_a_static_desktop_then_release_lets_the_rebuild_duplicate() {
         if let Some((idle, Some(limit))) = crate::gpu::display_idle_ms()
@@ -611,9 +639,16 @@ mod tests {
         thread::sleep(Duration::from_millis(150));
         let clock = Clock::new().unwrap();
         // The key is not limiting here: the test is whether the first acquire carries an image.
-        let frame = warm
-            .freeze(clock, u64::MAX, &AtomicBool::new(false))
-            .unwrap_or_else(|error| panic!("first held acquire: {error}"));
+        let frame = match warm.freeze(clock, u64::MAX, &AtomicBool::new(false)) {
+            Ok(frame) => frame,
+            Err(KeyFrameError::NoFrame) => {
+                for (output, device) in &outputs {
+                    assert!(output.open(device).is_ok());
+                }
+                return;
+            }
+            Err(error) => panic!("first held acquire: {error}"),
+        };
         assert_eq!(frame.outputs.len(), outputs.len());
         let reopened: Vec<_> = outputs
             .iter()
@@ -669,6 +704,7 @@ mod tests {
             Ok("already composed")
         );
         assert_eq!(at_key(Some(((), 101)), 100), Err(KeyFrameError::NoFrame));
+        assert_eq!(at_key(Some(((), 0)), 100), Err(KeyFrameError::NoFrame));
         assert_eq!(at_key::<()>(None, 100), Err(KeyFrameError::NoFrame));
     }
 
