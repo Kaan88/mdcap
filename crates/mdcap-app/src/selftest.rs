@@ -602,10 +602,10 @@ fn record_picker(root: &Path) -> ResultBox<()> {
             .stdin(Stdio::null())
             .creation_flags(0x0800_0000)
             .spawn()?;
-        wait(&mut child, Duration::from_secs(15))?;
-        if picked && child.try_wait()?.is_some_and(|status| status.success()) {
-            crate::shot::recorder_client::stop_scripted_recorder(&instance)?;
-        }
+        run_then_cleanup(
+            || wait(&mut child, Duration::from_secs(15)).map_err(Into::into),
+            || crate::shot::recorder_client::stop_scripted_recorder(&instance).map_err(Into::into),
+        )?;
         let output = child.wait_with_output()?;
         let log = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -652,6 +652,26 @@ fn record_picker(root: &Path) -> ResultBox<()> {
         }
     }
     Ok(())
+}
+
+fn run_then_cleanup<T>(
+    run: impl FnOnce() -> ResultBox<T>,
+    cleanup: impl FnOnce() -> ResultBox<()>,
+) -> ResultBox<T> {
+    let result = run();
+    let cleanup_result = cleanup();
+    match result {
+        Err(error) => {
+            if let Err(cleanup_error) = cleanup_result {
+                eprintln!("selftest: recorder cleanup also failed: {cleanup_error}");
+            }
+            Err(error)
+        }
+        Ok(value) => {
+            cleanup_result?;
+            Ok(value)
+        }
+    }
 }
 
 fn interrupted(root: &Path, injection: &str) -> ResultBox<()> {
@@ -1124,6 +1144,20 @@ fn held_matches_topology(held: &str, hdr: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_cleanup_runs_after_picker_failure() {
+        let called = std::cell::Cell::new(false);
+        let result: ResultBox<()> = run_then_cleanup(
+            || Err("picker timed out".into()),
+            || {
+                called.set(true);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(called.get());
+    }
 
     #[test]
     fn timing_table_uses_the_middle_two_samples() {

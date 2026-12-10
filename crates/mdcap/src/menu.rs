@@ -24,6 +24,8 @@ pub enum Command {
     CaptureDelayed,
     /// Record (not built yet; the item is disabled).
     Record,
+    /// Stop an existing recording; never starts a picker.
+    StopRecording,
     /// Open the main window (not built yet; the item is disabled).
     Open,
     /// Let go of every hotkey, or take them again.
@@ -45,6 +47,7 @@ impl Command {
             Command::CaptureScreen => 102,
             Command::CaptureDelayed => 103,
             Command::Record => 104,
+            Command::StopRecording => 110,
             Command::Open => 105,
             Command::PauseHotkeys => 106,
             Command::TakeWindowsKeys => 107,
@@ -62,6 +65,7 @@ impl Command {
             Command::CaptureScreen,
             Command::CaptureDelayed,
             Command::Record,
+            Command::StopRecording,
             Command::Open,
             Command::PauseHotkeys,
             Command::TakeWindowsKeys,
@@ -119,6 +123,8 @@ pub const RECOVERED_MENU_BASE: u32 = 0x7000;
 
 /// What the menu depends on.
 pub struct MenuState<'a> {
+    /// An active recording can be stopped even when starting recordings is disabled.
+    pub recording_can_stop: bool,
     /// The rows with their registration.
     pub rows: &'a [RowState],
     /// Whether "Pause hotkeys" is on.
@@ -180,13 +186,15 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
         ),
         Item::Separator,
         entry(
-            Command::Record,
-            if crate::recording::RECORD_START_ENABLED {
+            if state.recording_can_stop { Command::StopRecording } else { Command::Record },
+            if state.recording_can_stop {
+                "Stop recording"
+            } else if crate::recording::RECORD_START_ENABLED {
                 "Record"
             } else {
                 "Record\tnot built yet"
             },
-            crate::recording::RECORD_START_ENABLED,
+            state.recording_can_stop || crate::recording::RECORD_START_ENABLED,
             false,
         ),
         entry(Command::Open, "Open mdcap\tnot built yet", false, false),
@@ -273,6 +281,7 @@ mod tests {
     fn the_menu_has_the_designs_order_with_record_and_open_disabled() {
         let (rows, _) = plan(&KeyTable::defaults());
         let items = build(&MenuState {
+            recording_can_stop: false,
             rows: &rows,
             paused: false,
             windows_keys_taken: false,
@@ -297,8 +306,29 @@ mod tests {
     }
 
     #[test]
+    fn active_recording_exposes_stop_when_start_is_disabled() {
+        let items = build(&MenuState {
+            recording_can_stop: true,
+            rows: &[],
+            paused: false,
+            windows_keys_taken: false,
+            standby: "ready",
+        });
+        assert!(
+            matches!(find(&items, Command::StopRecording), Item::Entry { text, enabled: true, .. } if text == "Stop recording")
+        );
+    }
+    #[test]
+    fn stop_menu_intent_has_a_distinct_id() {
+        let items = build(&MenuState { recording_can_stop: true, rows: &[], paused: false, windows_keys_taken: false, standby: "ready" });
+        let stop = items.iter().find(|item| matches!(item, Item::Entry { text, .. } if text == "Stop recording")).unwrap();
+        assert!(matches!(stop, Item::Entry { id, .. } if *id != Command::Record.id()));
+    }
+
+    #[test]
     fn pause_is_checked_and_the_windows_keys_item_turns_into_give_back() {
         let items = build(&MenuState {
+            recording_can_stop: false,
             rows: &[],
             paused: true,
             windows_keys_taken: true,
@@ -319,6 +349,7 @@ mod tests {
         rows[0].held = Held::Yes;
         rows[1].held = Held::Refused(String::from("taken"));
         let items = build(&MenuState {
+            recording_can_stop: false,
             rows: &rows,
             paused: false,
             windows_keys_taken: false,
@@ -352,6 +383,7 @@ mod tests {
         let cap = (RECOVERED_MENU_BASE - ROW_ID_BASE) as usize;
         let rows = vec![defaults[0].clone(); cap + 1];
         let items = build(&MenuState {
+            recording_can_stop: false,
             rows: &rows,
             paused: false,
             windows_keys_taken: false,
@@ -377,6 +409,7 @@ mod tests {
     #[test]
     fn an_empty_table_says_so_in_the_keys_submenu() {
         let items = build(&MenuState {
+            recording_can_stop: false,
             rows: &[],
             paused: false,
             windows_keys_taken: false,

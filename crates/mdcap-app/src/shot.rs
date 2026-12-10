@@ -698,9 +698,23 @@ fn record_library(options: &Options) -> ResultBox<PathBuf> {
         .ok_or("Recording requires an explicit --library path until tray integration is ready")?)
 }
 
+fn recording_output(
+    mut write: impl FnMut(FromChild) -> io::Result<()> + Send + 'static,
+) -> (mpsc::Sender<FromChild>, mpsc::Receiver<io::Result<()>>) {
+    let (sender, receiver) = mpsc::channel();
+    let (finished, done) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let result = receiver.into_iter().try_for_each(&mut write);
+        let _ = finished.send(result);
+    });
+    (sender, done)
+}
+
 fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     let root = record_library(options)?;
-    let mut recorder = recorder_client::Client::new(root, options.recorder_instance.clone());
+    let (output, written) = recording_output(send);
+    let mut recorder =
+        recorder_client::Client::new(root, options.recorder_instance.clone(), output.clone());
     let outcome = pick::run(
         pick::RunOptions {
             mode: options.mode.clone().unwrap_or(Mode::Record),
@@ -710,17 +724,28 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
             stamp,
         },
         &mut recorder,
-    )?;
-    match outcome {
-        pick::Outcome::Cancelled => Ok(send(FromChild::record_cancelled())?),
-        pick::Outcome::Decision(_) => Ok(send(FromChild::Done {
-            id: recorder
-                .capture_id()
-                .ok_or("Recorder did not confirm its reservation")?
-                .to_text(),
-            outcome: Outcome::RecordingStarted,
-        })?),
+    );
+    let result: ResultBox<()> = match outcome {
+        Ok(pick::Outcome::Cancelled) => output
+            .send(FromChild::record_cancelled())
+            .map_err(|e| e.to_string().into()),
+        Ok(pick::Outcome::Decision(_)) => match recorder.capture_id() {
+            Some(id) => output
+                .send(FromChild::Done {
+                    id: id.to_text(),
+                    outcome: Outcome::RecordingStarted,
+                })
+                .map_err(|e| e.to_string().into()),
+            None => Err("Recorder did not confirm its reservation".into()),
+        },
+        Err(error) => Err(error),
+    };
+    drop(recorder);
+    drop(output);
+    if let Ok(Err(error)) = written.recv_timeout(Duration::from_secs(2)) {
+        return Err(error.into());
     }
+    result
 }
 
 fn take(
@@ -3169,6 +3194,37 @@ mod tests {
         );
         remove_uncommitted_exact(&dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recording_output_is_nonblocking_and_preserves_message_order() {
+        let (release, blocked) = mpsc::channel();
+        let (entered, started) = mpsc::channel();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let collected = observed.clone();
+        let (sender, done) = recording_output(move |message| {
+            if matches!(message, FromChild::Visible { .. }) {
+                let _ = entered.send(());
+                blocked.recv().unwrap();
+            }
+            collected.lock().unwrap().push(message);
+            Ok(())
+        });
+        let visible = FromChild::Visible {
+            pixels_ms: 1,
+            visible_ms: 2,
+        };
+        let diagnostic = FromChild::Diagnostic {
+            detail: "test".into(),
+        };
+        sender.send(visible.clone()).unwrap();
+        let started = started.recv_timeout(Duration::from_millis(300)).is_ok();
+        sender.send(diagnostic.clone()).unwrap();
+        release.send(()).unwrap();
+        drop(sender);
+        done.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(started, "output writer was not started promptly");
+        assert_eq!(*observed.lock().unwrap(), vec![visible, diagnostic]);
     }
 
     #[test]
