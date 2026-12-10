@@ -1,0 +1,845 @@
+//! Recorder-owned, capture-excluded controls. This thread and its timer exist only during a take.
+use mdcap_model::{
+    geom::Rect,
+    recording::{Status, Target},
+};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    io, ptr,
+    sync::{Arc, Mutex, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            Input::KeyboardAndMouse::{
+                ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+            },
+            Shell::{
+                QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+            },
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Stop,
+    Discard,
+    Answer(bool),
+}
+
+type Callback = Box<dyn Fn(Action) + Send>;
+const STATUS_CHANGED: u32 = WM_APP + 1;
+const CLOSE_CONTROLS: u32 = WM_APP + 2;
+const POSITION_CHANGED: u32 = WM_APP + 3;
+const WM_MOUSELEAVE: u32 = 0x02a3;
+const FLIP_GUARD: Duration = Duration::from_millis(300);
+#[repr(C)]
+struct OsVersion {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform: u32,
+    service_pack: [u16; 128],
+}
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetVersion(version: *mut OsVersion) -> i32;
+}
+fn exclusion_supported(build: u32) -> bool {
+    build >= 19041
+}
+fn current_build() -> Option<u32> {
+    let mut version = OsVersion {
+        size: size_of::<OsVersion>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
+    (unsafe { RtlGetVersion(&mut version) } >= 0).then_some(version.build)
+}
+struct State {
+    target: Target,
+    status: Arc<Mutex<Status>>,
+    callback: Callback,
+    bar: HWND,
+    edges: Vec<HWND>,
+    scale: i32,
+    confirm_visible: bool,
+    flipped: Instant,
+    pressed: Option<Action>,
+    hover: Option<Action>,
+    draw: mdcap_draw::Draw,
+    bar_rect: Rect,
+    edge_rects: Vec<Rect>,
+    shown: bool,
+}
+thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+
+pub(super) struct Controls {
+    status: Arc<Mutex<Status>>,
+    hwnd: isize,
+    thread: Option<JoinHandle<()>>,
+}
+impl Controls {
+    pub(super) fn start(
+        target: Target,
+        status: Status,
+        callback: impl Fn(Action) + Send + 'static,
+    ) -> io::Result<Self> {
+        if !current_build().is_some_and(exclusion_supported) {
+            return Err(io::Error::other(
+                "capture exclusion requires Windows build 19041 or newer",
+            ));
+        }
+        let status = Arc::new(Mutex::new(status));
+        let shared = status.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("record-controls".into())
+            .spawn(move || {
+                let result = unsafe { run(target, shared, Box::new(callback), &tx) };
+                if let Err(error) = result {
+                    let _ = tx.try_send(Err(error.to_string()));
+                }
+            })?;
+        match rx.recv() {
+            Ok(Ok(hwnd)) => Ok(Self {
+                status,
+                hwnd,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(io::Error::other(error))
+            }
+            Err(error) => {
+                let _ = thread.join();
+                Err(io::Error::other(error))
+            }
+        }
+    }
+    pub(super) fn update(&self, status: Status) {
+        let mut old = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let changed =
+            old.discard_confirmation != status.discard_confirmation || old.phase != status.phase;
+        *old = status;
+        drop(old);
+        if changed {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd as *mut _)),
+                    STATUS_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+impl Drop for Controls {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                CLOSE_CONTROLS,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn format_time(ticks: u64) -> String {
+    let seconds = ticks / 10_000_000;
+    if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1048576.0)
+    } else {
+        format!("{:.1} GB", bytes as f64 / 1073741824.0)
+    }
+}
+fn action_at(x: i32, scale: i32, width: i32, confirm: bool) -> Option<Action> {
+    let x = x * 96 / scale.max(1);
+    let left = (width * 96 / scale.max(1) - 200).max(0);
+    if (left..left + 85).contains(&x) {
+        Some(if confirm {
+            Action::Answer(true)
+        } else {
+            Action::Stop
+        })
+    } else if (left + 85..left + 200).contains(&x) {
+        Some(if confirm {
+            Action::Answer(false)
+        } else {
+            Action::Discard
+        })
+    } else {
+        None
+    }
+}
+fn bounds(target: Target) -> Option<(Rect, mdcap_capture::Display)> {
+    match target {
+        Target::Display(id) | Target::Region { display: id, .. } => {
+            let display = mdcap_capture::displays()
+                .ok()?
+                .into_iter()
+                .find(|d| d.id == id)?;
+            match target {
+                Target::Region { rect, .. } => {
+                    let crop = Rect::new(0, 0, display.rect.w, display.rect.h).intersect(rect)?;
+                    Some((
+                        Rect::new(
+                            display.rect.x + crop.x,
+                            display.rect.y + crop.y,
+                            crop.w,
+                            crop.h,
+                        ),
+                        display,
+                    ))
+                }
+                _ => Some((display.rect, display)),
+            }
+        }
+        Target::Window { handle, process } => unsafe {
+            if !mdcap_capture::process_identity_is_alive((process.pid, process.created_at)) {
+                return None;
+            }
+            let hwnd = HWND(handle as usize as *mut _);
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != process.pid {
+                return None;
+            }
+            let mut r = RECT::default();
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut r as *mut _ as *mut _,
+                size_of::<RECT>() as u32,
+            )
+            .ok()?;
+            let rect = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+            let display = mdcap_capture::displays()
+                .ok()?
+                .into_iter()
+                .filter_map(|display| {
+                    rect.intersect(display.rect).map(|intersection| {
+                        (
+                            display,
+                            i64::from(intersection.w) * i64::from(intersection.h),
+                        )
+                    })
+                })
+                .max_by_key(|(_, area)| *area)?
+                .0;
+            Some((rect, display))
+        },
+    }
+}
+fn bar_position(target: Target, r: Rect, display: Rect, w: i32, h: i32, gap: i32) -> (i32, i32) {
+    let clamp_x = |x: i32| x.clamp(display.x, (display.x + display.w - w).max(display.x));
+    if matches!(target, Target::Display(_)) {
+        return (clamp_x(display.x + (display.w - w) / 2), display.y + gap);
+    }
+    let below = r.y + r.h + gap;
+    let above = r.y - gap - h;
+    let y = if below + h <= display.y + display.h {
+        below
+    } else if above >= display.y {
+        above
+    } else {
+        display.y
+    };
+    (clamp_x(r.x), y)
+}
+unsafe fn create(class: PCWSTR, transparent: bool) -> windows::core::Result<HWND> {
+    unsafe {
+        let mut ex = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        if transparent {
+            ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        }
+        let hwnd = CreateWindowExW(
+            ex,
+            class,
+            w!("mdcap recording controls: Stop, Discard"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(GetModuleHandleW(None)?.into()),
+            None,
+        )?;
+        if let Err(error) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+            let _ = DestroyWindow(hwnd);
+            return Err(error);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        Ok(hwnd)
+    }
+}
+unsafe fn run(
+    target: Target,
+    status: Arc<Mutex<Status>>,
+    callback: Callback,
+    tx: &mpsc::SyncSender<Result<isize, String>>,
+) -> windows::core::Result<()> {
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(None)?.into();
+        for (name, proc) in [
+            (
+                w!("mdcap-record-bar"),
+                Some(bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
+            ),
+            (
+                w!("mdcap-record-edge"),
+                Some(edge_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
+            ),
+        ] {
+            let class = WNDCLASSW {
+                hInstance: instance,
+                lpszClassName: name,
+                lpfnWndProc: proc,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(windows::core::Error::from_thread());
+            }
+        }
+        let bar = create(w!("mdcap-record-bar"), false)?;
+        let mut edges = Vec::new();
+        if !matches!(target, Target::Display(_)) {
+            for _ in 0..4 {
+                match create(w!("mdcap-record-edge"), true) {
+                    Ok(edge) => edges.push(edge),
+                    Err(e) => {
+                        for edge in edges {
+                            let _ = DestroyWindow(edge);
+                        }
+                        let _ = DestroyWindow(bar);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        STATE.replace(Some(State {
+            target,
+            status,
+            callback,
+            bar,
+            edges,
+            scale: 96,
+            confirm_visible: false,
+            flipped: Instant::now()
+                .checked_sub(FLIP_GUARD)
+                .unwrap_or_else(Instant::now),
+            pressed: None,
+            hover: None,
+            draw: mdcap_draw::Draw::recording(true),
+            bar_rect: Rect::new(0, 0, 1, 1),
+            edge_rects: Vec::new(),
+            shown: false,
+        }));
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(win_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let foreground_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        place();
+        if SetTimer(Some(bar), 1, 1000, None) == 0 {
+            let _ = UnhookWinEvent(hook);
+            let _ = UnhookWinEvent(foreground_hook);
+            cleanup();
+            return Err(windows::core::Error::from_thread());
+        }
+        let _ = tx.send(Ok(bar.0 as isize));
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = UnhookWinEvent(hook);
+        let _ = UnhookWinEvent(foreground_hook);
+        cleanup();
+        Ok(())
+    }
+}
+unsafe extern "system" fn win_event(
+    _: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    STATE.with_borrow(|slot| if let Some(s) = slot {
+        let matches = matches!(s.target, Target::Window { handle, .. } if hwnd.0 as usize as u64 == handle && object == OBJID_WINDOW.0);
+        if matches || event == EVENT_SYSTEM_FOREGROUND {
+            unsafe { let _ = PostMessageW(Some(s.bar), POSITION_CHANGED, WPARAM(0), LPARAM(0)); }
+        }
+    });
+}
+unsafe fn cleanup() {
+    unsafe {
+        STATE.with_borrow_mut(|s| {
+            if let Some(s) = s.take() {
+                let _ = KillTimer(Some(s.bar), 1);
+                for edge in s.edges {
+                    let _ = DestroyWindow(edge);
+                }
+                let _ = DestroyWindow(s.bar);
+            }
+        });
+    }
+}
+unsafe fn place() {
+    unsafe {
+        STATE.with_borrow_mut(|slot| {
+            let Some(s) = slot else { return };
+            let Some((r, display)) = bounds(s.target) else {
+                if s.shown {
+                    let _ = ShowWindow(s.bar, SW_HIDE);
+                    for edge in &s.edges {
+                        let _ = ShowWindow(*edge, SW_HIDE);
+                    }
+                    s.shown = false;
+                }
+                return;
+            };
+            let native = RECT {
+                left: display.rect.x,
+                top: display.rect.y,
+                right: display.rect.x + display.rect.w,
+                bottom: display.rect.y + display.rect.h,
+            };
+            let monitor = MonitorFromRect(&native, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                Rect::new(
+                    info.rcWork.left,
+                    info.rcWork.top,
+                    info.rcWork.right - info.rcWork.left,
+                    info.rcWork.bottom - info.rcWork.top,
+                )
+            } else {
+                display.rect
+            };
+            let dpi = display.dpi.max(96) as i32;
+            if dpi != s.scale {
+                s.bar_rect = Rect::new(0, 0, 1, 1);
+                s.edge_rects.clear();
+            }
+            s.scale = dpi;
+            let unit = |v: i32| (v * dpi + 48) / 96;
+            let (w, h) = (unit(650).min(work.w), unit(44).min(work.h));
+            let (x, y) = bar_position(s.target, r, work, w, h, unit(8));
+            let new_bar = Rect::new(x, y, w, h);
+            if s.bar_rect != new_bar {
+                s.bar_rect = new_bar;
+                let _ = SetWindowPos(
+                    s.bar,
+                    None,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+                );
+                let _ = InvalidateRect(Some(s.bar), None, false);
+            }
+            let t = unit(2).max(1);
+            let new_edges = [
+                (r.x - t, r.y - t, r.w + 2 * t, t),
+                (r.x - t, r.y + r.h, r.w + 2 * t, t),
+                (r.x - t, r.y, t, r.h),
+                (r.x + r.w, r.y, t, r.h),
+            ];
+            for (i, (hwnd, (x, y, w, h))) in s.edges.iter().zip(new_edges).enumerate() {
+                let next = Rect::new(x, y, w, h);
+                if s.edge_rects.get(i) == Some(&next) {
+                    continue;
+                }
+                let _ = SetWindowPos(
+                    *hwnd,
+                    None,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+                );
+                if let Some(sprite) =
+                    s.draw
+                        .recording_edge(Rect::new(x, y, w, h), dpi as u32, w > h)
+                {
+                    let _ = present(*hwnd, &sprite);
+                }
+            }
+            s.edge_rects = new_edges
+                .into_iter()
+                .map(|(x, y, w, h)| Rect::new(x, y, w, h))
+                .collect();
+            let hidden = matches!(s.target, Target::Display(_))
+                && SHQueryUserNotificationState().is_ok_and(|state| {
+                    state == QUNS_PRESENTATION_MODE || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                });
+            if s.shown == hidden {
+                let _ = ShowWindow(s.bar, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                for edge in &s.edges {
+                    let _ = ShowWindow(*edge, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                }
+                s.shown = !hidden;
+            }
+        });
+    }
+}
+unsafe extern "system" fn edge_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        if msg == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+}
+unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_TIMER => {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            POSITION_CHANGED => {
+                place();
+                return LRESULT(0);
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+                let _ = PostMessageW(Some(hwnd), POSITION_CHANGED, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            STATUS_CHANGED => {
+                STATE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot {
+                        let confirm = s
+                            .status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .discard_confirmation
+                            .is_some();
+                        if confirm != s.confirm_visible {
+                            s.confirm_visible = confirm;
+                            s.flipped = Instant::now();
+                            s.pressed = None;
+                            let _ = SetWindowTextW(hwnd, if confirm { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else { w!("mdcap recording controls: Stop, Discard") });
+                        }
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                });
+                STATE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot {
+                        s.hover = action_at(
+                            (l.0 as u32 & 0xffff) as i16 as i32,
+                            s.scale,
+                            s.bar_rect.w,
+                            s.confirm_visible,
+                        );
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                STATE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot {
+                        s.hover = None;
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                STATE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot {
+                        s.pressed = None;
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                STATE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot
+                        && s.flipped.elapsed() >= FLIP_GUARD
+                    {
+                        s.pressed = action_at(
+                            (l.0 as u32 & 0xffff) as i16 as i32,
+                            s.scale,
+                            s.bar_rect.w,
+                            s.confirm_visible,
+                        );
+                        if s.pressed.is_some() {
+                            let _ = SetCapture(hwnd);
+                        }
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                STATE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot {
+                        let hit = action_at(
+                            (l.0 as u32 & 0xffff) as i16 as i32,
+                            s.scale,
+                            s.bar_rect.w,
+                            s.confirm_visible,
+                        );
+                        if let Some(action) =
+                            s.pressed.take().filter(|pressed| Some(*pressed) == hit)
+                        {
+                            if action == Action::Discard {
+                                s.confirm_visible = true;
+                                s.flipped = Instant::now();
+                                let _ = SetWindowTextW(hwnd, w!("mdcap recording controls: Discard recording? Discard, Keep recording"));
+                            }
+                            (s.callback)(action);
+                        }
+                    }
+                });
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            WM_PAINT => {
+                paint(hwnd);
+                return LRESULT(0);
+            }
+            CLOSE_CONTROLS => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            WM_CLOSE => return LRESULT(0),
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+}
+unsafe fn paint(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let _ = BeginPaint(hwnd, &mut ps);
+        let _ = EndPaint(hwnd, &ps);
+        STATE.with_borrow_mut(|slot| {
+            if let Some(s) = slot {
+                let status = s.status.lock().unwrap_or_else(|e| e.into_inner());
+                let text = if s.confirm_visible {
+                    "Discard recording?".to_string()
+                } else {
+                    format!(
+                        "{}  {}  Drops {}  Safe up to {}",
+                        format_time(status.elapsed_100ns),
+                        format_size(status.durable.bytes),
+                        status.dropped_frames,
+                        format_time(status.durable.end_100ns)
+                    )
+                };
+                let index = |action| match action {
+                    Some(Action::Stop | Action::Answer(true)) => Some(0),
+                    Some(Action::Discard | Action::Answer(false)) => Some(1),
+                    None => None,
+                };
+                let view = mdcap_draw::RecordingControls {
+                    text: &text,
+                    confirm: s.confirm_visible,
+                    hover: index(s.hover),
+                    pressed: index(s.pressed),
+                };
+                if let Some(sprite) = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view) {
+                    let _ = present(hwnd, &sprite);
+                }
+            }
+        });
+    }
+}
+unsafe fn present(hwnd: HWND, sprite: &mdcap_draw::Sprite) -> windows::core::Result<()> {
+    unsafe {
+        let rect = sprite.rect;
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: rect.w,
+                biHeight: -rect.h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let result = (|| {
+            let mut bits: *mut c_void = ptr::null_mut();
+            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let old = SelectObject(dc, bitmap.into());
+            ptr::copy_nonoverlapping(sprite.bgra.as_ptr(), bits.cast(), sprite.bgra.len());
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let result = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&POINT {
+                    x: rect.x,
+                    y: rect.y,
+                }),
+                Some(&SIZE {
+                    cx: rect.w,
+                    cy: rect.h,
+                }),
+                Some(dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            let _ = SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            result
+        })();
+        let _ = DeleteDC(dc);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn formatting() {
+        assert_eq!(format_time(0), "0:00");
+        assert_eq!(format_time(36_610_000_000), "1:01:01");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(1048576), "1.0 MB");
+    }
+    #[test]
+    fn excludes_only_on_supported_windows_builds() {
+        assert!(!exclusion_supported(19040));
+        assert!(exclusion_supported(19041));
+    }
+    #[test]
+    fn buttons_confirm_and_cancel() {
+        assert_eq!(action_at(460, 96, 650, false), Some(Action::Stop));
+        assert_eq!(action_at(550, 96, 650, false), Some(Action::Discard));
+        assert_eq!(action_at(690, 144, 975, true), Some(Action::Answer(true)));
+        assert_eq!(action_at(550, 96, 650, true), Some(Action::Answer(false)));
+        assert_eq!(action_at(100, 96, 650, true), None);
+        assert_eq!(action_at(160, 96, 300, false), Some(Action::Stop));
+        assert_eq!(action_at(250, 96, 300, true), Some(Action::Answer(false)));
+    }
+    #[test]
+    fn bar_uses_target_display_and_stays_on_screen() {
+        let display = Rect::new(-1920, 0, 1920, 1080);
+        let target = Target::Region {
+            display: 7,
+            rect: Rect::new(0, 0, 400, 200),
+        };
+        assert_eq!(
+            bar_position(target, Rect::new(-1000, 900, 400, 150), display, 650, 44, 8),
+            (-1000, 848)
+        );
+        assert_eq!(
+            bar_position(target, Rect::new(-200, 10, 200, 100), display, 650, 44, 8),
+            (-650, 118)
+        );
+        assert_eq!(
+            bar_position(Target::Display(7), display, display, 650, 44, 8),
+            (-1285, 8)
+        );
+        assert_eq!(
+            bar_position(target, display, display, 650, 44, 8),
+            (-1920, 0)
+        );
+    }
+}
