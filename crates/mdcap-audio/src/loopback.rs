@@ -319,12 +319,13 @@ impl Endpoint {
         Ok(origin)
     }
 
-    pub(super) fn drain(&mut self, level: &Level, ring: &Ring) -> windows::core::Result<()> {
+    /// Returns true once WASAPI has no queued packets.
+    pub(super) fn drain(&mut self, level: &Level, ring: &Ring) -> windows::core::Result<bool> {
         let cap = &self.cap;
         unsafe {
             for _ in 0..64 {
                 if cap.GetNextPacketSize()? == 0 {
-                    return Ok(());
+                    return Ok(true);
                 }
                 let (mut data, mut n, mut flags, mut pos, mut qpc_stamp) =
                     (std::ptr::null_mut(), 0, 0, 0u64, 0u64);
@@ -336,7 +337,7 @@ impl Endpoint {
                     Some(&mut qpc_stamp),
                 )?;
                 if n == 0 {
-                    return Ok(());
+                    return Ok(true);
                 }
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
                 let samples = if silent {
@@ -370,7 +371,7 @@ impl Endpoint {
             // Keep draining even if the engine has not signaled again yet.
             windows::Win32::System::Threading::SetEvent(*self.event)?;
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn stop(&self) -> windows::core::Result<()> {

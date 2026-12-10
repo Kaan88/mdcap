@@ -1,5 +1,6 @@
 //! Tray-side interpretation of recorder snapshots. No I/O or clocks are read here.
 use crate::args::Request;
+use mdcap_model::recording::DEVICE_SOUND_WARNING;
 use mdcap_proto::recording::{DesiredState, Phase, Reason, Selection, SessionToken, Status};
 
 /// Flip only when the complete recording start pipeline is wired.
@@ -270,22 +271,18 @@ impl RecordingView {
             status.phase,
             Phase::Finalizing | Phase::Finished | Phase::Failed
         ) && let Some(detail) = &status.sound_warning
-            && let Some(sound) = take_notice((
-                9,
-                Notice {
-                    text: "System sound is missing or incomplete in this recording.".into(),
-                    detail: Some(detail.clone()),
-                },
-            ))
+            && let Some(sound) = take_notice(sound_notice(detail))
         {
             if let Some(existing) = &mut notice {
                 existing.text.push(' ');
                 existing.text.push_str(&sound.text);
-                let diagnostic = existing.detail.get_or_insert_with(String::new);
-                if !diagnostic.is_empty() {
-                    diagnostic.push('\n');
+                if let Some(detail) = &sound.detail {
+                    let diagnostic = existing.detail.get_or_insert_with(String::new);
+                    if !diagnostic.is_empty() {
+                        diagnostic.push('\n');
+                    }
+                    diagnostic.push_str(detail);
                 }
-                diagnostic.push_str(detail);
             } else {
                 notice = Some(sound);
             }
@@ -416,6 +413,17 @@ impl RecordingView {
     }
 }
 
+fn sound_notice(detail: &str) -> (u8, Notice) {
+    if detail == DEVICE_SOUND_WARNING {
+        (10, Notice { text: detail.into(), detail: None })
+    } else {
+        (9, Notice {
+            text: "System sound is missing or incomplete in this recording.".into(),
+            detail: Some(detail.into()),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +536,19 @@ mod tests {
         view.update(finish, 0);
         assert_eq!(view.key_action(false, true), KeyAction::Ignore);
     }
+    #[test]
+    fn recoverable_device_warning_uses_the_less_severe_notice() {
+        let mut view = RecordingView::default();
+        let mut value = status(Phase::Running);
+        value.sound_warning = Some(DEVICE_SOUND_WARNING.into());
+        assert!(view.update(value.clone(), 0).is_none());
+        value.sequence += 1;
+        value.phase = Phase::Finished;
+        let notice = view.update(value, 1).unwrap();
+        assert_eq!(notice.text, DEVICE_SOUND_WARNING);
+        assert!(notice.detail.is_none());
+    }
+
     #[test]
     fn sound_warning_waits_until_admission_is_closed() {
         let mut view = RecordingView::default();

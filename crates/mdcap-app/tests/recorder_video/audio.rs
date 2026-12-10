@@ -28,10 +28,15 @@ struct Click {
 
 impl Click {
     fn start(early: bool) -> Self {
+        Self::start_on(early, None)
+    }
+
+    fn start_on(early: bool, endpoint: Option<Vec<u16>>) -> Self {
         let (ready, started) = mpsc::sync_channel(1);
         let (trigger, requested) = mpsc::channel();
         let (publish, due) = mpsc::sync_channel(1);
-        let render = thread::spawn(move || render_click(early, ready, requested, publish));
+        let render =
+            thread::spawn(move || render_click(early, endpoint, ready, requested, publish));
         started.recv_timeout(TIMEOUT).unwrap();
         Self {
             trigger,
@@ -204,6 +209,7 @@ fn probe_flash(
 
 fn render_click(
     early: bool,
+    endpoint_id: Option<Vec<u16>>,
     ready: mpsc::SyncSender<()>,
     trigger: mpsc::Receiver<()>,
     publish: mpsc::SyncSender<i64>,
@@ -215,9 +221,12 @@ fn render_click(
         let render = || {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-            let endpoint = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .unwrap();
+            let endpoint = if let Some(id) = &endpoint_id {
+                enumerator.GetDevice(windows::core::PCWSTR(id.as_ptr()))
+            } else {
+                enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
+            }
+            .unwrap();
             let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None).unwrap();
             let format = WAVEFORMATEX {
                 wFormatTag: 1,
@@ -1094,28 +1103,60 @@ fn endpoint_id(device: &IMMDevice) -> Vec<u16> {
     }
 }
 
+fn endpoint_mix(device: &IMMDevice) -> windows::core::Result<(u32, u16)> {
+    unsafe {
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let ptr = client.GetMixFormat()?;
+        let format = ptr.read_unaligned();
+        CoTaskMemFree(Some(ptr.cast()));
+        Ok((format.nSamplesPerSec, format.nChannels))
+    }
+}
+
 #[test]
-#[ignore = "temporarily switches the Windows console default between two active render endpoints"]
+#[ignore = "requires two active render devices, FFmpeg and a Windows desktop with hardware H.264"]
 fn live_r17_default_render_change_keeps_one_track() {
+    assert!(
+        Path::new(media_tool("ffmpeg.exe").get_program()).is_file(),
+        "FFmpeg is required to verify the post-switch click"
+    );
+    for take in 1..=3 {
+        live_r17_switch(take);
+    }
+}
+
+fn live_r17_switch(take: u32) {
     let _apartment = mdcap_media::sound::Apartment::enter().unwrap();
-    let (default, other, enumerator) = unsafe {
+    let (default, other, enumerator, old_mix, new_mix) = unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-        let original = endpoint_id(
-            &enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .unwrap(),
-        );
+        let current = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .unwrap();
+        let original = endpoint_id(&current);
+        let old_mix = endpoint_mix(&current).unwrap();
         let endpoints = enumerator
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .unwrap();
-        let other = (0..endpoints.GetCount().unwrap())
-            .map(|i| endpoint_id(&endpoints.Item(i).unwrap()))
-            .find(|id| id != &original)
-            .expect("a second active render endpoint");
+        let (other, new_mix) = (0..endpoints.GetCount().unwrap())
+            .filter_map(|i| {
+                let device = endpoints.Item(i).unwrap();
+                let id = endpoint_id(&device);
+                (id != original)
+                    .then(|| endpoint_mix(&device).ok().map(|mix| (id, mix)))
+                    .flatten()
+            })
+            .max_by_key(|(_, (rate, channels))| (*rate != old_mix.0, *channels != old_mix.1))
+            .expect("a second active render endpoint with an available mix format");
         let clsid = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
         let policy = CoCreateInstance(&clsid, None, CLSCTX_ALL).expect("IPolicyConfig");
-        (DefaultRender { policy, original }, other, enumerator)
+        (
+            DefaultRender { policy, original },
+            other,
+            enumerator,
+            old_mix,
+            new_mix,
+        )
     };
     let display = mdcap_capture::displays()
         .unwrap()
@@ -1123,11 +1164,15 @@ fn live_r17_default_render_change_keeps_one_track() {
         .find(|d| d.id != 0)
         .unwrap();
     let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
-    let mut recorder = Recorder::spawn();
+    let mut recorder = Recorder::spawn_logged();
+    let old_signal = Click::start_on(true, Some(default.original.clone()));
     let selection = recorder.arm(display.id, None);
     accept_sound(&mut recorder, selection, Sound::System);
-    let before = recorder.until(|s| s.durable.fragments >= 2);
+    let before = recorder.until(|s| s.durable.fragments >= 2 && s.sound_level.is_some());
     assert!(before.sound_warning.is_none());
+    // Both endpoints play a low tone across the switch. The new one also plays the
+    // reference click after the recorder has observed the change.
+    let click = Click::start_on(true, Some(other.clone()));
     default.select(&other).expect("switch the console default");
     let current = || unsafe {
         endpoint_id(
@@ -1139,9 +1184,12 @@ fn live_r17_default_render_change_keeps_one_track() {
     assert_eq!(current(), other);
     let changed = recorder.until(|s| s.sound_warning.is_some());
     assert_eq!(changed.phase, Phase::Running);
-    let click = Click::start(false);
+    let recovered = recorder
+        .until(|s| s.sound_warning.is_some() && s.sound_level.is_some_and(|level| level > 0));
+    assert_eq!(recovered.phase, Phase::Running);
     let probe = FlashProbe::start(display.rect.x + 132, display.rect.y + 132);
     let reference = click.flash(&window, probe);
+    drop(old_signal);
     recorder.until(|s| s.durable.end_100ns > changed.elapsed_100ns + 10_000_000);
     recorder.request(Command::SetDesired {
         selection,
@@ -1152,6 +1200,17 @@ fn live_r17_default_render_change_keeps_one_track() {
     drop(default);
     assert_eq!(current(), original);
 
+    recorder.assert_pause_counters(0, true);
+    let log = recorder.log();
+    assert!(
+        log.contains(&format!("loopback endpoint 0 opened at {} Hz", old_mix.0)),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("loopback endpoint 1 opened at {} Hz", new_mix.0)),
+        "{log}"
+    );
+    assert!(log.contains("2 clock segments"), "{log}");
     let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
     let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
     assert_eq!(
@@ -1181,17 +1240,14 @@ fn live_r17_default_render_change_keeps_one_track() {
             .abs_diff(audio.end_100ns())
             <= 60
     );
-    if Path::new(media_tool("ffmpeg.exe").get_program()).is_file() {
-        check_av(
-            &clip,
-            &movie,
-            140,
-            None,
-            0,
-            &reference,
-            "default render change",
-        );
-    } else {
-        eprintln!("FFmpeg unavailable; skipped decoding the flash and click for A/V measurement");
-    }
+    let since_switch = mdcap_mux::movie::from_100ns(changed.elapsed_100ns as i64, RATE);
+    check_av(
+        &clip,
+        &movie,
+        140,
+        Some(true),
+        since_switch,
+        &reference,
+        &format!("R17 switch {take}, {old_mix:?} to {new_mix:?}"),
+    );
 }

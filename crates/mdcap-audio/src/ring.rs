@@ -33,6 +33,8 @@ struct Inner {
     dropped: u64,
     closed: bool,
     woken: bool,
+    capture_notice: bool,
+    capture_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Ring {
@@ -45,6 +47,8 @@ impl Ring {
                 dropped: 0,
                 closed: false,
                 woken: false,
+                capture_notice: false,
+                capture_waker: None,
             }),
             ready: Condvar::new(),
         }))
@@ -130,8 +134,46 @@ impl Ring {
 
     /// The capture has ended; waiting consumers wake up.
     pub fn close(&self) {
-        self.lock().closed = true;
+        let mut inner = self.lock();
+        let wake = (!inner.closed)
+            .then(|| inner.capture_waker.clone())
+            .flatten();
+        inner.closed = true;
+        drop(inner);
         self.0.ready.notify_all();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// Wake a suspended recorder on the take's first endpoint warning and on terminal close.
+    /// Registration also observes a warning or close that raced with it.
+    pub fn wake_on_capture_event(&self, wake: impl Fn() + Clone + Send + 'static) {
+        // Clone before calling so the callback can signal another capture event safely.
+        let wake = Mutex::new(wake);
+        let wake = Arc::new(move || {
+            let callback = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            callback();
+        });
+        let mut inner = self.lock();
+        inner.capture_waker = Some(wake.clone());
+        let pending = inner.capture_notice || inner.closed;
+        drop(inner);
+        if pending {
+            wake();
+        }
+    }
+
+    pub(super) fn notify_capture_change(&self) {
+        let mut inner = self.lock();
+        let wake = (!inner.capture_notice)
+            .then(|| inner.capture_waker.clone())
+            .flatten();
+        inner.capture_notice = true;
+        drop(inner);
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -165,6 +207,26 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(matches!(got[0], Entry::Break(BreakReason::Overflow)));
         assert!(ring.take().is_empty());
+    }
+
+    #[test]
+    fn paused_waker_observes_first_change_and_close() {
+        for register_after_change in [false, true] {
+            let ring = Ring::new(100);
+            let (send, recv) = std::sync::mpsc::channel();
+            if register_after_change {
+                ring.notify_capture_change();
+            }
+            ring.wake_on_capture_event(move || send.send(()).unwrap());
+            ring.notify_capture_change();
+            assert_eq!(recv.try_recv(), Ok(()));
+            assert!(recv.try_recv().is_err());
+            assert!(!ring.is_closed());
+            ring.close();
+            assert_eq!(recv.try_recv(), Ok(()));
+            ring.close();
+            assert!(recv.try_recv().is_err());
+        }
     }
 
     #[test]

@@ -161,18 +161,18 @@ impl Controls {
     }
     pub(super) fn update(&self, status: Status) {
         let mut old = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = old.discard_confirmation != status.discard_confirmation
-            || old.phase != status.phase
-            || old.sound_warning != status.sound_warning
+        let controls_changed =
+            old.discard_confirmation != status.discard_confirmation || old.phase != status.phase;
+        let repaint = old.sound_warning != status.sound_warning
             || old.sound_level.is_some() != status.sound_level.is_some();
         *old = status;
         drop(old);
-        if changed {
+        if controls_changed || repaint {
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(self.hwnd as *mut _)),
                     STATUS_CHANGED,
-                    WPARAM(0),
+                    WPARAM(usize::from(controls_changed)),
                     LPARAM(0),
                 );
             }
@@ -770,11 +770,13 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 return LRESULT(0);
             }
             STATUS_CHANGED => {
-                STATE.with_borrow_mut(|slot| {
-                    if let Some(s) = slot {
-                        s.pressed = None;
-                    }
-                });
+                if w.0 != 0 {
+                    STATE.with_borrow_mut(|slot| {
+                        if let Some(s) = slot {
+                            s.pressed = None;
+                        }
+                    });
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }

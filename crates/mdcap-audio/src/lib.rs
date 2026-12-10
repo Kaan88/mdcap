@@ -32,7 +32,7 @@ pub use aac::{
 pub use convert::{MixFormat, to_stereo_f32};
 pub use level::Level;
 pub use loopback::{Loopback, Source, clients_created};
-pub use recovery::RecoveringLoopback;
+pub use recovery::{FirstOpen, RecoveringLoopback};
 pub use ring::{Batch, Ring};
 pub use segment::{BreakReason, Counters, EndpointFormat, Entry, Packet, Segmenter, qpc_frames};
 

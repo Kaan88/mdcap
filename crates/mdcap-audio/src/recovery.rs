@@ -5,10 +5,14 @@ use crate::{
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
+use std::time::{Duration, Instant};
 use windows::{
     Win32::{
-        Foundation::{HANDLE, PROPERTYKEY, WAIT_OBJECT_0},
+        Foundation::{
+            ERROR_NOT_FOUND, ERROR_TIMEOUT, HANDLE, PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         Media::Audio::*,
         System::{
             Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
@@ -40,26 +44,93 @@ impl Event {
 /// supervisor: even a stalled audio driver can only hold its own thread and resources.
 pub struct RecoveringLoopback {
     shared: Arc<Shared>,
+    first_open: mpsc::Receiver<FirstOpen>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstOpen {
+    Ready,
+    Unavailable,
+    TimedOut,
 }
 
 struct Shared {
     stop: Event,
+    stopping: AtomicBool,
     changed: Arc<AtomicBool>,
+    available: Arc<AtomicBool>,
     level: Arc<Level>,
     ring: Ring,
     failure: Arc<Mutex<Option<String>>>,
+    #[cfg(feature = "test-hooks")]
+    fail_final_drain: AtomicBool,
+}
+
+impl Shared {
+    fn new() -> windows::core::Result<Self> {
+        Ok(Self {
+            stop: Event::new()?,
+            stopping: AtomicBool::default(),
+            changed: Arc::default(),
+            available: Arc::default(),
+            level: Arc::default(),
+            ring: Ring::new(crate::RATE as usize * 20),
+            failure: Arc::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_final_drain: AtomicBool::default(),
+        })
+    }
+
+    fn warn(&self) {
+        if !self.changed.swap(true, Ordering::AcqRel) {
+            self.ring.notify_capture_change();
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    fn capture_ended(&self, result: &AudioResult<()>) {
+        self.available.store(false, Ordering::Release);
+        if let Err(error) = result {
+            self.failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(|| error.to_string());
+        }
+        self.ring.close();
+    }
 }
 
 impl RecoveringLoopback {
     pub fn start() -> AudioResult<Self> {
-        let shared = Arc::new(Shared {
-            stop: Event::new()?,
-            changed: Arc::default(),
-            level: Arc::default(),
-            ring: Ring::new(crate::RATE as usize * 20),
-            failure: Arc::default(),
-        });
+        Self::spawn(|worker, ready| {
+            let _com = ComGuard::enter()?;
+            recover(&mut Wasapi::new(worker)?, worker, Some(ready))
+        })
+    }
+
+    /// Exercise the recorder's real AAC worker with a controllable ring and no audio device.
+    #[cfg(feature = "test-hooks")]
+    pub fn silent_test_capture() -> AudioResult<Self> {
+        Self::spawn(|worker, ready| {
+            worker.available.store(true, Ordering::Release);
+            let _ = ready.send(FirstOpen::Ready);
+            let result = unsafe { WaitForMultipleObjects(&[*worker.stop.0], false, INFINITE) };
+            if result != WAIT_OBJECT_0 {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            Ok(())
+        })
+    }
+
+    fn spawn(
+        capture: impl FnOnce(&Shared, mpsc::Sender<FirstOpen>) -> AudioResult<()> + Send + 'static,
+    ) -> AudioResult<Self> {
+        let shared = Arc::new(Shared::new()?);
         let worker = shared.clone();
+        let (ready, first_open) = mpsc::channel();
         std::thread::Builder::new()
             .name("mdcap-loopback".into())
             .spawn(move || {
@@ -67,18 +138,22 @@ impl RecoveringLoopback {
                     ring: worker.ring.clone(),
                     failure: worker.failure.clone(),
                 };
-                let result = (|| {
-                    let _com = ComGuard::enter()?;
-                    recover(&mut Wasapi::new(&worker)?, &worker)
-                })();
-                if let Err(error) = result {
-                    *worker
-                        .failure
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
-                }
+                worker.capture_ended(&capture(&worker, ready));
             })?;
-        Ok(Self { shared })
+        Ok(Self { shared, first_open })
+    }
+
+    pub fn await_first_open(&self, timeout: Duration) -> FirstOpen {
+        match self.first_open.recv_timeout(timeout) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.shared.warn();
+                match error {
+                    mpsc::RecvTimeoutError::Timeout => FirstOpen::TimedOut,
+                    mpsc::RecvTimeoutError::Disconnected => FirstOpen::Unavailable,
+                }
+            }
+        }
     }
 
     pub fn level(&self) -> Arc<Level> {
@@ -92,6 +167,15 @@ impl RecoveringLoopback {
     /// Latches the take's single device-change/unavailable warning.
     pub fn changed(&self) -> Arc<AtomicBool> {
         self.shared.changed.clone()
+    }
+
+    pub fn available(&self) -> Arc<AtomicBool> {
+        self.shared.available.clone()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn inject_final_drain_failure(&self) {
+        self.shared.fail_final_drain.store(true, Ordering::Release);
     }
 
     pub fn failure(&self) -> Option<String> {
@@ -111,6 +195,7 @@ impl Drop for RecoveringLoopback {
 
 impl RecoveringLoopback {
     pub fn request_stop(&self) {
+        self.shared.stopping.store(true, Ordering::Release);
         self.shared.stop.signal();
     }
 }
@@ -122,18 +207,50 @@ enum Wake {
 }
 
 trait Capture {
-    fn open(&mut self) -> AudioResult<EndpointFormat>;
-    fn wait(&mut self) -> AudioResult<Wake>;
+    /// None means the system reports that no default endpoint exists.
+    fn open(&mut self) -> AudioResult<Option<EndpointFormat>>;
+    fn wait(&mut self, retry: Option<Duration>) -> AudioResult<Wake>;
     fn drain(&mut self) -> windows::core::Result<()>;
-    fn close(&mut self);
+    fn final_drain(&mut self) -> windows::core::Result<()> {
+        self.drain()
+    }
+    fn close(&mut self) -> windows::core::Result<()>;
 }
 
-fn recover(capture: &mut impl Capture, shared: &Shared) -> AudioResult<()> {
+fn finish_capture(capture: &mut impl Capture, shared: &Shared) -> AudioResult<()> {
+    let drain = capture.final_drain();
+    let stop = capture.close();
+    let result = match (drain, stop) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(drain), Ok(())) => Err(format!("final packet drain failed: {drain}").into()),
+        (Ok(()), Err(stop)) => Err(format!("WASAPI Stop failed: {stop}").into()),
+        (Err(drain), Err(stop)) => {
+            Err(format!("final packet drain failed: {drain}; WASAPI Stop failed: {stop}").into())
+        }
+    };
+    // All final packet and Stop results are known. Release the consumer before
+    // unregistering the take-wide MMDevice notification client.
+    shared.capture_ended(&result);
+    result
+}
+
+fn recover(
+    capture: &mut impl Capture,
+    shared: &Shared,
+    mut ready: Option<mpsc::Sender<FirstOpen>>,
+) -> AudioResult<()> {
     let mut generation = 0;
     let mut missing = false;
-    loop {
-        match capture.open() {
-            Ok(format) => {
+    let initial_backoff = Duration::from_millis(250);
+    let max_backoff = Duration::from_secs(5);
+    let mut backoff = initial_backoff;
+    while !shared.stopping() {
+        let open = capture.open();
+        if shared.stopping() {
+            return finish_capture(capture, shared);
+        }
+        let retry = match open {
+            Ok(Some(format)) => {
                 eprintln!(
                     "record: loopback endpoint {generation} opened at {} Hz",
                     format.rate
@@ -142,23 +259,43 @@ fn recover(capture: &mut impl Capture, shared: &Shared) -> AudioResult<()> {
                     generation,
                     format: Some(format),
                 });
+                shared.available.store(true, Ordering::Release);
                 missing = false;
+                backoff = initial_backoff;
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(FirstOpen::Ready);
+                }
+                None
             }
-            Err(error) => {
-                eprintln!("record: waiting for a default render endpoint ({error})");
+            unavailable => {
                 if !missing {
-                    shared.changed.store(true, Ordering::Release);
+                    // A successful first retry can coalesce the missing marker, but
+                    // its generation still identifies the initial outage.
+                    generation += 1;
+                    shared.warn();
                     shared.ring.push(Entry::Endpoint {
                         generation,
                         format: None,
                     });
                     missing = true;
                 }
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(FirstOpen::Unavailable);
+                }
+                if let Err(error) = unavailable {
+                    eprintln!("record: reopening loopback in {backoff:?} ({error})");
+                    let delay = backoff;
+                    backoff = (backoff * 2).min(max_backoff);
+                    Some(delay)
+                } else {
+                    backoff = initial_backoff;
+                    None
+                }
             }
-        }
+        };
 
         loop {
-            match capture.wait()? {
+            match capture.wait(retry)? {
                 Wake::Packets => match capture.drain() {
                     Ok(()) => continue,
                     Err(error)
@@ -175,25 +312,27 @@ fn recover(capture: &mut impl Capture, shared: &Shared) -> AudioResult<()> {
                     let _ = capture.drain();
                 }
                 Wake::Stop => {
-                    let _ = capture.drain();
-                    capture.close();
-                    return Ok(());
+                    return finish_capture(capture, shared);
                 }
             }
             if !missing {
                 generation += 1;
                 missing = true;
-                shared.changed.store(true, Ordering::Release);
+                shared.available.store(false, Ordering::Release);
+                shared.warn();
                 shared.ring.push(Entry::Endpoint {
                     generation,
                     format: None,
                 });
                 shared.level.take();
             }
-            capture.close();
+            if let Err(error) = capture.close() {
+                eprintln!("record: retiring loopback endpoint ({error})");
+            }
             break;
         }
     }
+    Ok(())
 }
 
 // The callback never enters MMDevice/WASAPI, takes a lock, or waits. State, arrival and
@@ -347,10 +486,21 @@ impl<'a> Wasapi<'a> {
 }
 
 impl Capture for Wasapi<'_> {
-    fn open(&mut self) -> AudioResult<EndpointFormat> {
-        let (device, id) = self.default()?;
+    fn open(&mut self) -> AudioResult<Option<EndpointFormat>> {
+        let (device, id) = match self.default() {
+            Err(error) if error.code() == windows::core::HRESULT::from_win32(ERROR_NOT_FOUND.0) => {
+                return Ok(None);
+            }
+            default => default?,
+        };
+        if self.shared.stopping() {
+            return Ok(None);
+        }
         let mut endpoint = Endpoint::open(&device)?;
         let session = Session::register(&endpoint)?;
+        if self.shared.stopping() {
+            return Ok(None);
+        }
         endpoint.start(&self.shared.ring)?;
         let format = endpoint.format;
         self.stream = Some(Stream {
@@ -358,10 +508,10 @@ impl Capture for Wasapi<'_> {
             endpoint,
             id,
         });
-        Ok(format)
+        Ok(Some(format))
     }
 
-    fn wait(&mut self) -> AudioResult<Wake> {
+    fn wait(&mut self, retry: Option<Duration>) -> AudioResult<Wake> {
         let mut events = [
             *self.shared.stop.0,
             *self.changed.0,
@@ -376,7 +526,11 @@ impl Capture for Wasapi<'_> {
             2
         };
         loop {
-            let index = unsafe { WaitForMultipleObjects(&events[..len], false, INFINITE) };
+            let timeout = retry.map_or(INFINITE, |delay| delay.as_millis() as u32);
+            let index = unsafe { WaitForMultipleObjects(&events[..len], false, timeout) };
+            if index == WAIT_TIMEOUT {
+                return Ok(Wake::Reopen);
+            }
             match index.0 - WAIT_OBJECT_0.0 {
                 0 => return Ok(Wake::Stop),
                 1 if self
@@ -399,20 +553,43 @@ impl Capture for Wasapi<'_> {
         Ok(())
     }
 
-    fn close(&mut self) {
+    fn final_drain(&mut self) -> windows::core::Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if self.shared.fail_final_drain.load(Ordering::Acquire) {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "injected GetNextPacketSize failure",
+            ));
+        }
+        if let Some(stream) = &mut self.stream {
+            let deadline = Instant::now() + Duration::from_millis(20);
+            while !stream
+                .endpoint
+                .drain(&self.shared.level, &self.shared.ring)?
+            {
+                if Instant::now() >= deadline {
+                    return Err(windows::core::HRESULT::from_win32(ERROR_TIMEOUT.0).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> windows::core::Result<()> {
         if let Some(Stream {
             session, endpoint, ..
         }) = self.stream.take()
         {
             drop(session);
-            let _ = endpoint.stop();
+            endpoint.stop()?;
         }
+        Ok(())
     }
 }
 
 impl Drop for Wasapi<'_> {
     fn drop(&mut self) {
-        self.close();
+        let _ = self.close();
         unsafe {
             let _ = self
                 .enumerator
@@ -429,31 +606,38 @@ mod tests {
 
     struct Fake<'a> {
         ring: &'a Ring,
-        devices: VecDeque<Option<MixFormat>>,
+        devices: VecDeque<Result<Option<MixFormat>, &'static str>>,
         wakes: VecDeque<Wake>,
+        waits: Vec<Option<Duration>>,
         formats: VecDeque<u32>,
         open: Option<MixFormat>,
         invalidated: bool,
         closed: usize,
+        stop_on_close: Option<&'a Shared>,
+        stop_error: Option<windows::core::HRESULT>,
     }
 
     impl Capture for Fake<'_> {
-        fn open(&mut self) -> AudioResult<EndpointFormat> {
+        fn open(&mut self) -> AudioResult<Option<EndpointFormat>> {
             assert!(self.open.is_none());
             self.open = self
                 .devices
                 .pop_front()
-                .expect("only open on an endpoint event");
-            let rate = self.open.ok_or("no endpoint")?.sample_rate;
+                .expect("only open on an endpoint event")?;
+            let Some(format) = self.open else {
+                return Ok(None);
+            };
+            let rate = format.sample_rate;
             self.formats.push_back(rate);
-            Ok(EndpointFormat {
+            Ok(Some(EndpointFormat {
                 rate,
                 period: Duration::from_millis(10),
                 delivery_latency: Duration::from_millis(210),
-            })
+            }))
         }
 
-        fn wait(&mut self) -> AudioResult<Wake> {
+        fn wait(&mut self, retry: Option<Duration>) -> AudioResult<Wake> {
+            self.waits.push(retry);
             Ok(self.wakes.pop_front().unwrap())
         }
 
@@ -481,20 +665,173 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) {
+        fn close(&mut self) -> windows::core::Result<()> {
             self.closed += usize::from(self.open.take().is_some());
+            if let Some(shared) = self.stop_on_close {
+                shared.stopping.store(true, Ordering::Release);
+            }
+            self.stop_error
+                .take()
+                .map_or(Ok(()), |error| Err(error.into()))
         }
     }
 
     #[test]
-    fn invalidation_reopens_and_notification_recovers_an_empty_default() {
-        let shared = Shared {
-            stop: Event::new().unwrap(),
-            changed: Arc::default(),
-            level: Arc::default(),
-            ring: Ring::new(48_000),
-            failure: Arc::default(),
+    fn first_open_timeout_keeps_capture_alive_and_latches_a_warning() {
+        let (release, blocked) = mpsc::channel();
+        let capture = RecoveringLoopback::spawn(move |worker, ready| {
+            blocked.recv()?;
+            worker.ring.push(Entry::Endpoint {
+                generation: 0,
+                format: Some(EndpointFormat {
+                    rate: 48_000,
+                    period: Duration::from_millis(10),
+                    delivery_latency: Duration::from_millis(210),
+                }),
+            });
+            let _ = ready.send(FirstOpen::Ready);
+            Ok(())
+        })
+        .unwrap();
+        let readiness = capture.await_first_open(Duration::from_millis(5));
+        let warned = capture.changed().load(Ordering::Acquire);
+        release.send(()).unwrap();
+        assert_eq!(readiness, FirstOpen::TimedOut);
+        assert!(warned);
+        assert_eq!(
+            capture.await_first_open(Duration::from_secs(1)),
+            FirstOpen::Ready
+        );
+        assert!(matches!(
+            capture.ring().take().as_slice(),
+            [Entry::Endpoint {
+                format: Some(_),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn transient_open_uses_backoff_until_true_absence_or_success() {
+        let shared = Shared::new().unwrap();
+        let stereo = MixFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: 32,
+            float: true,
+            channel_mask: 0,
         };
+        let mut fake = Fake {
+            ring: &shared.ring,
+            devices: [
+                Err("device in use"),
+                Err("service starting"),
+                Err("service starting"),
+                Err("service starting"),
+                Err("service starting"),
+                Err("service starting"),
+                Err("service starting"),
+                Ok(None),
+                Err("Initialize failed"),
+                Ok(Some(stereo)),
+            ]
+            .into(),
+            wakes: (0..9).map(|_| Wake::Reopen).chain([Wake::Stop]).collect(),
+            waits: Vec::new(),
+            formats: VecDeque::new(),
+            open: None,
+            invalidated: false,
+            closed: 0,
+            stop_on_close: None,
+            stop_error: None,
+        };
+        recover(&mut fake, &shared, None).unwrap();
+        let ms = |n| Some(Duration::from_millis(n));
+        assert_eq!(
+            fake.waits,
+            [
+                ms(250),
+                ms(500),
+                ms(1_000),
+                ms(2_000),
+                ms(4_000),
+                ms(5_000),
+                ms(5_000),
+                None,
+                ms(250),
+                None
+            ]
+        );
+        assert!(matches!(
+            shared.ring.take().first(),
+            Some(Entry::Endpoint {
+                generation: 1,
+                format: Some(_)
+            })
+        ));
+    }
+
+    #[test]
+    fn final_drain_reports_the_device_error() {
+        let shared = Shared::new().unwrap();
+        let mut fake = Fake {
+            ring: &shared.ring,
+            devices: [Ok(Some(MixFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bits: 32,
+                float: true,
+                channel_mask: 0,
+            }))]
+            .into(),
+            wakes: [Wake::Stop].into(),
+            waits: Vec::new(),
+            formats: VecDeque::new(),
+            open: None,
+            invalidated: true,
+            closed: 0,
+            stop_on_close: None,
+            stop_error: Some(AUDCLNT_E_DEVICE_INVALIDATED),
+        };
+        let failure = recover(&mut fake, &shared, None).unwrap_err().to_string();
+        assert!(failure.contains("final packet drain failed"), "{failure}");
+        assert!(failure.contains("WASAPI Stop failed"), "{failure}");
+        assert_eq!(
+            fake.closed, 1,
+            "stop must run even if the final drain fails"
+        );
+    }
+
+    #[test]
+    fn cancelling_during_retirement_skips_the_next_open() {
+        let shared = Shared::new().unwrap();
+        let mut fake = Fake {
+            ring: &shared.ring,
+            devices: [Ok(Some(MixFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bits: 32,
+                float: true,
+                channel_mask: 0,
+            }))]
+            .into(),
+            wakes: [Wake::Reopen].into(),
+            waits: Vec::new(),
+            formats: VecDeque::new(),
+            open: None,
+            invalidated: false,
+            closed: 0,
+            stop_on_close: Some(&shared),
+            stop_error: None,
+        };
+        recover(&mut fake, &shared, None).unwrap();
+        assert_eq!(fake.formats, [48_000]);
+        assert_eq!(fake.closed, 1);
+    }
+
+    #[test]
+    fn invalidation_reopens_and_notification_recovers_an_empty_default() {
+        let shared = Shared::new().unwrap();
         let stereo = MixFormat {
             sample_rate: 48_000,
             channels: 2,
@@ -509,7 +846,7 @@ mod tests {
         };
         let mut fake = Fake {
             ring: &shared.ring,
-            devices: [Some(stereo), None, Some(mono), Some(stereo)].into(),
+            devices: [Ok(Some(stereo)), Ok(None), Ok(Some(mono)), Ok(Some(stereo))].into(),
             // Packet delivery reports invalidation, a topology event makes the mono
             // default available, then another default change selects stereo again.
             wakes: [
@@ -520,12 +857,15 @@ mod tests {
                 Wake::Stop,
             ]
             .into(),
+            waits: Vec::new(),
             formats: VecDeque::new(),
             open: None,
             invalidated: true,
             closed: 0,
+            stop_on_close: None,
+            stop_error: None,
         };
-        recover(&mut fake, &shared).unwrap();
+        recover(&mut fake, &shared, None).unwrap();
         assert!(fake.devices.is_empty());
         assert_eq!(fake.formats, [48_000, 44_100, 48_000]);
         assert_eq!(fake.closed, 3);

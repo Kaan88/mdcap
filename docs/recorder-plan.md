@@ -110,7 +110,7 @@ journal lock times out, recovery completes the library entry.
 
 Clicking the active recovery notice opens its most recent recovered clip. The tray menu lists up to ten clips from the pass, newest first, using the journaled capture time in local time. If the notice has timed out or been dismissed, use the tray menu to open a clip from an old Action Center notification. A resident that supports offer acknowledgement passes `--ack-offer`. Its child waits for acknowledgement for up to 30 seconds. Unacknowledged offers stay pending for a compatible resident. The library remembers acknowledged warnings for unrecoverable takes until their markers are removed. Unrecoverable takes, retryable errors, and deferred passes are logged in `%LOCALAPPDATA%\mdcap\log\resident.log` by default, or at the path supplied with `--log`.
 
-R15 runs loopback, clock fit, resampling and AAC on an audio worker thread. The loopback opens at Accept so sound playing before the gate is staged in its ring. The common QPC gate trims it. Audio setup gets up to one additional second once video is ready. The media worker takes AAC packets without blocking and holds encoded pictures in a reorder queue until sound reaches their time, at most 400 ms or 32 MB. At stop the video end is rounded up to a whole AAC block, the worker drains late packets for the endpoint delivery window, pads the tail with silence and drains the encoder. Both tracks end at the same instant. A sound setup failure records video only. The capture-excluded bar shows sound loss during the take and the tray reports it after admission closes.
+R15 starts sound at Accept so playback before the gate is staged in the ring. The common QPC gate trims it. Audio setup gets up to one additional second once video is ready. The media worker takes AAC packets without blocking and holds encoded pictures in a reorder queue until sound reaches their time, at most 400 ms or 32 MB. At stop the video end is rounded up to a whole AAC block, the worker drains late packets for the endpoint delivery window, pads the tail with silence and drains the encoder. Both tracks end at the same instant. AAC encoder setup failure records video only. An unavailable endpoint preserves the AAC track with silence and background recovery. The capture-excluded bar shows sound warnings during the take and the tray reports them after admission closes.
 
 The owner accepted the current AAC priming behavior (18.5) based on R15's measurements.
 The recorder drops the negative-start priming packet and leaves the first AAC block
@@ -128,11 +128,27 @@ closes the measured gap once. Already emitted idle PCM and the last packet end s
 sample of that gap. Paused wall time is excluded by the R16 timeline. Pause, resume and stop
 can complete while a device COM call is pending.
 
-R17 live check on the reference desktop. The ignored recorder test switched between two
-48 kHz Console endpoints with `IPolicyConfig` and restored the original. The finished clip
-had one continuous 48 kHz stereo track, zero dropped AAC packets and +8.091 ms A/V error
-against the independent WGC and render-clock reference. Injected tests cover invalidation,
-the period with no endpoint, a 44.1 kHz mono replacement, and endpoint loss while paused.
+R17 waits up to 500 ms for the first open before releasing audio setup. The remaining take
+can use silence if the endpoint is unavailable or still opening. A failed open retries after
+250 ms, doubling to 5 s, while the system still offers a default or the default lookup itself
+fails transiently. A successful open or a definitive absence disarms the timer. A replacement
+uses the first valid stamp exactly, including gaps and overlaps inside the normal R11 deadband.
+The bar keeps the warning history while the meter follows current availability.
+
+On Stop, the PCM worker gives the supervisor 20 ms for its final packet drain and native Stop
+after the delivery window. A timeout uses the packets already in the ring and reports the
+fallback. Native calls run on the supervisor, which releases its resources when any pending
+call returns. If capture ends terminally during pause, the existing AAC encoder drains at the
+sealed cut. R16b's `set_paused_waker` can register `Audio::wake_on_capture_event` to receive the
+first warning and a terminal close.
+
+R17 live check on the reference desktop. Three takes switched between two 48 kHz stereo
+Console endpoints with `IPolicyConfig` while both played, and restored the original after
+each take. With mandatory FFmpeg decoding, the A/V errors against the WGC and render-clock
+reference were +1.308, +1.285 and +1.287 ms. Each clip had one continuous 48 kHz stereo
+track, two clock segments, zero late resumes and zero dropped AAC packets. Injected tests
+cover invalidation, the period with no endpoint, a 44.1 kHz mono replacement, and endpoint
+loss while paused.
 
 R15 sync measurement (10 December 2026, reference desktop, 143.975 Hz, Sound BlasterX G6). An earlier test measured the clip's click minus flash and saw the sound 20 to 110 ms early. Traces of both tracks against absolute QPC showed the recorder placed every AAC sample within 1 ms of its loopback stamp and every picture at its WGC `SystemRelativeTime`. The test's reference was wrong: it took the paint call as the flash time, but the compositor shows a GDI paint 10 to 35 ms later. The trace also found a recorder fault: WGC without `MinUpdateInterval` delivers at most about 60 pictures a second, every third composition at 144 Hz. Each session has its own phase, so a change could be stamped up to two refreshes late, and the 120 fps and display-rate options could not be reached. The sources now ask for every composition, as the S4 and S6 spikes did; the pacer applies the ceiling. The live test now takes the flash time from its own WGC session and the click time from a line fitted to the render clock's position reports. Its error is the clip's offset minus that reference offset. Across twelve display and region takes the error was +9.4 to +9.9 ms when the click stream was already playing at the gate. It was -0.5 to +1.0 ms (once -5.9 ms) when the stream started after the gate. Each take was checked live and again finished or recovered, with the same result. One earlier run with a single render-clock reading as the reference gave +17.1 ms. The +9 ms is the loopback stamps' offset from the render clock (S5: 5 to 13 ms). A new render stream's first two or three loopback packets carry stamps about 8 ms earlier than the steady ones. That step is under the ring's one-second threshold, so R11 slews it out at 500 ppm or less over about 20 s instead of splicing.
 

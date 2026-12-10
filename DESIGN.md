@@ -553,12 +553,15 @@ keeping a reference in view.
   the Console role, the same role used for initial capture. A dedicated MTA thread owns
   the loopback stream and its MMDevice and WASAPI session notification registrations.
   Default changes, session disconnects and invalidated streams reopen on the current default.
-  If it is unavailable, device notifications wake the thread for another attempt.
+  If no default exists, device notifications wake the thread for another attempt. A failed
+  open with a candidate retries with a 250 ms to 5 s backoff. Start waits up to 500 ms for
+  the first open before admitting a warning and synthetic silence.
   The audio worker keeps one 48 kHz stereo AAC encoder. It remixes by the endpoint's channel
   layout and starts a fresh resampler and clock fit at the replacement rate. The old packet
   end and the first usable replacement stamp measure the dropout on the common QPC timeline.
   Silence already fed during the outage covers part of that same interval and advances the
-  same sample cursor. A take reports device loss or change once through the bar and tray.
+  same sample cursor. The bar and tray report a device change once and the meter returns
+  when capture recovers.
   Pausing keeps the AAC block and video IDR boundary. The endpoint may reopen in the background
   and the audio worker uses the new format at resume, with paused time excluded.
 - **HDR:** on an HDR display the recording is SDR by default (converted as in

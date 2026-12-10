@@ -583,6 +583,12 @@ impl DriftController {
         Some(s.q0 as f64 / self.ticks + s.a + x * (1.0 / self.in_rate + s.c))
     }
 
+    /// The current fit's QPC estimate for an accepted device position without a stamp.
+    pub fn fitted_qpc(&self, device_frame: u64) -> Option<i64> {
+        self.fitted_qpc_s(device_frame)
+            .map(|seconds| (seconds * self.ticks).round() as i64)
+    }
+
     /// Input index whose fitted time is QPC second `t` (`None` without a usable segment).
     fn input_at(&self, t: f64) -> Option<f64> {
         if self.break_pending || self.idle_padded {
@@ -689,7 +695,7 @@ impl DriftController {
             contiguous_step && (want - contiguous).abs() as f64 <= SPLICE_PHASE_S * self.in_rate;
         if smooth_step {
             want = contiguous;
-        } else if self.segments > 1 && (want - fed).abs() <= NEW_SEGMENT_DEADBAND {
+        } else if self.seg.is_some() && (want - fed).abs() <= NEW_SEGMENT_DEADBAND {
             want = fed;
         }
         let (silence, skip) = self.place(want);
@@ -1318,6 +1324,42 @@ mod tests {
         assert_eq!(sim.ctl.holes(), (300, n * PACKET as u64));
         assert!((sim.ctl.rate_error_ppm() - 150.0).abs() < 6.0);
         sim.check();
+    }
+
+    #[test]
+    fn replacement_places_a_24_frame_gap_and_overlap_at_48khz() {
+        for delta in [24i64, -24] {
+            let mut clock = DriftController::new(48_000.0, 48_000.0, 10_000_000, 0);
+            clock.push(
+                ClockInput::Packet(PacketStamp {
+                    device_frame: 0,
+                    qpc: Some(0),
+                    frames: 9_600,
+                }),
+                0.0,
+                0,
+            );
+            let mut replacement = Resampler::new(2, 1.0);
+            clock.restart_endpoint(48_000.0, &mut replacement, 9_600);
+            let at = clock.due_qpc((9_600 + delta) as u64);
+            let Feed::Frames { silence, skip, .. } = clock.push(
+                ClockInput::Packet(PacketStamp {
+                    device_frame: 0,
+                    qpc: Some(at),
+                    frames: 480,
+                }),
+                replacement.position(),
+                9_600,
+            ) else {
+                panic!("replacement packet should establish its fit")
+            };
+            assert_eq!(
+                (silence, skip),
+                (delta.max(0) as u64, (-delta).max(0) as u64),
+                "delta {delta}"
+            );
+            assert_eq!(clock.segments(), 2);
+        }
     }
 
     #[test]

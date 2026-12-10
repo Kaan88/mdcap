@@ -215,8 +215,8 @@ impl Pipeline {
         ) = visible;
         let encoder = Encoder::new(source.device(), &encoder_options)
             .map_err(|e| diagnostic("prepare H.264", e))?;
-        // A sound request the machine cannot honour (no endpoint, no AAC encoder, a hung
-        // audio stack) warns and continues as a video-only take instead of failing Accept.
+        // AAC setup failure leaves video only. An unavailable endpoint keeps the AAC track
+        // running with silence while the loopback supervisor waits for a usable device.
         let (mut audio, mut sound_lost) = match audio_setup
             .map(|setup| setup.and_then(AudioSetup::complete))
             .transpose()
@@ -524,7 +524,13 @@ impl CapturePipeline for Pipeline {
             &mut self.audio_progress,
             Instant::now(),
         );
-        audio::resume_after_pause(&mut self.audio, &mut self.sound_lost, segment.wall);
+        audio::resume_after_pause(
+            &mut self.audio,
+            &mut self.sound_lost,
+            segment.wall,
+            audio::stop_boundary(end).0,
+            |packet| self.output.push_audio(packet).map(|_| ()),
+        );
         self.report_audio_warning(notify);
         self.segment = Some(segment);
         self.paused_end = None;
@@ -696,8 +702,8 @@ impl Pipeline {
         eprintln!("record: pause source frames {}", self.source.stats().frames);
         self.report_audio_warning(notify);
         self.report(seal.end as u64, notify);
-        if self.audio.is_some() {
-            notify(WorkerEvent::SoundLevel(0));
+        if let Some(audio) = &self.audio {
+            notify(WorkerEvent::SoundLevel(audio.take_level().map(|_| 0)));
         }
         if seal.resume_requested {
             self.resume(notify)?;
@@ -720,6 +726,9 @@ impl Pipeline {
     fn check_paused(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
         if self.output.poll_paused(notify)? || !self.check_display(notify) {
             return Ok(false);
+        }
+        if self.pause_seal.is_none() && self.audio.as_ref().is_some_and(Audio::capture_ended) {
+            self.sound_lost.lose(audio::paused_endpoint_loss());
         }
         self.report_audio_warning(notify);
         match self.source.check_target() {
@@ -897,6 +906,11 @@ impl Pipeline {
         }
         if let Some(reason) = self.sound_lost.report() {
             let detail = match reason {
+                Reason::Diagnostic { detail, .. }
+                    if detail == mdcap_model::recording::DEVICE_SOUND_WARNING =>
+                {
+                    detail
+                }
                 Reason::Diagnostic {
                     operation, detail, ..
                 } => format!("{operation}: {detail}"),
@@ -915,9 +929,7 @@ impl Pipeline {
         if self.paused_end.is_none()
             && let Some(audio) = &self.audio
         {
-            notify(WorkerEvent::SoundLevel(
-                (audio.level.take().clamp(0.0, 1.0) * 100.0).round() as u8,
-            ));
+            notify(WorkerEvent::SoundLevel(audio.take_level()));
         }
     }
 }
