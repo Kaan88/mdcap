@@ -336,8 +336,11 @@ pub(crate) fn append_finished(
     root: &Path,
     id: CaptureId,
     finish: &Finish,
-    extra: Vec<String>,
+    mut extra: Vec<String>,
 ) -> io::Result<()> {
+    extra.push(crate::completion::EXPORT_OWED.into());
+    // The receipt is created by completion after the take's lease is settled. Finished
+    // alone is enough to rediscover the obligation if the handoff fails.
     let (mut file, tail) = journal_tail(root)?;
     append(
         &mut file,

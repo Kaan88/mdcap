@@ -324,6 +324,8 @@ pub mod args {
     pub const RECORD: &str = "record";
     /// The one-shot startup recording recovery child.
     pub const RECOVER_RECORDINGS: &str = "recover-recordings";
+    /// The completion child: thumbnail, folder copy and editor launch of a finished recording.
+    pub const COMPLETE: &str = "complete";
     /// The on-demand encoder child.
     pub const CODEC: &str = "codec";
     /// The process that holds the pins.

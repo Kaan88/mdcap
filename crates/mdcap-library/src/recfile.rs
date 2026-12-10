@@ -53,6 +53,12 @@ const DROP_WAIT: Duration = Duration::from_secs(1);
 pub trait FreeSpace: Send + Sync {
     /// Bytes the current user can still write to the volume holding `path`.
     fn free_bytes(&self, path: &Path) -> io::Result<u64>;
+
+    /// Whether two folders are on one volume. The default answers `true`, the side that makes
+    /// a caller reserve more: a copy is then assumed to cost its own volume free space.
+    fn same_volume(&self, _a: &Path, _b: &Path) -> bool {
+        true
+    }
 }
 
 /// The operating system's answer.
@@ -63,7 +69,10 @@ impl FreeSpace for SystemFreeSpace {
     fn free_bytes(&self, path: &Path) -> io::Result<u64> {
         use std::os::windows::ffi::OsStrExt;
         use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        // The `\\?\` form reaches past `MAX_PATH`; a path that cannot be resolved is asked
+        // about as given.
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut wide: Vec<u16> = canonical.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
         }
@@ -73,6 +82,12 @@ impl FreeSpace for SystemFreeSpace {
         unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None) }
             .map_err(io::Error::other)?;
         Ok(free)
+    }
+
+    #[cfg(windows)]
+    fn same_volume(&self, a: &Path, b: &Path) -> bool {
+        // When a volume cannot be named the folders are assumed to share one.
+        crate::volumes_share(a, b).unwrap_or(true)
     }
 
     #[cfg(not(windows))]
