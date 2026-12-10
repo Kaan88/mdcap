@@ -421,9 +421,11 @@ fn a_very_old_queue_raises_stalled_once_and_clears_on_recovery() {
         max_age: Duration::from_millis(300),
     };
     let (mut w, rx, permit) = gated(&part, aged, None, plenty());
+    assert_eq!(w.stall_wait(), None);
     let mut all = batches().into_iter();
     let (b, end) = all.next().unwrap();
     w.submit(b, end).unwrap();
+    assert!(w.stall_wait().is_some_and(|wait| !wait.is_zero()));
     thread::sleep(Duration::from_millis(500));
     assert!(!w.admit_frame(), "old, but well short of stalled (1.2 s)");
     assert!(rx.try_recv().is_err());
@@ -437,6 +439,7 @@ fn a_very_old_queue_raises_stalled_once_and_clears_on_recovery() {
         RecEvent::Stalled { age } => assert!(age >= Duration::from_millis(1200)),
         other => panic!("unexpected {other:?}"),
     }
+    assert_eq!(w.stall_wait(), None, "a latched stall has no repeat deadline");
     assert!(!w.admit_frame());
     assert!(!w.admit_frame());
     assert!(rx.try_recv().is_err(), "sent once");
@@ -444,6 +447,38 @@ fn a_very_old_queue_raises_stalled_once_and_clears_on_recovery() {
     permit.send(()).unwrap();
     wait_acked(&w, 1);
     assert!(!w.status().stalled, "cleared by progress");
+    assert_eq!(w.stall_wait(), None);
+}
+
+#[test]
+fn r16b_waker_covers_empty_acks_durable_acks_low_disk_and_write_failure() {
+    let dir = TestDir::new();
+    let part = dir.0.join("clip.part.mp4");
+    let (mut worker, events, permit) = gated(&part, limits(), Some(2), Arc::new(FixedSpace(0)));
+    let (wake, woken) = mpsc::channel();
+    worker.set_waker(move || { let _ = wake.send(()); });
+    let mut batches = batches();
+    batches.sort_by_key(|(batch, _)| batch.byte_len() != 0);
+    let mut empty = batches.into_iter();
+    let (batch, end) = empty.next().unwrap();
+    assert_eq!(batch.byte_len(), 0);
+    worker.submit(batch, end).unwrap();
+    permit.send(()).unwrap();
+    woken.recv_timeout(LONG).unwrap();
+    assert!(events.try_recv().is_err());
+    let (batch, end) = empty.find(|(batch, _)| batch.byte_len() > 0).unwrap();
+    worker.submit(batch, end).unwrap();
+    permit.send(()).unwrap();
+    woken.recv_timeout(LONG).unwrap();
+    assert!(matches!(events.try_recv(), Ok(RecEvent::Flushed(_))));
+    woken.recv_timeout(LONG).unwrap();
+    assert!(matches!(events.try_recv(), Ok(RecEvent::LowDisk { .. })));
+    let (batch, end) = empty.next().unwrap();
+    worker.submit(batch, end).unwrap();
+    permit.send(()).unwrap();
+    woken.recv_timeout(LONG).unwrap();
+    assert!(matches!(events.try_recv(), Ok(RecEvent::WriteFailed { .. })));
+    assert_eq!(worker.stall_wait(), None);
 }
 
 #[test]
@@ -558,15 +593,19 @@ fn a_worker_panic_is_a_write_failure() {
         Duration::ZERO,
         None,
     );
+    let (wake, woken) = mpsc::channel();
+    w.set_waker(move || { let _ = wake.send(()); });
     for (b, end) in batches().into_iter().take(2) {
         // The worker may already be gone for the second one.
         let _ = w.submit(b, end);
     }
+    woken.recv_timeout(LONG).unwrap();
     match rx.recv_timeout(LONG).unwrap() {
         RecEvent::WriteFailed { error, .. } => assert!(error.contains("sink exploded")),
         other => panic!("unexpected {other:?}"),
     }
     let status = w.status();
+    assert_eq!(w.stall_wait(), None);
     assert!(status.failed.as_deref().unwrap().contains("panicked"));
     assert_eq!((status.pending_bytes, status.pending_batches), (0, 0));
     assert!(!w.admit_frame());

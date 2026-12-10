@@ -35,6 +35,7 @@ struct Inner {
     woken: bool,
     capture_notice: bool,
     capture_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_close: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Ring {
@@ -49,6 +50,7 @@ impl Ring {
                 woken: false,
                 capture_notice: false,
                 capture_waker: None,
+                on_close: None,
             }),
             ready: Condvar::new(),
         }))
@@ -134,15 +136,20 @@ impl Ring {
 
     /// The capture has ended; waiting consumers wake up.
     pub fn close(&self) {
-        let mut inner = self.lock();
-        let wake = (!inner.closed)
-            .then(|| inner.capture_waker.clone())
-            .flatten();
-        inner.closed = true;
-        drop(inner);
+        let (wake, on_close) = {
+            let mut inner = self.lock();
+            let wake = (!inner.closed)
+                .then(|| inner.capture_waker.take())
+                .flatten();
+            inner.closed = true;
+            (wake, inner.on_close.take())
+        };
         self.0.ready.notify_all();
         if let Some(wake) = wake {
             wake();
+        }
+        if let Some(on_close) = on_close {
+            on_close();
         }
     }
 
@@ -173,6 +180,17 @@ impl Ring {
         drop(inner);
         if let Some(wake) = wake {
             wake();
+        }
+    }
+
+    /// Installs the capture-end callback, or calls it immediately if already closed.
+    pub fn wake_on_close(&self, wake: impl FnOnce() + Send + 'static) {
+        let mut inner = self.lock();
+        if inner.closed {
+            drop(inner);
+            wake();
+        } else {
+            inner.on_close = Some(Box::new(wake));
         }
     }
 
@@ -267,6 +285,26 @@ mod tests {
         let b = t.join().unwrap();
         assert!(b.entries.is_empty() && b.closed);
         assert!(ring.wait(Duration::from_secs(10)).closed); // does not block again
+    }
+
+    #[test]
+    fn close_wakes_the_observer_once_even_if_it_attaches_late() {
+        for already_closed in [false, true] {
+            let ring = Ring::new(100);
+            let (wake, observed) = std::sync::mpsc::channel();
+            if already_closed {
+                ring.close();
+            }
+            ring.wake_on_close(move || wake.send(()).unwrap());
+            if already_closed {
+                assert_eq!(observed.try_recv(), Ok(()));
+            } else {
+                assert!(observed.try_recv().is_err());
+            }
+            ring.close();
+            ring.close();
+            assert_eq!(observed.try_iter().count(), usize::from(!already_closed));
+        }
     }
 
     #[test]

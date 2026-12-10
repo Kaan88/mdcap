@@ -118,6 +118,25 @@ The recorder drops the negative-start priming packet and leaves the first AAC bl
 
 R16 stop alignment also applies to uninterrupted takes. The end is rounded up to a whole AAC block at or after both the requested video end and the samples already fed. The last picture holds to that shared endpoint.
 
+R16b installs out-of-context WinEvent hooks at Accept and filters events to the selected HWND and
+its window object. Minimize and cloak hooks listen across processes so shell actions can reach
+the recorder. Hide and destroy are process-filtered. The running WGC source can also request the
+R16 pause when capture observes unavailability. Restore, show and uncloak leave the take paused,
+including after brief hide/re-show transitions. An explicit Resume supersedes older pause edges.
+The tray raises one notice per take. The tooltip and visible bar show the reason on later
+auto-pauses. Diagnostic warnings that arrive during an auto-pause are logged.
+The worker checks
+`IsIconic`, `IsWindowVisible` and `DWMWA_CLOAKED` at Accept and before starting or resuming media.
+An unavailable window at Accept reserves the selected canvas and defers media setup until an explicit
+Resume after restore. A Resume while unavailable sends a new Paused status with `TargetMinimized`
+before media admission opens. WinEvent destruction, WGC item closure and a signaled target-process
+handle use R14d's Stop path. The worker verifies the creation time on that same handle before
+using it. The process wait also covers target exits when WGC does not emit
+Closed, including deferred takes. A sealed window pause waits for window, file, sound-loss and control
+events, with a one-shot stall deadline while disk writes are outstanding. Pause checkpoint work
+still uses bounded timed waits, and display/region pauses retain the 200 ms worker cadence. The
+monitor is signaled separately from its message queue and releases its hooks on exit.
+
 R17 keeps the MMDevice subscription across reopens and registers a session disconnect callback
 for each stream. The callbacks signal events and the MTA thread performs the COM work. When
 invalidation and a default change arrive together, the selected endpoint ID filters a delayed
@@ -139,7 +158,7 @@ On Stop, the PCM worker gives the supervisor 20 ms for its final packet drain an
 after the delivery window. A timeout uses the packets already in the ring and reports the
 fallback. Native calls run on the supervisor, which releases its resources when any pending
 call returns. If capture ends terminally during pause, the existing AAC encoder drains at the
-sealed cut. R16b's `set_paused_waker` can register `Audio::wake_on_capture_event` to receive the
+sealed cut. R16b's `set_paused_waker` registers `Audio::wake_on_capture_event` to receive the
 first warning and a terminal close.
 
 R17 live check on the reference desktop. Three takes switched between two 48 kHz stereo

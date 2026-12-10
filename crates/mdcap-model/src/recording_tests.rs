@@ -1425,6 +1425,34 @@ fn minimizing_the_target_pauses_until_an_explicit_resume() {
 }
 
 #[test]
+fn r16b_late_diagnostic_preserves_the_pause_reason() {
+    let mut take = Fixture::new();
+    take.running();
+    take.worker(WorkerEvent::TargetMinimized).unwrap();
+    take.worker(WorkerEvent::Warning(Some(Reason::Diagnostic {
+        operation: "capture border".into(),
+        detail: "border remains visible".into(),
+        code: None,
+    }))).unwrap();
+    assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
+}
+
+#[test]
+fn r16b_discard_retires_the_pause_reason() {
+    let mut take = Fixture::new();
+    take.running();
+    take.worker(WorkerEvent::TargetMinimized).unwrap();
+    take.send(Command::RequestDiscard { selection: INITIAL }).unwrap();
+    take.send(Command::AnswerDiscard {
+        selection: INITIAL,
+        confirmation: take.status().discard_confirmation.unwrap(),
+        confirm: true,
+    }).unwrap();
+    assert_eq!(take.status().phase, Phase::Discarding);
+    assert_eq!(take.status().reason, None);
+}
+
+#[test]
 fn controls_failure_preserves_auto_pause_reason_until_the_fail_safe_stops() {
     let mut take = Fixture::new();
     take.running();
@@ -1450,6 +1478,44 @@ fn minimizing_during_startup_starts_the_recording_paused() {
     assert_eq!(take.worker(WorkerEvent::StartReady), Ok(None));
     assert_eq!(take.status().phase, Phase::Paused);
     assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
+    assert_eq!(
+        take.send(desire(DesiredState::Running)),
+        Ok(Some(Effect::StartAdmission))
+    );
+    assert_eq!(take.status().phase, Phase::Running);
+}
+
+#[test]
+fn closing_an_auto_paused_window_finishes_the_kept_prefix() {
+    let mut take = Fixture::new();
+    take.running();
+    let prefix = DurableProgress {
+        end_100ns: 42,
+        bytes: 100,
+        fragments: 1,
+    };
+    take.worker(WorkerEvent::Flushed(prefix)).unwrap();
+    take.worker(WorkerEvent::TargetMinimized).unwrap();
+    assert_eq!(take.worker(WorkerEvent::TargetClosed), Ok(Some(Effect::Stop)));
+    assert_eq!(take.worker(WorkerEvent::Drained), Ok(Some(Effect::Finalize)));
+    assert_eq!(take.worker(WorkerEvent::Published), Ok(None));
+    assert_eq!(take.status().phase, Phase::Finished);
+    assert_eq!(take.status().reason, Some(Reason::TargetClosed));
+    assert_eq!(take.status().durable, prefix);
+}
+
+#[test]
+fn minimizing_during_a_manual_startup_pause_preserves_its_reason() {
+    let mut take = Fixture::new();
+    take.arm();
+    take.worker(WorkerEvent::TargetReady).unwrap();
+    take.accept();
+    take.worker(WorkerEvent::Reserved(ID)).unwrap();
+    take.send(desire(DesiredState::Paused)).unwrap();
+    assert_eq!(take.worker(WorkerEvent::TargetMinimized), Ok(None));
+    assert_eq!(take.worker(WorkerEvent::StartReady), Ok(None));
+    assert_eq!(take.status().phase, Phase::Paused);
+    assert_eq!(take.status().reason, None);
 }
 
 fn sound_options() -> Options {
@@ -1592,7 +1658,7 @@ fn minimize_notice_is_retired_by_any_explicit_leave_and_replaces_warnings() {
     take.send(desire(DesiredState::Stopped)).unwrap();
     assert_eq!(take.status().reason, None);
 
-    // A user pause followed by a minimize still gets the notice and pauses once.
+    // Minimizing during a manual pause preserves its reason and admission state.
     let mut take = Fixture::new();
     take.running();
     take.send(desire(DesiredState::Paused)).unwrap();

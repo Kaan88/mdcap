@@ -381,10 +381,6 @@ impl Audio {
         self.ring.is_closed()
     }
 
-    #[allow(
-        dead_code,
-        reason = "R16b registers this when the paused window worker can sleep"
-    )]
     pub(super) fn wake_on_capture_event(&self, wake: impl Fn() + Clone + Send + 'static) {
         self.ring.wake_on_capture_event(wake);
     }

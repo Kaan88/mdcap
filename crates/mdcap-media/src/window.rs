@@ -196,6 +196,11 @@ fn even(n: u32) -> u32 {
     (n.max(1) + 1) & !1
 }
 
+fn canvas_size(visible: (u32, u32)) -> Result<(u32, u32), SourceError> {
+    pool_capacity((0, 0), visible)?;
+    pool_capacity((0, 0), (even(visible.0), even(visible.1)))
+}
+
 /// Grow each axis to fit the content, subject to the D3D11 texture limit.
 fn pool_capacity(current: (u32, u32), content: (u32, u32)) -> Result<(u32, u32), SourceError> {
     let limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
@@ -275,11 +280,37 @@ struct Scaler {
 /// A capture item bound to a particular window lifetime before recording starts.
 pub struct WindowItem {
     item: GraphicsCaptureItem,
-    closed: Arc<AtomicBool>,
+    closed: Arc<WindowClosed>,
     token: i64,
     hwnd: HWND,
     pid: u32,
     _thread: ThreadState,
+}
+
+#[derive(Default)]
+struct WindowClosed {
+    closed: AtomicBool,
+    wake: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl WindowClosed {
+    fn signal(&self) {
+        self.closed.store(true, Ordering::Release);
+        let wake = self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    fn subscribe(&self, wake: impl FnOnce() + Send + 'static) {
+        let mut slot = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            drop(slot);
+            wake();
+        } else {
+            *slot = Some(Box::new(wake));
+        }
+    }
 }
 
 impl WindowItem {
@@ -300,12 +331,12 @@ impl WindowItem {
                     SourceError::ItemClosed
                 }
             })?;
-        let closed = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(WindowClosed::default());
         let flag = Arc::clone(&closed);
         let token = item
             .Closed(
                 &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-                    flag.store(true, Ordering::Release);
+                    flag.signal();
                     Ok(())
                 }),
             )
@@ -321,11 +352,33 @@ impl WindowItem {
     }
 
     pub fn size(&self) -> Result<(u32, u32), SourceError> {
-        if self.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid) {
-            return Err(SourceError::ItemClosed);
-        }
+        self.check_alive()?;
         let size = self.item.Size().map_err(stage("Capture size"))?;
         Ok((size.Width.max(1) as u32, size.Height.max(1) as u32))
+    }
+
+    fn check_alive(&self) -> Result<(), SourceError> {
+        if self.closed.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid) {
+            return Err(SourceError::ItemClosed);
+        }
+        Ok(())
+    }
+
+    /// Wakes the owner when WGC retires this bound item, even without a capture session.
+    pub fn wake_on_close(&self, wake: impl FnOnce() + Send + 'static) {
+        self.closed.subscribe(wake);
+    }
+
+    /// Snapshot used at Accept and before an explicit resume.
+    pub fn check_available(&self) -> Result<(), SourceError> {
+        self.check_alive()?;
+        let minimized = is_minimized(self.hwnd);
+        self.check_alive()?;
+        if minimized {
+            Err(SourceError::WindowUnavailable)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -345,7 +398,7 @@ pub struct WindowSource {
     pool_size: (u32, u32),
     initial_display: Rect,
     arrived: mpsc::Receiver<()>,
-    closed: Arc<AtomicBool>,
+    closed: Arc<WindowClosed>,
     hwnd: HWND,
     pid: u32,
     pixel: Pixel,
@@ -363,6 +416,7 @@ pub struct WindowSource {
     scaling_error: Option<SourceError>,
     allow_crop: bool,
     minimized: bool,
+    started: bool,
     event: Option<WindowEvent>,
     frequency: i64,
     border: BorderOutcome,
@@ -392,19 +446,33 @@ impl WindowSource {
 
     /// Sets up the session on a window item already bound on this thread.
     pub fn prepare_bound(options: WindowOptions, bound: &WindowItem) -> Result<Self, SourceError> {
-        if bound.hwnd != options.hwnd
-            || bound.pid != options.pid
-            || bound.closed.load(Ordering::Acquire)
-        {
+        Self::prepare_bound_on_canvas(options, bound, None)
+    }
+
+    /// Uses the visible canvas reserved at Accept if capture setup was deferred.
+    pub fn prepare_bound_on_canvas(
+        options: WindowOptions,
+        bound: &WindowItem,
+        visible: Option<(u32, u32)>,
+    ) -> Result<Self, SourceError> {
+        if bound.hwnd != options.hwnd || bound.pid != options.pid {
             return Err(SourceError::ItemClosed);
+        }
+        bound.check_available()?;
+        let result = Self::prepare_available(options, bound, visible);
+        bound.check_available()?;
+        result
+    }
+
+    fn prepare_available(
+        options: WindowOptions,
+        bound: &WindowItem,
+        visible: Option<(u32, u32)>,
+    ) -> Result<Self, SourceError> {
+        if let Some(visible) = visible {
+            canvas_size(visible)?;
         }
         let thread = ThreadState::enter();
-        if !same_window(options.hwnd, options.pid) {
-            return Err(SourceError::ItemClosed);
-        }
-        if is_minimized(options.hwnd) {
-            return Err(SourceError::WindowUnavailable);
-        }
         pin_capture_runtime()?;
         let mut r = RECT::default();
         // SAFETY: A plain query.
@@ -447,15 +515,15 @@ impl WindowSource {
                     .Closed(
                         &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
                             move |_, _| {
-                                flag.store(true, Ordering::Release);
+                                flag.signal();
                                 Ok(())
                             },
                         ),
                     )
                     .map_err(stage("Closed event"))?,
             );
-            let visible = (size.Width as u32, size.Height as u32);
-            let canvas = (even(visible.0), even(visible.1));
+            let visible = visible.unwrap_or((size.Width as u32, size.Height as u32));
+            let canvas = canvas_size(visible)?;
             let ring = (0..4)
                 .map(|_| {
                     let texture = crop_texture(&device, canvas.0, canvas.1, options.pixel)?;
@@ -500,6 +568,7 @@ impl WindowSource {
                 scaling_error: None,
                 allow_crop: false,
                 minimized: false,
+                started: false,
                 event: None,
                 frequency,
                 border: BorderOutcome::default(),
@@ -557,7 +626,16 @@ impl WindowSource {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid)
+        self.closed.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid)
+    }
+
+    fn require_available(&mut self) -> Result<(), SourceError> {
+        self.check_alive()?;
+        if self.minimized {
+            Err(SourceError::WindowUnavailable)
+        } else {
+            Ok(())
+        }
     }
 
     fn try_next(&self) -> Result<Option<Direct3D11CaptureFrame>, SourceError> {
@@ -896,30 +974,28 @@ unsafe fn blit(
 
 impl CaptureSource for WindowSource {
     fn start(&mut self) -> Result<(), SourceError> {
-        self.check_alive()?;
-        if self.minimized {
-            return Err(SourceError::WindowUnavailable);
+        if self.started {
+            return self.refresh();
         }
+        self.require_available()?;
         if let Err(error) = self.session.session.StartCapture() {
-            self.check_alive()?;
+            self.require_available()?;
             return Err(stage("Start capture")(error));
         }
+        self.started = true;
+        self.require_available()?;
         (self.border, self.pending) = request_border(self.hide_border);
         Ok(())
     }
 
     fn refresh(&mut self) -> Result<(), SourceError> {
-        self.check_alive()?;
-        // R16b handles resuming a minimized window; keep polling availability meanwhile.
-        if self.minimized {
-            return Ok(());
-        }
+        self.require_available()?;
         let refreshed =
             self.session
                 .refresh(&self.winrt, self.pixel, self.pool_size, &mut self.border);
-        self.arrived = recheck_target(refreshed, || self.check_alive())?;
+        self.arrived = recheck_target(refreshed, || self.require_available())?;
         self.lost_frames.clear();
-        Ok(())
+        self.require_available()
     }
 
     fn check_target(&mut self) -> Result<(), SourceError> {
@@ -952,6 +1028,10 @@ impl CaptureSource for WindowSource {
 
     fn take_lost_frames(&mut self) -> Vec<i64> {
         std::mem::take(&mut self.lost_frames)
+    }
+
+    fn take_window_event(&mut self) -> Option<WindowEvent> {
+        self.take_event().or(self.minimized.then_some(WindowEvent::Minimized))
     }
 
     /// As for the display source; while the window is minimized no picture comes (`Ok(None)`)
@@ -1017,7 +1097,7 @@ impl CaptureSource for WindowSource {
                     // SAFETY: This device handle remains live across the frame operation.
                     if unsafe { device.GetDeviceRemovedReason() }.is_err() {
                         SourceError::DeviceLost
-                    } else if closed.load(Ordering::Acquire) || !same_window(hwnd, pid) {
+                    } else if closed.closed.load(Ordering::Acquire) || !same_window(hwnd, pid) {
                         SourceError::ItemClosed
                     } else {
                         error
@@ -1560,5 +1640,31 @@ mod tests {
             reason_for_error(&closed.unwrap()),
             Some(Reason::TargetClosed)
         );
+    }
+
+    #[test]
+    fn r16b_canvas_checks_the_reserved_extent_and_even_padding() {
+        assert_eq!(canvas_size((401, 307)).unwrap(), (402, 308));
+        for invalid in [(0, 1), (u32::MAX, 1), (8192, 8192), (8193, 4095)] {
+            assert!(matches!(canvas_size(invalid), Err(SourceError::GeometryChanged)));
+        }
+    }
+
+    #[test]
+    fn r16b_bound_item_close_signals_a_subscriber_once_and_replays_on_attach() {
+        for already_closed in [true, false] {
+            let state = WindowClosed::default();
+            if already_closed {
+                state.signal();
+            }
+            let (wake, observed) = mpsc::channel();
+            state.subscribe(move || wake.send(()).unwrap());
+            if already_closed {
+                assert_eq!(observed.try_recv(), Ok(()));
+            }
+            state.signal();
+            state.signal();
+            assert_eq!(observed.try_iter().count(), usize::from(!already_closed));
+        }
     }
 }

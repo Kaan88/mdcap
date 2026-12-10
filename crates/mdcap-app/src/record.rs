@@ -37,7 +37,10 @@ use std::{
 
 use mdcap_model::{
     ids::CaptureId,
-    recording::{Client, Command, ControlError, Effect, Recorder, Selection, Status, WorkerEvent},
+    recording::{
+        Client, Command, ControlError, DesiredState, Effect, Reason, Recorder, Selection, Status,
+        WorkerEvent,
+    },
 };
 use mdcap_proto::{
     exit,
@@ -87,6 +90,7 @@ struct WorkerUpdate {
     selection: Selection,
     event: Option<WorkerEvent>,
     settled: bool,
+    minimized_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -196,6 +200,7 @@ pub(crate) struct Host<W: Effects> {
     accepted_picker: Option<ClientId>,
     controls_lost_since: Option<Instant>,
     failsafe_triggered: bool,
+    resumed_at: Option<u64>,
 }
 
 impl<W: Effects> Host<W> {
@@ -219,6 +224,7 @@ impl<W: Effects> Host<W> {
             accepted_picker: None,
             controls_lost_since: None,
             failsafe_triggered: false,
+            resumed_at: None,
         }
     }
 
@@ -265,6 +271,7 @@ impl<W: Effects> Host<W> {
             return Vec::new();
         }
         let was_idle = self.recorder.status().phase == Phase::Idle;
+        let was_paused = self.recorder.status().desired == Some(DesiredState::Paused);
         let request = std::str::from_utf8(frame)
             .ok()
             .and_then(|line| decode_request(line).ok());
@@ -279,6 +286,7 @@ impl<W: Effects> Host<W> {
                 }
                 self.worker.validate(command, status)
             });
+        self.note_resume(was_paused);
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
@@ -371,6 +379,7 @@ impl<W: Effects> Host<W> {
                 return self.worker_update(WorkerUpdate {
                     selection,
                     settled: false,
+                    minimized_at: None,
                     event: Some(WorkerEvent::ControlsUnavailableStop),
                 });
             }
@@ -421,8 +430,14 @@ impl<W: Effects> Host<W> {
         }
     }
 
+    fn note_resume(&mut self, was_paused: bool) {
+        if was_paused && self.recorder.status().desired == Some(DesiredState::Running) {
+            self.resumed_at = Some(video::availability_ticks());
+        }
+    }
+
     fn local(&mut self, action: ui::Action) -> Vec<Out> {
-        use mdcap_model::recording::{DesiredState, Request, RequestId};
+        use mdcap_model::recording::{Request, RequestId};
         let status = self.recorder.status();
         let Some(selection) = status.selection else {
             return Vec::new();
@@ -431,6 +446,7 @@ impl<W: Effects> Host<W> {
             return self.worker_update(WorkerUpdate {
                 selection,
                 settled: false,
+                minimized_at: None,
                 event: Some(WorkerEvent::Warning(Some(
                     mdcap_model::recording::Reason::Diagnostic {
                         operation: "recording controls".into(),
@@ -452,6 +468,11 @@ impl<W: Effects> Host<W> {
                 confirm,
             },
             ui::Action::Unavailable => unreachable!(),
+            #[cfg(test)]
+            ui::Action::ResumeForTest => Command::SetDesired {
+                selection,
+                desired: DesiredState::Running,
+            },
         };
         self.local_sequence += 1;
         let request = Request {
@@ -463,9 +484,11 @@ impl<W: Effects> Host<W> {
             },
             command,
         };
+        let was_paused = status.desired == Some(DesiredState::Paused);
         let (_, effect) = self.recorder.request_with(request, |command, status| {
             self.worker.validate(command, status)
         });
+        self.note_resume(was_paused);
         self.run(effect);
         let mut out = Vec::new();
         self.push(&mut out);
@@ -475,6 +498,11 @@ impl<W: Effects> Host<W> {
     fn worker_update(&mut self, update: WorkerUpdate) -> Vec<Out> {
         if update.settled {
             self.pending -= 1;
+        }
+        // Native edges queued before Resume cannot close the new admission. The result
+        // of the fresh availability check on Resume itself carries no event timestamp.
+        if update.minimized_at.zip(self.resumed_at).is_some_and(|(event, resume)| event <= resume) {
+            return Vec::new();
         }
         let effect = update
             .event
@@ -486,6 +514,13 @@ impl<W: Effects> Host<W> {
     }
 
     fn apply_worker_event(&mut self, selection: Selection, event: WorkerEvent) -> Option<Effect> {
+        let status = self.recorder.status();
+        if status.selection == Some(selection)
+            && status.reason == Some(Reason::TargetMinimized)
+            && let WorkerEvent::Warning(Some(Reason::Diagnostic { operation, detail, code })) = &event
+        {
+            eprintln!("record: warning during automatic pause: {operation}: {detail} (code {code:?})");
+        }
         let editor = match event {
             WorkerEvent::Published => Some(true),
             WorkerEvent::PrefixKept { .. }
@@ -1195,6 +1230,7 @@ fn serve_inner<W: Effects>(
                                 let update = WorkerUpdate {
                                     selection,
                                     settled: false,
+                                    minimized_at: None,
                                     event: Some(WorkerEvent::Warning(Some(
                                         mdcap_model::recording::Reason::Diagnostic {
                                             operation: "recording controls".into(),
