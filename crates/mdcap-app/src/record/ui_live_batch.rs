@@ -56,7 +56,9 @@ fn screenshots() {
                 }
                 let rgba: Vec<_> = sprite
                     .bgra
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|p| {
                         [
                             straight(p[2], p[3]),
