@@ -165,7 +165,7 @@ pub fn plan_fit(canvas: (u32, u32), content: (u32, u32)) -> Fit {
             (0, len)
         } else {
             let len = (len & !1).max(2);
-            (((canvas - len + 2) / 4) * 2, len)
+            (((canvas - len + 1) / 4) * 2, len)
         }
     };
     let (x, dw) = align(dw, cw);
@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(f.dst, Rect::new(250, 0, 300, 600));
         // Larger one way only.
         let f = plan_fit((800, 600), (900, 300));
-        assert_eq!(f.dst, Rect::new(0, 168, 800, 266));
+        assert_eq!(f.dst, Rect::new(0, 166, 800, 266));
         let f = plan_fit((801, 601), (399, 203));
         assert_eq!(f.dst, Rect::new(202, 200, 398, 202));
         // Degenerate.
