@@ -299,7 +299,7 @@ foreach (`$name in 'host.ps1', 'host-native.cs', 'host-restore.ps1', 'host-disk.
 function Send-Source {
     $deadline = [DateTime]::UtcNow.AddMinutes(35)
     $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
-    $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+    $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     Assert-PlainBatchPath $temp
     $stage = Join-Path $temp ("mdcap-live-batch-$id-" + [guid]::NewGuid().ToString('N'))
@@ -318,7 +318,7 @@ function Send-Source {
                 throw 'The selected commit predates the ProgramData deployment protocol.'
             }
         }
-        $cargoExe = (Get-Command cargo.exe -ErrorAction Stop).Source
+        $cargoExe = (Get-Command cargo.exe -ErrorAction Stop | Select-Object -First 1).Source
         $replaceConfig = Invoke-LauncherProcess $cargoExe @('vendor', '--locked', '--versioned-dirs', 'vendor') $deadline -Cargo -Directory $source
         if ($replaceConfig -notmatch '(?m)^\[source\.vendored-sources\]\s*$') { throw 'Cargo did not print source-replacement configuration.' }
         [IO.Directory]::CreateDirectory((Split-Path -Parent $config)) | Out-Null
@@ -357,7 +357,7 @@ try {
     } else {
         if (!$Clean -and !$RetireOldRoot) {
             if ($Commit -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_/.-]*$') { throw 'Commit must be a ref or object ID.' }
-            $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+            $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
             $resolved = Invoke-LauncherProcess $git @('-C', $repo, 'rev-parse', '--verify', "$Commit^{commit}") ([DateTime]::UtcNow.AddMinutes(1))
             $data.Commit = ([string]$resolved).Trim()
             if ($data.Commit -notmatch '^[a-f0-9]{40}$') { throw "Cannot resolve $Commit." }

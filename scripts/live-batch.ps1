@@ -124,7 +124,7 @@ Assert-PlainBatchPath $run
 $runTemp = Join-Path $run 'tmp'
 [IO.Directory]::CreateDirectory($runTemp) | Out-Null
 if (!$SourceCommit) {
-    $git = Get-Command git.exe -ErrorAction SilentlyContinue
+    $git = Get-Command git.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($git) {
         $SourceCommit = [string](& $git.Source -C $repo rev-parse HEAD 2>$null)
         if ($SourceCommit -and @(& $git.Source -C $repo status --porcelain 2>$null).Count) { $SourceCommit += '+dirty' }
@@ -167,7 +167,7 @@ try {
     $journalState = New-BatchJournal $run
     [LiveBatchDesktop]::KeepAwake($true)
     $awake = $true
-    $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
+    $cargo = (Get-Command cargo.exe -ErrorAction Stop | Select-Object -First 1).Source
     $cargoFlags = @('--release', '--locked')
     if ($Offline) {
         $cargoFlags += '--offline'

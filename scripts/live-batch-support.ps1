@@ -24,7 +24,7 @@ function Get-BatchEndpointName([string]$Id) {
 }
 
 function Get-BatchCargoLayout {
-    $cargoExe = (Get-Command cargo.exe -ErrorAction Stop).Source
+    $cargoExe = (Get-Command cargo.exe -ErrorAction Stop | Select-Object -First 1).Source
     $command = New-Object Diagnostics.ProcessStartInfo
     $command.FileName = $cargoExe
     $command.Arguments = 'metadata --format-version 1 --locked --offline --no-deps'
