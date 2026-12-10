@@ -1227,9 +1227,11 @@ name = "mdcap-app"
 version = "0.0.0"
 dependencies = [
  "mdcap",
+ "mdcap-audio",
  "mdcap-capture",
  "mdcap-clip",
  "mdcap-draw",
+ "mdcap-dsp",
  "mdcap-library",
  "mdcap-media",
  "mdcap-model",

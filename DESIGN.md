@@ -508,9 +508,13 @@ keeping a reference in view.
   offers since build 20348 (Microsoft's documentation also gives 20438 in one place; not tested). AAC in the MP4. A
   sound level mark on the bar shows that sound is arriving. Measured in S5 with two test tones:
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
-  0.6 ms within a run, but the fixed offset between sound and the render clock was between about 5
-  and 13 ms and differed from run to run, so **the recorder measures the offset in each recording**
-  and does not assume one.
+  0.6 ms within a run; the fixed offset between the loopback stamps and the render clock was
+  between about 5 and 13 ms and differed from run to run. **The recorder places sound by the
+  loopback stamps and accepts that offset**: in R15's live flash-and-click tests the sound sat
+  about +9 ms (steady stream) or about +1 ms (stream started during the take) from the render
+  clock, inside the 20 ms budget, which those tests check for display and region takes, live,
+  finished and recovered. The recorder cannot see another program's render clock, so it does not
+  correct for the offset; each take's log records the loopback delivery delay and clock fit.
 - **Placing the sound in time** (S5, second round). The system-mix "discontinuities" were not lost
   sound: the flag came only on the first packet, and the gaps and overlaps came from placing every
   packet by its QPC timestamp, which jittered by about ±40 frames while the device position moved

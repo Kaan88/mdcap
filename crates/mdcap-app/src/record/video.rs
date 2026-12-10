@@ -8,9 +8,11 @@ use mdcap_library::{
 };
 use mdcap_model::{
     geom::Rect,
-    recording::{DesiredState, Options, Reason, Sound, Target},
+    recording::{DesiredState, Options, Reason, Target},
 };
 
+#[path = "audio.rs"]
+mod audio;
 #[path = "display.rs"]
 mod display;
 #[path = "fail.rs"]
@@ -139,9 +141,6 @@ impl Effects for Worker {
                 desired: DesiredState::Paused,
                 ..
             } => Err(ControlError::Unsupported),
-            Command::Accept { options, .. } if options.sound != Sound::Off => {
-                Err(ControlError::InvalidOptions)
-            }
             Command::Cancel { .. } if status.phase == Phase::Starting => {
                 Err(ControlError::IllegalTransition)
             }
