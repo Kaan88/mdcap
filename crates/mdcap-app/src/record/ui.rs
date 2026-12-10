@@ -279,6 +279,7 @@ fn bounds(target: Target) -> Option<(Rect, mdcap_capture::Display)> {
                 return None;
             }
             let hwnd = HWND(handle as usize as *mut _);
+            if IsIconic(hwnd).as_bool() { return None; }
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != process.pid {
@@ -561,6 +562,15 @@ unsafe fn controls_failed(s: &mut State) {
     (s.callback)(Action::Unavailable);
 }
 
+unsafe fn hide_temporarily(s: &mut State) {
+    s.pressed = None;
+    unsafe {
+        let _ = ShowWindow(s.bar, SW_HIDE);
+        for edge in &s.edges { let _ = ShowWindow(*edge, SW_HIDE); }
+    }
+    s.shown = false;
+}
+
 unsafe fn place() {
     unsafe {
         STATE.with_borrow_mut(|slot| {
@@ -569,7 +579,7 @@ unsafe fn place() {
                 return;
             }
             let Some((r, display)) = bounds(s.target) else {
-                controls_failed(s);
+                hide_temporarily(s);
                 return;
             };
             let native = RECT {
@@ -595,7 +605,7 @@ unsafe fn place() {
             };
             let dpi = display.dpi.max(96) as i32;
             if !usable_bar(work, dpi) {
-                controls_failed(s);
+                hide_temporarily(s);
                 return;
             }
             if dpi != s.scale {
@@ -932,6 +942,33 @@ unsafe fn present(hwnd: HWND, sprite: &mdcap_draw::Sprite) -> windows::core::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn minimized_window_hides_and_restores_recording_bar() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!("mdcap minimize test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 500, 300, None, None, Some(GetModuleHandleW(None).unwrap().into()), None).unwrap();
+            let (pid, created_at) = mdcap_capture::process_identity().unwrap();
+            let target = Target::Window { handle: hwnd.0 as usize as u64, process: mdcap_model::recording::ProcessIdentity { pid, created_at } };
+            let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3)).status().clone();
+            let (tx, rx) = mpsc::channel();
+            let controls = Controls::start(target, status, false, move |action| { let _ = tx.send(action); }).unwrap();
+            let bar = HWND(controls.hwnd as *mut _);
+            let wait = |visible: bool| {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while IsWindowVisible(bar).as_bool() != visible && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
+                IsWindowVisible(bar).as_bool() == visible
+            };
+            assert!(wait(true));
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            let hidden = wait(false);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let restored = wait(true);
+            drop(controls);
+            let _ = DestroyWindow(hwnd);
+            assert!(hidden && restored, "bar did not return after restore");
+            assert!(!rx.try_iter().any(|action| action == Action::Unavailable));
+        }
+    }
     #[test]
     fn formatting() {
         assert_eq!(format_time(0), "0:00");

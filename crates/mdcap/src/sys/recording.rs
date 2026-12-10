@@ -127,6 +127,14 @@ fn terminal(phase: Phase) -> bool {
         Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
     )
 }
+fn uncertain_recording(phase: Phase) -> bool {
+    matches!(phase, Phase::Starting | Phase::Running | Phase::Paused | Phase::Stopping | Phase::Finalizing)
+}
+fn exhausted_event(uncertain: bool, pending: bool) -> Option<Event> {
+    if uncertain { Some(Event::ContactLost) }
+    else if pending { Some(Event::StopFailed("Stop was not acknowledged after reconnecting".into())) }
+    else { None }
+}
 
 fn may_retry_disconnect(status: Option<&Status>) -> bool {
     status.is_none_or(|s| s.phase != Phase::Idle && !terminal(s.phase))
@@ -150,6 +158,15 @@ fn stop_still_needed(status: &Status, stop: Stop) -> bool {
             Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused
         )
         && status.desired != Some(DesiredState::Stopped)
+}
+
+fn crossed_cancel(status: &Status, stop: Stop) -> Option<Stop> {
+    let selection = status.selection?;
+    (status.session == stop.session
+        && selection.attempt == stop.selection.attempt
+        && matches!(status.phase, Phase::Starting | Phase::Running | Phase::Paused)
+        && status.desired != Some(DesiredState::Stopped))
+    .then_some(Stop { session: stop.session, selection })
 }
 
 fn send(conn: &mdcap_recorder_ipc::PipeConn, request: Request) -> io::Result<()> {
@@ -207,16 +224,12 @@ fn run(
         }
         if !attempt {
             connecting.store(false, Ordering::Release);
-            if retries == 0 && retrying && uncertain {
+            if retries == 0 && retrying {
+                if let Some(event) = exhausted_event(uncertain, pending.take().is_some()) {
+                    let _ = events.send(event);
+                    wake();
+                }
                 uncertain = false;
-                let _ = events.send(Event::ContactLost);
-                wake();
-            }
-            if retries == 0 && retrying && pending.take().is_some() {
-                let _ = events.send(Event::StopFailed(
-                    "Stop was not acknowledged after reconnecting".into(),
-                ));
-                wake();
             }
             let waited = if retries > 0 {
                 wait_signals_timeout(&up, &command, 650)
@@ -405,17 +418,10 @@ fn run(
                                 if let Some((request, stop, was_cancel)) = in_flight
                                     && reply.request == request
                                 {
-                                    if let Err(error) = reply.result
-                                        && stop_still_needed(&reply.status, stop)
-                                    {
-                                        if was_cancel
-                                            && matches!(
-                                                reply.status.phase,
-                                                Phase::Starting | Phase::Running | Phase::Paused
-                                            )
-                                        {
-                                            pending = Some(stop);
-                                        } else {
+                                    if let Err(error) = reply.result {
+                                        if let Some(next) = was_cancel.then(|| crossed_cancel(&reply.status, stop)).flatten() {
+                                            pending = Some(next);
+                                        } else if stop_still_needed(&reply.status, stop) {
                                             let _ = events
                                                 .send(Event::StopFailed(format!("{error:?}")));
                                             wake();
@@ -437,8 +443,9 @@ fn run(
                         };
                         if let Some(status) = status {
                             uncertain = false;
-                            if let Some((_, stop, _)) = in_flight
+                            if let Some((_, stop, was_cancel)) = in_flight
                                 && !stop_still_needed(&status, stop)
+                                && !(was_cancel && crossed_cancel(&status, stop).is_some())
                             {
                                 in_flight = None;
                                 stop_deadline = None;
@@ -482,8 +489,8 @@ fn run(
         }
         conn.shutdown();
         connecting.store(false, Ordering::Release);
-        if retry_disconnect && let Some((_, stop, _)) = in_flight {
-            pending = Some(stop);
+        if retry_disconnect && let Some((_, stop, was_cancel)) = in_flight {
+            pending = Some(if was_cancel { latest.as_ref().and_then(|status| crossed_cancel(status, stop)).unwrap_or(stop) } else { stop });
         } else if !retry_disconnect {
             pending = None;
         }
@@ -507,16 +514,7 @@ fn run(
             && alive.load(Ordering::Acquire)
         {
             if retry_disconnect
-                && latest.as_ref().is_some_and(|s| {
-                    !matches!(
-                        s.phase,
-                        Phase::Idle
-                            | Phase::Finished
-                            | Phase::Cancelled
-                            | Phase::Discarded
-                            | Phase::Failed
-                    )
-                })
+                && latest.as_ref().is_some_and(|s| uncertain_recording(s.phase))
             {
                 uncertain = true;
             }
@@ -533,6 +531,15 @@ mod tests {
     use mdcap_recorder_ipc::{PipeConn, PipeServer, PipeStop};
     use std::sync::{Mutex, atomic::AtomicUsize};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn exhausted_recovery_emits_one_appropriate_notice() {
+        assert!(!uncertain_recording(Phase::Armed));
+        assert!(uncertain_recording(Phase::Running));
+        assert!(matches!(exhausted_event(true, true), Some(Event::ContactLost)));
+        assert!(matches!(exhausted_event(false, true), Some(Event::StopFailed(_))));
+        assert!(exhausted_event(false, false).is_none());
+    }
 
     fn names() -> (String, Signal) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -653,6 +660,7 @@ mod tests {
                                         && accept_cancel.swap(false, Ordering::SeqCst)
                                     {
                                         s.phase = Phase::Running;
+                                        s.selection.as_mut().unwrap().generation += 1;
                                         s.sequence += 1;
                                         let reply = FromRecorder::Reply(Reply {
                                             request: req.id,
@@ -941,7 +949,7 @@ mod tests {
                     attempt: selection.attempt
                 },
                 Command::SetDesired {
-                    selection,
+                    selection: Selection { generation: selection.generation + 1, ..selection },
                     desired: DesiredState::Stopped
                 }
             ]
@@ -1283,7 +1291,7 @@ mod tests {
         });
         let deadline = started + Duration::from_secs(6);
         loop {
-            if let Event::StopFailed(_) = watcher
+            if let Event::ContactLost = watcher
                 .events
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap()

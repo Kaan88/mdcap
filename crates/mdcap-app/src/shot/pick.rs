@@ -71,7 +71,7 @@ fn resolve_link(event: LinkEvent, pending: Option<Outcome>) -> Result<Outcome, S
         (LinkEvent::Failed(_), Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
         (LinkEvent::Failed(reason), _) => Err(reason),
         (LinkEvent::Accepted(_), Some(outcome @ Outcome::Decision(_))) => Ok(outcome),
-        (LinkEvent::Cancelled, None | Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
+        (LinkEvent::Cancelled, _) => Ok(Outcome::Cancelled),
         _ => Err("Unexpected recorder response".into()),
     }
 }
@@ -1390,6 +1390,11 @@ mod tests {
             resolve_link(LinkEvent::Cancelled, None),
             Ok(Outcome::Cancelled)
         );
+    }
+    #[test]
+    fn external_cancel_crossing_confirmation_is_cancelled() {
+        let decision = Outcome::Decision(Decision { target: Target::Display(1), options: Options::default() });
+        assert_eq!(resolve_link(LinkEvent::Cancelled, Some(decision)), Ok(Outcome::Cancelled));
     }
 
     #[test]

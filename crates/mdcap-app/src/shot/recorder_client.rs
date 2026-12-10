@@ -22,6 +22,16 @@ use std::{
 
 const WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(25);
+fn recovery_deadline(accept_deadline: Instant, now: Instant) -> Instant {
+    (accept_deadline + Duration::from_secs(2)).max(now + Duration::from_secs(1))
+}
+fn recovery_command(phase: Phase, selection: Selection) -> Option<Command> {
+    match phase {
+        Phase::Arming | Phase::Armed | Phase::Starting => Some(Command::Cancel { attempt: selection.attempt }),
+        Phase::Running | Phase::Paused => Some(Command::SetDesired { selection, desired: mdcap_model::recording::DesiredState::Stopped }),
+        _ => None,
+    }
+}
 
 struct UiPulse {
     epoch: Instant,
@@ -148,15 +158,7 @@ impl RecorderLink for Client {
                 let _ = output.send(mdcap_proto::FromChild::Diagnostic {
                     detail: format!("record picker: {detail}"),
                 });
-                let message = if detail.contains("may still be active") {
-                    detail.as_str()
-                } else if detail == "Recorder is already busy" {
-                    "A recording is already in progress"
-                } else if detail == "Recorder library could not be verified" {
-                    "The available recorder uses a different library or cannot verify it"
-                } else {
-                    "The recorder stopped or could not start"
-                };
+                let message = user_failure_message(&detail);
                 LinkEvent::Failed(message.into())
             });
             let _ = notify.send(event);
@@ -196,6 +198,18 @@ impl RecorderLink for Client {
             self.id = Some(id);
         }
         Some(event)
+    }
+}
+
+fn user_failure_message(detail: &str) -> &str {
+    if detail.contains("may still be active") {
+        "Recorder communication failed. Recording may still be active."
+    } else if detail == "Recorder is already busy" {
+        "A recording is already in progress"
+    } else if detail == "Recorder library could not be verified" {
+        "The available recorder uses a different library or cannot verify it"
+    } else {
+        "The recorder stopped or could not start"
     }
 }
 
@@ -372,7 +386,7 @@ trait Transport {
         self.send(request)
     }
     fn receive(&mut self, timeout: Duration) -> Result<Option<FromRecorder>, String>;
-    fn reconcile(&mut self, _: SessionToken, _: Selection, _: Instant) -> Result<(), String> {
+    fn reconcile(&mut self, _: SessionToken, _: Selection, _: Instant) -> Result<bool, String> {
         Err("Recorder state is unknown".into())
     }
 }
@@ -476,7 +490,7 @@ impl Transport for PipeTransport {
         session: SessionToken,
         selection: Selection,
         deadline: Instant,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let name = self.name.as_ref().ok_or("Recorder name unavailable")?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -491,6 +505,7 @@ impl Transport for PipeTransport {
         }
         protocol.session = Some(session);
         match snapshot.phase {
+            Phase::Cancelled => return Ok(true),
             Phase::Arming | Phase::Armed => {
                 protocol.command_until(
                     Command::Cancel {
@@ -499,7 +514,12 @@ impl Transport for PipeTransport {
                     deadline,
                 )?;
             }
-            Phase::Starting | Phase::Running | Phase::Paused
+            Phase::Starting if snapshot.desired != Some(mdcap_model::recording::DesiredState::Stopped) => {
+                if protocol.command_until(recovery_command(snapshot.phase, selection).unwrap(), deadline).is_err() {
+                    protocol.command_until(Command::SetDesired { selection, desired: mdcap_model::recording::DesiredState::Stopped }, deadline)?;
+                }
+            }
+            Phase::Running | Phase::Paused
                 if snapshot.desired != Some(mdcap_model::recording::DesiredState::Stopped) =>
             {
                 protocol.command_until(
@@ -514,12 +534,11 @@ impl Transport for PipeTransport {
             Phase::Stopping
             | Phase::Finalizing
             | Phase::Finished
-            | Phase::Cancelled
             | Phase::Discarded
             | Phase::Failed => {}
             _ => return Err("Recorder state cannot be reconciled".into()),
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -660,10 +679,10 @@ impl<T: Transport> Protocol<T> {
             }
             match self.transport.receive(remaining)? {
                 Some(FromRecorder::Reply(reply)) if reply.request == id => {
+                    self.remember(reply.status.clone())?;
                     reply
                         .result
                         .map_err(|e| format!("Recorder refused the request: {e:?}"))?;
-                    self.remember(reply.status)?;
                     return Ok(true);
                 }
                 Some(FromRecorder::Status(status)) => self.remember(status)?,
@@ -768,6 +787,7 @@ impl<T: Transport> Protocol<T> {
         match result {
             Ok(id) => Ok(id),
             Err(error) if error.contains("recording was stopped") => Err(error),
+            Err(_) if self.status.as_ref().is_some_and(|status| status.selection == Some(selection) && status.phase == Phase::Cancelled) => Err("Picker cancelled".into()),
             Err(error)
                 if self.status.as_ref().is_some_and(|status| {
                     status.selection == Some(selection)
@@ -787,11 +807,12 @@ impl<T: Transport> Protocol<T> {
                         self.transport.reconcile(
                             session,
                             selection,
-                            deadline + Duration::from_secs(2),
+                            recovery_deadline(deadline, Instant::now()),
                         )
                     });
                 match reconciled {
-                    Ok(()) => Err(format!(
+                    Ok(true) => Err("Picker cancelled".into()),
+                    Ok(false) => Err(format!(
                         "Recorder communication failed; the take was stopped: {error}"
                     )),
                     Err(reason) => Err(format!(
@@ -891,9 +912,11 @@ fn drive_with_heartbeat<T: Transport>(
                 }
                 let mut options = decision.options;
                 options.countdown = false;
-                return protocol
-                    .finish_accept(selection, options, deadline)
-                    .map(LinkEvent::Accepted);
+                return match protocol.finish_accept(selection, options, deadline) {
+                    Ok(id) => Ok(LinkEvent::Accepted(id)),
+                    Err(error) if error == "Picker cancelled" => Ok(LinkEvent::Cancelled),
+                    Err(error) => Err(error),
+                };
             }
             Ok(Input::Cancel) => {
                 if target.is_some() {
@@ -962,6 +985,45 @@ pub(crate) fn stop_scripted_recorder(instance: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uncertain_recording_notice_hides_os_error() {
+        let message = user_failure_message("recording may still be active (os error 2)");
+        assert_eq!(message, "Recorder communication failed. Recording may still be active.");
+        assert!(!message.contains("os error"));
+    }
+    #[test]
+    fn reconciliation_gets_a_fresh_bounded_budget() {
+        let now = Instant::now();
+        assert_eq!(recovery_deadline(now - Duration::from_secs(5), now), now + Duration::from_secs(1));
+    }
+    #[test]
+    fn starting_recovery_first_uses_cancel() {
+        let selection = Selection { attempt: AttemptId(3), generation: 1 };
+        assert_eq!(recovery_command(Phase::Starting, selection), Some(Command::Cancel { attempt: selection.attempt }));
+    }
+    #[test]
+    fn refused_accept_after_external_cancel_reports_cancelled() {
+        let mut protocol = Protocol::new(FakeTransport::new(Shared::default()));
+        let snapshot = protocol.command(Command::Snapshot).unwrap();
+        protocol.session = Some(snapshot.session);
+        let selection = Selection { attempt: AttemptId(31), generation: 1 };
+        protocol.command(Command::Arm { attempt: selection.attempt, monitor: 8 }).unwrap();
+        protocol.command(Command::Cancel { attempt: selection.attempt }).unwrap();
+        assert_eq!(protocol.finish_accept(selection, Options::default(), Instant::now() + Duration::from_secs(1)).unwrap_err(), "Picker cancelled");
+    }
+    #[test]
+    fn cancelled_reconciliation_reports_cancelled() {
+        struct CancelledRecovery;
+        impl Transport for CancelledRecovery {
+            fn send(&mut self, _: &Request) -> Result<(), String> { Err("disconnected".into()) }
+            fn receive(&mut self, _: Duration) -> Result<Option<FromRecorder>, String> { unreachable!() }
+            fn reconcile(&mut self, _: SessionToken, _: Selection, _: Instant) -> Result<bool, String> { Ok(true) }
+        }
+        let mut protocol = Protocol::new(CancelledRecovery);
+        protocol.session = Some(SessionToken(42));
+        let selection = Selection { attempt: AttemptId(31), generation: 1 };
+        assert_eq!(protocol.finish_accept(selection, Options::default(), Instant::now() + Duration::from_secs(1)).unwrap_err(), "Picker cancelled");
+    }
     use crate::{
         record::{Dispatch, Effects, Host, Out},
         shot::{
@@ -1570,10 +1632,10 @@ mod tests {
                 _: SessionToken,
                 _: Selection,
                 _: Instant,
-            ) -> Result<(), String> {
+            ) -> Result<bool, String> {
                 self.attempted.store(true, Ordering::SeqCst);
                 if self.succeeds {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err("not reachable".into())
                 }

@@ -779,6 +779,7 @@ impl App {
         }
         for event in events {
             let was_active = self.recording.active();
+            let timer_was_needed = self.recording.timer_needed();
             match event {
                 super::recording::Event::Status(status) => {
                     if let Some(notice) = self.recording.update(*status, now_ms()) {
@@ -790,6 +791,7 @@ impl App {
                 }
                 super::recording::Event::Disconnected => self.recording.disconnect(),
                 super::recording::Event::ContactLost => {
+                    self.recording.contact_lost();
                     self.recording_notice(
                         "Lost contact with the recorder. Recording may still be active.",
                     );
@@ -803,10 +805,11 @@ impl App {
                 }
             }
             let active = self.recording.active();
-            if active != was_active {
+            let timer_needed = self.recording.timer_needed();
+            if timer_needed != timer_was_needed {
                 // SAFETY: this timer belongs to our hidden window.
                 unsafe {
-                    if active {
+                    if timer_needed {
                         SetTimer(Some(self.hwnd), RECORDING_TIMER, 1000, None);
                     } else {
                         let _ = KillTimer(Some(self.hwnd), RECORDING_TIMER);
@@ -1055,8 +1058,7 @@ impl Resident {
             let taken = super::backup_path().exists();
             let items = menu::build(&MenuState {
                 recording_can_stop: matches!(
-                    a.recording
-                        .key_action(a.watcher.as_ref().is_some_and(|w| w.connecting()), false),
+                    a.recording.key_action(false, false),
                     crate::recording::KeyAction::Stop(..)
                 ),
                 rows: &a.rows,
@@ -1132,8 +1134,8 @@ impl Resident {
         let Some(command) = Command::from_id(chosen) else {
             return;
         };
-        if command == Command::Record
-            && with_app(|a| {
+        if command == Command::StopRecording {
+            with_app(|a| {
                 let connecting = a.watcher.as_ref().is_some_and(|w| w.connecting());
                 if let crate::recording::KeyAction::Stop(session, selection) =
                     a.recording.key_action(connecting, false)
@@ -1145,9 +1147,7 @@ impl Resident {
                 } else {
                     false
                 }
-            })
-            .unwrap_or(false)
-        {
+            });
             return;
         }
         let select_after = with_app(|a| a.select_after()).unwrap_or(After::AsSetting);

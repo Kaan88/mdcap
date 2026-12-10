@@ -210,6 +210,15 @@ impl RecordingView {
         self.tip = None;
         self.last_draw_ms = None;
     }
+    pub fn contact_lost(&mut self) {
+        self.contact_unknown = false;
+        self.status = None;
+        self.tip = None;
+        self.last_draw_ms = None;
+    }
+    pub fn timer_needed(&self) -> bool {
+        self.active() && !self.contact_unknown
+    }
     pub fn active(&self) -> bool {
         self.status.as_ref().is_some_and(|s| {
             matches!(
@@ -351,6 +360,18 @@ mod tests {
         assert_eq!(view.notices.len(), 64);
     }
 
+    #[test]
+    fn lost_contact_disables_timer_and_inactivates_view() {
+        let mut view = RecordingView::default();
+        view.update(status(Phase::Running), 0);
+        assert!(view.timer_needed());
+        view.disconnect();
+        assert!(!view.timer_needed());
+        view.contact_lost();
+        assert!(!view.active());
+        assert!(!view.timer_needed());
+        assert_eq!(view.key_action(false, false), KeyAction::Unavailable);
+    }
     #[test]
     fn active_disconnect_marks_recording_status_unknown_until_reattached() {
         let mut view = RecordingView::default();

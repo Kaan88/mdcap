@@ -24,6 +24,8 @@ pub enum Command {
     CaptureDelayed,
     /// Record (not built yet; the item is disabled).
     Record,
+    /// Stop an existing recording; never starts a picker.
+    StopRecording,
     /// Open the main window (not built yet; the item is disabled).
     Open,
     /// Let go of every hotkey, or take them again.
@@ -45,6 +47,7 @@ impl Command {
             Command::CaptureScreen => 102,
             Command::CaptureDelayed => 103,
             Command::Record => 104,
+            Command::StopRecording => 110,
             Command::Open => 105,
             Command::PauseHotkeys => 106,
             Command::TakeWindowsKeys => 107,
@@ -62,6 +65,7 @@ impl Command {
             Command::CaptureScreen,
             Command::CaptureDelayed,
             Command::Record,
+            Command::StopRecording,
             Command::Open,
             Command::PauseHotkeys,
             Command::TakeWindowsKeys,
@@ -182,7 +186,7 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
         ),
         Item::Separator,
         entry(
-            Command::Record,
+            if state.recording_can_stop { Command::StopRecording } else { Command::Record },
             if state.recording_can_stop {
                 "Stop recording"
             } else if crate::recording::RECORD_START_ENABLED {
@@ -311,8 +315,14 @@ mod tests {
             standby: "ready",
         });
         assert!(
-            matches!(find(&items, Command::Record), Item::Entry { text, enabled: true, .. } if text == "Stop recording")
+            matches!(find(&items, Command::StopRecording), Item::Entry { text, enabled: true, .. } if text == "Stop recording")
         );
+    }
+    #[test]
+    fn stop_menu_intent_has_a_distinct_id() {
+        let items = build(&MenuState { recording_can_stop: true, rows: &[], paused: false, windows_keys_taken: false, standby: "ready" });
+        let stop = items.iter().find(|item| matches!(item, Item::Entry { text, .. } if text == "Stop recording")).unwrap();
+        assert!(matches!(stop, Item::Entry { id, .. } if *id != Command::Record.id()));
     }
 
     #[test]

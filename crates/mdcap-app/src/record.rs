@@ -22,8 +22,8 @@
 //! Usage: `mdcap-app record --library <dir> [--instance <name>]`. Until the tray is wired,
 //! `--library` is required.
 
-use std::fmt::Write as _;
 use std::os::windows::ffi::OsStrExt;
+use std::hash::{Hash, Hasher};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
@@ -566,6 +566,10 @@ enum Input {
     Worker(WorkerUpdate),
     Ui,
 }
+fn publish_controls_ready<T>(ready: &mpsc::SyncSender<T>, result: T, wake: &mpsc::SyncSender<Input>) {
+    let _ = ready.send(result);
+    let _ = wake.try_send(Input::Ui);
+}
 
 #[cfg(not(test))]
 const INITIAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -718,11 +722,18 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
 pub(crate) fn canonical_library(root: &Path) -> io::Result<(PathBuf, String)> {
     std::fs::create_dir_all(root)?;
     let path = std::fs::canonicalize(root)?;
-    let mut identity = String::new();
-    for unit in path.as_os_str().encode_wide() {
-        write!(&mut identity, "{unit:04x}").expect("writing to a string cannot fail");
-    }
+    let identity = library_key(path.as_os_str());
     Ok((path, identity))
+}
+fn library_key(path: &std::ffi::OsStr) -> String {
+    let units: Vec<u16> = path.encode_wide().collect();
+    let hash = |tag: u8| {
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        tag.hash(&mut state);
+        units.hash(&mut state);
+        state.finish()
+    };
+    format!("{:016x}{:016x}", hash(0), hash(1))
 }
 
 fn serve_with<W: Effects>(
@@ -898,6 +909,7 @@ fn serve_with_options<W: Effects>(
             if !controls_attempted && let Some(target) = host.recorder.target() {
                 controls_attempted = true;
                 let sender = inputs.clone();
+                let ready_wake = inputs.clone();
                 let actions = ui_actions.clone();
                 let initial_status = status.clone();
                 let sound_enabled = host
@@ -912,7 +924,7 @@ fn serve_with_options<W: Effects>(
                                 let _ = sender.try_send(Input::Ui);
                             }
                         });
-                    let _ = ready_tx.send(result);
+                    publish_controls_ready(&ready_tx, result, &ready_wake);
                 });
                 controls_starting = Some((ready_rx, Instant::now() + Duration::from_secs(5)));
             }

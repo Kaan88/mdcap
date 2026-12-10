@@ -1061,6 +1061,25 @@ fn silent_new_connection_is_released_before_registration() {
 }
 
 #[test]
+fn long_library_identity_is_fixed_size_and_distinct() {
+    let path = OsString::from("a".repeat(3000));
+    let other = OsString::from(format!("{}b", "a".repeat(2999)));
+    let id = library_key(&path);
+    assert_eq!(id.len(), 32);
+    assert_eq!(id, library_key(&path));
+    assert_ne!(id, library_key(&other));
+}
+
+#[test]
+fn ready_controls_wake_the_recorder_loop() {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+    publish_controls_ready(&ready_tx, 7, &wake_tx);
+    assert_eq!(ready_rx.try_recv().unwrap(), 7);
+    assert!(matches!(wake_rx.try_recv(), Ok(Input::Ui)));
+}
+
+#[test]
 fn snapshot_alone_does_not_register_a_client() {
     let instance = format!(
         "snapshot-client-{}-{}",
