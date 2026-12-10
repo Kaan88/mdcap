@@ -207,8 +207,15 @@ fn pool_capacity(current: (u32, u32), content: (u32, u32)) -> Result<(u32, u32),
     if area(content) > MAX_PIXELS {
         return Err(SourceError::GeometryChanged);
     }
-    let capacity = (current.0.min(limit).max(content.0), current.1.min(limit).max(content.1));
-    Ok(if area(capacity) > MAX_PIXELS { content } else { capacity })
+    let capacity = (
+        current.0.min(limit).max(content.0),
+        current.1.min(limit).max(content.1),
+    );
+    Ok(if area(capacity) > MAX_PIXELS {
+        content
+    } else {
+        capacity
+    })
 }
 
 /// Whether `hwnd` is still the window that was picked.
@@ -285,21 +292,32 @@ impl WindowItem {
         let capture = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(stage("Capture factory"))?;
         // SAFETY: The HWND is passed by value and WGC validates it.
-        let item: GraphicsCaptureItem = unsafe { capture.CreateForWindow(hwnd) }
-            .map_err(|error| if same_window(hwnd, pid) {
-                stage("Capture window")(error)
-            } else {
-                SourceError::ItemClosed
+        let item: GraphicsCaptureItem =
+            unsafe { capture.CreateForWindow(hwnd) }.map_err(|error| {
+                if same_window(hwnd, pid) {
+                    stage("Capture window")(error)
+                } else {
+                    SourceError::ItemClosed
+                }
             })?;
         let closed = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&closed);
-        let token = item.Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
-            move |_, _| {
-                flag.store(true, Ordering::Release);
-                Ok(())
-            },
-        )).map_err(stage("Window identity event"))?;
-        Ok(Self { item, closed, token, hwnd, pid, _thread: thread })
+        let token = item
+            .Closed(
+                &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                    flag.store(true, Ordering::Release);
+                    Ok(())
+                }),
+            )
+            .map_err(stage("Window identity event"))?;
+        Ok(Self {
+            item,
+            closed,
+            token,
+            hwnd,
+            pid,
+            _thread: thread,
+        })
     }
 
     pub fn size(&self) -> Result<(u32, u32), SourceError> {
@@ -325,6 +343,7 @@ pub struct WindowSource {
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
     pool_size: (u32, u32),
+    initial_display: Rect,
     arrived: mpsc::Receiver<()>,
     closed: Arc<AtomicBool>,
     hwnd: HWND,
@@ -372,7 +391,8 @@ impl WindowSource {
 
     /// Sets up the session on a window item already bound on this thread.
     pub fn prepare_bound(options: WindowOptions, bound: &WindowItem) -> Result<Self, SourceError> {
-        if bound.hwnd != options.hwnd || bound.pid != options.pid
+        if bound.hwnd != options.hwnd
+            || bound.pid != options.pid
             || bound.closed.load(Ordering::Acquire)
         {
             return Err(SourceError::ItemClosed);
@@ -483,6 +503,7 @@ impl WindowSource {
                 context,
                 winrt,
                 pool_size,
+                initial_display: found.bounds,
                 arrived,
                 closed,
                 hwnd: options.hwnd,
@@ -495,8 +516,12 @@ impl WindowSource {
                 scaler: None,
                 refused_size: None,
                 padding: (
-                    (visible.0 != canvas.0).then(|| crop_texture(&device, 1, visible.1, options.pixel)).transpose()?,
-                    (visible.1 != canvas.1).then(|| crop_texture(&device, canvas.0, 1, options.pixel)).transpose()?,
+                    (visible.0 != canvas.0)
+                        .then(|| crop_texture(&device, 1, visible.1, options.pixel))
+                        .transpose()?,
+                    (visible.1 != canvas.1)
+                        .then(|| crop_texture(&device, canvas.0, 1, options.pixel))
+                        .transpose()?,
                 ),
                 lost_frames: Vec::new(),
                 scaler_failed: false,
@@ -512,6 +537,11 @@ impl WindowSource {
                 _thread: thread,
             })
         }
+    }
+
+    /// The display used to choose the capture adapter during preparation.
+    pub fn initial_display(&self) -> Rect {
+        self.initial_display
     }
 
     /// The latest window availability change since the last call.
@@ -709,7 +739,9 @@ impl WindowSource {
         } else {
             None
         };
-        let scaler = replacement.as_ref().or(self.scaler.as_ref())
+        let scaler = replacement
+            .as_ref()
+            .or(self.scaler.as_ref())
             .expect("scaler for nonempty content");
         let src = one_pixel_box(0, 0, used.0, used.1);
         // SAFETY: Both textures belong to this device and cover the source rectangle.
@@ -740,7 +772,8 @@ impl WindowSource {
                 match self.scale(whole, used, slot, scaled) {
                     Ok(()) => scaled_ok = true,
                     Err(error) => {
-                        self.refused_size = Some((used, Instant::now() + Duration::from_millis(250)));
+                        self.refused_size =
+                            Some((used, Instant::now() + Duration::from_millis(250)));
                         self.scaling_error = Some(error);
                     }
                 }
@@ -807,11 +840,7 @@ impl WindowSource {
     }
 }
 
-fn retry_scaling(
-    refused: Option<((u32, u32), Instant)>,
-    used: (u32, u32),
-    now: Instant,
-) -> bool {
+fn retry_scaling(refused: Option<((u32, u32), Instant)>, used: (u32, u32), now: Instant) -> bool {
     refused.is_none_or(|(size, due)| size != used || now >= due)
 }
 
@@ -939,7 +968,13 @@ impl CaptureSource for WindowSource {
                 } else {
                     None
                 };
-                let size = frame.ContentSize().map_err(stage("Frame size"))?;
+                let size = match frame.ContentSize() {
+                    Ok(size) => size,
+                    Err(error) => {
+                        self.check_alive()?;
+                        return Err(stage("Frame size")(error));
+                    }
+                };
                 let content = (size.Width.max(1) as u32, size.Height.max(1) as u32);
                 if content.0 > self.pool_size.0 || content.1 > self.pool_size.1 {
                     self.note_loss(self.frame_qpc(&frame)?, discarded_qpc);
@@ -952,18 +987,18 @@ impl CaptureSource for WindowSource {
                         self.lost_frames.push(self.frame_qpc(&old)?);
                         let _ = old.Close();
                     }
-                    self.session
-                        .pool
-                        .Recreate(
-                            &self.winrt,
-                            self.pixel.winrt(),
-                            3,
-                            SizeInt32 {
-                                Width: new_size.0 as i32,
-                                Height: new_size.1 as i32,
-                            },
-                        )
-                        .map_err(stage("Recreate frame pool"))?;
+                    if let Err(error) = self.session.pool.Recreate(
+                        &self.winrt,
+                        self.pixel.winrt(),
+                        3,
+                        SizeInt32 {
+                            Width: new_size.0 as i32,
+                            Height: new_size.1 as i32,
+                        },
+                    ) {
+                        self.check_alive()?;
+                        return Err(stage("Recreate frame pool")(error));
+                    }
                     self.pool_size = new_size;
                     // The triggering surface was truncated. Wait for a complete replacement;
                     // returning no frame on timeout is preferable to returning cropped pixels.
@@ -1013,7 +1048,10 @@ mod tests {
         assert_eq!(pool_capacity((3440, 1440), (800, 600)), Ok((3440, 1440)));
         assert_eq!(pool_capacity((3440, 1440), (4000, 500)), Ok((4000, 1440)));
         assert_eq!(pool_capacity((20_000, 1080), (800, 600)), Ok((16384, 1080)));
-        assert_eq!(pool_capacity((12_000, 900), (900, 10_000)), Ok((900, 10_000)));
+        assert_eq!(
+            pool_capacity((12_000, 900), (900, 10_000)),
+            Ok((900, 10_000))
+        );
         assert_eq!(
             pool_capacity((3440, 1440), (16385, 600)),
             Err(SourceError::GeometryChanged)

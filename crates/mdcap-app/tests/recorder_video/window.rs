@@ -279,6 +279,27 @@ fn assert_pixel(frame: &[u8], x: usize, y: usize, expected: [u8; 3]) {
 }
 
 #[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_resize_before_accept_uses_the_same_canvas_in_media_and_journal() {
+    let window = TestWindow::spawn();
+    let mut recorder = Recorder::spawn();
+    let selection = window.arm(&mut recorder);
+    window.resize(620, 270);
+    recorder.accept(selection);
+    recorder.until(|status| status.durable.fragments >= 2);
+    drop(window);
+    let done = recorder.until(|status| status.phase == Phase::Finished);
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(clip).unwrap()).unwrap();
+    let video = movie.video().unwrap();
+    assert_eq!((video.width, video.height), (620, 270));
+    assert!(recorder.records().iter().any(|record| matches!(
+        record, Record::Created { id, width: 620, height: 270, .. } if Some(*id) == done.capture_id
+    )));
+    recorder.disconnect_and_wait();
+}
+
+#[test]
 #[ignore = "requires a Windows desktop"]
 fn live_window_closed_before_accept_discards_empty() {
     let window = TestWindow::spawn();
@@ -303,9 +324,10 @@ fn live_window_hidden_before_accept_reports_minimized() {
     // SAFETY: The test window remains alive and its owner thread pumps messages.
     assert!(unsafe { ShowWindow(window.hwnd(), SW_HIDE) }.as_bool());
     recorder.accept(selection);
-    let failed = recorder.until(|s| s.phase == Phase::Failed);
-    assert_eq!(failed.reason, Some(Reason::TargetMinimized));
+    let done = recorder.until(|s| s.phase == Phase::Discarded);
+    assert_eq!(done.reason, Some(Reason::TargetMinimized));
     assert!(find_file(&recorder.root, CLIP_FILE).is_none());
+    assert!(unfinished_recordings(&recorder.root).unwrap().is_empty());
     recorder.disconnect_and_wait();
 }
 

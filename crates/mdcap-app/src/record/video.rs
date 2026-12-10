@@ -6,6 +6,7 @@ use mdcap_library::{
     discard_empty_recording, discard_recording, ensure_free_space, finish_active_recording,
     request_recording_discard, start_recording,
 };
+use mdcap_media::{CaptureSource, WindowSource};
 use mdcap_model::{
     geom::Rect,
     recording::{DesiredState, Options, Reason, Target},
@@ -95,6 +96,7 @@ impl Worker {
                     recording: None,
                     reservation_made: false,
                     pipeline: None,
+                    prepared_window: None,
                     closed: None,
                     drops: RecordingDrops::default(),
                     running: None,
@@ -156,6 +158,7 @@ struct Session {
     recording: Option<StartedRecording>,
     reservation_made: bool,
     pipeline: Option<Box<dyn CapturePipeline>>,
+    prepared_window: Option<Result<WindowSource, Reason>>,
     closed: Option<CloseReport>,
     drops: RecordingDrops,
     running: Option<Selection>,
@@ -239,11 +242,22 @@ impl Session {
                     .as_ref()
                     .filter(|prepared| prepared.request == target)
                     .ok_or_else(|| diagnostic("reserve", "The target is unavailable"))?;
-                let bounds = match &target.source {
-                    PreparedSource::Window(window) => window.bounds()?,
-                    PreparedSource::Display { .. } => target.bounds,
+                let mut bounds = target.bounds;
+                let prepared_window = match &target.source {
+                    PreparedSource::Window(window) => {
+                        let source = window.prepare(options.cursor);
+                        if let Ok(source) = &source {
+                            bounds = window.bounds().unwrap_or(bounds);
+                            let (width, height) = source.visible_size();
+                            bounds.w = width as i32;
+                            bounds.h = height as i32;
+                        }
+                        Some(source)
+                    }
+                    PreparedSource::Display { .. } => None,
                 };
                 let started = reserve(&self.root, self.identity, bounds, options)?;
+                self.prepared_window = prepared_window;
                 let id = started.id;
                 self.recording = Some(started);
                 self.reservation_made = true;
@@ -269,6 +283,7 @@ impl Session {
                     options,
                     recording,
                     &self.hooks,
+                    self.prepared_window.take(),
                 )?));
                 // The picker completes its countdown before sending Accept.
                 Some(StartReady)
@@ -308,6 +323,7 @@ impl Session {
             }
             Effect::Discard | Effect::DiscardEmpty => {
                 self.running = None;
+                self.prepared_window = None;
                 if effect == Effect::Discard
                     && let Some(recording) = &self.recording
                 {
@@ -334,6 +350,7 @@ impl Session {
             }
             Effect::Quiesce => {
                 self.running = None;
+                self.prepared_window = None;
                 if self.closed.as_ref().is_some_and(|close| !close.finished) {
                     // The volume may still be stuck in the writer. Leave its lease and files alone.
                     return Ok(None);
@@ -493,7 +510,11 @@ impl PreparedTarget {
         };
         Ok(Self {
             request,
-            source: PreparedSource::Display { id, display, capture },
+            source: PreparedSource::Display {
+                id,
+                display,
+                capture,
+            },
             bounds,
         })
     }

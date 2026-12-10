@@ -67,6 +67,7 @@ impl Pipeline {
         options: Options,
         recording: &StartedRecording,
         hooks: &fail::Hooks,
+        prepared_window: Option<Result<WindowSource, Reason>>,
     ) -> Result<Self, Reason> {
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
         let audio_setup = (options.sound == Sound::System).then(|| AudioSetup::begin(clock));
@@ -98,15 +99,19 @@ impl Pipeline {
                 }
                 (refresh, white.unwrap_or(1.0), Some(watched))
             }
-            PreparedSource::Window(window) => {
-                source = Box::new(window.prepare(options.cursor)?);
+            PreparedSource::Window(_) => {
+                let window = prepared_window.ok_or_else(|| {
+                    diagnostic("prepare capture", "The window session is missing")
+                })??;
                 let refresh = if options.frame_rate == FrameRate::Display {
-                    let (refresh, _, _) = mdcap_capture::recording_display_mode(window.bounds()?)
-                        .map_err(|e| diagnostic("display mode", e))?;
+                    let (refresh, _, _) =
+                        mdcap_capture::recording_display_mode(window.initial_display())
+                            .map_err(|e| diagnostic("display mode", e))?;
                     refresh
                 } else {
                     0
                 };
+                source = Box::new(window);
                 (refresh, 1.0, None)
             }
         };
@@ -569,7 +574,10 @@ impl Pipeline {
                     if self.audio_progress.elapsed() < AUDIO_PROGRESS_LIMIT {
                         return;
                     }
-                    diagnostic("audio worker", "No system sound packets reached the recorder")
+                    diagnostic(
+                        "audio worker",
+                        "No system sound packets reached the recorder",
+                    )
                 }
                 Err(error) => diagnostic("audio worker", error),
             };
