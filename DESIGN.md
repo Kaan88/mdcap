@@ -100,8 +100,9 @@ Every part of the design is checked against these.
    or read crashes within seven days disable holding until a fault marker expires. Development
    builds share version 0.0.0; a version change resets the count. Marker phases are not flushed
    synchronously, so power loss and machine-level crashes may not be counted. A standby builder
-   still running when the key arrives also executes native GPU code in the capture process.
-   See the measurement below.
+   still running when the key arrives also executes native GPU code in the capture process; the
+   standby start's one image copy (at most 100 ms of waiting) is part of that build and runs
+   under the same marker phases. See the measurement below.
 4. **Nothing waits on another program.** Calls into other programs and into the system that can
    stall (the clipboard, UI Automation, text recognition, codecs, the audio service) run off the
    interface thread with a time limit, and each has a fallback.
@@ -153,7 +154,7 @@ named in each row.
 
 | Topic | Decision |
 |---|---|
-| Overlay speed against idle memory | **In progress (being implemented).** The sleeping standby `shot` child keeps the GPU device and the duplication ready by default: about 56 MiB idle for resident and child together. The earlier 15.5 ms flip-chain experiment did not prove that the held frame matches the key; that remains unproven pending release measurements. The GPU-frame rebuild stays as the fallback when no held frame is available. Overlay windows created in advance stay off. Closes [open question 23](#open-questions); see [Capture](#capture) and [Idle in the tray](#idle-in-the-tray) |
+| Overlay speed against idle memory | **In progress (being implemented).** The sleeping standby `shot` child keeps the GPU device and the duplication ready by default: about 56 MiB idle for resident and child together. At standby start the child copies one image of each HDR output (once, at most 100 ms of waiting, no idle work afterwards); at the key one zero-timeout acquire decides between that copy, a newer frame presented by the key, or the fallback. Release measurement on a still screen: held frame used 30 of 30 (60 of 60 with the pointer moved between shots); on the owner's desktop with programs redrawing, 42 of 60; with content redrawing at display rate, 0 of 30. The copy costs about 39 MiB private memory and 39 MiB of graphics memory per HDR output (see [Budgets](#budgets)). The GPU-frame rebuild stays as the fallback when no held frame is available. Overlay windows created in advance stay off. Closes [open question 23](#open-questions); see [Capture](#capture) and [Idle in the tray](#idle-in-the-tray) |
 | Recording length, size and disk | No length or size cap. When free space on the recording's disk falls to about 1 GB, the recording stops by itself, the file is finished and kept, and a notice says why |
 | Trim preview sound | The trim editor's preview plays the sound, in step with the picture |
 | Default recording quality | High quality, normal colour (4:2:0). Coloured text edges may be slightly soft; accepted |
@@ -923,9 +924,12 @@ rebuilt rather than taken at the key (see [Colour and HDR](#colour-and-hdr)), an
 for the device. Keeping a device ready was measured again in M1 ([open question 23](#open-questions)).
 
 **Owner's decision of 2026-12-05, in progress (being implemented):** the sleeping standby `shot`
-child keeps the GPU device and the duplication ready by default. Whether it yields the exact GPU
-frame at the key remains unproven; the overlay was visible in about 15.5 ms in M1, at about 56 MiB idle for
-resident and child together. The path described next (GDI copy first, the device and
+child keeps the GPU device and the duplication ready by default, and when it starts copies one
+current image of each HDR output into a texture of its own. At the key that copy is the exact GPU
+frame when nothing was presented since (measured: every shot on a still screen); a frame presented
+no later than the key replaces it; a present after the key sends the shot to the fallback (every
+shot while something redraws at display rate). The overlay was visible in about 15.5 ms in M1 in
+the flip-chain experiment, at about 56 MiB idle for resident and child together before the copy. The path described next (GDI copy first, the device and
 duplication created behind the overlay, the GPU-frame rebuild) stays as the fallback whenever no
 held frame is available. Overlay windows created in advance stay off.
 
@@ -1166,6 +1170,44 @@ composition nor the blit can be established as the cause. Runs were sequential a
 adds overhead. The held frame's relationship to the key remains unproven. Per-output QPC data:
 [release measurement CSV](docs/gpu-standby-release-measurement.csv).
 
+Held frame with the standby start's copy (10 December 2026, owner PC, one HDR output 3440 x 1440
+at about 144 Hz, NVIDIA RTX 4070 Ti SUPER, release build, `MDCAP_PROFILE=1`, real standby `shot`
+children driven by `docs/gpu-standby-held-measure.ps1`, 30 shots per arm, key 2 s after Ready).
+The standby start copies the current image once; at the key one zero-timeout acquire chooses the
+copy (nothing new), a newer frame presented by the key, or the fallback (a present after the key).
+
+| Screen | Arm | held used / no-frame / read / lost | Source of used frames | Key to visible min/median/max ms |
+|---|---|---|---|---|
+| Still (a static window over the whole display) | A still | 30 / 0 / 0 / 0 | copy 30 | 48.6 / 53.8 / 62.5 |
+| Still | B pointer moved between shots | 30 / 0 / 0 / 0 | copy 30 | 48.3 / 52.1 / 62.0 |
+| Still, plus a window redrawn every composition (142.5 frames/s) | C | 0 / 30 / 0 / 0 | (all after-key) | 50.5 / 56.2 / 66.7 |
+| Owner's desktop as left, with programs redrawing timers | A | 20 / 10 / 0 / 0 | fresh 20 | 50.1 / 59.1 / 64.1 |
+| Owner's desktop as left | B | 22 / 8 / 0 / 0 | fresh 22 | 51.8 / 60.2 / 101.3 |
+
+On the still screen every used frame was the copy, and the cropped `exact.png` matched the GDI
+original in all 54,400 pixels of each shot (a solid SDR window, which GDI renders exactly). On the
+owner's desktop the copy was never the answer: something presented in every gap between standby
+start and key, and the newer frame was used when that present came before the key. A video was
+not played; arm C used a window repainted at display rate instead. Key-to-visible is key to
+overlay shown including the pipe to the child. It was not compared with the code before the copy
+in an interleaved run on an undisturbed screen: one such run (20 shots each) was disturbed by
+other activity on the display and is kept in the CSV only for reference (visible 50.9/54.4/72.1
+ms before, 51.3/56.4/64.5 after). The code adds no work before the overlay; the copy and the
+key-time staging run on the standby worker.
+
+Cost of the copy, measured inside the child for every shot: the whole standby-start step took
+2.9/10.3/28.5 ms (min/median/max of 170 standbys, waits included), the `CopyResource` itself
+0.16/0.22/7.5 ms; an image arrived in 170 of 170. Memory per HDR output at 3440 x 1440 (FP16,
+37.8 MiB of pixels): creating the texture commits 38.8 MiB of process private bytes, and filling
+it makes 38.7 MiB of graphics memory resident (`IDXGIAdapter3::QueryVideoMemoryInfo`, local
+segment; a second copy made in a one-off experiment added the same). The first acquisition also
+makes the duplication's desktop surface (40.3 MiB) resident in the process at standby start
+instead of at the key, so the process's local graphics memory rises by 79.0 MiB in all; non-local
+memory by 0.1 MiB. The sleeping standby child measured 91.2 to 93.3 MiB private before the key,
+against 52.4 to 54.3 MiB without the copy. Per-shot data:
+[held-frame measurement CSV](docs/gpu-standby-held-measurement.csv) (`desktop` says which screen,
+`build` before or after the copy).
+
 ## When things go wrong
 
 | Failure | What mdcap does |
@@ -1308,7 +1350,9 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
     process with DXGI loaded (see [Programs](#programs)), and buys less. Warm: a standby child holding a device and duplication,
     about 56 MiB private with the resident, 15.6 ms of processor time in the first idle minute
     (172 ms over five minutes), and 15.5 ms median to visible in the flip-chain experiment. The
-    held frame's exact relationship to the key remains unproven until release measurement.
+    held frame's relationship to the key is now measured for the standby-start copy (see
+    [Budgets](#budgets)): used on every still-screen shot, on 42 of 60 on the owner's busy desktop,
+    and on none while something redraws at display rate.
     The compositor's own load was higher during the warm runs, but the runs do not show that the
     duplication caused it, and a held duplication must be opened again after a display mode
     change (not tested). Separately: the GPU step runs inside the `shot` child, so a native crash
