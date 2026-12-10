@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use mdcap_model::{
     ids::CaptureId,
-    keytable::{After, KeyTable},
+    keytable::{After, KeyTable, Mode},
 };
 use mdcap_proto::{FromChild, ToChild};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WPARAM};
@@ -58,12 +58,14 @@ use windows::core::PCWSTR;
 
 use super::child::{Child, Job};
 use super::log::Log;
+use super::recording::{Stop, StopSource};
 use super::recovery::StartupRecovery;
 use super::{now_ms, qpc, wide};
 use crate::args::Request;
 use crate::icon;
 use crate::keys::{self, Held, RowState};
 use crate::menu::{self, Command, Item, MenuState};
+use crate::recording::KeyAction;
 use crate::recovery::{Balloon, Balloons};
 use crate::standby::{Action, ChildId, Event, Role, Shot, Standby};
 use crate::status::Status;
@@ -563,11 +565,36 @@ impl App {
         let was_busy = self.standby.capture_pending();
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
+            match &event {
+                Event::RecordingAttempt(child, session, attempt) => {
+                    self.recording.picker_attempt(*child, *session, *attempt);
+                    self.dispatch_deferred_stop();
+                    continue;
+                }
+                Event::Done {
+                    child,
+                    outcome: mdcap_proto::Outcome::RecordingStarted,
+                    ..
+                } => {
+                    self.recording.picker_handed_off(*child);
+                }
+                Event::Done {
+                    child,
+                    outcome: mdcap_proto::Outcome::Cancelled,
+                    ..
+                } => {
+                    self.recording.picker_cancelled(*child);
+                }
+                _ => {}
+            }
             let standby_ready = matches!(event, Event::Ready(id) if self.standby.current() == Some(id) && self.standby.word() == "starting");
             let warned = self.standby.warned();
             for action in self.standby.step(event, now_ms()) {
                 match action {
                     Action::Send(id, shot) => {
+                        if matches!(shot.mode, Mode::Record | Mode::RecordLastRegion) {
+                            self.recording.picker_sent(id);
+                        }
                         let line = ToChild::Shot {
                             mode: shot.mode,
                             after: shot.after,
@@ -617,6 +644,9 @@ impl App {
                 self.start_recovery();
             }
         }
+        if !self.standby.capture_pending() {
+            self.recording.picker_idle();
+        }
         if was_busy && !self.standby.capture_pending() { wake_editor_waiters(); }
     }
 
@@ -664,6 +694,9 @@ impl App {
             },
             Ok(FromChild::Failed { reason }) => Event::Failed(id, reason),
             Ok(FromChild::Diagnostic { detail }) => Event::Diagnostic(id, detail),
+            Ok(FromChild::RecordingAttempt { session, attempt }) => {
+                Event::RecordingAttempt(id, session, attempt)
+            }
             Err(e) => Event::BadLine(id, format!("{e}: {:?}", line.trim_end())),
         }
     }
@@ -831,6 +864,7 @@ impl App {
                         }
                         self.recording_notice(&notice.text);
                     }
+                    self.dispatch_deferred_stop();
                 }
                 super::recording::Event::Disconnected => self.recording.disconnect(),
                 super::recording::Event::ContactLost => {
@@ -1002,25 +1036,47 @@ impl App {
         if QUITTING.get() {
             return;
         }
-        if matches!(
-            shot.mode,
-            mdcap_model::keytable::Mode::Record | mdcap_model::keytable::Mode::RecordLastRegion
-        ) {
-            let connecting = self.watcher.as_ref().is_some_and(|w| w.connecting());
-            match self.recording.key_action(connecting) {
-                crate::recording::KeyAction::Stop(session, selection) => {
-                    if let Some(watcher) = &self.watcher {
-                        watcher.stop(super::recording::Stop { session, selection });
-                    }
+        if matches!(shot.mode, Mode::Record | Mode::RecordLastRegion) {
+            match self.recording_action() {
+                KeyAction::Stop(session, selection, phase) => {
+                    self.send_stop(Stop { session, selection }, StopSource::Key, phase);
                     return;
                 }
-                crate::recording::KeyAction::Ignore => return,
-                crate::recording::KeyAction::Start => {}
+                KeyAction::Ignore => {
+                    self.recording.defer_stop();
+                    return;
+                }
+                KeyAction::Start => self.recording.begin_pick(),
             }
         }
         let mode = shot.mode.to_text();
         self.feed(Event::Hotkey(shot));
         self.log.line(&format!("{source}: capture {mode}"));
+    }
+
+    fn recording_action(&mut self) -> KeyAction {
+        let busy = self.standby.capture_pending();
+        let connecting = self.watcher.as_ref().is_some_and(|w| w.connecting());
+        if self.recording.outstanding()
+            && !busy
+            && !connecting
+            && recorder_stopped(self.instance.as_deref())
+        {
+            self.recording.recorder_exited();
+        }
+        self.recording.key_action(connecting, busy)
+    }
+
+    fn dispatch_deferred_stop(&mut self) {
+        if let Some((session, selection, phase)) = self.recording.take_deferred_stop() {
+            self.send_stop(Stop { session, selection }, StopSource::Key, phase);
+        }
+    }
+
+    fn send_stop(&self, take: Stop, source: StopSource, phase: mdcap_proto::recording::Phase) {
+        if let Some(watcher) = &self.watcher {
+            watcher.stop(take, source, phase);
+        }
     }
 
     /// The after-capture choice of the first `select` row.
@@ -1196,13 +1252,17 @@ impl Resident {
         let Some((mut items, close_ms, recovered, displayed_stop, displayed_toggle)) =
             with_app(|a| {
                 let taken = super::backup_path().exists();
-                let displayed_stop = a.recording.stop_action();
+                let action = a.recording_action();
+                let displayed_stop = match action {
+                    KeyAction::Stop(session, selection, phase) => Some((session, selection, phase)),
+                    _ => None,
+                };
                 let displayed_toggle = a.recording.pause_action();
                 let items = menu::build(&MenuState {
                     recording_toggle: displayed_toggle
                         .as_ref()
                         .map(|(_, _, desired)| desired.clone()),
-                    recording_can_stop: displayed_stop.is_some(),
+                    recording_action: action,
                     rows: &a.rows,
                     paused: a.paused,
                     windows_keys_taken: taken,
@@ -1286,10 +1346,8 @@ impl Resident {
         if command == Command::StopRecording {
             with_app(|a| {
                 a.recording
-                    .dispatch_displayed_stop(displayed_stop, |session, selection| {
-                        if let Some(watcher) = &a.watcher {
-                            watcher.stop(super::recording::Stop { session, selection });
-                        }
+                    .dispatch_displayed_stop(displayed_stop, |session, selection, phase| {
+                        a.send_stop(Stop { session, selection }, StopSource::Menu, phase);
                     });
             });
             return;
@@ -1305,7 +1363,7 @@ impl Resident {
         let select_after = with_app(|a| a.select_after()).unwrap_or(After::AsSetting);
         if let Some((mode, after)) = command.capture(select_after) {
             with_app(|a| {
-                if command == Command::Record && a.recording.stop_action().is_some() {
+                if command == Command::Record && a.recording_action() != KeyAction::Start {
                     return;
                 }
                 a.capture(Shot { mode, after, qpc }, "menu");

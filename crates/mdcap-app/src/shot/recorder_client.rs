@@ -143,14 +143,23 @@ impl RecorderLink for Client {
         thread::spawn(move || {
             let result = connect_or_start(&root, instance.as_deref(), &cancelled, &output)
                 .and_then(|protocol| match protocol {
-                    Some(protocol) => drive_with_heartbeat(
-                        protocol,
-                        inputs,
-                        &cancelled,
-                        &accept_gate,
-                        Duration::from_secs(10),
-                        || pulse.fresh(),
-                    ),
+                    Some(protocol) => {
+                        let session = protocol
+                            .session
+                            .ok_or("Recorder session was not verified")?;
+                        let _ = output.send(mdcap_proto::FromChild::RecordingAttempt {
+                            session,
+                            attempt: AttemptId(protocol.id.client),
+                        });
+                        drive_with_heartbeat(
+                            protocol,
+                            inputs,
+                            &cancelled,
+                            &accept_gate,
+                            Duration::from_secs(10),
+                            || pulse.fresh(),
+                        )
+                    }
                     None => Ok(LinkEvent::Cancelled),
                 });
             let event = result.unwrap_or_else(|detail| {
@@ -899,10 +908,15 @@ fn drive_with_heartbeat<T: Transport>(
                         .generation
                         .checked_add(1)
                         .ok_or("Too many target changes")?;
-                    protocol.command(Command::Retarget {
+                    if let Err(error) = protocol.command(Command::Retarget {
                         selection,
                         target: next,
-                    })?;
+                    }) {
+                        if protocol.externally_cancelled(attempt) {
+                            return Ok(LinkEvent::Cancelled);
+                        }
+                        return Err(error);
+                    }
                     target = Some(next);
                 }
             }

@@ -147,6 +147,10 @@ fn every_from_child_variant_round_trips() {
     assert_round_trips_from_child(&FromChild::Diagnostic {
         detail: "recorder\tfailed\nmore".into(),
     });
+    assert_round_trips_from_child(&FromChild::RecordingAttempt {
+        session: crate::recording::SessionToken(u128::MAX),
+        attempt: crate::recording::AttemptId(u64::MAX),
+    });
     assert_round_trips_from_child(&FromChild::Visible {
         pixels_ms: 0,
         visible_ms: 0,

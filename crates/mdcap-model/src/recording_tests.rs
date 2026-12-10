@@ -244,6 +244,34 @@ fn retarget_rejects_stale_commands_and_worker_replies() {
 }
 
 #[test]
+fn stop_while_armed_checks_generation_at_the_recorder() {
+    let mut take = Fixture::new();
+    take.arm();
+    take.worker(WorkerEvent::TargetReady).unwrap();
+    let current = Selection {
+        generation: 2,
+        ..INITIAL
+    };
+    take.send(Command::Retarget {
+        selection: current,
+        target: Target::Display(10),
+    })
+    .unwrap();
+    assert_eq!(
+        take.send(desire(DesiredState::Stopped)),
+        Err(ControlError::StaleSelection)
+    );
+    assert_eq!(
+        take.send(Command::SetDesired {
+            selection: current,
+            desired: DesiredState::Stopped
+        }),
+        Ok(Some(Effect::CancelTarget))
+    );
+    assert_eq!(take.status().phase, Phase::Cancelled);
+}
+
+#[test]
 fn cancel_and_picker_exit_release_an_unaccepted_target() {
     let cancel = Command::Cancel { attempt: ATTEMPT };
     for use_cancel in [true, false] {

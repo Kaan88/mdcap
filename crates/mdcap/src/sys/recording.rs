@@ -37,8 +37,21 @@ pub struct Stop {
     pub selection: Selection,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum StopSource {
+    Menu,
+    Key,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StopRequest {
+    take: Stop,
+    source: StopSource,
+    observed: Phase,
+}
+
 pub struct Watcher {
-    tx: Sender<Stop>,
+    tx: Sender<StopRequest>,
     toggle: Sender<(Stop, DesiredState)>,
     command: Signal,
     alive: Arc<AtomicBool>,
@@ -107,8 +120,12 @@ impl Watcher {
             events: rx,
         })
     }
-    pub fn stop(&self, stop: Stop) {
-        let _ = self.tx.send(stop);
+    pub fn stop(&self, take: Stop, source: StopSource, observed: Phase) {
+        let _ = self.tx.send(StopRequest {
+            take,
+            source,
+            observed,
+        });
         let _ = self.command.set();
     }
     pub fn set_running(&self, stop: Stop, desired: DesiredState) {
@@ -149,32 +166,41 @@ fn may_retry_disconnect(status: Option<&Status>) -> bool {
 }
 
 fn stop_matches(status: &Status, stop: Stop) -> bool {
-    status.session == stop.session
-        && if matches!(status.phase, Phase::Arming | Phase::Armed) {
-            status
-                .selection
-                .is_some_and(|selection| selection.attempt == stop.selection.attempt)
-        } else {
-            status.selection == Some(stop.selection)
+    status.session == stop.session && status.selection == Some(stop.selection)
+}
+
+impl StopRequest {
+    fn command(self, status: &Status) -> Option<Command> {
+        let selection = status.selection?;
+        let follows_attempt = matches!(self.source, StopSource::Key)
+            && matches!(self.observed, Phase::Arming | Phase::Armed);
+        if status.session != self.take.session
+            || !(selection == self.take.selection
+                || (follows_attempt && selection.attempt == self.take.selection.attempt))
+            || status.desired == Some(DesiredState::Stopped)
+        {
+            return None;
         }
-}
+        match status.phase {
+            Phase::Arming | Phase::Armed if follows_attempt => Some(Command::Cancel {
+                attempt: selection.attempt,
+            }),
+            Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused => {
+                Some(Command::SetDesired {
+                    selection,
+                    desired: DesiredState::Stopped,
+                })
+            }
+            _ => None,
+        }
+    }
 
-fn stop_still_needed(status: &Status, stop: Stop) -> bool {
-    stop_matches(status, stop)
-        && matches!(
+    fn crossed_accept(self, status: &Status) -> bool {
+        matches!(
             status.phase,
-            Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused
-        )
-        && status.desired != Some(DesiredState::Stopped)
-}
-
-fn crossed_cancel(status: &Status, stop: Stop) -> Option<Stop> {
-    let selection = status.selection?;
-    (status.session == stop.session
-        && selection.attempt == stop.selection.attempt
-        && matches!(status.phase, Phase::Starting | Phase::Running | Phase::Paused)
-        && status.desired != Some(DesiredState::Stopped))
-    .then_some(Stop { session: stop.session, selection })
+            Phase::Starting | Phase::Running | Phase::Paused
+        ) && self.command(status).is_some()
+    }
 }
 
 fn send(conn: &mdcap_recorder_ipc::PipeConn, request: Request) -> io::Result<()> {
@@ -200,7 +226,7 @@ fn run(
     name: &str,
     up: Signal,
     command: Signal,
-    (commands, toggles): (Receiver<Stop>, Receiver<(Stop, DesiredState)>),
+    (commands, toggles): (Receiver<StopRequest>, Receiver<(Stop, DesiredState)>),
     events: Sender<Event>,
     state: WorkerState,
     wake: impl Fn(),
@@ -317,7 +343,7 @@ fn run(
         let mut stop_deadline = None;
         let mut retry_disconnect = true;
         let mut latest: Option<Status> = None;
-        let mut in_flight: Option<(RequestId, Stop, bool)> = None;
+        let mut in_flight: Option<(RequestId, StopRequest, bool)> = None;
         let mut toggle_flight: Option<(RequestId, Stop, DesiredState, Instant)> = None;
         let mut bytes = Vec::new();
         let mut legacy = false;
@@ -367,40 +393,24 @@ fn run(
                 && let (Some(stop), Some(status)) = (pending, &latest)
             {
                 pending = None;
-                if stop_matches(status, stop) {
-                    let action = match status.phase {
-                        Phase::Arming | Phase::Armed => Some(Command::Cancel {
-                            attempt: stop.selection.attempt,
-                        }),
-                        Phase::Starting | Phase::Running | Phase::Paused
-                            if status.desired != Some(DesiredState::Stopped) =>
-                        {
-                            Some(Command::SetDesired {
-                                selection: stop.selection,
-                                desired: DesiredState::Stopped,
-                            })
-                        }
-                        _ => None,
-                    };
-                    if let Some(action) = action {
-                        let was_cancel = matches!(action, Command::Cancel { .. });
-                        id.sequence += 1;
-                        if send(
-                            &conn,
-                            Request {
-                                session: Some(stop.session),
-                                id,
-                                command: action,
-                            },
-                        )
-                        .is_err()
-                        {
-                            pending = Some(stop);
-                            break;
-                        }
-                        in_flight = Some((id, stop, was_cancel));
-                        stop_deadline = Some(Instant::now() + REQUEST_TIMEOUT);
+                if let Some(action) = stop.command(status) {
+                    let was_cancel = matches!(action, Command::Cancel { .. });
+                    id.sequence += 1;
+                    if send(
+                        &conn,
+                        Request {
+                            session: Some(stop.take.session),
+                            id,
+                            command: action,
+                        },
+                    )
+                    .is_err()
+                    {
+                        pending = Some(stop);
+                        break;
                     }
+                    in_flight = Some((id, stop, was_cancel));
+                    stop_deadline = Some(Instant::now() + REQUEST_TIMEOUT);
                 }
             }
             let mut buf = [0u8; 2048];
@@ -451,9 +461,9 @@ fn run(
                                     && reply.request == request
                                 {
                                     if let Err(error) = reply.result {
-                                        if let Some(next) = was_cancel.then(|| crossed_cancel(&reply.status, stop)).flatten() {
-                                            pending = Some(next);
-                                        } else if stop_still_needed(&reply.status, stop) {
+                                        if was_cancel && stop.crossed_accept(&reply.status) {
+                                            pending = Some(stop);
+                                        } else if stop.command(&reply.status).is_some() {
                                             let _ = events
                                                 .send(Event::StopFailed(format!("{error:?}")));
                                             wake();
@@ -478,9 +488,8 @@ fn run(
                                 toggle_flight = None;
                             }
                             uncertain = false;
-                            if let Some((_, stop, was_cancel)) = in_flight
-                                && !stop_still_needed(&status, stop)
-                                && !(was_cancel && crossed_cancel(&status, stop).is_some())
+                            if let Some((_, stop, _)) = in_flight
+                                && stop.command(&status).is_none()
                             {
                                 in_flight = None;
                                 stop_deadline = None;
@@ -529,8 +538,8 @@ fn run(
         }
         while toggles.try_recv().is_ok() {}
         connecting.store(false, Ordering::Release);
-        if retry_disconnect && let Some((_, stop, was_cancel)) = in_flight {
-            pending = Some(if was_cancel { latest.as_ref().and_then(|status| crossed_cancel(status, stop)).unwrap_or(stop) } else { stop });
+        if retry_disconnect && let Some((_, stop, _)) = in_flight {
+            pending = Some(stop);
         } else if !retry_disconnect {
             pending = None;
         }
@@ -603,20 +612,53 @@ mod tests {
         status
     }
     #[test]
-    fn armed_stop_follows_retarget_but_active_stop_requires_exact_selection() {
+    fn an_armed_key_stop_follows_accept_but_a_menu_stop_cannot_follow_retarget() {
         let mut status = running();
         let stop = Stop {
             session: status.session,
             selection: status.selection.unwrap(),
         };
+        let key = StopRequest {
+            take: stop,
+            source: StopSource::Key,
+            observed: Phase::Armed,
+        };
+        let menu = StopRequest {
+            source: StopSource::Menu,
+            ..key
+        };
+        status.phase = Phase::Armed;
+        assert_eq!(
+            menu.command(&status),
+            Some(Command::SetDesired {
+                selection: stop.selection,
+                desired: DesiredState::Stopped,
+            })
+        );
         status.selection.as_mut().unwrap().generation += 1;
-        status.phase = Phase::Armed;
-        assert!(stop_still_needed(&status, stop));
+        assert_eq!(menu.command(&status), None);
         status.phase = Phase::Running;
-        assert!(!stop_still_needed(&status, stop));
-        status.phase = Phase::Armed;
+        assert_eq!(
+            key.command(&status),
+            Some(Command::SetDesired {
+                selection: status.selection.unwrap(),
+                desired: DesiredState::Stopped,
+            })
+        );
+        assert_eq!(menu.command(&status), None);
+        assert_eq!(
+            StopRequest {
+                observed: Phase::Running,
+                ..key
+            }
+            .command(&status),
+            None
+        );
+        status.session = SessionToken(72);
+        assert_eq!(key.command(&status), None);
+        status.session = stop.session;
         status.selection.as_mut().unwrap().attempt = AttemptId(18);
-        assert!(!stop_still_needed(&status, stop));
+        assert_eq!(key.command(&status), None);
     }
     struct Fake {
         peer: Arc<Mutex<Option<PipeConn>>>,
@@ -928,10 +970,14 @@ mod tests {
         let fake = Fake::new(&name, armed, false);
         let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
         let observed = next_status(&watcher);
-        watcher.stop(Stop {
-            session: observed.session,
-            selection: observed.selection.unwrap(),
-        });
+        watcher.stop(
+            Stop {
+                session: observed.session,
+                selection: observed.selection.unwrap(),
+            },
+            StopSource::Key,
+            observed.phase,
+        );
         next_status(&watcher);
         assert_eq!(
             *fake.mutations.lock().unwrap(),
@@ -969,10 +1015,14 @@ mod tests {
             fake.ignore_mutations.store(true, Ordering::SeqCst);
             let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
             let status = next_status(&watcher);
-            watcher.stop(Stop {
-                session: status.session,
-                selection: status.selection.unwrap(),
-            });
+            watcher.stop(
+                Stop {
+                    session: status.session,
+                    selection: status.selection.unwrap(),
+                },
+                StopSource::Key,
+                status.phase,
+            );
             let until = Instant::now() + Duration::from_secs(4);
             while fake.requests.load(Ordering::SeqCst) < 3 && Instant::now() < until {
                 thread::sleep(Duration::from_millis(20));
@@ -993,10 +1043,14 @@ mod tests {
         let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
         let observed = next_status(&watcher);
         let selection = observed.selection.unwrap();
-        watcher.stop(Stop {
-            session: observed.session,
-            selection,
-        });
+        watcher.stop(
+            Stop {
+                session: observed.session,
+                selection,
+            },
+            StopSource::Key,
+            observed.phase,
+        );
         assert_eq!(next_status(&watcher).phase, Phase::Running);
         assert_eq!(next_status(&watcher).phase, Phase::Stopping);
         assert_eq!(
@@ -1010,6 +1064,39 @@ mod tests {
                     desired: DesiredState::Stopped
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn armed_key_consumed_after_accept_stops_the_new_generation() {
+        let (name, up) = names();
+        let mut armed = running();
+        armed.phase = Phase::Armed;
+        let fake = Fake::new(&name, armed, false);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        let observed = next_status(&watcher);
+        let mut active = observed.clone();
+        active.sequence += 1;
+        active.phase = Phase::Running;
+        active.selection.as_mut().unwrap().generation += 1;
+        fake.push(active.clone());
+        assert_eq!(next_status(&watcher).selection, active.selection);
+
+        watcher.stop(
+            Stop {
+                session: observed.session,
+                selection: observed.selection.unwrap(),
+            },
+            StopSource::Key,
+            observed.phase,
+        );
+        assert_eq!(next_status(&watcher).phase, Phase::Stopping);
+        assert_eq!(
+            *fake.mutations.lock().unwrap(),
+            vec![Command::SetDesired {
+                selection: active.selection.unwrap(),
+                desired: DesiredState::Stopped,
+            }]
         );
     }
     #[test]
@@ -1044,10 +1131,14 @@ mod tests {
         let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
         let observed = next_status(&watcher);
         fake.finish_on_stop.store(true, Ordering::SeqCst);
-        watcher.stop(Stop {
-            session: observed.session,
-            selection: observed.selection.unwrap(),
-        });
+        watcher.stop(
+            Stop {
+                session: observed.session,
+                selection: observed.selection.unwrap(),
+            },
+            StopSource::Key,
+            observed.phase,
+        );
         assert_eq!(next_status(&watcher).phase, Phase::Finished);
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
         assert!(
@@ -1214,10 +1305,14 @@ mod tests {
         fake.reject_stop.store(true, Ordering::SeqCst);
         let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
         let s = next_status(&watcher);
-        watcher.stop(Stop {
-            session: s.session,
-            selection: s.selection.unwrap(),
-        });
+        watcher.stop(
+            Stop {
+                session: s.session,
+                selection: s.selection.unwrap(),
+            },
+            StopSource::Key,
+            s.phase,
+        );
         assert!(matches!(
             watcher.events.recv_timeout(Duration::from_secs(2)).unwrap(),
             Event::StopFailed(_)
@@ -1260,10 +1355,14 @@ mod tests {
                 s.desired = desired;
                 s.sequence += 1;
             }
-            watcher.stop(Stop {
-                session: observed.session,
-                selection: observed.selection.unwrap(),
-            });
+            watcher.stop(
+                Stop {
+                    session: observed.session,
+                    selection: observed.selection.unwrap(),
+                },
+                StopSource::Key,
+                observed.phase,
+            );
             match watcher.events.recv_timeout(Duration::from_secs(2)).unwrap() {
                 Event::Status(s) => assert_eq!(s.phase, phase),
                 other => panic!("unexpected notice before status: {other:?}"),
@@ -1285,10 +1384,14 @@ mod tests {
         fake.drop_stops.store(1, Ordering::SeqCst);
         let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
         let observed = next_status(&watcher);
-        watcher.stop(Stop {
-            session: observed.session,
-            selection: observed.selection.unwrap(),
-        });
+        watcher.stop(
+            Stop {
+                session: observed.session,
+                selection: observed.selection.unwrap(),
+            },
+            StopSource::Key,
+            observed.phase,
+        );
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             match watcher
@@ -1319,10 +1422,14 @@ mod tests {
         fake.accept_before_drop.store(true, Ordering::SeqCst);
         let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
         let observed = next_status(&watcher);
-        watcher.stop(Stop {
-            session: observed.session,
-            selection: observed.selection.unwrap(),
-        });
+        watcher.stop(
+            Stop {
+                session: observed.session,
+                selection: observed.selection.unwrap(),
+            },
+            StopSource::Key,
+            observed.phase,
+        );
         assert_eq!(next_status(&watcher).phase, Phase::Stopping);
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
         assert!(
@@ -1342,10 +1449,14 @@ mod tests {
         let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
         let observed = next_status(&watcher);
         let started = Instant::now();
-        watcher.stop(Stop {
-            session: observed.session,
-            selection: observed.selection.unwrap(),
-        });
+        watcher.stop(
+            Stop {
+                session: observed.session,
+                selection: observed.selection.unwrap(),
+            },
+            StopSource::Key,
+            observed.phase,
+        );
         let deadline = started + Duration::from_secs(6);
         loop {
             if let Event::ContactLost = watcher
@@ -1376,10 +1487,14 @@ mod tests {
         fake.close_on_stop.store(true, Ordering::SeqCst);
         let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
         let s = next_status(&watcher);
-        watcher.stop(Stop {
-            session: s.session,
-            selection: s.selection.unwrap(),
-        });
+        watcher.stop(
+            Stop {
+                session: s.session,
+                selection: s.selection.unwrap(),
+            },
+            StopSource::Key,
+            s.phase,
+        );
         assert_eq!(next_status(&watcher).phase, Phase::Finished);
         assert!(matches!(
             watcher.events.recv_timeout(Duration::from_secs(2)).unwrap(),

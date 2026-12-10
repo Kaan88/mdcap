@@ -742,6 +742,10 @@ impl Recorder {
         use DesiredState::*;
 
         let effect = match (self.status.phase, &desired) {
+            (Phase::Arming | Phase::Armed, Stopped) => {
+                self.status.phase = Phase::Cancelled;
+                Some(Effect::CancelTarget)
+            }
             (_, Unknown(_)) => return Err(ControlError::Unsupported),
             (Phase::Starting | Phase::Running | Phase::Paused, Stopped) => {
                 self.status.phase = Phase::Stopping;

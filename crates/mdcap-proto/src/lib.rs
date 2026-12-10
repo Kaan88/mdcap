@@ -109,6 +109,11 @@ pub enum FromChild {
     },
     /// Diagnostic detail for the resident log, without a user-facing failure notice.
     Diagnostic { detail: String },
+    /// The picker is about to arm this attempt on the verified recorder session.
+    RecordingAttempt {
+        session: recording::SessionToken,
+        attempt: recording::AttemptId,
+    },
 }
 
 /// What happened to a finished capture.
@@ -232,6 +237,12 @@ impl FromChild {
             FromChild::Diagnostic { detail } => {
                 format!("{VERSION}\tdiagnostic\t{}\n", escape(detail))
             }
+            FromChild::RecordingAttempt { session, attempt } => {
+                format!(
+                    "{VERSION}\trecording-attempt\t{}\t{}\n",
+                    session.0, attempt.0
+                )
+            }
         }
     }
 
@@ -256,6 +267,10 @@ impl FromChild {
             }),
             "diagnostic" => Ok(FromChild::Diagnostic {
                 detail: unescape_field(&fields, 1, "detail")?,
+            }),
+            "recording-attempt" => Ok(FromChild::RecordingAttempt {
+                session: recording::SessionToken(whole_number(&fields, 1, "session")?),
+                attempt: recording::AttemptId(whole_number(&fields, 2, "attempt")?),
             }),
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }

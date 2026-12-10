@@ -142,6 +142,12 @@ pub enum Event {
     Failed(ChildId, String),
     /// The child provided diagnostic detail for the log only.
     Diagnostic(ChildId, String),
+    /// Identity of the recording attempt owned by this picker.
+    RecordingAttempt(
+        ChildId,
+        mdcap_proto::recording::SessionToken,
+        mdcap_proto::recording::AttemptId,
+    ),
     /// The child printed a line the protocol could not read; the text says what was wrong.
     BadLine(ChildId, String),
     /// Writing the capture line to the child's standard input failed.
@@ -162,6 +168,7 @@ impl Event {
             | Event::Ready(c)
             | Event::Failed(c, _)
             | Event::Diagnostic(c, _)
+            | Event::RecordingAttempt(c, ..)
             | Event::BadLine(c, _)
             | Event::WriteFailed(c, _)
             | Event::Exited(c, _)
