@@ -94,6 +94,49 @@ pub fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
+/// What the resident says about showing or activating a main window right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// No capture or recording is in the way, or no resident runs.
+    Admit,
+    /// The resident said a capture or recording is in the way. Ask again.
+    Busy,
+    /// A resident exists but did not answer in time (starting, quitting or hung). Ask again,
+    /// for a bounded time: a resident that never answers must not hide the window forever.
+    Unanswered,
+    /// The resident is a different build. Show the window with
+    /// [`mdcap_proto::RESTART_NOTICE`]; waiting would never end.
+    VersionMismatch,
+}
+
+/// Ask the resident of `instance` whether a main window may be shown or activated.
+pub fn editor_admission(instance: Option<&str>, timeout_ms: u32) -> Admission {
+    let (mutex, title) = crate::args::names(instance);
+    match find(&title, 0) {
+        Some(window) => admission_of(send_result_with_timeout(
+            window,
+            &Request::EditorAdmission,
+            timeout_ms,
+        )),
+        None if running(&mutex) => Admission::Unanswered,
+        None => Admission::Admit,
+    }
+}
+
+/// The meaning of the resident's raw answer to [`Request::EditorAdmission`].
+///
+/// Only the two answers this build defines are trusted. Anything else, including the zero an
+/// older resident gives a request it does not know, is a different build.
+pub fn admission_of(answer: Option<usize>) -> Admission {
+    use crate::args::reply;
+    match answer {
+        Some(reply::YES) => Admission::Admit,
+        Some(reply::BUSY) => Admission::Busy,
+        None => Admission::Unanswered,
+        Some(_) => Admission::VersionMismatch,
+    }
+}
+
 /// Raw answer, for requests that distinguish a busy resident from an old or absent one.
 pub fn send_result(hwnd: HWND, request: &Request) -> Option<usize> {
     send_result_with_timeout(hwnd, request, 5_000)
@@ -185,6 +228,17 @@ pub(super) fn app_process(pid: u32, expected: &[u16]) -> Option<Owned> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_defined_admission_answers_are_trusted() {
+        assert_eq!(admission_of(Some(1)), Admission::Admit);
+        assert_eq!(admission_of(Some(2)), Admission::Busy);
+        assert_eq!(admission_of(None), Admission::Unanswered);
+        // Zero is what an older resident answers to a request it does not know.
+        for other in [0, 3, 4, usize::MAX] {
+            assert_eq!(admission_of(Some(other)), Admission::VersionMismatch);
+        }
+    }
 
     #[test]
     fn foreground_requests_match_the_full_process_image() {

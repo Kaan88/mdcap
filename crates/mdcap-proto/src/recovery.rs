@@ -5,7 +5,7 @@ use mdcap_model::ids::CaptureId;
 use super::{ProtoError, VERSION, escape, field_at, open, unescape_field, word};
 
 pub const OFFER_ACK_ARG: &str = "--ack-offer";
-pub const ACKNOWLEDGED: &str = "v1\tacknowledged\n";
+pub const ACKNOWLEDGED: &str = concat!(env!("MDCAP_WIRE_VERSION"), "\tacknowledged\n");
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -84,10 +84,10 @@ mod tests {
             assert_eq!(line.lines().count(), 1);
             assert_eq!(Event::decode(&line), Ok(event));
         }
-        assert!(Event::decode("v1\trecovered\t..\\clip.mp4\n").is_err());
-        assert!(Event::decode(&format!("v1\trecovered\t{}", &id.to_text()[..36])).is_err());
+        assert!(Event::decode(frame!("\trecovered\t..\\clip.mp4\n")).is_err());
+        assert!(Event::decode(&format!("{VERSION}\trecovered\t{}", &id.to_text()[..36])).is_err());
         assert_eq!(
-            Event::decode(&format!("v1\trecovered\t{id}\n")),
+            Event::decode(&format!("{VERSION}\trecovered\t{id}\n")),
             Ok(Event::Recovered(id, id.to_text()))
         );
     }

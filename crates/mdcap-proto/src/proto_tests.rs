@@ -56,7 +56,7 @@ fn outcome_words() -> Vec<&'static str> {
 
 fn assert_round_trips_to_child(message: &ToChild) {
     let line = message.encode();
-    assert!(line.starts_with("v1\t"), "{line:?}");
+    assert!(line.starts_with(frame!("\t")), "{line:?}");
     assert!(line.ends_with('\n'), "{line:?}");
     assert!(!line[..line.len() - 1].contains('\n'), "{line:?}");
     assert_eq!(ToChild::decode(&line), Ok(message.clone()));
@@ -68,7 +68,7 @@ fn assert_round_trips_to_child(message: &ToChild) {
 
 fn assert_round_trips_from_child(message: &FromChild) {
     let line = message.encode();
-    assert!(line.starts_with("v1\t"), "{line:?}");
+    assert!(line.starts_with(frame!("\t")), "{line:?}");
     assert!(line.ends_with('\n'), "{line:?}");
     assert!(!line[..line.len() - 1].contains('\n'), "{line:?}");
     assert_eq!(FromChild::decode(&line), Ok(message.clone()));
@@ -79,8 +79,9 @@ fn assert_round_trips_from_child(message: &FromChild) {
 }
 
 #[test]
-fn the_version_token_is_v1() {
-    assert_eq!(VERSION, "v1");
+fn the_wire_version_has_a_build_fingerprint() {
+    assert!(VERSION.starts_with(concat!("v2-", env!("CARGO_PKG_VERSION"))));
+    assert!(!VERSION.contains(['\t', '\n', ' ']));
 }
 
 #[test]
@@ -90,38 +91,38 @@ fn the_example_lines_are_exact() {
         after: After::AsSetting,
         hotkey_qpc: 123_456_789,
     };
-    assert_eq!(shot.encode(), "v1\tshot\tselect\tas-setting\t123456789\n");
+    assert_eq!(shot.encode(), frame!("\tshot\tselect\tas-setting\t123456789\n"));
     assert_eq!(
-        ToChild::decode("v1\tshot\tselect\tas-setting\t123456789\n"),
+        ToChild::decode(frame!("\tshot\tselect\tas-setting\t123456789\n")),
         Ok(shot)
     );
 
-    assert_eq!(ToChild::Quit.encode(), "v1\tquit\n");
-    assert_eq!(ToChild::decode("v1\tquit\n"), Ok(ToChild::Quit));
+    assert_eq!(ToChild::Quit.encode(), frame!("\tquit\n"));
+    assert_eq!(ToChild::decode(frame!("\tquit\n")), Ok(ToChild::Quit));
 
-    assert_eq!(FromChild::Ready.encode(), "v1\tready\n");
-    assert_eq!(FromChild::decode("v1\tready\n"), Ok(FromChild::Ready));
+    assert_eq!(FromChild::Ready.encode(), frame!("\tready\n"));
+    assert_eq!(FromChild::decode(frame!("\tready\n")), Ok(FromChild::Ready));
 
     let visible = FromChild::Visible {
         pixels_ms: 29,
         visible_ms: 54,
     };
-    assert_eq!(visible.encode(), "v1\tvisible\t29\t54\n");
-    assert_eq!(FromChild::decode("v1\tvisible\t29\t54\n"), Ok(visible));
+    assert_eq!(visible.encode(), frame!("\tvisible\t29\t54\n"));
+    assert_eq!(FromChild::decode(frame!("\tvisible\t29\t54\n")), Ok(visible));
 
     let done = FromChild::Done {
         id: String::from("0d6f8c1a"),
         outcome: Outcome::Copied,
     };
-    assert_eq!(done.encode(), "v1\tdone\t0d6f8c1a\tcopied\n");
-    assert_eq!(FromChild::decode("v1\tdone\t0d6f8c1a\tcopied\n"), Ok(done));
+    assert_eq!(done.encode(), frame!("\tdone\t0d6f8c1a\tcopied\n"));
+    assert_eq!(FromChild::decode(frame!("\tdone\t0d6f8c1a\tcopied\n")), Ok(done));
 
     let failed = FromChild::Failed {
         reason: String::from("clipboard busy"),
     };
-    assert_eq!(failed.encode(), "v1\tfailed\tclipboard busy\n");
+    assert_eq!(failed.encode(), frame!("\tfailed\tclipboard busy\n"));
     assert_eq!(
-        FromChild::decode("v1\tfailed\tclipboard busy\n"),
+        FromChild::decode(frame!("\tfailed\tclipboard busy\n")),
         Ok(failed)
     );
 }
@@ -186,7 +187,7 @@ fn every_outcome_round_trips() {
         assert_eq!(Outcome::parse(word), Some(outcome));
         assert_eq!(Outcome::parse(&word.to_ascii_uppercase()), Some(outcome));
         assert_eq!(
-            FromChild::decode(&format!("v1\tdone\tc-1\t{word}\n")),
+            FromChild::decode(&format!("{VERSION}\tdone\tc-1\t{word}\n")),
             Ok(FromChild::Done {
                 id: String::from("c-1"),
                 outcome,
@@ -206,7 +207,7 @@ fn a_reason_with_a_tab_a_newline_a_carriage_return_and_a_backslash_survives() {
     let line = message.encode();
     assert_eq!(
         line,
-        "v1\tfailed\tclipboard busy\\tline\\nnext\\rback\\\\slash\n"
+        frame!("\tfailed\tclipboard busy\\tline\\nnext\\rback\\\\slash\n")
     );
     assert_eq!(line.matches('\t').count(), 2, "{line:?}");
     assert_eq!(line.matches('\n').count(), 1, "{line:?}");
@@ -223,7 +224,7 @@ fn a_preset_name_with_a_tab_survives() {
         hotkey_qpc: 7,
     };
     let line = message.encode();
-    assert_eq!(line, "v1\tshot\tpreset:Wide\\tTall\tquiet\t7\n");
+    assert_eq!(line, frame!("\tshot\tpreset:Wide\\tTall\tquiet\t7\n"));
     assert_eq!(line.matches('\t').count(), 4, "{line:?}");
     assert_eq!(ToChild::decode(&line), Ok(message));
 }
@@ -236,7 +237,7 @@ fn a_capture_id_with_a_backslash_survives() {
         outcome: Outcome::Saved,
     };
     let line = message.encode();
-    assert_eq!(line, "v1\tdone\todd\\\\id\tsaved\n");
+    assert_eq!(line, frame!("\tdone\todd\\\\id\tsaved\n"));
     assert_eq!(FromChild::decode(&line), Ok(message));
 }
 
@@ -259,8 +260,8 @@ fn a_newer_or_older_version_is_refused() {
         Err(ProtoError::WrongVersion(String::from("v2")))
     );
     assert_eq!(
-        FromChild::decode("v10\tready\n"),
-        Err(ProtoError::WrongVersion(String::from("v10")))
+        FromChild::decode(frame!("0\tready\n")),
+        Err(ProtoError::WrongVersion(String::from(frame!("0"))))
     );
     assert_eq!(
         ToChild::decode("shot\tselect\tas-setting\t1\n"),
@@ -271,15 +272,15 @@ fn a_newer_or_older_version_is_refused() {
 #[test]
 fn an_unknown_message_word_is_refused() {
     assert_eq!(
-        ToChild::decode("v1\tcapture\n"),
+        ToChild::decode(frame!("\tcapture\n")),
         Err(ProtoError::UnknownMessage(String::from("capture")))
     );
     assert_eq!(
-        FromChild::decode("v1\tpixels\t29\n"),
+        FromChild::decode(frame!("\tpixels\t29\n")),
         Err(ProtoError::UnknownMessage(String::from("pixels")))
     );
     assert_eq!(
-        ToChild::decode("v1\t\n"),
+        ToChild::decode(frame!("\t\n")),
         Err(ProtoError::UnknownMessage(String::new()))
     );
 }
@@ -287,14 +288,14 @@ fn an_unknown_message_word_is_refused() {
 #[test]
 fn a_missing_message_word_is_a_bad_field() {
     assert_eq!(
-        ToChild::decode("v1"),
+        ToChild::decode(frame!("")),
         Err(ProtoError::BadField {
             message: "is missing",
             field: "message",
         })
     );
     assert_eq!(
-        FromChild::decode("v1\n"),
+        FromChild::decode(frame!("\n")),
         Err(ProtoError::BadField {
             message: "is missing",
             field: "message",
@@ -305,56 +306,56 @@ fn a_missing_message_word_is_a_bad_field() {
 #[test]
 fn a_shot_field_that_cannot_be_read_is_named() {
     assert_eq!(
-        ToChild::decode("v1\tshot\tselect\tas-setting\n"),
+        ToChild::decode(frame!("\tshot\tselect\tas-setting\n")),
         Err(ProtoError::BadField {
             message: "is missing",
             field: "hotkey_qpc",
         })
     );
     assert_eq!(
-        ToChild::decode("v1\tshot\tselect\tas-setting\tsoon\n"),
+        ToChild::decode(frame!("\tshot\tselect\tas-setting\tsoon\n")),
         Err(ProtoError::BadField {
             message: "is not a whole number",
             field: "hotkey_qpc",
         })
     );
     assert_eq!(
-        ToChild::decode("v1\tshot\tselect\tas-setting\t-1\n"),
+        ToChild::decode(frame!("\tshot\tselect\tas-setting\t-1\n")),
         Err(ProtoError::BadField {
             message: "is not a whole number",
             field: "hotkey_qpc",
         })
     );
     assert_eq!(
-        ToChild::decode("v1\tshot\tselect\n"),
+        ToChild::decode(frame!("\tshot\tselect\n")),
         Err(ProtoError::BadField {
             message: "is missing",
             field: "after",
         })
     );
     assert_eq!(
-        ToChild::decode("v1\tshot\n"),
+        ToChild::decode(frame!("\tshot\n")),
         Err(ProtoError::BadField {
             message: "is missing",
             field: "mode",
         })
     );
     assert_eq!(
-        ToChild::decode("v1\tshot\tblur\tas-setting\t1\n"),
+        ToChild::decode(frame!("\tshot\tblur\tas-setting\t1\n")),
         Err(ProtoError::BadField {
             message: "is not a mode this version knows",
             field: "mode",
         })
     );
     assert_eq!(
-        ToChild::decode("v1\tshot\tdelay:five\tas-setting\t1\n"),
+        ToChild::decode(frame!("\tshot\tdelay:five\tas-setting\t1\n")),
         Err(ProtoError::BadField {
             message: "is not a mode this version knows",
             field: "mode",
         })
     );
     assert_eq!(
-        ToChild::decode("v1\tshot\tselect\tlater\t1\n"),
+        ToChild::decode(frame!("\tshot\tselect\tlater\t1\n")),
         Err(ProtoError::BadField {
             message: "is not an after-capture choice this version knows",
             field: "after",
@@ -365,49 +366,49 @@ fn a_shot_field_that_cannot_be_read_is_named() {
 #[test]
 fn a_from_child_field_that_cannot_be_read_is_named() {
     assert_eq!(
-        FromChild::decode("v1\tvisible\t29\n"),
+        FromChild::decode(frame!("\tvisible\t29\n")),
         Err(ProtoError::BadField {
             message: "is missing",
             field: "visible_ms",
         })
     );
     assert_eq!(
-        FromChild::decode("v1\tvisible\tx\t54\n"),
+        FromChild::decode(frame!("\tvisible\tx\t54\n")),
         Err(ProtoError::BadField {
             message: "is not a whole number",
             field: "pixels_ms",
         })
     );
     assert_eq!(
-        FromChild::decode("v1\tvisible\t29\t-54\n"),
+        FromChild::decode(frame!("\tvisible\t29\t-54\n")),
         Err(ProtoError::BadField {
             message: "is not a whole number",
             field: "visible_ms",
         })
     );
     assert_eq!(
-        FromChild::decode("v1\tdone\n"),
+        FromChild::decode(frame!("\tdone\n")),
         Err(ProtoError::BadField {
             message: "is missing",
             field: "id",
         })
     );
     assert_eq!(
-        FromChild::decode("v1\tdone\tc-42\n"),
+        FromChild::decode(frame!("\tdone\tc-42\n")),
         Err(ProtoError::BadField {
             message: "is missing",
             field: "outcome",
         })
     );
     assert_eq!(
-        FromChild::decode("v1\tdone\tc-42\tsmashed\n"),
+        FromChild::decode(frame!("\tdone\tc-42\tsmashed\n")),
         Err(ProtoError::BadField {
             message: "is not an outcome this version knows",
             field: "outcome",
         })
     );
     assert_eq!(
-        FromChild::decode("v1\tfailed\n"),
+        FromChild::decode(frame!("\tfailed\n")),
         Err(ProtoError::BadField {
             message: "is missing",
             field: "reason",
@@ -422,19 +423,19 @@ fn a_broken_escape_is_a_bad_field() {
         field: "reason",
     };
     assert_eq!(
-        FromChild::decode("v1\tfailed\ta\\qb\n"),
+        FromChild::decode(frame!("\tfailed\ta\\qb\n")),
         Err(broken.clone())
     );
-    assert_eq!(FromChild::decode("v1\tfailed\ta\\\n"), Err(broken));
+    assert_eq!(FromChild::decode(frame!("\tfailed\ta\\\n")), Err(broken));
     assert_eq!(
-        FromChild::decode("v1\tdone\tc\\q\tcopied\n"),
+        FromChild::decode(frame!("\tdone\tc\\q\tcopied\n")),
         Err(ProtoError::BadField {
             message: "has a backslash that does not start an escape (\\t, \\n, \\r or \\\\)",
             field: "id",
         })
     );
     assert_eq!(
-        ToChild::decode("v1\tshot\tpreset:a\\q\tquiet\t1\n"),
+        ToChild::decode(frame!("\tshot\tpreset:a\\q\tquiet\t1\n")),
         Err(ProtoError::BadField {
             message: "has a backslash that does not start an escape (\\t, \\n, \\r or \\\\)",
             field: "mode",
@@ -444,9 +445,9 @@ fn a_broken_escape_is_a_bad_field() {
 
 #[test]
 fn crlf_ending_is_accepted() {
-    assert_eq!(FromChild::decode("v1\tready\r\n"), Ok(FromChild::Ready));
+    assert_eq!(FromChild::decode(frame!("\tready\r\n")), Ok(FromChild::Ready));
     assert_eq!(
-        ToChild::decode("v1\tshot\tselect\tas-setting\t123456789\r\n"),
+        ToChild::decode(frame!("\tshot\tselect\tas-setting\t123456789\r\n")),
         Ok(ToChild::Shot {
             mode: Mode::Select,
             after: After::AsSetting,
@@ -454,7 +455,7 @@ fn crlf_ending_is_accepted() {
         })
     );
     assert_eq!(
-        FromChild::decode("v1\tvisible\t29\t54\r\n"),
+        FromChild::decode(frame!("\tvisible\t29\t54\r\n")),
         Ok(FromChild::Visible {
             pixels_ms: 29,
             visible_ms: 54,
@@ -465,34 +466,34 @@ fn crlf_ending_is_accepted() {
 #[test]
 fn extra_trailing_fields_are_ignored() {
     assert_eq!(
-        ToChild::decode("v1\tquit\tsome-future-field\n"),
+        ToChild::decode(frame!("\tquit\tsome-future-field\n")),
         Ok(ToChild::Quit)
     );
     assert_eq!(
-        ToChild::decode("v1\tshot\tselect\tas-setting\t1\tfuture\n"),
+        ToChild::decode(frame!("\tshot\tselect\tas-setting\t1\tfuture\n")),
         Ok(ToChild::Shot {
             mode: Mode::Select,
             after: After::AsSetting,
             hotkey_qpc: 1,
         })
     );
-    assert_eq!(FromChild::decode("v1\tready\t2027\n"), Ok(FromChild::Ready));
+    assert_eq!(FromChild::decode(frame!("\tready\t2027\n")), Ok(FromChild::Ready));
     assert_eq!(
-        FromChild::decode("v1\tvisible\t29\t54\tgpu\n"),
+        FromChild::decode(frame!("\tvisible\t29\t54\tgpu\n")),
         Ok(FromChild::Visible {
             pixels_ms: 29,
             visible_ms: 54,
         })
     );
     assert_eq!(
-        FromChild::decode("v1\tdone\tc-42\tcopied\tnote\n"),
+        FromChild::decode(frame!("\tdone\tc-42\tcopied\tnote\n")),
         Ok(FromChild::Done {
             id: String::from("c-42"),
             outcome: Outcome::Copied,
         })
     );
     assert_eq!(
-        FromChild::decode("v1\tfailed\tclipboard busy\tmore\n"),
+        FromChild::decode(frame!("\tfailed\tclipboard busy\tmore\n")),
         Ok(FromChild::Failed {
             reason: String::from("clipboard busy"),
         })
@@ -504,7 +505,7 @@ fn errors_read_as_plain_words() {
     assert_eq!(ProtoError::Empty.to_string(), "the line is empty");
     assert_eq!(
         ProtoError::WrongVersion(String::from("v2")).to_string(),
-        "the line starts with protocol version \"v2\", not \"v1\""
+        format!("the line starts with protocol version \"v2\", not \"{VERSION}\"")
     );
     assert_eq!(
         ProtoError::UnknownMessage(String::from("pixels")).to_string(),

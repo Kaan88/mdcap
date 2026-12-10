@@ -78,6 +78,8 @@ const WM_SHOW_MENU: u32 = WM_APP + 2;
 /// Posted to serve the queued requests.
 const WM_SERVE: u32 = WM_APP + 3;
 const WM_RECORDING: u32 = WM_APP + 4;
+/// Posted when a role of another build spoke to this resident.
+const WM_VERSION_MISMATCH: u32 = WM_APP + 5;
 const RECORDING_TIMER: usize = 78;
 /// One-shot, armed only while a completion notice waits behind an unconfirmed balloon.
 const HELD_BALLOON_TIMER: usize = 79;
@@ -155,8 +157,20 @@ impl RecordingUi {
         (timer_changed, redraw)
     }
 }
+/// The answer to an editor's question. `ready` is `None` when the state cannot be read now
+/// (the app is borrowed by a handler further up the stack): that is never permission.
 fn editor_reply(ready: Option<bool>, register: impl FnOnce() -> bool) -> usize {
-    if ready.unwrap_or(true) { 1 } else if register() { 2 } else { 0 }
+    use crate::args::reply;
+    match ready {
+        Some(true) => reply::YES,
+        Some(false) | None => {
+            if register() {
+                reply::BUSY
+            } else {
+                0
+            }
+        }
+    }
 }
 
 /// What the resident is started with.
@@ -267,6 +281,8 @@ struct App {
     recovered: Vec<(CaptureId, String)>,
     pending_editor: Option<Role>,
     balloons: Balloons,
+    /// Whether the restart notice for a role of another build was already shown.
+    version_noticed: bool,
 }
 
 /// The resident.
@@ -362,6 +378,7 @@ impl Resident {
             recovered: Vec::new(),
             pending_editor: None,
             balloons: Balloons::default(),
+            version_noticed: false,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         with_app(|a| {
@@ -1013,6 +1030,22 @@ impl App {
         let queued = REQUESTS.with_borrow(|requests| !requests.is_empty());
         if self.editor_ready(queued) {
             wake_editor_waiters();
+        }
+    }
+
+    /// Two builds met. Mixed versions are not supported, so the user is told once per run to
+    /// restart; every further meeting is only logged.
+    fn version_mismatch(&mut self, what: &str) {
+        self.log.line(&format!(
+            "version: {what} does not match this resident ({})",
+            mdcap_proto::VERSION
+        ));
+        if !std::mem::replace(&mut self.version_noticed, true) {
+            self.queue_balloon(Balloon {
+                text: mdcap_proto::RESTART_NOTICE.into(),
+                warning: true,
+                open: None,
+            });
         }
     }
 
@@ -1784,6 +1817,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_VERSION_MISMATCH => {
+            with_app(|a| a.version_mismatch("a request from another build of mdcap-app"));
+            LRESULT(0)
+        }
         WM_SERVE => {
             while let Some((r, at)) = REQUESTS.with(|q| q.borrow_mut().pop_front()) {
                 // Status requests are polled by tests and are not events worth a line.
@@ -1820,17 +1857,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let request = unsafe {
                 let data = &*(lp.0 as *const COPYDATASTRUCT);
                 if data.dwData != super::single::MAGIC || data.lpData.is_null() {
-                    None
+                    crate::args::Decoded::Unknown
                 } else {
                     let bytes =
                         std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize);
-                    std::str::from_utf8(bytes).ok().and_then(Request::decode)
+                    std::str::from_utf8(bytes)
+                        .map_or(crate::args::Decoded::Unknown, Request::decode_checked)
+                }
+            };
+            let request = match request {
+                crate::args::Decoded::Request(request) => Some(request),
+                crate::args::Decoded::Unknown => None,
+                // The app executable is a different build. Say so instead of guessing.
+                crate::args::Decoded::VersionMismatch => {
+                    // SAFETY: posts to our own window.
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_VERSION_MISMATCH, WPARAM(0), LPARAM(0));
+                    }
+                    return LRESULT(crate::args::reply::VERSION_MISMATCH as isize);
                 }
             };
             // The foreground check uses the same admission decision as completion.
             // PID zero is internal and asks for a result without registering a waiter.
             let request = match request {
-                Some(Request::EditorAdmission) if QUITTING.get() => return LRESULT(0),
+                Some(Request::EditorAdmission) if QUITTING.get() => {
+                    return LRESULT(crate::args::reply::BUSY as isize);
+                }
                 Some(Request::EditorAdmission) => Some(Request::EditorReady(0)),
                 request => request,
             };
@@ -1849,8 +1901,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let queued = REQUESTS.with(|q| !q.borrow().is_empty());
                     let ready = with_app(|a| a.editor_ready(queued));
                     editor_reply(ready, || {
+                        // The admission query registers nothing: its sender asks again.
                         if pid == 0 {
-                            return false;
+                            return true;
                         }
                         if let Ok(signal) = mdcap_recorder_ipc::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}")) {
                             EDITOR_WAITERS.with(|waiters| waiters.borrow_mut().push(signal));
@@ -2001,6 +2054,7 @@ mod tests {
             recovered: Vec::new(),
             pending_editor: None,
             balloons: Balloons::default(),
+            version_noticed: false,
         }
     }
 
@@ -2110,7 +2164,9 @@ mod tests {
         assert!(!editor_ready(false, &view, false, true));
         assert_eq!(editor_reply(Some(false), || true), 2);
         assert_eq!(editor_reply(Some(false), || false), 0);
-        assert_eq!(editor_reply(None, || panic!("unknown tray state must not wait")), 1);
+        // A state that cannot be read is never permission: the asker waits or asks again.
+        assert_eq!(editor_reply(None, || true), 2);
+        assert_eq!(editor_reply(None, || false), 0);
         assert_eq!(editor_reply(Some(true), || panic!("ready tray must not register")), 1);
     }
 

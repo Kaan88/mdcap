@@ -38,7 +38,7 @@
 //! use mdcap_proto::ToChild;
 //!
 //! let line = ToChild::Quit.encode();
-//! assert_eq!(line, "v1\tquit\n");
+//! assert_eq!(line, format!("{}\tquit\n", mdcap_proto::VERSION));
 //! assert_eq!(ToChild::decode(&line), Ok(ToChild::Quit));
 //! ```
 
@@ -49,15 +49,28 @@ use std::str::FromStr;
 
 use mdcap_model::keytable::{After, Mode};
 
+/// A line of this build's protocol: the version token followed by the literal tail.
+#[cfg(test)]
+macro_rules! frame {
+    ($tail:literal) => {
+        concat!(env!("MDCAP_WIRE_VERSION"), $tail)
+    };
+}
+
 pub mod recording;
 pub mod recovery;
 
-/// The protocol version token that starts every line.
+/// The version token that starts every line: wire revision, package version and build id.
 ///
-/// It is raised only when a message's meaning changes, and then both programs are shipped
-/// together; a line written with any other token is refused with
-/// [`ProtoError::WrongVersion`].
-pub const VERSION: &str = "v1";
+/// The resident and the app executable are installed and updated together, so every role must
+/// carry exactly this token. A line written with any other token is refused with
+/// [`ProtoError::WrongVersion`], and the reader shows [`RESTART_NOTICE`] instead of guessing
+/// what an older or newer peer meant. The same token travels in the window messages between
+/// the resident and the main window.
+pub const VERSION: &str = env!("MDCAP_WIRE_VERSION");
+
+/// What the user is told when two roles of different builds meet.
+pub const RESTART_NOTICE: &str = "mdcap was updated; restart it";
 
 /// A message from the resident to the standby child, written on the child's standard input.
 #[derive(Clone, Debug, PartialEq, Eq)]

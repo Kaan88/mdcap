@@ -100,14 +100,7 @@ fn scope_name(volume: u64, file_id: [u8; 16], instance: Option<&str>) -> String 
 }
 
 pub(super) fn admitted(instance: Option<&str>) -> bool {
-    use mdcap::{args::Request, sys::single};
-    let (mutex, title) = mdcap::args::names(instance);
-    match single::find(&title, 0) {
-        Some(window) => {
-            single::send_result_with_timeout(window, &Request::EditorAdmission, 75) == Some(1)
-        }
-        None => !single::running(&mutex),
-    }
+    mdcap::sys::single::editor_admission(instance, 75) == mdcap::sys::single::Admission::Admit
 }
 
 #[derive(Debug, PartialEq, Eq)]
