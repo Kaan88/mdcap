@@ -24,6 +24,8 @@ pub struct LateFrame {
     pub elapsed_ms: u128,
     /// The number of successful acquisitions that carried only the mouse pointer.
     pub pointer_frames: u32,
+    /// The number of acquisitions without an image whose metadata was mixed.
+    pub unclear_frames: u32,
     /// Time at which the last late GDI copy completed.
     pub sampled_at: std::time::Instant,
 }
@@ -543,6 +545,7 @@ mod tests {
             }],
             elapsed_ms: 0,
             pointer_frames: 0,
+            unclear_frames: 0,
             sampled_at: std::time::Instant::now(),
         });
         assert!(
@@ -617,6 +620,7 @@ mod tests {
             ],
             elapsed_ms: 0,
             pointer_frames: 0,
+            unclear_frames: 0,
             sampled_at: std::time::Instant::now(),
         });
         let all = hdr.union(sdr);
@@ -667,6 +671,7 @@ mod tests {
             ],
             elapsed_ms: 0,
             pointer_frames: 0,
+            unclear_frames: 0,
             sampled_at: std::time::Instant::now(),
         });
         assert!(matches!(
@@ -714,6 +719,7 @@ mod tests {
             }],
             elapsed_ms: 0,
             pointer_frames: 0,
+            unclear_frames: 0,
             sampled_at: std::time::Instant::now(),
         });
         let rebuilt = frame
@@ -753,6 +759,7 @@ mod tests {
             }],
             elapsed_ms: 0,
             pointer_frames: 0,
+            unclear_frames: 0,
             sampled_at: std::time::Instant::now(),
         });
         let rebuilt = frame

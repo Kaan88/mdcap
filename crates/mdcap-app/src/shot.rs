@@ -428,62 +428,64 @@ struct HeldLease {
     failures: Vec<(Rect, bool, KeyFrameError)>,
     /// Where each HDR output's key image came from and the standby start's copy cost.
     source: String,
-    /// HDR outputs whose key image is the standby start's copy, with their display names.
-    copies: Vec<(Rect, String)>,
-    /// The key-time GDI copy and its bounds, set by the writer once the original is durable.
-    /// Each startup copy is compared with it before it can be used.
-    original: Option<(GdiOriginal, Rect)>,
+    /// Every HDR output whose key image is not a frame acquired at the key, and whether the
+    /// key's GDI original matched its startup copy's tiles.
+    copies: Vec<CopyCheck>,
 }
 
-/// The key-time GDI pixels (XRGB words over the captured bounds).
-type GdiOriginal = Arc<dyn AsRef<[u32]> + Send + Sync>;
+/// A startup copy and its verdict: `None` until [`HeldLease::verify_copies`] has run.
+#[derive(Clone)]
+struct CopyCheck {
+    copy: mdcap_capture::Unproven,
+    verdict: Option<Result<(), String>>,
+}
 
 impl HeldLease {
     fn matches(&self, displays: &[Rect]) -> bool {
         self.bounds.len() == displays.len() && displays.iter().all(|r| self.bounds.contains(r))
     }
 
-    /// Checks every read startup copy against the GDI original, tile by tile with the
-    /// rebuild's tolerance (`compare_tiles`). The copy rests on "nothing presented since the
-    /// standby start", which DXGI does not prove for every case (a display waking at the key,
-    /// long gaps, flip-model games, overlay-plane video), so any difference sends the shot to
-    /// the fallback. Frames acquired at the key are not checked here.
-    fn check_copies(&self, frames: &[LiveFrame]) -> Result<(), HeldMiss> {
-        for frame in frames.iter().filter(|frame| frame.hdr) {
-            let Some((_, name)) = self.copies.iter().find(|(rect, _)| *rect == frame.bounds) else {
-                continue;
-            };
-            let Some((pixels, bounds)) = &self.original else {
-                return Err(HeldMiss::new(
-                    "copy-mismatch",
-                    format!("no GDI original to check the startup copy of {name} against"),
-                ));
-            };
-            match mdcap_capture::compare_tiles(
-                frame.bounds,
-                &frame.bgra,
-                *bounds,
-                (**pixels).as_ref(),
-            ) {
-                Some(check) if check.matches() => {}
-                Some(check) => {
-                    return Err(HeldMiss::new(
-                        "copy-mismatch",
-                        format!(
-                            "startup copy of {name} differs from the GDI original in {} of {} tiles (up to {} levels)",
-                            check.differing, check.tiles, check.worst
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(HeldMiss::new(
-                        "copy-mismatch",
-                        format!("the GDI original does not cover {name}"),
-                    ));
-                }
-            }
+    /// Decides every startup copy from the GDI original, before any GPU read: the copy stands
+    /// for the key only if the original's tiles hash exactly like the GDI copies taken around
+    /// it at standby start. Both are GDI, so tonal differences between HDR and GDI composition
+    /// do not matter, and a mismatch starts the rebuild at once, as `no-frame` did before the
+    /// copy. The selection is not known yet, so the whole output is compared.
+    fn verify_copies(&mut self, gdi: &[u32], bounds: Rect) {
+        for check in &mut self.copies {
+            let copy = &check.copy;
+            let name = &copy.name;
+            let now = mdcap_capture::tile_hashes(copy.display, bounds, gdi);
+            check.verdict = Some(match (&copy.tiles, now) {
+                (None, _) => Err(format!("no tile record for the startup copy of {name}")),
+                (_, None) => Err(format!("the GDI original does not cover {name}")),
+                (Some(then), Some(now)) => match then.differing(&now) {
+                    Some((0, _)) => Ok(()),
+                    Some((changed, tiles)) => Err(format!(
+                        "{name} changed since the standby start in {changed} of {tiles} tiles"
+                    )),
+                    None => Err(format!("{name} changed shape since the standby start")),
+                },
+            });
         }
-        Ok(())
+    }
+
+    /// Why a read of `displays` may not use the held frame: a selected startup copy that did
+    /// not match, or that was never checked (fail closed).
+    fn copy_miss(&self, displays: &[Rect]) -> Option<HeldMiss> {
+        self.copies
+            .iter()
+            .filter(|check| displays.contains(&check.copy.display))
+            .find_map(|check| match &check.verdict {
+                Some(Ok(())) => None,
+                Some(Err(reason)) => Some(HeldMiss::new("copy-mismatch", reason.clone())),
+                None => Some(HeldMiss::new(
+                    "copy-mismatch",
+                    format!(
+                        "the startup copy of {} was not checked against the GDI original",
+                        check.copy.name
+                    ),
+                )),
+            })
     }
 }
 
@@ -540,8 +542,14 @@ impl HeldStart {
                                     read,
                                     failures: frame.failures(),
                                     source: frame.describe(),
-                                    copies: frame.copies(),
-                                    original: None,
+                                    copies: frame
+                                        .unproven()
+                                        .into_iter()
+                                        .map(|copy| CopyCheck {
+                                            copy,
+                                            verdict: None,
+                                        })
+                                        .collect(),
                                 };
                                 let sent = send.send(Ok(lease)).is_ok();
                                 if let Some(marker) = &mut marker {
@@ -2352,6 +2360,10 @@ impl HeldJob {
             *self = Self::Done(Err(miss), None, Some((lease, acquired_us)), displays);
             return;
         }
+        if let Some(miss) = lease.copy_miss(&displays) {
+            *self = Self::Done(Err(miss), None, Some((lease, acquired_us)), displays);
+            return;
+        }
         if displays.is_empty() {
             *self = Self::Idle(lease, acquired_us);
             return;
@@ -2471,9 +2483,7 @@ impl HeldJob {
             Err(error) => (None, Err(error)),
         };
         let picture = match received {
-            Ok(Ok(frames)) => lease
-                .check_copies(&frames)
-                .map(|()| Some((frames, *acquired_us))),
+            Ok(Ok(frames)) => Ok(Some((frames, *acquired_us))),
             Ok(Err(detail)) => Err(HeldMiss::new("read", detail)),
             Err(detail) => Err(HeldMiss::new("read", detail)),
         };
@@ -2629,12 +2639,11 @@ fn write_shot(
         Some(frame) if !frame.matches(coverage) => Err(HeldMiss::key_frame(
             &KeyFrameError::LostDetail("held output coverage differs from captured displays"),
         )),
-        // The original is durable and the overlay is up: startup copies are checked against
-        // the GDI original as they are read (`HeldLease::check_copies`).
-        Some(lease) => Ok(Some(HeldLease {
-            original: Some((Arc::new(pixels.clone()), bounds)),
-            ..lease
-        })),
+        // On the library worker, after the original is durable and before any GPU read.
+        Some(mut lease) => {
+            lease.verify_copies(pixels.as_ref(), bounds);
+            Ok(Some(lease))
+        }
         None => Ok(None),
     });
     if let Err(miss) = &held {
@@ -3131,7 +3140,6 @@ mod tests {
             failures: Vec::new(),
             source: String::new(),
             copies: Vec::new(),
-            original: None,
         }
     }
 
@@ -3147,7 +3155,6 @@ mod tests {
             failures: Vec::new(),
             source: String::new(),
             copies: Vec::new(),
-            original: None,
         };
         let mut job = HeldJob::Idle(lease, 4);
         job.select(vec![left]);
@@ -3178,7 +3185,6 @@ mod tests {
             failures: vec![(right, true, KeyFrameError::NoFrame)],
             source: String::new(),
             copies: Vec::new(),
-            original: None,
         };
         let mut job = HeldJob::Idle(lease, 4);
         job.select(vec![left]);
@@ -3196,25 +3202,36 @@ mod tests {
         ));
     }
 
+    /// A startup copy of `display` whose standby-start GDI picture was `gdi` over `bounds`.
+    fn copy_of(display: Rect, name: &str, bounds: Rect, gdi: &[u32]) -> CopyCheck {
+        CopyCheck {
+            copy: mdcap_capture::Unproven {
+                display,
+                name: name.into(),
+                tiles: mdcap_capture::tile_hashes(display, bounds, gdi),
+            },
+            verdict: None,
+        }
+    }
+
     #[test]
     fn a_late_present_on_an_unselected_hdr_output_does_not_discard_the_selected_copy() {
         // warm.rs: the selected output had nothing new since its startup copy; the other HDR
         // output presented after the key, so it alone has no key-time image.
         let selected = Rect::new(0, 0, 2, 1);
         let other = Rect::new(2, 0, 2, 1);
+        let desktop = Rect::new(0, 0, 4, 1);
+        let gdi = [1, 2, 3, 4];
         let (read, requests) = mpsc::channel();
-        let lease = HeldLease {
+        let mut lease = HeldLease {
             bounds: vec![selected, other],
             acquired: 10,
             read,
             failures: vec![(other, true, KeyFrameError::NoFrame)],
             source: "held_source=DISPLAY1:copy;DISPLAY2:after-key".into(),
-            copies: vec![(selected, "DISPLAY1".into())],
-            original: Some((
-                Arc::new(gdi_like(&frame(selected, true), 4)),
-                Rect::new(0, 0, 4, 1),
-            )),
+            copies: vec![copy_of(selected, "DISPLAY1", desktop, &gdi)],
         };
+        lease.verify_copies(&gdi, desktop);
         let mut job = HeldJob::Idle(lease, 4);
         job.select(vec![selected]);
         let (displays, _, reply) = requests.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -3233,42 +3250,37 @@ mod tests {
         assert!(matches!(job.picture(), Some(Err(miss)) if miss.kind == "no-frame"));
     }
 
-    /// GDI words (XRGB) holding the frame's pixels, padded with black to `width` pixels.
-    fn gdi_like(frame: &LiveFrame, width: usize) -> Vec<u32> {
-        let mut words: Vec<u32> = frame
-            .bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&[b, g, r, _]| u32::from_le_bytes([b, g, r, 0]))
-            .collect();
-        words.resize(width, 0);
-        words
-    }
-
-    /// Reads one held HDR output and decides the key picture, reporting whether the rebuild ran.
+    /// Decides one held HDR output's key picture. Returns the held kind, the description,
+    /// whether the rebuild ran and whether the held frame was read at all.
     fn decide_copy(
-        copies: Vec<(Rect, String)>,
-        original: Option<(GdiOriginal, Rect)>,
-    ) -> (&'static str, String, bool) {
+        copies: Vec<CopyCheck>,
+        key_gdi: Option<&[u32]>,
+    ) -> (&'static str, String, bool, bool) {
         let display = Rect::new(0, 0, 2, 1);
         let (read, requests) = mpsc::channel();
-        let lease = HeldLease {
+        let mut lease = HeldLease {
             bounds: vec![display],
             acquired: 10,
             read,
             failures: Vec::new(),
             source: "held_source=DISPLAY1:copy".into(),
             copies,
-            original,
         };
+        if let Some(gdi) = key_gdi {
+            lease.verify_copies(gdi, display);
+        }
         let mut job = HeldJob::Idle(lease, 4);
         job.select(vec![display]);
-        let (_, _, reply) = requests.recv_timeout(Duration::from_secs(1)).unwrap();
-        reply
-            .send((Instant::now(), Ok(vec![frame(display, true)])))
-            .unwrap();
-        assert!(job.poll());
+        let read = match requests.try_recv() {
+            Ok((_, _, reply)) => {
+                reply
+                    .send((Instant::now(), Ok(vec![frame(display, true)])))
+                    .unwrap();
+                assert!(job.poll());
+                true
+            }
+            Err(_) => false,
+        };
         let mut rebuilt = false;
         let (_, info, _, kind) = choose_key_picture(
             job.picture().unwrap(),
@@ -3280,40 +3292,42 @@ mod tests {
                 (None, "rebuild result".into(), None)
             },
         );
-        (kind, info, rebuilt)
+        (kind, info, rebuilt, read)
     }
 
     #[test]
-    fn a_startup_copy_is_used_only_when_every_tile_matches_the_gdi_original() {
+    fn a_startup_copy_is_used_only_when_the_gdi_original_matches_it_exactly() {
         let display = Rect::new(0, 0, 2, 1);
-        let copy = || vec![(display, "DISPLAY1".to_owned())];
-        // The test frame's pixels are B,G,R = 1,2,3 and 4,5,6.
-        let gdi = |last: [u8; 3]| -> GdiOriginal {
-            let [b, g, r] = last;
-            Arc::new(vec![
-                u32::from_le_bytes([1, 2, 3, 0]),
-                u32::from_le_bytes([b, g, r, 0]),
-            ])
-        };
-        // The same picture, and one within the rebuild's two-level tolerance: used.
-        for same in [[4, 5, 6], [4, 5, 8]] {
-            let (kind, _, rebuilt) = decide_copy(copy(), Some((gdi(same), display)));
-            assert_eq!((kind, rebuilt), ("used", false), "{same:?}");
+        let standby = [10, 20];
+        let copy = || vec![copy_of(display, "DISPLAY1", display, &standby)];
+        // The same GDI picture at the key (the unused top byte may differ): used, no rebuild.
+        for key in [[10, 20], [0xff00_000a, 20]] {
+            let result = decide_copy(copy(), Some(&key));
+            assert_eq!(
+                (result.0, result.2, result.3),
+                ("used", false, true),
+                "{key:x?}"
+            );
         }
-        // One channel three levels off: the copy is not the key's screen; the rebuild runs.
-        let (kind, info, rebuilt) = decide_copy(copy(), Some((gdi([4, 5, 9]), display)));
-        assert_eq!((kind, rebuilt), ("copy-mismatch", true));
+        // One level changed: the copy is not the key's screen. It is decided before any GPU
+        // read, so the rebuild starts at once.
+        let (kind, info, rebuilt, read) = decide_copy(copy(), Some(&[10, 21]));
+        assert_eq!((kind, rebuilt, read), ("copy-mismatch", true, false));
         assert!(
-            info.contains("startup copy of DISPLAY1 differs from the GDI original in 1 of 1 tiles (up to 3 levels)"),
+            info.contains("DISPLAY1 changed since the standby start in 1 of 1 tiles"),
             "{info}"
         );
-        // Without the original to compare with, a copy is never used.
-        let (kind, info, rebuilt) = decide_copy(copy(), None);
-        assert_eq!((kind, rebuilt), ("copy-mismatch", true));
-        assert!(info.contains("no GDI original"), "{info}");
+        // Fail closed: a copy never checked, or without a tile record, is not used.
+        let (kind, info, rebuilt, read) = decide_copy(copy(), None);
+        assert_eq!((kind, rebuilt, read), ("copy-mismatch", true, false));
+        assert!(info.contains("was not checked"), "{info}");
+        let mut unrecorded = copy();
+        unrecorded[0].copy.tiles = None;
+        let (kind, _, rebuilt, read) = decide_copy(unrecorded, Some(&standby));
+        assert_eq!((kind, rebuilt, read), ("copy-mismatch", true, false));
         // A frame acquired at the key is not a copy and is not held to the GDI picture.
-        let (kind, _, rebuilt) = decide_copy(Vec::new(), Some((gdi([90, 90, 90]), display)));
-        assert_eq!((kind, rebuilt), ("used", false));
+        let result = decide_copy(Vec::new(), Some(&[90, 90]));
+        assert_eq!((result.0, result.2), ("used", false));
     }
 
     #[test]

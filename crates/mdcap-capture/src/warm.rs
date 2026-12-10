@@ -8,6 +8,7 @@ use crate::{
         matches_display, readback, stage, white_levels,
     },
     hdr, rebuild,
+    rebuild::{TileHashes, tile_hashes},
 };
 use mdcap_model::geom::Rect;
 use std::{
@@ -32,7 +33,9 @@ struct Output {
     float: bool,
     rotation: DXGI_MODE_ROTATION,
     duplication: Option<IDXGIOutputDuplication>,
-    primed: Option<(ID3D11Texture2D, u64)>,
+    /// The standby start's copy and the GDI tile hashes it was taken between, with its
+    /// present time.
+    primed: Option<((ID3D11Texture2D, TileHashes), u64)>,
     name: [u16; 32],
 }
 
@@ -97,6 +100,50 @@ fn prime<F, C>(
                 return copy.filter(|_| released).map(|copy| (copy, presented));
             }
         }
+    }
+}
+
+/// Hashes the tiles of `rect` in a GDI copy of the screen taken now.
+fn screen_tiles(clock: Clock, rect: Rect) -> Option<TileHashes> {
+    let copy = Capture::take_rect(clock, rect).ok()?;
+    copy.flush(clock).ok()?;
+    tile_hashes(rect, rect, copy.pixels())
+}
+
+/// Keeps a startup copy only when the GDI picture was the same in every tile just before the
+/// acquisition and just after the copy: then the copy shows that picture, and the key's GDI
+/// original must match these hashes for the copy to stand for the key. Both are GDI, so the
+/// comparison is exact and independent of how HDR composition differs from GDI composition.
+fn settle<T>(
+    before: Option<TileHashes>,
+    copy: Option<(T, u64)>,
+    after: Option<TileHashes>,
+) -> Option<((T, TileHashes), u64)> {
+    let (copy, presented) = copy?;
+    let (before, after) = (before?, after?);
+    (before.differing(&after)?.0 == 0).then_some(((copy, before), presented))
+}
+
+/// What vouches for a staged key image: a frame acquired at the key, or the startup copy's
+/// tile hashes, which the GDI original at the key must match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Proof<T> {
+    Fresh,
+    Tiles(T),
+}
+
+/// Stages the picked image. Only a frame presented by the key is [`Proof::Fresh`]; a staged
+/// copy carries its tile hashes, so the caller checks every image not taken at the key.
+fn stage_pick<F, C, T, S, E>(
+    pick: KeyPick<F, (C, T)>,
+    fresh: impl FnOnce(F) -> Result<S, E>,
+    copy: impl FnOnce(C) -> Result<S, E>,
+    none: E,
+) -> Result<(S, Proof<T>), E> {
+    match pick {
+        KeyPick::Fresh(frame) => Ok((fresh(frame)?, Proof::Fresh)),
+        KeyPick::Copy((image, tiles)) => Ok((copy(image)?, Proof::Tiles(tiles))),
+        KeyPick::AfterKey | KeyPick::Unclear | KeyPick::CopyAfterKey | KeyPick::NoCopy => Err(none),
     }
 }
 
@@ -182,12 +229,16 @@ fn add(total: Option<[i64; 3]>, change: Memory) -> Option<[i64; 3]> {
 /// What the standby start's image copy cost, reported with the key-time decision.
 #[derive(Clone, Copy, Debug, Default)]
 struct PrimeCost {
-    /// Wall time of every prime, waits included, and of the copies alone.
+    /// Wall time of every prime, waits and GDI copies included, of the copies alone and of
+    /// the GDI copies around them.
     us: u64,
     copy_us: u64,
-    /// HDR outputs with a startup copy, and HDR outputs tried.
+    gdi_us: u64,
+    /// HDR outputs with a startup copy kept, and HDR outputs tried.
     copied: u32,
     tried: u32,
+    /// Copies dropped because the GDI picture changed around them (or could not be taken).
+    unsettled: u32,
     /// Process private bytes, local and non-local GPU bytes added over the whole prime and by
     /// the copies alone (MDCAP_PROFILE only).
     memory: Option<[i64; 3]>,
@@ -323,7 +374,9 @@ impl Warm {
             }
             let profile = std::env::var_os("MDCAP_PROFILE").is_some();
             let mut cost = PrimeCost::default();
-            let mut prime_started = None;
+            let clock = Clock::new().map_err(|e| e.to_string())?;
+            // The bound covers the time spent waiting in `prime`, not the GDI copies around it.
+            let mut spent = Duration::ZERO;
             let built = build_then_prime(
                 topology,
                 phase,
@@ -364,15 +417,22 @@ impl Warm {
                         let Some(duplication) = output.duplication.clone() else {
                             continue;
                         };
-                        let started = *prime_started.get_or_insert_with(Instant::now);
+                        if abandoned.load(Ordering::Acquire) {
+                            return;
+                        }
                         let begun = Instant::now();
                         let measure = || profile.then(|| memory_use(adapter)).flatten();
                         let (rect, rotation) = (output.rect, output.rotation);
                         let before = measure();
+                        // The screen the copy must show: GDI just before the acquisition.
+                        let gdi = Instant::now();
+                        let screen = screen_tiles(clock, rect);
+                        let mut gdi_time = gdi.elapsed();
+                        let (waited, waiting) = (spent, Instant::now());
                         let mut copy_cost = None;
-                        output.primed = prime(
+                        let copy = prime(
                             PRIME_LIMIT,
-                            || started.elapsed(),
+                            || waited + waiting.elapsed(),
                             abandoned,
                             phase,
                             |wait, phase| image_once_phased(&duplication, wait, phase).ok(),
@@ -386,10 +446,22 @@ impl Warm {
                             },
                             |frame| frame.release().is_ok(),
                         );
+                        spent += waiting.elapsed();
                         phase("build");
+                        // ...and again just after the copy.
+                        let after = (copy.is_some() && screen.is_some()).then(|| {
+                            let gdi = Instant::now();
+                            let after = screen_tiles(clock, rect);
+                            gdi_time += gdi.elapsed();
+                            after
+                        });
+                        let copied = copy.is_some();
+                        output.primed = settle(screen, copy, after.flatten());
                         cost.us += begun.elapsed().as_micros() as u64;
+                        cost.gdi_us += gdi_time.as_micros() as u64;
                         cost.tried += 1;
                         cost.copied += u32::from(output.primed.is_some());
+                        cost.unsettled += u32::from(copied && output.primed.is_none());
                         if let Some((time, memory)) = copy_cost {
                             cost.copy_us += time.as_micros() as u64;
                             cost.copy_memory = add(cost.copy_memory, memory);
@@ -456,7 +528,6 @@ impl Warm {
                 let rotation = output.rotation;
                 let hdr_name = output.float.then_some(output.name);
                 let mut source = "none";
-                let mut copy = false;
                 let staged = (|| {
                     let duplication = output
                         .duplication
@@ -475,34 +546,31 @@ impl Warm {
                     let status = image_once(&duplication, 0).map_err(KeyFrameError::from_native)?;
                     let pick = at_key(status, output.primed, key);
                     source = pick.label();
-                    copy = matches!(pick, KeyPick::Copy(_));
                     let format = if output.float {
                         DXGI_FORMAT_R16G16B16A16_FLOAT
                     } else {
                         DXGI_FORMAT_B8G8R8A8_UNORM
                     };
-                    let staging = match pick {
-                        KeyPick::Fresh(frame) => {
+                    let staged = stage_pick(
+                        pick,
+                        |frame| {
                             matches_display(&frame.texture, rect, rotation, format)
                                 .map_err(KeyFrameError::Failed)?;
                             let staging = stage(&adapter.device, &adapter.context, &frame.texture)
                                 .map_err(KeyFrameError::from_native)?;
                             frame.release().map_err(KeyFrameError::from_native)?;
-                            staging
-                        }
-                        KeyPick::Copy(copy) => {
+                            Ok(staging)
+                        },
+                        |copy| {
                             matches_display(&copy, rect, rotation, format)
                                 .map_err(KeyFrameError::Failed)?;
                             stage(&adapter.device, &adapter.context, &copy)
-                                .map_err(KeyFrameError::from_native)?
-                        }
-                        KeyPick::AfterKey
-                        | KeyPick::Unclear
-                        | KeyPick::CopyAfterKey
-                        | KeyPick::NoCopy => return Err(KeyFrameError::NoFrame),
-                    };
+                                .map_err(KeyFrameError::from_native)
+                        },
+                        KeyFrameError::NoFrame,
+                    )?;
                     drop(duplication);
-                    Ok(staging)
+                    Ok(staged)
                 })();
                 if output.float {
                     sources.push(format!(
@@ -511,12 +579,12 @@ impl Warm {
                         source_label(&staged, source)
                     ));
                 }
-                let (staging, error) = match staged {
-                    Ok(staging) => (Some(staging), None),
-                    Err(error) => (None, Some(error)),
+                let (staging, proof, error) = match staged {
+                    Ok((staging, proof)) => (Some(staging), Some(proof), None),
+                    Err(error) => (None, None, Some(error)),
                 };
                 outputs.push(KeyOutput {
-                    copy: copy && staging.is_some(),
+                    proof,
                     staging,
                     error,
                     context: adapter.context.clone(),
@@ -551,8 +619,8 @@ impl Warm {
                     Some(held) => held.clone(),
                     None => output.open(&adapter.device).map_err(|e| e.to_string())?,
                 };
-                let mut pointer_frames = 0;
-                let frame = match image(&duplication, &time, &mut pointer_frames) {
+                let mut skipped = Default::default();
+                let frame = match image(&duplication, &time, &mut skipped) {
                     Ok(frame) => frame,
                     Err(error) => {
                         output.duplication = None;
@@ -606,13 +674,24 @@ pub struct KeyFrame {
 
 struct KeyOutput {
     staging: Option<ID3D11Texture2D>,
-    /// The staged image is the standby start's copy, not a frame acquired at the key.
-    copy: bool,
+    /// What vouches for the staged image; `None` when nothing was staged.
+    proof: Option<Proof<TileHashes>>,
     error: Option<KeyFrameError>,
     context: ID3D11DeviceContext,
     rect: Rect,
     rotation: DXGI_MODE_ROTATION,
     hdr_name: Option<[u16; 32]>,
+}
+
+/// An HDR output whose key image is the standby start's copy rather than a frame acquired at
+/// the key (see [`KeyFrame::unproven`]).
+#[derive(Clone, Debug)]
+pub struct Unproven {
+    pub display: Rect,
+    /// The display's device name without the `\\.\` prefix.
+    pub name: String,
+    /// The GDI tile hashes the copy was taken between.
+    pub tiles: Option<TileHashes>,
 }
 
 /// A held duplication could not supply the key image.
@@ -729,7 +808,7 @@ impl KeyFrame {
     pub fn describe(&self) -> String {
         let cost = &self.prime;
         let mut words = format!(
-            "held_source={} prime_us={} prime_copy_us={} primed={}/{}",
+            "held_source={} prime_us={} prime_copy_us={} prime_gdi_us={} primed={}/{} prime_unsettled={}",
             if self.sources.is_empty() {
                 "-".to_owned()
             } else {
@@ -738,8 +817,10 @@ impl KeyFrame {
             },
             cost.us,
             cost.copy_us,
+            cost.gdi_us,
             cost.copied,
-            cost.tried
+            cost.tried,
+            cost.unsettled
         );
         for (name, memory) in [("prime", cost.memory), ("prime_copy", cost.copy_memory)] {
             if let Some([private, local, shared]) = memory {
@@ -751,19 +832,22 @@ impl KeyFrame {
         words
     }
 
-    /// The outputs whose key image is the standby start's copy, with their display names. The
-    /// caller compares each with the key-time GDI copy before using it.
-    pub fn copies(&self) -> Vec<(Rect, String)> {
+    /// Every staged HDR output whose image is not a frame acquired at the key, with the tile
+    /// hashes its startup copy was taken between (`None` if there are none: never usable). The
+    /// caller may use such an output only if the key's GDI original matches every tile.
+    pub fn unproven(&self) -> Vec<Unproven> {
         self.outputs
             .iter()
-            .filter(|output| output.copy)
-            .map(|output| {
-                (
-                    output.rect,
-                    output
-                        .hdr_name
-                        .map_or_else(String::new, |name| display_name(&name)),
-                )
+            .filter(|output| output.staging.is_some() && output.proof != Some(Proof::Fresh))
+            .filter_map(|output| {
+                Some(Unproven {
+                    display: output.rect,
+                    name: display_name(&output.hdr_name?),
+                    tiles: match &output.proof {
+                        Some(Proof::Tiles(tiles)) => Some(tiles.clone()),
+                        _ => None,
+                    },
+                })
             })
             .collect()
     }
@@ -835,7 +919,7 @@ impl KeyFrame {
                 rotation,
                 hdr_name,
                 error: _,
-                copy: _,
+                proof: _,
             } = output;
             if hdr_name.is_none() {
                 frames.push(LiveFrame {
@@ -962,7 +1046,7 @@ pub fn fp16_fixture() -> Result<String, String> {
         start: Instant::now(),
         cancel: &cancel,
     };
-    let mut pointers = 0;
+    let mut pointers = Default::default();
     flip.pixels(&adapter.context, rect.w as u32, &frame(true))
         .map_err(|e| e.to_string())?;
     flip.show().map_err(|e| e.to_string())?;
@@ -1199,7 +1283,7 @@ mod tests {
         for adapter in &warm.adapters {
             for output in adapter.outputs.iter().filter(|output| output.float) {
                 // S2: a composing desktop gives its first image 1.2 to 21 ms after the open.
-                let (copy, presented) = output.primed.as_ref().expect("startup copy");
+                let ((copy, _), presented) = output.primed.as_ref().expect("startup copy");
                 assert!(*presented != 0 && *presented <= Clock::new().unwrap().now());
                 let staging = stage(&adapter.device, &adapter.context, copy).unwrap();
                 let pixels: Vec<u16> =
@@ -1564,6 +1648,100 @@ mod tests {
             |primed, _| *primed += 1,
         );
         assert_eq!((failed, primed), (Err("no device".into()), 0));
+    }
+
+    /// Tile hashes of a 2 x 1 GDI picture.
+    fn tiles(pixels: [u32; 2]) -> TileHashes {
+        let rect = Rect::new(0, 0, 2, 1);
+        tile_hashes(rect, rect, &pixels).unwrap()
+    }
+
+    #[test]
+    fn a_startup_copy_is_kept_only_when_gdi_is_unchanged_around_it() {
+        let screen = tiles([1, 2]);
+        assert_eq!(
+            settle(
+                Some(screen.clone()),
+                Some(("copy", 7)),
+                Some(screen.clone())
+            ),
+            Some((("copy", screen.clone()), 7))
+        );
+        // The screen changed between the two GDI copies: the copy may show either picture.
+        assert_eq!(
+            settle(Some(screen.clone()), Some(("copy", 7)), Some(tiles([1, 3]))),
+            None
+        );
+        // Without either GDI copy, or without a copy, nothing is kept.
+        assert_eq!(settle(None, Some(("copy", 7)), Some(screen.clone())), None);
+        assert_eq!(settle(Some(screen.clone()), Some(("copy", 7)), None), None);
+        assert_eq!(
+            settle::<&str>(Some(screen.clone()), None, Some(screen)),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_frame_acquired_at_the_key_is_staged_without_a_tile_check() {
+        let fresh = |f: &str| Ok::<_, &str>(format!("staged {f}"));
+        let copy = |c: &str| Ok::<_, &str>(format!("staged {c}"));
+        assert_eq!(
+            stage_pick::<_, _, u8, _, _>(KeyPick::Fresh("frame"), fresh, copy, "none"),
+            Ok(("staged frame".into(), Proof::Fresh))
+        );
+        assert_eq!(
+            stage_pick(KeyPick::Copy(("copy", 9)), fresh, copy, "none"),
+            Ok(("staged copy".into(), Proof::Tiles(9)))
+        );
+        for pick in [
+            KeyPick::AfterKey,
+            KeyPick::Unclear,
+            KeyPick::CopyAfterKey,
+            KeyPick::NoCopy,
+        ] {
+            assert_eq!(
+                stage_pick::<&str, &str, u8, String, &str>(pick, fresh, copy, "none"),
+                Err("none")
+            );
+        }
+        // A copy that fails to stage is an error, not a fresh frame.
+        assert_eq!(
+            stage_pick(
+                KeyPick::Copy(("copy", 9)),
+                fresh,
+                |_| Err("stage failed"),
+                "none"
+            ),
+            Err("stage failed")
+        );
+    }
+
+    #[test]
+    fn a_present_after_the_standby_start_never_yields_the_copy() {
+        // The prime takes the image presented at 77; at the key, any acquisition that is not a
+        // timeout or a true pointer-only frame reports a later present (or cannot rule one
+        // out), and none of them may give back the copy.
+        let fake = Fake::new();
+        let (primed, _) = fake.run(&AtomicBool::new(false), |call, _| match call {
+            0 => ImageStatus::PointerOnly,
+            _ => ImageStatus::Image("desktop", 77),
+        });
+        let primed = primed.map(|(copy, presented)| ((copy, tiles([1, 2])), presented));
+        assert!(primed.is_some());
+        for (later, expected) in [
+            (ImageStatus::Image("new", 78), "fresh"),
+            (ImageStatus::Image("new", KEY), "fresh"),
+            (ImageStatus::Image("new", KEY + 1), "after-key"),
+            (ImageStatus::Unclear, "unclear"),
+        ] {
+            let pick = at_key(later, primed.clone(), KEY);
+            assert_eq!(pick.label(), expected);
+            assert!(!matches!(pick, KeyPick::Copy(_)));
+        }
+        assert!(matches!(
+            at_key::<&str, _>(ImageStatus::Empty, primed, KEY),
+            KeyPick::Copy(_)
+        ));
     }
 
     #[test]

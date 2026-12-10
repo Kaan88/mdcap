@@ -188,7 +188,7 @@ fn acquire_desktop(
     desktop::check_input_desktop().map_err(context("GPU input desktop"))?;
     let clock = Clock::new().map_err(context("QPC"))?;
     let whites = white_levels();
-    let mut pointer_frames = 0;
+    let mut skipped = Skipped::default();
     // SAFETY: COM interfaces are owned and used only on this worker. All out pointers are local.
     unsafe {
         time.remaining()?;
@@ -215,7 +215,8 @@ fn acquire_desktop(
                             float: None,
                         }],
                         elapsed_ms: time.start.elapsed().as_millis(),
-                        pointer_frames,
+                        pointer_frames: skipped.pointer,
+                        unclear_frames: skipped.unclear,
                         sampled_at: Instant::now(),
                     });
                 }
@@ -238,8 +239,11 @@ fn acquire_desktop(
                     )
                     .map_err(context("DuplicateOutput1 refused"))?;
                 let opened = time.start.elapsed().as_millis();
-                let acquired = image(&dup, &time, &mut pointer_frames).map_err(|e| {
-                    format!("{e} acquiring desktop image (opened at {opened} ms, {pointer_frames} pointer-only)")
+                let acquired = image(&dup, &time, &mut skipped).map_err(|e| {
+                    format!(
+                        "{e} acquiring desktop image (opened at {opened} ms, {} pointer-only, {} unclear)",
+                        skipped.pointer, skipped.unclear
+                    )
                 })?;
                 let acquired_qpc = Some(clock.now());
                 time.remaining()?;
@@ -262,7 +266,8 @@ fn acquire_desktop(
                         float: Some(Float { rgba, white }),
                     }],
                     elapsed_ms: time.start.elapsed().as_millis(),
-                    pointer_frames,
+                    pointer_frames: skipped.pointer,
+                    unclear_frames: skipped.unclear,
                     sampled_at,
                 });
             }
@@ -405,10 +410,29 @@ pub(crate) fn image_once_phased(
     }
 }
 
+/// Frames without an image that an acquisition loop skipped, counted by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Skipped {
+    /// True pointer-only frames.
+    pub pointer: u32,
+    /// Frames with mixed metadata ([`ImageStatus::Unclear`]).
+    pub unclear: u32,
+}
+
+impl Skipped {
+    fn note<F>(&mut self, status: &ImageStatus<F>) {
+        match status {
+            ImageStatus::PointerOnly => self.pointer += 1,
+            ImageStatus::Unclear => self.unclear += 1,
+            ImageStatus::Empty | ImageStatus::Image(..) => {}
+        }
+    }
+}
+
 pub(crate) fn image(
     dup: &IDXGIOutputDuplication,
     deadline: &Deadline<'_>,
-    pointers: &mut u32,
+    skipped: &mut Skipped,
 ) -> Result<Acquired, String> {
     let mut first = true;
     loop {
@@ -419,9 +443,10 @@ pub(crate) fn image(
             remaining.as_millis().min(20) as u32
         };
         first = false;
-        match image_once(dup, timeout).map_err(context("AcquireNextFrame"))? {
-            ImageStatus::Empty => {}
-            ImageStatus::PointerOnly | ImageStatus::Unclear => *pointers += 1,
+        let status = image_once(dup, timeout).map_err(context("AcquireNextFrame"))?;
+        skipped.note(&status);
+        match status {
+            ImageStatus::Empty | ImageStatus::PointerOnly | ImageStatus::Unclear => {}
             ImageStatus::Image(frame, _) => {
                 deadline.remaining()?;
                 return Ok(frame);
@@ -821,6 +846,28 @@ mod tests {
         assert_eq!(
             display.sample_paths(&[path], &[mode(0, 0, 1920, 1080)], lookup, white),
             GeometryChanged,
+        );
+    }
+
+    #[test]
+    fn skipped_frames_count_pointer_only_and_unclear_apart() {
+        let mut skipped = Skipped::default();
+        for status in [
+            ImageStatus::PointerOnly,
+            without_image(0, 0),
+            without_image(42, 0),
+            without_image(0, 1),
+            ImageStatus::Empty,
+            ImageStatus::Image((), 5),
+        ] {
+            skipped.note(&status);
+        }
+        assert_eq!(
+            skipped,
+            Skipped {
+                pointer: 2,
+                unclear: 2
+            }
         );
     }
 
