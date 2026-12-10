@@ -14,6 +14,7 @@ pub(super) fn target(request: Target) -> PreparedTarget {
     PreparedTarget {
         request,
         source: PreparedSource::Display {
+            id: 1,
             display,
             capture: mdcap_media::Target::Display(display),
         },
@@ -31,6 +32,8 @@ pub(super) struct Fixture {
     queue_at_stop: bool,
     stop_before_drain: bool,
     close_before_start: bool,
+    slow_pause_seal: bool,
+    seal_at: Option<Instant>,
 }
 
 impl Fixture {
@@ -62,6 +65,8 @@ impl Fixture {
             queue_at_stop: hooks.queue_at_stop(),
             stop_before_drain: hooks.stop_before_drain(),
             close_before_start: hooks.close_before_start(),
+            slow_pause_seal: hooks.has_fault(fail::InjectedFault::SlowPauseSeal),
+            seal_at: None,
         })
     }
 
@@ -73,7 +78,17 @@ impl Fixture {
             key_requested: true,
         };
         self.frames += 1;
-        self.output.push(&frame)
+        self.output.push(&frame, frame.key_requested)
+    }
+
+    fn seal(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        let end = self.frames * SAMPLE_100NS;
+        self.output.checkpoint(end)?;
+        notify(WorkerEvent::Progress {
+            elapsed_100ns: end as u64,
+            dropped_frames: 0,
+        });
+        Ok(())
     }
 }
 
@@ -91,6 +106,10 @@ impl CapturePipeline for Fixture {
 
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
         if !self.admitting() {
+            if self.seal_at.is_some_and(|at| Instant::now() >= at) {
+                self.seal_at = None;
+                self.seal(notify)?;
+            }
             if !self.started && self.close_before_start {
                 notify(WorkerEvent::TargetClosed);
                 return Ok(false);
@@ -113,13 +132,11 @@ impl CapturePipeline for Fixture {
 
     fn pause(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
         self.paused = true;
-        let end = self.frames * SAMPLE_100NS;
-        self.output.checkpoint(end)?;
-        notify(WorkerEvent::Progress {
-            elapsed_100ns: end as u64,
-            dropped_frames: 0,
-        });
-        Ok(())
+        if self.slow_pause_seal {
+            self.seal_at = Some(Instant::now() + Duration::from_secs(5));
+            return Ok(());
+        }
+        self.seal(notify)
     }
 
     fn resume(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {

@@ -61,7 +61,7 @@ impl Click {
         let requested = clock.hundred_ns(0, clock.now()) as i64;
         window.flash(true);
         let shown = probe.white();
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(350));
         window.flash(false);
         let fitted = self.render.join().unwrap().expect("render clock fit");
         Reference {
@@ -337,7 +337,7 @@ fn fit_position(positions: &[(f64, f64)], at: f64) -> Option<f64> {
 }
 
 fn accept_sound(recorder: &mut Recorder, selection: Selection, sound: Sound) {
-    accept_at_rate(recorder, selection, sound, FrameRate::Fps60);
+    accept_at_rate(recorder, selection, sound, FrameRate::Display);
 }
 
 fn accept_at_rate(
@@ -437,6 +437,50 @@ fn frame_luma(path: &Path, x: i32, y: i32) -> Vec<(u64, f64)> {
     frames
 }
 
+/// Locate the rendered 2 kHz burst before applying the onset threshold. An unrelated
+/// transient in system loopback can cross the threshold before our test signal.
+fn click_onset(pcm: &[i16]) -> Option<usize> {
+    const PERIOD: usize = 24;
+    const WINDOW: usize = 5 * PERIOD;
+    let weights: [(f64, f64); WINDOW] = std::array::from_fn(|index| {
+        (std::f64::consts::TAU * index as f64 / PERIOD as f64).sin_cos()
+    });
+    let (index, score) = pcm
+        .windows(WINDOW)
+        .step_by(PERIOD / 2)
+        .enumerate()
+        .map(|(index, samples)| {
+            let (sin, cos) = samples.iter().zip(weights.iter()).fold(
+                (0.0, 0.0),
+                |(s, c), (&sample, &(sin, cos))| {
+                    (s + f64::from(sample) * sin, c + f64::from(sample) * cos)
+                },
+            );
+            (index, sin.hypot(cos))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if score < 600.0 * WINDOW as f64 {
+        return None;
+    }
+    let peak_window = index * (PERIOD / 2);
+    let begin = peak_window.saturating_sub(PERIOD);
+    pcm[begin..peak_window + WINDOW]
+        .iter()
+        .position(|x| x.unsigned_abs() > 1_800)
+        .map(|offset| begin + offset)
+}
+
+#[test]
+fn click_detection_ignores_an_earlier_louder_transient() {
+    let mut pcm = vec![0; 1_500];
+    pcm[100] = 32_000;
+    for (index, sample) in pcm[600..840].iter_mut().enumerate() {
+        let phase = std::f64::consts::TAU * index as f64 / 24.0;
+        *sample = (14_000.0 * phase.sin() * (1.0 - index as f64 / 240.0)) as i16;
+    }
+    assert_eq!(click_onset(&pcm), Some(601));
+}
+
 /// Checks the clip's A/V offset against the reference: the click's render-clock time minus
 /// the flash's compositor time. The difference is the recorder's error plus the loopback
 /// stamps' own offset from the render clock (DESIGN S5: about 5 to 13 ms; the R15 note in
@@ -492,10 +536,7 @@ fn check_av(
             "late playback should start with quiet PCM"
         );
     }
-    let click = pcm
-        .iter()
-        .position(|x| x.unsigned_abs() > 1_800)
-        .expect("click onset");
+    let click = click_onset(&pcm).expect("click onset");
     let flash = to_100ns(video.samples[flash].time, video.timescale);
     let click = to_100ns(click as u64, RATE);
     let offset = (click - flash) as f64 / 10_000.0;
@@ -517,10 +558,10 @@ fn live_sound(region: bool) {
         .unwrap();
     // Region rects are local to the display; the flash window sits 40 px into it on screen.
     let bounds = Rect::new(20, 20, 640, 480);
-    let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
     let x = if region { 120 } else { 140 };
     let label = if region { "region" } else { "display" };
     for recover in [false, true] {
+        let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
         let early = recover == region;
         let mut recorder = Recorder::spawn();
         let selection = recorder.arm(display.id, region.then_some(bounds));
@@ -591,13 +632,17 @@ fn live_sound(region: bool) {
 #[test]
 #[ignore = "requires a Windows desktop, an audible default endpoint, hardware H.264 and FFmpeg"]
 fn live_r15_display_flash_and_click() {
-    live_sound(false);
+    for _ in 0..10 {
+        live_sound(false);
+    }
 }
 
 #[test]
 #[ignore = "requires a Windows desktop, an audible default endpoint, hardware H.264 and FFmpeg"]
 fn live_r15_region_flash_and_click() {
-    live_sound(true);
+    for _ in 0..10 {
+        live_sound(true);
+    }
 }
 
 #[test]
@@ -643,11 +688,13 @@ fn live_r16_flash_and_click_after_resume() {
         .find(|d| d.id != 0)
         .unwrap();
     let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
-    for (take, region) in (1..=5)
+    for (take, region, early) in (1..=3)
         .flat_map(|take| [None, Some(Rect::new(20, 20, 640, 480))].map(|region| (take, region)))
+        .flat_map(|(take, region)| [true, false].map(|early| (take, region, early)))
     {
         let mut recorder = Recorder::spawn_logged();
         let selection = recorder.arm(display.id, region);
+        let early_click = early.then(|| Click::start(true));
         // Give the recorder and reference the same composition-rate input. A preset
         // ceiling adds its own frame-selection delay to a composition-time comparison.
         accept_at_rate(&mut recorder, selection, Sound::System, FrameRate::Display);
@@ -662,16 +709,20 @@ fn live_r16_flash_and_click_after_resume() {
             s.phase == Phase::Running && s.elapsed_100ns >= paused.elapsed_100ns + 3_000_000
         });
         let probe = FlashProbe::start(display.rect.x + 132, display.rect.y + 132);
-        let reference = Click::start(false).flash(&window, probe);
+        let reference = early_click
+            .unwrap_or_else(|| Click::start(false))
+            .flash(&window, probe);
         thread::sleep(Duration::from_millis(300));
         desire(&mut recorder, selection, DesiredState::Stopped);
         let done = recorder.until(|s| s.phase == Phase::Finished);
+        assert_eq!(done.sound_warning, None);
         let target = if region.is_some() {
             "region"
         } else {
             "display"
         };
-        let label = format!("R16 {target} take {take}");
+        let gate = if early { "before gate" } else { "after gate" };
+        let label = format!("R16 {target} {gate} take {take}");
         println!("{label}");
         recorder.assert_pause_counters(1, true);
         let log = recorder.log();
@@ -696,7 +747,8 @@ fn live_r16_flash_and_click_after_resume() {
         check_duration(&clip, done.durable.end_100ns);
         if Path::new(media_tool("ffmpeg.exe").get_program()).is_file() {
             let xy = if region.is_some() { 120 } else { 140 };
-            check_av(&clip, &movie, xy, None, &reference, &label);
+            // Other desktop audio can be present before our late stream opens.
+            check_av(&clip, &movie, xy, early.then_some(true), &reference, &label);
         } else {
             println!("FFmpeg unavailable; skipped decoded flash/click offset");
         }

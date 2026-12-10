@@ -43,10 +43,10 @@ pub enum Backend {
     Software,
 }
 
-struct MediaFoundation;
+pub(crate) struct MediaFoundation;
 
 impl MediaFoundation {
-    fn start() -> Result<Self> {
+    pub(crate) fn start() -> Result<Self> {
         // SAFETY: Called on the worker and balanced on this same thread.
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -235,9 +235,6 @@ pub enum DecodeError {
 
 impl DecodeError {
     fn from_transform(error: Error) -> Self {
-        if error.code() == E_ABORT {
-            return Self::Cancelled;
-        }
         if matches!(
             error.code(),
             MF_E_INVALID_STREAM_DATA | MF_E_INVALID_FILE_FORMAT
@@ -339,10 +336,6 @@ impl Decoder {
 
     pub fn backend(&self) -> Backend {
         self.backend
-    }
-
-    pub fn cancelled_reset(error: &Error) -> bool {
-        error.code() == E_ABORT
     }
 
     pub fn reset(&mut self, current: impl Fn() -> bool) -> Result<()> {
@@ -770,6 +763,14 @@ mod tests {
         assert!(matches!(
             DecodeError::from_transform(Error::from_hresult(E_FAIL)),
             DecodeError::Transform(_)
+        ));
+    }
+
+    #[test]
+    fn unsolicited_abort_is_a_transform_error() {
+        assert!(matches!(
+            DecodeError::from_transform(Error::from_hresult(E_ABORT)),
+            DecodeError::Transform(error) if error.code() == E_ABORT
         ));
     }
 

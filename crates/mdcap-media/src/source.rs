@@ -239,11 +239,17 @@ pub trait CaptureSource {
     /// The size of the pictures delivered (even for a region), in pixels.
     fn size(&self) -> (u32, u32);
     /// The visible size of the pictures: `size` less at most one padded pixel each way.
-    fn visible_size(&self) -> (u32, u32);
+    fn visible_size(&self) -> (u32, u32) {
+        self.size()
+    }
     /// Where the border request stands. It changes as the answer arrives.
     fn border(&self) -> &BorderOutcome;
     /// Counters since the source was opened.
     fn stats(&self) -> SourceStats;
+    /// Capture timestamps for pictures skipped independently of a returned frame.
+    fn take_lost_frames(&mut self) -> Vec<i64> {
+        Vec::new()
+    }
     /// Waits up to `timeout` for the next picture; `None` if none came in time. A pending
     /// border answer is handled here.
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, SourceError>;
@@ -353,8 +359,10 @@ pub(crate) fn find_output(target: Target) -> Result<Found, SourceError> {
             }
         }
     }
-    best.map(|(_, f)| f)
-        .ok_or_else(|| other("No attached display matches the capture target"))
+    best.map(|(_, f)| f).ok_or_else(|| match target {
+        Target::Display(_) | Target::DisplayRegion { .. } => SourceError::GeometryChanged,
+        Target::Region(_) => other("No attached display matches the capture target"),
+    })
 }
 
 pub(crate) fn pin_capture_runtime() -> Result<(), SourceError> {
@@ -567,9 +575,20 @@ impl WgcSource {
 
     /// Allocates the capture session and device without capturing any frames.
     pub fn prepare(options: SourceOptions) -> Result<Self, SourceError> {
+        Self::prepare_checked(options, |_| true)
+    }
+
+    /// Binds only if the caller recognizes the selected physical monitor.
+    pub fn prepare_checked(
+        options: SourceOptions,
+        matches_monitor: impl Fn(windows::Win32::Graphics::Gdi::HMONITOR) -> bool,
+    ) -> Result<Self, SourceError> {
         let thread = ThreadState::enter();
         pin_capture_runtime()?;
         let found = find_output(options.target)?;
+        if !matches_monitor(found.monitor) {
+            return Err(SourceError::GeometryChanged);
+        }
         let crop = match options.target {
             Target::Display(_) => None,
             Target::Region(want) | Target::DisplayRegion { region: want, .. } => Some(
@@ -585,6 +604,9 @@ impl WgcSource {
             let item: GraphicsCaptureItem = interop
                 .CreateForMonitor(found.monitor)
                 .map_err(stage("Capture display"))?;
+            if !matches_monitor(found.monitor) {
+                return Err(SourceError::GeometryChanged);
+            }
             let size = item.Size().map_err(stage("Capture size"))?;
             if (size.Width, size.Height) != (found.bounds.w, found.bounds.h) {
                 return Err(SourceError::GeometryChanged);
@@ -716,8 +738,12 @@ pub(crate) fn create_device(
 /// would be out of reach, and a change could be stamped up to two refreshes after it was
 /// shown, which counts against the 20 ms sound sync budget. The pacer applies the ceiling.
 /// Builds before Windows 11 24H2 lack the setting and keep the default.
-fn every_composition(session: &GraphicsCaptureSession) {
-    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+pub(crate) fn every_composition(session: &GraphicsCaptureSession) {
+    if let Err(error) = session.SetMinUpdateInterval(TimeSpan { Duration: 0 }) {
+        eprintln!(
+            "record: requesting every WGC composition failed; system cadence retained: {error}"
+        );
+    }
 }
 
 /// Starts the borderless access request without waiting, when asked.
@@ -895,12 +921,8 @@ impl CaptureSource for WgcSource {
             }
             let _ = self.arrived.recv_timeout(left);
         };
-        let content = frame.ContentSize().map_err(stage("Frame size"))?;
-        if (content.Width as u32, content.Height as u32) != self.item_size {
-            return Err(SourceError::GeometryChanged);
-        }
         // A frame already waiting behind this one means the consumer was late.
-        if let Ok(Some(more)) = self.try_next() {
+        if let Some(more) = self.try_next()? {
             // Take the newest and hand back the older one's slot at once.
             self.stats.queued_behind += 1;
             let discarded_qpc = self.frame_qpc(&frame)?;
@@ -927,6 +949,10 @@ impl WgcSource {
         frame: Direct3D11CaptureFrame,
         discarded_qpc: Option<i64>,
     ) -> Result<Option<Frame<'_>>, SourceError> {
+        let content = frame.ContentSize().map_err(stage("Frame size"))?;
+        if (content.Width as u32, content.Height as u32) != self.item_size {
+            return Err(SourceError::GeometryChanged);
+        }
         let qpc = self.frame_qpc(&frame)?;
         let access: IDirect3DDxgiInterfaceAccess = frame
             .Surface()

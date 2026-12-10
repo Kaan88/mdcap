@@ -18,7 +18,7 @@ journal, the clipboard, the folder copy, the notice), with the durability order,
 and the picture rebuild described below. **Not built yet:** every annotation tool, size
 presets, freeform, scrolling, "window alone", the pointer layer, Save as, pin, text
 recognition, Record, the main window and screenshot editor (the thumbnail click remains a stub).
-The recording editor plays, seeks and trims one kept range (`cuts.txt`; no sound or export yet). Unbuilt keys and menu items say
+The recording editor plays with sound (the output device's clock leads the picture), seeks and trims one kept range (`cuts.txt`); export is not built yet. Unbuilt keys and menu items say
 "not built yet". The pure crates are listed under
 [Crates](#crates). Statements about how Windows behaves that the
 spikes measured on the owner's PC say so and give the number; the others are still from
@@ -463,10 +463,13 @@ keeping a reference in view.
    keeps running across it), only at stop, including stop while paused. The Paused reply accepts
    the command. The last-saved time shows when the checkpoint is recoverable. A crash can lose
    the AAC still buffered in the encoder (two blocks, or 42.7 ms, in the S4 measurement).
-   While paused, the worker checks target liveness and file progress at 5 Hz. WGC holds its
-   frame pool (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
+   Stop and Discard can interrupt checkpoint preparation. Once the checkpoint is sealed,
+   the paused worker checks target liveness and file progress at 5 Hz. WGC holds its frame
+   pool (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
    **Discard** asks once.
 5. The tray icon is red with the time while recording.
+   If system sound is lost, the capture-excluded bar shows the warning. The tray reports it
+   after capture admission closes.
 
 ### What is recorded
 
@@ -485,6 +488,9 @@ keeping a reference in view.
 - **Codec:** V1 uses H.264 through Media Foundation's hardware encoder, with constant quality
   and a bit-rate ceiling. If the encoder cannot start, mdcap reports the error. AV1 and HEVC
   choices and their H.264 fallback are post-v1. See spike S4.
+  The shared application delay-loads Media Foundation. Screenshots can start on Windows N.
+  The recorder and recording editor check for the Media Feature Pack before using media codecs
+  and show **Media Feature Pack required** if it is absent.
 - **Quality:** high by default, normal colour (4:2:0 chroma). Coloured text edges may come out
   slightly soft; the owner accepted this on 2026-12-05.
 - **Length and disk:** no cap on length or size. When free space on the recording's disk falls
@@ -519,7 +525,10 @@ keeping a reference in view.
   about +9 ms (steady stream) or about +1 ms (stream started during the take) from the render
   clock, inside the 20 ms budget, which those tests check for display and region takes, live,
   finished and recovered. The recorder cannot see another program's render clock, so it does not
-  correct for the offset; each take's log records the loopback delivery delay and clock fit.
+  correct for the offset. Each take's log records the loopback delivery delay and clock fit.
+  The owner accepted the current AAC priming behavior based on R15's measurements. Drop the
+  negative-start priming packet and leave the first AAC block (about 21 ms) silent.
+  Preserving the packet with edit-list timing is a possible future improvement.
 - **Placing the sound in time** (S5, second round). The system-mix "discontinuities" were not lost
   sound: the flag came only on the first packet, and the gaps and overlaps came from placing every
   packet by its QPC timestamp, which jittered by about ±40 frames while the device position moved
@@ -538,6 +547,8 @@ keeping a reference in view.
   that can grow past 4 GB; and write the sound as it records, as the spike's file already does.
 - **HDR:** on an HDR display the recording is SDR by default (converted as in
   [Colour and HDR](#colour-and-hdr)); "keep HDR" records HDR10 (10 bits, PQ, BT.2020).
+  Followed windows currently use WGC's BGRA8 output. Measure HDR test cards and moves
+  between HDR and SDR displays before changing the window capture or scaling format.
 
 ### The file survives
 
@@ -547,6 +558,16 @@ last piece plays. On a normal stop the file is rewritten once into an ordinary M
 at the front (quick, no re-encoding), which is what uploads and players prefer. At the next start
 mdcap finds any unfinished recording and offers it. Measured in S4: a recording killed 6.35
 seconds in played through 6.000 s for all three codecs, with no repair needed.
+
+Live finish after a write failure publishes only the acknowledged prefix. After a crash,
+recovery keeps structurally valid surviving fragments, including a complete fragment beyond
+the last live acknowledgement. Record the acknowledged byte count in the marker on a future
+write-failure follow-up. The 20-second writer watchdog measures progress at completed batch
+boundaries and cannot observe bytes inside a pending write or sync. During backpressure the
+recorder drops and counts source pictures until the writer resumes or the watchdog fires.
+A timed-out progressive rewrite can publish the fragmented file. If the clip is already
+durable when the journal lock times out, the recorder reports it saved and leaves the
+marker for recovery to index.
 
 The muxer is written by hand (`crates\mdcap-mux`) and is **required, not optional**: Windows'
 fragmented MP4 sink worked for AV1 and H.264 in S4 but rejected the NVIDIA HEVC stream, so it is
@@ -563,7 +584,7 @@ The arrows step frame by frame. The preview plays the sound, in step with the pi
 - **MP4, exact (post-v1):** the kept parts are encoded again on the GPU (fast for short clips), in the
   recording's codec or another of the three; H.264 here is the way to make a copy that plays
   anywhere from an AV1 recording.
-- **MP4, without re-encoding:** cuts snap to the nearest key frames (about a second apart); no
+- **MP4, without re-encoding:** the start snaps to the preceding keyframe and the end to a decode-safe frame boundary; no
   quality is lost and it is instant.
 - **Animated WebP (post-v1):** made in the helper program, with a choice of size, frame rate and quality,
   and the resulting file size shown before it is written.
@@ -788,7 +809,7 @@ picture can be had as well.
 - A recording opens in the trim editor instead.
 - Settings is a page of the same window (the toolkit's inline settings form), reached from the
   gear in the title row: Keys, Screenshots, Recording, Library, Appearance, About.
-- The window follows the toolkit's look: its own title row, Mica behind the chrome, light, dark
+- The window follows the toolkit's look: its own title row, acrylic behind the chrome (flat colours when unfocused, under high contrast or with transparency off), light, dark
   or the system's.
 
 ## Architecture

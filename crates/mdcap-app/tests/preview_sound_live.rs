@@ -1,0 +1,18 @@
+//! Run by the ignored flash/click test, on a process's main thread for the editor host.
+#![deny(unsafe_code)]
+
+#[cfg(windows)]
+#[path = "../src/mf.rs"]
+mod mf;
+
+#[cfg(windows)]
+#[allow(dead_code, unused_imports)] // Only the live test is used in this binary.
+#[path = "../src/ui.rs"]
+mod ui;
+
+fn main() {
+    #[cfg(windows)]
+    if std::env::args().any(|arg| arg == "--run-live-r24") {
+        ui::tests::run_flash_click();
+    }
+}

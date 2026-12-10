@@ -6,7 +6,7 @@ use mdcap_library::{RecEvent, RecFileWorker};
 use mdcap_media::encoder::EncodedFrame;
 use mdcap_model::recording::DurableProgress;
 use mdcap_mux::{
-    fragment::{FragmentWriter, VIDEO_TIMESCALE, VideoSample},
+    fragment::{AudioOutcome, FragmentWriter, VIDEO_TIMESCALE, VideoSample},
     movie::to_100ns,
     sink::FragmentBatch,
 };
@@ -20,6 +20,8 @@ pub(super) struct Output {
     events: mpsc::Receiver<RecEvent>,
     durable: DurableProgress,
     startup_audio: Vec<AacPacket>,
+    audio_through: Option<i64>,
+    fragment_video_bytes: usize,
 }
 
 impl Output {
@@ -34,6 +36,8 @@ impl Output {
             events,
             durable: DurableProgress::default(),
             startup_audio: Vec::new(),
+            audio_through: None,
+            fragment_video_bytes: 0,
         }
     }
 
@@ -58,7 +62,17 @@ impl Output {
         status.failed.is_none() && !status.stalled
     }
 
-    pub(super) fn push(&mut self, frame: &EncodedFrame) -> Result<(), Reason> {
+    pub(super) fn push(&mut self, frame: &EncodedFrame, cut_here: bool) -> Result<(), Reason> {
+        // Prevent a driver that stops producing keys from growing the current GOP indefinitely.
+        const MAX_FRAGMENT_VIDEO_BYTES: usize = 64 * 1024 * 1024;
+        if !(frame.key && cut_here)
+            && self.fragment_video_bytes.saturating_add(frame.data.len()) > MAX_FRAGMENT_VIDEO_BYTES
+        {
+            return Err(diagnostic(
+                "mux video",
+                "No key frame before the fragment size limit",
+            ));
+        }
         let bytes = self
             .mux
             .push_video(VideoSample {
@@ -66,22 +80,24 @@ impl Output {
                 time: frame.time,
                 decode_time: None,
                 key: frame.key,
-                cut_here: frame.key_requested,
+                cut_here,
             })
             .map_err(|e| diagnostic("mux video", e))?;
+        if !bytes.is_empty() {
+            self.fragment_video_bytes = 0;
+        }
+        self.fragment_video_bytes += frame.data.len();
         self.queue(bytes)?;
         if self.has_video() {
-            for packet in self.startup_audio.drain(..) {
-                self.mux.push_audio(&packet.data, packet.time_100ns);
+            for packet in std::mem::take(&mut self.startup_audio) {
+                self.push_audio(packet)?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn push_audio(&mut self, packet: AacPacket) -> Result<(), Reason> {
-        if self.has_video() {
-            self.mux.push_audio(&packet.data, packet.time_100ns);
-        } else {
+    pub(super) fn push_audio(&mut self, packet: AacPacket) -> Result<bool, Reason> {
+        if !self.has_video() {
             if self.startup_audio.len() == STARTUP_AUDIO_PACKETS {
                 return Err(diagnostic(
                     "stage AAC",
@@ -89,8 +105,28 @@ impl Output {
                 ));
             }
             self.startup_audio.push(packet);
+            return Ok(false);
         }
-        Ok(())
+        Ok(match self.mux.push_audio(&packet.data, packet.time_100ns) {
+            AudioOutcome::Accepted => {
+                self.audio_through = Some(packet.time_100ns);
+                true
+            }
+            AudioOutcome::Dropped(reason) => {
+                let drops = self.mux.dropped_audio();
+                if drops.is_power_of_two() {
+                    eprintln!(
+                        "record: {drops} AAC packets dropped by mux; last reason: {reason:?}"
+                    );
+                }
+                false
+            }
+            AudioOutcome::Trimmed | AudioOutcome::Ignored => false,
+        })
+    }
+
+    pub(super) fn audio_through(&self) -> Option<i64> {
+        self.audio_through
     }
 
     pub(super) fn checkpoint(&mut self, end: i64) -> Result<(), Reason> {
@@ -98,6 +134,7 @@ impl Output {
             .mux
             .checkpoint(end)
             .map_err(|e| diagnostic("pause MP4", e))?;
+        self.fragment_video_bytes = 0;
         self.queue(bytes)
     }
 
@@ -255,9 +292,11 @@ mod tests {
     fn pause_before_first_idr_keeps_early_aac_and_video_start_delay() {
         let (root, recording, mut output) = test_output();
         let boundary = audio::block_time(2048);
-        output.push_audio(packet(0)).unwrap();
+        assert!(!output.push_audio(packet(0)).unwrap());
+        assert_eq!(output.audio_through(), None);
         output.checkpoint(boundary).unwrap();
-        output.push(&key(boundary)).unwrap();
+        output.push(&key(boundary), true).unwrap();
+        assert_eq!(output.audio_through(), Some(0));
         output.push_audio(packet(1024)).unwrap();
         output.push_audio(packet(2048)).unwrap();
         output.finish(Some(audio::block_time(3072))).unwrap();
@@ -293,7 +332,13 @@ mod tests {
             .unwrap();
         let mut worker = Some(worker);
         let mut loss = audio::SoundLoss::default();
-        audio::poll(&mut worker, &mut loss, |packet| output.push_audio(packet));
+        audio::poll(
+            &mut worker,
+            &mut loss,
+            &mut Instant::now(),
+            Instant::now(),
+            |packet| output.push_audio(packet).map(|_| ()),
+        );
         assert!(worker.is_none());
         assert_eq!(output.startup_audio.len(), STARTUP_AUDIO_PACKETS);
         assert!(
@@ -302,7 +347,7 @@ mod tests {
         assert!(loss.report().is_none());
 
         let first_key = audio::block_time(end_sample as u64);
-        output.push(&key(first_key)).unwrap();
+        output.push(&key(first_key), true).unwrap();
         let end = first_key + 2_000_000;
         output.finish(Some(end)).unwrap();
         assert!(output.close(&mut |_| {}, false).finished);

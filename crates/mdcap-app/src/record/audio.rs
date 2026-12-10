@@ -13,6 +13,7 @@ use std::time::Instant;
 
 const POLL: Duration = Duration::from_millis(5);
 const IDLE: i64 = 2_000_000;
+const UNUSABLE_STAMPS_TIMEOUT: i64 = 10_000_000;
 /// Added to the longest measured delay from a packet's stamped end to its processing.
 const DELIVERY_MARGIN: i64 = 200_000;
 /// Pictures wait for sound at most this long (100 ns), or until this many bytes are held.
@@ -20,10 +21,10 @@ const DELIVERY_MARGIN: i64 = 200_000;
 const REORDER_HNS: i64 = 4_000_000;
 const REORDER_BYTES: usize = 32 * 1024 * 1024;
 const PACKET_QUEUE: usize = 32;
-/// How long preparing the encoder and loopback may take before the take continues without
-/// sound (the worker is left to finish or die on its own; its senders drop with `Audio`).
-const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
-const BOUNDARY_TIMEOUT: Duration = Duration::from_secs(3);
+const AUDIO_PROGRESS_LIMIT: Duration = Duration::from_secs(2);
+/// Additional time for sound setup after the video pipeline is ready.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const BOUNDARY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// What the audio worker sends the media worker.
 pub(super) enum Message {
@@ -44,14 +45,27 @@ enum Control {
 pub(super) struct Audio {
     gate: Option<mpsc::Sender<i64>>,
     control: mpsc::Sender<Control>,
-    packets: mpsc::Receiver<Message>,
+    pub(super) packets: mpsc::Receiver<Message>,
     pub(super) config: Vec<u8>,
     pub(super) level: Arc<Level>,
     ring: Ring,
 }
 
-impl Audio {
-    pub(super) fn prepare(clock: Clock) -> Result<Self, Reason> {
+type Ready = Result<(Vec<u8>, Arc<Level>, Ring), Reason>;
+
+pub(super) struct AudioSetup {
+    gate: mpsc::Sender<i64>,
+    control: mpsc::Sender<Control>,
+    packets: mpsc::Receiver<Message>,
+    ready: mpsc::Receiver<Ready>,
+}
+
+impl AudioSetup {
+    pub(super) fn begin(
+        clock: Clock,
+        #[cfg(test)] fail_final_capture: bool,
+    ) -> Result<Self, Reason> {
+        let started = Instant::now();
         let (ready, setup) = mpsc::sync_channel(1);
         let (gate, start) = mpsc::channel();
         let (control, commands) = mpsc::channel();
@@ -64,6 +78,10 @@ impl Audio {
                     let capture = Loopback::start(Source::System)
                         .map_err(|e| diagnostic("start loopback", e))?
                         .expect("system loopback");
+                    eprintln!(
+                        "record: AAC and loopback ready in {} ms",
+                        started.elapsed().as_millis()
+                    );
                     if ready
                         .send(Ok((
                             encoder.audio_specific_config().to_vec(),
@@ -122,8 +140,8 @@ impl Audio {
                                     process.pause(end);
                                 }
                                 // Pre-boundary packets can still be in the endpoint.
-                                let until =
-                                    process.clock.due_qpc(end).max(qpc(clock)) + process.latency();
+                                let until = process.clock.due_qpc(end).max(qpc(clock))
+                                    + process.delivery_window();
                                 while !capture.is_finished() {
                                     let left = until - qpc(clock);
                                     if left <= 0 {
@@ -163,7 +181,11 @@ impl Audio {
                     };
 
                     let ended_while_paused = paused.is_some() && capture.is_finished();
-                    let stopped = capture.stop();
+                    let (stopped, capture_error) = capture.stop_report();
+                    #[cfg(test)]
+                    let capture_error = capture_error.or_else(|| {
+                        fail_final_capture.then(|| "injected GetNextPacketSize failure".into())
+                    });
                     if paused.is_none() {
                         let mut encode = |pcm: &[f32]| {
                             let packets =
@@ -180,6 +202,8 @@ impl Audio {
                     eprintln!("record: {}", process.summary());
                     let warning = if ended_while_paused {
                         Some(paused_endpoint_loss())
+                    } else if let Some(error) = capture_error {
+                        Some(diagnostic("capture loopback at stop", error))
                     } else {
                         stopped
                             .err()
@@ -194,19 +218,31 @@ impl Audio {
                 }
             })
             .map_err(|e| io_diagnostic("start audio worker", e))?;
-        let (config, level, ring) = setup
-            .recv_timeout(PREPARE_TIMEOUT)
-            .map_err(|e| diagnostic("prepare sound", e))??;
         Ok(Self {
-            gate: Some(gate),
+            gate,
             control,
             packets,
+            ready: setup,
+        })
+    }
+
+    pub(super) fn complete(self) -> Result<Audio, Reason> {
+        let (config, level, ring) = self
+            .ready
+            .recv_timeout(PREPARE_TIMEOUT)
+            .map_err(|e| diagnostic("prepare sound", e))??;
+        Ok(Audio {
+            gate: Some(self.gate),
+            control: self.control,
+            packets: self.packets,
             config,
             level,
             ring,
         })
     }
+}
 
+impl Audio {
     pub(super) fn start(&mut self, gate: i64) -> Result<(), Reason> {
         self.gate
             .take()
@@ -219,16 +255,31 @@ impl Audio {
         let _ = self.control.send(Control::Stop(end));
     }
 
-    pub(super) fn pause(
-        &self,
-        end: u64,
-        submit: impl FnMut(AacPacket) -> Result<(), Reason>,
-    ) -> Result<u64, Reason> {
+    pub(super) fn begin_pause(&self, end: u64) -> Result<(), Reason> {
         self.control
             .send(Control::Pause(end))
-            .map_err(|e| diagnostic("pause sound", e))?;
-        self.boundary("pause sound", true, submit)
-            .map(|(end, _)| end)
+            .map_err(|e| diagnostic("pause sound", e))
+    }
+
+    pub(super) fn poll_pause(
+        &self,
+        mut submit: impl FnMut(AacPacket) -> Result<(), Reason>,
+    ) -> Result<Option<u64>, Reason> {
+        for _ in 0..PACKET_QUEUE {
+            match self.packets.try_recv() {
+                Ok(Message::Packet(packet)) => submit(packet)?,
+                Ok(Message::Paused(end)) => return Ok(Some(end)),
+                Ok(Message::Failed(reason) | Message::Done(_, Some(reason))) => return Err(reason),
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                _ => {
+                    return Err(diagnostic(
+                        "pause sound",
+                        "The sound worker ended before the boundary",
+                    ));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn resume(&self, at: i64) -> Result<(), Reason> {
@@ -247,13 +298,12 @@ impl Audio {
         self,
         submit: impl FnMut(AacPacket) -> Result<(), Reason>,
     ) -> Result<(u64, Option<Reason>), Reason> {
-        self.boundary("drain audio worker", false, submit)
+        self.boundary("drain audio worker", submit)
     }
 
     fn boundary(
         &self,
         operation: &str,
-        pause: bool,
         mut submit: impl FnMut(AacPacket) -> Result<(), Reason>,
     ) -> Result<(u64, Option<Reason>), Reason> {
         let deadline = Instant::now() + BOUNDARY_TIMEOUT;
@@ -264,10 +314,9 @@ impl Audio {
             {
                 Ok(Message::Packet(packet)) => submit(packet)?,
                 Ok(Message::Failed(reason)) => return Err(reason),
-                Ok(Message::Paused(end)) if pause => return Ok((end, None)),
-                Ok(Message::Done(end, warning)) if !pause => return Ok((end, warning)),
-                Ok(Message::Done(_, Some(reason))) => return Err(reason),
-                Ok(_) => return Err(diagnostic(operation, "Unexpected audio boundary")),
+                // Stop can arrive before the pause effect has consumed its boundary.
+                Ok(Message::Paused(_)) => {}
+                Ok(Message::Done(end, warning)) => return Ok((end, warning)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(diagnostic(
                         operation,
@@ -284,17 +333,30 @@ impl Audio {
 pub(super) fn poll(
     audio: &mut Option<Audio>,
     loss: &mut SoundLoss,
+    progress: &mut Instant,
+    now: Instant,
     mut submit: impl FnMut(AacPacket) -> Result<(), Reason>,
 ) {
     let Some(worker) = audio else { return };
     for _ in 0..PACKET_QUEUE {
         let reason = match worker.packets.try_recv() {
-            Ok(Message::Packet(packet)) => match submit(packet) {
-                Ok(()) => continue,
-                Err(reason) => reason,
-            },
+            Ok(Message::Packet(packet)) => {
+                *progress = now;
+                match submit(packet) {
+                    Ok(()) => continue,
+                    Err(reason) => reason,
+                }
+            }
             Ok(Message::Failed(reason) | Message::Done(_, Some(reason))) => reason,
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty)
+                if now.saturating_duration_since(*progress) < AUDIO_PROGRESS_LIMIT =>
+            {
+                return;
+            }
+            Err(mpsc::TryRecvError::Empty) => diagnostic(
+                "audio worker",
+                "No system sound packets reached the recorder",
+            ),
             Ok(Message::Done(..) | Message::Paused(_)) => {
                 diagnostic("audio worker", "Unexpected audio boundary")
             }
@@ -423,6 +485,7 @@ struct Pcm {
     /// Shortest and longest delay from a packet's stamped end to its processing, 100 ns.
     delay: Option<(i64, i64)>,
     last_delivery: i64,
+    unusable_since: Option<i64>,
     next_output: u64,
     zeros: Vec<f32>,
     output: Vec<f32>,
@@ -441,6 +504,7 @@ impl Pcm {
             upper: hns(upper),
             delay: None,
             last_delivery: gate,
+            unusable_since: None,
             next_output: 0,
             zeros: vec![0.0; (rate as usize / 10) * CHANNELS],
             output: Vec::new(),
@@ -462,6 +526,7 @@ impl Pcm {
         self.clock.resume(at, &mut self.resampler);
         self.gate = at;
         self.last_delivery = at;
+        self.unusable_since = None;
     }
 
     fn captured(
@@ -472,9 +537,8 @@ impl Pcm {
         sink: &mut PcmSink<'_>,
     ) -> Result<(), Reason> {
         for entry in entries {
-            let (input, samples) = match entry {
+            let (input, samples, bad_stamp) = match entry {
                 Entry::Packet(packet) => {
-                    self.last_delivery = now;
                     // Packets staged before the gate waited for it, not for delivery.
                     if let Some(stamp) = packet.qpc.map(|q| q as i64).filter(|&q| q >= self.gate) {
                         let end =
@@ -492,9 +556,14 @@ impl Pcm {
                             frames: packet.frames,
                         }),
                         packet.samples,
+                        packet.qpc.is_none(),
                     )
                 }
-                Entry::Break(reason) => (ClockInput::SegmentBreak(clock_break(reason)), Vec::new()),
+                Entry::Break(reason) => (
+                    ClockInput::SegmentBreak(clock_break(reason)),
+                    Vec::new(),
+                    false,
+                ),
             };
             if self.next_output >= limit {
                 break;
@@ -509,6 +578,8 @@ impl Pcm {
                 ..
             } = plan
             {
+                self.last_delivery = now;
+                self.unusable_since = None;
                 plan.prepare_resampler(&mut self.resampler);
                 self.silence(silence, limit, sink)?;
                 self.feed(
@@ -517,6 +588,14 @@ impl Pcm {
                     sink,
                 )?;
                 self.clock.steer(&mut self.resampler, self.next_output);
+            } else if bad_stamp
+                && now.saturating_sub(*self.unusable_since.get_or_insert(now))
+                    >= UNUSABLE_STAMPS_TIMEOUT
+            {
+                return Err(diagnostic(
+                    "capture loopback",
+                    "Audio packets have no usable timestamps",
+                ));
             }
         }
         Ok(())
@@ -529,6 +608,10 @@ impl Pcm {
             .delay
             .map_or(self.period, |(_, hi)| hi.max(self.period));
         (measured + DELIVERY_MARGIN).min(self.upper.max(self.period + DELIVERY_MARGIN))
+    }
+
+    fn delivery_window(&self) -> i64 {
+        self.upper.max(self.latency())
     }
 
     /// The take's loopback timing for the log.
@@ -554,7 +637,7 @@ impl Pcm {
         if now - self.last_delivery >= IDLE {
             // One chunk per poll gives newly arrived packets priority over more padding.
             let frames = self.clock.silence_until(
-                now - self.latency(),
+                now - self.delivery_window(),
                 self.resampler.position(),
                 self.next_output,
             );
@@ -627,9 +710,8 @@ fn clock_break(reason: BreakReason) -> mdcap_dsp::BreakReason {
     }
 }
 
-/// Tracks the sound loss and whether it still needs reporting. The status has one reason
-/// slot, so most sound warnings are restored after an unrelated warning. Closure during
-/// pause is reported once across the pause check, resume and drain.
+/// Tracks the sound loss separately from other warnings. Closure during pause is
+/// reported once across the pause check, resume and drain.
 #[derive(Default)]
 pub(super) struct SoundLoss {
     reason: Option<Reason>,
@@ -651,18 +733,7 @@ impl SoundLoss {
         }
     }
 
-    /// Another warning took the status's reason slot.
-    pub(super) fn overwritten(&mut self) {
-        if self
-            .reason
-            .as_ref()
-            .is_some_and(|reason| *reason != paused_endpoint_loss())
-        {
-            self.unreported = true;
-        }
-    }
-
-    /// The warning to send now, at most once per loss or overwrite.
+    /// The warning to send now, at most once per loss.
     pub(super) fn report(&mut self) -> Option<Reason> {
         std::mem::take(&mut self.unreported)
             .then(|| self.reason.clone())
@@ -676,7 +747,6 @@ impl SoundLoss {
 pub(super) struct Reorder {
     frames: VecDeque<EncodedFrame>,
     bytes: usize,
-    audio_through: Option<i64>,
 }
 
 impl Reorder {
@@ -685,15 +755,15 @@ impl Reorder {
         self.frames.push_back(frame);
     }
 
-    pub(super) fn audio_packet(&mut self, packet: &AacPacket) {
-        // A unit's successor makes its duration available to the mux.
-        self.audio_through = Some(packet.time_100ns);
-    }
-
-    pub(super) fn pop(&mut self, now: i64, flush: bool) -> Option<EncodedFrame> {
+    pub(super) fn pop(
+        &mut self,
+        now: i64,
+        flush: bool,
+        audio_through: Option<i64>,
+    ) -> Option<EncodedFrame> {
         let front = self.frames.front()?;
         if flush
-            || self.audio_through.is_some_and(|time| time >= front.time)
+            || audio_through.is_some_and(|time| time >= front.time)
             || now.saturating_sub(front.time) >= REORDER_HNS
             || self.bytes >= REORDER_BYTES
         {
@@ -752,7 +822,7 @@ mod tests {
 
     #[test]
     fn idle_fill_waits_for_packets_and_leaves_the_delivery_window_open() {
-        // A 40 ms device period gives a 60 ms allowance before any delay is measured.
+        // The endpoint buffer is reserved even before a delayed onset has been observed.
         let mut pcm = Pcm::new(RATE, GATE, Duration::from_millis(40), UPPER);
         pcm.captured(
             vec![packet(0, 0, 0.0)],
@@ -771,7 +841,7 @@ mod tests {
         pcm.fill_idle(GATE + IDLE, &mut sink).unwrap();
         assert_eq!(pcm.next_output, prior);
         for _ in 0..3 {
-            pcm.fill_idle(GATE + IDLE + 100_000, &mut sink).unwrap();
+            pcm.fill_idle(GATE + 3_600_000, &mut sink).unwrap();
         }
         // The target is a floating-point input estimate; a frame of rounding is not a
         // violation of the delivery-latency rule.
@@ -782,6 +852,33 @@ mod tests {
         );
         assert_eq!(chunks.len(), 2);
         assert!(chunks.iter().all(|&chunk| chunk <= 4_800));
+    }
+
+    #[test]
+    fn unplaceable_packets_do_not_reset_the_silence_clock_and_report_loss() {
+        let mut pcm = Pcm::new(RATE, GATE, PERIOD, UPPER);
+        let bad = || {
+            let Entry::Packet(mut packet) = packet(480, 10, 0.5) else {
+                unreachable!()
+            };
+            packet.qpc = None;
+            Entry::Packet(packet)
+        };
+        let mut sink = |_: &[f32]| Ok(());
+        let now = GATE + IDLE + 100_000;
+        pcm.captured(vec![bad()], now, u64::MAX, &mut sink).unwrap();
+        assert_eq!(pcm.last_delivery, GATE);
+        let failure = pcm
+            .captured(
+                vec![bad()],
+                now + UNUSABLE_STAMPS_TIMEOUT,
+                u64::MAX,
+                &mut sink,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(failure, Reason::Diagnostic { detail, .. } if detail.contains("timestamps"))
+        );
     }
 
     #[test]
@@ -955,6 +1052,54 @@ mod tests {
     }
 
     #[test]
+    fn hung_audio_setup_is_bounded_and_cold_setup_can_finish() {
+        let setup = || {
+            let (send, ready) = mpsc::sync_channel(1);
+            (
+                send,
+                AudioSetup {
+                    gate: mpsc::channel().0,
+                    control: mpsc::channel().0,
+                    packets: mpsc::channel().1,
+                    ready,
+                },
+            )
+        };
+        let (send, cold) = setup();
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            send.send(Ok((
+                vec![0x11, 0x90],
+                Arc::new(Level::default()),
+                Ring::new(4800),
+            )))
+            .is_ok()
+        });
+        assert!(cold.complete().is_ok());
+        assert!(worker.join().unwrap());
+
+        let (send, hung) = setup();
+        let started = Instant::now();
+        assert!(
+            matches!(hung.complete(), Err(Reason::Diagnostic { operation, .. }) if operation == "prepare sound")
+        );
+        assert!(started.elapsed() >= PREPARE_TIMEOUT);
+        assert!(
+            send.send(Ok((
+                Vec::new(),
+                Arc::new(Level::default()),
+                Ring::new(4800)
+            )))
+            .is_err()
+        );
+    }
+    #[test]
+    fn stop_rounds_up_even_one_tick_past_a_whole_block() {
+        let boundary = mdcap_mux::movie::to_100ns(AAC_BLOCK as u64, RATE);
+        assert_eq!(stop_boundary(boundary + 1).0, AAC_BLOCK as u64 * 2);
+    }
+
+    #[test]
     fn a_gate_for_a_dead_worker_is_an_error_the_take_survives() {
         let clock = Clock::new().unwrap();
         let (mut audio, _send, gated) = fake_audio();
@@ -965,20 +1110,6 @@ mod tests {
         loss.lose(reason.clone());
         assert_eq!(loss.report(), Some(reason));
         assert!(loss.report().is_none());
-    }
-
-    #[test]
-    fn sound_loss_is_reported_again_after_another_warning() {
-        let reason = diagnostic("prepare sound", "no endpoint");
-        let mut loss = SoundLoss::new(Some(reason.clone()));
-        assert_eq!(loss.report(), Some(reason.clone()));
-        assert!(loss.report().is_none());
-        loss.overwritten();
-        assert_eq!(loss.report(), Some(reason));
-        // Without a loss, another warning changes nothing.
-        let mut fine = SoundLoss::default();
-        fine.overwritten();
-        assert!(fine.report().is_none());
     }
 
     #[test]
@@ -1002,7 +1133,6 @@ mod tests {
             let mut loss = SoundLoss::new(already_warned.then(paused_endpoint_loss));
             let mut warnings = Vec::new();
             warnings.extend(loss.report());
-            loss.overwritten();
             let mut received = Vec::new();
             resume_after_pause(&mut audio, &mut loss, GATE, end, |packet| {
                 received.push(packet.time_100ns);
@@ -1022,6 +1152,7 @@ mod tests {
         // Packets, then Done: a clean stop.
         let (audio, send, _gated) = fake_audio();
         send.send(Message::Packet(aac(0))).unwrap();
+        send.send(Message::Paused(1024)).unwrap();
         let warning = diagnostic("stop loopback", "endpoint closed");
         send.send(Message::Done(1024, Some(warning.clone())))
             .unwrap();
@@ -1070,29 +1201,39 @@ mod tests {
         let mut reorder = Reorder::default();
         reorder.push(frame(10));
         reorder.push(frame(20));
-        assert!(reorder.pop(10 + REORDER_HNS - 1, false).is_none());
-        reorder.audio_packet(&AacPacket {
-            data: vec![1],
-            start_sample: 0,
-            time_100ns: 15,
-        });
-        assert_eq!(reorder.pop(17, false), Some(frame(10)));
-        assert!(reorder.pop(19 + REORDER_HNS, false).is_none());
-        assert_eq!(reorder.pop(20 + REORDER_HNS, false), Some(frame(20)));
+        assert!(reorder.pop(10 + REORDER_HNS - 1, false, None).is_none());
+        let audio_through = Some(15);
+        assert_eq!(reorder.pop(17, false, audio_through), Some(frame(10)));
+        assert!(
+            reorder
+                .pop(19 + REORDER_HNS, false, audio_through)
+                .is_none()
+        );
+        assert_eq!(
+            reorder.pop(20 + REORDER_HNS, false, audio_through),
+            Some(frame(20))
+        );
         // The bound is time, not a picture count: 360 pictures (a second at 360 Hz, all
         // after the sound so far) within the age limit wait.
         let at = |i: i64| 100 + i * 10_000;
         for i in 0..360 {
             reorder.push(frame(at(i)));
         }
-        assert!(reorder.pop(at(0) + REORDER_HNS - 1, false).is_none());
-        assert_eq!(reorder.pop(at(0) + REORDER_HNS, false), Some(frame(at(0))));
+        assert!(
+            reorder
+                .pop(at(0) + REORDER_HNS - 1, false, audio_through)
+                .is_none()
+        );
+        assert_eq!(
+            reorder.pop(at(0) + REORDER_HNS, false, audio_through),
+            Some(frame(at(0)))
+        );
         // The byte cap still releases the oldest at once.
         reorder.push(EncodedFrame {
             data: vec![0; REORDER_BYTES],
             ..frame(at(360))
         });
-        assert_eq!(reorder.pop(0, false), Some(frame(at(1))));
-        assert_eq!(reorder.pop(0, true), Some(frame(at(2))));
+        assert_eq!(reorder.pop(0, false, audio_through), Some(frame(at(1))));
+        assert_eq!(reorder.pop(0, true, audio_through), Some(frame(at(2))));
     }
 }

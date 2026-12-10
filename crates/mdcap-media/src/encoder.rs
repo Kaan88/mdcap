@@ -1009,14 +1009,27 @@ impl Encoder {
         force_key: bool,
         out: &mut Vec<EncodedFrame>,
     ) -> Result<Submit, EncoderError> {
+        self.submit_with_key_wait(texture, time, force_key, FORCE_KEY_WAIT, out)
+    }
+
+    /// Like `submit`, with a caller-supplied budget for waiting on earlier pictures.
+    pub fn submit_with_key_wait(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        time: i64,
+        force_key: bool,
+        wait: Duration,
+        out: &mut Vec<EncodedFrame>,
+    ) -> Result<Submit, EncoderError> {
         self.run(|enc| {
             enc.poll_events(out)?;
             if force_key
                 && enc.in_flight() > 0
-                && !wait_until(FORCE_KEY_WAIT, || {
-                    enc.poll_events(out)?;
-                    Ok(enc.in_flight() == 0)
-                })?
+                && (wait.is_zero()
+                    || !wait_until(wait, || {
+                        enc.poll_events(out)?;
+                        Ok(enc.in_flight() == 0)
+                    })?)
             {
                 return Ok(Submit::KeyWait);
             }

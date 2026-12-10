@@ -28,7 +28,7 @@ pub(super) struct TestWindow {
 
 impl TestWindow {
     fn spawn() -> Self {
-        Self::open(100, 100, false)
+        Self::open(100, 100, true)
     }
 
     pub(super) fn open(x: i32, y: i32, topmost: bool) -> Self {
@@ -156,7 +156,9 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                     l.0 as i32,
                     SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
                 )
-                .is_ok(),
+                .is_ok()
+                    && InvalidateRect(Some(hwnd), None, false).as_bool()
+                    && UpdateWindow(hwnd).as_bool(),
             )),
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
@@ -196,11 +198,24 @@ fn live_window_accept_resize_and_close_keeps_the_clip() {
     let window = TestWindow::spawn();
     let mut recorder = Recorder::spawn();
     let selection = window.arm(&mut recorder);
-    recorder.accept(selection);
+    recorder.accept_with(
+        selection,
+        Options {
+            frame_rate: FrameRate::Display,
+            countdown: false,
+            cursor: false,
+            ..Options::default()
+        },
+    );
     let initial = recorder.until(|s| s.durable.fragments >= 2);
     window.resize(800, 300);
+    // Let DWM resize the redirection surface, then paint into the new surface.
+    thread::sleep(Duration::from_millis(80));
+    window.flash(false);
     let grown = recorder.until(|s| s.durable.end_100ns >= initial.elapsed_100ns + 15_000_000);
     window.resize(200, 100);
+    thread::sleep(Duration::from_millis(80));
+    window.flash(false);
     let shrunk = recorder.until(|s| s.durable.end_100ns >= grown.elapsed_100ns + 15_000_000);
     drop(window);
 
@@ -279,6 +294,27 @@ fn assert_pixel(frame: &[u8], x: usize, y: usize, expected: [u8; 3]) {
 }
 
 #[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_resize_before_accept_uses_the_same_canvas_in_media_and_journal() {
+    let window = TestWindow::spawn();
+    let mut recorder = Recorder::spawn();
+    let selection = window.arm(&mut recorder);
+    window.resize(620, 270);
+    recorder.accept(selection);
+    recorder.until(|status| status.durable.fragments >= 2);
+    drop(window);
+    let done = recorder.until(|status| status.phase == Phase::Finished);
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(clip).unwrap()).unwrap();
+    let video = movie.video().unwrap();
+    assert_eq!((video.width, video.height), (620, 270));
+    assert!(recorder.records().iter().any(|record| matches!(
+        record, Record::Created { id, width: 620, height: 270, .. } if Some(*id) == done.capture_id
+    )));
+    recorder.disconnect_and_wait();
+}
+
+#[test]
 #[ignore = "requires a Windows desktop"]
 fn live_window_closed_before_accept_discards_empty() {
     let window = TestWindow::spawn();
@@ -303,9 +339,10 @@ fn live_window_hidden_before_accept_reports_minimized() {
     // SAFETY: The test window remains alive and its owner thread pumps messages.
     assert!(unsafe { ShowWindow(window.hwnd(), SW_HIDE) }.as_bool());
     recorder.accept(selection);
-    let failed = recorder.until(|s| s.phase == Phase::Failed);
-    assert_eq!(failed.reason, Some(Reason::TargetMinimized));
+    let done = recorder.until(|s| s.phase == Phase::Discarded);
+    assert_eq!(done.reason, Some(Reason::TargetMinimized));
     assert!(find_file(&recorder.root, CLIP_FILE).is_none());
+    assert!(unfinished_recordings(&recorder.root).unwrap().is_empty());
     recorder.disconnect_and_wait();
 }
 

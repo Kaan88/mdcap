@@ -50,6 +50,13 @@ impl RecordingView {
             format!("{operation}: {detail} (code {code:?})")
         };
         let notice = match (&status.phase, &status.reason, status.kept_100ns) {
+            (Phase::Finished, _, Some(_)) => Some((
+                10,
+                Notice {
+                    text: "Recording saved. The library entry is pending recovery.".into(),
+                    detail: None,
+                },
+            )),
             (
                 Phase::Failed,
                 Some(Reason::DiscardFailed {
@@ -106,9 +113,11 @@ impl RecordingView {
             ) => Some((
                 3,
                 Notice {
-                    text: format!(
-                        "Recording failed: could not {operation}. Details are in the log."
-                    ),
+                    text: if detail == mdcap_model::recording::MEDIA_FEATURE_PACK_REQUIRED {
+                        detail.clone()
+                    } else {
+                        format!("Recording failed: could not {operation}. Details are in the log.")
+                    },
                     detail: Some(diagnostic(operation, detail, *code)),
                 },
             )),
@@ -124,10 +133,29 @@ impl RecordingView {
                     },
                 ))
             }
-            (_, Some(Reason::DiskLow { .. }), _) => Some((
+            (
+                Phase::Stopping | Phase::Discarding | Phase::Discarded,
+                Some(Reason::TargetMinimized),
+                _,
+            ) => Some((
+                8,
+                Notice {
+                    text: Reason::TargetMinimized
+                        .window_start_notice()
+                        .unwrap()
+                        .into(),
+                    detail: None,
+                },
+            )),
+            (_, Some(Reason::DiskLow { free_bytes }), _) => Some((
                 1,
                 Notice {
-                    text: "Recording stopped: disk space is low.".into(),
+                    text: if *free_bytes == 0 {
+                        "Recording stopped: free disk space is unavailable or exhausted."
+                    } else {
+                        "Recording stopped: disk space is low."
+                    }
+                    .into(),
                     detail: None,
                 },
             )),
@@ -156,7 +184,7 @@ impl RecordingView {
             )),
             _ => None,
         };
-        let notice = notice.and_then(|(kind, notice)| {
+        let mut take_notice = |(kind, notice)| {
             let key = (status.session.0, kind);
             if self.notices.contains(&key) {
                 None
@@ -164,7 +192,32 @@ impl RecordingView {
                 self.notices.push(key);
                 Some(notice)
             }
-        });
+        };
+        let mut notice = notice.and_then(&mut take_notice);
+        if matches!(
+            status.phase,
+            Phase::Finalizing | Phase::Finished | Phase::Failed
+        ) && let Some(detail) = &status.sound_warning
+            && let Some(sound) = take_notice((
+                9,
+                Notice {
+                    text: "System sound is missing or incomplete in this recording.".into(),
+                    detail: Some(detail.clone()),
+                },
+            ))
+        {
+            if let Some(existing) = &mut notice {
+                existing.text.push(' ');
+                existing.text.push_str(&sound.text);
+                let diagnostic = existing.detail.get_or_insert_with(String::new);
+                if !diagnostic.is_empty() {
+                    diagnostic.push('\n');
+                }
+                diagnostic.push_str(detail);
+            } else {
+                notice = Some(sound);
+            }
+        }
         let was_active = self.active();
         self.status = Some(status);
         if !self.active() {
@@ -322,6 +375,30 @@ mod tests {
         view.update(finish, 0);
         assert_eq!(view.key_action(false, true), KeyAction::Ignore);
     }
+    #[test]
+    fn sound_warning_waits_until_admission_is_closed() {
+        let mut view = RecordingView::default();
+        let mut status = status(Phase::Running);
+        status.sound_warning = Some("loopback ended".into());
+        assert!(view.update(status.clone(), 0).is_none());
+        status.sequence += 1;
+        status.phase = Phase::Stopping;
+        status.reason = Some(Reason::DiskLow { free_bytes: 123 });
+        assert!(
+            view.update(status.clone(), 0)
+                .unwrap()
+                .text
+                .contains("disk space")
+        );
+        status.sequence += 1;
+        status.phase = Phase::Finalizing;
+        let notice = view.update(status.clone(), 0).unwrap();
+        assert!(notice.text.contains("System sound"));
+        assert_eq!(notice.detail.as_deref(), Some("loopback ended"));
+        status.sequence += 1;
+        assert!(view.update(status, 0).is_none());
+    }
+
     #[test]
     fn low_disk_notice_is_once_and_does_not_claim_completion() {
         let mut view = RecordingView::default();

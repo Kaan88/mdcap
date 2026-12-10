@@ -18,7 +18,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::Error;
-use crate::movie::Movie;
+use crate::movie::{Movie, init_segment};
 use crate::reader::{drive, validate};
 use crate::scan::{Scan, Scanned};
 
@@ -83,13 +83,34 @@ pub fn read_fragmented_index<R: Read + Seek>(file: &mut R) -> io::Result<Fragmen
 
 /// Whether the whole file is a valid initialization segment with no media fragments.
 pub fn is_init_only<R: Read + Seek>(file: &mut R) -> io::Result<bool> {
-    let (scanned, len) = scan_file(file)?;
-    Ok(scanned.problem.is_none()
+    let len = file.seek(SeekFrom::End(0))?;
+    let mut scan = Scan::recording(len);
+    drive(file, &mut scan)?;
+    let fragmented = scan.has_fragment_defaults();
+    let scanned = scan.into_result();
+    Ok(fragmented
+        && scanned.problem.is_none()
         && scanned.whole_end == len
         && scanned.fragments == 0
-        && scanned
-            .movie
-            .is_some_and(|movie| movie.tracks.iter().all(|track| track.samples.is_empty())))
+        && matches_recording_init(file, scanned.movie.as_ref(), len)?)
+}
+
+/// Checks the complete prefix against the recorder's initialization layout before deleting
+/// a nonempty part. Parsing just the track descriptions does not establish that it has no media.
+pub fn matches_recording_init<R: Read + Seek>(
+    file: &mut R,
+    movie: Option<&Movie>,
+    init_len: u64,
+) -> io::Result<bool> {
+    let Some(movie) = movie else { return Ok(false) };
+    let expected = init_segment(movie);
+    if init_len != expected.len() as u64 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut actual = vec![0; expected.len()];
+    file.read_exact(&mut actual)?;
+    Ok(actual == expected)
 }
 
 fn scan_file<R: Read + Seek>(file: &mut R) -> io::Result<(Scanned, u64)> {

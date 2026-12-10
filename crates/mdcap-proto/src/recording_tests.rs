@@ -75,6 +75,7 @@ fn populated_status(phase: Phase) -> Status {
             code: Some(i32::MIN),
         }),
         sound_level: None,
+        sound_warning: None,
         kept_100ns: None,
     }
 }
@@ -672,6 +673,7 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
         }),
         kept_100ns: None,
         sound_level: None,
+        sound_warning: None,
     };
     for (line, expected) in [
         (
@@ -1118,6 +1120,18 @@ fn typed_reasons_and_sound_level_round_trip_with_stable_fields() {
         ..populated_status(Phase::Finished)
     });
     assert!(none.encode().unwrap().ends_with("\ttarget-closed\n"));
+}
+
+#[test]
+fn sound_warning_round_trips_with_a_stop_reason_and_optional_kept_duration() {
+    for kept_100ns in [None, Some(1_000_000)] {
+        response_round_trip(FromRecorder::Status(Status {
+            reason: Some(Reason::TargetClosed),
+            sound_warning: Some("loopback\tended\nbefore Stop".into()),
+            kept_100ns,
+            ..populated_status(Phase::Finished)
+        }));
+    }
 }
 
 #[test]

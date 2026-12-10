@@ -10,6 +10,9 @@ pub(super) fn effect_failure(effect: Effect, reason: Reason) -> WorkerEvent {
         {
             WorkerEvent::TargetClosed
         }
+        Effect::PrepareMedia(_) | Effect::StartAdmission if reason == Reason::TargetMinimized => {
+            WorkerEvent::StartWindowUnavailable
+        }
         Effect::Reserve { .. } => WorkerEvent::ReservationFailed(reason),
         Effect::Discard | Effect::DiscardEmpty => WorkerEvent::DiscardFailed(reason),
         _ => WorkerEvent::Failed(reason),
@@ -45,6 +48,22 @@ pub(super) struct Hooks {
 }
 
 impl Hooks {
+    pub(super) fn require_media_foundation(&self) -> Result<(), Reason> {
+        #[cfg(test)]
+        {
+            if self.has_fault(InjectedFault::MissingMediaFoundation) {
+                return Err(diagnostic(
+                    "prepare recording",
+                    mdcap_model::recording::MEDIA_FEATURE_PACK_REQUIRED,
+                ));
+            }
+            if self.is_fixture() {
+                return Ok(());
+            }
+        }
+        crate::mf::require().map_err(|detail| diagnostic("prepare recording", detail))
+    }
+
     pub(super) fn start_file(
         &self,
         recording: &StartedRecording,
@@ -60,12 +79,16 @@ impl Hooks {
             }
             Some(
                 fault @ (InjectedFault::DiskFull
+                | InjectedFault::SlowLiveDisk
                 | InjectedFault::SlowStop
                 | InjectedFault::StalledStop
                 | InjectedFault::StalledCheckpoint),
             ) => {
                 let mut limits = QueueLimits::default();
-                if matches!(fault, InjectedFault::StalledStop) {
+                if matches!(fault, InjectedFault::SlowLiveDisk) {
+                    // Exercise admission refusal without shortening the production watchdog.
+                    limits.max_bytes = 1;
+                } else if matches!(fault, InjectedFault::StalledStop) {
                     limits.max_age = Duration::from_millis(600);
                 }
                 if matches!(fault, InjectedFault::StalledCheckpoint) {
@@ -137,10 +160,15 @@ impl Hooks {
     pub(super) fn close_before_start(&self) -> bool {
         matches!(self.fault, Some(InjectedFault::PreparedTargetClosed))
     }
+
+    #[cfg(test)]
+    pub(super) fn has_fault(&self, fault: InjectedFault) -> bool {
+        self.fault == Some(fault)
+    }
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::record) enum InjectedFault {
     LowDisk,
     Encoder,
@@ -148,8 +176,14 @@ pub(in crate::record) enum InjectedFault {
     SlowStop,
     StalledStop,
     StalledCheckpoint,
+    SlowPauseSeal,
     StopBeforeDrain,
     PreparedTargetClosed,
+    SlowLiveDisk,
+    NoInitialIdr,
+    InvalidAudioConfig,
+    FinalAudioFailure,
+    MissingMediaFoundation,
 }
 
 #[cfg(test)]
@@ -188,6 +222,10 @@ struct TestSink {
 
 #[cfg(test)]
 impl mdcap_library::BatchSink for TestSink {
+    fn recording_file(&self) -> Option<&std::fs::File> {
+        Some(self.file.file())
+    }
+
     fn write(
         &mut self,
         batch: mdcap_mux::sink::FragmentBatch,
@@ -195,6 +233,7 @@ impl mdcap_library::BatchSink for TestSink {
         use std::io::Write;
         if batch.byte_len() != 0 {
             match (self.fault, self.written) {
+                (InjectedFault::SlowLiveDisk, 2) => thread::sleep(Duration::from_secs(12)),
                 (InjectedFault::SlowStop, 1) => thread::sleep(Duration::from_millis(5500)),
                 (InjectedFault::StalledStop, 2) => loop {
                     thread::park();
