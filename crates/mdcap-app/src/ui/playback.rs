@@ -29,6 +29,22 @@ use std::{
 /// together. Three keeps the worker a refresh or two ahead of the clock without holding
 /// many decoder surfaces.
 pub(super) const QUEUE_DEPTH: usize = 3;
+pub(super) type CleanPoints = Arc<[(i64, usize)]>;
+
+/// Sorted by presentation time but carrying the decode-order index.
+pub(super) fn clean_points(track: &Track, current: impl Fn() -> bool) -> Option<CleanPoints> {
+    let mut keys = Vec::new();
+    for (i, sample) in track.samples.iter().enumerate() {
+        if i % 4096 == 0 && !current() {
+            return None;
+        }
+        if sample.key {
+            keys.push((pts(sample, track.timescale), i));
+        }
+    }
+    keys.sort_unstable();
+    Some(keys.into())
+}
 
 /// The preview's time base while a recording plays: the recording timestamp that was on
 /// screen when the monotonic clock `started`. Timestamps are in 100 ns units, as in the
@@ -216,6 +232,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    #[cfg(test)]
     pub fn start(
         path: PathBuf,
         movie: Arc<Movie>,
@@ -224,14 +241,36 @@ impl Worker {
         Self::start_with_backend(path, movie, None, deliver)
     }
 
+    #[cfg(test)]
     pub fn start_with_backend(
         path: PathBuf,
         movie: Arc<Movie>,
         backend: Option<Backend>,
         deliver: impl Fn(Reply) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_preview(path, movie, None, backend, deliver, || {})
+    }
+
+    pub fn start_indexed(
+        path: PathBuf,
+        movie: Arc<Movie>,
+        keys: CleanPoints,
+        deliver: impl Fn(Reply) + Send + 'static,
+        stopped: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_preview(path, movie, Some(keys), None, deliver, stopped)
+    }
+
+    fn start_preview(
+        path: PathBuf,
+        movie: Arc<Movie>,
+        keys: Option<CleanPoints>,
+        backend: Option<Backend>,
+        deliver: impl Fn(Reply) + Send + 'static,
+        stopped: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
         Self::spawn(move |work| {
-            let mut preview = Preview::open(path, &movie, backend, || {
+            let mut preview = Preview::open(path, &movie, keys, backend, || {
                 !work.closed.load(Ordering::Acquire)
             });
             serve(
@@ -242,6 +281,8 @@ impl Worker {
                 },
                 deliver,
             );
+            drop(preview);
+            stopped();
         })
     }
 
@@ -363,14 +404,14 @@ fn too_late(pts: i64, wanted: Option<i64>) -> bool {
 struct Index<'a> {
     track: &'a Track,
     // One entry per clean point, sharing the sample table with the editor.
-    keys: Vec<(i64, usize)>,
+    keys: CleanPoints,
     config: DecoderConfig,
     raster: (u32, u32),
     crop: Crop,
 }
 
 impl<'a> Index<'a> {
-    fn new(track: &'a Track, current: impl Fn() -> bool) -> Result<Self, Failure> {
+    fn new(track: &'a Track, keys: Option<CleanPoints>, current: impl Fn() -> bool) -> Result<Self, Failure> {
         if !matches!(track.entry.get(4..8), Some(b"avc1" | b"avc3")) {
             return Err(Failure::DecoderMissing(
                 "This recording's video codec is unavailable in the preview.".into(),
@@ -384,19 +425,11 @@ impl<'a> Index<'a> {
             width: aperture.width,
             height: aperture.height,
         };
-        let mut keys = Vec::new();
-        for (i, sample) in track.samples.iter().enumerate() {
-            if i % 4096 == 0 && !current() {
-                return Err(Failure::playback("Preview closed"));
-            }
-            if sample.key {
-                keys.push((pts(sample, track.timescale), i));
-            }
-        }
+        let keys = keys.or_else(|| clean_points(track, current))
+            .ok_or_else(|| Failure::playback("Preview closed"))?;
         if keys.is_empty() {
             return Err(Failure::playback("Recording has no clean point"));
         }
-        keys.sort_unstable();
         Ok(Self {
             track,
             keys,
@@ -495,13 +528,14 @@ impl<'a> Preview<'a> {
     fn open(
         path: PathBuf,
         movie: &'a Movie,
+        keys: Option<CleanPoints>,
         backend: Option<Backend>,
         current: impl Fn() -> bool,
     ) -> Result<Self, Failure> {
         let track = movie
             .video()
             .ok_or_else(|| Failure::playback("Recording has no video track"))?;
-        let index = Index::new(track, current)?;
+        let index = Index::new(track, keys, current)?;
         let file = File::open(path).map_err(Failure::playback)?;
         let (recycle, buffers) = mpsc::sync_channel(QUEUE_DEPTH + 1);
         Ok(Self {
@@ -817,7 +851,7 @@ mod tests {
         samples[2].cto = samples[2].duration as i32 / 2;
         samples[3].key = false;
         let second_key = pts(&samples[2], track.timescale);
-        let index = Index::new(track, || true).unwrap();
+        let index = Index::new(track, None, || true).unwrap();
         assert_eq!(index.clean_point(second_key - 1), 0);
         assert_eq!(index.clean_point(second_key), 2);
         assert_eq!(index.clean_point(i64::MAX), 2);

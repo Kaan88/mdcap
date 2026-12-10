@@ -3,8 +3,7 @@
 //! polled or timed: the strip fills while pictures keep arriving and then sits still. Tiles
 //! are cached until the layout (tile count or size) changes.
 
-use super::playback::{Action, Reply, Worker, pts};
-use mdcap_mux::movie::Track;
+use super::playback::{Action, Reply, Worker};
 use mdshared_text::bitmap::Bitmap;
 use std::io;
 
@@ -26,24 +25,11 @@ pub(super) fn tile_time(index: usize, count: usize, duration: i64) -> i64 {
     (((index as f64 + 0.5) / count.max(1) as f64) * duration as f64) as i64
 }
 
-/// The times of the clean points, sorted: a tile is a picture at one of them, so making it
-/// is a single decode and not a run from the clean point before the middle of the tile.
-pub(super) fn key_times(track: &Track) -> Vec<i64> {
-    let mut keys: Vec<_> = track
-        .samples
-        .iter()
-        .filter(|s| s.key)
-        .map(|s| pts(s, track.timescale))
-        .collect();
-    keys.sort_unstable();
-    keys
-}
-
 /// The clean point at or before `t` (the first one when `t` is before them all).
-fn snap(keys: &[i64], t: i64) -> i64 {
-    keys.partition_point(|&k| k <= t)
+fn snap(keys: &[(i64, usize)], t: i64) -> i64 {
+    keys.partition_point(|&(pts, _)| pts <= t)
         .checked_sub(1)
-        .map_or_else(|| keys.first().copied().unwrap_or(t), |i| keys[i])
+        .map_or_else(|| keys.first().map_or(t, |key| key.0), |i| keys[i].0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,21 +40,17 @@ struct Layout {
 
 /// Makes the tiles with a second decoder that lives only while there is something to make:
 /// it is dropped when the strip is full or has failed, and made again for a new layout.
-/// Nothing is requested while a recording plays, so the strip never competes with the
-/// picture; [`kick`](Thumbs::kick) goes on when it stops.
+/// The strip cancels outstanding work during playback and scrubbing. It can resume
+/// filling once the old decoder has retired.
 #[derive(Default)]
 pub(super) struct Thumbs {
     worker: Option<Worker>,
+    retiring: bool,
     failed: bool,
     layout: Option<Layout>,
-    /// A layout asked for while a tile was being made. It is taken up when that tile
-    /// arrives, so a window being resized restarts the strip at most once per tile.
-    wanted: Option<Layout>,
     tiles: Vec<Option<Bitmap>>,
     next: usize,
     in_flight: bool,
-    duration: i64,
-    keys: Option<Vec<i64>>,
 }
 
 impl Thumbs {
@@ -76,35 +58,39 @@ impl Thumbs {
         &self.tiles
     }
 
-    /// Lays the strip out for `width`. A new layout starts the tiles again from the left.
-    /// `keys` lists the clean points (asked for once) and `start` makes the worker.
-    #[allow(clippy::too_many_arguments)]
-    pub fn layout(
+    pub fn cancel(&mut self) {
+        if self.worker.take().is_some() {
+            self.retiring = true;
+        }
+        self.in_flight = false;
+    }
+
+    pub fn stopped(&mut self) {
+        self.retiring = false;
+    }
+
+    /// Advance the current layout by one tile if no other tile is in flight.
+    pub fn advance(
         &mut self,
-        width: f32,
-        aspect: f32,
-        scale: f32,
+        geometry: (f32, f32, f32),
         duration: i64,
-        playing: bool,
-        keys: impl FnOnce() -> Vec<i64>,
+        keys: &[(i64, usize)],
         start: impl FnOnce() -> io::Result<Worker>,
     ) {
+        let (width, aspect, scale) = geometry;
         if self.failed || duration <= 0 || width < 1. {
             return;
         }
         let (count, bounds) = tile_layout(width, aspect, scale);
         let layout = Layout { count, bounds };
-        if self.layout == Some(layout) {
-            self.wanted = None;
-            return;
+        if self.layout != Some(layout) {
+            self.cancel();
+            self.layout = Some(layout);
+            self.tiles = vec![None; layout.count];
+            self.next = 0;
         }
-        if self.in_flight {
-            self.wanted = Some(layout);
+        if self.retiring || self.in_flight || self.next >= count {
             return;
-        }
-        self.duration = duration;
-        if self.keys.is_none() {
-            self.keys = Some(keys());
         }
         if self.worker.is_none() {
             match start() {
@@ -115,39 +101,13 @@ impl Thumbs {
                 }
             }
         }
-        self.begin(layout);
-        self.request(playing);
-    }
-
-    fn begin(&mut self, layout: Layout) {
-        self.layout = Some(layout);
-        self.wanted = None;
-        self.tiles = vec![None; layout.count];
-        self.next = 0;
-    }
-
-    fn request(&mut self, playing: bool) {
-        if playing || self.in_flight {
-            return;
-        }
-        let (Some(worker), Some(layout), Some(keys)) = (&self.worker, self.layout, &self.keys)
-        else {
-            return;
-        };
-        if self.next < layout.count {
-            let time = snap(keys, tile_time(self.next, layout.count, self.duration));
-            worker.request(Action::Seek(time), layout.bounds);
-            self.in_flight = true;
-        }
-    }
-
-    /// Goes on with the tiles when nothing is playing.
-    pub fn kick(&mut self, playing: bool) {
-        self.request(playing);
+        let time = snap(keys, tile_time(self.next, count, duration));
+        self.worker.as_ref().expect("active strip worker").request(Action::Seek(time), bounds);
+        self.in_flight = true;
     }
 
     /// A tile arrived. Whether the strip changed and wants drawing.
-    pub fn receive(&mut self, reply: Reply, playing: bool) -> bool {
+    pub fn receive(&mut self, reply: Reply) -> bool {
         if !self
             .worker
             .as_ref()
@@ -158,31 +118,24 @@ impl Thumbs {
         self.in_flight = false;
         let mut drawn = false;
         match reply.result {
-            Ok(Some(frame)) if self.wanted.is_none() => {
+            Ok(Some(frame)) => {
                 if let Some(slot) = self.tiles.get_mut(self.next) {
                     *slot = Some(frame.picture.clone());
                 }
                 drawn = true;
             }
-            Ok(_) => {}
+            Ok(None) => {}
             // A strip that cannot be made stays blank; playback reports its own problems.
             Err(_) => {
                 self.failed = true;
-                self.worker = None;
+                self.cancel();
                 return false;
             }
         }
-        if let Some(layout) = self.wanted.take() {
-            self.begin(layout);
-            drawn = true;
-        } else {
-            self.next += 1;
-        }
+        self.next += 1;
         if self.layout.is_some_and(|layout| self.next >= layout.count) {
             // Full: the decoder and its surfaces are let go.
-            self.worker = None;
-        } else {
-            self.request(playing);
+            self.cancel();
         }
         drawn
     }
@@ -205,13 +158,32 @@ mod tests {
 
     #[test]
     fn tiles_snap_to_the_clean_point_at_or_before() {
-        let keys = [100, 500, 900];
+        let keys = [(100, 0), (500, 4), (900, 8)];
         assert_eq!(snap(&keys, 50), 100);
         assert_eq!(snap(&keys, 100), 100);
         assert_eq!(snap(&keys, 499), 100);
         assert_eq!(snap(&keys, 501), 500);
         assert_eq!(snap(&keys, 5000), 900);
         assert_eq!(snap(&[], 7), 7);
+    }
+
+    #[test]
+    fn a_cancelled_strip_waits_for_decoder_retirement() {
+        let mut thumbs = Thumbs {
+            retiring: true,
+            ..Thumbs::default()
+        };
+        let geometry = (300., 16. / 9., 1.);
+        thumbs.advance(geometry, 100, &[(0, 0)], || {
+            panic!("the previous decoder is still retiring");
+        });
+        thumbs.stopped();
+        let mut started = false;
+        thumbs.advance(geometry, 100, &[(0, 0)], || {
+            started = true;
+            Err(io::Error::other("test decoder unavailable"))
+        });
+        assert!(started);
     }
 
     #[test]
