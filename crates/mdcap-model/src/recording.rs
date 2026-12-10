@@ -210,6 +210,8 @@ pub enum Reason {
     TargetClosed,
     /// The recorded window was minimized. The recording is paused until an explicit resume.
     TargetMinimized,
+    /// The controls failed and no tray reattached before the grace period elapsed.
+    ControlsUnavailable,
     /// The reason kind and raw payload fields reported by a newer recorder.
     Unknown { kind: String, fields: Vec<String> },
 }
@@ -228,13 +230,13 @@ impl Reason {
 
     /// A typed notice from the worker rather than a diagnostic or an unreadable newer reason.
     pub fn is_stop_notice(&self) -> bool {
-        matches!(self, Self::DiskLow { .. } | Self::TargetClosed)
+        matches!(self, Self::DiskLow { .. } | Self::TargetClosed | Self::ControlsUnavailable)
     }
 
     pub fn is_notice(&self) -> bool {
         matches!(
             self,
-            Self::DiskLow { .. } | Self::TargetClosed | Self::TargetMinimized
+            Self::DiskLow { .. } | Self::TargetClosed | Self::TargetMinimized | Self::ControlsUnavailable
         )
     }
 }
@@ -370,6 +372,8 @@ pub enum WorkerEvent {
     TargetClosed,
     /// The recorded window was minimized. Pauses until the user resumes explicitly.
     TargetMinimized,
+    /// Stop and keep the take after the controls grace period expires.
+    ControlsUnavailableStop,
     /// Recent sound level in percent. Values above 100 are clamped. The worker rate-limits to a
     /// few updates per second and the owner coalesces pushes to clients.
     SoundLevel(u8),
@@ -890,6 +894,7 @@ impl Recorder {
                 Ok(Some(self.stop_with(Reason::DiskLow { free_bytes })))
             }
             TargetClosed if is_active(phase) => Ok(Some(self.stop_with(Reason::TargetClosed))),
+            ControlsUnavailableStop if is_active(phase) => Ok(Some(self.stop_with(Reason::ControlsUnavailable))),
             TargetMinimized if matches!(phase, Phase::Starting | Phase::Running) => {
                 self.status.desired = Some(DesiredState::Paused);
                 // Replaces a diagnostic warning, but never a stop notice.
@@ -916,7 +921,7 @@ impl Recorder {
                 self.status.sound_level = Some(level.min(100));
                 Ok(None)
             }
-            DiskLow { .. } | TargetClosed | TargetMinimized | SoundLevel(_)
+            DiskLow { .. } | TargetClosed | TargetMinimized | ControlsUnavailableStop | SoundLevel(_)
                 if self.options.is_some() =>
             {
                 // Late events racing a stop, a discard, a failure or an earlier pause, and levels

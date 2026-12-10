@@ -102,6 +102,7 @@ pub(super) struct Controls {
     status: Arc<Mutex<Status>>,
     hwnd: isize,
     closing: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 impl Controls {
     pub(super) fn start(
@@ -142,6 +143,7 @@ impl Controls {
                 status,
                 hwnd,
                 closing,
+                thread: Some(thread),
             }),
             Ok(Err(error)) => {
                 let _ = thread.join();
@@ -174,6 +176,7 @@ impl Controls {
 impl Drop for Controls {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
+        let _ = self.thread.take();
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(self.hwnd as *mut _)),
@@ -250,6 +253,18 @@ fn action_at(
     } else {
         None
     }
+}
+fn accept_presented_confirmation(displayed: &mut Option<u64>, next: Option<u64>, presented: bool) -> bool {
+    if presented && *displayed != next {
+        *displayed = next;
+        true
+    } else {
+        false
+    }
+}
+
+fn checked_click(pressed: Option<Action>, hit: Option<Action>, displayed: Option<u64>, current: Option<u64>, failed: bool) -> Option<Action> {
+    if !failed && displayed == current { pressed.filter(|action| Some(*action) == hit) } else { None }
 }
 fn bounds(target: Target) -> Option<(Rect, mdcap_capture::Display)> {
     match target {
@@ -818,10 +833,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .discard_confirmation;
-                        if !s.failed
-                            && current == s.confirm_visible
-                            && let Some(action) =
-                                s.pressed.take().filter(|pressed| Some(*pressed) == hit)
+                        if let Some(action) = checked_click(s.pressed.take(), hit, s.confirm_visible, current, s.failed)
                         {
                             (s.callback)(action);
                         }
@@ -872,9 +884,9 @@ unsafe fn paint(hwnd: HWND) {
                 };
                 let presented = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view)
                     .is_some_and(|sprite| present(hwnd, &sprite).is_ok());
+                let flipped = accept_presented_confirmation(&mut s.confirm_visible, confirm, presented);
                 if !presented { controls_failed(s); }
-                else if s.confirm_visible != confirm {
-                    s.confirm_visible = confirm;
+                else if flipped {
                     s.flipped = Instant::now();
                     s.pressed = None;
                     let _ = SetWindowTextW(hwnd, if confirm.is_some() { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else { w!("mdcap recording controls: Stop, Discard") });
@@ -942,6 +954,34 @@ unsafe fn present(hwnd: HWND, sprite: &mdcap_draw::Sprite) -> windows::core::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_controls_does_not_join_a_stuck_ui_thread() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let ui = thread::spawn(move || { let _ = blocked.recv(); });
+        let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3)).status().clone();
+        let controls = Controls { status: Arc::new(Mutex::new(status)), hwnd: 0, closing: Arc::new(AtomicBool::new(false)), thread: Some(ui) };
+        let (done, completed) = mpsc::channel();
+        let dropper = thread::spawn(move || { drop(controls); let _ = done.send(()); });
+        let returned = completed.recv_timeout(Duration::from_millis(300)).is_ok();
+        let _ = release.send(());
+        dropper.join().unwrap();
+        assert!(returned, "dropping controls waited for a stuck UI thread");
+    }
+    #[test]
+    fn failed_presentation_does_not_change_the_hit_map() {
+        let mut displayed = None;
+        assert!(!accept_presented_confirmation(&mut displayed, Some(7), false));
+        assert_eq!(action_at(460, 20, 96, 650, 44, displayed), Some(Action::Stop));
+        assert!(accept_presented_confirmation(&mut displayed, Some(7), true));
+        assert_eq!(action_at(460, 20, 96, 650, 44, displayed), Some(Action::Answer(true, 7)));
+    }
+
+    #[test]
+    fn stale_displayed_confirmation_cannot_answer_new_prompt() {
+        let old = Some(Action::Answer(true, 7));
+        assert_eq!(checked_click(old, old, Some(7), Some(8), false), None);
+        assert_eq!(checked_click(old, old, Some(7), Some(7), false), old);
+    }
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn minimized_window_hides_and_restores_recording_bar() {

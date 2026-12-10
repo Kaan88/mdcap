@@ -155,6 +155,13 @@ impl RecordingView {
                     detail: None,
                 },
             )),
+            (_, Some(Reason::ControlsUnavailable), _) => Some((
+                8,
+                Notice {
+                    text: "Recording stopped because its controls were unavailable.".into(),
+                    detail: None,
+                },
+            )),
             (
                 _,
                 Some(Reason::Diagnostic {

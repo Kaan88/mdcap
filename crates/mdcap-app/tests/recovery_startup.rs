@@ -28,6 +28,18 @@ const FIXTURE: &[u8] =
 const TIMEOUT: Duration = Duration::from_secs(10);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[test]
+fn controls_stop_notice_survives_until_tray_acknowledges() {
+    let root = Library::new();
+    let marker = root.path.join("controls-failsafe-notice");
+    fs::write(&marker, b"controls-unavailable-stop\n").unwrap();
+    assert!(root.run_startup(false).contains(&Event::ControlsUnavailableStop));
+    assert!(marker.exists());
+    assert!(root.startup().contains(&Event::ControlsUnavailableStop));
+    assert!(!marker.exists());
+    assert!(!root.startup().contains(&Event::ControlsUnavailableStop));
+}
+
 struct Library {
     path: PathBuf,
     instance: String,

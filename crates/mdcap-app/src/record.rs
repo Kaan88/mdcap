@@ -60,6 +60,7 @@ pub const IDLE_EXIT: Duration = Duration::from_secs(60);
 pub const ABANDON: Duration = Duration::from_secs(30);
 /// How often the control loop looks at the clock when no input arrives.
 const TICK: Duration = Duration::from_millis(500);
+const CONTROLS_GRACE: Duration = Duration::from_secs(10);
 /// Replies queued for one client before it counts as stuck and is dropped.
 pub const MAX_QUEUED: usize = 32;
 /// Frames and connection events waiting for the control thread.
@@ -129,6 +130,8 @@ pub(crate) struct Host<W: Effects> {
     pub(crate) library_identity: Option<String>,
     stop_on_picker_loss: bool,
     accepted_picker: Option<ClientId>,
+    controls_lost_since: Option<Instant>,
+    failsafe_triggered: bool,
 }
 
 impl<W: Effects> Host<W> {
@@ -149,6 +152,8 @@ impl<W: Effects> Host<W> {
             library_identity: None,
             stop_on_picker_loss: false,
             accepted_picker: None,
+            controls_lost_since: None,
+            failsafe_triggered: false,
         }
     }
 
@@ -223,6 +228,7 @@ impl<W: Effects> Host<W> {
             }
             if request.command == Command::Watch {
                 self.watchers.insert(client);
+                self.controls_lost_since = None;
                 if self.clients.len() == self.watchers.len() && self.alone_since.is_none() {
                     self.alone_since = Some(now);
                 }
@@ -283,6 +289,24 @@ impl<W: Effects> Host<W> {
                 || picker.identity.is_some_and(|identity| !is_alive(identity)))
         {
             return self.cancel_picker();
+        }
+        let status = self.recorder.status();
+        if status.controls_unavailable && self.watchers.is_empty()
+            && matches!(status.phase, Phase::Starting | Phase::Running | Phase::Paused)
+        {
+            let since = *self.controls_lost_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= CONTROLS_GRACE
+                && let Some(selection) = status.selection
+            {
+                self.failsafe_triggered = true;
+                return self.worker_update(WorkerUpdate {
+                    selection,
+                    settled: false,
+                    event: Some(WorkerEvent::ControlsUnavailableStop),
+                });
+            }
+        } else {
+            self.controls_lost_since = None;
         }
         Vec::new()
     }
@@ -570,6 +594,23 @@ fn publish_controls_ready<T>(ready: &mpsc::SyncSender<T>, result: T, wake: &mpsc
     let _ = ready.send(result);
     let _ = wake.try_send(Input::Ui);
 }
+fn start_controls_async<T: Send + 'static>(
+    start: impl FnOnce() -> io::Result<T> + Send + 'static,
+    wake: mpsc::SyncSender<Input>,
+    timeout: Duration,
+) -> (mpsc::Receiver<io::Result<T>>, Instant) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || publish_controls_ready(&tx, start(), &wake));
+    (rx, Instant::now() + timeout)
+}
+fn poll_controls_start<T>(rx: &mpsc::Receiver<io::Result<T>>, deadline: Instant, now: Instant) -> Option<io::Result<T>> {
+    match rx.try_recv() {
+        Ok(result) => Some(result),
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::Error::other("controls thread stopped"))),
+        Err(mpsc::TryRecvError::Empty) if now >= deadline => Some(Err(io::Error::other("controls startup timed out"))),
+        Err(mpsc::TryRecvError::Empty) => None,
+    }
+}
 
 #[cfg(not(test))]
 const INITIAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -847,6 +888,8 @@ fn serve_with_options<W: Effects>(
     let mut controls_starting = None;
     let (ui_actions, local_actions) = mpsc::channel();
     let mut controls_attempted = false;
+    let mut notice_write: Option<(mpsc::Receiver<io::Result<()>>, Instant)> = None;
+    let mut notice_started = false;
     loop {
         // `inputs` is still held here, so the channel never disconnects.
         let input = received.recv_timeout(next_tick.saturating_duration_since(Instant::now()));
@@ -873,6 +916,35 @@ fn serve_with_options<W: Effects>(
         if now >= next_tick {
             out.extend(host.tick(now, mdcap_capture::process_identity_is_alive));
             next_tick = now + TICK;
+        }
+        if host.failsafe_triggered && !notice_started {
+            notice_started = true;
+            let path = library.join("controls-failsafe-notice");
+            let (tx, rx) = mpsc::sync_channel(1);
+            thread::spawn(move || {
+                use std::io::Write;
+                let result = std::fs::OpenOptions::new().write(true).create_new(true)
+                    .open(path).and_then(|mut file| {
+                        file.write_all(b"controls-unavailable-stop\n")?;
+                        file.sync_all()
+                    }).or_else(|error| if error.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(error) });
+                let _ = tx.send(result);
+            });
+            notice_write = Some((rx, now + Duration::from_secs(2)));
+        }
+        if let Some((rx, deadline)) = &notice_write {
+            match rx.try_recv() {
+                Ok(result) => {
+                    if let Err(error) = result { eprintln!("record: cannot persist controls notice: {error}"); }
+                    notice_write = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => { notice_write = None; }
+                Err(mpsc::TryRecvError::Empty) if now >= *deadline => {
+                    eprintln!("record: controls notice write timed out");
+                    notice_write = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         while let Some(message) = out.pop_front() {
             match message {
@@ -916,29 +988,16 @@ fn serve_with_options<W: Effects>(
                     .recorder
                     .options()
                     .is_some_and(|options| options.sound != mdcap_model::recording::Sound::Off);
-                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-                std::thread::spawn(move || {
-                    let result =
+                controls_starting = Some(start_controls_async(move || {
                         ui::Controls::start(target, initial_status, sound_enabled, move |action| {
                             if actions.send(action).is_ok() {
                                 let _ = sender.try_send(Input::Ui);
                             }
-                        });
-                    publish_controls_ready(&ready_tx, result, &ready_wake);
-                });
-                controls_starting = Some((ready_rx, Instant::now() + Duration::from_secs(5)));
+                        })
+                }, ready_wake, Duration::from_secs(5)));
             }
             if let Some((rx, deadline)) = &controls_starting {
-                let result = match rx.try_recv() {
-                    Ok(result) => Some(result),
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        Some(Err(std::io::Error::other("controls thread stopped")))
-                    }
-                    Err(mpsc::TryRecvError::Empty) if Instant::now() >= *deadline => {
-                        Some(Err(std::io::Error::other("controls startup timed out")))
-                    }
-                    Err(mpsc::TryRecvError::Empty) => None,
-                };
+                let result = poll_controls_start(rx, *deadline, Instant::now());
                 if let Some(result) = result {
                     controls_starting = None;
                     match result {
@@ -977,7 +1036,7 @@ fn serve_with_options<W: Effects>(
             controls_starting = None;
             controls_attempted = false;
         }
-        if host.should_exit(Instant::now()) {
+        if notice_write.is_none() && host.should_exit(Instant::now()) {
             break;
         }
     }

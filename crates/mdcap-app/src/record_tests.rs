@@ -202,6 +202,41 @@ fn accept(host: &mut Host<FakeWorker>, client: &mut TestClient) -> String {
     line
 }
 
+#[test]
+fn failed_controls_stop_after_grace_unless_a_tray_attaches() {
+    for attach in [false, true] {
+        let root = scratch();
+        let mut host = host(&root);
+        host.connected(1);
+        let mut picker = TestClient::new(1);
+        arm(&mut host, &mut picker);
+        accept(&mut host, &mut picker);
+        assert_eq!(host.recorder().status().phase, Phase::Running);
+        let now = Instant::now();
+        // Temporary hiding emits no Unavailable event, so it cannot start the grace period.
+        host.tick(now + CONTROLS_GRACE + CONTROLS_GRACE, |_| true);
+        assert_eq!(host.recorder().status().phase, Phase::Running);
+        host.local(ui::Action::Unavailable);
+        host.tick(now, |_| true);
+        host.tick(now + CONTROLS_GRACE - Duration::from_millis(1), |_| true);
+        assert_eq!(host.recorder().status().phase, Phase::Running);
+        if attach {
+            host.connected(2);
+            let mut tray = TestClient::new(2);
+            assert!(send(&mut host, &mut tray, Command::Watch).0.is_ok());
+        }
+        host.tick(now + CONTROLS_GRACE, |_| true);
+        assert_eq!(host.recorder().status().phase == Phase::Running, attach);
+        if !attach {
+            assert_eq!(host.recorder().status().reason, Some(Reason::Diagnostic {
+                operation: "finish".into(), detail: "test worker has no media".into(), code: None,
+            }));
+        }
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 /// The phase in a status push.
 fn pushed_phase(line: &str) -> Phase {
     let FromRecorder::Status(status) = FromRecorder::decode(line).unwrap() else {
@@ -1080,6 +1115,21 @@ fn ready_controls_wake_the_recorder_loop() {
 }
 
 #[test]
+fn stuck_controls_startup_is_async_and_has_a_deadline() {
+    let (release, blocked) = mpsc::channel::<()>();
+    let releaser = thread::spawn(move || { thread::sleep(Duration::from_millis(600)); let _ = release.send(()); });
+    let (wake, _) = mpsc::sync_channel(1);
+    let started = Instant::now();
+    let (ready, deadline) = start_controls_async(move || { let _ = blocked.recv(); Ok(()) }, wake, Duration::from_millis(100));
+    let returned = started.elapsed() < Duration::from_millis(300);
+    let still_waiting = poll_controls_start(&ready, deadline, started).is_none();
+    let timed_out = poll_controls_start(&ready, deadline, deadline).is_some_and(|value| value.is_err());
+    releaser.join().unwrap();
+    assert!(returned, "controls startup blocked the recorder");
+    assert!(still_waiting && timed_out, "controls startup had no deadline");
+}
+
+#[test]
 fn snapshot_alone_does_not_register_a_client() {
     let instance = format!(
         "snapshot-client-{}-{}",
@@ -1614,6 +1664,21 @@ impl MediaTake {
         );
         std::fs::remove_dir_all(self.root).unwrap();
     }
+}
+
+#[test]
+fn controls_fail_safe_stops_and_publishes_the_recording() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.phase == Phase::Running && s.durable.fragments > 0);
+    take.host.local(ui::Action::Unavailable);
+    let now = Instant::now();
+    take.host.tick(now, |_| true);
+    take.host.tick(now + CONTROLS_GRACE, |_| true);
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Finished, "{done:?}");
+    assert_eq!(done.reason, Some(Reason::ControlsUnavailable));
+    assert!(take.movie().video().is_some());
+    take.complete();
 }
 
 #[test]

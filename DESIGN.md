@@ -963,7 +963,7 @@ and presented as layered windows with per-pixel alpha.
 The recording bar does not take focus, so its controls cannot currently be reached by keyboard;
 the recording hotkey and tray remain the keyboard-accessible stop routes.
 
-Owner decision (implementation pending): if the bar has a real presentation failure and no tray
+Owner decision: if the bar has a real presentation failure and no tray
 attaches or reattaches within approximately ten seconds, stop the recording normally and keep the
 file, never discard it. Preserve the reason so the tray can report it when it next attaches.
 Temporary hiding, including a minimized target or unavailable display geometry, does not trigger

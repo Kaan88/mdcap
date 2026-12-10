@@ -499,6 +499,7 @@ impl Line {
             }
             Some(Reason::TargetClosed) => self.field("target-closed"),
             Some(Reason::TargetMinimized) => self.field("target-minimized"),
+            Some(Reason::ControlsUnavailable) => self.field("controls-unavailable-stop"),
             Some(Reason::Unknown { kind, fields }) => {
                 self.unknown_token("reason_kind", kind, is_known_reason_kind(kind))?;
                 for field in fields {
@@ -768,6 +769,7 @@ impl<'line> Fields<'_, 'line> {
                 }
                 Some("target-closed") => Some(Reason::TargetClosed),
                 Some("target-minimized") => Some(Reason::TargetMinimized),
+                Some("controls-unavailable-stop") => Some(Reason::ControlsUnavailable),
                 Some("disk-low") if self.0.first().is_some_and(|f| f.parse::<u64>().is_ok()) => {
                     Some(Reason::DiskLow {
                         free_bytes: self.number("free_bytes")?,
@@ -805,7 +807,7 @@ impl<'line> Fields<'_, 'line> {
 fn is_known_reason_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "reason" | "discard-failed" | "disk-low" | "target-closed" | "target-minimized"
+        "reason" | "discard-failed" | "disk-low" | "target-closed" | "target-minimized" | "controls-unavailable-stop"
     )
 }
 
