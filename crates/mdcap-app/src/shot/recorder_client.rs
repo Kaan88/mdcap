@@ -348,7 +348,7 @@ fn retryable(error: &io::Error) -> bool {
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::NotConnected
-    ) || matches!(error.raw_os_error(), Some(109 | 231 | 232 | 233))
+    ) || matches!(error.raw_os_error(), Some(87 | 109 | 231 | 232 | 233))
 }
 
 trait Transport {
@@ -1672,6 +1672,12 @@ mod tests {
                 .is_err()
         );
         assert!(!received.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn vanished_recorder_identity_lookup_is_retryable() {
+        assert!(retryable(&io::Error::from_raw_os_error(87)));
+        assert!(!retryable(&io::Error::from_raw_os_error(5)));
     }
 
     #[test]
