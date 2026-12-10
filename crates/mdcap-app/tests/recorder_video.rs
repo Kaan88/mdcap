@@ -812,7 +812,7 @@ fn live_controls_are_excluded_and_do_not_activate() {
             let deadline = Instant::now() + TIMEOUT;
             loop {
                 let mut after = HWND::default();
-                while let Ok(hwnd) = FindWindowExW(None, Some(after), w!("mdcap-record-bar"), None)
+                while let Ok(hwnd) = FindWindowExW(None, Some(after), w!("mdcap record-bar"), None)
                 {
                     let mut owner = 0;
                     GetWindowThreadProcessId(hwnd, Some(&mut owner));
@@ -958,7 +958,7 @@ fn live_controls_are_excluded_and_do_not_activate() {
         assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
         let mut after = HWND::default();
         let mut edges = 0;
-        while let Ok(edge) = FindWindowExW(None, Some(after), w!("mdcap-record-edge"), None) {
+        while let Ok(edge) = FindWindowExW(None, Some(after), w!("mdcap record-edge"), None) {
             let mut owner = 0;
             GetWindowThreadProcessId(edge, Some(&mut owner));
             if owner == region_recorder.child.id() {

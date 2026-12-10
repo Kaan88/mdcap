@@ -32,6 +32,8 @@ use std::{
 
 /// What the picker tells the recorder, in the order R18b sends it.
 pub(super) trait RecorderLink {
+    /// Queue the visibility notification before starting recorder I/O.
+    fn visible(&mut self, _message: FromChild) {}
     /// The overlay is visible; prepare on this monitor.
     fn arm(&mut self, monitor: u64);
     /// The pick changed to this target.
@@ -69,7 +71,7 @@ fn resolve_link(event: LinkEvent, pending: Option<Outcome>) -> Result<Outcome, S
         (LinkEvent::Failed(_), Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
         (LinkEvent::Failed(reason), _) => Err(reason),
         (LinkEvent::Accepted(_), Some(outcome @ Outcome::Decision(_))) => Ok(outcome),
-        (LinkEvent::Cancelled, Some(Outcome::Cancelled)) => Ok(Outcome::Cancelled),
+        (LinkEvent::Cancelled, _) => Ok(Outcome::Cancelled),
         _ => Err("Unexpected recorder response".into()),
     }
 }
@@ -503,10 +505,11 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             if metadata.displays.is_empty() {
                 metadata.displays = super::fallback_metadata(bounds).displays;
             }
-            let _ = super::send(FromChild::Visible {
+            let message = FromChild::Visible {
                 pixels_ms: clock.ms(start, capture.held),
                 visible_ms: clock.ms(start, visible),
-            });
+            };
+            link.visible(message);
             let mut aim = Aim::new(
                 bounds,
                 metadata.pointer,
@@ -695,6 +698,9 @@ struct Guarded<'a> {
 }
 
 impl RecorderLink for Guarded<'_> {
+    fn visible(&mut self, message: FromChild) {
+        self.inner.visible(message);
+    }
     fn arm(&mut self, monitor: u64) {
         self.inner.arm(monitor);
         self.armed = true;
@@ -1376,6 +1382,19 @@ mod tests {
             resolve_link(LinkEvent::Failed("lost".into()), Some(Outcome::Cancelled)),
             Ok(Outcome::Cancelled)
         );
+    }
+
+    #[test]
+    fn external_cancel_ends_visible_picker_without_error() {
+        assert_eq!(
+            resolve_link(LinkEvent::Cancelled, None),
+            Ok(Outcome::Cancelled)
+        );
+    }
+    #[test]
+    fn external_cancel_crossing_confirmation_is_cancelled() {
+        let decision = Outcome::Decision(Decision { target: Target::Display(1), options: Options::default() });
+        assert_eq!(resolve_link(LinkEvent::Cancelled, Some(decision)), Ok(Outcome::Cancelled));
     }
 
     #[test]

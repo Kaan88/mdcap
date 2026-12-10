@@ -298,7 +298,7 @@ pub(super) fn crop(
     }
     let image =
         Image::new(selection.w as u32, selection.h as u32, rgba).ok_or("Invalid GPU image")?;
-    let hdr = mdcap_capture::live_hdr(selection, frames, pieces);
+    let hdr = mdcap_capture::live_hdr_ordered(selection, frames, pieces, displays);
     Ok(ExactPicture { image, hdr })
 }
 
@@ -334,6 +334,7 @@ mod tests {
         };
         let sample = Arc::new(LiveSample {
             frames: vec![LiveFrame {
+                hdr: false,
                 bounds: screen,
                 bgra: vec![128; 30 * 30 * 4],
                 rgba: vec![0; 30 * 30 * 4],
@@ -385,6 +386,7 @@ mod tests {
     #[test]
     fn live_crop_uses_fresh_pixels_and_leaves_monitor_gaps_transparent() {
         let frame = |x, blue| LiveFrame {
+            hdr: false,
             bounds: Rect::new(x, -1, 1, 1),
             bgra: vec![blue, 2, 1, 255],
             rgba: vec![0, 0, 0, 0x3c00],
@@ -407,6 +409,7 @@ mod tests {
     fn live_repeat_ignores_pixels_inside_the_canvas_but_outside_its_pieces() {
         let bounds = Rect::new(0, 0, 3, 1);
         let sampled = LiveFrame {
+            hdr: true,
             bounds,
             bgra: vec![255; 12],
             rgba: vec![

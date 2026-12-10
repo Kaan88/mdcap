@@ -66,8 +66,11 @@ fn recover(
     out: &mut impl Write,
     offer_ack: bool,
 ) -> io::Result<()> {
+    let controls_notice = root.join("controls-failsafe-notice");
+    let controls_pending = offer_ack && valid_controls_notice(&controls_notice).unwrap_or(false);
     let (mutex, pipe) = mdcap_capture::recorder_names(instance)?;
     if mdcap_capture::recorder_exists(&mutex)? {
+        if controls_pending { return offer_controls_notice(out, &controls_notice); }
         return emit(
             out,
             Event::Diagnostic(
@@ -78,6 +81,7 @@ fn recover(
     // Honor a live pipe even during process teardown or when the singleton is unavailable.
     match mdcap_capture::connect_recorder(&pipe, 0) {
         Ok(_) => {
+            if controls_pending { return offer_controls_notice(out, &controls_notice); }
             return emit(
                 out,
                 Event::Diagnostic(
@@ -87,6 +91,7 @@ fn recover(
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            if controls_pending { return offer_controls_notice(out, &controls_notice); }
             return emit(
                 out,
                 Event::Diagnostic(
@@ -138,7 +143,8 @@ fn recover(
         return Ok(());
     }
     let warnings = emit_new_issues(root, report.unrecoverable, out)?;
-    if offered.is_empty() && warnings.is_empty() {
+    if controls_pending { emit(out, Event::ControlsUnavailableStop)?; }
+    if offered.is_empty() && warnings.is_empty() && !controls_pending {
         return Ok(());
     }
     emit(out, Event::OfferReady)?;
@@ -147,8 +153,44 @@ fn recover(
         if !warnings.is_empty() {
             update_seen_issues(root, &warnings)?;
         }
+        if controls_pending { remove_controls_notice_best_effort(out, &controls_notice); }
     }
     Ok(())
+}
+
+fn offer_controls_notice(out: &mut impl Write, path: &Path) -> io::Result<()> {
+    emit(out, Event::ControlsUnavailableStop)?;
+    emit(out, Event::OfferReady)?;
+    if wait_for_acknowledgement(ACK_WAIT, read_acknowledgement)? {
+        remove_controls_notice_best_effort(out, path);
+    }
+    Ok(())
+}
+
+fn remove_controls_notice(path: &Path) -> io::Result<()> {
+    if !valid_controls_notice(path)? { return Ok(()); }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn valid_controls_notice(path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    const CONTENT: &[u8] = b"controls-unavailable-stop\n";
+    if !metadata.is_file() || metadata.len() != CONTENT.len() as u64 { return Ok(false); }
+    Ok(fs::read(path)? == CONTENT)
+}
+
+fn remove_controls_notice_best_effort(out: &mut impl Write, path: &Path) {
+    if let Err(error) = remove_controls_notice(path) {
+        let _ = emit(out, Event::Diagnostic(format!("could not remove controls notice: {error}")));
+    }
 }
 
 fn read_acknowledgement() -> io::Result<bool> {
