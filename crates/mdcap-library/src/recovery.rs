@@ -22,9 +22,10 @@ use crate::{
         complete_part, finish_details, prepare_part, publish_part, retire_part,
     },
     recording::{
-        ClaimedRecording, PART_FILE, RecordingState, append_deleted, check_deadline,
-        claim_recording_with, is_deadline, lock_journal_until, marker_id, reap_empty_directory,
-        recording_discard_id, recording_state, resume_recording_discard, retire_marker,
+        ClaimedRecording, DiscardReplay, DiscardStep, PART_FILE, RecordingState, append_deleted,
+        check_deadline, claim_recording_with, is_deadline, lock_journal_until, marker_id,
+        reap_empty_directory, recording_discard_id, recording_state, resume_recording_discard_with,
+        retire_marker,
     },
     verified_rewrite,
 };
@@ -32,6 +33,8 @@ use crate::{
 // Leave one margin to acquire the lock after a rewrite and one for the durable transaction.
 const PUBLISH_MARGIN: Duration = Duration::from_millis(250);
 const MAX_EMPTY_TAIL: u64 = 16;
+#[cfg(test)]
+const DISCARD_EXTENSION: &str = "recording-discard";
 
 /// A recording that acquired a durable `Finished` entry during recovery.
 #[derive(Debug)]
@@ -40,12 +43,16 @@ pub struct RecoveredRecording {
     pub finish: Finish,
 }
 
-/// The work completed in this pass. Per-recording I/O errors are logged and left for retry.
+/// The work completed in this pass.
 #[derive(Debug, Default)]
 pub struct RecordingRecovery {
     pub recovered: Vec<RecoveredRecording>,
     /// Interrupted states needing attention, with the recording ID and a diagnostic reason.
     pub unrecoverable: Vec<(CaptureId, String)>,
+    /// Takes needing another pass to finish recovery or cleanup, with the reason.
+    pub retry: Vec<(CaptureId, String)>,
+    /// Maintenance details for the caller's log.
+    pub diagnostics: Vec<String>,
     /// The deadline was reached and a later pass can continue.
     pub timed_out: bool,
 }
@@ -75,6 +82,7 @@ enum Step {
     ComparingPayload,
     Finish(finish::Step),
     MarkerRetired,
+    Discard(DiscardStep),
 }
 
 enum Publication {
@@ -95,6 +103,9 @@ fn recover_with(
         });
     }
     let tmp = root.join("tmp");
+    if !crate::safe_capture_directory(root, &tmp)? {
+        return Ok(RecordingRecovery::default());
+    }
     let entries = match fs::read_dir(&tmp) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -127,39 +138,48 @@ fn recover_entries(
         let path = match entry {
             Ok(path) => path,
             Err(error) => {
-                crate::log_cleanup_error(&root.join("tmp"), &error);
+                report
+                    .diagnostics
+                    .push(format!("reading recording markers: {error}"));
                 continue;
             }
         };
-        if let Some(id) = recording_discard_id(&path) {
-            match resume_recording_discard(root, id, Some(deadline)) {
-                Ok(_) => {}
-                Err(error) if is_deadline(&error) => {
-                    report.timed_out = true;
-                    break;
+        let (id, recovered) = if let Some(id) = recording_discard_id(&path) {
+            let replay = resume_recording_discard_with(root, id, Some(deadline), |step| {
+                checkpoint(Step::Discard(step))
+            });
+            let recovered = replay.map(|outcome| {
+                if matches!(outcome, DiscardReplay::OrphanRetired) {
+                    report.diagnostics.push(format!(
+                        "{id}: removed a discard intent with no recording marker"
+                    ));
                 }
-                Err(error) => crate::log_cleanup_error(&path, &error),
-            }
+                None
+            });
+            (id, recovered)
+        } else if let Some(id) = marker_id(&path) {
+            let recovered = (|| {
+                let Some(claim) = claim_recording_with(root, id, Some(deadline))? else {
+                    return Ok(None);
+                };
+                recover_one(root, &claim, space, deadline, checkpoint, &mut report.retry)
+            })();
+            (id, recovered)
+        } else {
             continue;
-        }
-        let Some(id) = marker_id(&path) else { continue };
-        let recovered = (|| {
-            let Some(claim) = claim_recording_with(root, id, Some(deadline))? else {
-                return Ok(None);
-            };
-            recover_one(root, &claim, space, deadline, checkpoint)
-        })();
+        };
         match recovered {
             Ok(Some(finish)) => report.recovered.push(RecoveredRecording { id, finish }),
             Ok(None) => {}
             Err(error) if is_deadline(&error) => {
+                report.retry.push((id, error.to_string()));
                 report.timed_out = true;
                 break;
             }
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 report.unrecoverable.push((id, error.to_string()));
             }
-            Err(error) => crate::log_cleanup_error(&path, &error),
+            Err(error) => report.retry.push((id, error.to_string())),
         }
     }
     report
@@ -171,6 +191,7 @@ fn recover_one(
     space: &dyn FreeSpace,
     deadline: Instant,
     checkpoint: &impl Fn(Step) -> io::Result<()>,
+    retry: &mut Vec<(CaptureId, String)>,
 ) -> io::Result<Option<Finish>> {
     use RecordingState::{Deleted, Finished, OtherCapture, Unfinished, Unjournaled};
     if claim.state == OtherCapture {
@@ -247,6 +268,7 @@ fn recover_one(
     }
     checkpoint(Step::TempsRemoved)?;
 
+    let scan_priority = BackgroundScan::enter();
     let budget = Some(lock_deadline);
     let part_index = if has_part {
         index_part(&part, budget)?
@@ -267,6 +289,7 @@ fn recover_one(
 
     if claim.state == Unjournaled || claim.state == Finished || (!has_clip && part_index.is_none())
     {
+        drop(scan_priority);
         let _journal = lock_journal_until(root, lock_deadline)?;
         if recording_state(root, id, deadline)? != claim.state {
             return Ok(None);
@@ -304,10 +327,30 @@ fn recover_one(
             let verified = published == Published::Progressive
                 && verified_rewrite::matches(directory, source.inner(), existing.inner());
             if !verified {
+                // Without a receipt, preservation requires comparing both files' bytes.
+                // Defer this pair rather than spend the whole pass, or trust a table alone.
+                let bytes = scanned
+                    .movie
+                    .tracks
+                    .iter()
+                    .flat_map(|track| &track.samples)
+                    .map(|sample| u64::from(sample.size))
+                    .sum::<u64>();
+                if lock_deadline.saturating_duration_since(Instant::now())
+                    < finish::streaming_estimate(bytes.saturating_mul(2))
+                {
+                    return Err(payload_budget_error());
+                }
                 checkpoint(Step::ComparingPayload)?;
             }
             let payloads = (!verified).then_some((&mut source, &mut existing));
-            compare_samples(&scanned.movie, &movie, payloads, None, budget)?;
+            compare_samples(&scanned.movie, &movie, payloads, None, budget).map_err(|error| {
+                if !verified && is_deadline(&error) {
+                    payload_budget_error()
+                } else {
+                    error
+                }
+            })?;
         }
         Publication::Existing(finish_details(clip, &movie, published, None)?)
     } else if let Some(scanned) = part_index {
@@ -325,6 +368,7 @@ fn recover_one(
     } else {
         return Ok(None);
     };
+    drop(scan_priority);
 
     // No long scan or rewrite runs with the journal locked. Recheck for a tombstone before
     // publication, and keep the claim until the journal and marker updates are durable.
@@ -352,9 +396,49 @@ fn recover_one(
     in_finish(finish::Step::Journaled)?;
     if let Err(error) = retire_published() {
         // The capture is already discoverable. A later pass only needs to finish cleanup.
-        crate::log_cleanup_error(&claim.entry.marker, &error);
+        retry.push((id, error.to_string()));
     }
     Ok(Some(finished))
+}
+
+fn payload_budget_error() -> io::Error {
+    io::Error::other("insufficient time to compare the published clip and part; both were kept")
+}
+
+/// Lowers the current worker thread's I/O priority for streaming only. The guard ends
+/// before any journal lock acquisition or durable publication transaction.
+struct BackgroundScan {
+    #[cfg(windows)]
+    entered: bool,
+}
+
+impl BackgroundScan {
+    fn enter() -> Self {
+        Self {
+            #[cfg(windows)]
+            entered: {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+                };
+                // SAFETY: background mode can only be requested for the calling thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
+                    .is_ok()
+            },
+        }
+    }
+}
+
+impl Drop for BackgroundScan {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.entered {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+            };
+            // SAFETY: the guard was entered and is dropped on this worker thread.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        }
+    }
 }
 
 fn unrecoverable(reason: &'static str) -> io::Error {

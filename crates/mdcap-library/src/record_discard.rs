@@ -7,10 +7,18 @@ use std::io::Seek;
 const EXTENSION: &str = "recording-discard";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     Intent,
     Deleted,
+    FilesRemoved,
     MarkerRemoved,
+    IntentRemoved,
+}
+
+pub(crate) enum DiscardReplay {
+    Pending,
+    Completed,
+    OrphanRetired,
 }
 
 pub(super) fn intent_path(root: &Path, id: CaptureId) -> PathBuf {
@@ -24,7 +32,7 @@ pub fn request_recording_discard(root: &Path, started: &StartedRecording) -> io:
     let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
     let ids = read_ids(root, None)?;
     if !ordinary_file(&started.marker)?
-        && ids.recorded.contains(&started.id)
+        && ids.created.get(&started.id) == Some(&CaptureKind::Recording)
         && ids.deleted.contains(&started.id)
     {
         return Ok(());
@@ -33,11 +41,11 @@ pub fn request_recording_discard(root: &Path, started: &StartedRecording) -> io:
 }
 
 pub(crate) fn recording_discard_id(path: &Path) -> Option<CaptureId> {
-    if path.extension()? == EXTENSION {
-        CaptureId::parse(path.file_stem()?.to_str()?)
-    } else {
-        None
+    if path.extension()? != EXTENSION {
+        return None;
     }
+    let text = path.file_stem()?.to_str()?;
+    CaptureId::parse(text).filter(|id| id.to_text() == text)
 }
 
 /// Deletes a confirmed take after its file worker has released the recording lease.
@@ -85,7 +93,7 @@ fn discard_with(
 }
 
 fn install_intent(root: &Path, started: &StartedRecording, ids: &JournalIds) -> io::Result<()> {
-    if !ids.recorded.contains(&started.id) {
+    if ids.created.get(&started.id) != Some(&CaptureKind::Recording) {
         return Err(io::Error::other(
             "The discard does not name a journaled recording",
         ));
@@ -155,27 +163,38 @@ pub fn resume_recording_discard(
     id: CaptureId,
     deadline: Option<Instant>,
 ) -> io::Result<bool> {
+    let replay = resume_recording_discard_with(root, id, deadline, |_| Ok(()))?;
+    Ok(!matches!(replay, DiscardReplay::Pending))
+}
+
+pub(crate) fn resume_recording_discard_with(
+    root: &Path,
+    id: CaptureId,
+    deadline: Option<Instant>,
+    checkpoint: impl Fn(Step) -> io::Result<()>,
+) -> io::Result<DiscardReplay> {
     let tmp = root.join("tmp");
     let intent = intent_path(root, id);
     if !safe_capture_directory(root, &tmp)? {
-        return Ok(false);
+        return Ok(DiscardReplay::Pending);
     }
     let _journal = match deadline {
         Some(deadline) => lock_journal_until(root, deadline)?,
         None => lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?,
     };
     if !ordinary_file(&intent)? {
-        return Ok(false);
+        return Ok(DiscardReplay::Pending);
     }
     let marker = tmp.join(format!("{id}.{MARKER_EXTENSION}"));
     if !ordinary_file(&marker)? {
-        finish_intent_without_marker(root, id, &read_ids(root, deadline)?)?;
-        return Ok(true);
+        // The marker is the authority to touch the recording. Retire the intent alone.
+        retire_intent(root, id)?;
+        return Ok(DiscardReplay::OrphanRetired);
     }
     let mut lease = OpenOptions::new().read(true).write(true).open(&marker)?;
     match lease.try_lock() {
         Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::WouldBlock) => return Ok(DiscardReplay::Pending),
         Err(fs::TryLockError::Error(error)) => return Err(error),
     }
     let path = read_intent(&intent)?;
@@ -184,26 +203,34 @@ pub fn resume_recording_discard(
         .map(|path| root.join(path))
         .filter(|directory| marked_directory.as_ref() == Some(directory))
         .ok_or_else(|| {
-            io::Error::other("The discard intent does not match the recording marker")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recording discard intent does not match its lease marker",
+            )
         })?;
     let ids = read_ids(root, deadline)?;
-    if !ids.recorded.contains(&id) {
-        return Err(io::Error::other(
-            "The discard does not name a journaled recording",
+    if ids.created.get(&id) != Some(&CaptureKind::Recording) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "discard intent does not name a journaled recording",
         ));
     }
-    complete(root, id, &marker, &directory, &ids, |_| Ok(()))?;
-    Ok(true)
+    complete(root, id, &marker, &directory, &ids, checkpoint)?;
+    Ok(DiscardReplay::Completed)
 }
 
 fn finish_intent_without_marker(root: &Path, id: CaptureId, ids: &JournalIds) -> io::Result<()> {
-    if !ids.recorded.contains(&id) || !ids.deleted.contains(&id) {
+    if ids.created.get(&id) != Some(&CaptureKind::Recording) || !ids.deleted.contains(&id) {
         return Err(io::Error::other(
             "The discard is missing its recording marker",
         ));
     }
     // The marker was retired only after syncing the owned-file cleanup.
     journal_tail(root)?.0.sync_all()?;
+    retire_intent(root, id)
+}
+
+fn retire_intent(root: &Path, id: CaptureId) -> io::Result<()> {
     remove(&intent_path(root, id))?;
     sync_dir(&root.join("tmp"))
 }
@@ -212,7 +239,10 @@ fn read_intent(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     File::open(path)?.take(4097).read_to_string(&mut text)?;
     if text.len() > 4096 {
-        return Err(io::Error::other("Recording discard path is too long"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Recording discard path is too long",
+        ));
     }
     Ok(text)
 }
@@ -252,12 +282,13 @@ fn complete(
             Err(error) => return Err(error),
         }
     }
+    checkpoint(Step::FilesRemoved)?;
     let tmp = root.join("tmp");
     remove(marker)?;
     sync_dir(&tmp)?;
     checkpoint(Step::MarkerRemoved)?;
-    remove(&intent_path(root, id))?;
-    sync_dir(&tmp)
+    retire_intent(root, id)?;
+    checkpoint(Step::IntentRemoved)
 }
 
 fn ordinary_file(path: &Path) -> io::Result<bool> {

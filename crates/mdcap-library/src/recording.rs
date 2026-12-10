@@ -38,7 +38,9 @@ use crate::{
 
 #[path = "record_discard.rs"]
 mod discard;
-pub(crate) use discard::recording_discard_id;
+pub(crate) use discard::{
+    DiscardReplay, Step as DiscardStep, recording_discard_id, resume_recording_discard_with,
+};
 pub use discard::{
     discard_empty_recording, discard_recording, request_recording_discard, resume_recording_discard,
 };
@@ -373,8 +375,7 @@ fn marker_directory(
 }
 
 struct JournalIds {
-    created: BTreeSet<CaptureId>,
-    recorded: BTreeSet<CaptureId>,
+    created: BTreeMap<CaptureId, CaptureKind>,
     deleted: BTreeSet<CaptureId>,
     recordings: BTreeMap<CaptureId, bool>,
 }
@@ -396,7 +397,7 @@ impl JournalIds {
         match self.recordings.get(&id) {
             Some(false) => RecordingState::Unfinished,
             Some(true) => RecordingState::Finished,
-            None if self.created.contains(&id) => RecordingState::OtherCapture,
+            None if self.created.contains_key(&id) => RecordingState::OtherCapture,
             None => RecordingState::Unjournaled,
         }
     }
@@ -468,8 +469,7 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
         ));
     }
     let mut ids = JournalIds {
-        created: BTreeSet::new(),
-        recorded: BTreeSet::new(),
+        created: BTreeMap::new(),
         deleted: BTreeSet::new(),
         recordings: replayed
             .captures
@@ -485,10 +485,7 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
                 ids.deleted.insert(id);
             }
             Ok(Record::Created { id, kind, .. }) => {
-                ids.created.insert(id);
-                if kind == CaptureKind::Recording {
-                    ids.recorded.insert(id);
-                }
+                ids.created.entry(id).or_insert(kind);
             }
             _ => {}
         }
@@ -543,7 +540,7 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
                 id,
                 marker: path,
                 directory,
-                journaled: ids.created.contains(&id),
+                journaled: ids.created.contains_key(&id),
                 deleted: ids.deleted.contains(&id),
                 leased,
             }))
@@ -602,7 +599,7 @@ pub(crate) fn claim_recording_with(
             id,
             marker,
             directory,
-            journaled: ids.created.contains(&id),
+            journaled: ids.created.contains_key(&id),
             deleted: ids.deleted.contains(&id),
             leased: true,
         },

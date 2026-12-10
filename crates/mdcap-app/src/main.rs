@@ -7,6 +7,8 @@ mod experiments;
 #[cfg(windows)]
 mod record;
 #[cfg(windows)]
+mod recovery;
+#[cfg(windows)]
 mod selftest;
 #[cfg(windows)]
 mod shot;
@@ -24,6 +26,8 @@ fn main() {
         Some(mdcap_proto::args::SHOT) => shot::run(args.collect()),
         #[cfg(windows)]
         Some(mdcap_proto::args::RECORD) => record::run(args.collect()),
+        #[cfg(windows)]
+        Some(mdcap_proto::args::RECOVER_RECORDINGS) => recovery::run(args),
         #[cfg(windows)]
         Some("--selftest") => selftest::run(),
         #[cfg(windows)]
