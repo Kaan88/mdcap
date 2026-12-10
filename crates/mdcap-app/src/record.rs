@@ -45,6 +45,10 @@ use mdcap_proto::{
     },
 };
 
+#[allow(unsafe_code)]
+#[path = "record/ui.rs"]
+mod ui;
+
 #[path = "record/video.rs"]
 mod video;
 
@@ -119,6 +123,8 @@ pub(crate) struct Host<W: Effects> {
     alone_since: Option<Instant>,
     exit: bool,
     pushed: u64,
+    target: Option<mdcap_model::recording::Target>,
+    local_sequence: u64,
 }
 
 impl<W: Effects> Host<W> {
@@ -135,6 +141,8 @@ impl<W: Effects> Host<W> {
             alone_since: Some(now),
             exit: false,
             pushed,
+            target: None,
+            local_sequence: 0,
         }
     }
 
@@ -187,6 +195,13 @@ impl<W: Effects> Host<W> {
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
+            match &request.command {
+                Command::Arm { monitor, .. } if was_idle => {
+                    self.target = Some(mdcap_model::recording::Target::Display(*monitor))
+                }
+                Command::Retarget { target, .. } => self.target = Some(*target),
+                _ => {}
+            }
             if request.command == Command::Watch {
                 self.watchers.insert(client);
                 if self.clients.len() == self.watchers.len() && self.alone_since.is_none() {
@@ -293,6 +308,48 @@ impl<W: Effects> Host<W> {
                 }
             }
         }
+    }
+
+    fn local(&mut self, action: ui::Action) -> Vec<Out> {
+        use mdcap_model::recording::{DesiredState, Request, RequestId};
+        let status = self.recorder.status();
+        let Some(selection) = status.selection else {
+            return Vec::new();
+        };
+        let command = match action {
+            ui::Action::Stop => Command::SetDesired {
+                selection,
+                desired: DesiredState::Stopped,
+            },
+            ui::Action::Discard => Command::RequestDiscard { selection },
+            ui::Action::Answer(confirm) => {
+                let Some(confirmation) = status.discard_confirmation else {
+                    return Vec::new();
+                };
+                Command::AnswerDiscard {
+                    selection,
+                    confirmation,
+                    confirm,
+                }
+            }
+        };
+        self.local_sequence += 1;
+        let request = Request {
+            session: Some(status.session),
+            id: RequestId {
+                client: u64::MAX,
+                session_nonce: status.session.0,
+                sequence: self.local_sequence,
+            },
+            command,
+        };
+        let (_, effect) = self.recorder.request_with(request, |command, status| {
+            self.worker.validate(command, status)
+        });
+        self.run(effect);
+        let mut out = Vec::new();
+        self.push(&mut out);
+        out
     }
 
     fn worker_update(&mut self, update: WorkerUpdate) -> Vec<Out> {
@@ -479,6 +536,7 @@ enum Input {
     Frame(ClientId, Vec<u8>),
     Gone(ClientId),
     Worker(WorkerUpdate),
+    Ui,
 }
 
 /// Start both workers before publishing the connection. The reader waits until Connected
@@ -672,6 +730,9 @@ fn serve_with<W: Effects>(
         }
     };
     let mut next_tick = Instant::now() + TICK;
+    let mut controls: Option<ui::Controls> = None;
+    let (ui_actions, local_actions) = mpsc::channel();
+    let mut controls_attempted = false;
     loop {
         // `inputs` is still held here, so the channel never disconnects.
         let input = received.recv_timeout(next_tick.saturating_duration_since(Instant::now()));
@@ -687,9 +748,13 @@ fn serve_with<W: Effects>(
                 mdcap_capture::process_identity_of(pid).ok()
             }),
             Ok(Input::Worker(update)) => host.worker_update(update),
+            Ok(Input::Ui) => Vec::new(),
             Ok(Input::Gone(id)) => drop_client(&mut clients, &mut host, id),
             Err(_) => Vec::new(),
         });
+        for action in local_actions.try_iter() {
+            out.extend(host.local(action));
+        }
         let now = Instant::now();
         if now >= next_tick {
             out.extend(host.tick(now, mdcap_capture::process_identity_is_alive));
@@ -721,6 +786,28 @@ fn serve_with<W: Effects>(
                     }
                 }
             }
+        }
+        let status = host.recorder.status();
+        if status.phase == Phase::Running {
+            if !controls_attempted && let Some(target) = host.target {
+                controls_attempted = true;
+                let sender = inputs.clone();
+                let actions = ui_actions.clone();
+                match ui::Controls::start(target, status.clone(), move |action| {
+                    if actions.send(action).is_ok() {
+                        let _ = sender.try_send(Input::Ui);
+                    }
+                }) {
+                    Ok(window) => controls = Some(window),
+                    Err(error) => eprintln!("record: cannot show controls: {error}"),
+                }
+            }
+            if let Some(controls) = &controls {
+                controls.update(status.clone());
+            }
+        } else {
+            controls.take();
+            controls_attempted = false;
         }
         if host.should_exit(Instant::now()) {
             break;

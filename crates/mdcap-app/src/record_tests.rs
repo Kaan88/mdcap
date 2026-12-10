@@ -366,6 +366,78 @@ fn a_new_client_reattaches_with_a_snapshot_and_controls_still_work() {
 }
 
 #[test]
+fn local_controls_cancel_confirmation_and_stop_without_a_client() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    accept(&mut host, &mut client);
+    host.disconnected(1, Instant::now());
+    host.local(ui::Action::Discard);
+    assert!(host.recorder().status().discard_confirmation.is_some());
+    host.local(ui::Action::Answer(false));
+    assert_eq!(host.recorder().status().discard_confirmation, None);
+    assert_eq!(host.recorder().status().phase, Phase::Running);
+    host.local(ui::Action::Stop);
+    // The fake worker reports a publication failure after its stop effect.
+    assert_eq!(host.recorder().status().phase, Phase::Failed);
+}
+
+#[test]
+fn local_confirm_discards_the_take() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    accept(&mut host, &mut client);
+    host.local(ui::Action::Discard);
+    host.local(ui::Action::Answer(true));
+    assert_eq!(host.recorder().status().phase, Phase::Discarded);
+}
+
+#[test]
+fn repeated_arm_does_not_replace_the_retargeted_frame() {
+    use mdcap_model::recording::Target;
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    let target = Target::Region {
+        display: 1,
+        rect: Rect::new(10, 20, 300, 200),
+    };
+    let selection = Selection {
+        attempt: ATTEMPT,
+        generation: 2,
+    };
+    assert_eq!(
+        send(
+            &mut host,
+            &mut client,
+            Command::Retarget { selection, target }
+        )
+        .0,
+        Ok(())
+    );
+    assert_eq!(
+        send(
+            &mut host,
+            &mut client,
+            Command::Arm {
+                attempt: ATTEMPT,
+                monitor: 1
+            }
+        )
+        .0,
+        Ok(())
+    );
+    assert_eq!(host.target, Some(target));
+}
+
+#[test]
 fn a_change_by_one_client_is_pushed_to_the_others() {
     let root = scratch();
     let mut host = host(&root);

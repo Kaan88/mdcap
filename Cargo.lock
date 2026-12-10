@@ -1237,6 +1237,7 @@ dependencies = [
  "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
+ "windows",
 ]
 
 [[package]]
