@@ -59,11 +59,13 @@ use windows::core::PCWSTR;
 
 use super::child::{Child, Job};
 use super::log::Log;
+use super::recovery::StartupRecovery;
 use super::{now_ms, qpc, wide};
 use crate::args::Request;
 use crate::icon;
 use crate::keys::{self, Held, RowState};
 use crate::menu::{self, Command, Item, MenuState};
+use crate::recovery::{Balloon, Balloons};
 use crate::standby::{Action, ChildId, Event, Role, Shot, Standby};
 use crate::status::Status;
 use crate::takeover;
@@ -75,7 +77,6 @@ const WM_SHOW_MENU: u32 = WM_APP + 2;
 /// Posted to serve the queued requests.
 const WM_SERVE: u32 = WM_APP + 3;
 const WM_RECORDING: u32 = WM_APP + 4;
-const RECOVERED_MENU_BASE: u32 = 0x4000_0000;
 const RECORDING_TIMER: usize = 78;
 /// The timer that closes the menu in a test.
 const MENU_CLOSE_TIMER: usize = 77;
@@ -113,6 +114,7 @@ pub struct Config {
     /// The hidden window's title, which tells instances apart.
     pub title: String,
     pub instance: Option<String>,
+    pub recovery_library: Option<PathBuf>,
 }
 
 /// The tray icon's two pictures at one size.
@@ -200,17 +202,9 @@ struct App {
     menu_close_ms: Option<u32>,
     recording: crate::recording::RecordingView,
     watcher: Option<super::recording::Watcher>,
-    recovery: Option<(Child, crate::recovery::Batch)>,
-    recovered: Vec<CaptureId>,
-    notices: VecDeque<Balloon>,
-    balloon: Option<Balloon>,
-    balloon_shown: bool,
-}
-
-struct Balloon {
-    text: String,
-    warning: bool,
-    open: Option<CaptureId>,
+    recovery: StartupRecovery,
+    recovered: Vec<(CaptureId, String)>,
+    balloons: Balloons,
 }
 
 /// The resident.
@@ -260,7 +254,7 @@ impl Resident {
             .ok()
             .and_then(|v| v.parse().ok());
         let window_id = hwnd.0 as isize;
-        let test_instance = config.instance.is_some();
+        let recovery = StartupRecovery::new(config.instance.clone(), config.recovery_library);
         let watcher = match super::recording::Watcher::start(config.instance, move || {
             // SAFETY: posts a message with no borrowed data to the resident window.
             unsafe {
@@ -293,19 +287,13 @@ impl Resident {
             menu_close_ms,
             recording: crate::recording::RecordingView::default(),
             watcher,
-            recovery: None,
+            recovery,
             recovered: Vec::new(),
-            notices: VecDeque::new(),
-            balloon: None,
-            balloon_shown: false,
+            balloons: Balloons::default(),
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         with_app(|a| {
             a.register_all("start");
-            // Named test residents do not use the production library's recovery role.
-            if !test_instance {
-                a.start_recovery();
-            }
             a.feed(Event::Begin);
             a.log.flush();
         });
@@ -467,14 +455,17 @@ impl App {
         self.children
             .iter()
             .map(|(_, child)| child)
-            .chain(self.recovery.iter().map(|(child, _)| child))
             .flat_map(|child| child.wait_handles().into_iter().map(|(handle, _)| handle))
+            .chain(self.recovery.wait_handles())
             .collect()
     }
 
     fn start_recovery(&mut self) {
-        match Child::start_recovery(&self.app, &self.job) {
-            Ok(child) => self.recovery = Some((child, crate::recovery::Batch::default())),
+        match self.recovery.standby_ready(&self.app, &self.job) {
+            Ok(Some(pid)) => self
+                .log
+                .line(&format!("recording recovery: started pid {pid}")),
+            Ok(None) => {}
             Err(error) => self
                 .log
                 .line(&format!("recording recovery: could not start: {error}")),
@@ -482,42 +473,28 @@ impl App {
     }
 
     fn poll_recovery(&mut self) {
-        let Some((child, batch)) = &mut self.recovery else {
-            return;
-        };
-        let exited = child.has_exited();
-        let lines = if exited {
-            child.drain_now()
-        } else if child.read_ready() {
-            child.collect()
-        } else {
-            Vec::new()
-        };
-        for line in lines {
-            match mdcap_proto::recovery::Event::decode(&line) {
-                Ok(event) => {
-                    if let Some(detail) = batch.receive(event) {
-                        self.log.line(&detail);
-                    }
-                }
-                Err(error) => self
-                    .log
-                    .line(&format!("recording recovery: invalid result: {error}")),
-            }
+        let mut update = self.recovery.poll();
+        for detail in std::mem::take(&mut update.log) {
+            self.log.line(&detail);
         }
-        if exited {
-            let code = child.exit_code();
+        if let Some(code) = update.exit {
             if code != 0 {
                 self.log.line(&format!(
                     "recording recovery: worker exited with code {code}"
                 ));
             }
-            let batch = std::mem::take(batch);
-            self.recovery = None;
             self.recorder_events();
-            if let Some(offer) = batch.offer(self.recording.live_capture()) {
-                let open = offer.ids.first().copied();
-                self.recovered = offer.ids;
+            if let Some(mut offer) = update.offer(self.recording.live_capture()) {
+                let open = offer.clips.first().map(|(id, _)| *id);
+                self.recovered = offer.clips;
+                if offer.warning {
+                    let location = format!(" See {}.", self.log.path().display());
+                    if offer.text.encode_utf16().count() + location.encode_utf16().count() <= 255 {
+                        offer.text.push_str(&location);
+                    } else {
+                        offer.text.push_str(" See the resident log.");
+                    }
+                }
                 self.queue_balloon(Balloon {
                     text: offer.text,
                     warning: offer.warning,
@@ -539,6 +516,7 @@ impl App {
     fn feed(&mut self, event: Event) {
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
+            let standby_ready = matches!(event, Event::Ready(id) if self.standby.current() == Some(id) && self.standby.word() == "starting");
             let warned = self.standby.warned();
             for action in self.standby.step(event, now_ms()) {
                 match action {
@@ -583,6 +561,9 @@ impl App {
             }
             if warned != self.standby.warned() {
                 self.tray(false);
+            }
+            if standby_ready {
+                self.start_recovery();
             }
         }
     }
@@ -830,21 +811,23 @@ impl App {
     }
 
     fn queue_balloon(&mut self, notice: Balloon) {
-        self.notices.push_back(notice);
+        self.balloons.notify(notice);
         self.present_balloon();
     }
 
-    /// Keep one notification in flight so its click is associated with the right capture.
+    /// Submit the newest notice even when Explorer suppressed an earlier one's callbacks.
     fn present_balloon(&mut self) {
-        if !self.icon_added || self.balloon.is_some() {
-            return;
+        if self.icon_added {
+            let hwnd = self.hwnd;
+            self.balloons
+                .present(|notice| Self::show_balloon(hwnd, notice));
         }
-        let Some(notice) = self.notices.front() else {
-            return;
-        };
+    }
+
+    fn show_balloon(hwnd: HWND, notice: &Balloon) -> bool {
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
+            hWnd: hwnd,
             uID: 1,
             uFlags: NIF_INFO,
             dwInfoFlags: if notice.warning {
@@ -869,26 +852,19 @@ impl App {
             *out = unit;
         }
         // SAFETY: the icon data and its strings live for the duration of the call.
-        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-            self.balloon = self.notices.pop_front();
-            self.balloon_shown = false;
-        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
     }
 
     fn balloon_event(&mut self, event: u32) {
         if event == NIN_BALLOONSHOW {
-            self.balloon_shown = self.balloon.is_some();
-            return;
+            self.balloons.shown();
+        } else if event == NIN_BALLOONUSERCLICK {
+            if let Some(id) = self.balloons.click() {
+                self.open_recovered(id);
+            }
+        } else {
+            self.balloons.dismiss();
         }
-        let notice = self.balloon.take();
-        let shown = std::mem::take(&mut self.balloon_shown);
-        if event == NIN_BALLOONUSERCLICK
-            && shown
-            && let Some(id) = notice.and_then(|notice| notice.open)
-        {
-            self.open_recovered(id);
-        }
-        self.present_balloon();
     }
 
     /// Resume, unlock or a new taskbar: put the icon back if needed and take the keys again.
@@ -897,8 +873,7 @@ impl App {
             self.dpi = window_dpi(self.hwnd);
             self.icons = Icons::new(self.dpi);
             self.icon_added = false;
-            self.balloon = None;
-            self.balloon_shown = false;
+            self.balloons.explorer_restarted();
         }
         self.tray(new_taskbar);
         if self.paused {
@@ -1061,13 +1036,7 @@ impl Resident {
                 windows_keys_taken: taken,
                 standby: a.standby.word(),
             });
-            let live = a.recording.live_capture();
-            let recovered = a
-                .recovered
-                .iter()
-                .copied()
-                .filter(|id| Some(*id) != live)
-                .collect::<Vec<_>>();
+            let recovered = crate::recovery::recent(&a.recovered, a.recording.live_capture());
             (items, a.menu_close_ms, recovered)
         }) else {
             return;
@@ -1078,9 +1047,9 @@ impl Resident {
                 items: recovered
                     .iter()
                     .enumerate()
-                    .map(|(index, id)| Item::Entry {
-                        id: RECOVERED_MENU_BASE + index as u32,
-                        text: id.to_text(),
+                    .map(|(index, (_, label))| Item::Entry {
+                        id: menu::RECOVERED_MENU_BASE + index as u32,
+                        text: label.clone(),
                         enabled: true,
                         checked: false,
                     })
@@ -1125,8 +1094,8 @@ impl Resident {
             a.log
                 .line(&format!("menu: shown for {shown_ms} ms, chose {chosen}"))
         });
-        if let Some(id) = chosen
-            .checked_sub(RECOVERED_MENU_BASE)
+        if let Some((id, _)) = chosen
+            .checked_sub(menu::RECOVERED_MENU_BASE)
             .and_then(|index| recovered.get(index as usize))
         {
             with_app(|a| a.open_recovered(*id));

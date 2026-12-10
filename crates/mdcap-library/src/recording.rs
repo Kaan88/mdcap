@@ -38,7 +38,9 @@ use crate::{
 
 #[path = "record_discard.rs"]
 mod discard;
-pub(crate) use discard::recording_discard_id;
+pub(crate) use discard::{
+    DiscardReplay, Step as DiscardStep, recording_discard_id, resume_recording_discard_with,
+};
 pub use discard::{
     discard_empty_recording, discard_recording, request_recording_discard, resume_recording_discard,
 };

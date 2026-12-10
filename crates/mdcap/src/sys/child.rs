@@ -40,9 +40,9 @@ use windows::Win32::System::Pipes::{
     PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateEventW, CreateProcessW,
-    GetExitCodeProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CreateEventW, CreateProcessW, GetExitCodeProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -99,21 +99,32 @@ impl Child {
             app,
             job,
             &[mdcap_proto::args::SHOT, mdcap_proto::args::STANDBY],
+            PROCESS_CREATION_FLAGS(0),
         )
     }
 
     /// The recovery child uses the same job and event-driven output as the capture child.
-    pub fn start_recovery(app: &Path, job: &Job) -> Result<Child, String> {
-        Self::start_with_args(app, job, &[mdcap_proto::args::RECOVER_RECORDINGS])
+    pub fn start_recovery(app: &Path, job: &Job, args: &[&str]) -> Result<Child, String> {
+        Self::start_with_args(app, job, args, BELOW_NORMAL_PRIORITY_CLASS)
     }
 
-    fn start_with_args(app: &Path, job: &Job, args: &[&str]) -> Result<Child, String> {
+    fn start_with_args(
+        app: &Path,
+        job: &Job,
+        args: &[&str],
+        flags: PROCESS_CREATION_FLAGS,
+    ) -> Result<Child, String> {
         // SAFETY: every handle made here is owned by an `Owned` or passed to the child and then
         // closed; the strings outlive the calls that read them.
-        unsafe { Self::start_inner(app, job, args) }.map_err(|e| e.message().to_string())
+        unsafe { Self::start_inner(app, job, args, flags) }.map_err(|e| e.message().to_string())
     }
 
-    unsafe fn start_inner(app: &Path, job: &Job, args: &[&str]) -> windows::core::Result<Child> {
+    unsafe fn start_inner(
+        app: &Path,
+        job: &Job,
+        args: &[&str],
+        flags: PROCESS_CREATION_FLAGS,
+    ) -> windows::core::Result<Child> {
         let inherit = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
@@ -202,7 +213,7 @@ impl Child {
                 None,
                 None,
                 true,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | flags,
                 None,
                 PCWSTR::null(),
                 &startup,
@@ -502,6 +513,21 @@ impl Drop for Child {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_child_starts_at_below_normal_priority() {
+        use windows::Win32::System::Threading::GetPriorityClass;
+        let app = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let job = Job::new().unwrap();
+        let child = Child::start_recovery(&app, &job, &["/D", "/Q"]).unwrap();
+        // SAFETY: the test owns the child and keeps its process handle open.
+        assert_eq!(
+            unsafe { GetPriorityClass(child.process()) },
+            BELOW_NORMAL_PRIORITY_CLASS.0
+        );
+    }
 
     #[test]
     fn capture_job_kills_children_but_permits_recorder_breakaway() {

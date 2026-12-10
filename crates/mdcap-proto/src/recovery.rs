@@ -6,7 +6,7 @@ use super::{ProtoError, VERSION, escape, field_at, open, unescape_field, word};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
-    Recovered(CaptureId),
+    Recovered(CaptureId, String),
     Unrecoverable { id: CaptureId, detail: String },
     Diagnostic(String),
 }
@@ -14,7 +14,9 @@ pub enum Event {
 impl Event {
     pub fn encode(&self) -> String {
         match self {
-            Self::Recovered(id) => format!("{VERSION}\trecovered\t{id}\n"),
+            Self::Recovered(id, label) => {
+                format!("{VERSION}\trecovered\t{id}\t{}\n", escape(label))
+            }
             Self::Unrecoverable { id, detail } => {
                 format!("{VERSION}\tunrecoverable\t{id}\t{}\n", escape(detail))
             }
@@ -34,7 +36,15 @@ impl Event {
                 })
         };
         match word(&fields)? {
-            "recovered" => Ok(Self::Recovered(id()?)),
+            "recovered" => {
+                let id = id()?;
+                let label = if fields.len() > 2 {
+                    unescape_field(&fields, 2, "date")?
+                } else {
+                    id.to_text()
+                };
+                Ok(Self::Recovered(id, label))
+            }
             "unrecoverable" => Ok(Self::Unrecoverable {
                 id: id()?,
                 detail: unescape_field(&fields, 2, "detail")?,
@@ -53,7 +63,7 @@ mod tests {
     fn recovery_events_round_trip_and_cannot_inject_action_frames() {
         let id = CaptureId::new(12, 2);
         for event in [
-            Event::Recovered(id),
+            Event::Recovered(id, "2026-12-10 12:19:02".into()),
             Event::Unrecoverable {
                 id,
                 detail: "detail\nv1\trecovered\\".into(),
@@ -65,7 +75,6 @@ mod tests {
             assert_eq!(Event::decode(&line), Ok(event));
         }
         assert!(Event::decode("v1\trecovered\t..\\clip.mp4\n").is_err());
-        let line = Event::Recovered(id).encode();
-        assert!(Event::decode(&line[..line.len() - 2]).is_err());
+        assert!(Event::decode(&format!("v1\trecovered\t{}", &id.to_text()[..36])).is_err());
     }
 }

@@ -3,8 +3,8 @@
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    fs::OpenOptions,
-    io::{self, BufRead, BufReader, Write},
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -50,20 +50,57 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
 fn recover(root: &Path, instance: Option<&str>, out: &mut impl Write) -> io::Result<()> {
     let (mutex, pipe) = mdcap_capture::recorder_names(instance)?;
     if mdcap_capture::recorder_exists(&mutex)? {
-        return Ok(());
+        return emit(
+            out,
+            Event::Diagnostic(
+                "startup recovery deferred while the recorder singleton is live".into(),
+            ),
+        );
     }
     // Honor a live pipe even during process teardown or when the singleton is unavailable.
     match mdcap_capture::connect_recorder(&pipe, 0) {
-        Ok(_) => return Ok(()),
+        Ok(_) => {
+            return emit(
+                out,
+                Event::Diagnostic(
+                    "startup recovery deferred while the recorder control pipe is live".into(),
+                ),
+            );
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            return emit(
+                out,
+                Event::Diagnostic(
+                    "startup recovery deferred while the recorder control pipe is busy".into(),
+                ),
+            );
+        }
         Err(error) => return Err(error),
     }
     // A recorder can start after the probes. R3b's exclusive per-take marker lease is the
     // authority for each take, including takes held in another instance or Windows session.
     let report = recover_recordings(root, &SystemFreeSpace, Instant::now() + BUDGET)?;
     for item in report.recovered {
-        emit(out, Event::Recovered(item.id))?;
+        let label = mdcap_library::local_fields(item.id.time_ms()).map_or_else(
+            |_| item.id.to_text(),
+            |local| {
+                format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    local.year, local.month, local.day, local.hour, local.minute, local.second
+                )
+            },
+        );
+        emit(out, Event::Recovered(item.id, label))?;
+    }
+    for (id, detail) in report.retry {
+        emit(
+            out,
+            Event::Diagnostic(format!("{id}: retry needed: {detail}")),
+        )?;
+    }
+    for detail in report.diagnostics {
+        emit(out, Event::Diagnostic(detail))?;
     }
     if report.timed_out {
         emit(
@@ -84,40 +121,50 @@ fn emit_new_issues(
     issues: Vec<(CaptureId, String)>,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    if issues.is_empty() {
+    let path = root.join("recording-recovery-notices.txt");
+    if issues.is_empty() && !path.try_exists()? {
         return Ok(());
     }
-    let mut file = OpenOptions::new()
+    // A separate lock keeps the deduplication serialized across a state-file replacement.
+    let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join("recording-recovery-notices.txt"))?;
-    match file.try_lock() {
+        .open(path.with_extension("lock"))?;
+    match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
+    let old = match fs::read_to_string(&path) {
+        Ok(old) => old,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
     let mut seen = BTreeSet::new();
-    for line in BufReader::new(&mut file).lines() {
-        if let Some(id) = CaptureId::parse(&line?) {
+    let tmp = root.join("tmp");
+    for line in old.lines() {
+        if let Some(id) = CaptureId::parse(line)
+            && id.to_text() == line
+            && tmp.join(format!("{id}.recording")).try_exists()?
+        {
             seen.insert(id);
         }
     }
-    let mut received = Vec::new();
     for (id, detail) in issues {
         if seen.insert(id) {
             emit(out, Event::Unrecoverable { id, detail })?;
-            received.push(id);
         }
     }
-    if !received.is_empty() {
-        // A separator also makes an interrupted final write safe to append to.
-        writeln!(file)?;
-        for id in received {
-            writeln!(file, "{id}")?;
-        }
+    let new: String = seen.into_iter().map(|id| format!("{id}\n")).collect();
+    if new != old {
+        let temp = path.with_extension("new");
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(new.as_bytes())?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(temp, path)?;
     }
     Ok(())
 }
