@@ -1,5 +1,6 @@
 //! Streaming export; all file and mux work runs on the export worker.
 use super::Range;
+use mdcap_library::FreeSpace;
 use mdcap_mux::movie::{Movie, Rewrite};
 use std::{
     fs::File,
@@ -8,6 +9,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // The worker owns these independent export inputs.
 pub(super) fn run(
     source: &Path,
@@ -17,6 +19,24 @@ pub(super) fn run(
     range: Range,
     full: bool,
     cancel: &AtomicBool,
+    progress: impl FnMut(u8),
+) -> io::Result<PathBuf> {
+    run_validated(
+        source, folder, name, movie, range, full, None, None, cancel, progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_validated(
+    source: &Path,
+    folder: &Path,
+    name: &str,
+    movie: &Movie,
+    range: Range,
+    full: bool,
+    validated_end: Option<u64>,
+    resolved: Option<(usize, usize, i64, i64)>,
+    cancel: &AtomicBool,
     mut progress: impl FnMut(u8),
 ) -> io::Result<PathBuf> {
     let mut input = File::open(source)?;
@@ -24,17 +44,26 @@ pub(super) fn run(
         None
     } else {
         Some(
-            mdcap_mux::cut::cut_frame_end(movie, range.start, range.end)
+            resolved
+                .map_or_else(
+                    || mdcap_mux::cut::cut_frame_end(movie, range.start, range.end),
+                    |bounds| mdcap_mux::cut::build_frame_end(movie, bounds),
+                )
                 .map_err(io::Error::other)?
                 .rewrite,
         )
     };
     let total = rewrite
         .as_ref()
-        .map_or(input.metadata()?.len(), Rewrite::len)
+        .map_or(
+            validated_end.unwrap_or(input.metadata()?.len()),
+            Rewrite::len,
+        )
         .max(1);
-    mdcap_library::publish_stream(folder, name, cancel, |out| {
-        let mut done = 0u64;
+    std::fs::create_dir_all(folder)?;
+    check_space(folder, total, &mdcap_library::SystemFreeSpace)?;
+    let result = mdcap_library::publish_stream(folder, name, cancel, |out| {
+        let mut done = rewrite.as_ref().map_or(0, |r| r.header.len() as u64);
         let mut last = 255;
         let mut copy = |offset: u64, len: u64, out: &mut File| -> io::Result<()> {
             input.seek(SeekFrom::Start(offset))?;
@@ -52,7 +81,7 @@ pub(super) fn run(
                 out.write_all(&buf[..n])?;
                 remaining -= n as u64;
                 done += n as u64;
-                let percent = ((u128::from(done) * 100 / u128::from(total)).min(100)) as u8;
+                let percent = ((u128::from(done) * 100 / u128::from(total)).min(99)) as u8;
                 if percent != last {
                     progress(percent);
                     last = percent;
@@ -69,7 +98,22 @@ pub(super) fn run(
             copy(0, total, out)?;
         }
         Ok(())
-    })
+    });
+    if result.is_ok() {
+        progress(100);
+    }
+    result
+}
+
+fn check_space(folder: &Path, total: u64, space: &dyn FreeSpace) -> io::Result<()> {
+    let free = space.free_bytes(folder)?;
+    let required = total.saturating_add(mdcap_library::SCRATCH_MARGIN);
+    if free < required {
+        return Err(io::Error::other(format!(
+            "Not enough free space: {free} bytes available, {required} needed"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -80,6 +124,18 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    #[test]
+    fn space_check_includes_scratch_margin() {
+        struct Space(u64);
+        impl FreeSpace for Space {
+            fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+                Ok(self.0)
+            }
+        }
+        let needed = mdcap_library::SCRATCH_MARGIN + 42;
+        assert!(check_space(Path::new("."), 42, &Space(needed - 1)).is_err());
+        assert!(check_space(Path::new("."), 42, &Space(needed)).is_ok());
+    }
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
@@ -199,6 +255,67 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
         assert_eq!(hash(&fs::read(source).unwrap()), hash(SOURCE));
+    }
+    #[test]
+    fn torn_fragment_export_copies_only_the_validated_prefix() {
+        let tmp = Temp::new();
+        let source = tmp.0.join("torn.mp4");
+        let mut bytes =
+            include_bytes!("../../../mdcap-mux/tests/fixtures/no-pause-56930bc.fragmented.mp4")
+                .to_vec();
+        bytes.extend_from_slice(b"torn-tail");
+        fs::write(&source, &bytes).unwrap();
+        let indexed =
+            mdcap_mux::reader_frag::read_fragmented_index(&mut File::open(&source).unwrap())
+                .unwrap();
+        assert!(indexed.lost_bytes() > 0);
+        let end = indexed.movie.video().unwrap().presentation_end_100ns();
+        let mut progress = Vec::new();
+        let output = run_validated(
+            &source,
+            &tmp.0.join("out"),
+            "out.mp4",
+            &indexed.movie,
+            Range { start: 0, end },
+            true,
+            Some(indexed.whole_end),
+            None,
+            &AtomicBool::new(false),
+            |p| progress.push(p),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(output).unwrap(),
+            bytes[..indexed.whole_end as usize]
+        );
+        assert_eq!(progress.last(), Some(&100));
+        assert!(progress[..progress.len() - 1].iter().all(|&p| p < 100));
+        assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+    #[test]
+    fn trimmed_progress_finishes_after_publishing() {
+        let tmp = Temp::new();
+        let (source, movie) = fixture(&tmp.0);
+        let end = movie.video().unwrap().presentation_end_100ns();
+        let folder = tmp.0.join("out");
+        let mut progress = Vec::new();
+        run(
+            &source,
+            &folder,
+            "out.mp4",
+            &movie,
+            Range { start: 0, end },
+            false,
+            &AtomicBool::new(false),
+            |p| {
+                if p == 100 {
+                    assert!(folder.join("out.mp4").exists());
+                }
+                progress.push(p);
+            },
+        )
+        .unwrap();
+        assert_eq!(progress.last(), Some(&100));
     }
     #[test]
     fn reads_packet_offsets_past_four_gib_from_sparse_file() {

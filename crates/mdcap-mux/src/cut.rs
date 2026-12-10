@@ -111,7 +111,7 @@ pub fn cut(m: &Movie, keep: &[(i64, i64)], snap: Snap) -> Result<Cut, Error> {
     if runs.is_empty() {
         return Err(Error::NothingKept);
     }
-    build(m, video, &runs)
+    build(m, video, &runs, false)
 }
 
 /// Selects a keyframe at or before the in point and the latest safe frame boundary
@@ -160,6 +160,14 @@ impl FrameBoundaries {
             ends.push((movie::to_100ns(boundary, video.timescale), i + 1));
         }
         keys.sort_unstable();
+        if bad.iter().all(|&x| x == 0) {
+            return Self {
+                keys,
+                ends,
+                tree: Vec::new(),
+                base: 0,
+            };
+        }
         let base = bad.len().max(1).next_power_of_two();
         let mut tree = vec![usize::MAX; base * 2];
         tree[base..base + bad.len()].copy_from_slice(&bad);
@@ -175,12 +183,20 @@ impl FrameBoundaries {
     }
 
     pub fn bounds(&self, start: i64, end: i64) -> Result<(usize, usize, i64, i64), Error> {
+        if start < 0 || end <= start {
+            return Err(Error::NothingKept);
+        }
         let k = self.keys.partition_point(|&(t, _)| t <= start);
-        let (begin, first) = self
+        let (key_time, first) = self
             .keys
-            .get(k.saturating_sub(1))
+            .get(if k == 0 && start == 0 {
+                0
+            } else {
+                k.checked_sub(1).ok_or(Error::NothingKept)?
+            })
             .copied()
             .ok_or(Error::NothingKept)?;
+        let begin = if start == 0 { 0 } else { key_time };
         let n = self.ends.partition_point(|&(t, _)| t <= end);
         fn rightmost(
             tree: &[usize],
@@ -200,9 +216,13 @@ impl FrameBoundaries {
             rightmost(tree, node * 2 + 1, mid, hi, limit, first)
                 .or_else(|| rightmost(tree, node * 2, lo, mid, limit, first))
         }
-        let index = rightmost(&self.tree, 1, 0, self.base, n, first).ok_or(Error::NothingKept)?;
+        let index = if self.tree.is_empty() {
+            n.checked_sub(1).ok_or(Error::NothingKept)?
+        } else {
+            rightmost(&self.tree, 1, 0, self.base, n, first).ok_or(Error::NothingKept)?
+        };
         let (finish, after) = self.ends[index];
-        if after <= first || finish <= begin {
+        if after <= first || finish <= begin || finish <= start {
             return Err(Error::NothingKept);
         }
         Ok((first, after, begin, finish))
@@ -224,10 +244,27 @@ pub fn cut_frame_end(m: &Movie, start: i64, end: i64) -> Result<Cut, Error> {
         .filter(|v| !v.samples.is_empty())
         .ok_or(Error::NoVideo)?;
     let run = frame_bounds(video, start, end)?;
-    build(m, video, &[run])
+    build_frame_end(m, run)
 }
 
-fn build(m: &Movie, video: &Track, runs: &[(usize, usize, i64, i64)]) -> Result<Cut, Error> {
+/// Build an export using bounds previously resolved against this movie's video track.
+pub fn build_frame_end(m: &Movie, run: (usize, usize, i64, i64)) -> Result<Cut, Error> {
+    let video = m
+        .video()
+        .filter(|v| !v.samples.is_empty())
+        .ok_or(Error::NoVideo)?;
+    if run.0 >= run.1 || run.1 > video.samples.len() || run.3 <= run.2 {
+        return Err(Error::NothingKept);
+    }
+    build(m, video, &[run], true)
+}
+
+fn build(
+    m: &Movie,
+    video: &Track,
+    runs: &[(usize, usize, i64, i64)],
+    limit: bool,
+) -> Result<Cut, Error> {
     let mut out = Movie::default();
     for t in &m.tracks {
         let mut samples: Vec<Sample> = Vec::new();
@@ -236,7 +273,8 @@ fn build(m: &Movie, video: &Track, runs: &[(usize, usize, i64, i64)]) -> Result<
         for &(i, j, s, e) in runs {
             if t.kind == Kind::Video && std::ptr::eq(t, video) {
                 let base = &t.samples[i];
-                let at = movie::from_100ns(new_start, t.timescale);
+                let key_pts = movie::to_100ns(presentation_time(base), t.timescale);
+                let at = movie::from_100ns(new_start + (key_pts - s).max(0), t.timescale);
                 let decode_at = if legacy_cto {
                     samples.last().map_or(0, |x| x.time + u64::from(x.duration))
                 } else {
@@ -267,14 +305,19 @@ fn build(m: &Movie, video: &Track, runs: &[(usize, usize, i64, i64)]) -> Result<
         }
         if !samples.is_empty() {
             out.tracks.push(Track {
+                id: t.id,
+                kind: t.kind,
+                timescale: t.timescale,
+                width: t.width,
+                height: t.height,
+                entry: t.entry.clone(),
                 samples,
-                ..t.clone()
             });
         }
     }
     let kept = runs.iter().map(|r| (r.2, r.3)).collect();
     Ok(Cut {
-        rewrite: movie::progressive(&out)?,
+        rewrite: movie::progressive_limit(&out, limit.then(|| (runs[0].3 - runs[0].2) as u64))?,
         kept,
     })
 }

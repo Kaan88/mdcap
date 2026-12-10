@@ -414,4 +414,4 @@ R25 export keeps the original library clip. A whole-range export streams a new c
 starts at the preceding keyframe and ends at the latest decode-safe picture boundary. The
 editor shows both bounds and marks the actual start. The worker stages a hidden sibling in
 Videos/Screen Recordings and publishes a unique name after flushing; cancellation removes
-its stage. A close while exporting waits asynchronously for that cleanup.
+its stage. Closing requests cancellation and exits without waiting for blocked I/O; abandoned stages older than 24 hours are reclaimed on a later export. AAC packets are selected by packet start, so the first overlapping packet may be omitted; presentation edits limit the trailing packet to the video end.

@@ -306,3 +306,58 @@ fn frame_end_preserves_a_nonzero_audio_offset() {
     assert_eq!(read.tracks[1].samples[0].time, 25);
     assert_eq!(read.tracks[1].samples.len(), 8);
 }
+
+#[test]
+fn frame_cut_rejects_ranges_without_selected_pictures() {
+    let mut movie = regular(20, 10);
+    for (s, cto) in movie.tracks[0].samples.iter_mut().zip([0, 200, -100, -100]) {
+        s.cto = cto;
+    }
+    for (a, b) in [
+        (2 * SEC / 10, 3 * SEC / 10),
+        (SEC, SEC),
+        (2 * SEC, SEC),
+        (-1, SEC),
+    ] {
+        assert_eq!(cut_frame_end(&movie, a, b), Err(Error::NothingKept));
+    }
+}
+
+#[test]
+fn monotonic_video_has_no_segment_tree() {
+    let movie = regular(1000, 10);
+    let index = FrameBoundaries::new(movie.video().unwrap());
+    assert!(index.tree.is_empty());
+    assert_eq!(index.bounds(SEC, SEC + SEC / 2).unwrap().3, SEC + SEC / 2);
+}
+
+#[test]
+fn zero_start_retains_delayed_video_and_early_audio() {
+    let mut movie = regular(20, 10);
+    for sample in &mut movie.tracks[0].samples {
+        sample.time += 50;
+    }
+    let c = cut_frame_end(&movie, 0, SEC).unwrap();
+    assert_eq!(c.kept[0].0, 0);
+    let output = c.rewrite.assemble(&vec![0; 1_001_000]).unwrap();
+    let index = crate::reader::read_index(&mut std::io::Cursor::new(&output)).unwrap();
+    assert_eq!(index.tracks[0].samples[0].time, 50);
+    assert_eq!(index.tracks[1].samples[0].time, 0);
+    assert!(frame_bounds(movie.video().unwrap(), 1, SEC).is_err());
+}
+
+#[test]
+fn frame_cut_edits_limit_audio_and_reordered_video_presentation() {
+    let mut movie = regular(30, 10);
+    for sample in &mut movie.tracks[1].samples {
+        sample.time += 25;
+    }
+    movie.tracks[0].samples[1].cto = 50;
+    let cut = cut_frame_end(&movie, 0, 2 * SEC / 10).unwrap();
+    let output = cut.rewrite.assemble(&vec![0; 1_001_000]).unwrap();
+    let mvhd = find(&output, &["moov", "mvhd"])[0];
+    assert_eq!(rd32(&output, mvhd.body + 16), 2_000_000);
+    let edits = find(&output, &["moov", "trak", "edts", "elst"]);
+    assert_eq!(edits.len(), 2);
+    assert!(crate::reader::read_index(&mut std::io::Cursor::new(&output)).is_ok());
+}

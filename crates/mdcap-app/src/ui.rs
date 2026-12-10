@@ -51,6 +51,7 @@ struct Clip {
 struct FragmentInfo {
     problem: Option<&'static str>,
     lost_bytes: u64,
+    whole_end: u64,
 }
 enum State {
     Loading,
@@ -61,7 +62,7 @@ enum State {
     DecoderMissing(Clip, String),
 }
 enum Msg {
-    Loaded(State),
+    Loaded(Box<State>),
     Preview(Reply),
     Thumb(Reply),
     Saved(Result<(), String>),
@@ -92,7 +93,6 @@ struct Shell {
     exporting: Option<Arc<AtomicBool>>,
     export_progress: u8,
     export_folder: Option<PathBuf>,
-    closing: bool,
 }
 
 /// Checks cancellation before every bounded read and seek. An in-flight OS call cannot
@@ -132,6 +132,7 @@ fn read_movie<R: Read + Seek>(file: &mut R) -> io::Result<(Movie, Option<Fragmen
                     let info = FragmentInfo {
                         problem: f.problem,
                         lost_bytes: f.lost_bytes(),
+                        whole_end: f.whole_end,
                     };
                     Ok((f.movie, Some(info)))
                 }
@@ -214,10 +215,7 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
             .and_then(|p| Path::new(p).file_stem())
             .and_then(|p| p.to_str())
             .unwrap_or(&title);
-        let export_name = format!(
-            "{} (trimmed).mp4",
-            mdcap_model::names::render(original, &Default::default())
-        );
+        let export_name = format!("{} (trimmed).mp4", mdcap_model::names::sanitize(original));
         Ok(State::Ready(Clip {
             path,
             movie: Arc::new(movie),
@@ -927,6 +925,10 @@ fn guarded_load(f: impl FnOnce() -> State) -> State {
         State::Error("The recording could not be opened because the indexing worker failed.".into())
     })
 }
+fn guarded_export<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(io::Error::other("Export worker failed")))
+}
 fn close(cx: &mut Cx<'_, Msg>) {
     cx.hide_window();
     cx.exit();
@@ -944,13 +946,9 @@ fn caption(w: f32, b: WinButton) -> Rect {
 impl Shell {
     fn request_close(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Some(cancel) = &self.exporting {
-            self.closing = true;
             cancel.store(true, Ordering::Relaxed);
-            self.note = Some("Cancelling export…".into());
-            cx.request_redraw_all();
-        } else {
-            close(cx);
         }
+        close(cx);
     }
 
     fn export(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -965,15 +963,22 @@ impl Shell {
         };
         let range = self.transport.kept();
         let full = self.transport.trim.is_full();
-        if !full && clip.boundaries.bounds(range.start, range.end).is_err() {
+        let resolved = (!full).then(|| clip.boundaries.bounds(range.start, range.end));
+        if resolved.as_ref().is_some_and(Result::is_err) {
             self.note = Some("No decodable frames in this range.".into());
             return;
         }
+        let resolved = resolved.and_then(Result::ok);
         let (path, movie, name) = (
             clip.path.clone(),
             Arc::clone(&clip.movie),
             clip.export_name.clone(),
         );
+        let validated_end = clip
+            .fragmented
+            .as_ref()
+            .filter(|f| f.lost_bytes > 0 || f.problem.is_some())
+            .map(|f| f.whole_end);
         let cancel = Arc::new(AtomicBool::new(false));
         self.exporting = Some(cancel.clone());
         self.export_progress = 0;
@@ -981,9 +986,22 @@ impl Shell {
         self.note = None;
         let proxy = cx.proxy();
         std::thread::spawn(move || {
-            let result = mdcap_library::recordings_folder().and_then(|folder| {
-                export::run(&path, &folder, &name, &movie, range, full, &cancel, |p| {
-                    proxy.send(Msg::ExportProgress(p));
+            let result = guarded_export(|| {
+                mdcap_library::recordings_folder().and_then(|folder| {
+                    export::run_validated(
+                        &path,
+                        &folder,
+                        &name,
+                        &movie,
+                        range,
+                        full,
+                        validated_end,
+                        resolved,
+                        &cancel,
+                        |p| {
+                            proxy.send(Msg::ExportProgress(p));
+                        },
+                    )
                 })
             });
             proxy.send(Msg::Exported(result.map_err(|e| e.to_string())));
@@ -1158,12 +1176,12 @@ impl App for Shell {
                 Ok(root) => load(&root, id, cancel),
                 Err(e) => State::Error(format!("Cannot open the library: {e}")),
             });
-            proxy.send(Msg::Loaded(state));
+            proxy.send(Msg::Loaded(Box::new(state)));
         }));
     }
     fn message(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
         let state = match msg {
-            Msg::Loaded(state) => state,
+            Msg::Loaded(state) => *state,
             Msg::Preview(reply) => {
                 self.receive_preview(cx, reply);
                 self.kick_thumbs();
@@ -1180,9 +1198,6 @@ impl App for Shell {
                 self.save_error = result
                     .err()
                     .map(|e| format!("The trim could not be saved: {e}"));
-                if self.save_error.is_none() {
-                    self.note = None;
-                }
                 cx.request_redraw_all();
                 return;
             }
@@ -1206,10 +1221,6 @@ impl App for Shell {
                     }
                     Err(_) if cancelled => self.note = Some("Export cancelled.".into()),
                     Err(e) => self.note = Some(format!("Export failed: {e}")),
-                }
-                if self.closing {
-                    close(cx);
-                    return;
                 }
                 cx.request_redraw_all();
                 return;
@@ -1477,10 +1488,18 @@ impl Shell {
         }
         let kept = transport.kept();
         let (start, end) = (at(kept.start), at(kept.end));
+        let actual = if self.transport.trim.is_full() {
+            Some((0, 0, 0, self.transport.duration))
+        } else {
+            self.state
+                .clip()
+                .and_then(|c| c.boundaries.bounds(kept.start, kept.end).ok())
+        };
+        let (shown_start, shown_end) = actual.map_or((start, end), |(_, _, a, b)| (at(a), at(b)));
         // What is trimmed away is dimmed.
         for cut in [
-            Rect::new(strip.x, strip.y, start - strip.x, strip.h),
-            Rect::new(end, strip.y, strip.right() - end, strip.h),
+            Rect::new(strip.x, strip.y, shown_start - strip.x, strip.h),
+            Rect::new(shown_end, strip.y, strip.right() - shown_end, strip.h),
         ] {
             if cut.w > 0. {
                 p.fill_a(cut, pal.pane, 0.78);
@@ -1504,13 +1523,6 @@ impl Shell {
                 pal.on_accent,
             );
         }
-        let actual = if self.transport.trim.is_full() {
-            Some((0, 0, 0, self.transport.duration))
-        } else {
-            self.state
-                .clip()
-                .and_then(|c| c.boundaries.bounds(kept.start, kept.end).ok())
-        };
         if let Some((_, _, snapped, _)) = actual {
             p.fill(
                 Rect::new(at(snapped) - 1., strip.y - 4., 2., strip.h + 8.),
@@ -1525,18 +1537,24 @@ impl Shell {
             Rect::new(at(head) - 1., strip.y - 6., 2., strip.h + 12.),
             pal.text,
         );
-        let line = if self.exporting.is_some() {
+        let line = if self
+            .exporting
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            "Cancelling export…".into()
+        } else if self.exporting.is_some() {
             format!("Exporting {}% — press Cancel to stop", self.export_progress)
-        } else if let Some(error) = &self.save_error {
-            error.clone()
         } else if let Some(note) = &self.note {
             note.clone()
+        } else if let Some(error) = &self.save_error {
+            error.clone()
         } else {
             actual.map_or_else(
                 || "No decodable frames in this range".into(),
                 |(_, _, a, b)| {
                     format!(
-                        "Export: {:.3} to {:.3} s (start at nearest keyframe)",
+                        "Export: {:.3} to {:.3} s (preceding keyframe; audio uses whole packets)",
                         a as f64 / TICKS_PER_SECOND,
                         b as f64 / TICKS_PER_SECOND
                     )
@@ -1695,7 +1713,6 @@ pub fn run(args: Vec<OsString>) -> i32 {
         exporting: None,
         export_progress: 0,
         export_folder: None,
-        closing: false,
     };
     match host::run(
         Config::new("mdcap")
@@ -1716,6 +1733,11 @@ pub fn run(args: Vec<OsString>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_panic_becomes_completion_error() {
+        let error = guarded_export::<()>(|| panic!("export panic")).unwrap_err();
+        assert_eq!(error.to_string(), "Export worker failed");
+    }
     use mdcap_model::journal::{self, CaptureKind, Record};
     use std::fs;
     struct Fixture(PathBuf);
@@ -2599,7 +2621,6 @@ mod tests {
             exporting: None,
             export_progress: 0,
             export_folder: None,
-            closing: false,
         };
         drop(shell);
         assert!(finished.load(Ordering::SeqCst));
@@ -2787,7 +2808,6 @@ mod tests {
             exporting: None,
             export_progress: 0,
             export_folder: None,
-            closing: false,
         };
         drop(shell);
         assert!(cancel.load(Ordering::Relaxed));

@@ -1978,8 +1978,19 @@ pub fn publish_stream(
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
+    remove_temps(folder, Duration::from_secs(24 * 60 * 60))?;
     let (temp, mut file) = create_sibling_temp(folder, true, &NEXT_TEMP)?;
-    let result = (|| {
+    struct Stage(PathBuf);
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            if let Err(e) = remove(&self.0) {
+                log_cleanup_error(&self.0, &e);
+            }
+        }
+    }
+    let _stage = Stage(temp.clone());
+    (|| {
+        file.lock()?;
         write(&mut file)?;
         file.sync_all()?;
         drop(file);
@@ -1994,21 +2005,41 @@ pub fn publish_stream(
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Export cancelled",
+                ));
+            }
             let existing: Vec<_> = seen.iter().map(String::as_str).collect();
             let chosen = names::unique(name, &existing);
             let path = folder.join(&chosen);
+            // The rename is the commit point; cancellation observed before it prevents publish.
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Export cancelled",
+                ));
+            }
             match publish(&temp, &path, false) {
                 Ok(()) => {
-                    reveal(&path)?;
+                    if let Err(e) = reveal(&path) {
+                        let cleanup = remove(&path);
+                        return Err(io::Error::other(match cleanup {
+                            Ok(()) => format!("Could not make the export visible: {e}"),
+                            Err(cleanup) => format!(
+                                "Could not make the export visible ({e}); hidden file {} could not be removed: {cleanup}",
+                                path.display()
+                            ),
+                        }));
+                    }
                     return Ok(path);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => seen.push(chosen),
                 Err(e) => return Err(e),
             }
         }
-    })();
-    let _ = fs::remove_file(&temp);
-    result
+    })()
 }
 
 fn open_journal_lock(root: &Path) -> io::Result<File> {
@@ -3561,5 +3592,55 @@ mod tests {
         assert!(replay.get(a.id).unwrap().used);
         assert!(!replay.get(b.id).unwrap().used);
         fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod export_review_tests {
+    use super::*;
+    #[test]
+    fn panic_and_cancel_leave_no_stage() {
+        let dir = std::env::temp_dir().join(format!("mdcap-panic-stage-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let _ = publish_stream(
+                &dir,
+                "out.mp4",
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| panic!("worker fault"),
+            );
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = publish_stream(&dir, "out.mp4", &cancel, |f| {
+            f.write_all(b"partial")?;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn abandoned_stage_is_removed_but_a_locked_stage_is_preserved() {
+        let dir = std::env::temp_dir().join(format!("mdcap-old-stage-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join(".mdcap-1-1.tmp");
+        fs::write(&old, b"old").unwrap();
+        let live = dir.join(".mdcap-1-2.tmp");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&live)
+            .unwrap();
+        file.lock().unwrap();
+        remove_temps(&dir, Duration::ZERO).unwrap();
+        assert!(!old.exists());
+        assert!(live.exists());
+        drop(file);
+        fs::remove_file(live).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }
