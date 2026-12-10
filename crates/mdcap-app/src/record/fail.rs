@@ -5,7 +5,9 @@ use mdcap_library::{QueueLimits, RecEvent, RecFileWorker};
 
 pub(super) fn effect_failure(effect: Effect, reason: Reason) -> WorkerEvent {
     match effect {
-        Effect::PrepareMedia(_) | Effect::StartAdmission if reason == Reason::TargetClosed => {
+        Effect::PrepareMedia(_) | Effect::StartAdmission | Effect::ResumeAdmission
+            if reason == Reason::TargetClosed =>
+        {
             WorkerEvent::TargetClosed
         }
         Effect::Reserve { .. } => WorkerEvent::ReservationFailed(reason),

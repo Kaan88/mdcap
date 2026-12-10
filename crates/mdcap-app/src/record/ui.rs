@@ -712,7 +712,12 @@ unsafe fn paint(hwnd: HWND) {
                     "Discard recording?".to_string()
                 } else {
                     format!(
-                        "{}  {}  Drops {}  Safe up to {}",
+                        "{}{}  {}  Drops {}  Safe up to {}",
+                        if status.phase == mdcap_model::recording::Phase::Paused {
+                            "Paused  "
+                        } else {
+                            ""
+                        },
                         format_time(status.elapsed_100ns),
                         format_size(status.durable.bytes),
                         status.dropped_frames,

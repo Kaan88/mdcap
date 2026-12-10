@@ -1442,6 +1442,45 @@ impl MediaTake {
 }
 
 #[test]
+fn paused_worker_checkpoints_then_resumes_stops_or_discards() {
+    for (resume, discard) in [(true, false), (false, false), (false, true)] {
+        let mut take = MediaTake::start(None, None);
+        let before = take.drive(|s, settled| settled && s.durable.fragments > 0);
+        take.send(Command::SetDesired {
+            selection: take.selection,
+            desired: DesiredState::Paused,
+        });
+        let paused = take.drive(|s, settled| {
+            settled && s.phase == Phase::Paused && s.durable.end_100ns > before.durable.end_100ns
+        });
+        if resume {
+            take.send(Command::SetDesired {
+                selection: take.selection,
+                desired: DesiredState::Running,
+            });
+            take.drive(|s, settled| settled && s.durable.end_100ns > paused.durable.end_100ns);
+        }
+        if discard {
+            take.discard();
+            assert_eq!(take.settled().phase, Phase::Discarded);
+        } else {
+            take.stop();
+            assert_eq!(take.settled().phase, Phase::Finished);
+            let movie = take.movie();
+            let video = movie.video().unwrap();
+            let boundary =
+                mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, video.timescale);
+            if resume {
+                assert!(video.samples.iter().any(|s| s.time == boundary && s.key));
+            } else {
+                assert_eq!(video.end(), boundary);
+            }
+        }
+        take.complete();
+    }
+}
+
+#[test]
 fn stop_waits_for_slow_sink_and_publishes_every_sample() {
     let mut take = MediaTake::start(None, Some(video::InjectedFault::SlowStop));
     take.drive(|s, settled| settled && s.phase == Phase::Running);

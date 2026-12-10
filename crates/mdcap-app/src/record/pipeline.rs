@@ -16,7 +16,7 @@ use mdcap_model::{
 use mdcap_mux::{
     entry::{Colour, ColourBoxes},
     fragment::{Codec, Cutting, FragmentWriter, VIDEO_TIMESCALE, VideoFormat},
-    movie::to_100ns,
+    movie::{from_100ns, to_100ns},
 };
 
 const CAPTURE_WAIT: Duration = Duration::from_millis(5);
@@ -24,6 +24,25 @@ const INPUT_CREDIT_WAIT: Duration = Duration::from_millis(5);
 const FINAL_INPUT_WAIT: Duration = Duration::from_millis(100);
 const ENCODER_DRAIN: Duration = Duration::from_secs(2);
 const REPORT_EVERY: u64 = HNS_PER_SEC / 4;
+
+#[derive(Clone, Copy)]
+struct Segment {
+    wall: i64,
+    active: i64,
+}
+
+impl Segment {
+    fn at(self, wall: i64) -> i64 {
+        self.active + (wall - self.wall).max(0)
+    }
+
+    fn resume(self, end: i64, now: i64) -> Self {
+        Self {
+            wall: now.max(self.wall + (end - self.active)),
+            active: end,
+        }
+    }
+}
 
 pub(super) struct Pipeline {
     // Release converter and encoder before leaving the source thread's COM apartment.
@@ -39,7 +58,10 @@ pub(super) struct Pipeline {
     sound_lost: SoundLoss,
     reorder: Reorder,
     clock: Clock,
-    gate: Option<u64>,
+    segment: Option<Segment>,
+    paused_end: Option<i64>,
+    resume_key: Option<i64>,
+    resume_key_in_flight: Option<i64>,
     encoder_pending: bool,
     outputs: Vec<EncodedFrame>,
     reported_at: u64,
@@ -155,7 +177,10 @@ impl Pipeline {
             sound_lost: SoundLoss::new(sound_lost),
             reorder: Reorder::default(),
             clock,
-            gate: None,
+            segment: None,
+            paused_end: None,
+            resume_key: None,
+            resume_key_in_flight: None,
             encoder_pending: false,
             latest: None,
             outputs: Vec::new(),
@@ -178,7 +203,7 @@ impl Pipeline {
 impl CapturePipeline for Pipeline {
     fn start(&mut self) -> Result<(), Reason> {
         // Both clocks start here, even if the first picture is delivered later.
-        let gate = self.clock.now();
+        let gate = audio::qpc(self.clock);
         self.source.start().map_err(|error| {
             if capture_closed(&error, self.display.is_some()) {
                 Reason::TargetClosed
@@ -189,18 +214,21 @@ impl CapturePipeline for Pipeline {
         })?;
         // A sound worker that died before the gate costs the sound, not the take.
         if let Some(audio) = &mut self.audio
-            && let Err(reason) = audio.start(self.clock, gate)
+            && let Err(reason) = audio.start(gate)
         {
             self.lose_sound(reason);
         }
-        self.gate = Some(gate);
+        self.segment = Some(Segment {
+            wall: gate,
+            active: 0,
+        });
         self.encoder_pending = true;
         Ok(())
     }
 
     /// False once work needs a Stop effect. Faults instead go through Quiesce.
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
-        let Some(gate) = self.gate else {
+        let Some(segment) = self.segment else {
             return Ok(false);
         };
         let previous = self.output.durable().end_100ns;
@@ -220,7 +248,7 @@ impl CapturePipeline for Pipeline {
         self.mux_outputs()?;
         self.report_audio_warning(notify);
         result.map_err(|e| diagnostic("poll encoder", e))?;
-        let now = self.clock.hundred_ns(gate, self.clock.now());
+        let now = segment.at(audio::qpc(self.clock)) as u64;
         match self.display.as_ref().and_then(DisplayWatch::change) {
             Some(Change::White(white)) => self.white = white,
             Some(Change::Closed) => {
@@ -229,7 +257,9 @@ impl CapturePipeline for Pipeline {
             }
             None => {}
         }
-        if let Some(retry) = self.pacer.retry_key(now) {
+        if self.paused_end.is_none()
+            && let Some(retry) = self.pacer.retry_key(now)
+        {
             self.submit(retry, INPUT_CREDIT_WAIT)?;
         }
         // Window availability events are handled in R16b. Until then a missing picture
@@ -243,15 +273,20 @@ impl CapturePipeline for Pipeline {
             // DeviceLost and other faults leave the encoder potentially unusable.
             Err(error) => return Err(diagnostic("capture", error)),
         };
-        let first = self.latest.is_none();
+        if self.paused_end.is_some() {
+            return Ok(true);
+        }
+        // Keep the resume timestamp pending if the encoder or disk cannot admit the key yet.
+        let resume_pacer = self.resume_key.map(|_| self.pacer.clone());
+        let first = self.latest.is_none() && segment.active == 0;
         let emit = if let Some(frame) = frame {
             if let Some(discarded) = frame.discarded_qpc
-                && let Some(time) = capture_time(self.clock, gate, discarded, first)
+                && let Some(time) = capture_time(self.clock, segment, discarded, first)
                 && self.pacer.counts_coalesced_picture(time)
             {
                 self.drops.capture += 1;
             }
-            let Some(time) = capture_time(self.clock, gate, frame.qpc, first) else {
+            let Some(time) = capture_time(self.clock, segment, frame.qpc, first) else {
                 return Ok(true);
             };
             let decision = self.pacer.offer(time);
@@ -276,8 +311,7 @@ impl CapturePipeline for Pipeline {
                 Decision::Skip => None,
             }
         } else {
-            self.pacer
-                .tick(self.clock.hundred_ns(gate, self.clock.now()))
+            self.pacer.tick(segment.at(audio::qpc(self.clock)) as u64)
         };
         if !self.border_reported
             && let Some(warning) = border_warning(self.source.border())
@@ -288,17 +322,100 @@ impl CapturePipeline for Pipeline {
             self.report_audio_warning(notify);
         }
         if let Some(emit) = emit {
-            self.submit(emit, INPUT_CREDIT_WAIT)?;
+            if self.submit(emit, INPUT_CREDIT_WAIT)? {
+                self.resume_key_in_flight = self.resume_key.take().or(self.resume_key_in_flight);
+            } else if let Some(pacer) = resume_pacer {
+                self.pacer = pacer;
+                self.pacer.note_queue_drops(1);
+            }
         }
-        let now = self.clock.hundred_ns(gate, self.clock.now());
+        let now = segment.at(audio::qpc(self.clock)) as u64;
         if now.saturating_sub(self.reported_at) >= REPORT_EVERY {
             self.report(now, notify);
         }
         Ok(true)
     }
 
+    fn pause(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        let Some(segment) = self.segment else {
+            return Ok(());
+        };
+        let now = segment.at(audio::qpc(self.clock));
+        if let Some(trailing) = self.pacer.finish_trailing() {
+            self.submit(trailing, FINAL_INPUT_WAIT)?;
+        }
+        self.resume_key = None;
+        let video_end = self.video_end(now);
+        let ticks = from_100ns(video_end, VIDEO_TIMESCALE).max(1);
+        let ticks = ticks + u64::from(to_100ns(ticks, VIDEO_TIMESCALE) < video_end);
+        let mut end = to_100ns(ticks, VIDEO_TIMESCALE);
+        let mut packets = Vec::new();
+        if let Some(audio) = &self.audio {
+            let (requested, aligned) = audio::stop_boundary(video_end);
+            end = aligned;
+            match audio.pause(requested, |packet| packets.push(packet)) {
+                Ok(block) => end = audio::block_time(block),
+                Err(reason) => self.lose_sound(reason),
+            }
+        }
+        // Collect the current GOP without ending the encoder stream.
+        let deadline = std::time::Instant::now() + ENCODER_DRAIN;
+        while self.encoder.in_flight() > 0 {
+            let result = self.encoder.poll(&mut self.outputs);
+            self.mux_outputs()?;
+            result.map_err(|e| diagnostic("pause H.264", e))?;
+            if self.encoder.in_flight() > 0 {
+                if std::time::Instant::now() >= deadline {
+                    return Err(diagnostic("pause H.264", "Pictures are still in flight"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        for packet in packets {
+            self.reorder.audio_packet(&packet);
+            self.output.push_audio(&packet);
+        }
+        self.flush_reorder()?;
+        self.output.checkpoint(end)?;
+        self.paused_end = Some(end);
+        self.report_audio_warning(notify);
+        self.report(end as u64, notify);
+        if self.audio.is_some() {
+            notify(WorkerEvent::SoundLevel(0));
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), Reason> {
+        let Some(end) = self.paused_end else {
+            return Ok(());
+        };
+        let segment = self
+            .segment
+            .expect("started before pause")
+            .resume(end, audio::qpc(self.clock));
+        self.source.refresh().map_err(|error| {
+            if capture_closed(&error, self.display.is_some()) {
+                Reason::TargetClosed
+            } else {
+                diagnostic("resume capture", error)
+            }
+        })?;
+        if let Some(audio) = &self.audio {
+            audio.level.take();
+            if let Err(reason) = audio.resume(segment.wall) {
+                self.lose_sound(reason);
+            }
+        }
+        self.segment = Some(segment);
+        self.paused_end = None;
+        self.pacer.resume(end as u64);
+        self.resume_key = Some(end);
+        Ok(())
+    }
+
     fn stop(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
-        let Some(gate) = self.gate.take() else {
+        let Some(segment) = self.segment.take() else {
             return Ok(());
         };
         #[cfg(test)]
@@ -308,14 +425,16 @@ impl CapturePipeline for Pipeline {
                 "injected fault before encoder drain",
             ));
         }
-        let elapsed = self.clock.hundred_ns(gate, self.clock.now());
-        if let Some(trailing) = self.pacer.finish_trailing() {
+        let elapsed = self
+            .paused_end
+            .unwrap_or_else(|| segment.at(audio::qpc(self.clock)));
+        if self.paused_end.is_none()
+            && let Some(trailing) = self.pacer.finish_trailing()
+        {
             self.submit(trailing, FINAL_INPUT_WAIT)?;
         }
-        let video_end = self.last_input_pts.map_or(elapsed as i64, |pts| {
-            (elapsed as i64).max(to_100ns(pts + 1, VIDEO_TIMESCALE))
-        });
-        let end = if let Some(audio) = &self.audio {
+        let video_end = self.paused_end.unwrap_or_else(|| self.video_end(elapsed));
+        let mut end = if let Some(audio) = &self.audio {
             let (frames, end) = audio::stop_boundary(video_end);
             audio.begin_stop(frames);
             end
@@ -325,14 +444,18 @@ impl CapturePipeline for Pipeline {
         self.drain_encoder()?;
         if let Some(audio) = self.audio.take()
             && self.output.has_video()
-            && let Err(reason) = audio.drain(|packet| self.output.push_audio(&packet))
         {
-            self.lose_sound(reason);
+            match audio.drain(|packet| self.output.push_audio(&packet)) {
+                Ok(block) => end = audio::block_time(block),
+                Err(reason) => self.lose_sound(reason),
+            }
         }
         self.report_audio_warning(notify);
         self.flush_reorder()?;
         self.output.finish(Some(end))?;
-        self.report(elapsed, notify);
+        self.report(elapsed as u64, notify);
+        let (late_resumes, dropped_audio) = self.output.pause_counters();
+        eprintln!("record: {late_resumes} late resumes, {dropped_audio} dropped AAC packets");
         eprintln!(
             "record: {} source frames, {} converted, {} submitted, {} checkpoint key misses, pacing {:?}, drops {:?}, {} WGC coalesces, {} recovered credits over {:.3} s",
             self.source.stats().frames,
@@ -389,14 +512,20 @@ impl CapturePipeline for Pipeline {
 }
 
 impl Pipeline {
-    fn submit(&mut self, emit: Emit, wait: Duration) -> Result<(), Reason> {
+    fn video_end(&self, elapsed: i64) -> i64 {
+        self.last_input_pts.map_or(elapsed, |pts| {
+            elapsed.max(to_100ns(pts + 1, VIDEO_TIMESCALE))
+        })
+    }
+
+    fn submit(&mut self, emit: Emit, wait: Duration) -> Result<bool, Reason> {
         if self.latest.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         if !self.output.admit_frame() {
             self.drops.disk += 1;
             self.drop_picture(emit.key);
-            return Ok(());
+            return Ok(false);
         }
         let missing_credit = self.encoder.credits() == 0;
         if missing_credit || wait == FINAL_INPUT_WAIT {
@@ -406,7 +535,9 @@ impl Pipeline {
             self.mux_outputs()?;
             result.map_err(|e| diagnostic("wait for encoder input", e))?;
         }
-        let time = to_100ns(emit.pts, VIDEO_TIMESCALE);
+        let time = self
+            .resume_key
+            .unwrap_or_else(|| to_100ns(emit.pts, VIDEO_TIMESCALE));
         // The lease stays live through submit. R8 copies into its own MFT sample pool.
         let result = self.encoder.submit(
             self.latest.as_ref().unwrap().texture(),
@@ -421,14 +552,14 @@ impl Pipeline {
                 self.accepted += 1;
                 self.last_input_pts = Some(emit.pts);
                 self.recovered_credits += u64::from(missing_credit);
-                return Ok(());
+                return Ok(true);
             }
             Submit::NoCredit => self.drops.encoder_credit += 1,
             Submit::NoSurface => self.drops.encoder_surface += 1,
             Submit::KeyWait => self.drops.encoder_key_wait += 1,
         }
         self.drop_picture(emit.key);
-        Ok(())
+        Ok(false)
     }
 
     fn drop_picture(&mut self, key: bool) {
@@ -444,16 +575,29 @@ impl Pipeline {
             self.missed_keys = missed;
             self.pacer.force_key();
         }
-        if self.output.has_video() {
+        if self.output.has_video() && self.segment.is_some() {
             self.poll_audio();
         }
         if self.audio.is_none() {
             self.flush_reorder()?;
         }
-        let now = self.gate.map_or(0, |gate| {
-            self.clock.hundred_ns(gate, self.clock.now()) as i64
-        });
+        let now = self
+            .paused_end
+            .or_else(|| {
+                self.segment
+                    .map(|segment| segment.at(audio::qpc(self.clock)))
+            })
+            .unwrap_or(0);
         for frame in self.outputs.drain(..) {
+            if self.resume_key_in_flight == Some(frame.time) {
+                self.resume_key_in_flight = None;
+                if !frame.key {
+                    return Err(diagnostic(
+                        "resume H.264",
+                        "The encoder missed the resume key",
+                    ));
+                }
+            }
             if self.audio.is_none() || !self.output.has_video() {
                 self.output.push(&frame)?;
             } else {
@@ -483,9 +627,10 @@ impl Pipeline {
                     continue;
                 }
                 Ok(Message::Failed(reason)) => reason,
-                // Only after stop; `drain` reads it.
-                Ok(Message::Done) | Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) if self.gate.is_none() => return,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(Message::Done(_) | Message::Paused(_)) => {
+                    diagnostic("audio worker", "Unexpected audio boundary")
+                }
                 Err(error) => diagnostic("audio worker", error),
             };
             self.lose_sound(reason);
@@ -518,7 +663,9 @@ impl Pipeline {
             elapsed_100ns: elapsed,
             dropped_frames: self.drops().total(),
         });
-        if let Some(audio) = &self.audio {
+        if self.paused_end.is_none()
+            && let Some(audio) = &self.audio
+        {
             notify(WorkerEvent::SoundLevel(
                 (audio.level.take().clamp(0.0, 1.0) * 100.0).round() as u8,
             ));
@@ -531,9 +678,10 @@ fn capture_closed(error: &SourceError, watches_display: bool) -> bool {
         || (watches_display && matches!(error, SourceError::GeometryChanged))
 }
 
-fn capture_time(clock: Clock, gate: u64, qpc: i64, first: bool) -> Option<u64> {
+fn capture_time(clock: Clock, segment: Segment, qpc: i64, first: bool) -> Option<u64> {
     let qpc = u64::try_from(qpc).unwrap_or(0);
-    (first || qpc >= gate).then(|| clock.hundred_ns(gate, qpc))
+    let wall = clock.hundred_ns(0, qpc) as i64;
+    (first || wall >= segment.wall).then(|| segment.at(wall) as u64)
 }
 
 fn border_warning(border: &BorderOutcome) -> Option<Reason> {
@@ -593,8 +741,28 @@ mod tests {
     #[test]
     fn the_first_capture_is_clamped_to_the_gate() {
         let clock = Clock::new().unwrap();
-        assert_eq!(capture_time(clock, 101, 100, true), Some(0));
-        assert_eq!(capture_time(clock, 101, 100, false), None);
+        let segment = Segment {
+            wall: clock.hundred_ns(0, 1000) as i64,
+            active: 0,
+        };
+        assert_eq!(capture_time(clock, segment, 0, true), Some(0));
+        assert_eq!(capture_time(clock, segment, 0, false), None);
+    }
+
+    #[test]
+    fn video_resume_rebases_at_the_later_of_now_and_the_boundary() {
+        let initial = Segment {
+            wall: 1_000_000,
+            active: 0,
+        };
+        let end = audio::block_time(3 * 1024);
+        let early = initial.resume(end, initial.wall + end - 1);
+        assert_eq!(early.wall, initial.wall + end);
+        let late = initial.resume(end, early.wall + 10 * HNS_PER_SEC as i64);
+        assert_eq!(late.at(late.wall), end);
+        assert_eq!(late.at(late.wall + 100_000), end + 100_000);
+        let again = late.resume(end + 100_000, late.wall + 200_000);
+        assert_eq!(again.at(again.wall + 50_000), end + 150_000);
     }
 
     #[test]

@@ -202,7 +202,7 @@ impl Pacer {
             self.trailing = Some(t);
             return Decision::Skip;
         }
-        let pts = match self.emit(t) {
+        let pts = match self.emit(self.resume_at.unwrap_or(t)) {
             Ok(pts) => pts,
             Err(Reject::SameTick) => {
                 self.counters.same_tick += 1;
@@ -302,9 +302,9 @@ impl Pacer {
         Some(Emit { pts, key })
     }
 
-    /// After a pause: the next frame offered at or after `t` is encoded as a key, bypassing the
-    /// ceiling, and earlier frames are skipped; if none comes within the hold, `tick` emits a
-    /// key stamped at `t`.
+    /// After a pause: the next frame offered at or after `t` is encoded as a key stamped at
+    /// `t`, bypassing the ceiling. If none comes within the hold, `tick` repeats a picture at
+    /// the same timestamp.
     pub fn resume(&mut self, t: u64) {
         self.resume_at = Some(t);
     }
@@ -686,7 +686,13 @@ mod tests {
         for ms in 100..200u64 {
             let now = ms * 10_000;
             if ms == 105 {
-                assert!(matches!(p.offer(now), Decision::Encode { key: true, .. }));
+                assert_eq!(
+                    p.offer(now),
+                    Decision::Encode {
+                        pts: to_timescale(1_000_000),
+                        key: true
+                    }
+                );
             }
             assert_eq!(p.tick(now), None);
         }

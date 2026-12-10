@@ -28,7 +28,7 @@
 
 use crate::source::{
     BorderOutcome, CaptureSource, Frame, Pending, Pixel, Session, SourceError, SourceStats, Target,
-    ThreadState, create_device, crop_texture, every_composition, find_output, one_pixel_box, other,
+    ThreadState, create_device, crop_texture, find_output, one_pixel_box, other,
     pin_capture_runtime, poll_border, qpc_ticks, request_border, stage,
 };
 use mdcap_model::{geom::Rect, recording::Reason};
@@ -357,38 +357,8 @@ impl WindowSource {
                 },
             )
             .map_err(stage("Frame pool"))?;
-            let session = match pool.CreateCaptureSession(&item) {
-                Ok(session) => session,
-                Err(e) => {
-                    let _ = pool.Close();
-                    return Err(stage("Session")(e));
-                }
-            };
-            let mut guard = Session {
-                pool,
-                session,
-                item,
-                tokens: (None, None),
-            };
-            guard
-                .session
-                .SetIsCursorCaptureEnabled(options.pointer)
-                .map_err(stage("Pointer setting"))?;
-            every_composition(&guard.session);
-            let (tx, arrived) = mpsc::sync_channel(1);
-            guard.tokens.0 = Some(
-                guard
-                    .pool
-                    .FrameArrived(
-                        &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
-                            move |_, _| {
-                                let _ = tx.try_send(());
-                                Ok(())
-                            },
-                        ),
-                    )
-                    .map_err(stage("Frame event"))?,
-            );
+            let mut guard = Session::new(pool, item, options.pointer)?;
+            let arrived = guard.watch_frames()?;
             let closed = Arc::new(AtomicBool::new(false));
             let flag = closed.clone();
             guard.tokens.1 = Some(
@@ -795,6 +765,18 @@ impl CaptureSource for WindowSource {
             return Err(stage("Start capture")(error));
         }
         (self.border, self.pending) = request_border(self.hide_border);
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> Result<(), SourceError> {
+        self.check_alive()?;
+        // R16b handles resuming a minimized window; keep polling availability meanwhile.
+        if self.minimized {
+            return Ok(());
+        }
+        self.arrived =
+            self.session
+                .refresh(&self.winrt, self.pixel, self.pool_size, &mut self.border)?;
         Ok(())
     }
 

@@ -432,7 +432,14 @@ fn frame_luma(path: &Path, x: i32, y: i32) -> Vec<(u64, f64)> {
 /// the flash's compositor time. The difference is the recorder's error plus the loopback
 /// stamps' own offset from the render clock (DESIGN S5: about 5 to 13 ms; the R15 note in
 /// docs/recorder-plan.md has the measured values).
-fn check_av(path: &Path, movie: &Movie, xy: i32, early: bool, reference: &Reference, label: &str) {
+fn check_av(
+    path: &Path,
+    movie: &Movie,
+    xy: i32,
+    early: Option<bool>,
+    reference: &Reference,
+    label: &str,
+) {
     let (x, y) = (xy, xy);
     let video = movie.video().unwrap();
     let audio = audio_track(movie);
@@ -455,7 +462,7 @@ fn check_av(path: &Path, movie: &Movie, xy: i32, early: bool, reference: &Refere
     let pcm = decoded_sound(path);
     assert_eq!(pcm.len() as u64, audio.end());
     let leading_peak = pcm[..2_400].iter().map(|x| x.unsigned_abs()).max().unwrap();
-    if early {
+    if early == Some(true) {
         assert!(
             leading_peak > 30,
             "pre-existing playback should survive the gate"
@@ -470,7 +477,7 @@ fn check_av(path: &Path, movie: &Movie, xy: i32, early: bool, reference: &Refere
             rms(&pcm[..1024]),
             rms(&pcm[1024..2048])
         );
-    } else {
+    } else if early == Some(false) {
         assert!(
             leading_peak <= 2,
             "late playback should start with quiet PCM"
@@ -530,7 +537,7 @@ fn live_sound(region: bool) {
             &snapshot,
             &index.movie,
             x,
-            early,
+            Some(early),
             &reference,
             &format!("{label}, {timing}, live"),
         );
@@ -555,7 +562,7 @@ fn live_sound(region: bool) {
             &clip,
             &movie,
             x,
-            early,
+            Some(early),
             &reference,
             &format!("{label}, {timing}, {form}"),
         );
@@ -614,6 +621,200 @@ fn live_r15_silent_system_and_sound_off() {
         } else {
             assert_eq!(status.sound_level, None);
             assert_eq!(movie.tracks.len(), 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Windows desktop, default render endpoint and hardware H.264"]
+fn live_r16_flash_and_click_after_resume() {
+    let display = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id != 0)
+        .unwrap();
+    let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
+    for region in [None, Some(Rect::new(20, 20, 640, 480))] {
+        let mut recorder = Recorder::spawn();
+        let selection = recorder.arm(display.id, region);
+        accept_sound(&mut recorder, selection, Sound::System);
+        let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level.is_some());
+        let paused = pause_checkpoint(&mut recorder, selection, &before);
+        window.flash(true);
+        thread::sleep(Duration::from_millis(220));
+        window.flash(false);
+        thread::sleep(Duration::from_millis(100));
+        desire(&mut recorder, selection, DesiredState::Running);
+        recorder.until(|s| {
+            s.phase == Phase::Running && s.elapsed_100ns >= paused.elapsed_100ns + 3_000_000
+        });
+        let probe = FlashProbe::start(display.rect.x + 132, display.rect.y + 132);
+        let reference = Click::start(false).flash(&window, probe);
+        thread::sleep(Duration::from_millis(300));
+        desire(&mut recorder, selection, DesiredState::Stopped);
+        let done = recorder.until(|s| s.phase == Phase::Finished);
+        let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+        let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+        let video = movie.video().unwrap();
+        let audio = audio_track(&movie);
+        assert_eq!(video.end_100ns(), audio.end_100ns());
+        let boundary = mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, video.timescale);
+        assert!(
+            video
+                .samples
+                .iter()
+                .any(|sample| sample.time == boundary && sample.key)
+        );
+        check_duration(&clip, done.durable.end_100ns);
+        if Path::new(media_tool("ffmpeg.exe").get_program()).is_file() {
+            let label = if region.is_some() {
+                "R16 region"
+            } else {
+                "R16 display"
+            };
+            let xy = if region.is_some() { 120 } else { 140 };
+            check_av(&clip, &movie, xy, None, &reference, label);
+        } else {
+            println!("FFmpeg unavailable; skipped decoded flash/click offset");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a quiet Windows desktop, default render endpoint and hardware H.264"]
+fn live_r16_static_silent_ten_second_pause_and_stop_paused() {
+    let window = TestWindow::open(90, 90, false);
+    let mut recorder = Recorder::spawn();
+    let selection = window.arm(&mut recorder);
+    accept_sound(&mut recorder, selection, Sound::System);
+    let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level == Some(0));
+    let paused = pause_checkpoint(&mut recorder, selection, &before);
+    let wall = Instant::now();
+    thread::sleep(Duration::from_secs(10));
+    let snapshot = recorder.request(Command::Snapshot);
+    assert_eq!(snapshot.phase, Phase::Paused);
+    assert_eq!(snapshot.elapsed_100ns, paused.elapsed_100ns);
+    assert_eq!(snapshot.durable, paused.durable);
+    // A change confined to the pause must be visible from the first resumed picture.
+    window.flash(true);
+    thread::sleep(Duration::from_millis(150));
+    let resumed = Instant::now();
+    desire(&mut recorder, selection, DesiredState::Running);
+    let before = recorder
+        .until(|s| s.phase == Phase::Running && s.elapsed_100ns > paused.elapsed_100ns + 3_000_000);
+    let second = pause_checkpoint(&mut recorder, selection, &before);
+    let active_upper = paused.elapsed_100ns + (resumed.elapsed().as_nanos() / 100) as u64;
+    assert!(second.elapsed_100ns <= active_upper + 300_000);
+    assert!((second.elapsed_100ns - paused.elapsed_100ns) < 20_000_000);
+    desire(&mut recorder, selection, DesiredState::Stopped);
+    let done = recorder.until(|s| s.phase == Phase::Finished);
+    assert_eq!(done.durable.end_100ns, second.elapsed_100ns);
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    let video = movie.video().unwrap();
+    let audio = audio_track(&movie);
+    assert_eq!(video.end_100ns(), audio.end_100ns());
+    assert_eq!(audio.end_100ns() as u64, second.elapsed_100ns);
+    let boundary = mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, video.timescale);
+    assert!(
+        video
+            .samples
+            .iter()
+            .any(|sample| sample.time == boundary && sample.key)
+    );
+    println!(
+        "static window wall {:.3} s since first checkpoint, active {:.3} s",
+        wall.elapsed().as_secs_f64(),
+        second.elapsed_100ns as f64 / 10_000_000.0
+    );
+    check_duration(&clip, second.elapsed_100ns);
+    if Path::new(media_tool("ffmpeg.exe").get_program()).is_file() {
+        let luma = frame_luma(&clip, 120, 120);
+        let resumed_index = video
+            .samples
+            .iter()
+            .position(|sample| sample.time == boundary)
+            .unwrap();
+        assert!(luma[..resumed_index].iter().all(|&(_, luma)| luma < 235.0));
+        assert!(
+            luma[resumed_index].1 > 235.0,
+            "first resumed picture was stale"
+        );
+        let decoded = decoded_sound(&clip);
+        assert_eq!(decoded.len() as u64, audio.end());
+        let peak = decoded.iter().map(|x| x.unsigned_abs()).max().unwrap();
+        assert!(peak <= 2, "decoded peak on a quiet desktop was {peak}");
+    }
+}
+
+#[test]
+#[ignore = "requires a Windows desktop, default render endpoint and hardware H.264"]
+fn live_r16_kill_while_paused_recovers_the_checkpoint() {
+    let mut recorder = Recorder::spawn();
+    let selection = recorder.arm(display_id(), Some(Rect::new(17, 19, 641, 479)));
+    accept_sound(&mut recorder, selection, Sound::System);
+    let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level.is_some());
+    let paused = pause_checkpoint(&mut recorder, selection, &before);
+    recorder.child.kill().unwrap();
+    recorder.child.wait().unwrap();
+    let report =
+        recover_recordings(&recorder.root, &SystemFreeSpace, Instant::now() + TIMEOUT).unwrap();
+    assert_eq!(report.recovered.len(), 1, "{report:?}");
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    let video = movie.video().unwrap();
+    let audio = audio_track(&movie);
+    assert_eq!(video.end_100ns() as u64, paused.durable.end_100ns);
+    let missing = video.end_100ns() - audio.end_100ns();
+    assert!((0..=426_667).contains(&missing));
+    println!(
+        "recovered checkpoint {:.3} s; {:.3} ms of buffered AAC lost",
+        video.end_100ns() as f64 / 10_000_000.0,
+        missing as f64 / 10_000.0
+    );
+    check_duration(&clip, paused.durable.end_100ns);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and hardware H.264"]
+fn live_r16_sound_off_resume_and_discard_paused() {
+    for discard in [false, true] {
+        let mut recorder = Recorder::spawn();
+        let selection = recorder.arm(display_id(), Some(Rect::new(17, 19, 641, 479)));
+        accept_sound(&mut recorder, selection, Sound::Off);
+        let before = recorder.until(|s| s.durable.fragments > 1);
+        let paused = pause_checkpoint(&mut recorder, selection, &before);
+        thread::sleep(Duration::from_millis(300));
+        if discard {
+            let status = recorder.request(Command::RequestDiscard { selection });
+            recorder.request(Command::AnswerDiscard {
+                selection,
+                confirmation: status.discard_confirmation.unwrap(),
+                confirm: true,
+            });
+            recorder.until(|s| s.phase == Phase::Discarded);
+            assert!(find_file(&recorder.root, CLIP_FILE).is_none());
+            assert!(find_file(&recorder.root, PART_FILE).is_none());
+        } else {
+            desire(&mut recorder, selection, DesiredState::Running);
+            recorder.until(|s| {
+                s.phase == Phase::Running && s.elapsed_100ns > paused.elapsed_100ns + 3_000_000
+            });
+            desire(&mut recorder, selection, DesiredState::Stopped);
+            let done = recorder.until(|s| s.phase == Phase::Finished);
+            let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+            let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+            assert_eq!(movie.tracks.len(), 1);
+            let video = movie.video().unwrap();
+            let boundary =
+                mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, video.timescale);
+            assert!(
+                video
+                    .samples
+                    .iter()
+                    .any(|sample| sample.time == boundary && sample.key)
+            );
+            check_duration(&clip, done.durable.end_100ns);
         }
     }
 }

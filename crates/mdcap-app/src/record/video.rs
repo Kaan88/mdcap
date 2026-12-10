@@ -8,7 +8,7 @@ use mdcap_library::{
 };
 use mdcap_model::{
     geom::Rect,
-    recording::{DesiredState, Options, Reason, Target},
+    recording::{Options, Reason, Target},
 };
 
 #[path = "audio.rs"]
@@ -34,6 +34,8 @@ use pipeline::Pipeline;
 trait CapturePipeline {
     fn start(&mut self) -> Result<(), Reason>;
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason>;
+    fn pause(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
+    fn resume(&mut self) -> Result<(), Reason>;
     fn stop(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
     fn drain_encoder(&mut self) -> Result<(), Reason>;
     fn output(&mut self) -> &mut Output;
@@ -137,10 +139,6 @@ impl Effects for Worker {
 
     fn validate(&self, command: &Command, status: &Status) -> Result<(), ControlError> {
         match command {
-            Command::SetDesired {
-                desired: DesiredState::Paused,
-                ..
-            } => Err(ControlError::Unsupported),
             Command::Cancel { .. } if status.phase == Phase::Starting => {
                 Err(ControlError::IllegalTransition)
             }
@@ -356,7 +354,20 @@ impl Session {
                 // Keep Failed and its notice visible to clients even when the prefix publishes.
                 None
             }
-            Effect::ResumeAdmission | Effect::CloseAdmission | Effect::Exit => {
+            Effect::CloseAdmission => {
+                if let Some(pipeline) = &mut self.pipeline {
+                    pipeline.pause(notify)?;
+                }
+                None
+            }
+            Effect::ResumeAdmission => {
+                if let Some(pipeline) = &mut self.pipeline {
+                    pipeline.resume()?;
+                }
+                self.running = Some(selection);
+                None
+            }
+            Effect::Exit => {
                 return Err(diagnostic(
                     "recording control",
                     "This effect is unavailable",

@@ -24,6 +24,7 @@ pub(super) fn target(request: Target) -> PreparedTarget {
 pub(super) struct Fixture {
     output: Output,
     frames: i64,
+    paused: bool,
     next_frame: Instant,
     encoder_fault: bool,
     queue_at_stop: bool,
@@ -52,6 +53,7 @@ impl Fixture {
         Ok(Self {
             output: Output::new(mux, file, events),
             frames: 0,
+            paused: false,
             next_frame: Instant::now(),
             encoder_fault: hooks.encoder_fault(),
             queue_at_stop: hooks.queue_at_stop(),
@@ -85,12 +87,29 @@ impl CapturePipeline for Fixture {
         if self.encoder_fault && self.output.durable().fragments > 0 {
             return Err(diagnostic("poll encoder", "injected encoder fault"));
         }
-        if !self.queue_at_stop && Instant::now() >= self.next_frame {
+        if !self.paused && !self.queue_at_stop && Instant::now() >= self.next_frame {
             self.picture()?;
             self.next_frame += PERIOD;
         }
         thread::sleep(Duration::from_millis(5));
         Ok(true)
+    }
+
+    fn pause(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        self.paused = true;
+        let end = self.frames * SAMPLE_100NS;
+        self.output.checkpoint(end)?;
+        notify(WorkerEvent::Progress {
+            elapsed_100ns: end as u64,
+            dropped_frames: 0,
+        });
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), Reason> {
+        self.paused = false;
+        self.next_frame = Instant::now();
+        Ok(())
     }
 
     fn stop(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {

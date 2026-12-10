@@ -278,8 +278,69 @@ fn media_tool(name: &str) -> Process {
         .into_iter()
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .map(|dir| dir.join(name))
+        .chain([Path::new(r"C:\Program Files\Shutter Encoder\Library").join(name)])
         .find(|exe| exe.is_file());
     Process::new(on_path.unwrap_or(bundled))
+}
+
+fn desire(recorder: &mut Recorder, selection: Selection, desired: DesiredState) -> Status {
+    recorder.request(Command::SetDesired { selection, desired })
+}
+
+fn pause_checkpoint(recorder: &mut Recorder, selection: Selection, before: &Status) -> Status {
+    assert_eq!(
+        desire(recorder, selection, DesiredState::Paused).phase,
+        Phase::Paused
+    );
+    recorder.until(|s| {
+        s.phase == Phase::Paused
+            && s.durable.end_100ns > before.durable.end_100ns
+            && s.elapsed_100ns == s.durable.end_100ns
+    })
+}
+
+fn check_duration(clip: &Path, active: u64) {
+    let mut probe = media_tool("ffprobe.exe");
+    if !Path::new(probe.get_program()).is_file() {
+        println!("ffprobe unavailable; duration checked using the MP4 index");
+        return;
+    }
+    let frames = checked(
+        probe
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "frame=best_effort_timestamp_time,duration_time,pkt_duration_time",
+                "-of",
+                "compact=p=0",
+            ])
+            .arg(clip)
+            .output()
+            .unwrap(),
+    );
+    // Presentation end includes a possible initial video edit delay.
+    let measured = frames
+        .lines()
+        .filter_map(|frame| {
+            let value = |name| {
+                frame
+                    .split('|')
+                    .find_map(|field| field.strip_prefix(name)?.parse::<f64>().ok())
+            };
+            let pts = value("best_effort_timestamp_time=")?;
+            let duration = value("duration_time=").or_else(|| value("pkt_duration_time="))?;
+            Some(pts + duration)
+        })
+        .next_back()
+        .expect("ffprobe decoded a frame duration");
+    println!(
+        "ffprobe decoded video end {measured:.6} s; active {:.6} s",
+        active as f64 / 10_000_000.0
+    );
+    assert!((measured - active as f64 / 10_000_000.0).abs() <= 0.001);
 }
 
 fn checked(output: Output) -> String {

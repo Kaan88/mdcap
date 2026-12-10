@@ -34,6 +34,7 @@ use windows::{
             GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
         },
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+        SizeInt32,
     },
     Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus,
     Win32::{
@@ -227,6 +228,8 @@ pub struct SourceStats {
 pub trait CaptureSource {
     /// Opens admission to the prepared session on its opening thread.
     fn start(&mut self) -> Result<(), SourceError>;
+    /// Starts a fresh capture session on the same device so a still target supplies a picture.
+    fn refresh(&mut self) -> Result<(), SourceError>;
     /// The D3D11 device on the capture adapter.
     fn device(&self) -> &ID3D11Device;
     /// The immediate context of [`CaptureSource::device`].
@@ -415,6 +418,88 @@ pub(crate) struct Session {
     pub(crate) tokens: (Option<i64>, Option<i64>),
 }
 
+impl Session {
+    pub(crate) fn new(
+        pool: Direct3D11CaptureFramePool,
+        item: GraphicsCaptureItem,
+        pointer: bool,
+    ) -> Result<Self, SourceError> {
+        let session = match pool.CreateCaptureSession(&item) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = pool.Close();
+                return Err(stage("Session")(error));
+            }
+        };
+        let capture = Self {
+            pool,
+            session,
+            item,
+            tokens: (None, None),
+        };
+        capture
+            .session
+            .SetIsCursorCaptureEnabled(pointer)
+            .map_err(stage("Pointer setting"))?;
+        every_composition(&capture.session);
+        Ok(capture)
+    }
+
+    pub(crate) fn watch_frames(&mut self) -> Result<mpsc::Receiver<()>, SourceError> {
+        let (tx, arrived) = mpsc::sync_channel(1);
+        self.tokens.0 = Some(
+            self.pool
+                .FrameArrived(
+                    &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+                        move |_, _| {
+                            let _ = tx.try_send(());
+                            Ok(())
+                        },
+                    ),
+                )
+                .map_err(stage("Frame event"))?,
+        );
+        Ok(arrived)
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        winrt: &IDirect3DDevice,
+        pixel: Pixel,
+        (width, height): (u32, u32),
+        border: &mut BorderOutcome,
+    ) -> Result<mpsc::Receiver<()>, SourceError> {
+        let pointer = self
+            .session
+            .IsCursorCaptureEnabled()
+            .map_err(stage("Pointer setting"))?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            winrt,
+            pixel.winrt(),
+            3,
+            SizeInt32 {
+                Width: width as i32,
+                Height: height as i32,
+            },
+        )
+        .map_err(stage("Frame pool"))?;
+        let mut next = Self::new(pool, self.item.clone(), pointer)?;
+        if border.border_off_accepted
+            && let Err(error) = next.session.SetIsBorderRequired(false)
+        {
+            border.border_off_accepted = false;
+            border.detail = error.to_string();
+        }
+        let arrived = next.watch_frames()?;
+        next.session
+            .StartCapture()
+            .map_err(stage("Start capture"))?;
+        next.tokens.1 = self.tokens.1.take();
+        *self = next;
+        Ok(arrived)
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(t) = self.tokens.0 {
@@ -442,6 +527,8 @@ pub struct WgcSource {
     session: Session,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    winrt: IDirect3DDevice,
+    pixel: Pixel,
     arrived: mpsc::Receiver<()>,
     closed: Arc<AtomicBool>,
     item_size: (u32, u32),
@@ -494,38 +581,8 @@ impl WgcSource {
                 size,
             )
             .map_err(stage("Frame pool"))?;
-            let session = match pool.CreateCaptureSession(&item) {
-                Ok(session) => session,
-                Err(e) => {
-                    let _ = pool.Close();
-                    return Err(stage("Session")(e));
-                }
-            };
-            let mut guard = Session {
-                pool,
-                session,
-                item,
-                tokens: (None, None),
-            };
-            guard
-                .session
-                .SetIsCursorCaptureEnabled(options.pointer)
-                .map_err(stage("Pointer setting"))?;
-            every_composition(&guard.session);
-            let (tx, arrived) = mpsc::sync_channel(1);
-            guard.tokens.0 = Some(
-                guard
-                    .pool
-                    .FrameArrived(
-                        &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
-                            move |_, _| {
-                                let _ = tx.try_send(());
-                                Ok(())
-                            },
-                        ),
-                    )
-                    .map_err(stage("Frame event"))?,
-            );
+            let mut guard = Session::new(pool, item, options.pointer)?;
+            let arrived = guard.watch_frames()?;
             let closed = Arc::new(AtomicBool::new(false));
             let flag = closed.clone();
             guard.tokens.1 = Some(
@@ -556,6 +613,8 @@ impl WgcSource {
                 session: guard,
                 device,
                 context,
+                winrt,
+                pixel: options.pixel,
                 arrived,
                 closed,
                 item_size: (size.Width as u32, size.Height as u32),
@@ -642,7 +701,7 @@ pub(crate) fn create_device(
 /// would be out of reach, and a change could be stamped up to two refreshes after it was
 /// shown, which counts against the 20 ms sound sync budget. The pacer applies the ceiling.
 /// Builds before Windows 11 24H2 lack the setting and keep the default.
-pub(crate) fn every_composition(session: &GraphicsCaptureSession) {
+fn every_composition(session: &GraphicsCaptureSession) {
     let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 }
 
@@ -760,6 +819,14 @@ pub(crate) fn one_pixel_box(x: u32, y: u32, w: u32, h: u32) -> D3D11_BOX {
 impl CaptureSource for WgcSource {
     fn start(&mut self) -> Result<(), SourceError> {
         WgcSource::start(self)
+    }
+
+    fn refresh(&mut self) -> Result<(), SourceError> {
+        self.check_alive()?;
+        self.arrived =
+            self.session
+                .refresh(&self.winrt, self.pixel, self.item_size, &mut self.border)?;
+        Ok(())
     }
 
     fn device(&self) -> &ID3D11Device {

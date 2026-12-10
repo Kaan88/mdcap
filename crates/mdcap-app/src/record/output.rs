@@ -71,6 +71,18 @@ impl Output {
         self.mux.push_audio(&packet.data, packet.time_100ns);
     }
 
+    pub(super) fn checkpoint(&mut self, end: i64) -> Result<(), Reason> {
+        let bytes = self
+            .mux
+            .checkpoint(end)
+            .map_err(|e| diagnostic("pause MP4", e))?;
+        self.queue(bytes)
+    }
+
+    pub(super) fn pause_counters(&self) -> (u64, u64) {
+        (self.mux.late_resumes(), self.mux.dropped_audio())
+    }
+
     pub(super) fn finish(&mut self, end: Option<i64>) -> Result<(), Reason> {
         let tail = self.mux.finish(end);
         self.queue(tail)
