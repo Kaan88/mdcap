@@ -93,6 +93,9 @@ struct Shell {
     exporting: Option<Arc<AtomicBool>>,
     export_progress: u8,
     export_folder: Option<PathBuf>,
+    export_note: Option<String>,
+    export_range: Option<Range>,
+    closing_export: bool,
 }
 
 /// Checks cancellation before every bounded read and seek. An in-flight OS call cannot
@@ -233,6 +236,8 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
 
 const TICKS_PER_SECOND: f64 = 10_000_000.;
 const PRESENT: &str = "present video";
+const CLOSE_EXPORT: &str = "close export";
+const CLOSE_EXPORT_WAIT: Duration = Duration::from_secs(3);
 const DEFAULT_REFRESH: Duration = Duration::from_nanos(16_666_667);
 
 struct Transport {
@@ -782,6 +787,7 @@ impl Shell {
     /// After a change of the range: saved, and a playing clock that finds itself outside
     /// the new range goes to the in point.
     fn edited(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.clear_export_result();
         self.save_trim(cx);
         let kept = self.transport.kept();
         if self.transport.play && !kept.contains(self.transport.current_pts()) {
@@ -895,11 +901,14 @@ impl Shell {
             ),
         };
         self.transport.trim.drag(handle, edge, limit);
-        let range = self.transport.trim.range();
+        let new_range = self.transport.trim.range();
         let shown = match handle {
-            Handle::Start => range.start,
-            Handle::End => frames.floor(range.end - 1).unwrap_or(range.end),
+            Handle::Start => new_range.start,
+            Handle::End => frames.floor(new_range.end - 1).unwrap_or(new_range.end),
         };
+        if new_range != range {
+            self.clear_export_result();
+        }
         self.transport.seek_latest(cx, shown);
         cx.request_redraw_all();
     }
@@ -933,6 +942,10 @@ fn close(cx: &mut Cx<'_, Msg>) {
     cx.hide_window();
     cx.exit();
 }
+fn mark_export_closing(cancel: &AtomicBool, closing: &mut bool) -> bool {
+    cancel.store(true, Ordering::Relaxed);
+    !std::mem::replace(closing, true)
+}
 fn caption(w: f32, b: WinButton) -> Rect {
     chrome::win_button_rect(
         w,
@@ -944,17 +957,26 @@ fn caption(w: f32, b: WinButton) -> Rect {
     )
 }
 impl Shell {
+    fn clear_export_result(&mut self) {
+        self.export_note = None;
+        self.export_folder = None;
+        self.export_range = None;
+    }
+
     fn request_close(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Some(cancel) = &self.exporting {
-            cancel.store(true, Ordering::Relaxed);
+            cx.hide_window();
+            if mark_export_closing(cancel, &mut self.closing_export) {
+                cx.timer_at(CLOSE_EXPORT, cx.now() + CLOSE_EXPORT_WAIT);
+            }
+        } else {
+            close(cx);
         }
-        close(cx);
     }
 
     fn export(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Some(cancel) = &self.exporting {
             cancel.store(true, Ordering::Relaxed);
-            self.note = Some("Cancelling export…".into());
             cx.request_redraw_all();
             return;
         }
@@ -965,7 +987,9 @@ impl Shell {
         let full = self.transport.trim.is_full();
         let resolved = (!full).then(|| clip.boundaries.bounds(range.start, range.end));
         if resolved.as_ref().is_some_and(Result::is_err) {
-            self.note = Some("No decodable frames in this range.".into());
+            self.export_note = Some("No decodable frames in this range.".into());
+            self.export_folder = None;
+            cx.request_redraw_all();
             return;
         }
         let resolved = resolved.and_then(Result::ok);
@@ -982,8 +1006,8 @@ impl Shell {
         let cancel = Arc::new(AtomicBool::new(false));
         self.exporting = Some(cancel.clone());
         self.export_progress = 0;
-        self.export_folder = None;
-        self.note = None;
+        self.clear_export_result();
+        self.export_range = Some(range);
         let proxy = cx.proxy();
         std::thread::spawn(move || {
             let result = guarded_export(|| {
@@ -1062,7 +1086,13 @@ impl Shell {
                     }
                 } else if ready && export_rect(w).contains(x, y) {
                     self.export(cx);
-                } else if ready && self.export_folder.is_some() && y >= h - 30. {
+                } else if ready
+                    && self.export_folder.is_some()
+                    && self.save_error.is_none()
+                    && self.note.is_none()
+                    && self.exporting.is_none()
+                    && y >= h - 30.
+                {
                     let folder = self.export_folder.clone().unwrap();
                     std::thread::spawn(move || {
                         let _ = std::process::Command::new("explorer.exe")
@@ -1198,6 +1228,9 @@ impl App for Shell {
                 self.save_error = result
                     .err()
                     .map(|e| format!("The trim could not be saved: {e}"));
+                if self.save_error.is_none() {
+                    self.note = None;
+                }
                 cx.request_redraw_all();
                 return;
             }
@@ -1211,16 +1244,25 @@ impl App for Shell {
                     .exporting
                     .take()
                     .is_some_and(|c| c.load(Ordering::Relaxed));
+                if self.closing_export {
+                    cx.cancel_timer(CLOSE_EXPORT);
+                    close(cx);
+                    return;
+                }
+                if self.export_range.take().is_none() {
+                    cx.request_redraw_all();
+                    return;
+                }
                 match result {
                     Ok(path) => {
                         self.export_folder = path.parent().map(Path::to_path_buf);
-                        self.note = Some(format!(
+                        self.export_note = Some(format!(
                             "Exported {} — click here to open the folder.",
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));
                     }
-                    Err(_) if cancelled => self.note = Some("Export cancelled.".into()),
-                    Err(e) => self.note = Some(format!("Export failed: {e}")),
+                    Err(_) if cancelled => self.export_note = Some("Export cancelled.".into()),
+                    Err(e) => self.export_note = Some(format!("Export failed: {e}")),
                 }
                 cx.request_redraw_all();
                 return;
@@ -1277,7 +1319,9 @@ impl App for Shell {
         cx.request_redraw_all();
     }
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
-        if name == PRESENT {
+        if name == CLOSE_EXPORT && self.closing_export {
+            close(cx);
+        } else if name == PRESENT {
             self.transport.refresh(cx);
             self.kick_thumbs();
         }
@@ -1453,6 +1497,14 @@ fn export_rect(w: f32) -> Rect {
     Rect::new(w - 24. - 84., chrome::TITLE_H + 7., 84., 30.)
 }
 
+fn export_status<'a>(
+    save_error: Option<&'a str>,
+    note: Option<&'a str>,
+    export_note: Option<&'a str>,
+) -> Option<&'a str> {
+    save_error.or(note).or(export_note)
+}
+
 impl Shell {
     fn draw_strip(&self, p: &mut Painter, strip: Rect, h: f32) {
         let pal = self.pal;
@@ -1545,10 +1597,12 @@ impl Shell {
             "Cancelling export…".into()
         } else if self.exporting.is_some() {
             format!("Exporting {}% — press Cancel to stop", self.export_progress)
-        } else if let Some(note) = &self.note {
-            note.clone()
-        } else if let Some(error) = &self.save_error {
-            error.clone()
+        } else if let Some(note) = export_status(
+            self.save_error.as_deref(),
+            self.note.as_deref(),
+            self.export_note.as_deref(),
+        ) {
+            note.to_owned()
         } else {
             actual.map_or_else(
                 || "No decodable frames in this range".into(),
@@ -1561,7 +1615,7 @@ impl Shell {
                 },
             )
         };
-        let warn = self.save_error.is_some() || self.note.is_some();
+        let warn = self.save_error.is_some() || self.note.is_some() || self.export_note.is_some();
         p.text(
             Face::Ui,
             12.,
@@ -1713,6 +1767,9 @@ pub fn run(args: Vec<OsString>) -> i32 {
         exporting: None,
         export_progress: 0,
         export_folder: None,
+        export_note: None,
+        export_range: None,
+        closing_export: false,
     };
     match host::run(
         Config::new("mdcap")
@@ -1733,6 +1790,63 @@ pub fn run(args: Vec<OsString>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_requests_cancel_once_and_has_a_bounded_deadline() {
+        let cancel = AtomicBool::new(false);
+        let mut closing = false;
+        assert!(mark_export_closing(&cancel, &mut closing));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!mark_export_closing(&cancel, &mut closing));
+        assert_eq!(CLOSE_EXPORT_WAIT, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn export_feedback_clears_with_trim_and_save_errors_win() {
+        let mut shell = Shell {
+            id: CaptureId::new(0, 0),
+            root: Ok(PathBuf::new()),
+            state: State::Loading,
+            pal: LIGHT,
+            hover: None,
+            pressed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            transport: Transport::default(),
+            thumbs: strip::Thumbs::default(),
+            saver: None,
+            grab: None,
+            note: None,
+            save_error: None,
+            cuts_dir: None,
+            unreadable: false,
+            exporting: None,
+            export_progress: 0,
+            export_folder: Some(PathBuf::from("folder")),
+            export_note: Some("Exported".into()),
+            export_range: Some(Range { start: 0, end: 10 }),
+            closing_export: false,
+        };
+        assert_eq!(
+            export_status(
+                Some("save error"),
+                Some("note"),
+                shell.export_note.as_deref()
+            ),
+            Some("save error")
+        );
+        shell.clear_export_result();
+        assert!(
+            shell.export_note.is_none()
+                && shell.export_folder.is_none()
+                && shell.export_range.is_none()
+        );
+        shell.export_note = Some("No decodable frames".into());
+        shell.clear_export_result();
+        assert_eq!(
+            export_status(None, None, shell.export_note.as_deref()),
+            None
+        );
+    }
     #[test]
     fn export_panic_becomes_completion_error() {
         let error = guarded_export::<()>(|| panic!("export panic")).unwrap_err();
@@ -2621,6 +2735,9 @@ mod tests {
             exporting: None,
             export_progress: 0,
             export_folder: None,
+            export_note: None,
+            export_range: None,
+            closing_export: false,
         };
         drop(shell);
         assert!(finished.load(Ordering::SeqCst));
@@ -2808,6 +2925,9 @@ mod tests {
             exporting: None,
             export_progress: 0,
             export_folder: None,
+            export_note: None,
+            export_range: None,
+            closing_export: false,
         };
         drop(shell);
         assert!(cancel.load(Ordering::Relaxed));

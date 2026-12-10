@@ -343,7 +343,17 @@ fn zero_start_retains_delayed_video_and_early_audio() {
     let index = crate::reader::read_index(&mut std::io::Cursor::new(&output)).unwrap();
     assert_eq!(index.tracks[0].samples[0].time, 50);
     assert_eq!(index.tracks[1].samples[0].time, 0);
-    assert!(frame_bounds(movie.video().unwrap(), 1, SEC).is_err());
+    assert_eq!(frame_bounds(movie.video().unwrap(), 1, SEC).unwrap().2, 0);
+    let edited = cut_frame_end(&movie, 1, SEC).unwrap();
+    let output = edited.rewrite.assemble(&vec![0; 1_001_000]).unwrap();
+    let index = crate::reader::read_index(&mut std::io::Cursor::new(&output)).unwrap();
+    assert_eq!(
+        (
+            index.tracks[0].samples[0].time,
+            index.tracks[1].samples[0].time
+        ),
+        (50, 0)
+    );
 }
 
 #[test]
@@ -359,5 +369,18 @@ fn frame_cut_edits_limit_audio_and_reordered_video_presentation() {
     assert_eq!(rd32(&output, mvhd.body + 16), 2_000_000);
     let edits = find(&output, &["moov", "trak", "edts", "elst"]);
     assert_eq!(edits.len(), 2);
+    let video = edits[0].body;
+    assert_eq!(rd32(&output, video + 4), 1);
+    assert_eq!(rd32(&output, video + 8), 2_000_000);
+    assert_eq!(rd32(&output, video + 12), 0);
+    assert_eq!(rd32(&output, video + 16), 0x0001_0000);
+    let audio = edits[1].body;
+    assert_eq!(rd32(&output, audio + 4), 2);
+    assert_eq!(rd32(&output, audio + 8), 250_000);
+    assert_eq!(rd32(&output, audio + 12), u32::MAX);
+    assert_eq!(rd32(&output, audio + 16), 0x0001_0000);
+    assert_eq!(rd32(&output, audio + 20), 1_750_000);
+    assert_eq!(rd32(&output, audio + 24), 0);
+    assert_eq!(rd32(&output, audio + 28), 0x0001_0000);
     assert!(crate::reader::read_index(&mut std::io::Cursor::new(&output)).is_ok());
 }

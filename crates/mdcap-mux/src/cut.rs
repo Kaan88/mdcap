@@ -189,14 +189,14 @@ impl FrameBoundaries {
         let k = self.keys.partition_point(|&(t, _)| t <= start);
         let (key_time, first) = self
             .keys
-            .get(if k == 0 && start == 0 {
+            .get(if k == 0 {
                 0
             } else {
                 k.checked_sub(1).ok_or(Error::NothingKept)?
             })
             .copied()
             .ok_or(Error::NothingKept)?;
-        let begin = if start == 0 { 0 } else { key_time };
+        let begin = if k == 0 || start == 0 { 0 } else { key_time };
         let n = self.ends.partition_point(|&(t, _)| t <= end);
         fn rightmost(
             tree: &[usize],

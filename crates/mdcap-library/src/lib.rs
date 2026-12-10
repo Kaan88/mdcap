@@ -1971,15 +1971,41 @@ pub fn save(root: &Path, folder: &Path, fields: &Fields, png: &[u8]) -> io::Resu
 
 /// Stream a new file to a hidden sibling and publish it without replacing an existing file.
 /// The writer runs on the caller's worker thread; an error removes the staged file.
+const EXPORT_STAGE_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+
+fn reclaim_export_stages(folder: &Path, cleanup: impl FnOnce(&Path) -> io::Result<()>) {
+    if let Err(error) = cleanup(folder) {
+        log_cleanup_error(folder, &error);
+    }
+}
+
 pub fn publish_stream(
     folder: &Path,
     name: &str,
     cancelled: &std::sync::atomic::AtomicBool,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
+    publish_stream_with_cleanup(
+        folder,
+        name,
+        cancelled,
+        write,
+        |dir| remove_temps(dir, EXPORT_STAGE_MAX_AGE),
+        |from, to| publish(from, to, false),
+    )
+}
+
+fn publish_stream_with_cleanup(
+    folder: &Path,
+    name: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    cleanup: impl FnOnce(&Path) -> io::Result<()>,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
-    remove_temps(folder, Duration::from_secs(24 * 60 * 60))?;
-    let (temp, mut file) = create_sibling_temp(folder, true, &NEXT_TEMP)?;
+    reclaim_export_stages(folder, cleanup);
+    let (temp, stage_file) = create_sibling_temp(folder, true, &NEXT_TEMP)?;
     struct Stage(PathBuf);
     impl Drop for Stage {
         fn drop(&mut self) {
@@ -1989,11 +2015,11 @@ pub fn publish_stream(
         }
     }
     let _stage = Stage(temp.clone());
+    let mut file = stage_file;
     (|| {
         file.lock()?;
         write(&mut file)?;
         file.sync_all()?;
-        drop(file);
         if cancelled.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -2021,18 +2047,17 @@ pub fn publish_stream(
                     "Export cancelled",
                 ));
             }
-            match publish(&temp, &path, false) {
+            // Make the completed stage visible before its atomic rename. A crash at any
+            // point then leaves either a reclaimable stage or a visible finished file.
+            reveal(&temp)?;
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Export cancelled",
+                ));
+            }
+            match rename(&temp, &path) {
                 Ok(()) => {
-                    if let Err(e) = reveal(&path) {
-                        let cleanup = remove(&path);
-                        return Err(io::Error::other(match cleanup {
-                            Ok(()) => format!("Could not make the export visible: {e}"),
-                            Err(cleanup) => format!(
-                                "Could not make the export visible ({e}); hidden file {} could not be removed: {cleanup}",
-                                path.display()
-                            ),
-                        }));
-                    }
                     return Ok(path);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => seen.push(chosen),
@@ -3598,6 +3623,83 @@ mod tests {
 #[cfg(test)]
 mod export_review_tests {
     use super::*;
+    #[test]
+    fn cleanup_failure_is_not_a_publication_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("mdcap-stage-failed-reclaim-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = publish_stream_with_cleanup(
+            &dir,
+            "out.mp4",
+            &std::sync::atomic::AtomicBool::new(false),
+            |file| file.write_all(b"complete"),
+            |_| Err(io::Error::other("reclaim failed")),
+            |from, to| publish(from, to, false),
+        )
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"complete");
+        fs::remove_file(dir.join("out.mp4")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn completed_stage_is_visible_before_atomic_publication() {
+        use std::os::windows::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("mdcap-stage-visible-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = publish_stream_with_cleanup(
+            &dir,
+            "out.mp4",
+            &std::sync::atomic::AtomicBool::new(false),
+            |file| {
+                let stage = fs::read_dir(&dir)?.next().unwrap()?.path();
+                assert_ne!(fs::metadata(stage)?.file_attributes() & 2, 0);
+                file.write_all(b"complete")
+            },
+            |_| Ok(()),
+            |from, to| {
+                assert_eq!(fs::metadata(from)?.file_attributes() & 2, 0);
+                assert!(!to.exists());
+                publish(from, to, false)
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().file_attributes() & 2, 0);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn export_reclaims_only_old_unlocked_stages() {
+        let dir = std::env::temp_dir().join(format!("mdcap-stage-age-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join(".mdcap-11-12.tmp");
+        let recent = dir.join(".mdcap-11-13.tmp");
+        let foreign = dir.join(".mdcap-other.tmp");
+        for path in [&stale, &recent, &foreign] {
+            fs::write(path, b"data").unwrap();
+        }
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - EXPORT_STAGE_MAX_AGE - Duration::from_secs(1),
+            )
+            .unwrap();
+        let result = publish_stream(
+            &dir,
+            "out.mp4",
+            &std::sync::atomic::AtomicBool::new(false),
+            |f| f.write_all(b"done"),
+        )
+        .unwrap();
+        assert!(!stale.exists());
+        assert!(recent.exists() && foreign.exists());
+        for path in [recent, foreign, result] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn panic_and_cancel_leave_no_stage() {
         let dir = std::env::temp_dir().join(format!("mdcap-panic-stage-{}", std::process::id()));

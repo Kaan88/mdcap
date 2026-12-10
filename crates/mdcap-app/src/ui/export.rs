@@ -257,6 +257,49 @@ mod tests {
         assert_eq!(hash(&fs::read(source).unwrap()), hash(SOURCE));
     }
     #[test]
+    fn close_cancellation_finishes_before_deadline_and_cleans_stage() {
+        use std::sync::{Arc, mpsc};
+        let tmp = Temp::new();
+        let (source, movie) = fixture(&tmp.0);
+        let end = movie.video().unwrap().presentation_end_100ns();
+        let folder = tmp.0.join("out");
+        let target = folder.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = run(
+                &source,
+                &target,
+                "clip.mp4",
+                &movie,
+                Range { start: 0, end },
+                true,
+                &worker_cancel,
+                |_| {
+                    let _ = started_tx.send(());
+                    while !worker_cancel.load(Ordering::Relaxed) {
+                        std::thread::yield_now();
+                    }
+                },
+            );
+            done_tx.send(result).unwrap();
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            done_rx
+                .recv_timeout(super::super::CLOSE_EXPORT_WAIT)
+                .unwrap()
+                .is_err()
+        );
+        worker.join().unwrap();
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+    }
+    #[test]
     fn torn_fragment_export_copies_only_the_validated_prefix() {
         let tmp = Temp::new();
         let source = tmp.0.join("torn.mp4");
