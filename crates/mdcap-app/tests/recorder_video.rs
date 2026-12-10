@@ -974,7 +974,7 @@ fn live_controls_are_excluded_and_do_not_activate() {
             (d.w / 2) & !1,
             (d.h / 3) & !1,
         );
-        let mut region_recorder = Recorder::spawn();
+        let mut region_recorder = Recorder::spawn_logged();
         let _region_selection = region_recorder.start(display.id, Some(region));
         let region_bar = bar_for(region_recorder.child.id());
         let region_bar_rect = rect(region_bar);
@@ -1011,7 +1011,14 @@ fn live_controls_are_excluded_and_do_not_activate() {
         let from =
             display_recorder.request(Command::Snapshot).elapsed_100ns as f64 / 10_000_000.0 + 0.5;
         thread::sleep(Duration::from_secs(3));
-        assert_eq!(GetForegroundWindow(), foreground);
+        let actual = GetForegroundWindow();
+        if actual != foreground {
+            let mut class = [0u16; 256];
+            let len = GetClassNameW(actual, &mut class) as usize;
+            let mut pid = 0;
+            GetWindowThreadProcessId(actual, Some(&mut pid));
+            panic!("foreground changed from {foreground:?} to {actual:?}, class {:?}, pid {pid}", String::from_utf16_lossy(&class[..len]));
+        }
         assert_eq!(
             SendMessageW(
                 region_bar,
@@ -1022,11 +1029,22 @@ fn live_controls_are_excluded_and_do_not_activate() {
             LRESULT(MA_NOACTIVATE as isize)
         );
         click(region_bar, 400);
-        let paused = region_recorder.until(|s| s.phase == Phase::Paused);
+        region_recorder.until(|s| s.phase == Phase::Paused);
+        let deadline = Instant::now() + TIMEOUT;
+        while !region_recorder.log().contains("record: pause source frames") {
+            assert!(Instant::now() < deadline, "pause checkpoint did not finish");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // The checkpoint notification follows the log entry on the recorder thread.
+        thread::sleep(Duration::from_millis(300));
+        let paused = region_recorder.request(Command::Snapshot);
+        assert_eq!(paused.phase, Phase::Paused);
         thread::sleep(Duration::from_secs(1));
         assert_eq!(region_recorder.request(Command::Snapshot).elapsed_100ns, paused.elapsed_100ns);
         click(region_bar, 400);
         region_recorder.until(|s| s.phase == Phase::Running);
+        // Allow the controls thread to present the resumed state before the next click.
+        thread::sleep(Duration::from_millis(350));
         assert_eq!(GetForegroundWindow(), foreground);
         click(region_bar, 550);
         let confirming = region_recorder.until(|s| s.discard_confirmation.is_some());
