@@ -118,6 +118,7 @@ try {
     if ($baseline.MdcapProcesses.Count) {
         throw ('Exit mdcap and its standby/recorder first. Found PID(s) ' + ($baseline.MdcapProcesses.Id -join ', '))
     }
+    Clear-StaleBatchStorage $outputRoot
     $layout = $baseline.CargoLayout
     if ($layout -is [string]) { throw $layout }
     $targetDir = $layout.Target
@@ -131,7 +132,6 @@ try {
         [IO.Path]::GetPathRoot($layout.Intermediate) -ne 'C:\')) {
         throw 'The laptop needs the default target directory and its intermediate files on C:.'
     }
-    Restore-StaleBatchRuns $outputRoot
     $journalState = New-BatchJournal $run
     [LiveBatchDesktop]::KeepAwake($true)
     $awake = $true

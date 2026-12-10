@@ -7,12 +7,20 @@ function Get-BatchTool([string]$Name) {
     }
 }
 
+function Get-OptionalBatchRegistryValue([string]$Path, [string]$Name) {
+    $key = Get-ItemProperty -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($null -ne $key) {
+        $property = $key.PSObject.Properties[$Name]
+        if ($null -ne $property) { return $property.Value }
+    }
+}
+
 function Get-BatchEndpointName([string]$Id) {
     $guid = ($Id -split '\.')[-1]
     $path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$guid\Properties"
-    try {
-        Get-ItemPropertyValue -LiteralPath $path -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -ErrorAction Stop
-    } catch { $Id }
+    $name = Get-OptionalBatchRegistryValue $path '{a45c254e-df1c-4efd-8020-67d146a850e0},2'
+    if ($name) { return $name }
+    return $Id
 }
 
 function Get-BatchCargoLayout {
@@ -64,15 +72,15 @@ function Get-BatchLockSettings {
     $desktop = 'HKCU:\Control Panel\Desktop'
     $result = [ordered]@{}
     foreach ($name in 'ScreenSaveActive', 'ScreenSaverIsSecure', 'ScreenSaveTimeOut') {
-        $value = Get-ItemPropertyValue -LiteralPath $policy -Name $name -ErrorAction SilentlyContinue
+        $value = Get-OptionalBatchRegistryValue $policy $name
         if ($null -eq $value) {
-            $value = Get-ItemPropertyValue -LiteralPath $desktop -Name $name -ErrorAction SilentlyContinue
+            $value = Get-OptionalBatchRegistryValue $desktop $name
         }
         $result[$name] = $value
     }
-    $result.InactivityTimeoutSecs = Get-ItemPropertyValue -LiteralPath (
+    $result.InactivityTimeoutSecs = Get-OptionalBatchRegistryValue (
         'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
-    ) -Name 'InactivityTimeoutSecs' -ErrorAction SilentlyContinue
+    ) 'InactivityTimeoutSecs'
     [pscustomobject]$result
 }
 

@@ -29,13 +29,15 @@ if ($DryRun) {
     if ($Restore) { "Delete the request task, restore request $Restore, and retrieve recovery logs."; return }
     if ($Clean) { "Remove expired batch runs and obsolete source deployments older than $OlderThanDays days."; return }
     "Archive $Commit, vendor locked dependencies, reuse C:\ source and Cargo target, and launch an on-demand interactive task."
-    'Poll once per minute and retrieve a logs-only archive. Failed tasks are removed and recovered over SSH.'
+    'Poll once per minute and retrieve a logs-only archive. Connection loss leaves the task running for -Resume.'
     $plan = @{ DryRun = $true; Offline = $true; OnAcOnly = $true }
     if ($Phase) { $plan.Phase = $Phase }
     if ($Skip) { $plan.Skip = $Skip }
     & (Join-Path $PSScriptRoot 'live-batch.ps1') @plan
     return
 }
+
+. (Join-Path $PSScriptRoot 'live-batch-poll.ps1')
 
 $ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
 $scp = (Get-Command scp.exe -ErrorAction Stop).Source
@@ -47,13 +49,35 @@ $id = if ($Resume) { $Resume } elseif ($Restore) { $Restore } else {
 }
 $control = "$RemoteRoot\runs\request-$id"
 $remoteTar = "$control\source.tar.gz"
-$destination = Join-Path ([IO.Path]::GetFullPath($Out)) "$ComputerName-$id"
+$localOutput = [IO.Path]::GetFullPath($Out)
+$destination = Join-Path $localOutput "$ComputerName-$id"
 [IO.Directory]::CreateDirectory($destination) | Out-Null
 $sshLog = Join-Path $destination 'launcher-local.log'
 $data = [ordered]@{
     Control = $control; Source = "$RemoteRoot\src"; Runs = "$RemoteRoot\runs"
     RunAs = $RunAs; Phases = @($Phase | Where-Object { $_ }); Skipped = @($Skip | Where-Object { $_ })
     Commit = ''; Endpoint = 'CABLE Input'; Clean = [bool]$Clean
+}
+
+function Format-RequestCommand([string]$Mode) {
+    $parts = @('&', "'$($PSCommandPath.Replace("'", "''"))'", "-$Mode", "'$id'", '-ComputerName', "'$ComputerName'",
+        '-SshUser', "'$SshUser'", '-RemoteRoot', "'$RemoteRoot'", '-Out', "'$($localOutput.Replace("'", "''"))'",
+        '-TimeoutMinutes', $TimeoutMinutes)
+    return ($parts -join ' ')
+}
+
+function Stop-ForConnectionLoss([string]$Message) {
+    $failure = [IO.IOException]::new($Message)
+    $failure.Data['LiveBatchSshUnavailable'] = $true
+    throw $failure
+}
+
+function Test-ConnectionLoss([Exception]$Failure) {
+    while ($Failure) {
+        if ($Failure.Data.Contains('LiveBatchSshUnavailable')) { return $true }
+        $Failure = $Failure.InnerException
+    }
+    return $false
 }
 
 function Write-ConnectionLog([string]$Message) {
@@ -72,21 +96,26 @@ function Invoke-Ssh([string]$Command) {
     $launch.CreateNoWindow = $true
     $launch.RedirectStandardOutput = $true
     $launch.RedirectStandardError = $true
-    $process = [Diagnostics.Process]::Start($launch)
+    try { $process = [Diagnostics.Process]::Start($launch) }
+    catch { Stop-ForConnectionLoss "SSH could not start. $($_.Exception.Message)" }
     try {
-        $outRead = $process.StandardOutput.ReadToEndAsync()
-        $errRead = $process.StandardError.ReadToEndAsync()
-        if (!$process.WaitForExit(1200000)) {
-            $process.Kill()
-            Write-ConnectionLog 'SSH command timed out.'
-            throw 'SSH command timed out.'
+        try {
+            $outRead = $process.StandardOutput.ReadToEndAsync()
+            $errRead = $process.StandardError.ReadToEndAsync()
+            if (!$process.WaitForExit(1200000)) {
+                throw 'SSH command timed out.'
+            }
+            $output = $outRead.GetAwaiter().GetResult()
+            $detail = $errRead.GetAwaiter().GetResult().Trim()
+        } catch {
+            Stop-ForConnectionLoss $_.Exception.Message
         }
-        $output = $outRead.GetAwaiter().GetResult()
-        $detail = $errRead.GetAwaiter().GetResult().Trim()
         if ($detail) { Write-ConnectionLog $detail }
         if ($process.ExitCode -ne 0) {
             Write-ConnectionLog "SSH exit $($process.ExitCode) $output"
-            throw "SSH exit $($process.ExitCode) for $id. $detail $output"
+            $message = "SSH exit $($process.ExitCode) for $id. $detail $output"
+            if ($process.ExitCode -eq 255) { Stop-ForConnectionLoss $message }
+            throw $message
         }
         return $output.TrimEnd()
     } finally {
@@ -124,7 +153,7 @@ function Invoke-RemoteCleanup([string]$Action) {
     for ($tryNumber = 1; $tryNumber -le 3; $tryNumber++) {
         try { Invoke-HostAction $Action | Out-Null; return }
         catch {
-            if ($tryNumber -eq 3) { throw }
+            if ($tryNumber -eq 3 -or (Test-ConnectionLoss $_.Exception)) { throw }
             Start-Sleep -Seconds 2
         }
     }
@@ -135,29 +164,30 @@ function Wait-Request([string]$Kind, [int]$Minutes) {
     $done = "$control\${Kind}complete.txt"
     $startDeadline = [DateTime]::UtcNow.AddMinutes(2)
     $endDeadline = [DateTime]::UtcNow.AddMinutes($Minutes)
-    $consecutive = 0
+    $observedStart = $false
     do {
-        try {
-            # The default SSH shell is cmd. Reading the recorded task PID also
-            # detects a killed task before its overall execution deadline.
-            $reply = Invoke-Ssh ('if exist {0} (echo DONE & type {0}) else (if exist {1} (echo STARTED & type {1} & echo. & for /f %p in ({1}) do @tasklist.exe /FI "PID eq %p" /FO CSV /NH) else (echo STARTING))' -f $done, $started)
-            $consecutive = 0
-        } catch {
-            $consecutive++
-            if ($consecutive -ge 3 -or $_.Exception.Message -match 'host key|permission denied|authentication') { throw }
-            $reply = ''
-        }
-        if ($reply -match '^DONE\s+(\d+)$') { return [int]$Matches[1] }
-        if ($reply -match '^STARTED\s+(\d+)\r?\n') {
-            $taskPid = $Matches[1]
-            if ($reply -notmatch ('(?im)^"powershell\.exe","' + [regex]::Escape($taskPid) + '",')) {
-                # Recheck the marker if the worker exited between the two checks.
-                $result = Invoke-Ssh "if exist $done (type $done) else (echo KILLED)"
-                if ($result -match '^\d+$') { return [int]$result }
-                throw "The ${Kind}task process exited without a completion marker."
+        # The default SSH shell is cmd. The PID check detects a killed task
+        # without waiting for the scheduler's overall execution deadline.
+        $reply = Invoke-Ssh ('if exist {0} (echo DONE&type {0}) else (if exist {1} (echo STARTED&type {1}&echo.&for /f %p in ({1}) do @tasklist.exe /FI "PID eq %p" /FO CSV /NH) else (echo STARTING))' -f $done, $started)
+        $poll = ConvertFrom-BatchPoll $reply
+        switch ($poll.State) {
+            Done { return [pscustomobject]@{ ExitCode = $poll.ExitCode; Failure = $null } }
+            Running { $observedStart = $true }
+            Exited {
+                # Recheck the marker if the worker exited between the two observations.
+                $result = Invoke-Ssh "if exist $done (echo DONE&type $done) else (echo KILLED)"
+                $end = ConvertFrom-BatchPoll $result
+                if ($end.State -eq 'Done') { return [pscustomobject]@{ ExitCode = $end.ExitCode; Failure = $null } }
+                if ($result -ne 'KILLED') { throw "Could not confirm the ${Kind}task exit." }
+                return [pscustomobject]@{ ExitCode = 1; Failure = "The ${Kind}task process exited without a completion marker." }
             }
-        } elseif ([DateTime]::UtcNow -ge $startDeadline) {
-            throw "The ${Kind}task did not write its start marker within two minutes."
+            Starting {
+                if ($observedStart) { throw "The ${Kind}task start marker disappeared after startup." }
+                if ([DateTime]::UtcNow -ge $startDeadline) {
+                    return [pscustomobject]@{ ExitCode = 1; Failure = "The ${Kind}task did not write its start marker within two minutes." }
+                }
+            }
+            default { throw "Unrecognized ${Kind}task poll reply. $reply" }
         }
         $remaining = [Math]::Ceiling(($endDeadline - [DateTime]::UtcNow).TotalSeconds)
         if ($remaining -gt 0) { Start-Sleep -Seconds ([Math]::Min(60, $remaining)) }
@@ -246,15 +276,18 @@ function Send-Source {
 
 $known = $false
 $claimed = $false
-$couldHaveTask = $false
+$couldHaveTask = [bool]($Resume -or $Restore)
+$finalizeTask = $false
+$leavePending = $false
 $needRestore = $false
 $code = 1
 $failure = $null
 try {
+    $resumeKind = ''
     if ($Resume -or $Restore) {
-        Invoke-HostAction Check | Out-Null
+        $requestState = Invoke-HostAction Check
         $known = $true
-        $couldHaveTask = $true
+        if ($Resume -and $requestState -eq 'RESTORE') { $resumeKind = 'restore-' }
     } else {
         if (!$Clean) {
             if ($Commit -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_/.-]*$') { throw 'Commit must be a ref or object ID.' }
@@ -270,60 +303,86 @@ try {
         Invoke-HostAction Clean | Write-Host
         $code = 0
     } elseif ($Restore) {
+        # The operator explicitly requested recovery, including stopping this task.
+        $finalizeTask = $true
         $needRestore = $true
     } else {
         if (!$Resume) {
             Send-Source
             Invoke-HostAction Deploy | Write-Host
             $couldHaveTask = $true
-            Invoke-HostAction Start | Write-Host
+            try { Invoke-HostAction Start | Write-Host }
+            catch {
+                if (!(Test-ConnectionLoss $_.Exception)) { $finalizeTask = $true }
+                throw
+            }
         }
         Write-Host "Polling $peer request $id at $RemoteRoot."
-        $code = Wait-Request '' $TimeoutMinutes
-        $needRestore = $code -ne 0
+        $result = Wait-Request $resumeKind $TimeoutMinutes
+        $finalizeTask = $true
+        $code = $result.ExitCode
+        $failure = $result.Failure
+        $needRestore = $code -ne 0 -and !$Resume
+        if ($code -ne 0 -and $Resume) {
+            Write-Warning "For pending desktop recovery, run $(Format-RequestCommand 'Restore')"
+        }
     }
 } catch {
     $failure = $_.Exception.Message
-    Write-ConnectionLog $failure
-    $needRestore = $couldHaveTask
+    $leavePending = (Test-ConnectionLoss $_.Exception) -or ($couldHaveTask -and !$finalizeTask)
 } finally {
-    if ($couldHaveTask) {
+    if ($finalizeTask -and !$leavePending) {
+        $observingRecovery = $false
         try {
             Invoke-RemoteCleanup Finish
-            if ($needRestore -or $code -ne 0) {
+            if ($needRestore) {
                 $answer = Invoke-HostAction Restore
                 if ($answer -match '(?m)^RESTORING\s*$') {
-                    if ((Wait-Request 'restore-' 10) -ne 0) { throw 'Interactive restore failed; see the recovery logs.' }
+                    $observingRecovery = $true
+                    $recovery = Wait-Request 'restore-' 10
+                    $observingRecovery = $false
+                    if ($recovery.ExitCode -ne 0) {
+                        throw "Interactive restore failed; see the recovery logs. $($recovery.Failure)"
+                    }
                 } elseif ($answer -notmatch '(?m)^RESTORED\s*$') { throw 'No restore result was returned.' }
                 if ($Restore) { $code = 0 }
             }
         } catch {
+            $leavePending = $observingRecovery -or (Test-ConnectionLoss $_.Exception)
             Write-ConnectionLog $_.Exception.Message
             $code = 1
-            Write-Warning "Remote cleanup or restore needs attention. Retry -Restore $id -RemoteRoot $RemoteRoot. $($_.Exception.Message)"
+            if (!$leavePending) {
+                Write-Warning "Remote cleanup or restore needs attention. Run $(Format-RequestCommand 'Restore'). $($_.Exception.Message)"
+            }
         } finally {
-            try { Invoke-RemoteCleanup Finish }
-            catch {
-                Write-ConnectionLog $_.Exception.Message
-                $code = 1
-                Write-Warning "Task deletion could not be verified. See $sshLog."
+            if ($observingRecovery) { $leavePending = $true }
+            if (!$leavePending) {
+                try { Invoke-RemoteCleanup Finish }
+                catch {
+                    $leavePending = Test-ConnectionLoss $_.Exception
+                    Write-ConnectionLog $_.Exception.Message
+                    $code = 1
+                    Write-Warning "Task deletion could not be verified. See $sshLog."
+                }
             }
         }
     }
-    if ($known) {
+    if ($known -and !$leavePending -and (!$couldHaveTask -or $finalizeTask)) {
         try {
             if (!$Clean) {
                 Invoke-HostAction Retrieve | Out-Null
                 Invoke-Scp @((Get-ScpPath "$control\logs.zip"), $destination)
             }
         } catch {
+            $leavePending = Test-ConnectionLoss $_.Exception
             Write-ConnectionLog $_.Exception.Message
             $code = 1
-            Write-Warning "Logs could not be retrieved. Use -Resume $id -RemoteRoot $RemoteRoot. See $sshLog."
+            Write-Warning "Logs could not be retrieved. Run $(Format-RequestCommand 'Resume'). See $sshLog."
         } finally {
-            if ($claimed -or $couldHaveTask) {
+            if (!$leavePending -and ($claimed -or $finalizeTask)) {
                 try { Invoke-RemoteCleanup Release }
                 catch {
+                    $leavePending = Test-ConnectionLoss $_.Exception
                     $code = 1
                     Write-Warning "Deployment lease cleanup could not be verified. See $sshLog."
                 }
@@ -331,6 +390,13 @@ try {
         }
     }
 }
-if ($failure) { Write-Warning $failure }
+if ($leavePending) {
+    Write-Warning 'Remote observation stopped. Resume with the command below.'
+    Write-Host (Format-RequestCommand 'Resume')
+}
+if ($failure) {
+    Write-Warning $failure
+    Write-ConnectionLog $failure
+}
 Write-Host "Request $id exit $code. Local logs: $destination"
 exit $code

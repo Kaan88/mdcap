@@ -99,7 +99,7 @@ function Start-RequestTask([string]$Name, [switch]$Recovery) {
     if ($Recovery) { $params += ' -Recovery' }
     $principal = New-ScheduledTaskPrincipal -UserId $config.RunAs -LogonType Interactive -RunLevel Highest
     $limit = if ($Recovery) { New-TimeSpan -Minutes 10 } else { New-TimeSpan -Hours 4 }
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit $limit -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit $limit -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $taskAction = New-ScheduledTaskAction -Execute $ps -Argument $params
     # No trigger. A request runs only after this explicit /Run.
     Register-ScheduledTask -TaskPath '\' -TaskName $Name -Action $taskAction -Principal $principal -Settings $settings | Out-Null
@@ -219,6 +219,10 @@ switch ($Action) {
     Start { Assert-Lease; Start-RequestTask $mainTask }
     Check {
         if (![IO.File]::Exists($configPath)) { throw "Request $Request was not found under $Root." }
+        if ([IO.File]::Exists((Join-Path $control 'restore-complete.txt')) -or
+            [IO.File]::Exists((Join-Path $control 'restore-started.lock')) -or (Get-RequestTask $restoreTask)) {
+            'RESTORE'
+        } else { 'MAIN' }
     }
     Finish {
         try { Remove-RequestTask $mainTask }

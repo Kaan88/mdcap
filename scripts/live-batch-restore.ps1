@@ -100,6 +100,7 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
             if ($LASTEXITCODE -ne 0) { throw "mountvol could not remove $mount" }
         }
     } catch { $issues.Add("unmount: $($_.Exception.Message)") }
+    $detachIssue = $null
     try {
         Invoke-BatchRetry {
             if (![IO.File]::Exists($image)) { return }
@@ -109,7 +110,7 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
             }
             if ((Get-DiskImage -ImagePath $image -ErrorAction Stop).Attached) { throw "Still attached: $image" }
         }
-    } catch { $issues.Add("detach: $($_.Exception.Message)") }
+    } catch { $detachIssue = $_.Exception.Message }
     try {
         Invoke-BatchRetry {
             if (![IO.File]::Exists($image)) { return }
@@ -118,6 +119,9 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
             [IO.File]::Delete($image)
         }
     } catch { $issues.Add("image removal: $($_.Exception.Message)") }
+    # An incomplete image can fail Get-DiskImage. Successful exclusive
+    # removal settles it just as it does an already detached image.
+    if ($detachIssue -and [IO.File]::Exists($image)) { $issues.Add("detach: $detachIssue") }
     try {
         Invoke-BatchRetry {
             $mountItem = Get-Item -LiteralPath $mount -Force -ErrorAction SilentlyContinue
@@ -176,12 +180,25 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
     if (!$StorageOnly) { [IO.File]::Move($journal, (Join-Path $directory 'restored.json')) }
 }
 
-function Restore-StaleBatchRuns([string]$OutputRoot) {
+function Clear-StaleBatchStorage([string]$OutputRoot) {
+    $pending = [System.Collections.Generic.List[string]]::new()
+    $batchScript = (Join-Path $PSScriptRoot 'live-batch.ps1').Replace("'", "''")
     foreach ($previous in Get-ChildItem -LiteralPath $OutputRoot -Directory -ErrorAction Stop) {
         if ($previous.Name -notmatch '^\d{8}-\d{6}-\d{3}-\d+$' -or
             ($previous.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
         if ([IO.File]::Exists((Join-Path $previous.FullName 'restore.json'))) {
-            Restore-BatchRun $previous.FullName
+            $restorePath = $previous.FullName.Replace("'", "''")
+            $command = "& '$batchScript' -Restore '$restorePath'"
+            try {
+                Restore-BatchRun $previous.FullName -StorageOnly
+                $pending.Add($command)
+            } catch {
+                $pending.Add("$command (VHD cleanup failed: $($_.Exception.Message))")
+            }
         }
+    }
+    if ($pending.Count) {
+        throw ("A prior run still has pending audio and cursor recovery. Run the following explicitly from the original user's unlocked desktop:" +
+            [Environment]::NewLine + ($pending -join [Environment]::NewLine))
     }
 }

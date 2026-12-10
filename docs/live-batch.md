@@ -84,12 +84,14 @@ Use `-Clean -OlderThanDays 7` to remove old runs and obsolete pre-incremental
 source deployments. A pending restore journal or live task protects the run.
 The shared source and target stay available for the next build.
 
-The launcher registers a triggerless task over admin SSH for the exact
-interactive account and starts it with `schtasks /Run`. The task has a
-four-hour execution cap. A CMD-only probe polls once a minute and treats
-two minutes without a start marker as failure. The worker deletes its
-own task on exit, and the launcher attempts deletion even after a failed
-run, timeout, or failed log transfer. Cleanup uses the batch's exact task names.
+The launcher registers a triggerless, normal-priority task over admin SSH
+for the exact interactive account and starts it with `schtasks /Run`.
+The task has a four-hour execution cap. A CMD-only probe polls once a minute
+and treats two minutes of confirmed missing start markers as failure. When
+the launcher loses contact or reaches its own polling limit, it prints the
+exact `-Resume` command and leaves the remote task and its deployment lease
+alone. The worker deletes its own task on exit. Launcher cleanup applies
+after a confirmed outcome and uses the batch's exact task names.
 
 The launcher retrieves one `logs.zip` with summaries, CSVs, logs and
 small permitted artefacts. The archive includes a manifest of recordings
@@ -115,12 +117,12 @@ the machine, case and commit. The new CSV records startup GDI timing and
 settling, acquisition mode, memory and the D timing and display-off flags.
 The file in `docs` remains the previous baseline.
 
-The launcher tries to stop and delete a failed or timed-out task and
-restore its journal over SSH. The restore performs VHD cleanup over SSH
+When the launcher confirms a failure during a new run, it cleans up the
+task and attempts recovery. The restore performs VHD cleanup over SSH
 and uses a separate on-demand task in the original user's interactive
-session for audio and cursor recovery. If connectivity, sign-in or the
-lock screen prevents recovery, leave the journal and retry when the
-same user is signed in and unlocked.
+session for audio and cursor recovery. A failed run found through
+`-Resume` requires an explicit `-Restore` if desktop recovery is pending.
+An already-started restore can be monitored with `-Resume`.
 
 ```powershell
 .\scripts\live-batch-remote.ps1 -Restore <request-id> -RemoteRoot C:\Users\kaank\mdcap-batch
@@ -131,8 +133,10 @@ same user is signed in and unlocked.
 The launcher rejects a missing request under the supplied remote root.
 A pending `restore.json` records audio roles, the physical cursor position
 and each batch VHD and mount before use. Successful recovery renames it to
-`restored.json`. An ordinary local launch checks for stale journals in the
-same output directory. The per-thread keep-awake request expires with the
+`restored.json`. A new batch cleans only VHDs from stale journals in its
+output directory, then refuses to start while an old audio/cursor journal
+is pending. It prints the explicit `-Restore` command for the original
+user's unlocked desktop. The per-thread keep-awake request expires with the
 task process, including after a forced stop. Disk cleanup retries unmount,
 detach, image removal and mount removal separately, and sweeps the run's
 VHD journal at exit and on restore.
