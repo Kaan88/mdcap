@@ -2,16 +2,22 @@ use super::*;
 use mdcap_model::overlay::Rounded;
 
 /// One live capture and its durable directory, if available.
-#[derive(Clone, Debug)]
+///
+/// Two equal entries describe the same journal state of the same capture, so equality is the
+/// revision check a viewer uses to tell whether what it loaded is still current.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub capture: journal::Capture,
     pub directory: Option<PathBuf>,
-    pub journal_damaged: bool,
+    /// A damaged journal line may have changed this capture: see
+    /// [`journal::Replayed::uncertain`]. Damage elsewhere in the journal does not set it.
+    pub journal_uncertain: bool,
 }
 
 /// A partial replay can still list captures. Screenshot output requires intact provenance.
 pub struct History {
     pub entries: Vec<HistoryEntry>,
+    /// Damaged lines in the whole journal, for the partial-history warning.
     pub damaged: usize,
 }
 
@@ -19,6 +25,7 @@ pub struct History {
 pub fn history(root: &Path) -> io::Result<History> {
     let replay = read_captures(root)?;
     let damaged = replay.damaged;
+    let uncertain = replay.uncertain;
     let mut captures = replay.captures;
     captures.retain(|capture| match capture.kind {
         CaptureKind::Screenshot => true,
@@ -44,7 +51,7 @@ pub fn history(root: &Path) -> io::Result<History> {
         .into_iter()
         .map(|capture| HistoryEntry {
             directory: directories.remove(&capture.id).flatten(),
-            journal_damaged: damaged != 0,
+            journal_uncertain: uncertain.contains(&capture.id),
             capture,
         })
         .collect();
@@ -75,9 +82,9 @@ pub fn history_entry(
     })?;
     check()?;
     Ok(Some(HistoryEntry {
+        journal_uncertain: replay.uncertain.contains(&capture.id),
         capture,
         directory,
-        journal_damaged: replay.damaged != 0,
     }))
 }
 
@@ -201,21 +208,73 @@ impl HistoryEntry {
         })
     }
 
-    /// Whether two snapshots can represent the same screenshot pixels.
+    /// Whether two snapshots describe the same screenshot pixels and the same right to output
+    /// them. Marks that do not touch the pixels (a star, a folder copy) are not compared.
     fn same_screenshot(&self, other: &Self) -> bool {
-        !self.journal_damaged
-            && !other.journal_damaged
-            && self.capture.kind == CaptureKind::Screenshot
+        self.capture.kind == CaptureKind::Screenshot
             && other.capture.kind == CaptureKind::Screenshot
+            && self.journal_uncertain == other.journal_uncertain
             && self.capture.id == other.capture.id
             && self.capture.used == other.capture.used
             && self.capture.extras.used == other.capture.extras.used
+            && self.capture.extras.created == other.capture.extras.created
             && self.capture.width == other.capture.width
             && self.capture.height == other.capture.height
             && self.directory == other.directory
     }
 }
 
+/// Whether a loaded screenshot may leave the viewer through Copy or Save As.
+///
+/// The viewer shows this state: with [`Output::ViewOnly`] both actions are disabled and the
+/// reason is on screen, so an output is never attempted and then refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// The pixels are exactly the confirmed capture's, proved by the checksummed journal.
+    Allowed,
+    /// The picture can be looked at, but nothing proves it is what the user confirmed.
+    ViewOnly(ViewOnly),
+}
+
+/// Why a screenshot is view-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewOnly {
+    /// The overlay was closed without confirming a selection: this is the whole desktop.
+    Unused,
+    /// A damaged journal record may have changed this capture's selection.
+    JournalDamaged,
+    /// An older mdcap took it and did not commit the desktop's origin to the journal, so the
+    /// place of the crop inside the original rests on a file without a checksum.
+    UnverifiedOrigin,
+    /// An older mdcap took it and did not commit the selection's corner geometry.
+    UnverifiedCorners,
+}
+
+impl std::fmt::Display for ViewOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ViewOnly::Unused => "no selection was confirmed for this screenshot",
+            ViewOnly::JournalDamaged => {
+                "a damaged journal record may have changed this screenshot's selection"
+            }
+            ViewOnly::UnverifiedOrigin => {
+                "an older mdcap took it without recording the desktop origin in the journal"
+            }
+            ViewOnly::UnverifiedCorners => {
+                "an older mdcap took it without recording the selection's corner geometry"
+            }
+        })
+    }
+}
+
+/// Everything that decides which pixels of which file a screenshot is, and whether they may
+/// be output.
+///
+/// `original` is the rectangle of `original.png` in desktop pixels. For a capture of this
+/// version it comes from the `region=` field of the journal's checksummed `created` record
+/// and must agree with `meta.txt`; an older capture has it only in `meta.txt`, and then a
+/// crop of the original is view-only unless the selection is the whole original (which fixes
+/// the origin without trusting the file).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Provenance {
     original: Rect,
@@ -223,6 +282,7 @@ struct Provenance {
     exact: bool,
     coverage: Vec<Rect>,
     rounded: Option<Rounded>,
+    output: Output,
 }
 
 fn uncertain(reason: &str) -> io::Error {
@@ -266,15 +326,18 @@ fn physical_pieces(lines: &[String], selection: Rect) -> io::Result<Vec<Rect>> {
     Ok(pieces)
 }
 
+/// The original's rectangle as the `created` record committed it, if this version wrote it.
+fn committed_region(capture: &journal::Capture) -> io::Result<Option<Rect>> {
+    field(capture.extras.created.iter().map(String::as_str), "region")
+        .map(geometry)
+        .transpose()
+}
+
 fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
     let directory = entry.directory()?;
-    if entry.journal_damaged {
-        return Err(uncertain("the capture journal has damaged records"));
-    }
     let lines = &entry.capture.extras.used;
     let committed = |key| field(lines.iter().map(String::as_str), key);
-    let selection = committed("selection")
-        .ok_or_else(|| uncertain("the capture has no final selection record"))?;
+    let selection = committed("selection").unwrap_or_default();
     let meta = String::from_utf8(bounded_asset(directory, "meta.txt", 1024 * 1024)?)
         .map_err(|_| uncertain("invalid capture metadata"))?;
     let geometry_keys = [
@@ -300,7 +363,13 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
         ));
     }
     if entry.capture.used == selection.is_empty() {
-        return Err(uncertain("the selection and use state disagree"));
+        // A `created` record alone reads as used: the capture is still being aimed, or its
+        // final record was lost.
+        return Err(uncertain(if selection.is_empty() {
+            "the capture has no final selection record"
+        } else {
+            "the selection and use state disagree"
+        }));
     }
     let picture = committed("picture").unwrap_or_default();
     // The old publisher recorded this field before the HDR asset status.
@@ -320,22 +389,41 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
         None | Some("original.png") => false,
         Some(_) => return Err(uncertain("the confirmed screenshot could not be published")),
     };
-    let original = geometry(field(meta.lines(), "region").unwrap_or_default())?;
+    let saved = geometry(field(meta.lines(), "region").unwrap_or_default())?;
+    let journaled = committed_region(&entry.capture)?;
+    if journaled.is_some_and(|region| region != saved) {
+        return Err(uncertain(
+            "the journal and metadata disagree about the original rectangle",
+        ));
+    }
+    let original = journaled.unwrap_or(saved);
     if (entry.capture.width != 0 && entry.capture.width != original.w as u32)
         || (entry.capture.height != 0 && entry.capture.height != original.h as u32)
+        || (journaled.is_some() && (entry.capture.width == 0 || entry.capture.height == 0))
     {
         return Err(uncertain(
             "the journal and metadata disagree about the original size",
         ));
     }
-    let selection = if selection.is_empty() {
+    let doubt = entry
+        .journal_uncertain
+        .then_some(Output::ViewOnly(ViewOnly::JournalDamaged));
+    if selection.is_empty() {
         if exact {
             return Err(uncertain("no dimensions were recorded for the exact PNG"));
         }
-        original
-    } else {
-        geometry(selection)?
-    };
+        // Not used: the whole original, to look at only. Its gaps between displays are
+        // already transparent in the file.
+        return Ok(Provenance {
+            original,
+            selection: original,
+            exact: false,
+            coverage: vec![original],
+            rounded: None,
+            output: doubt.unwrap_or(Output::ViewOnly(ViewOnly::Unused)),
+        });
+    }
+    let selection = geometry(selection)?;
     if !exact && original.intersect(selection) != Some(selection) {
         return Err(uncertain("the selection lies outside the durable original"));
     }
@@ -356,17 +444,36 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
     } else {
         None
     };
+    // The exact PNG is the confirmed picture itself: its size is checked against the
+    // journal's selection when it is decoded, and its place on the desktop does not matter.
+    let output = if exact {
+        Output::Allowed
+    } else if journaled.is_none()
+        && (selection.w as u32, selection.h as u32) != (entry.capture.width, entry.capture.height)
+    {
+        // Only a selection as large as the journal's original size has its origin fixed by
+        // containment alone.
+        Output::ViewOnly(ViewOnly::UnverifiedOrigin)
+    } else if committed("selection_rounding").is_none() && committed("selection_coverage").is_none()
+    {
+        // Older writers only recorded explicit coverage for repeated regions, which have no
+        // window rounding. Older ordinary crops lack that evidence.
+        Output::ViewOnly(ViewOnly::UnverifiedCorners)
+    } else {
+        Output::Allowed
+    };
     Ok(Provenance {
         original,
         selection,
         exact,
         coverage,
         rounded,
+        output: doubt.unwrap_or(output),
     })
 }
 
 /// The journal and geometry that supplied the pixels currently in the viewer.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ScreenshotSource {
     entry: HistoryEntry,
     geometry: Provenance,
@@ -377,10 +484,24 @@ impl ScreenshotSource {
     pub fn matches(&self, entry: &HistoryEntry) -> bool {
         self.entry.same_screenshot(entry)
     }
+
+    /// The entry the pixels were loaded from.
+    pub fn entry(&self) -> &HistoryEntry {
+        &self.entry
+    }
+
+    /// Whether Copy and Save As are offered for these pixels.
+    pub fn output(&self) -> Output {
+        self.geometry.output
+    }
 }
 
 /// Rechecks a loaded screenshot immediately before Copy or Save As. This replays
 /// the journal without walking the library. A changed or deleted ID must be reopened.
+///
+/// It succeeds only when the journal still commits the same selection and original
+/// rectangle the pixels were loaded with, the metadata still agrees, and the capture is
+/// [`Output::Allowed`]. A view-only capture is refused here too, whatever the caller showed.
 pub fn verify_screenshot_output(root: &Path, source: &ScreenshotSource) -> io::Result<()> {
     let loaded = &source.entry;
     let replay = read_captures(root)?;
@@ -390,7 +511,7 @@ pub fn verify_screenshot_output(root: &Path, source: &ScreenshotSource) -> io::R
     let current = HistoryEntry {
         capture: capture.clone(),
         directory: loaded.directory.clone(),
-        journal_damaged: replay.damaged != 0,
+        journal_uncertain: replay.uncertain.contains(&loaded.capture.id),
     };
     if !loaded.same_screenshot(&current) {
         return Err(uncertain(
@@ -406,18 +527,8 @@ pub fn verify_screenshot_output(root: &Path, source: &ScreenshotSource) -> io::R
             "the saved desktop geometry changed. Reopen the screenshot before exporting",
         ));
     }
-    if !current.capture.used {
-        return Err(uncertain("no selection was confirmed for this screenshot"));
-    }
-    if !geometry.exact {
-        let committed = |key| field(loaded.capture.extras.used.iter().map(String::as_str), key);
-        // Older writers only recorded explicit coverage for repeated regions,
-        // which have no window rounding. Older ordinary crops lack that evidence.
-        if committed("selection_rounding").is_none() && committed("selection_coverage").is_none() {
-            return Err(uncertain(
-                "the durable original lacks confirmed corner geometry",
-            ));
-        }
+    if let Output::ViewOnly(reason) = geometry.output {
+        return Err(uncertain(&reason.to_string()));
     }
     ordinary_asset(
         current.directory()?,
@@ -431,19 +542,32 @@ pub fn verify_screenshot_output(root: &Path, source: &ScreenshotSource) -> io::R
 }
 
 /// Resolves the screenshot's SDR pixels from the journal commit and durable original.
-pub fn screenshot_picture(entry: &HistoryEntry) -> io::Result<Image> {
-    load_screenshot(entry).map(|(image, _)| image)
+///
+/// `check` is called between rows of the decode, so an abandoned load stops early.
+pub fn screenshot_picture(
+    entry: &HistoryEntry,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Image> {
+    load_screenshot(entry, check).map(|(image, _)| image)
 }
 
 /// Loads the displayed pixels and the provenance needed to revalidate them at output time.
-pub fn load_screenshot(entry: &HistoryEntry) -> io::Result<(Image, ScreenshotSource)> {
+///
+/// `check` is called before the file is opened and between rows of the decode; an error from
+/// it ends the load with that error.
+pub fn load_screenshot(
+    entry: &HistoryEntry,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<(Image, ScreenshotSource)> {
+    check()?;
     let source = screenshot_provenance(entry)?;
     let name = if source.exact {
         "exact.png"
     } else {
         "original.png"
     };
-    let mut image = decode_selection(ordinary_asset(entry.directory()?, name)?, name, &source)?;
+    let file = ordinary_asset(entry.directory()?, name)?;
+    let mut image = decode_selection(file, name, &source, check)?;
     if let Some(rounded) = source.rounded {
         rounded.apply(source.selection, &mut image.rgba);
     }
@@ -460,7 +584,12 @@ pub fn load_screenshot(entry: &HistoryEntry) -> io::Result<(Image, ScreenshotSou
     ))
 }
 
-fn decode_selection(file: File, name: &str, source: &Provenance) -> io::Result<Image> {
+fn decode_selection(
+    file: File,
+    name: &str,
+    source: &Provenance,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Image> {
     use ::png::{BitDepth, ColorType, Decoder, Transformations};
     const INPUT_PIXELS: u64 = 256 * 1024 * 1024;
     const OUTPUT_PIXELS: u64 = 64 * 1024 * 1024;
@@ -520,6 +649,7 @@ fn decode_selection(file: File, name: &str, source: &Provenance) -> io::Result<I
     let output_stride = crop.w as usize * 4;
     let mut rgba = vec![0; output_stride * crop.h as usize];
     for y in bounds.y..bounds.bottom() {
+        check()?;
         let row = reader
             .next_row()
             .map_err(invalid)?
@@ -619,30 +749,260 @@ mod tests {
         .unwrap();
     }
 
-    fn shot(root: &Fixture, width: u32, extras: &[&str]) -> HistoryEntry {
-        let id = CaptureId::new(4, 0);
-        let directory = root.directory(id);
+    fn picture_of(entry: &HistoryEntry) -> io::Result<Image> {
+        screenshot_picture(entry, &|| Ok(()))
+    }
+
+    /// A one-row capture at desktop x = -1 whose pixel at column `c` is `[c, 10, 20, 255]`,
+    /// so a crop taken from the wrong column is told apart. `journaled` says whether the
+    /// `created` record commits the original rectangle, as this version does.
+    fn shot_records(id: CaptureId, width: u32, journaled: bool, extras: &[&str]) -> [Record; 2] {
         let mut created = created(id, 20, CaptureKind::Screenshot);
         if let Record::Created {
-            width: w, height, ..
+            width: w,
+            height,
+            extra,
+            ..
         } = &mut created
         {
             *w = width;
             *height = 1;
+            if journaled {
+                extra.push(format!("region=-1,0,{width},1"));
+            }
         }
-        root.journal(&[
+        [
             created,
             Record::Used {
                 id,
-                used: true,
+                used: !extras.is_empty(),
                 extra: extras.iter().map(ToString::to_string).collect(),
             },
-        ]);
-        let entry = history(&root.0).unwrap().entries.remove(0);
-        write_meta(&entry, &format!("region=-1,0,{width},1"));
-        let original = Image::new(width, 1, [99, 10, 20, 255].repeat(width as usize)).unwrap();
+        ]
+    }
+
+    fn shot_files(root: &Fixture, entry: &HistoryEntry, width: u32) {
+        let directory = root.directory(entry.capture.id);
+        write_meta(entry, &format!("region=-1,0,{width},1"));
+        let pixels = (0..width).flat_map(|c| [c as u8, 10, 20, 255]).collect();
+        let original = Image::new(width, 1, pixels).unwrap();
         fs::write(directory.join("original.png"), png(&original).unwrap()).unwrap();
+    }
+
+    fn shot_with(root: &Fixture, width: u32, journaled: bool, extras: &[&str]) -> HistoryEntry {
+        let id = CaptureId::new(4, 0);
+        root.directory(id);
+        root.journal(&shot_records(id, width, journaled, extras));
+        let entry = history(&root.0).unwrap().entries.remove(0);
+        shot_files(root, &entry, width);
         entry
+    }
+
+    fn shot(root: &Fixture, width: u32, extras: &[&str]) -> HistoryEntry {
+        shot_with(root, width, true, extras)
+    }
+
+    fn legacy_shot(root: &Fixture, width: u32, extras: &[&str]) -> HistoryEntry {
+        shot_with(root, width, false, extras)
+    }
+
+    fn refusal(root: &Fixture, source: &ScreenshotSource) -> String {
+        verify_screenshot_output(&root.0, source)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn a_changed_desktop_origin_in_the_metadata_cannot_shift_the_crop() {
+        let root = Fixture::new();
+        // The confirmed pixel is desktop x = 10, column 11 of an original that starts at -1.
+        let extras = ["selection=10,0,1,1", "selection_rounding=none"];
+        let entry = shot(&root, 100, &extras);
+        let (image, source) = load_screenshot(&entry, &|| Ok(())).unwrap();
+        assert_eq!(image.rgba, [11, 10, 20, 255]);
+        assert_eq!(source.output(), Output::Allowed);
+        assert!(verify_screenshot_output(&root.0, &source).is_ok());
+        // The metadata's origin moves by one. Size and containment still hold, so only the
+        // journal's own rectangle can notice.
+        write_meta(&entry, "region=0,0,100,1");
+        assert!(refusal(&root, &source).contains("original rectangle"));
+        let error = load_screenshot(&entry, &|| Ok(())).unwrap_err().to_string();
+        assert!(error.contains("original rectangle"), "{error}");
+    }
+
+    #[test]
+    fn a_legacy_crop_without_a_journaled_origin_is_view_only() {
+        let root = Fixture::new();
+        let extras = ["selection=10,0,1,1", "selection_rounding=none"];
+        let entry = legacy_shot(&root, 100, &extras);
+        let (image, source) = load_screenshot(&entry, &|| Ok(())).unwrap();
+        assert_eq!(image.rgba, [11, 10, 20, 255]);
+        assert_eq!(
+            source.output(),
+            Output::ViewOnly(ViewOnly::UnverifiedOrigin)
+        );
+        assert!(refusal(&root, &source).contains("desktop origin"));
+        // A legacy selection of the whole original fixes the origin by containment: a moved
+        // metadata origin no longer contains it.
+        let whole = ["selection=-1,0,100,1", "selection_rounding=none"];
+        let entry = legacy_shot(&root, 100, &whole);
+        let (_, source) = load_screenshot(&entry, &|| Ok(())).unwrap();
+        assert_eq!(source.output(), Output::Allowed);
+        assert!(verify_screenshot_output(&root.0, &source).is_ok());
+        write_meta(&entry, "region=0,0,100,1");
+        assert!(verify_screenshot_output(&root.0, &source).is_err());
+        assert!(load_screenshot(&entry, &|| Ok(())).is_err());
+    }
+
+    #[test]
+    fn an_unused_original_is_shown_whole_and_cannot_be_output() {
+        let root = Fixture::new();
+        // What recovery publishes for a crash before the selection: created, then not used.
+        let entry = shot(&root, 3, &[]);
+        assert!(!entry.capture.used);
+        let (image, source) = load_screenshot(&entry, &|| Ok(())).unwrap();
+        assert_eq!((image.width, image.height), (3, 1));
+        assert_eq!(source.output(), Output::ViewOnly(ViewOnly::Unused));
+        assert!(refusal(&root, &source).contains("no selection was confirmed"));
+        // The same without a journaled rectangle, as an older recovery wrote it.
+        let entry = legacy_shot(&root, 3, &[]);
+        let (_, source) = load_screenshot(&entry, &|| Ok(())).unwrap();
+        assert_eq!(source.output(), Output::ViewOnly(ViewOnly::Unused));
+        // Metadata that records a selection the journal does not know is not shown at all.
+        let mut confirmed = entry.clone();
+        confirmed.capture.extras.used = vec!["selection=0,0,1,1".into()];
+        write_meta(&confirmed, "region=-1,0,3,1");
+        assert!(load_screenshot(&entry, &|| Ok(())).is_err());
+    }
+
+    #[test]
+    fn one_damaged_journal_line_leaves_a_later_capture_fully_usable() {
+        let root = Fixture::new();
+        let old = CaptureId::new(4, 0);
+        let new = CaptureId::new(5, 0);
+        let extras = ["selection=1,0,1,1", "selection_rounding=none"];
+        let text = |records: &[Record]| records.iter().map(journal::encode).collect::<String>();
+        fs::write(
+            root.0.join("journal.txt"),
+            format!(
+                "{}torn line without an id\n{}",
+                text(&shot_records(old, 4, true, &extras)),
+                text(&shot_records(new, 4, true, &extras)),
+            ),
+        )
+        .unwrap();
+        root.directory(old);
+        root.directory(new);
+        let history = history(&root.0).unwrap();
+        assert_eq!(history.damaged, 1);
+        let [newer, older] = history.entries.as_slice() else {
+            panic!("two captures");
+        };
+        shot_files(&root, newer, 4);
+        shot_files(&root, older, 4);
+        assert!(!newer.journal_uncertain);
+        let (image, source) = load_screenshot(newer, &|| Ok(())).unwrap();
+        assert_eq!(image.rgba, [2, 10, 20, 255]);
+        assert_eq!(source.output(), Output::Allowed);
+        assert!(verify_screenshot_output(&root.0, &source).is_ok());
+        // The capture the damaged line may have changed can be looked at, not output.
+        assert!(older.journal_uncertain);
+        let (image, source) = load_screenshot(older, &|| Ok(())).unwrap();
+        assert_eq!(image.rgba, [2, 10, 20, 255]);
+        assert_eq!(source.output(), Output::ViewOnly(ViewOnly::JournalDamaged));
+        assert!(refusal(&root, &source).contains("damaged journal record"));
+        // Damage that arrives after a load is noticed at output time.
+        let (_, source) = load_screenshot(newer, &|| Ok(())).unwrap();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(root.0.join("journal.txt"))
+            .unwrap();
+        writeln!(file, "another torn line").unwrap();
+        assert!(verify_screenshot_output(&root.0, &source).is_err());
+    }
+
+    #[test]
+    fn an_abandoned_load_stops_between_rows() {
+        let root = Fixture::new();
+        let id = CaptureId::new(4, 0);
+        let directory = root.directory(id);
+        let mut records = shot_records(id, 2, true, &["selection=-1,0,2,64", "selection_rounding=none"]);
+        if let Record::Created { height, extra, .. } = &mut records[0] {
+            *height = 64;
+            extra[0] = "region=-1,0,2,64".into();
+        }
+        root.journal(&records);
+        let entry = history(&root.0).unwrap().entries.remove(0);
+        write_meta(&entry, "region=-1,0,2,64");
+        let original = Image::new(2, 64, vec![7; 2 * 64 * 4]).unwrap();
+        fs::write(directory.join("original.png"), png(&original).unwrap()).unwrap();
+        assert!(load_screenshot(&entry, &|| Ok(())).is_ok());
+        let calls = std::cell::Cell::new(0);
+        let error = load_screenshot(&entry, &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() > 10 {
+                Err(io::Error::other("cancelled"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+        // One check before the file is opened, then one per row: it stopped at row ten.
+        assert_eq!(calls.get(), 11);
+    }
+
+    #[test]
+    fn a_stored_capture_commits_its_whole_rectangle_in_the_journal() {
+        let root = Fixture::new();
+        let bounds = Rect::new(-2, 5, 3, 1);
+        let shot = Shot {
+            time_ms: 10,
+            fields: Fields {
+                year: 2026,
+                month: 12,
+                day: 11,
+                ..Fields::default()
+            },
+            bounds,
+            pointer: None,
+            displays: "",
+            coverage: &[bounds],
+            cursor: None,
+        };
+        let stored = store(&root.0, &shot, &[0x010203, 0x040506, 0x070809]).unwrap();
+        let unused = history(&root.0).unwrap().entries.remove(0);
+        assert_eq!(unused.capture.extras.created, ["region=-2,5,3,1"]);
+        let (_, source) = load_screenshot(&unused, &|| Ok(())).unwrap();
+        assert_eq!(source.output(), Output::ViewOnly(ViewOnly::Unused));
+        finish(
+            &root.0,
+            &stored,
+            Some(Rect::new(-1, 5, 1, 1)),
+            "copied",
+            None,
+            "sdr",
+            &["selection_rounding=none".into()],
+        )
+        .unwrap();
+        let entry = history(&root.0).unwrap().entries.remove(0);
+        assert_ne!(entry, unused);
+        assert!(!source.matches(&entry));
+        let (image, source) = load_screenshot(&entry, &|| Ok(())).unwrap();
+        assert_eq!(image.rgba, [4, 5, 6, 255]);
+        assert_eq!(source.output(), Output::Allowed);
+        assert!(verify_screenshot_output(&root.0, &source).is_ok());
+        // The journal survives compaction with the rectangle intact.
+        let text = fs::read_to_string(root.0.join("journal.txt")).unwrap();
+        let compacted = journal::compact(&journal::replay(&text));
+        assert!(compacted.contains("\tregion=-2,5,3,1\t"));
+        // A metadata origin that drifts is refused, not followed.
+        let meta = stored.directory.join("meta.txt");
+        let moved = fs::read_to_string(&meta)
+            .unwrap()
+            .replace("region=-2,5,3,1", "region=-1,5,3,1");
+        fs::write(&meta, moved).unwrap();
+        assert!(refusal(&root, &source).contains("original rectangle"));
     }
 
     #[test]
@@ -659,11 +1019,11 @@ mod tests {
         let exact = entry.directory().unwrap().join("exact.png");
         let image = Image::new(1, 1, vec![1, 2, 3, 255]).unwrap();
         fs::write(&exact, png(&image).unwrap()).unwrap();
-        assert_eq!(screenshot_picture(&entry).unwrap().rgba, image.rgba);
+        assert_eq!(picture_of(&entry).unwrap().rgba, image.rgba);
         let wrong = Image::new(2, 1, [1, 2, 3, 255].repeat(2)).unwrap();
         fs::write(exact, png(&wrong).unwrap()).unwrap();
         assert!(
-            screenshot_picture(&entry)
+            picture_of(&entry)
                 .unwrap_err()
                 .to_string()
                 .contains("size differs")
@@ -673,7 +1033,7 @@ mod tests {
     #[test]
     fn legacy_last_region_pieces_leave_opaque_desktop_gaps_transparent() {
         let root = Fixture::new();
-        let entry = shot(
+        let entry = legacy_shot(
             &root,
             3,
             &[
@@ -682,16 +1042,15 @@ mod tests {
                 "selection_piece=0000000000000001,96,-100,0,1,0,1,1",
             ],
         );
-        let (image, source) = load_screenshot(&entry).unwrap();
-        assert_eq!(image.rgba, [99, 10, 20, 255, 0, 0, 0, 0, 99, 10, 20, 255]);
-        assert!(
-            verify_screenshot_output(&root.0, &source)
-                .unwrap_err()
-                .to_string()
-                .contains("confirmed corner geometry")
+        let (image, source) = load_screenshot(&entry, &|| Ok(())).unwrap();
+        assert_eq!(image.rgba, [0, 10, 20, 255, 0, 0, 0, 0, 2, 10, 20, 255]);
+        assert_eq!(
+            source.output(),
+            Output::ViewOnly(ViewOnly::UnverifiedCorners)
         );
+        assert!(refusal(&root, &source).contains("corner geometry"));
 
-        let confirmed = shot(
+        let confirmed = legacy_shot(
             &root,
             3,
             &[
@@ -701,8 +1060,8 @@ mod tests {
                 "selection_rounding=none",
             ],
         );
-        let (image, source) = load_screenshot(&confirmed).unwrap();
-        assert_eq!(image.rgba, [99, 10, 20, 255, 0, 0, 0, 0, 99, 10, 20, 255]);
+        let (image, source) = load_screenshot(&confirmed, &|| Ok(())).unwrap();
+        assert_eq!(image.rgba, [0, 10, 20, 255, 0, 0, 0, 0, 2, 10, 20, 255]);
         assert!(verify_screenshot_output(&root.0, &source).is_ok());
     }
 
@@ -714,7 +1073,7 @@ mod tests {
             4,
             &["selection=-1,0,3,1", "selection_coverage=-1,0,3,1"],
         );
-        let (_, source) = load_screenshot(&entry).unwrap();
+        let (_, source) = load_screenshot(&entry, &|| Ok(())).unwrap();
         assert!(verify_screenshot_output(&root.0, &source).is_ok());
         let mut newer = entry.clone();
         newer.capture.extras.used[1] = "selection_coverage=-1,0,1,1;1,0,1,1".into();
@@ -736,15 +1095,10 @@ mod tests {
             extra: newer.capture.extras.used.clone(),
         });
         assert!(verify_screenshot_output(&root.0, &source).is_err());
-        let (_, newer_source) = load_screenshot(&newer).unwrap();
+        let (_, newer_source) = load_screenshot(&newer, &|| Ok(())).unwrap();
         assert!(verify_screenshot_output(&root.0, &newer_source).is_ok());
         write_meta(&newer, "region=-2,0,4,1");
-        assert!(
-            verify_screenshot_output(&root.0, &newer_source)
-                .unwrap_err()
-                .to_string()
-                .contains("geometry changed")
-        );
+        assert!(refusal(&root, &newer_source).contains("original rectangle"));
         append(Record::Deleted {
             id: entry.capture.id,
             extra: vec![],
@@ -765,8 +1119,15 @@ mod tests {
         root.journal(&[created(id, 20, CaptureKind::Screenshot)]);
         let uncommitted = history(&root.0).unwrap();
         assert_eq!(uncommitted.damaged, 0);
+        // With the selection still in the metadata the two disagree.
+        assert!(picture_of(&uncommitted.entries[0]).is_err());
+        fs::write(
+            entry.directory().unwrap().join("meta.txt"),
+            "region=-1,0,3,1\n",
+        )
+        .unwrap();
         assert!(
-            screenshot_picture(&uncommitted.entries[0])
+            picture_of(&uncommitted.entries[0])
                 .unwrap_err()
                 .to_string()
                 .contains("no final selection")
@@ -776,11 +1137,13 @@ mod tests {
         writeln!(file, "used\t{id}\tinvalid").unwrap();
         let damaged = history(&root.0).unwrap();
         assert_eq!(damaged.damaged, 1);
+        assert!(damaged.entries[0].journal_uncertain);
+        // The surviving `created` record is never shown as an unused whole desktop.
         assert!(
-            screenshot_picture(&damaged.entries[0])
+            picture_of(&damaged.entries[0])
                 .unwrap_err()
                 .to_string()
-                .contains("damaged records")
+                .contains("no final selection")
         );
     }
 
@@ -788,9 +1151,9 @@ mod tests {
     fn crop_decoding_streams_a_wide_desktop_and_reports_budget_limits_separately() {
         let root = Fixture::new();
         let wide = shot(&root, 16_385, &["selection=16382,0,1,1"]);
-        assert_eq!(screenshot_picture(&wide).unwrap().rgba, [99, 10, 20, 255]);
+        assert_eq!(picture_of(&wide).unwrap().rgba, [255, 10, 20, 255]);
         let beyond = shot(&root, 131_073, &["selection=0,0,1,1"]);
-        let error = screenshot_picture(&beyond).unwrap_err().to_string();
+        let error = picture_of(&beyond).unwrap_err().to_string();
         assert!(
             error.contains("exceeds") && !error.contains("Damaged"),
             "{error}"
@@ -857,7 +1220,7 @@ mod tests {
         assert!(list[0].directory.is_none());
         assert!(!list[0].capture.used);
         assert_eq!(
-            screenshot_picture(&list[0]).unwrap_err().kind(),
+            picture_of(&list[0]).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
     }
@@ -870,7 +1233,7 @@ mod tests {
         let mut entry = HistoryEntry {
             capture: journal::Capture::new(id, 10, CaptureKind::Screenshot),
             directory: Some(directory.clone()),
-            journal_damaged: false,
+            journal_uncertain: false,
         };
         let base = Image::new(
             3,
@@ -895,7 +1258,7 @@ mod tests {
             "region=-3,-4,3,2\npicture_file=exact.png\n",
         )
         .unwrap();
-        assert!(screenshot_picture(&entry).is_err());
+        assert!(picture_of(&entry).is_err());
         entry.capture.extras.used = vec![
             "selection=-2,-4,2,2".into(),
             "selection_coverage=-2,-4,1,2;-1,-4,1,1".into(),
@@ -908,24 +1271,24 @@ mod tests {
             radius: 1,
         }
         .apply(Rect::new(-2, -4, 2, 2), &mut expected);
-        assert_eq!(screenshot_picture(&entry).unwrap().rgba, expected);
+        assert_eq!(picture_of(&entry).unwrap().rgba, expected);
         entry
             .capture
             .extras
             .used
             .push("picture_file=exact.png".into());
         write_meta(&entry, "region=-3,-4,3,2");
-        assert_eq!(screenshot_picture(&entry).unwrap().rgba, exact.rgba);
+        assert_eq!(picture_of(&entry).unwrap().rgba, exact.rgba);
         fs::write(directory.join("exact.png"), b"damaged").unwrap();
         assert!(
-            screenshot_picture(&entry)
+            picture_of(&entry)
                 .unwrap_err()
                 .to_string()
                 .contains("Damaged exact.png")
         );
         fs::remove_file(directory.join("exact.png")).unwrap();
         assert_eq!(
-            screenshot_picture(&entry).unwrap_err().kind(),
+            picture_of(&entry).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
         assert_eq!(
