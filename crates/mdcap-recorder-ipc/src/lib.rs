@@ -1010,6 +1010,99 @@ mod tests {
     }
 
     #[test]
+    fn recorder_survives_closing_the_kill_on_close_picker_job() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            SetInformationJobObject,
+        };
+        let prefix = std::env::temp_dir().join(format!("mdcap-survival-{}", std::process::id()));
+        let gate = prefix.with_extension("gate");
+        let ready = prefix.with_extension("ready");
+        let release = prefix.with_extension("release");
+        let result = prefix.with_extension("result");
+        for path in [&gate, &ready, &release, &result] {
+            let _ = std::fs::remove_file(path);
+        }
+        let name = wide(&format!("Local\\mdcap-survival-{}", std::process::id()));
+        let job = Handle(unsafe { CreateJobObjectW(None, PCWSTR(name.as_ptr())) }.unwrap());
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .unwrap();
+        let mut picker = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::survival_probe_picker"])
+            .env("MDCAP_LAUNCH_PREFIX", &prefix)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        unsafe { AssignProcessToJobObject(job.0, HANDLE(picker.as_raw_handle())) }.unwrap();
+        std::fs::write(&gate, b"go").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let started = ready.exists();
+        drop(job);
+        let _ = picker.wait();
+        std::fs::write(&release, b"go").unwrap();
+        while !result.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let survived = result.exists();
+        for path in [&gate, &ready, &release, &result] {
+            let _ = std::fs::remove_file(path);
+        }
+        assert!(
+            started && survived,
+            "recorder did not survive the picker job closing"
+        );
+    }
+
+    #[test]
+    #[ignore = "launched by process survival test"]
+    fn survival_probe_picker() {
+        let prefix = std::path::PathBuf::from(std::env::var_os("MDCAP_LAUNCH_PREFIX").unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !prefix.with_extension("gate").exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let args = [
+            "--ignored".into(),
+            "--exact".into(),
+            "tests::survival_probe_recorder".into(),
+        ];
+        let _recorder = start_recorder_process(&std::env::current_exe().unwrap(), &args).unwrap();
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "launched by process survival test"]
+    fn survival_probe_recorder() {
+        let prefix = std::path::PathBuf::from(std::env::var_os("MDCAP_LAUNCH_PREFIX").unwrap());
+        std::fs::write(prefix.with_extension("ready"), b"ready").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !prefix.with_extension("release").exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if prefix.with_extension("release").exists() {
+            std::fs::write(prefix.with_extension("result"), b"alive").unwrap();
+        }
+    }
+
+    #[test]
     fn recorder_falls_back_in_an_external_non_killing_job() {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
         use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
