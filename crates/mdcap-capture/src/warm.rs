@@ -505,7 +505,11 @@ impl Warm {
                     Ok(staging)
                 })();
                 if output.float {
-                    sources.push(source_label(&staged, source));
+                    sources.push(format!(
+                        "{}:{}",
+                        display_name(&output.name),
+                        source_label(&staged, source)
+                    ));
                 }
                 let (staging, error) = match staged {
                     Ok(staging) => (Some(staging), None),
@@ -595,8 +599,8 @@ pub struct KeyFrame {
     outputs: Vec<KeyOutput>,
     /// Performance counter when the last output was acquired.
     pub acquired: u64,
-    /// Where each HDR output's key-time image came from, in output order.
-    sources: Vec<&'static str>,
+    /// Where each HDR output's key-time image came from, as `DISPLAY1:copy`, in output order.
+    sources: Vec<String>,
     prime: PrimeCost,
 }
 
@@ -729,7 +733,8 @@ impl KeyFrame {
             if self.sources.is_empty() {
                 "-".to_owned()
             } else {
-                self.sources.join(",")
+                // Not a comma: the measurement script writes this word into one CSV column.
+                self.sources.join(";")
             },
             cost.us,
             cost.copy_us,
@@ -1344,6 +1349,28 @@ mod tests {
         assert_eq!(
             at_key(ImageStatus::Image((), KEY + 1), None::<((), u64)>, KEY),
             KeyPick::AfterKey
+        );
+    }
+
+    #[test]
+    fn the_picture_log_names_each_hdr_display_with_its_source() {
+        let mut name = [0u16; 32];
+        for (slot, unit) in name.iter_mut().zip(r"\\.\DISPLAY12".encode_utf16()) {
+            *slot = unit;
+        }
+        assert_eq!(display_name(&name), "DISPLAY12");
+        let frame = KeyFrame {
+            outputs: Vec::new(),
+            acquired: 0,
+            sources: vec!["DISPLAY1:copy".into(), "DISPLAY12:after-key".into()],
+            prime: PrimeCost::default(),
+        };
+        assert!(
+            frame
+                .describe()
+                .starts_with("held_source=DISPLAY1:copy;DISPLAY12:after-key prime_us=0"),
+            "{}",
+            frame.describe()
         );
     }
 
