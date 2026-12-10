@@ -46,6 +46,19 @@ pub enum Entry {
     Packet(Packet),
     /// A new segment starts with the next packet.
     Break(BreakReason),
+    /// A recorder endpoint changed. Packets that follow belong to this generation and rate.
+    /// Absent format marks an outage, including while reopening.
+    Endpoint {
+        generation: u64,
+        format: Option<EndpointFormat>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointFormat {
+    pub rate: u32,
+    pub period: std::time::Duration,
+    pub delivery_latency: std::time::Duration,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

@@ -48,9 +48,9 @@ const RING_FRAMES: usize = RING_SECONDS * 48_000;
 
 /// Runs when the capture thread ends by any road, a panic included: records the failure
 /// and closes the ring so the consumer is woken and learns of it.
-struct EndGuard {
-    ring: Ring,
-    failure: Arc<Mutex<Option<String>>>,
+pub(super) struct EndGuard {
+    pub(super) ring: Ring,
+    pub(super) failure: Arc<Mutex<Option<String>>>,
 }
 impl Drop for EndGuard {
     fn drop(&mut self) {
@@ -214,7 +214,14 @@ fn qpc_100ns() -> windows::core::Result<u64> {
     }
 }
 
-struct ComGuard;
+pub(super) struct ComGuard;
+
+impl ComGuard {
+    pub(super) fn enter() -> windows::core::Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        Ok(Self)
+    }
+}
 impl Drop for ComGuard {
     fn drop(&mut self) {
         unsafe { CoUninitialize() }
@@ -248,25 +255,39 @@ unsafe fn mix_format(p: *const WAVEFORMATEX) -> MixFormat {
     }
 }
 
-fn capture(
-    stop: &AtomicBool,
-    level: &Level,
-    ring: &Ring,
-    failure: &Mutex<Option<String>>,
-    ready: mpsc::Sender<Ready>,
-) -> AudioResult<Counters> {
-    let setup = || -> AudioResult<_> {
+pub(super) struct Endpoint {
+    pub(super) client: IAudioClient,
+    cap: IAudioCaptureClient,
+    pub(super) event: Owned<windows::Win32::Foundation::HANDLE>,
+    pub(super) format: crate::EndpointFormat,
+    mix: MixFormat,
+    segmenter: Segmenter,
+    last_delivery: Instant,
+}
+
+#[derive(Debug)]
+pub(super) struct UnsupportedMixFormat(pub MixFormat);
+
+impl std::fmt::Display for UnsupportedMixFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unsupported mix format {:?}", self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedMixFormat {}
+
+impl Endpoint {
+    pub(super) fn open(device: &windows::Win32::Media::Audio::IMMDevice) -> AudioResult<Self> {
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-            let guard = ComGuard;
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let endpoint = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-            let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             CLIENTS.fetch_add(1, Ordering::SeqCst);
             // The mix format is used as it is: no conversion by the engine.
             let wf = client.GetMixFormat()?;
             let fmt = mix_format(wf);
+            if !fmt.supported() {
+                CoTaskMemFree(Some(wf.cast()));
+                return Err(UnsupportedMixFormat(fmt).into());
+            }
             let init = client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -277,97 +298,142 @@ fn capture(
             );
             CoTaskMemFree(Some(wf.cast()));
             init?;
-            if !fmt.supported() {
-                return Err(format!("unsupported mix format {fmt:?}").into());
-            }
             let mut period = 0i64;
             client.GetDevicePeriod(Some(&mut period), None)?;
-            let latency = Duration::from_secs_f64(
+            let period = Duration::from_nanos(period.max(1) as u64 * 100);
+            let delivery_latency = Duration::from_secs_f64(
                 f64::from(client.GetBufferSize()?) / f64::from(fmt.sample_rate),
-            ) + Duration::from_nanos(period.max(1) as u64 * 100);
+            ) + period;
             let event = Owned::new(CreateEventW(None, false, false, PCWSTR::null())?);
             client.SetEventHandle(*event)?;
             let cap: IAudioCaptureClient = client.GetService()?;
-            Ok((guard, client, cap, event, period, latency, fmt))
+            Ok(Self {
+                client,
+                cap,
+                event,
+                format: crate::EndpointFormat {
+                    rate: fmt.sample_rate,
+                    period,
+                    delivery_latency,
+                },
+                mix: fmt,
+                segmenter: Segmenter::new(0, fmt.sample_rate),
+                last_delivery: Instant::now(),
+            })
+        }
+    }
+
+    pub(super) fn start(&mut self, ring: &Ring) -> AudioResult<u64> {
+        let origin = qpc_100ns()?;
+        self.segmenter = Segmenter::new(origin, self.format.rate);
+        ring.set_capacity(RING_SECONDS * self.format.rate as usize);
+        unsafe { self.client.Start()? };
+        Ok(origin)
+    }
+
+    /// Returns true once WASAPI has no queued packets.
+    pub(super) fn drain(&mut self, level: &Level, ring: &Ring) -> windows::core::Result<bool> {
+        let cap = &self.cap;
+        unsafe {
+            for _ in 0..64 {
+                if cap.GetNextPacketSize()? == 0 {
+                    return Ok(true);
+                }
+                let (mut data, mut n, mut flags, mut pos, mut qpc_stamp) =
+                    (std::ptr::null_mut(), 0, 0, 0u64, 0u64);
+                cap.GetBuffer(
+                    &mut data,
+                    &mut n,
+                    &mut flags,
+                    Some(&mut pos),
+                    Some(&mut qpc_stamp),
+                )?;
+                if n == 0 {
+                    return Ok(true);
+                }
+                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                let samples = if silent {
+                    vec![0.0; n as usize * CHANNELS]
+                } else {
+                    let bytes =
+                        std::slice::from_raw_parts(data, n as usize * self.mix.frame_bytes());
+                    to_stereo_f32(bytes, &self.mix)
+                };
+                let release = cap.ReleaseBuffer(n);
+                level.feed(&samples);
+                let now = Instant::now();
+                let late = now.duration_since(self.last_delivery) > 2 * self.format.period;
+                self.last_delivery = now;
+                let mut packet = Packet {
+                    frames: n,
+                    device_frame: pos,
+                    // GetBuffer already converts the stamp to 100 ns units.
+                    qpc: (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
+                        .then_some(qpc_stamp),
+                    discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
+                    silent,
+                    samples,
+                };
+                if let Some(reason) = self.segmenter.classify(&mut packet, late) {
+                    ring.push(Entry::Break(reason));
+                }
+                ring.push(Entry::Packet(packet));
+                release?;
+            }
+            // Keep draining even if the engine has not signaled again yet.
+            windows::Win32::System::Threading::SetEvent(*self.event)?;
+        }
+        Ok(false)
+    }
+
+    pub(super) fn stop(&self) -> windows::core::Result<()> {
+        unsafe { self.client.Stop() }
+    }
+}
+
+fn capture(
+    stop: &AtomicBool,
+    level: &Level,
+    ring: &Ring,
+    failure: &Mutex<Option<String>>,
+    ready: mpsc::Sender<Ready>,
+) -> AudioResult<Counters> {
+    let setup = || -> AudioResult<_> {
+        let guard = ComGuard::enter()?;
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let mut endpoint = Endpoint::open(&device)?;
+            let origin = endpoint.start(ring)?;
+            Ok((guard, endpoint, origin))
         }
     };
-    let (_guard, client, cap, event, period, latency, fmt) = match setup() {
+    let (_guard, mut endpoint, origin) = match setup() {
         Ok(v) => v,
         Err(e) => {
             let _ = ready.send(Err(e.to_string()));
             return Err(e);
         }
     };
-    let period = Duration::from_nanos(period.max(1) as u64 * 100);
-
-    // The device clock's frame 0 is the QPC reading just before Start.
-    let origin = match qpc_100ns() {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = ready.send(Err(e.to_string()));
-            return Err(e.into());
-        }
-    };
-    ring.set_capacity(RING_SECONDS * fmt.sample_rate as usize);
-    let mut segmenter = Segmenter::new(origin, fmt.sample_rate);
-    if let Err(e) = unsafe { client.Start() } {
-        let _ = ready.send(Err(e.to_string()));
-        return Err(e.into());
-    }
-    let _ = ready.send(Ok((origin, fmt.sample_rate, latency, period)));
+    let format = endpoint.format;
+    let _ = ready.send(Ok((
+        origin,
+        format.rate,
+        format.delivery_latency,
+        format.period,
+    )));
 
     let run = (|| -> AudioResult<()> {
-        let mut last_delivery = Instant::now();
         unsafe {
             loop {
                 if !stop.load(Ordering::SeqCst) {
-                    match WaitForSingleObject(*event, 100) {
+                    match WaitForSingleObject(*endpoint.event, 100) {
                         WAIT_OBJECT_0 | WAIT_TIMEOUT => (),
                         _ => return Err(windows::core::Error::from_thread().into()),
                     }
                 }
-                while cap.GetNextPacketSize()? > 0 {
-                    let (mut data, mut n, mut flags, mut pos, mut qpc_stamp) =
-                        (std::ptr::null_mut(), 0, 0, 0u64, 0u64);
-                    cap.GetBuffer(
-                        &mut data,
-                        &mut n,
-                        &mut flags,
-                        Some(&mut pos),
-                        Some(&mut qpc_stamp),
-                    )?;
-                    if n == 0 {
-                        break;
-                    }
-                    let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                    let samples = if silent {
-                        vec![0.0; n as usize * CHANNELS]
-                    } else {
-                        let bytes =
-                            std::slice::from_raw_parts(data, n as usize * fmt.frame_bytes());
-                        to_stereo_f32(bytes, &fmt)
-                    };
-                    let release = cap.ReleaseBuffer(n);
-                    level.feed(&samples);
-                    let now = Instant::now();
-                    let late = now.duration_since(last_delivery) > 2 * period;
-                    last_delivery = now;
-                    let mut packet = Packet {
-                        frames: n,
-                        device_frame: pos,
-                        // GetBuffer already converts the stamp to 100 ns units.
-                        qpc: (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
-                            .then_some(qpc_stamp),
-                        discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
-                        silent,
-                        samples,
-                    };
-                    if let Some(reason) = segmenter.classify(&mut packet, late) {
-                        ring.push(Entry::Break(reason));
-                    }
-                    ring.push(Entry::Packet(packet));
-                    release?;
-                }
+                endpoint.drain(level, ring)?;
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -378,9 +444,9 @@ fn capture(
     if let Err(error) = &run {
         *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
     }
-    let stopped = unsafe { client.Stop() }.map_err(Into::into);
+    let stopped = endpoint.stop().map_err(Into::into);
     run.and(stopped)?;
-    let mut counters = segmenter.counters.clone();
+    let mut counters = endpoint.segmenter.counters.clone();
     counters.dropped_frames = ring.dropped_frames();
     Ok(counters)
 }

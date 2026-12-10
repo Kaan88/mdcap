@@ -1248,6 +1248,7 @@ name = "mdcap-audio"
 version = "0.0.0"
 dependencies = [
  "windows",
+ "windows-core",
 ]
 
 [[package]]

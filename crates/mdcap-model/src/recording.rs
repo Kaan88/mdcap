@@ -65,6 +65,9 @@ pub enum Sound {
     Application(ProcessIdentity),
 }
 
+/// Shared by recorder and tray so a recoverable device warning keeps its meaning on the wire.
+pub const DEVICE_SOUND_WARNING: &str = "The system sound device changed. Some audio may be missing.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub codec: Codec,
@@ -388,7 +391,7 @@ pub enum WorkerEvent {
     ControlsUnavailableStop,
     /// Recent sound level in percent. Values above 100 are clamped. The worker rate-limits to a
     /// few updates per second and the owner coalesces pushes to clients.
-    SoundLevel(u8),
+    SoundLevel(Option<u8>),
     /// System sound is unavailable or incomplete. Video can still be kept.
     SoundWarning(String),
 }
@@ -950,12 +953,11 @@ impl Recorder {
             }
             SoundLevel(level)
                 if matches!(phase, Phase::Starting | Phase::Running | Phase::Paused)
-                    && self.status.sound_warning.is_none()
                     && self
                         .options
                         .is_some_and(|options| options.sound != Sound::Off) =>
             {
-                self.status.sound_level = Some(level.min(100));
+                self.status.sound_level = level.map(|level| level.min(100));
                 Ok(None)
             }
             DiskLow { .. } | TargetClosed | TargetMinimized | ControlsUnavailableStop | SoundLevel(_)
