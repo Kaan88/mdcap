@@ -1,4 +1,6 @@
-//! Recording window shell. Indexing happens off the window thread; no media is decoded here.
+//! The recording editor. Indexing and preview decoding run off the window thread.
+mod playback;
+
 use mdcap_model::{ids::CaptureId, journal::CaptureKind};
 use mdcap_mux::movie::Movie;
 use mdshared_app::backdrop::Backdrop;
@@ -7,10 +9,11 @@ use mdshared_ui::{
     gfx::{Face, Painter, Rect},
     host::{self, App, Button, Config, Cx, Event},
     keys::KeyName,
-    platform,
+    platform, slider,
     theme::{DARK, LIGHT, Palette},
     window,
 };
+use playback::{Action, Failure, Frame, Reply, Worker};
 use std::{
     ffi::OsString,
     fs::File,
@@ -21,13 +24,14 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
-// Retained for R22/R25, which borrow the index and read samples from this path.
-#[allow(dead_code)]
 struct Clip {
     path: PathBuf,
-    movie: Movie,
+    movie: Arc<Movie>,
+    duration: i64,
+    #[allow(dead_code)] // Retained with the index for recovered clips.
     fragmented: Option<FragmentInfo>,
     title: String,
 }
@@ -36,17 +40,18 @@ struct FragmentInfo {
     problem: Option<&'static str>,
     lost_bytes: u64,
 }
-#[allow(dead_code)] // R22 supplies the decoder failure after attempting playback.
 enum State {
     Loading,
     Ready(Clip),
     Unfinished,
     Screenshot,
     Error(String),
-    DecoderMissing(String),
+    DecoderMissing(Clip, String),
+    PlaybackError(Clip, String),
 }
 enum Msg {
     Loaded(State),
+    Preview(Reply),
 }
 struct Shell {
     id: CaptureId,
@@ -57,6 +62,7 @@ struct Shell {
     pressed: Option<WinButton>,
     cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    transport: Transport,
 }
 
 /// Checks cancellation before every bounded read and seek. An in-flight OS call cannot
@@ -164,14 +170,205 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
         } else {
             format!("{name} - {date}")
         };
+        let duration = movie
+            .video()
+            .expect("validated video")
+            .presentation_end_100ns();
         Ok(State::Ready(Clip {
             path,
-            movie,
+            movie: Arc::new(movie),
+            duration,
             fragmented,
             title,
         }))
     })();
     result.unwrap_or_else(|e| State::Error(format!("Cannot read this recording: {e}")))
+}
+
+const TICKS_PER_SECOND: f64 = 10_000_000.;
+const PRESENT: &str = "present video";
+
+/// A monotonic clock anchored to the picture timeline. R24 can use the same anchor
+/// for audio; seeking and pausing discard it and resuming establishes a new one.
+struct PreviewClock {
+    started: Instant,
+    pts: i64,
+}
+
+impl PreviewClock {
+    fn deadline(&self, pts: i64) -> Instant {
+        self.started
+            + Duration::from_nanos((pts.saturating_sub(self.pts).max(0) as u64).saturating_mul(100))
+    }
+}
+
+struct Transport {
+    worker: Option<Worker>,
+    displayed: Option<Frame>,
+    next: Option<Frame>,
+    play: bool,
+    seeking: bool,
+    requested: bool,
+    ended: bool,
+    duration: i64,
+    clock: Option<PreviewClock>,
+    slider: slider::Slider,
+    play_pressed: bool,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            displayed: None,
+            next: None,
+            play: false,
+            seeking: false,
+            requested: false,
+            ended: false,
+            duration: 0,
+            clock: None,
+            slider: slider::Slider::new(0., 1., 0.),
+            play_pressed: false,
+        }
+    }
+}
+
+impl Transport {
+    fn seek(&mut self, cx: &mut Cx<'_, Msg>, target: i64) {
+        if let Some(worker) = &self.worker {
+            worker.request(Action::Seek(target.clamp(0, self.duration)));
+            self.next = None;
+            self.clock = None;
+            self.ended = false;
+            self.seeking = true;
+            self.requested = false;
+            cx.cancel_timer(PRESENT);
+            cx.request_redraw_all();
+        }
+    }
+
+    fn seek_thumb(&mut self, cx: &mut Cx<'_, Msg>) {
+        let target = (f64::from(self.slider.fraction()) * self.duration as f64).round() as i64;
+        self.seek(cx, target);
+    }
+
+    fn show(&mut self, frame: Frame) {
+        if !self.slider.dragging() && self.duration > 0 {
+            self.slider
+                .set((frame.pts as f64 / self.duration as f64) as f32);
+        }
+        self.displayed = Some(frame);
+    }
+
+    fn toggle(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.play = !self.play;
+        if !self.play {
+            self.clock = None;
+            cx.cancel_timer(PRESENT);
+        } else if self.ended && self.next.is_none() {
+            self.seek(cx, 0);
+        } else {
+            self.advance(cx);
+        }
+        cx.request_redraw_all();
+    }
+
+    fn advance(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.play || self.seeking || self.slider.dragging() {
+            return;
+        }
+        let Some(frame) = &self.displayed else { return };
+        let now = cx.now();
+        let clock = self.clock.get_or_insert(PreviewClock {
+            started: now,
+            pts: frame.pts,
+        });
+        if let Some(next) = &self.next {
+            let at = clock.deadline(next.pts);
+            if at > now {
+                cx.timer_at(PRESENT, at);
+                return;
+            }
+            let next = self.next.take().expect("pending picture");
+            self.show(next);
+            cx.request_redraw_all();
+        }
+        if self.ended {
+            let at = self
+                .clock
+                .as_ref()
+                .expect("running clock")
+                .deadline(self.duration);
+            if at > now {
+                cx.timer_at(PRESENT, at);
+            } else {
+                self.play = false;
+                self.clock = None;
+                cx.request_redraw_all();
+            }
+        } else if !self.requested
+            && let Some(worker) = &self.worker
+        {
+            self.requested = true;
+            worker.request(Action::Next);
+        }
+    }
+}
+
+impl State {
+    fn clip(&self) -> Option<&Clip> {
+        match self {
+            Self::Ready(clip) | Self::DecoderMissing(clip, _) | Self::PlaybackError(clip, _) => {
+                Some(clip)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Shell {
+    fn playback_failed(&mut self, cx: &mut Cx<'_, Msg>, failure: Failure) {
+        let State::Ready(clip) = std::mem::replace(&mut self.state, State::Loading) else {
+            unreachable!("preview belongs to an open clip");
+        };
+        self.state = match failure {
+            Failure::DecoderMissing(error) => State::DecoderMissing(clip, error),
+            Failure::Playback(error) => State::PlaybackError(clip, error),
+        };
+        self.transport.play = false;
+        self.transport.clock = None;
+        self.transport.displayed = None;
+        self.transport.next = None;
+        cx.cancel_timer(PRESENT);
+    }
+
+    fn receive_preview(&mut self, cx: &mut Cx<'_, Msg>, reply: Reply) {
+        let transport = &mut self.transport;
+        if !transport
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_current(&reply))
+        {
+            return;
+        }
+        match (reply.action, reply.result) {
+            (_, Err(error)) => self.playback_failed(cx, error),
+            (Action::Seek(_), Ok(frame)) => {
+                transport.seeking = false;
+                if let Some(frame) = frame {
+                    transport.show(frame);
+                }
+            }
+            (Action::Next, Ok(frame)) => {
+                transport.requested = false;
+                transport.ended = frame.is_none();
+                transport.next = frame;
+            }
+        }
+        self.transport.advance(cx);
+        cx.request_redraw_all();
+    }
 }
 fn guarded_load(f: impl FnOnce() -> State) -> State {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
@@ -213,20 +410,41 @@ impl App for Shell {
         }));
     }
     fn message(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
-        let Msg::Loaded(state) = msg;
+        let state = match msg {
+            Msg::Loaded(state) => state,
+            Msg::Preview(reply) => return self.receive_preview(cx, reply),
+        };
         if matches!(state, State::Screenshot) {
             eprintln!("screenshot editor not built yet");
             close(cx);
             return;
         }
-        if let State::Ready(clip) = &state {
-            cx.set_title(&format!("{} - mdcap", clip.title));
-        }
         self.state = state;
+        if let State::Ready(clip) = &self.state {
+            cx.set_title(&format!("{} - mdcap", clip.title));
+            self.transport.duration = clip.duration;
+            let proxy = cx.proxy();
+            match Worker::start(clip.path.clone(), Arc::clone(&clip.movie), move |reply| {
+                proxy.send(Msg::Preview(reply));
+            }) {
+                Ok(worker) => {
+                    self.transport.worker = Some(worker);
+                    self.transport.seek(cx, 0);
+                }
+                Err(error) => self.playback_failed(cx, Failure::Playback(error.to_string())),
+            }
+        }
         cx.request_redraw_all();
     }
+    fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == PRESENT {
+            self.transport.advance(cx);
+        }
+    }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        let w = cx.size().0;
+        let (w, h) = cx.size();
+        let (play, timeline, _) = transport_rects(w, h);
+        let ready = matches!(self.state, State::Ready(_));
         match event {
             Event::Theme { dark } => {
                 self.pal = if dark { DARK } else { LIGHT };
@@ -235,6 +453,9 @@ impl App for Shell {
                 cx.request_redraw_all();
             }
             Event::PointerMove { x, y } => {
+                if ready && self.transport.slider.drag(timeline, x, y) {
+                    self.transport.seek_thumb(cx);
+                }
                 let next = [WinButton::Min, WinButton::Max, WinButton::Close]
                     .into_iter()
                     .find(|b| caption(w, *b).contains(x, y));
@@ -265,6 +486,12 @@ impl App for Shell {
                     } else {
                         cx.drag_window();
                     }
+                } else if ready && play.contains(x, y) {
+                    self.transport.play_pressed = true;
+                    cx.request_redraw_all();
+                } else if ready && self.transport.duration > 0 && timeline.contains(x, y) {
+                    self.transport.slider.press(timeline, x, y);
+                    self.transport.seek_thumb(cx);
                 }
             }
             Event::Release {
@@ -282,6 +509,14 @@ impl App for Shell {
                         }
                     }
                     cx.request_redraw_all();
+                } else if std::mem::take(&mut self.transport.play_pressed) && ready {
+                    if play.contains(x, y) {
+                        self.transport.toggle(cx);
+                    }
+                    cx.request_redraw_all();
+                } else if self.transport.slider.release() {
+                    self.transport.advance(cx);
+                    cx.request_redraw_all();
                 }
             }
             Event::CloseRequested => close(cx),
@@ -294,10 +529,23 @@ impl App for Shell {
             {
                 close(cx)
             }
+            Event::Key(k)
+                if ready
+                    && !k.repeat
+                    && k.name == Some(KeyName::Space)
+                    && !k.mods.ctrl
+                    && !k.mods.alt =>
+            {
+                self.transport.toggle(cx)
+            }
             Event::PressLost {
                 button: Button::Left,
             } => {
                 self.pressed = None;
+                self.transport.play_pressed = false;
+                if self.transport.slider.release() {
+                    self.transport.advance(cx);
+                }
                 cx.request_redraw_all();
             }
             _ => {}
@@ -352,10 +600,9 @@ impl App for Shell {
             12.,
             125.,
             row.cy(),
-            match &self.state {
-                State::Ready(clip) => &clip.title,
-                _ => "Recording",
-            },
+            self.state
+                .clip()
+                .map_or("Recording", |clip| clip.title.as_str()),
             pal.muted,
             w - 140.,
         );
@@ -365,20 +612,92 @@ impl App for Shell {
             (w - 48.).max(0.),
             (h - row.bottom() - 110.).max(0.),
         );
-        draw_preview(p, &pal, preview, &self.state);
-        p.text(
-            Face::Ui,
-            12.,
-            24.,
-            h - 30.,
-            "The original recording is kept in the library",
-            pal.muted,
-            (w - 48.).max(0.),
+        draw_preview(
+            p,
+            &pal,
+            preview,
+            &self.state,
+            self.transport.displayed.as_ref(),
         );
+        if matches!(self.state, State::Ready(_)) {
+            let (play, timeline, time) = transport_rects(w, h);
+            p.frame(
+                play,
+                6.,
+                if self.transport.play_pressed {
+                    pal.page
+                } else {
+                    pal.bar
+                },
+                pal.line,
+            );
+            p.text_center(
+                Face::Semibold,
+                12.,
+                play,
+                if self.transport.play { "Pause" } else { "Play" },
+                pal.text,
+            );
+            slider::draw(
+                p,
+                &pal,
+                timeline,
+                &self.transport.slider,
+                slider::Look {
+                    pressed: self.transport.slider.dragging(),
+                    disabled: self.transport.duration == 0,
+                    ..Default::default()
+                },
+            );
+            let position = self
+                .transport
+                .displayed
+                .as_ref()
+                .map_or(0, |frame| frame.pts);
+            let timecode = format!(
+                "{:.3} / {:.3} s",
+                position as f64 / TICKS_PER_SECOND,
+                self.transport.duration as f64 / TICKS_PER_SECOND
+            );
+            p.text(
+                Face::Ui,
+                12.,
+                time.x,
+                time.cy(),
+                &timecode,
+                pal.muted,
+                time.w,
+            );
+        }
     }
 }
-fn draw_preview(p: &mut Painter, pal: &Palette, preview: Rect, state: &State) {
+
+fn transport_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
+    let y = h - 63.;
+    (
+        Rect::new(24., y, 66., 34.),
+        Rect::new(105., y, (w - 286.).max(0.), 34.),
+        Rect::new(w - 168., y, 144., 34.),
+    )
+}
+
+fn draw_preview(
+    p: &mut Painter,
+    pal: &Palette,
+    preview: Rect,
+    state: &State,
+    frame: Option<&Frame>,
+) {
     p.fill(preview, pal.page);
+    if let Some(frame) = frame {
+        let picture = &frame.picture;
+        let (width, height) = (picture.width as f32, picture.height as f32);
+        let scale = (preview.w / width).min(preview.h / height);
+        let (w, h) = (width * scale, height * scale);
+        let target = Rect::new(preview.cx() - w / 2., preview.cy() - h / 2., w, h);
+        p.image(&picture.rgba, picture.width, picture.height, target, 0., 1.);
+        return;
+    }
     let (message, detail) = match state {
         State::Loading => ("Opening recording".to_string(), String::new()),
         State::Unfinished => (
@@ -387,19 +706,10 @@ fn draw_preview(p: &mut Painter, pal: &Palette, preview: Rect, state: &State) {
         ),
         State::Screenshot => ("Screenshot editor not built yet".to_string(), String::new()),
         State::Error(e) => ("Recording unavailable".to_string(), e.clone()),
-        State::DecoderMissing(e) => ("Playback unavailable".to_string(), e.clone()),
-        State::Ready(clip) => {
-            let v = clip.movie.video().expect("validated video");
-            (
-                "Preview is not available yet".to_string(),
-                format!(
-                    "{} × {}  ·  {:.2} s",
-                    v.width,
-                    v.height,
-                    v.presentation_end_100ns() as f64 / 10_000_000.
-                ),
-            )
+        State::DecoderMissing(_, e) | State::PlaybackError(_, e) => {
+            ("Playback unavailable".to_string(), e.clone())
         }
+        State::Ready(_) => ("Loading preview".to_string(), String::new()),
     };
     p.text_center(
         Face::Semibold,
@@ -457,6 +767,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         hover: None,
         pressed: None,
         worker: None,
+        transport: Transport::default(),
     };
     match host::run(
         Config::new("mdcap")
@@ -522,6 +833,204 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+
+    fn media_tool(name: &str) -> std::process::Command {
+        use std::os::windows::process::CommandExt;
+        let on_path = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|dir| dir.join(name))
+            .find(|exe| exe.is_file());
+        let bundled = Path::new("C:/Program Files/Shutter Encoder/app/Library").join(name);
+        let mut command = std::process::Command::new(on_path.unwrap_or(bundled));
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    }
+
+    fn media_output(command: &mut std::process::Command) -> String {
+        let out = command
+            .output()
+            .unwrap_or_else(|e| panic!("{command:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires Windows Media Foundation and ffmpeg/ffprobe"]
+    fn preview_pts_match_ffprobe_for_ordinary_and_fragmented_clips() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("vfr-h264.mp4");
+        media_output(
+            media_tool("ffmpeg.exe")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=162x90:rate=12:duration=3",
+                    "-vf",
+                    r"select=not(eq(mod(n\,5)\,1))",
+                    "-fps_mode",
+                    "vfr",
+                    "-c:v",
+                    "libx264",
+                    "-g",
+                    "8",
+                    "-sc_threshold",
+                    "0",
+                    "-bf",
+                    "2",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                    "-chroma_sample_location",
+                    "left",
+                    "-use_editlist",
+                    "0",
+                    "-movflags",
+                    "+faststart+negative_cts_offsets",
+                ])
+                .arg(&source),
+        );
+
+        let bytes = fs::read(source).unwrap();
+        let mut movie = mdcap_mux::reader::read_index(&mut io::Cursor::new(&bytes)).unwrap();
+        let video = movie.tracks.first_mut().unwrap();
+        assert!(video.samples.iter().any(|s| !s.key));
+        assert!(video.samples.iter().any(|s| s.cto != 0));
+        // Use the recorder's top-left aperture on a real, inter-frame coded video.
+        let entry = &mut video.entry;
+        entry.extend_from_slice(&40u32.to_be_bytes());
+        entry.extend_from_slice(b"clap");
+        for field in [161u32, 1, 89, 1, u32::MAX, 2, u32::MAX, 2] {
+            entry.extend_from_slice(&field.to_be_bytes());
+        }
+        let size = entry.len() as u32;
+        entry[..4].copy_from_slice(&size.to_be_bytes());
+        let ordinary = mdcap_mux::movie::progressive(&movie)
+            .unwrap()
+            .assemble(&bytes)
+            .unwrap();
+        for (id, bytes, size, fragmented) in [
+            (CaptureId::new(50, 0), ordinary.as_slice(), (161, 89), false),
+            (
+                CaptureId::new(51, 0),
+                include_bytes!(
+                    "../../mdcap-mux/tests/fixtures/no-pause-phase-521-56930bc.fragmented.mp4"
+                )
+                .as_slice(),
+                (1280, 720),
+                true,
+            ),
+        ] {
+            fixture.add(id, bytes);
+            let State::Ready(clip) = load(&fixture.0, id, Arc::new(AtomicBool::new(false))) else {
+                panic!("fixture did not open");
+            };
+            assert_eq!(clip.fragmented.is_some(), fragmented);
+            let reference: Vec<_> = media_output(
+                media_tool("ffprobe.exe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "frame=best_effort_timestamp_time",
+                        "-of",
+                        "csv=p=0",
+                    ])
+                    .arg(&clip.path),
+            )
+            .lines()
+            .filter_map(|line| {
+                line.split(',')
+                    .next()?
+                    .parse::<f64>()
+                    .ok()
+                    .map(|s| (s * TICKS_PER_SECOND).round() as i64)
+            })
+            .collect();
+            assert!(reference.len() >= 4);
+            let (send, recv) = std::sync::mpsc::channel();
+            let worker = Worker::start(clip.path.clone(), Arc::clone(&clip.movie), move |reply| {
+                send.send(reply).unwrap()
+            })
+            .unwrap();
+            let request = |action| {
+                worker.request(action);
+                let reply = recv.recv_timeout(Duration::from_secs(15)).unwrap();
+                assert!(worker.is_current(&reply));
+                reply.result.unwrap()
+            };
+            let check = |frame: Frame, expected: i64| {
+                assert!(
+                    (frame.pts - expected).abs() <= 5,
+                    "actual {}, expected {expected}",
+                    frame.pts
+                );
+                assert_eq!((frame.picture.width, frame.picture.height), size);
+                assert!(
+                    frame
+                        .picture
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|px| px[0] > 32)
+                );
+            };
+            let first = request(Action::Seek(0)).unwrap();
+            eprintln!("Media Foundation {:?} for {size:?}", first.backend);
+            let (w, h) = size;
+            let mut bitmap = mdshared_text::bitmap::Bitmap::new(w + 4, h + 4);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            draw_preview(
+                &mut painter,
+                &DARK,
+                Rect::new(0., 0., (w + 4) as f32, h as f32),
+                &State::Ready(clip),
+                Some(&first),
+            );
+            let offset = (h / 2 * w + w / 2) as usize;
+            let [r, g, b, _] = first.picture.rgba.as_chunks::<4>().0[offset];
+            let offset = (h / 2 * (w + 4) + w / 2 + 2) as usize;
+            assert_eq!(bitmap.pixels.as_chunks::<4>().0[offset], [b, g, r, 255]);
+            check(first, reference[0]);
+            for &expected in &reference[1..] {
+                check(request(Action::Next).unwrap(), expected);
+            }
+            assert!(request(Action::Next).is_none());
+            for i in [reference.len() - 2, 1, reference.len() / 2, 0] {
+                let mid = (reference[i] + reference[i + 1]) / 2;
+                check(request(Action::Seek(mid)).unwrap(), reference[i]);
+                check(request(Action::Next).unwrap(), reference[i + 1]);
+            }
+            eprintln!(
+                "{} frames matched ffprobe for {size:?}, fragmented={fragmented}",
+                reference.len()
+            );
+        }
+    }
     #[test]
     fn opens_two_ids_and_fragmented_clip() {
         let f = Fixture::new();
@@ -577,6 +1086,7 @@ mod tests {
             hover: None,
             pressed: None,
             worker: Some(worker),
+            transport: Transport::default(),
         };
         drop(shell);
         assert!(finished.load(Ordering::SeqCst));
@@ -585,16 +1095,31 @@ mod tests {
     fn errors_render_in_both_palettes() {
         use mdshared_text::bitmap::Bitmap;
         use mdshared_ui::gfx::Gfx;
+        let fixture = Fixture::new();
+        let id = CaptureId::new(42, 0);
+        fixture.add(
+            id,
+            include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"),
+        );
         for pal in [LIGHT, DARK] {
+            let State::Ready(clip) = load(&fixture.0, id, Arc::new(AtomicBool::new(false))) else {
+                panic!("fixture did not open");
+            };
             for state in [
                 State::Error("Recording not found".into()),
                 State::Error("Unreadable clip".into()),
-                State::DecoderMissing("Decoder unavailable".into()),
+                State::DecoderMissing(clip, "Decoder unavailable".into()),
             ] {
                 let mut bitmap = Bitmap::new(640, 400);
                 let mut gfx = Gfx::new();
                 let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
-                draw_preview(&mut painter, &pal, Rect::new(0., 0., 640., 400.), &state);
+                draw_preview(
+                    &mut painter,
+                    &pal,
+                    Rect::new(0., 0., 640., 400.),
+                    &state,
+                    None,
+                );
                 let bgra = [pal.page[2], pal.page[1], pal.page[0], 255];
                 assert!(
                     bitmap
@@ -738,6 +1263,7 @@ mod tests {
             pressed: None,
             cancel: cancel.clone(),
             worker: Some(worker),
+            transport: Transport::default(),
         };
         drop(shell);
         assert!(cancel.load(Ordering::Relaxed));
