@@ -292,6 +292,8 @@ struct App {
     balloons: Balloons,
     /// Whether the restart notice for a role of another build was already shown.
     version_noticed: bool,
+    /// Whether the user was told that an editor waits on a recorder that does not answer.
+    editor_block_noticed: bool,
 }
 
 /// The resident.
@@ -389,6 +391,7 @@ impl Resident {
             pending_editor: None,
             balloons: Balloons::default(),
             version_noticed: false,
+            editor_block_noticed: false,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         with_app(|a| {
@@ -789,7 +792,7 @@ impl App {
         if self.pending_editor.is_none() || QUITTING.get() {
             return;
         }
-        if self.editor_free()
+        if self.editor_question()
             && let Some(role) = self.pending_editor.take()
         {
             self.launch_role(role);
@@ -1154,22 +1157,35 @@ impl App {
             && self.recording.action(self.record_edge()) == RecordAction::Start
     }
 
+    /// An editor asks whether it may open. The answer is [`App::editor_free`]; a refusal
+    /// caused by a recorder the resident has no snapshot of also asks the watcher to find
+    /// that recorder (at most every few seconds), so the editor waits for an answer and not
+    /// for the recorder to exit. If the recorder stays silent the user is told once.
+    fn editor_question(&mut self) -> bool {
+        if self.editor_free() {
+            self.editor_block_noticed = false;
+            return true;
+        }
+        if self.recording.action(self.record_edge()) == RecordAction::Probe {
+            let now = now_ms();
+            let asked_before = self.recontact_at != 0 && now >= self.recontact_at;
+            if asked_before && !std::mem::replace(&mut self.editor_block_noticed, true) {
+                self.log
+                    .line("editor: waiting for a recorder that does not answer");
+                self.recording_notice(crate::take::UNREACHABLE);
+            }
+            self.recontact(now);
+        }
+        false
+    }
+
     /// Look at the waiting editors again. Called on every service step, so no event has to
     /// remember them.
     fn wake_ready_editors(&mut self) {
         let waiting = EDITOR_WAITERS.with_borrow(|waiters| !waiters.is_empty())
             || self.pending_editor.is_some();
-        if !waiting {
-            return;
-        }
-        if self.editor_free() {
+        if waiting && self.editor_question() {
             wake_editor_waiters();
-            return;
-        }
-        // An editor waits on a recorder the resident has no snapshot of: ask it, at most
-        // every few seconds, instead of waiting for it to exit.
-        if self.recording.action(self.record_edge()) == RecordAction::Probe {
-            self.recontact(now_ms());
         }
     }
 
@@ -2065,7 +2081,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // was sent, not posted, into one of its system calls). That is never
                     // permission: the waiter is registered and looked at again once the
                     // handler has returned.
-                    let ready = with_app(|a| a.editor_free());
+                    let ready = with_app(|a| a.editor_question());
                     if ready.is_none() {
                         // SAFETY: posts to our own window.
                         unsafe {
@@ -2233,6 +2249,7 @@ mod tests {
             pending_editor: None,
             balloons: Balloons::default(),
             version_noticed: false,
+            editor_block_noticed: false,
         }
     }
 
@@ -2366,6 +2383,28 @@ mod tests {
             2,
         );
         assert!(!app.editor_free());
+    }
+
+    #[test]
+    fn an_editor_blocked_by_a_silent_recorder_asks_after_it_and_tells_the_user_once() {
+        let mut app = ready_standby();
+        app.instance = Some(format!("editor-silent-{}", std::process::id()));
+        let (name, _) = mdcap_recorder_ipc::recorder_names(app.instance.as_deref()).unwrap();
+        let recorder = mdcap_recorder_ipc::claim_recorder(&name).unwrap().unwrap();
+        // The first question starts the rediscovery clock; nothing is said yet.
+        assert!(!app.editor_question());
+        assert!(app.recontact_at > 0);
+        assert!(!app.editor_block_noticed);
+        // Still silent after a whole rediscovery interval: one notice, never repeated.
+        app.recontact_at = 1;
+        assert!(!app.editor_question());
+        assert!(app.editor_block_noticed);
+        app.recontact_at = 1;
+        assert!(!app.editor_question());
+        // The recorder goes away: the editor is free, and a later block may notify again.
+        drop(recorder);
+        assert!(app.editor_question());
+        assert!(!app.editor_block_noticed);
     }
 
     #[test]

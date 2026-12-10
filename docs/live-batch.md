@@ -133,6 +133,33 @@ library and Videos known folder. Keep test environment overrides cleared.
   paths are lost. Cover recorder-busy refusal, missing media support and
   start refusal on low space using controlled laptop setups. Use the
   existing named R26 disk cases for deterministic disk coverage.
+- [ ] Take ownership across a tray restart. Start a take, end the resident
+  process in Task Manager and start `mdcap.exe` again. Confirm the tray icon
+  turns red, the menu offers **Stop recording** and not **Record**, and the
+  Record key stops that take. Repeat, and after the restart suspend the
+  recorder process (Resource Monitor, Suspend) for more than ten seconds so
+  the tray gives up reconnecting: the tooltip reads "recording status
+  unknown", the tray still offers Stop, and a press produces either the
+  stop (after Resume) or the "Could not stop the recording" notice. It must
+  never open a second picker while the recorder process is alive.
+- [ ] Keep the tray menu open across deadlines. Press Record, press it
+  again at once (before the picker is armed) and open the tray menu and
+  leave it open. The pick must be cancelled, or the stop notice must appear
+  within about twelve seconds, while the menu is still open. With a take
+  running, leave the menu open, stop the take from the bar and confirm the
+  automatic editor opens without the menu being closed first.
+- [ ] End the picker (`mdcap-app shot`) in Task Manager before Arm, and
+  again right after pressing Enter. Record must be offered again at once in
+  the first case, and in the second either the take runs with Stop offered
+  or Record returns within a few seconds. End the recorder process during
+  a take: the tray icon returns to normal within about a second and Record
+  is offered again.
+- [ ] Mix two builds. Run a resident from one build with `--app` pointing
+  at an `mdcap-app.exe` whose `MDCAP_BUILD_ID` differs. The tray shows
+  "mdcap was updated; restart it" once, no capture is taken, Record and the
+  capture items stay enabled and work again after the matching executable
+  is restored. Open the main window from the mismatched app executable
+  while the resident runs: it appears with the notice in its title bar.
 - [ ] Exercise failed-stage cleanup in the disposable profile. At a case
   prompt, report `failed` while the take is still running. Stop it with
   the bar when cleanup identifies the recorder, then verify the batch
