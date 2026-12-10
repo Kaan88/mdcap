@@ -29,6 +29,54 @@ function Get-ProductRecorders([int]$SessionId, [string]$App, [string]$Library) {
     }
 }
 
+# The main window processes of this session, executable and library. A launch that reached an
+# open window has already exited, so a live `ui` process is a window's owner. Its command line
+# names only what it was first opened with.
+function Get-ProductMainWindows([int]$SessionId, [string]$App, [string]$Library) {
+    $root = [LiveBatchTree]::CanonicalDirectory($Library)
+    foreach ($process in Get-CimInstance Win32_Process -Filter "Name='mdcap-app.exe' AND SessionId=$SessionId" -ErrorAction Stop) {
+        if ($process.SessionId -ne $SessionId -or $process.ExecutablePath -ne $App -or !$process.CommandLine) { continue }
+        $words = [LiveBatchArguments]::Parse($process.CommandLine)
+        if ($words.Count -lt 2 -or $words[1] -cne 'ui') { continue }
+        $given = $null
+        for ($i = 2; $i + 1 -lt $words.Count; $i += 2) {
+            if ($words[$i] -ceq '--library') { $given = $words[$i + 1] }
+        }
+        if (!$given -or [LiveBatchTree]::CanonicalDirectory($given) -eq $root) { $process }
+    }
+}
+
+# The capture a main window says it shows: the `selected=` line of its per-PID status file.
+# Null while nothing is loaded (`selected=-`) or when the file is absent or being replaced.
+function Get-ProductMainWindowSelection([string]$Library, [int]$ProcessId) {
+    $path = Join-Path (Join-Path $Library 'log') "main-window-$ProcessId.txt"
+    try { $text = [IO.File]::ReadAllText($path) } catch { return $null }
+    $selected = [regex]::Match($text, '(?m)^selected=(\d{20}-[a-f0-9]{16})\r?$')
+    if ($selected.Success) { $selected.Groups[1].Value }
+}
+
+# Wait until exactly one live main window owns the library and its status file names the
+# expected capture. Returns that window's process. Status files of processes that are not
+# live main windows are ignored.
+function Wait-ProductMainWindowSelection([int]$SessionId, [string]$App, [string]$Library, [string]$Expected, [int]$TimeoutMs = 15000) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $windows = @(Get-ProductMainWindows $SessionId $App $Library)
+        $seen = @($windows | ForEach-Object {
+            $selection = Get-ProductMainWindowSelection $Library $_.ProcessId
+            "PID $($_.ProcessId) selected=$(if ($selection) { $selection } else { '-' })"
+        })
+        if ($windows.Count -eq 1 -and (Get-ProductMainWindowSelection $Library $windows[0].ProcessId) -ceq $Expected) {
+            return $windows[0]
+        }
+        if ($deadline.ElapsedMilliseconds -ge $TimeoutMs) {
+            $found = if ($seen.Count) { $seen -join '; ' } else { 'no main window' }
+            throw "Expected one main window showing $Expected. Found $found."
+        }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
 function Stop-ProductRecordResident($Process, [int]$SessionId, [string]$Resident, [string]$App, [string]$Library, [string]$ResidentLog) {
     while ($true) {
         if (!$Process.HasExited) {
@@ -190,17 +238,16 @@ function Invoke-ProductRecordRoute {
                 "$name $id $clip -> $copy" | Add-Content -LiteralPath (Join-Path $itemPath 'verified-clips.txt') -Encoding UTF8
             }
 
-            # A newer finished take can supersede the first editor in the back-to-back case.
+            # The window that already shows an earlier take is reused for a later one. Its
+            # command line still names the take it was opened with, so the selection is read
+            # from the status file the window publishes, not from its arguments.
             $latestId = $created[-1][1]
-            $editor = @(Get-CimInstance Win32_Process -Filter "Name='mdcap-app.exe'" | Where-Object {
-                $_.SessionId -eq $process.SessionId -and $_.ExecutablePath -eq $app -and
-                $_.CommandLine -match "\sui\s+--open\s+$latestId\s+--library\s"
-            })
-            if ($editor.Count -ne 1) { throw "Expected one automatic editor for $latestId." }
-            $editor.CommandLine | Set-Content -LiteralPath (Join-Path $itemPath "$name-editor.txt") -Encoding UTF8
+            $editor = Wait-ProductMainWindowSelection $sessionId $app $root $latestId
+            "pid=$($editor.ProcessId) selected=$latestId opened-with=$($editor.CommandLine)" |
+                Set-Content -LiteralPath (Join-Path $itemPath "$name-editor.txt") -Encoding UTF8
         }
         [void](Read-Host 'Take the post-recording screenshot, complete the remaining hand checks and close the editors')
-        Set-StageOutcome REVIEW 'Verified start logs, standby rearm, recording IDs, MP4 decode, Videos copies and editor command lines. Stop effectiveness by source is an operator observation. Record focus, controls, playback and lifecycle hand checks.'
+        Set-StageOutcome REVIEW 'Verified start logs, standby rearm, recording IDs, MP4 decode, Videos copies and the selection published by the main window. Stop effectiveness by source is an operator observation. Record focus, controls, playback and lifecycle hand checks.'
     } {
         try {
             Stop-ProductRecordResident $process $sessionId $resident $app $root $residentLog
