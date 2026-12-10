@@ -314,6 +314,11 @@ impl Standby {
         self.current().is_some()
     }
 
+    /// Whether a capture is active or waiting for a helper.
+    pub fn capture_pending(&self) -> bool {
+        matches!(self.phase, Phase::Busy { .. } | Phase::Starting { pending: Some(_), .. } | Phase::Waiting { pending: Some(_), .. })
+    }
+
     /// The phase in one word, for the status file and the tray menu: `idle`, `starting`, `ready`,
     /// `busy`, `waiting`, `stopped` or `quitting`.
     pub fn word(&self) -> &'static str {

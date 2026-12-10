@@ -406,6 +406,21 @@ impl Signal {
         // SAFETY: zero-time wait on an open auto-reset event.
         unsafe { WaitForSingleObject(self.0.0, 0) == WAIT_OBJECT_0 }
     }
+    /// Wait once for this event, with a bounded deadline.
+    pub fn wait_timeout(&self, ms: u32) -> io::Result<bool> {
+        let result = unsafe { WaitForSingleObject(self.0.0, ms) };
+        if result == WAIT_OBJECT_0 { Ok(true) } else if result == WAIT_TIMEOUT { Ok(false) } else { Err(io::Error::last_os_error()) }
+    }
+    /// Wait for this signal or for the indicated process to exit.
+    pub fn wait_timeout_or_process_exit(&self, pid: u32, ms: u32) -> io::Result<Option<bool>> {
+        let process = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            Ok(handle) => Handle(handle),
+            Err(_) => return Ok(None),
+        };
+        let handles = [self.0.0, process.0];
+        let result = unsafe { WaitForMultipleObjects(&handles, false, ms) };
+        if result == WAIT_TIMEOUT { Ok(Some(false)) } else if result == WAIT_OBJECT_0 { Ok(Some(true)) } else if result.0 == WAIT_OBJECT_0.0 + 1 { Ok(None) } else { Err(io::Error::last_os_error()) }
+    }
 }
 
 /// Sleep until the first or second signal arrives; no polling or timeout.

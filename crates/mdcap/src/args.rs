@@ -73,6 +73,8 @@ pub enum Request {
     /// Let this process (a just-started editor) come to the front. The resident holds that
     /// right after the stop hotkey; the completion process that starts the editor does not.
     Foreground(u32),
+    /// Ask whether an automatic editor may open without interrupting capture.
+    EditorReady(u32),
 }
 
 impl Request {
@@ -87,6 +89,7 @@ impl Request {
             Request::CompletionLowSpace => String::from("completion-low-space"),
             Request::CompletionFailed => String::from("completion-failed"),
             Request::Foreground(pid) => format!("foreground\t{pid}"),
+            Request::EditorReady(pid) => format!("editor-ready\t{pid}"),
         }
     }
 
@@ -103,6 +106,7 @@ impl Request {
             ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
             ("completion-low-space", None) => Some(Request::CompletionLowSpace),
             ("completion-failed", None) => Some(Request::CompletionFailed),
+            ("editor-ready", Some(pid)) => pid.parse().ok().filter(|&pid| pid != 0).map(Request::EditorReady),
             ("foreground", Some(pid)) => pid
                 .parse()
                 .ok()
@@ -111,6 +115,11 @@ impl Request {
             _ => None,
         }
     }
+}
+
+/// A test instance name accepted by the resident, recorder and completion helper.
+pub fn valid_instance(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// Read the arguments after the program's name.
@@ -151,10 +160,7 @@ where
             "--library" => options.library = Some(value("--library")?),
             "--instance" => {
                 let name = value("--instance")?;
-                if !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
+                if !valid_instance(&name) {
                     return Err(String::from(
                         "--instance takes letters, digits, '-' and '_' only",
                     ));
@@ -288,6 +294,7 @@ mod tests {
             Request::CompletionLowSpace,
             Request::CompletionFailed,
             Request::Foreground(4242),
+            Request::EditorReady(4242),
         ] {
             assert_eq!(Request::decode(&r.encode()), Some(r));
         }

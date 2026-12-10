@@ -468,7 +468,15 @@ keeping a reference in view.
 
 4. `Win+Shift+R` again, or **Stop**: the file is closed and the trim window opens (a setting can
    make stopping silent: saved, path copied, a notice shown). **Pause** stops frames and sound;
-   the file has no gap. The pause point follows the muxer's pause contract in
+   the file has no gap. The elapsed time stops at the completed pause checkpoint.
+   R20 completion defers automatic editor opening while another capture is active; a newer
+   completed take supersedes an older deferred editor, and the folder copy proceeds independently.
+   The deferred editor is skipped after 30 minutes; its clip remains in the library.
+   The recording bar and display pill label the control Pause or Resume according to the
+   presented recording state. During discard confirmation or transitions it is unavailable.
+   A resume requests Running even after an automatic pause; the recorder decides whether the
+   target is available. A double-click cannot immediately reverse the request.
+   The pause point follows the muxer's pause contract in
    `crates\mdcap-mux\NOTES.md`: sound stops at the end of a whole 1,024-sample block, which is
    also the video checkpoint and the resume time; the AAC encoder is not drained at a pause (it
    keeps running across it), only at stop, including stop while paused. The Paused reply accepts

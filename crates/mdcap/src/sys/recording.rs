@@ -28,6 +28,7 @@ pub enum Event {
     Disconnected,
     Error(String),
     StopFailed(String),
+    ToggleFailed(String),
     ContactLost,
 }
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +39,7 @@ pub struct Stop {
 
 pub struct Watcher {
     tx: Sender<Stop>,
+    toggle: Sender<(Stop, DesiredState)>,
     command: Signal,
     alive: Arc<AtomicBool>,
     connecting: Arc<AtomicBool>,
@@ -62,6 +64,7 @@ impl Watcher {
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let (tx, commands) = mpsc::channel();
+        let (toggle, toggles) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let command = Signal::new()?;
         let worker_command = command.clone();
@@ -79,7 +82,7 @@ impl Watcher {
                     &name,
                     up,
                     worker_command,
-                    commands,
+                    (commands, toggles),
                     events,
                     WorkerState {
                         alive: worker_alive,
@@ -95,6 +98,7 @@ impl Watcher {
             })?;
         Ok(Self {
             tx,
+            toggle,
             command,
             alive,
             connecting,
@@ -105,6 +109,10 @@ impl Watcher {
     }
     pub fn stop(&self, stop: Stop) {
         let _ = self.tx.send(stop);
+        let _ = self.command.set();
+    }
+    pub fn set_running(&self, stop: Stop, desired: DesiredState) {
+        let _ = self.toggle.send((stop, desired));
         let _ = self.command.set();
     }
     pub fn connecting(&self) -> bool {
@@ -192,7 +200,7 @@ fn run(
     name: &str,
     up: Signal,
     command: Signal,
-    commands: Receiver<Stop>,
+    (commands, toggles): (Receiver<Stop>, Receiver<(Stop, DesiredState)>),
     events: Sender<Event>,
     state: WorkerState,
     wake: impl Fn(),
@@ -310,6 +318,7 @@ fn run(
         let mut retry_disconnect = true;
         let mut latest: Option<Status> = None;
         let mut in_flight: Option<(RequestId, Stop, bool)> = None;
+        let mut toggle_flight: Option<(RequestId, Stop, DesiredState, Instant)> = None;
         let mut bytes = Vec::new();
         let mut legacy = false;
         'connected: loop {
@@ -337,6 +346,22 @@ fn run(
                     }
                     Err(TryRecvError::Empty) => break,
                 }
+            }
+            while let Ok((take, desired)) = toggles.try_recv() {
+              if let Some(status) = &latest {
+                let allowed = matches!((status.phase, &desired),
+                    (Phase::Running, DesiredState::Paused) | (Phase::Paused, DesiredState::Running));
+                if stop_matches(status, take) && allowed && status.desired != Some(DesiredState::Stopped)
+                    && status.discard_confirmation.is_none() && pending.is_none() && in_flight.is_none() && toggle_flight.is_none() {
+                    id.sequence += 1;
+                    if send(&conn, Request { session: Some(take.session), id, command: Command::SetDesired { selection: take.selection, desired: desired.clone() } }).is_err() {
+                        let _ = events.send(Event::ToggleFailed("Recording pause/resume could not be delivered.".into()));
+                        wake();
+                        break 'connected;
+                    }
+                    toggle_flight = Some((id, take, desired, Instant::now() + REQUEST_TIMEOUT));
+                }
+              }
             }
             if in_flight.is_none()
                 && let (Some(stop), Some(status)) = (pending, &latest)
@@ -379,7 +404,7 @@ fn run(
                 }
             }
             let mut buf = [0u8; 2048];
-            let deadline = watch_deadline.into_iter().chain(stop_deadline).min();
+            let deadline = watch_deadline.into_iter().chain(stop_deadline).chain(toggle_flight.as_ref().map(|(_, _, _, deadline)| *deadline)).min();
             let result = if let Some(deadline) = deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -409,6 +434,13 @@ fn run(
                         let status = match FromRecorder::decode(line) {
                             Ok(FromRecorder::Status(status)) => Some(status),
                             Ok(FromRecorder::Reply(reply)) => {
+                                if toggle_flight.as_ref().is_some_and(|(request, _, _, _)| *request == reply.request) {
+                                    if let Err(error) = &reply.result {
+                                        let _ = events.send(Event::ToggleFailed(format!("Recording pause/resume failed: {error:?}")));
+                                        wake();
+                                    }
+                                    toggle_flight = None;
+                                }
                                 if reply.request == watch_id {
                                     watch_deadline = None;
                                     if reply.result.is_err() {
@@ -442,6 +474,9 @@ fn run(
                             Err(_) => None,
                         };
                         if let Some(status) = status {
+                            if toggle_flight.as_ref().is_some_and(|(_, take, desired, _)| stop_matches(&status, *take) && status.desired.as_ref() == Some(desired)) {
+                                toggle_flight = None;
+                            }
                             uncertain = false;
                             if let Some((_, stop, was_cancel)) = in_flight
                                 && !stop_still_needed(&status, stop)
@@ -488,6 +523,11 @@ fn run(
             }
         }
         conn.shutdown();
+        if toggle_flight.is_some() {
+            let _ = events.send(Event::ToggleFailed("Recording pause/resume was not acknowledged.".into()));
+            wake();
+        }
+        while toggles.try_recv().is_ok() {}
         connecting.store(false, Ordering::Release);
         if retry_disconnect && let Some((_, stop, was_cancel)) = in_flight {
             pending = Some(if was_cancel { latest.as_ref().and_then(|status| crossed_cancel(status, stop)).unwrap_or(stop) } else { stop });
@@ -782,6 +822,23 @@ mod tests {
         loop {
             if let Event::Status(s) = watcher.events.recv_timeout(Duration::from_secs(4)).unwrap() {
                 return *s;
+            }
+        }
+    }
+    #[test]
+    fn tray_toggle_reports_rejection_and_timeout() {
+        for reject in [true, false] {
+            let (name, up) = names();
+            let fake = Fake::new(&name, running(), false);
+            fake.reject_stop.store(reject, Ordering::SeqCst);
+            fake.ignore_mutations.store(!reject, Ordering::SeqCst);
+            let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+            let status = next_status(&watcher);
+            watcher.set_running(Stop { session: status.session, selection: status.selection.unwrap() }, DesiredState::Paused);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                let event = watcher.events.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+                if matches!(event, Event::ToggleFailed(_)) { break; }
             }
         }
     }
