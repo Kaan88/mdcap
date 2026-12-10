@@ -2565,6 +2565,39 @@ mod tests {
     }
 
     #[test]
+    fn fallback_replaces_a_previously_published_picture_and_clears_selection() {
+        let root = test_root("fallback-provenance");
+        let rect = Rect::new(0, 0, 1, 1);
+        let stored = store_fast(&root, &sample(rect, &[rect]), &[0]).unwrap();
+        finish(
+            &root,
+            &stored,
+            Some(rect),
+            "confirmed-live",
+            None,
+            "live",
+            &["picture_file=exact.png".into()],
+        )
+        .unwrap();
+        finish(
+            &root,
+            &stored,
+            None,
+            "cancelled",
+            None,
+            "live failed",
+            &["picture_file=original.png".into()],
+        )
+        .unwrap();
+        let meta = fs::read_to_string(stored.directory.join("meta.txt")).unwrap();
+        assert!(meta.contains("picture_file=original.png"));
+        assert!(!meta.contains("picture_file=exact.png"));
+        let state = journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
+        assert!(!state.get(stored.id).unwrap().used);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn recovery_retries_directory_removal_after_discard_was_journaled() {
         let root = test_root("discard-retry");
         let rect = Rect::new(0, 0, 1, 1);
