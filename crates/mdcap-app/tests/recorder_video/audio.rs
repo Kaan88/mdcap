@@ -19,6 +19,14 @@ use windows::Win32::{
 };
 
 const RATE: u32 = 48_000;
+const CLICK_DURATION_MS: u32 = 5;
+const CLICK_FRAMES: u64 = (RATE * CLICK_DURATION_MS / 1000) as u64;
+
+fn click_wave(seconds: f64) -> f64 {
+    let phase = std::f64::consts::TAU * seconds;
+    let envelope = (1.0 - seconds * 1000.0 / f64::from(CLICK_DURATION_MS)).max(0.0);
+    ((phase * 2000.0).sin() + (phase * 3600.0).sin()) * envelope
+}
 
 struct Click {
     trigger: mpsc::Sender<()>,
@@ -274,10 +282,9 @@ fn render_click(
                 for i in 0..count as usize {
                     let frame = first + i as u64;
                     let sample = if let Some(delta) = click.and_then(|at| frame.checked_sub(at))
-                        && delta < 240
+                        && delta < CLICK_FRAMES
                     {
-                        let phase = std::f64::consts::TAU * delta as f64 / 24.0;
-                        14_000.0 * phase.sin() * (1.0 - delta as f64 / 240.0)
+                        10_000.0 * click_wave(delta as f64 / f64::from(RATE))
                     } else if early {
                         220.0 * (std::f64::consts::TAU * (frame % 192) as f64 / 192.0).sin()
                     } else {
@@ -464,37 +471,59 @@ fn frame_luma(path: &Path, x: i32, y: i32) -> Vec<(u64, f64)> {
     frames
 }
 
-/// Locate the rendered 2 kHz burst before applying the onset threshold. An unrelated
-/// transient in system loopback can cross the threshold before our test signal.
-fn click_onset(pcm: &[i16], rate: u32) -> Option<usize> {
-    let period = (rate / 2000) as usize;
-    let width = (rate / 400) as usize;
-    let weights: Vec<_> = (0..width)
-        .map(|index| (std::f64::consts::TAU * index as f64 * 2000.0 / f64::from(rate)).sin_cos())
-        .collect();
-    let (index, score) = pcm
-        .windows(width)
-        .step_by(period / 2)
-        .enumerate()
-        .map(|(index, samples)| {
-            let (sin, cos) = samples.iter().zip(weights.iter()).fold(
-                (0.0, 0.0),
-                |(s, c), (&sample, &(sin, cos))| {
-                    (s + f64::from(sample) * sin, c + f64::from(sample) * cos)
-                },
-            );
-            (index, sin.hypot(cos))
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    if score < 600.0 * width as f64 {
+#[derive(Debug)]
+struct ClickMatch {
+    sample: usize,
+    peak: u16,
+    correlation: f64,
+}
+
+/// Match the full 5 ms tapered two-tone waveform. Normalize by window energy so a loud
+/// notification cannot win on level alone. The search uses no video or reference timestamp.
+fn click_onset(pcm: &[i16], rate: u32) -> Option<ClickMatch> {
+    let width = (rate * CLICK_DURATION_MS / 1000) as usize;
+    if pcm.len() < width {
         return None;
     }
-    let peak_window = index * (period / 2);
-    let begin = peak_window.saturating_sub(period);
-    pcm[begin..peak_window + width]
+    let weights: Vec<_> = (0..width)
+        .map(|index| click_wave(index as f64 / f64::from(rate)))
+        .collect();
+    let template_energy: f64 = weights.iter().map(|w| w * w).sum();
+    let score = |samples: &[i16]| {
+        let (dot, energy) = samples.iter().zip(&weights).fold(
+            (0.0, 0.0),
+            |(dot, energy), (&sample, &weight)| {
+                let sample = f64::from(sample);
+                (dot + sample * weight, energy + sample * sample)
+            },
+        );
+        // Reject quiet windows even if encoder ringing happens to correlate with the marker.
+        if energy >= 600.0_f64.powi(2) * width as f64 {
+            dot.abs() / (energy * template_energy).sqrt()
+        } else {
+            0.0
+        }
+    };
+    // At 48 kHz the nearest coarse window is at most one sample from the true onset.
+    let step = (rate / 24_000).max(1) as usize;
+    let last = pcm.len() - width;
+    let best = (0..=last)
+        .step_by(step)
+        .map(|start| (start, score(&pcm[start..start + width])))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?
+        .0;
+    let (sample, correlation) = (best.saturating_sub(step - 1)..=(best + step - 1).min(last))
+        .map(|start| (start, score(&pcm[start..start + width])))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let peak = pcm[sample..sample + width]
         .iter()
-        .position(|x| x.unsigned_abs() > 1_800)
-        .map(|offset| begin + offset)
+        .map(|sample| sample.unsigned_abs())
+        .max()?;
+    (correlation >= 0.85 && peak > 1800).then_some(ClickMatch {
+        sample,
+        peak,
+        correlation,
+    })
 }
 
 #[test]
@@ -502,10 +531,63 @@ fn click_detection_ignores_an_earlier_louder_transient() {
     let mut pcm = vec![0; 1_500];
     pcm[100] = 32_000;
     for (index, sample) in pcm[600..840].iter_mut().enumerate() {
-        let phase = std::f64::consts::TAU * index as f64 / 24.0;
-        *sample = (14_000.0 * phase.sin() * (1.0 - index as f64 / 240.0)) as i16;
+        *sample = (10_000.0 * click_wave(index as f64 / f64::from(RATE))) as i16;
     }
-    assert_eq!(click_onset(&pcm, RATE), Some(601));
+    assert_eq!(click_onset(&pcm, RATE).unwrap().sample, 600);
+}
+
+#[test]
+fn click_detection_rejects_a_louder_two_khz_sound_240_ms_before_the_marker() {
+    let first = 600;
+    let actual = first + (RATE as usize * 240 / 1000);
+    let mut pcm = vec![0; actual + 480];
+    for (i, sample) in pcm[first..first + 480].iter_mut().enumerate() {
+        *sample = (22_000.0 * (std::f64::consts::TAU * i as f64 / 24.0).sin()) as i16;
+    }
+    assert!(click_onset(&pcm, RATE).is_none());
+    for (i, sample) in pcm[actual..actual + 240].iter_mut().enumerate() {
+        *sample = (5000.0 * click_wave(i as f64 / f64::from(RATE))) as i16;
+    }
+    assert_eq!(click_onset(&pcm, RATE).unwrap().sample, actual);
+}
+
+#[test]
+fn click_signature_survives_aac_at_different_block_offsets() {
+    use mdcap_audio::{AAC_BLOCK, AacEncoder};
+    use mdcap_media::sound::AacDecoder;
+
+    for start in [AAC_BLOCK * 2 + 1, AAC_BLOCK * 3 - 31, AAC_BLOCK * 3 + 511] {
+        let mut encoder = AacEncoder::new().unwrap();
+        let mut decoder = AacDecoder::new(encoder.audio_specific_config(), RATE, 2).unwrap();
+        let pcm: Vec<_> = (0..AAC_BLOCK * 6)
+            .flat_map(|sample| {
+                let value = sample
+                    .checked_sub(start)
+                    .map_or(0.0, |i| 0.25 * click_wave(i as f64 / f64::from(RATE)))
+                    as f32;
+                [value; 2]
+            })
+            .collect();
+        let mut packets = encoder.push(&pcm).unwrap();
+        packets.extend(encoder.finish().unwrap());
+        let mut decoded = Vec::new();
+        for packet in packets.into_iter().filter(|p| p.start_sample >= 0) {
+            decoded.extend(
+                decoder
+                    .decode(&packet.data, packet.time_100ns, to_100ns(AAC_BLOCK as u64, RATE))
+                    .unwrap(),
+            );
+        }
+        decoded.extend(decoder.drain().unwrap());
+        let mono: Vec<_> = decoded
+            .iter()
+            .flat_map(|block| {
+                block.samples.as_chunks::<2>().0.iter().map(|&[l, r]| ((l + r) * 16_384.0) as i16)
+            })
+            .collect();
+        let marker = click_onset(&mono, RATE).expect("AAC should preserve the click signature");
+        assert!(marker.sample.abs_diff(start) <= 4, "expected {start}, found {marker:?}");
+    }
 }
 
 /// Checks the clip against an independently captured flash and click. A render-clock
@@ -563,11 +645,17 @@ fn check_av(
         );
     }
     let start = first_click_sample as usize;
-    let click = pcm
-        .get(start..)
-        .and_then(|pcm| click_onset(pcm, RATE))
-        .map(|onset| start + onset)
-        .unwrap_or_else(|| panic!("{label}: no decoded click energy at or after sample {start}"));
+    let search = pcm.get(start..).unwrap_or_default();
+    let search_peak = search.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+    let marker = click_onset(search, RATE).unwrap_or_else(|| {
+        panic!("{label}: no decoded click signature, first_click_sample={start}, search_peak={search_peak}")
+    });
+    let click = start + marker.sample;
+    println!(
+        "{label}: click onset sample={click}, first_click_sample={start}, peak={}, \
+         search_peak={search_peak}, waveform correlation={:.3}",
+        marker.peak, marker.correlation,
+    );
     let flash = to_100ns(video.samples[flash].time, video.timescale);
     let click = to_100ns(click as u64, RATE);
     let offset = (click - flash) as f64 / 10_000.0;
@@ -897,7 +985,10 @@ fn live_r16b_window_minimize_restore_resume() {
     assert!(luma[resumed_index].1 > 235.0, "first resumed picture was stale");
     let decoded = decoded_sound(&clip);
     assert_eq!(decoded.len() as u64, audio.end());
-    assert_eq!(click_onset(&decoded, RATE), None, "the pause-only signal leaked into the clip");
+    assert!(
+        click_onset(&decoded, RATE).is_none(),
+        "the pause-only signal leaked into the clip"
+    );
     assert!(audio.samples.windows(2).all(|pair| {
         pair[0].time + u64::from(pair[0].duration) == pair[1].time
     }));
@@ -1299,7 +1390,9 @@ fn loopback_click_qpc(entries: Vec<mdcap_audio::Entry>, rate: u32) -> i64 {
             }));
         }
     }
-    let click = click_onset(&pcm, rate).expect("the replacement endpoint's loopback click");
+    let click = click_onset(&pcm, rate)
+        .expect("the replacement endpoint's loopback click")
+        .sample;
     let &(first, stamp) = stamps
         .iter()
         .rev()
@@ -1324,9 +1417,8 @@ fn loopback_click_uses_its_own_packet_stamp_and_mix_rate() {
     };
     let samples = (0..441)
         .flat_map(|i| {
-            let phase = std::f32::consts::TAU * (i - 60) as f32 * 2000.0 / rate as f32;
-            let sample = if (60..280).contains(&i) {
-                0.4 * phase.sin() * (280 - i) as f32 / 220.0
+            let sample = if i >= 60 {
+                0.3 * click_wave(f64::from(i - 60) / f64::from(rate)) as f32
             } else {
                 0.0
             };
@@ -1334,7 +1426,7 @@ fn loopback_click_uses_its_own_packet_stamp_and_mix_rate() {
         })
         .collect();
     let entries = vec![packet(1_000_000, vec![0.0; 882]), packet(2_000_000, samples)];
-    assert_eq!(loopback_click_qpc(entries, rate), 2_000_000 + to_100ns(61, rate));
+    assert_eq!(loopback_click_qpc(entries, rate), 2_000_000 + to_100ns(60, rate));
 }
 
 fn live_r17_switch(take: u32) {
