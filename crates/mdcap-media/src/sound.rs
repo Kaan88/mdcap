@@ -134,6 +134,28 @@ pub struct Block {
     pub samples: Vec<f32>,
 }
 
+fn pcm_output_score(output: &IMFMediaType, preferred: u32) -> Result<Option<(u32, bool)>> {
+    // SAFETY: The attributes belong to the media type made by this thread's transform.
+    unsafe {
+        let subtype = output.GetGUID(&MF_MT_SUBTYPE)?;
+        let float = subtype == MFAudioFormat_Float;
+        if !float
+            && !(subtype == MFAudioFormat_PCM
+                && output.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE) == Ok(16))
+        {
+            return Ok(None);
+        }
+        let Ok(channels) = output.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) else {
+            return Ok(None);
+        };
+        if !(1..=u32::from(RENDER_CHANNELS)).contains(&channels) {
+            return Ok(None);
+        }
+        let score = u32::from(channels == preferred) * 2 + u32::from(float);
+        Ok(Some((score, float)))
+    }
+}
+
 /// Media Foundation's AAC decoder for raw (unframed) AAC-LC access units, as an MP4 stores
 /// them. Each access unit gives its block of PCM at once: the transform is synchronous.
 pub struct AacDecoder {
@@ -182,20 +204,9 @@ impl AacDecoder {
                 let Ok(o) = transform.GetOutputAvailableType(0, i) else {
                     break;
                 };
-                let subtype = o.GetGUID(&MF_MT_SUBTYPE)?;
-                let float = subtype == MFAudioFormat_Float;
-                if !float
-                    && !(subtype == MFAudioFormat_PCM
-                        && o.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE) == Ok(16))
-                {
+                let Some((score, float)) = pcm_output_score(&o, preferred)? else {
                     continue;
-                }
-                let channels = o.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?;
-                if !(1..=u32::from(RENDER_CHANNELS)).contains(&channels) {
-                    continue;
-                }
-                let same = channels == preferred;
-                let score = u32::from(same) * 2 + u32::from(float);
+                };
                 if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
                     best = Some((score, o, float));
                 }
@@ -667,6 +678,21 @@ mod tests {
             wake.signal();
             assert_eq!(worker.join().unwrap(), Woken::Wake);
         });
+    }
+
+    #[test]
+    fn a_pcm_output_without_a_channel_count_is_skipped() {
+        let _mf = Apartment::enter().unwrap();
+        // SAFETY: The test creates and uses the media type in its own COM apartment.
+        unsafe {
+            let output = MFCreateMediaType().unwrap();
+            output
+                .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)
+                .unwrap();
+            assert_eq!(pcm_output_score(&output, 2).unwrap(), None);
+            output.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).unwrap();
+            assert_eq!(pcm_output_score(&output, 2).unwrap(), Some((3, true)));
+        }
     }
 
     /// Splits an ADTS stream into raw access units and the AudioSpecificConfig its first

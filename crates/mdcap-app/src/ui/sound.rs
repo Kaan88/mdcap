@@ -43,6 +43,7 @@ use std::{
     collections::VecDeque,
     fs::File,
     io,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -66,6 +67,8 @@ const FROZEN: Duration = Duration::from_millis(400);
 
 /// The fade at the kept range's edges and at the start of a run, in 100 ns units.
 const FADE: i64 = 30_000;
+
+type Status<'a> = dyn Fn(Option<u64>, Result<(), String>) + 'a;
 
 #[derive(Clone, Copy, Default)]
 struct Command {
@@ -162,7 +165,19 @@ impl Sound {
         movie: Arc<Movie>,
         status: impl Fn(Option<u64>, Result<(), String>) + Send + 'static,
     ) -> Result<Option<Self>, String> {
-        let Some(stream) = Stream::find(&movie)? else { return Ok(None) };
+        let Some(stream) = Stream::find(&movie)? else {
+            return Ok(None);
+        };
+        Self::spawn(status, move |worker, status| {
+            run(worker, path, &movie, &stream, status)
+        })
+        .map(Some)
+    }
+
+    fn spawn(
+        status: impl Fn(Option<u64>, Result<(), String>) + Send + 'static,
+        work: impl FnOnce(&Shared, &Status<'_>) + Send + 'static,
+    ) -> Result<Self, String> {
         let shared = Arc::new(Shared::new().map_err(|e| e.to_string())?);
         let worker = Arc::clone(&shared);
         let (alive, ended) = mpsc::channel::<()>();
@@ -170,14 +185,16 @@ impl Sound {
             .name("preview-sound".into())
             .spawn(move || {
                 let _alive = alive;
-                run(&worker, path, &movie, &stream, status);
+                if catch_unwind(AssertUnwindSafe(|| work(&worker, &status))).is_err() {
+                    status(None, Err("The preview sound worker failed.".into()));
+                }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Some(Self {
+        Ok(Self {
             shared,
             thread: Some(thread),
             ended: Some(ended),
-        }))
+        })
     }
 
     fn command(&self, change: impl FnOnce(&mut Command) -> bool) {
@@ -190,10 +207,19 @@ impl Sound {
     /// Plays from the clock's initial position and uses the same wall clock as the UI
     /// if a device needs to be reopened. Whatever was queued is dropped first.
     pub fn play(&self, clock: PreviewClock, range: Range) {
+        self.start_play(clock, range, false);
+    }
+
+    /// Replaces the PCM for a live edit, muting the old stream before flushing it.
+    pub fn reprime(&self, clock: PreviewClock, range: Range) {
+        self.start_play(clock, range, true);
+    }
+
+    fn start_play(&self, clock: PreviewClock, range: Range, fade: bool) {
         self.command(|c| {
             c.generation += 1;
             c.play = Some((clock, range));
-            c.fade = false;
+            c.fade = fade;
             true
         });
     }
@@ -247,12 +273,12 @@ impl Sound {
 
     #[cfg(test)]
     pub fn kept_range(&self) -> Option<Range> {
-        self.shared
-            .command
-            .lock()
-            .unwrap()
-            .play
-            .map(|(_, range)| range)
+        self.play_command().map(|(_, range)| range)
+    }
+
+    #[cfg(test)]
+    pub fn play_command(&self) -> Option<(PreviewClock, Range)> {
+        self.shared.command.lock().unwrap().play
     }
 
     /// Everything the worker has written to the device, in order.
@@ -721,6 +747,17 @@ impl Play {
     }
 }
 
+/// The I/O the command loop drives. The loop itself does not own COM objects.
+trait WorkerIo {
+    fn halt(&mut self, fade: bool);
+    fn stop(&mut self);
+    /// None if notifications could not be registered.
+    fn default_changed(&mut self) -> Option<bool>;
+    fn wait(&mut self, timeout: Option<Duration>) -> Woken;
+    fn begin(&mut self, at: impl FnOnce() -> i64, run: Run<'_>) -> Result<bool, String>;
+    fn pump(&mut self, run: Run<'_>) -> Result<Option<PreviewClock>, String>;
+}
+
 /// What a run needs, opened as late as possible and kept between runs.
 struct Parts<'a> {
     stream: &'a Stream,
@@ -729,11 +766,35 @@ struct Parts<'a> {
     file: Option<File>,
     player: Option<Player<'a, AacDecoder>>,
     device: Option<Render>,
+    // Drop the stream before unregistering its worker's device watch.
+    watch: Option<DeviceWatch>,
+    wake: &'a Wake,
     #[cfg(test)]
     tap: Arc<Mutex<Vec<Written>>>,
 }
 
-impl Parts<'_> {
+impl WorkerIo for Parts<'_> {
+    fn halt(&mut self, fade: bool) {
+        if let Some(render) = self.device.as_mut()
+            && let Err(error) = Output::halt(render, fade)
+        {
+            eprintln!("preview sound: {error}; the output is closed");
+            self.device = None;
+        }
+        if let Some(player) = self.player.as_mut() {
+            player.stop();
+        }
+    }
+
+    fn default_changed(&mut self) -> Option<bool> {
+        self.watch.as_ref().map(DeviceWatch::changed)
+    }
+
+    fn wait(&mut self, timeout: Option<Duration>) -> Woken {
+        let render = self.device.as_ref().filter(|_| timeout.is_some());
+        edge::wait(self.wake, render, timeout)
+    }
+
     /// Opens what a run needs, then chooses the position and primes the stream.
     fn begin(&mut self, at: impl FnOnce() -> i64, run: Run<'_>) -> Result<bool, String> {
         if !(run.current)() {
@@ -790,13 +851,7 @@ impl Parts<'_> {
 }
 
 /// The worker: waits for commands, and while playing for the device's periods.
-fn run(
-    shared: &Shared,
-    path: PathBuf,
-    movie: &Movie,
-    stream: &Stream,
-    status: impl Fn(Option<u64>, Result<(), String>),
-) {
+fn run(shared: &Shared, path: PathBuf, movie: &Movie, stream: &Stream, status: &Status<'_>) {
     let _apartment = match Apartment::enter() {
         Ok(apartment) => apartment,
         Err(error) => {
@@ -807,7 +862,6 @@ fn run(
     let watch = DeviceWatch::new(Arc::clone(&shared.wake))
         .inspect_err(|e| eprintln!("preview sound: no device watch ({e}); a new default output is taken at the next play"))
         .ok();
-    let changed = || watch.as_ref().is_some_and(DeviceWatch::changed);
     let mut parts = Parts {
         stream,
         track: &movie.tracks[stream.track],
@@ -815,9 +869,15 @@ fn run(
         file: None,
         player: None,
         device: None,
+        watch,
+        wake: &shared.wake,
         #[cfg(test)]
         tap: Arc::clone(&shared.tap),
     };
+    serve(shared, &mut parts, status);
+}
+
+fn serve(shared: &Shared, parts: &mut impl WorkerIo, status: &Status<'_>) {
     let mut served = 0;
     let mut play: Option<Play> = None;
     // Some(false) starts a new play at the requested point. Some(true) rejoins the
@@ -828,23 +888,15 @@ fn run(
         if command.generation != served {
             served = command.generation;
             // The flush comes first: nothing queued for the old place may be heard.
-            if let Some(render) = parts.device.as_mut()
-                && let Err(error) = Output::halt(render, command.fade)
-            {
-                eprintln!("preview sound: {error}; the output is closed");
-                parts.device = None;
-            }
-            if let Some(player) = parts.player.as_mut() {
-                player.stop();
-            }
-            if command.play.is_some() && (watch.is_none() || changed()) {
+            parts.halt(command.fade);
+            if command.play.is_some() && parts.default_changed() != Some(false) {
                 // Without notifications, a stopped client can't be trusted to be the default.
-                parts.device = None;
+                parts.stop();
             }
             play = command.play.map(|(clock, _)| Play::new(clock));
             start = play.as_ref().map(|_| false);
         } else if let Some(current) = &mut play
-            && changed()
+            && parts.default_changed() == Some(true)
         {
             eprintln!("preview sound: the default output changed; moving to it");
             parts.stop();
@@ -853,7 +905,7 @@ fn run(
         }
         if start.is_none() && !play.as_ref().is_some_and(|p| p.running) {
             // Paused, or playing silently until a command or a new default output.
-            if edge::wait(&shared.wake, None, None) == Woken::Failed {
+            if parts.wait(None) == Woken::Failed {
                 status(None, Err("Waiting for the sound worker failed.".into()));
                 break;
             }
@@ -876,7 +928,7 @@ fn run(
                 None
             })
         } else {
-            match edge::wait(&shared.wake, parts.device.as_ref(), Some(WATCH)) {
+            match parts.wait(Some(WATCH)) {
                 Woken::Wake => continue,
                 Woken::Failed => Err("waiting for the device failed".into()),
                 Woken::Device | Woken::Timeout => parts.pump(run),
@@ -905,9 +957,6 @@ fn run(
             }
         }
     }
-    // The stream goes before the watch, and both before the wake event they may set.
-    drop(parts);
-    drop(watch);
 }
 
 #[cfg(test)]
@@ -923,6 +972,184 @@ mod tests {
 
     fn clock_at(pts: i64) -> PreviewClock {
         PreviewClock { started: Instant::now(), pts, lead: Duration::ZERO }
+    }
+
+    enum TestWake {
+        Play,
+        Edit,
+        Pause,
+        DeviceChanged,
+        DeviceReady,
+        Close,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Halt(bool),
+        Stop,
+        Begin,
+        Pump,
+    }
+
+    struct FakeParts<'a> {
+        sound: &'a Sound,
+        changed: Option<bool>,
+        waits: VecDeque<(Option<Duration>, TestWake)>,
+        starts: VecDeque<Result<bool, String>>,
+        calls: Vec<Call>,
+    }
+
+    impl WorkerIo for FakeParts<'_> {
+        fn halt(&mut self, fade: bool) {
+            self.calls.push(Call::Halt(fade));
+        }
+
+        fn stop(&mut self) {
+            self.calls.push(Call::Stop);
+        }
+
+        fn default_changed(&mut self) -> Option<bool> {
+            self.changed.as_mut().map(std::mem::take)
+        }
+
+        fn wait(&mut self, timeout: Option<Duration>) -> Woken {
+            let (expected, wake) = self.waits.pop_front().expect("unexpected wait");
+            assert_eq!(timeout, expected);
+            let range = Range {
+                start: 0,
+                end: 10_000_000,
+            };
+            match wake {
+                TestWake::Play => self.sound.play(clock_at(0), range),
+                TestWake::Edit => self.sound.reprime(clock_at(500_000), range),
+                TestWake::Pause => self.sound.pause(true),
+                TestWake::DeviceChanged => self.changed = Some(true),
+                TestWake::DeviceReady => return Woken::Device,
+                TestWake::Close => self.sound.close(),
+            }
+            Woken::Wake
+        }
+
+        fn begin(&mut self, at: impl FnOnce() -> i64, run: Run<'_>) -> Result<bool, String> {
+            assert!((run.current)());
+            assert!(at() >= 0);
+            self.calls.push(Call::Begin);
+            self.starts.pop_front().expect("unexpected begin")
+        }
+
+        fn pump(&mut self, _: Run<'_>) -> Result<Option<PreviewClock>, String> {
+            self.calls.push(Call::Pump);
+            Err("render failed".into())
+        }
+    }
+
+    #[test]
+    fn worker_reopens_without_a_watch_and_waits_indefinitely_while_paused() {
+        use Call::{Begin, Halt, Stop};
+        use TestWake::{Close, Edit, Pause, Play};
+        let sound = Sound::detached();
+        let mut parts = FakeParts {
+            sound: &sound,
+            changed: None,
+            waits: [
+                (None, Play),
+                (Some(WATCH), Edit),
+                (Some(WATCH), Pause),
+                (None, Play),
+                (Some(WATCH), Close),
+            ]
+            .into(),
+            starts: [Ok(true), Ok(true), Ok(true)].into(),
+            calls: Vec::new(),
+        };
+        serve(&sound.shared, &mut parts, &|status, result| {
+            panic!("unexpected status {status:?}: {result:?}")
+        });
+        assert_eq!(
+            parts.calls,
+            [
+                Halt(false),
+                Stop,
+                Begin, // Open on play.
+                Halt(true),
+                Stop,
+                Begin,      // Fade before re-priming an edit.
+                Halt(true), // Pause, then wait with no timeout.
+                Halt(false),
+                Stop,
+                Begin, // Reopen on the next play.
+            ]
+        );
+        assert!(parts.waits.is_empty());
+    }
+
+    #[test]
+    fn worker_retries_a_begin_failure_and_renews_its_budget_on_default_change() {
+        use Call::{Begin, Halt, Pump, Stop};
+        use TestWake::{Close, DeviceChanged, DeviceReady, Play};
+        let sound = Sound::detached();
+        let statuses = std::cell::RefCell::new(Vec::new());
+        let mut parts = FakeParts {
+            sound: &sound,
+            changed: Some(false),
+            waits: [
+                (None, Play),
+                (None, DeviceChanged),
+                (Some(WATCH), DeviceReady),
+                (None, Close),
+            ]
+            .into(),
+            starts: [
+                Err("first open failed".into()),
+                Err("first retry failed".into()),
+                Err("replacement open failed".into()),
+                Ok(true),
+            ]
+            .into(),
+            calls: Vec::new(),
+        };
+        serve(&sound.shared, &mut parts, &|generation, result| {
+            statuses
+                .borrow_mut()
+                .push((generation, result.unwrap_err()));
+        });
+        assert_eq!(
+            parts.calls,
+            [
+                Halt(false),
+                Begin,
+                Stop,
+                Begin,
+                Stop, // Start and retry both fail.
+                Stop,
+                Begin,
+                Stop,
+                Begin, // The new endpoint gets its own retry.
+                Pump,
+                Stop, // Its retry has been spent.
+            ]
+        );
+        assert_eq!(
+            statuses.into_inner(),
+            [
+                (Some(1), "first retry failed".into()),
+                (Some(1), "render failed".into()),
+            ]
+        );
+        assert!(parts.waits.is_empty());
+    }
+
+    #[test]
+    fn a_worker_panic_reports_a_terminal_sound_failure() {
+        let (send, receive) = mpsc::channel();
+        let _sound = Sound::spawn(
+            move |generation, result| send.send((generation, result)).unwrap(),
+            |_, _| panic!("deliberate sound worker panic"),
+        )
+        .unwrap();
+        let (generation, status) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(generation, None);
+        assert_eq!(status.unwrap_err(), "The preview sound worker failed.");
     }
 
     /// An output that records what happens to it, playing back as fast as asked.

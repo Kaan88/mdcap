@@ -228,6 +228,12 @@ const PREVIEW_CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// A present latency above this is a stall, not the pipeline's depth.
 const MAX_LEAD: Duration = Duration::from_millis(100);
 
+enum EditPlayback {
+    Seek(i64),
+    Stop,
+    Schedule,
+}
+
 struct Transport {
     worker: Option<Worker>,
     displayed: Option<Frame>,
@@ -581,6 +587,38 @@ impl Transport {
         } else {
             self.current_pts().clamp(0, self.duration)
         }
+    }
+
+    /// Re-prime a running audio preview without disturbing the picture decoder. The
+    /// displayed picture can lead what was heard, so a new in point can be ahead of
+    /// the audio. The new range's envelope supplies silence until that in point.
+    fn edit_playback(&mut self, now: Instant) -> EditPlayback {
+        let kept = self.kept();
+        if let (Some(sound), Some(clock)) = (&self.sound, self.clock) {
+            let heard = self.heard_position(now);
+            if heard >= kept.end {
+                self.position = kept.end;
+                self.play = false;
+                return EditPlayback::Stop;
+            }
+            let started = if self.waiting_for_sound {
+                clock.started.max(now)
+            } else {
+                now
+            };
+            sound.reprime(
+                PreviewClock {
+                    pts: heard,
+                    started,
+                    ..clock
+                },
+                kept,
+            );
+            self.last_device = None;
+        } else if !kept.contains(self.current_pts()) {
+            return EditPlayback::Seek(kept.start);
+        }
+        EditPlayback::Schedule
     }
 
     fn toggle(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -944,37 +982,15 @@ impl Shell {
         }
     }
 
-    /// After a change of the range: saved, and a playing clock that finds itself outside
-    /// the new range goes to the in point.
+    /// Saves the new range and updates any active preview.
     fn edited(&mut self, cx: &mut Cx<'_, Msg>) {
         self.save_trim(cx);
         let transport = &mut self.transport;
-        let kept = transport.kept();
         if transport.play {
-            if !kept.contains(transport.current_pts()) {
-                transport.seek(cx, kept.start);
-            } else if let (Some(sound), Some(clock)) = (&transport.sound, transport.clock) {
-                let now = cx.now();
-                let heard = transport.heard_position(now);
-                if heard >= kept.end {
-                    transport.position = kept.end;
-                    transport.play = false;
-                    transport.stop_clock(cx, false);
-                } else if heard < kept.start {
-                    transport.seek(cx, kept.start);
-                } else {
-                    // The device has old-range PCM queued. Invalidate it immediately
-                    // and re-prime from what was heard, keeping the picture clock running.
-                    sound.play(PreviewClock {
-                        pts: heard,
-                        started: if transport.waiting_for_sound { clock.started.max(now) } else { now },
-                        ..clock
-                    }, kept);
-                    transport.last_device = None;
-                    transport.schedule(cx);
-                }
-            } else {
-                transport.schedule(cx);
+            match transport.edit_playback(cx.now()) {
+                EditPlayback::Seek(target) => transport.seek(cx, target),
+                EditPlayback::Stop => transport.stop_clock(cx, false),
+                EditPlayback::Schedule => transport.schedule(cx),
             }
         }
         cx.request_redraw_all();
@@ -2451,6 +2467,109 @@ pub(crate) mod tests {
         assert_eq!(transport.seek_target(0), 200_000);
         transport.play = false;
         assert_eq!(transport.seek_target(850_000), 850_000);
+    }
+
+    #[test]
+    fn a_live_in_point_ahead_of_the_sound_reprimes_without_a_picture_seek() {
+        let now = Instant::now();
+        let picture = PreviewClock {
+            started: now,
+            pts: 1_600_000,
+            lead: 2 * DEFAULT_REFRESH,
+        };
+        let heard = PreviewClock {
+            pts: 1_350_000,
+            lead: Duration::ZERO,
+            ..picture
+        };
+        let mut transport = Transport {
+            play: true,
+            position: picture.pts,
+            clock: Some(picture),
+            sound: Some(Sound::detached()),
+            last_device: Some(heard),
+            trim: Trim::new(4_000_000, None),
+            duration: 4_000_000,
+            ..Default::default()
+        };
+        let sound = transport.sound.as_ref().unwrap();
+        sound.play(picture, transport.kept());
+        sound.publish_current(heard);
+        assert!(transport.trim.set_in(picture.pts));
+        let kept = transport.kept();
+        assert!(heard.pts < kept.start);
+        assert!(matches!(
+            transport.edit_playback(now),
+            EditPlayback::Schedule
+        ));
+        let sound = transport.sound.as_ref().unwrap();
+        assert_eq!(
+            sound.play_command(),
+            Some((
+                PreviewClock {
+                    pts: heard.pts,
+                    ..picture
+                },
+                kept
+            ))
+        );
+        assert!(sound.is_current(2));
+        assert!(transport.play && !transport.seeking);
+        assert_eq!(transport.clock, Some(picture));
+        assert_eq!(transport.last_device, None);
+    }
+
+    #[test]
+    fn a_live_out_point_at_heard_time_stops_without_starting_another_run() {
+        let now = Instant::now();
+        let heard = PreviewClock {
+            started: now,
+            pts: 2_000_000,
+            lead: Duration::ZERO,
+        };
+        let mut transport = Transport {
+            play: true,
+            position: 1_900_000,
+            clock: Some(heard),
+            sound: Some(Sound::detached()),
+            trim: Trim::new(4_000_000, None),
+            duration: 4_000_000,
+            ..Default::default()
+        };
+        let sound = transport.sound.as_ref().unwrap();
+        sound.play(heard, transport.kept());
+        sound.publish_current(heard);
+        assert!(transport.trim.set_out(heard.pts));
+        assert!(matches!(transport.edit_playback(now), EditPlayback::Stop));
+        assert!(!transport.play);
+        assert_eq!(transport.position, heard.pts);
+        assert!(transport.sound.as_ref().unwrap().is_current(1));
+    }
+
+    #[test]
+    fn an_edit_outside_a_silent_playback_position_seeks_to_the_in_point() {
+        let now = Instant::now();
+        let mut transport = Transport {
+            play: true,
+            position: 1_000_000,
+            trim: Trim::new(
+                4_000_000,
+                Some(Range {
+                    start: 2_000_000,
+                    end: 3_000_000,
+                }),
+            ),
+            ..Default::default()
+        };
+        assert!(matches!(
+            transport.edit_playback(now),
+            EditPlayback::Seek(2_000_000)
+        ));
+        transport.position = 2_500_000;
+        assert!(matches!(
+            transport.edit_playback(now),
+            EditPlayback::Schedule
+        ));
     }
 
     #[test]
