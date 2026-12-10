@@ -1,14 +1,7 @@
-//! The tray icon, drawn in code: a camera, with an amber mark when something needs attention.
-//!
-//! [`camera`] draws the picture at any size into straight-alpha BGRA pixels, top row first,
-//! sampling each pixel 4 x 4 times so the edges are smooth. [`resource`] packs those pixels in
-//! the layout of an icon resource (a `BITMAPINFOHEADER`, the colour rows bottom first, then the
-//! one-bit mask), which `CreateIconFromResourceEx` in `user32.dll` turns into an icon handle. That
-//! keeps the resident free of GDI calls and of any icon file or resource compiler.
-//! [`size_for_dpi`] picks 16, 20, 24 or 32 pixels for the system's DPI, the sizes the tray uses.
-//!
-//! Deliberately not here: making the handle, and the look of the toolkit's icons (the resident
-//! does not load the toolkit).
+//! Pre-rendered tray icons generated from the owner's logo by packaging/logo/make-icons.py.
+//! Pixels are straight-alpha BGRA, top row first. [`resource`] packs them for
+//! `CreateIconFromResourceEx`, keeping the resident free of image decoders and GDI.
+//! [`size_for_dpi`] selects one of the four embedded tray sizes.
 
 /// The tray's icon size for a DPI: 16 at 100 %, 20 at 125 %, 24 at 150 %, 32 from 200 %.
 ///
@@ -30,105 +23,32 @@ pub fn redraw_needed(old: u32, new: u32) -> bool {
     size_for_dpi(old) != size_for_dpi(new)
 }
 
-/// The light grey of the camera's body: readable on the dark and the light taskbar.
-const BODY: [u8; 3] = [0xE8, 0xE8, 0xE8];
-/// The dark outline and the lens.
-const INK: [u8; 3] = [0x20, 0x20, 0x20];
-/// The warning mark (amber).
-const AMBER: [u8; 3] = [0xFF, 0xB9, 0x00];
-
-/// The camera at `size` x `size` pixels, as BGRA bytes with straight alpha, top row first.
-///
-/// With `warning`, an amber dot with a dark ring covers the lower right corner. A size of zero
-/// gives no bytes; sizes above 256 are drawn at 256.
+/// Returns the embedded pixels for a supported tray size, or an empty vector otherwise.
 pub fn camera(size: u32, warning: bool) -> Vec<u8> {
-    let size = size.min(256) as usize;
-    let mut out = vec![0u8; size * size * 4];
-    if size == 0 {
-        return out;
-    }
-    let n = 4usize;
-    for y in 0..size {
-        for x in 0..size {
-            let mut sum = [0u32; 3];
-            let mut alpha = 0u32;
-            for sy in 0..n {
-                for sx in 0..n {
-                    let u = (x as f32 + (sx as f32 + 0.5) / n as f32) / size as f32;
-                    let v = (y as f32 + (sy as f32 + 0.5) / n as f32) / size as f32;
-                    if let Some(rgb) = sample(u, v, warning) {
-                        for (s, c) in sum.iter_mut().zip(rgb) {
-                            *s += u32::from(c);
-                        }
-                        alpha += 1;
-                    }
-                }
-            }
-            let at = (y * size + x) * 4;
-            // Straight alpha: the colour is the mean of the covered samples.
-            if let Some(mean) = sum
-                .map(|s| s.checked_div(alpha))
-                .into_iter()
-                .collect::<Option<Vec<u32>>>()
-            {
-                out[at] = mean[2] as u8;
-                out[at + 1] = mean[1] as u8;
-                out[at + 2] = mean[0] as u8;
-                out[at + 3] = (alpha * 255 / (n * n) as u32) as u8;
-            }
-        }
-    }
-    out
+    pixels(size, if warning { "warning" } else { "normal" }).to_vec()
 }
 
-/// The recording camera: the same shape with a red body.
+/// Returns the recording badge at a supported tray size, or an empty vector otherwise.
 pub fn recording(size: u32) -> Vec<u8> {
-    let mut pixels = camera(size, false);
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        if pixel[0] > 150 && pixel[1] > 150 && pixel[2] > 150 {
-            pixel[0] = 0x32;
-            pixel[1] = 0x32;
-            pixel[2] = 0xe5;
-        }
-    }
-    pixels
+    pixels(size, "recording").to_vec()
 }
 
-/// The colour at a point of the unit square, or `None` where the icon is transparent.
-fn sample(u: f32, v: f32, warning: bool) -> Option<[u8; 3]> {
-    if warning {
-        let d = ((u - 0.76).powi(2) + (v - 0.76).powi(2)).sqrt();
-        if d < 0.17 {
-            return Some(AMBER);
-        }
-        if d < 0.24 {
-            return Some(INK);
-        }
+fn pixels(size: u32, state: &str) -> &'static [u8] {
+    match (state, size) {
+        ("normal", 16) => include_bytes!("../../../packaging/logo/tray/normal-16.bgra"),
+        ("normal", 20) => include_bytes!("../../../packaging/logo/tray/normal-20.bgra"),
+        ("normal", 24) => include_bytes!("../../../packaging/logo/tray/normal-24.bgra"),
+        ("normal", 32) => include_bytes!("../../../packaging/logo/tray/normal-32.bgra"),
+        ("warning", 16) => include_bytes!("../../../packaging/logo/tray/warning-16.bgra"),
+        ("warning", 20) => include_bytes!("../../../packaging/logo/tray/warning-20.bgra"),
+        ("warning", 24) => include_bytes!("../../../packaging/logo/tray/warning-24.bgra"),
+        ("warning", 32) => include_bytes!("../../../packaging/logo/tray/warning-32.bgra"),
+        ("recording", 16) => include_bytes!("../../../packaging/logo/tray/recording-16.bgra"),
+        ("recording", 20) => include_bytes!("../../../packaging/logo/tray/recording-20.bgra"),
+        ("recording", 24) => include_bytes!("../../../packaging/logo/tray/recording-24.bgra"),
+        ("recording", 32) => include_bytes!("../../../packaging/logo/tray/recording-32.bgra"),
+        _ => &[],
     }
-    // The lens: a dark ring inside the body.
-    let lens = ((u - 0.5).powi(2) + (v - 0.57).powi(2)).sqrt();
-    let body = inside_rounded(u, v, 0.06, 0.30, 0.94, 0.86, 0.09);
-    let hump = inside_rounded(u, v, 0.32, 0.17, 0.68, 0.34, 0.04);
-    if body || hump {
-        let edge = !inside_rounded(u, v, 0.11, 0.35, 0.89, 0.81, 0.06)
-            && !(hump && !body && inside_rounded(u, v, 0.37, 0.22, 0.63, 0.34, 0.02));
-        if edge || (0.12..0.19).contains(&lens) {
-            return Some(INK);
-        }
-        return Some(BODY);
-    }
-    None
-}
-
-/// Whether `(u, v)` is inside the rectangle from `(x0, y0)` to `(x1, y1)` with corners of
-/// radius `r`.
-fn inside_rounded(u: f32, v: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> bool {
-    if u < x0 || u > x1 || v < y0 || v > y1 {
-        return false;
-    }
-    let cx = u.clamp(x0 + r, x1 - r);
-    let cy = v.clamp(y0 + r, y1 - r);
-    (u - cx).powi(2) + (v - cy).powi(2) <= r * r
 }
 
 /// The bytes of an icon resource for `size` x `size` BGRA pixels given top row first, in the
@@ -163,10 +83,6 @@ pub fn resource(size: u32, pixels: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn alpha(p: &[u8], size: usize, x: usize, y: usize) -> u8 {
-        p[(y * size + x) * 4 + 3]
-    }
-
     #[test]
     fn sizes_follow_the_dpi_steps() {
         assert_eq!(size_for_dpi(0), 16);
@@ -187,54 +103,21 @@ mod tests {
     }
 
     #[test]
-    fn the_camera_has_transparent_corners_and_an_opaque_body_at_every_size() {
-        for size in [16usize, 20, 24, 32] {
-            let p = camera(size as u32, false);
-            assert_eq!(p.len(), size * size * 4);
-            assert_eq!(alpha(&p, size, 0, 0), 0);
-            assert_eq!(alpha(&p, size, size - 1, size - 1), 0);
-            assert_eq!(alpha(&p, size, size - 1, 0), 0);
-            // The body, between the lens and the left edge, is solid.
-            assert_eq!(alpha(&p, size, size / 4, size / 2), 255, "size {size}");
+    fn embedded_tray_states_have_expected_sizes_and_visible_distinct_pixels() {
+        for size in [16u32, 20, 24, 32] {
+            let normal = camera(size, false);
+            let warning = camera(size, true);
+            let recording = recording(size);
+            for pixels in [&normal, &warning, &recording] {
+                assert_eq!(pixels.len(), (size * size * 4) as usize);
+                assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
+            }
+            assert_ne!(normal, warning);
+            assert_ne!(normal, recording);
+            assert_ne!(warning, recording);
         }
         assert!(camera(0, false).is_empty());
-        assert_eq!(camera(1000, true).len(), 256 * 256 * 4);
-    }
-
-    #[test]
-    fn recording_camera_has_a_red_body_at_tray_sizes() {
-        for size in [16, 20, 24, 32] {
-            let pixels = recording(size);
-            let red = pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|p| p[2] > 180 && p[0] < 90 && p[1] < 90 && p[3] > 0)
-                .count();
-            assert!(red > 0, "size {size}");
-            assert_eq!(pixels[3], 0);
-        }
-    }
-
-    #[test]
-    fn the_warning_changes_only_the_lower_right_corner() {
-        let size = 32;
-        let plain = camera(size as u32, false);
-        let warn = camera(size as u32, true);
-        let mut changed = 0;
-        for y in 0..size {
-            for x in 0..size {
-                let at = (y * size + x) * 4;
-                if plain[at..at + 4] != warn[at..at + 4] {
-                    changed += 1;
-                    assert!(x >= size / 2 && y >= size / 2, "pixel {x},{y} changed");
-                }
-            }
-        }
-        assert!(changed > 20);
-        // The middle of the dot is amber (BGRA).
-        let at = ((size * 76 / 100) * size + size * 76 / 100) * 4;
-        assert_eq!(&warn[at..at + 4], &[AMBER[2], AMBER[1], AMBER[0], 255]);
+        assert!(recording(100).is_empty());
     }
 
     #[test]
