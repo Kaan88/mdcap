@@ -428,6 +428,50 @@ fn frame_luma(path: &Path, x: i32, y: i32) -> Vec<(u64, f64)> {
     frames
 }
 
+/// Locate the rendered 2 kHz burst before applying the onset threshold. An unrelated
+/// transient in system loopback can cross the threshold before our test signal.
+fn click_onset(pcm: &[i16]) -> Option<usize> {
+    const PERIOD: usize = 24;
+    const WINDOW: usize = 5 * PERIOD;
+    let weights: [(f64, f64); WINDOW] = std::array::from_fn(|index| {
+        (std::f64::consts::TAU * index as f64 / PERIOD as f64).sin_cos()
+    });
+    let (index, score) = pcm
+        .windows(WINDOW)
+        .step_by(PERIOD / 2)
+        .enumerate()
+        .map(|(index, samples)| {
+            let (sin, cos) = samples.iter().zip(weights.iter()).fold(
+                (0.0, 0.0),
+                |(s, c), (&sample, &(sin, cos))| {
+                    (s + f64::from(sample) * sin, c + f64::from(sample) * cos)
+                },
+            );
+            (index, sin.hypot(cos))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if score < 600.0 * WINDOW as f64 {
+        return None;
+    }
+    let peak_window = index * (PERIOD / 2);
+    let begin = peak_window.saturating_sub(PERIOD);
+    pcm[begin..peak_window + WINDOW]
+        .iter()
+        .position(|x| x.unsigned_abs() > 1_800)
+        .map(|offset| begin + offset)
+}
+
+#[test]
+fn click_detection_ignores_an_earlier_louder_transient() {
+    let mut pcm = vec![0; 1_500];
+    pcm[100] = 32_000;
+    for (index, sample) in pcm[600..840].iter_mut().enumerate() {
+        let phase = std::f64::consts::TAU * index as f64 / 24.0;
+        *sample = (14_000.0 * phase.sin() * (1.0 - index as f64 / 240.0)) as i16;
+    }
+    assert_eq!(click_onset(&pcm), Some(601));
+}
+
 /// Checks the clip's A/V offset against the reference: the click's render-clock time minus
 /// the flash's compositor time. The difference is the recorder's error plus the loopback
 /// stamps' own offset from the render clock (DESIGN S5: about 5 to 13 ms; the R15 note in
@@ -476,10 +520,7 @@ fn check_av(path: &Path, movie: &Movie, xy: i32, early: bool, reference: &Refere
             "late playback should start with quiet PCM"
         );
     }
-    let click = pcm
-        .iter()
-        .position(|x| x.unsigned_abs() > 1_800)
-        .expect("click onset");
+    let click = click_onset(&pcm).expect("click onset");
     let flash = to_100ns(video.samples[flash].time, video.timescale);
     let click = to_100ns(click as u64, RATE);
     let offset = (click - flash) as f64 / 10_000.0;
