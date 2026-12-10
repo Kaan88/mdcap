@@ -1,102 +1,94 @@
-"""Draws the mdcap logo and writes every icon size from it.
+"""Generate mdcap's app and tray icons from the owner's PNG master.
 
-The logo (owner-approved, 2026-12-10): a rounded tile with a diagonal gradient from indigo
-#3B3FD8 (top left) to violet #B23BD8 (bottom right); four white viewfinder brackets 96 units
-thick with round ends and a rounded outer corner; a coral #FF4D5E recording dot with a pale
-lavender rim, slightly below centre. Coordinates are on a 1024 grid.
-
-    python packaging/logo/make-icons.py
-
-writes packaging/logo/mdcap-1024.png, packaging/logo/mdcap-128.png (Hub's tile) and
-packaging/windows/mdcap.ico (16 to 256 px). Needs Pillow.
+Run: python -I packaging/logo/make-icons.py
+Requires Pillow. The master is never modified. Tray files contain top-down,
+straight-alpha BGRA pixels; preview.png is a non-shipping inspection sheet.
 """
-
 from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
 
-from PIL import Image, ImageChops, ImageDraw
-
-SS = 4  # supersampling factor for the master drawing
-N = 1024 * SS
 HERE = Path(__file__).resolve().parent
 WINDOWS = HERE.parent / "windows"
-
-TOP_LEFT = (0x3B, 0x3F, 0xD8)
-BOTTOM_RIGHT = (0xB2, 0x3B, 0xD8)
-DOT = (0xFF, 0x4D, 0x5E)
-RIM = (0xE0, 0xD4, 0xF5)
+TRAY = HERE / "tray"
+SIZES = (16, 20, 24, 32)
+ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
 
-def s(v):
-    return round(v * SS)
+def resize(image, size):
+    return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def gradient():
-    # Diagonal: t = (x + y) / (2N), drawn as a small image and stretched (smooth enough).
-    small = Image.new("RGB", (256, 256))
-    px = small.load()
-    for y in range(256):
-        for x in range(256):
-            t = (x + y) / 510
-            px[x, y] = tuple(round(a + (b - a) * t) for a, b in zip(TOP_LEFT, BOTTOM_RIGHT))
-    return small.resize((N, N), Image.BICUBIC)
+def tray_icon(master, size, state):
+    # Render badges at high resolution before downsampling together with the logo.
+    scale = 8
+    n = size * scale
+    image = resize(master, n)
+    if state != "normal":
+        draw = ImageDraw.Draw(image)
+        # Two contrasting outlines keep the badge distinct on either taskbar.
+        def circle(bounds, fill):
+            draw.ellipse(tuple(round(v * n) for v in bounds), fill=fill)
+        circle((.625, .625, .99, .99), (245, 245, 245, 255))
+        circle((.65, .65, .965, .965), (32, 32, 32, 255))
+        circle((.685, .685, .93, .93),
+               (232, 17, 35, 255) if state == "recording" else (255, 201, 40, 255))
+        if state == "warning":
+            draw.line((round(.808*n), round(.735*n), round(.808*n), round(.825*n)),
+                      fill=(32, 32, 32, 255), width=max(2, round(.035*n)))
+            circle((.79, .855, .826, .891), (32, 32, 32, 255))
+    return resize(image, size)
 
 
-def tile_mask():
-    m = Image.new("L", (N, N), 0)
-    ImageDraw.Draw(m).rounded_rectangle((0, 0, N - 1, N - 1), radius=s(228), fill=255)
-    return m
-
-
-def bracket_top_left():
-    """The top-left bracket: arms 96 thick, outer edge at 192, round ends at 376 and 378."""
-    m = Image.new("L", (N, N), 0)
-    d = ImageDraw.Draw(m)
-    half = 48
-    # Corner: a quarter disc of radius 112 about (304, 304) (the outer rounding), less a quarter
-    # disc of radius 16 about the same point (the inner rounding at (288, 288)).
-    d.pieslice((s(304 - 112), s(304 - 112), s(304 + 112), s(304 + 112)), 180, 270, fill=255)
-    d.pieslice((s(304 - 16), s(304 - 16), s(304 + 16), s(304 + 16)), 180, 270, fill=0)
-    # Arms with round ends.
-    d.rectangle((s(192), s(300), s(288), s(378)), fill=255)
-    d.ellipse((s(240 - half), s(378 - half), s(240 + half), s(378 + half)), fill=255)
-    d.rectangle((s(300), s(192), s(376), s(288)), fill=255)
-    d.ellipse((s(376 - half), s(240 - half), s(376 + half), s(240 + half)), fill=255)
-    return m
-
-
-def brackets():
-    tl = bracket_top_left()
-    tr = tl.transpose(Image.FLIP_LEFT_RIGHT)
-    bl = tl.transpose(Image.FLIP_TOP_BOTTOM)
-    br = tr.transpose(Image.FLIP_TOP_BOTTOM)
-    out = tl
-    for other in (tr, bl, br):
-        out = ImageChops.lighter(out, other)
-    return out
-
-
-def master():
-    img = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-    img.paste(gradient(), (0, 0), tile_mask())
-    white = Image.new("RGBA", (N, N), (255, 255, 255, 255))
-    img.paste(white, (0, 0), brackets())
-    d = ImageDraw.Draw(img)
-    cx, cy = 512, 544
-    d.ellipse((s(cx - 122), s(cy - 122), s(cx + 122), s(cy + 122)), fill=RIM + (255,))
-    d.ellipse((s(cx - 112), s(cy - 112), s(cx + 112), s(cy + 112)), fill=DOT + (255,))
-    return img
+def preview(icons, master):
+    font = ImageFont.load_default()
+    # Wide layout preserves true 8x scale, even for 32px icons.
+    out = Image.new("RGB", (2300, 1080), "white")
+    d = ImageDraw.Draw(out)
+    d.text((12, 8), "Tray icons: 1x and 8x on dark and light backgrounds", fill="black", font=font)
+    for row, state in enumerate(("normal", "recording", "warning")):
+        y = 30 + row * 340
+        d.text((12, y), state, fill="black", font=font)
+        for col, size in enumerate(SIZES):
+            x = 80 + col * 550
+            d.text((x, y), f"{size}px", fill="black", font=font)
+            icon = icons[state, size]
+            big = icon.resize((size * 8, size * 8), Image.Resampling.NEAREST)
+            for j, bg in enumerate(("#202020", "#F3F3F3")):
+                xx = x + j * 270
+                d.rectangle((xx, y + 18, xx + 260, y + 325), fill=bg)
+                out.paste(icon, (xx + 3, y + 20), icon)
+                out.paste(big, (xx + 3, y + 60), big)
+    d.text((12, 1055), "App icons: 48 / 128 / 256", fill="black", font=font)
+    # The 256 icon extends the sheet height.
+    out2 = Image.new("RGB", (2300, 1350), "white")
+    out2.paste(out, (0, 0))
+    for x, size in ((80, 48), (200, 128), (400, 256)):
+        icon = resize(master, size)
+        out2.paste(icon, (x, 1080), icon)
+    out2.save(HERE / "preview.png")
 
 
 def main():
-    big = master()
-    logo = big.resize((1024, 1024), Image.LANCZOS)
-    logo.save(HERE / "mdcap-1024.png")
-    logo.resize((128, 128), Image.LANCZOS).save(HERE / "mdcap-128.png")
-    sizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
-    frames = [big.resize((n, n), Image.LANCZOS) for n in sizes]
-    frames[-1].save(WINDOWS / "mdcap.ico", format="ICO", sizes=[(n, n) for n in sizes],
-                    append_images=frames[:-1])
-    print("wrote", HERE / "mdcap-1024.png", HERE / "mdcap-128.png", WINDOWS / "mdcap.ico")
+    source = Image.open(HERE / "mdcap-master.png").convert("RGBA")
+    bounds = source.getchannel("A").getbbox()
+    if bounds is None:
+        raise ValueError("master has no visible pixels")
+    master = source.crop(bounds)
+    if master.width != master.height:
+        raise ValueError(f"master tile must be square: {bounds}")
+    resize(master, 1024).save(HERE / "mdcap-1024.png")
+    resize(master, 128).save(HERE / "mdcap-128.png")
+    frames = [resize(master, size) for size in ICO_SIZES]
+    frames[-1].save(WINDOWS / "mdcap.ico", format="ICO",
+                    sizes=[(n, n) for n in ICO_SIZES], append_images=frames[:-1])
+    TRAY.mkdir(exist_ok=True)
+    icons = {}
+    for state in ("normal", "recording", "warning"):
+        for size in SIZES:
+            icon = tray_icon(master, size, state)
+            icons[state, size] = icon
+            (TRAY / f"{state}-{size}.bgra").write_bytes(icon.tobytes("raw", "BGRA"))
+    preview(icons, master)
 
 
 if __name__ == "__main__":
