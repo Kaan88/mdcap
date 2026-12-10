@@ -2115,7 +2115,7 @@ fn r16b_local_resume_ignores_a_queued_minimize_edge() {
         settled: false,
         minimized_at: Some(video::availability_ticks()),
     });
-    take.host.local(ui::Action::ResumeForTest);
+    take.host.local(ui::Action::Resume);
     for update in take.mailbox.take() {
         take.host.worker_update(update);
     }

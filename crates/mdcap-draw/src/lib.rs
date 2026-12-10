@@ -270,14 +270,14 @@ pub struct RecordingControls<'a> {
 
 /// Logical size and button bounds shared by the painter and the window's hit testing.
 pub fn recording_controls_height(width: i32) -> i32 {
-    if width < 360 { 176 } else { 44 }
+    if width < 450 { 176 } else { 44 }
 }
 pub fn recording_control_buttons(width: i32, height: i32) -> [Rect; 3] {
-    if width < 360 {
+    if width < 450 {
         [
             Rect::new(4, 48, width - 8, 36),
             Rect::new(4, 92, width - 8, 36),
-            Rect::new(4, 136, width - 8, 36),
+            if height >= 176 { Rect::new(4, 136, width - 8, 36) } else { Rect::new(0, 0, 0, 0) },
         ]
     } else {
         let left = width - 200;
@@ -287,6 +287,19 @@ pub fn recording_control_buttons(width: i32, height: i32) -> [Rect; 3] {
             Rect::new(left - 85, 4, 80, height - 8),
         ]
     }
+}
+
+/// Device-pixel button rectangles, using the same rounded edges as the painter.
+pub fn recording_control_buttons_px(width: i32, height: i32, dpi: u32) -> [Rect; 3] {
+    let s = scale(dpi);
+    let logical = recording_control_buttons((width as f32 / s) as i32, (height as f32 / s) as i32);
+    logical.map(|r| {
+        let x = (r.x as f32 * s).round() as i32;
+        let y = (r.y as f32 * s).round() as i32;
+        let right = ((r.x + r.w) as f32 * s).round() as i32;
+        let bottom = ((r.y + r.h) as f32 * s).round() as i32;
+        Rect::new(x, y, right - x, bottom - y)
+    })
 }
 
 /// The toolkit font and glyph caches for one capture. Create after the first frozen frame.
@@ -304,7 +317,7 @@ impl Draw {
         state: &RecordingControls<'_>,
     ) -> Option<Sprite> {
         let mut sprites = Vec::new();
-        self.piece(&mut sprites, rect, rect, dpi, Art::RecordingControls(state));
+        self.piece(&mut sprites, rect, rect, dpi, Art::RecordingControls(state, dpi, rect.w, rect.h));
         sprites.pop()
     }
 
@@ -636,7 +649,7 @@ fn loupe_rect(bounds: Rect, at: Pt, dpi: u32) -> Option<Rect> {
 
 #[derive(Clone, Copy)]
 enum Art<'a> {
-    RecordingControls(&'a RecordingControls<'a>),
+    RecordingControls(&'a RecordingControls<'a>, u32, i32, i32),
     RecordingEdge(bool),
     Cross(bool),
     Outline,
@@ -687,10 +700,11 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                 start += 13.0;
             }
         }
-        Art::RecordingControls(state) => {
+        Art::RecordingControls(state, dpi, width, height) => {
             p.frame(r, 8.0, pal.popup, pal.popup_line);
-            let left = (r.w - 285.0).max(0.0);
-            let compact = r.w < 360.0;
+            let left = (r.w - if state.confirm || state.pause_label.is_none() { 200.0 } else { 285.0 }).max(0.0);
+            let compact = r.w < 450.0;
+            let meter = !compact && !state.confirm && left > 330.0 && state.sound_level.is_some();
             let text_y = if compact { r.y + 22.0 } else { r.cy() };
             if !state.confirm {
                 p.rbox(
@@ -706,10 +720,9 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                 text_y,
                 state.text,
                 pal.text,
-                (if compact { r.w } else { left } - 38.0).max(0.0),
+                (if compact { r.w } else { left } - if meter { 70.0 } else { 38.0 }).max(0.0),
             );
-            if !state.confirm
-                && left > 330.0
+            if meter
                 && let Some(level) = state.sound_level
             {
                 for (i, h) in [5.0, 9.0, 13.0, 9.0, 5.0].into_iter().enumerate() {
@@ -726,13 +739,14 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
             }
 
             for i in 0..3 {
-                if i == 2 && (state.confirm || state.pause_label.is_none()) { continue; }
-                let hit = recording_control_buttons(r.w as i32, r.h as i32)[i];
+                if i == 2 && (state.confirm || state.pause_label.is_none() || (compact && r.h < 176.0)) { continue; }
+                let hit = recording_control_buttons_px(width, height, dpi)[i];
+                let s = scale(dpi);
                 let slot = BoxRect::new(
-                    r.x + hit.x as f32,
-                    r.y + hit.y as f32,
-                    hit.w as f32,
-                    hit.h as f32,
+                    r.x + hit.x as f32 / s,
+                    r.y + hit.y as f32 / s,
+                    hit.w as f32 / s,
+                    hit.h as f32 / s,
                 );
                 if state.hover == Some(i) || state.pressed == Some(i) {
                     p.rbox(
@@ -988,6 +1002,28 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_recording_labels_render_at_wide_and_compact_breakpoints() {
+        let mut draw = Draw::recording(true);
+        for width in [650, 450, 449, 360] {
+            let height = recording_controls_height(width);
+            for confirm in [false, true] {
+                let view = RecordingControls { text: if confirm { "Discard recording?" } else { "Paused – window hidden  Sound lost  1:02:03  1.2 GB  Drops 12  Safe up to 1:02:00  Sound 45%" }, sound_level: Some(45), confirm, pause_label: Some("Resume"), hover: None, pressed: None };
+                assert!(draw.recording_controls(Rect::new(0, 0, width, height), 96, &view).is_some());
+            }
+        }
+    }
+    #[test]
+    fn control_device_bounds_round_each_edge_at_fractional_dpi() {
+        let bounds = recording_control_buttons_px(813, 55, 120);
+        let logical = recording_control_buttons(650, 44);
+        for (actual, logical) in bounds.into_iter().zip(logical) {
+            assert_eq!(actual.x, (logical.x as f32 * 1.25).round() as i32);
+            assert_eq!(actual.right(), ((logical.x + logical.w) as f32 * 1.25).round() as i32);
+            assert_eq!(actual.y, (logical.y as f32 * 1.25).round() as i32);
+            assert_eq!(actual.bottom(), ((logical.y + logical.h) as f32 * 1.25).round() as i32);
+        }
+    }
     #[test]
     fn recording_furniture_has_transparent_corners_and_dashes() {
         let mut draw = Draw::recording(true);

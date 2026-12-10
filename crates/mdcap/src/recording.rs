@@ -48,6 +48,9 @@ fn kept_duration(end_100ns: u64) -> String {
 }
 
 impl RecordingView {
+    pub fn matches_pause_action(&self, displayed: &(SessionToken, Selection, DesiredState)) -> bool {
+        self.pause_action().as_ref() == Some(displayed)
+    }
     pub fn pause_action(&self) -> Option<(SessionToken, Selection, DesiredState)> {
         if self.contact_unknown { return None; }
         let status = self.status.as_ref()?;
@@ -535,6 +538,23 @@ mod tests {
             generation: 1,
         });
         s
+    }
+
+    #[test]
+    fn displayed_toggle_is_revalidated_against_direction_and_take() {
+        let mut view = RecordingView::default();
+        let mut current = status(Phase::Running);
+        view.update(current.clone(), 0);
+        let shown = view.pause_action().unwrap();
+        assert!(view.matches_pause_action(&shown));
+        current.phase = Phase::Paused;
+        current.sequence += 1;
+        view.update(current.clone(), 1);
+        assert!(!view.matches_pause_action(&shown));
+        current.phase = Phase::Running;
+        current.session = SessionToken(2);
+        view.update(current, 2);
+        assert!(!view.matches_pause_action(&shown));
     }
     #[test]
     fn record_key_blocks_start_for_armed_and_connecting() {

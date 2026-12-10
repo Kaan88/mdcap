@@ -472,11 +472,6 @@ impl<W: Effects> Host<W> {
                 confirm,
             },
             ui::Action::Unavailable => unreachable!(),
-            #[cfg(test)]
-            ui::Action::ResumeForTest => Command::SetDesired {
-                selection,
-                desired: DesiredState::Running,
-            },
         };
         self.local_sequence += 1;
         let request = Request {

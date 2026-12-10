@@ -815,6 +815,10 @@ impl App {
                     self.log.line(&format!("recording stop failed: {error}"));
                     self.recording_notice("Could not stop the recording.");
                 }
+                super::recording::Event::ToggleFailed(error) => {
+                    self.log.line(&format!("recording pause/resume failed: {error}"));
+                    self.recording_notice("Could not pause or resume the recording.");
+                }
             }
             let active = self.recording.active();
             let timer_needed = self.recording.timer_needed();
@@ -1092,7 +1096,7 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
-        Request::Foreground(_) => false, // Handled synchronously in WM_COPYDATA.
+        Request::Foreground(_) | Request::EditorReady => false, // Handled synchronously in WM_COPYDATA.
         Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
             if let Some(text) = crate::recording::completion_text(&request) {
                 app.completion_notice(text);
@@ -1112,10 +1116,11 @@ impl Resident {
     /// capture itself never does this: the hotkey path below writes one line to the child and
     /// takes no focus at all (rule 2).
     fn show_menu(hwnd: HWND) {
-        let Some((mut items, close_ms, recovered)) = with_app(|a| {
+        let Some((mut items, close_ms, recovered, displayed_toggle)) = with_app(|a| {
             let taken = super::backup_path().exists();
+            let displayed_toggle = a.recording.pause_action();
             let items = menu::build(&MenuState {
-                recording_toggle: a.recording.pause_action().map(|(_, _, desired)| desired),
+                recording_toggle: displayed_toggle.as_ref().map(|(_, _, desired)| desired.clone()),
                 recording_can_stop: matches!(
                     a.recording.key_action(false, false),
                     crate::recording::KeyAction::Stop(..)
@@ -1126,7 +1131,7 @@ impl Resident {
                 standby: a.standby.word(),
             });
             let recovered = crate::recovery::recent(&a.recovered, a.recording.live_capture());
-            (items, a.menu_close_ms, recovered)
+            (items, a.menu_close_ms, recovered, displayed_toggle)
         }) else {
             return;
         };
@@ -1211,7 +1216,8 @@ impl Resident {
         }
         if command == Command::ToggleRecording {
             with_app(|a| {
-                if let Some((session, selection, desired)) = a.recording.pause_action()
+                if let Some((session, selection, desired)) = displayed_toggle
+                    && a.recording.matches_pause_action(&(session, selection, desired.clone()))
                     && let Some(watcher) = &a.watcher
                 {
                     watcher.set_running(super::recording::Stop { session, selection }, desired);
@@ -1508,6 +1514,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         .as_deref()
                         .is_some_and(|expected| super::single::allow_app_foreground(pid, expected))
                 }),
+                Some(Request::EditorReady) => {
+                    let queued = REQUESTS.with(|q| !q.borrow().is_empty());
+                    !queued && with_app(|a| {
+                        !a.recording.active() && !a.standby.capture_pending()
+                            && !a.watcher.as_ref().is_some_and(|watcher| watcher.connecting())
+                    }).unwrap_or(false)
+                },
                 Some(r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.

@@ -221,7 +221,11 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Options, ()> {
         let mut value = || arguments.next().and_then(|value| value.into_string().ok());
         match flag.to_str() {
             Some("--library") => options.root = PathBuf::from(value().ok_or(())?),
-            Some("--instance") => options.instance = value(),
+            Some("--instance") if options.instance.is_none() => {
+                let instance = value().ok_or(())?;
+                if instance.is_empty() || !instance.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) { return Err(()); }
+                options.instance = Some(instance);
+            }
             Some("--thumbnail") if id.is_none() && !retry => frame = true,
             Some("--id") if id.is_none() && !retry => {
                 id = value().and_then(|text| CaptureId::parse(&text))
@@ -486,6 +490,16 @@ fn frame(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> {
 /// process of its own that inherits no handle. It is started suspended so the resident, which
 /// or this process can hand it the right to come to the foreground before its window exists.
 fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> {
+    // A completion can outlive its recorder. Wait until the resident has finished any later
+    // capture before starting an editor that may take foreground or appear in captured pixels.
+    let (_, title) = mdcap::args::names(instance);
+    wait_for_editor(|| {
+        let recorder = mdcap_capture::recorder_names(instance)?;
+        let recorder_present = mdcap_capture::recorder_exists(&recorder.0)?;
+        let resident_ready = mdcap::sys::single::find(&title, 0)
+            .is_none_or(|window| mdcap::sys::single::send(window, &mdcap::args::Request::EditorReady));
+        Ok(!recorder_present && resident_ready)
+    }, || std::thread::sleep(Duration::from_millis(200)))?;
     let arguments = [
         String::from(args::UI),
         String::from("--open"),
@@ -503,6 +517,11 @@ fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> 
         let _ = request(instance, &mdcap::args::Request::Foreground(child.pid));
     }
     child.resume()
+}
+
+fn wait_for_editor(mut ready: impl FnMut() -> io::Result<bool>, mut wait: impl FnMut()) -> io::Result<()> {
+    while !ready()? { wait(); }
+    Ok(())
 }
 
 /// Asks the resident to show a completion notice.

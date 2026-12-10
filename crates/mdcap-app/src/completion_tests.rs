@@ -6,6 +6,23 @@ fn words(line: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
+fn instance_requires_one_valid_value() {
+    for args in [
+        words(&["--library", "lib", "--retry", "--instance"]),
+        words(&["--library", "lib", "--retry", "--instance", ""]),
+        words(&["--library", "lib", "--retry", "--instance", "one", "--instance", "two"]),
+    ] { assert!(parse(args).is_err()); }
+}
+
+#[test]
+fn automatic_editor_waits_for_active_capture() {
+    let checks = std::cell::Cell::new(0);
+    let waits = std::cell::Cell::new(0);
+    wait_for_editor(|| { checks.set(checks.get() + 1); Ok(checks.get() > 3) }, || waits.set(waits.get() + 1)).unwrap();
+    assert_eq!(waits.get(), 3);
+}
+
+#[test]
 fn the_command_line_names_one_recording_a_frame_or_a_retry() {
     let id = CaptureId::new(1733311333000, 7);
     let one = parse(words(&["--library", r"C:\lib", "--id", &id.to_text()])).unwrap();
