@@ -24,8 +24,7 @@ use crate::{
     recording::{
         ClaimedRecording, DiscardReplay, DiscardStep, PART_FILE, RecordingState, append_deleted,
         check_deadline, claim_recording_with, is_deadline, lock_journal_until, marker_id,
-        reap_empty_directory, recording_discard_id, recording_state, resume_recording_discard_with,
-        retire_marker,
+        reap_empty_directory, recording_discard_id, resume_recording_discard_with, retire_marker,
     },
     verified_rewrite,
 };
@@ -33,6 +32,7 @@ use crate::{
 // Leave one margin to acquire the lock after a rewrite and one for the durable transaction.
 const PUBLISH_MARGIN: Duration = Duration::from_millis(250);
 const MAX_EMPTY_TAIL: u64 = 16;
+const OFFER_EXTENSION: &str = "recording-recovery-offer";
 #[cfg(test)]
 const DISCARD_EXTENSION: &str = "recording-discard";
 
@@ -72,7 +72,76 @@ pub fn recover_recordings(
     space: &dyn FreeSpace,
     deadline: Instant,
 ) -> io::Result<RecordingRecovery> {
-    recover_with(root, space, deadline, |_| Ok(()))
+    recover_with_options(root, space, deadline, None, |_| Ok(()))
+}
+
+/// Startup recovery uses a durable offer intent and allows a separate, size-based
+/// comparison budget for a published pair too large for the ordinary startup budget.
+pub fn recover_startup_recordings(
+    root: &Path,
+    space: &dyn FreeSpace,
+    budget: Duration,
+) -> io::Result<RecordingRecovery> {
+    recover_with_options(root, space, Instant::now() + budget, Some(budget), |_| {
+        Ok(())
+    })
+}
+
+fn offer_path(root: &Path, id: CaptureId) -> PathBuf {
+    root.join("tmp").join(format!("{id}.{OFFER_EXTENSION}"))
+}
+
+/// Pending IDs whose recording publication and journal entry have both been committed.
+/// Returns the journaled capture time for each offer.
+pub fn pending_recovery_offers(root: &Path) -> io::Result<Vec<(CaptureId, u64)>> {
+    let tmp = root.join("tmp");
+    if !crate::safe_capture_directory(root, &tmp)? {
+        return Ok(Vec::new());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(&tmp)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some(OFFER_EXTENSION)
+            && let Some(name) = path.file_stem().and_then(|name| name.to_str())
+            && let Some(id) = CaptureId::parse(name).filter(|id| id.to_text() == name)
+            && matches!(ordinary_file(&path), Ok(true))
+        {
+            ids.insert(id);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(root.join("journal.txt"))?;
+    let replay = mdcap_model::journal::replay(&String::from_utf8_lossy(&bytes));
+    if replay.newer_than_known {
+        return Err(io::Error::other(
+            "The capture journal belongs to a newer mdcap",
+        ));
+    }
+    Ok(replay
+        .captures
+        .into_iter()
+        .filter_map(|capture| {
+            (ids.contains(&capture.id)
+                && capture.kind == mdcap_model::journal::CaptureKind::Recording
+                && capture.finished.is_some())
+            .then_some((capture.id, capture.time_ms))
+        })
+        .collect())
+}
+
+/// Retire intents after the resident has installed the corresponding offer.
+pub fn acknowledge_recovery_offers(root: &Path, ids: &[CaptureId]) -> io::Result<()> {
+    let tmp = root.join("tmp");
+    if !ids.is_empty() && crate::safe_capture_directory(root, &tmp)? {
+        for &id in ids {
+            crate::remove(&offer_path(root, id))?;
+        }
+        crate::sync_dir(&tmp)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,10 +160,21 @@ enum Publication {
     Part(Movie, PreparedPart),
 }
 
+#[cfg(test)]
 fn recover_with(
     root: &Path,
     space: &dyn FreeSpace,
     deadline: Instant,
+    checkpoint: impl Fn(Step) -> io::Result<()>,
+) -> io::Result<RecordingRecovery> {
+    recover_with_options(root, space, deadline, None, checkpoint)
+}
+
+fn recover_with_options(
+    root: &Path,
+    space: &dyn FreeSpace,
+    deadline: Instant,
+    startup_budget: Option<Duration>,
     checkpoint: impl Fn(Step) -> io::Result<()>,
 ) -> io::Result<RecordingRecovery> {
     if check_deadline(Some(deadline)).is_err() {
@@ -137,6 +217,7 @@ fn recover_with(
         root,
         space,
         deadline,
+        startup_budget,
         &checkpoint,
         entries.into_iter().map(|(_, entry)| entry),
         &mut last,
@@ -160,6 +241,7 @@ fn recover_entries(
     root: &Path,
     space: &dyn FreeSpace,
     deadline: Instant,
+    startup_budget: Option<Duration>,
     checkpoint: &impl Fn(Step) -> io::Result<()>,
     entries: impl Iterator<Item = io::Result<PathBuf>>,
     last: &mut Option<CaptureId>,
@@ -197,7 +279,15 @@ fn recover_entries(
                 let Some(claim) = claim_recording_with(root, id, Some(deadline))? else {
                     return Ok(None);
                 };
-                recover_one(root, &claim, space, deadline, checkpoint, &mut report.retry)
+                recover_one(
+                    root,
+                    &claim,
+                    space,
+                    deadline,
+                    startup_budget,
+                    checkpoint,
+                    &mut report.retry,
+                )
             })();
             (id, recovered)
         } else {
@@ -225,7 +315,8 @@ fn recover_one(
     root: &Path,
     claim: &ClaimedRecording,
     space: &dyn FreeSpace,
-    deadline: Instant,
+    mut deadline: Instant,
+    startup_budget: Option<Duration>,
     checkpoint: &impl Fn(Step) -> io::Result<()>,
     retry: &mut Vec<(CaptureId, String)>,
 ) -> io::Result<Option<Finish>> {
@@ -245,7 +336,7 @@ fn recover_one(
         Some(path) if crate::safe_capture_directory(root, path)? => Some(path),
         _ => None,
     };
-    let lock_deadline = deadline.checked_sub(PUBLISH_MARGIN).unwrap_or(deadline);
+    let mut lock_deadline = deadline.checked_sub(PUBLISH_MARGIN).unwrap_or(deadline);
     if claim.state == Deleted {
         // Empty recovery may have been interrupted after journaling Deleted. There is no
         // directory left in that case. Discard cleanup owns Deleted takes that still have files.
@@ -264,7 +355,7 @@ fn recover_one(
             || (claim.state == Unfinished && claim.entry.directory.is_some())
         {
             let _journal = lock_journal_until(root, lock_deadline)?;
-            if recording_state(root, id, deadline)? == claim.state {
+            if claim.current_state(root, deadline)? == claim.state {
                 if claim.state == Unfinished {
                     append_deleted(root, id)?;
                 }
@@ -305,7 +396,7 @@ fn recover_one(
     checkpoint(Step::TempsRemoved)?;
 
     let scan_priority = BackgroundScan::enter();
-    let budget = Some(lock_deadline);
+    let mut budget = Some(lock_deadline);
     let part_index = if has_part {
         index_part(&part, budget)?
     } else {
@@ -326,7 +417,7 @@ fn recover_one(
     if claim.state == Unjournaled || (!has_clip && part_index.is_none()) {
         drop(scan_priority);
         let _journal = lock_journal_until(root, lock_deadline)?;
-        if recording_state(root, id, deadline)? != claim.state {
+        if claim.current_state(root, deadline)? != claim.state {
             return Ok(None);
         }
         let removed = reap_empty_directory(directory, has_part)?;
@@ -340,13 +431,13 @@ fn recover_one(
         return Ok(None);
     }
 
-    let open = |path: &Path| File::open(path).map(|file| CheckedReader::new(file, budget));
+    let open = |path: &Path, budget| File::open(path).map(|file| CheckedReader::new(file, budget));
     let sync_media = |path: &Path| {
         checkpoint(Step::SyncingMedia)?;
         File::options().write(true).open(path)?.sync_all()
     };
     let publication = if has_clip {
-        let mut existing = open(&clip)?;
+        let mut existing = open(&clip, budget)?;
         let (movie, published) = match read_index(&mut existing) {
             Ok(movie) => (movie, Published::Progressive),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -358,7 +449,7 @@ fn recover_one(
             Err(error) => return Err(error),
         };
         if !same_file && let Some(scanned) = &part_index {
-            let mut source = open(&part)?;
+            let mut source = open(&part, budget)?;
             let verified = published == Published::Progressive
                 && verified_rewrite::matches(directory, source.inner(), existing.inner());
             if !verified {
@@ -371,9 +462,21 @@ fn recover_one(
                     .flat_map(|track| &track.samples)
                     .map(|sample| u64::from(sample.size))
                     .sum::<u64>();
-                if lock_deadline.saturating_duration_since(Instant::now())
-                    < finish::streaming_estimate(bytes.saturating_mul(2))
+                let estimate = finish::streaming_estimate(bytes.saturating_mul(2));
+                if let Some(startup_budget) = startup_budget
+                    && estimate.saturating_add(PUBLISH_MARGIN) >= startup_budget
                 {
+                    // A fixed retry budget can never admit this comparison. Give this
+                    // pair its own window; the outer pass keeps its original deadline.
+                    let extra = estimate.saturating_mul(2).saturating_add(startup_budget);
+                    deadline = Instant::now()
+                        .checked_add(extra)
+                        .ok_or_else(payload_budget_error)?;
+                    lock_deadline = deadline - PUBLISH_MARGIN;
+                    budget = Some(lock_deadline);
+                    source = open(&part, budget)?;
+                    existing = open(&clip, budget)?;
+                } else if lock_deadline.saturating_duration_since(Instant::now()) < estimate {
                     return Err(payload_budget_error());
                 }
                 checkpoint(Step::ComparingPayload)?;
@@ -427,7 +530,7 @@ fn recover_one(
     // No long scan or rewrite runs with the journal locked. Recheck for a tombstone before
     // publication, and keep the claim until the journal and marker updates are durable.
     let _journal = lock_journal_until(root, lock_deadline)?;
-    let state = recording_state(root, id, deadline)?;
+    let state = claim.current_state(root, deadline)?;
     if state == Deleted {
         return Err(unrecoverable("recording was deleted during recovery"));
     }
@@ -453,6 +556,12 @@ fn recover_one(
             finish
         }
     };
+    if startup_budget.is_some() {
+        // An intent without Finished is invisible to the resident. Sync it first so
+        // a crash after Finished cannot lose the pending offer.
+        crate::replace_small(&offer_path(root, id), b"")?;
+        crate::sync_dir(&root.join("tmp"))?;
+    }
     append_finished(root, id, &finished, vec![])?;
     in_finish(finish::Step::Journaled)?;
     if let Err(error) = retire_published() {

@@ -11,7 +11,8 @@ real `mdcap-app.exe`.
 | Command line | Started | When |
 |---|---|---|
 | `mdcap-app.exe shot --standby` | in the resident's kill-on-close job, no window, stdin and stdout piped | at start, and after each `done` or failure |
-| `mdcap-app.exe ui --open <capture id>` | **outside** the job, no inherited handles | the shot child said `done <id> opened-in-editor` |
+| `mdcap-app.exe recover-recordings` | in the resident's kill-on-close job, below-normal priority, stdin and stdout piped | after the first standby-ready event |
+| `mdcap-app.exe ui --open <capture id>` | **outside** the job, no inherited handles | the shot child said `done <id> opened-in-editor`, or the user opens a recovered clip |
 | `mdcap-app.exe pin --add <capture id>` | **outside** the job, no inherited handles | the shot child said `done <id> pinned` |
 
 The resident starts `pin --add` every time; a `pin` process already running is expected to take
@@ -128,8 +129,10 @@ Marked **(owner)** where the owner decided in the review of round 1.
   `done` is killed.
 - **After `done` (owner):** the capture is over; the next standby child starts at once and the
   next hotkey is accepted. A press between `shot` and `done` is ignored and logged.
-- **The job (owner):** only `shot` children are in the kill-on-close job; the resident starts
-  `ui` and `pin` itself, outside it.
+- **The job (owner):** `shot` and startup recovery children are in the kill-on-close job.
+  The resident starts `ui` and `pin` outside it. Startup recovery keeps pending offers on disk
+  until the resident installs the offer and acknowledges it. An isolated resident passes its
+  library root when it opens a recovered clip.
 - **The failure count (owner):** reset when a ready child serves a key.
 - **The gap:** the child already starting is the fresh child; the press waits on it rather than
   starting a second one.

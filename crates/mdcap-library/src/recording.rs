@@ -21,7 +21,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use mdcap_model::{
@@ -344,6 +344,7 @@ pub struct ClaimedRecording {
     /// What the marker says.
     pub entry: UnfinishedRecording,
     pub(crate) state: RecordingState,
+    journal_stamp: Option<JournalStamp>,
     lease: File,
 }
 
@@ -351,6 +352,39 @@ impl ClaimedRecording {
     /// The locked marker file, held until R3b has finished with the recording.
     pub fn lease(&self) -> &File {
         &self.lease
+    }
+
+    /// Revalidate under the journal lock, reusing the claim's replay when no writer changed it.
+    pub(crate) fn current_state(
+        &self,
+        root: &Path,
+        deadline: Instant,
+    ) -> io::Result<RecordingState> {
+        let live = File::open(root.join("journal.txt")).and_then(|file| JournalStamp::read(&file));
+        if let Ok(stamp) = live
+            && self.journal_stamp == Some(stamp)
+        {
+            return Ok(self.state);
+        }
+        recording_state(root, self.entry.id, deadline)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JournalStamp {
+    identity: (u64, u128),
+    bytes: u64,
+    modified: SystemTime,
+}
+
+impl JournalStamp {
+    fn read(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            identity: crate::verified_rewrite::file_identity(file)?,
+            bytes: metadata.len(),
+            modified: metadata.modified()?,
+        })
     }
 }
 
@@ -463,10 +497,17 @@ pub(crate) fn lock_journal_until(root: &Path, deadline: Instant) -> io::Result<F
 /// Reads the journal; the caller holds the journal lock. Refuses a newer journal.
 fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
     let bytes = read_journal(root)?.1;
+    parse_ids(&bytes, deadline)
+}
+
+fn parse_ids(bytes: &[u8], deadline: Option<Instant>) -> io::Result<JournalIds> {
     check_deadline(deadline)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let replayed = journal::replay(&text);
-    if replayed.newer_than_known {
+    let text = String::from_utf8_lossy(bytes);
+    let first = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    if journal::replay(first).newer_than_known {
         return Err(io::Error::other(
             "The capture journal belongs to a newer mdcap",
         ));
@@ -474,12 +515,7 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
     let mut ids = JournalIds {
         created: BTreeMap::new(),
         deleted: BTreeSet::new(),
-        recordings: replayed
-            .captures
-            .into_iter()
-            .filter(|capture| capture.kind == CaptureKind::Recording)
-            .map(|capture| (capture.id, capture.finished.map(|finish| finish.bytes)))
-            .collect(),
+        recordings: BTreeMap::new(),
     };
     for line in text.lines() {
         check_deadline(deadline)?;
@@ -488,7 +524,17 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
                 ids.deleted.insert(id);
             }
             Ok(Record::Created { id, kind, .. }) => {
-                ids.created.entry(id).or_insert(kind);
+                if let std::collections::btree_map::Entry::Vacant(entry) = ids.created.entry(id) {
+                    if kind == CaptureKind::Recording {
+                        ids.recordings.insert(id, None);
+                    }
+                    entry.insert(kind);
+                }
+            }
+            Ok(Record::Finished { id, bytes, .. }) => {
+                if let Some(finished) = ids.recordings.get_mut(&id) {
+                    *finished = Some(bytes);
+                }
             }
             _ => {}
         }
@@ -595,8 +641,27 @@ pub(crate) fn claim_recording_with(
         Err(fs::TryLockError::WouldBlock) => return Ok(None),
         Err(fs::TryLockError::Error(error)) => return Err(error),
     }
-    let ids = read_ids(root, deadline)?;
     let directory = marker_directory(root, &mut file, id)?;
+    // No cooperating writer can take this lease while parsing the journal. For startup,
+    // let screenshots and reservations use the journal lock during the full replay.
+    let (ids, journal_stamp) = if deadline.is_some() {
+        drop(_lock);
+        let mut bytes = Vec::new();
+        let stamp = match File::open(root.join("journal.txt")) {
+            Ok(mut journal) => {
+                let before = JournalStamp::read(&journal).ok();
+                journal.read_to_end(&mut bytes)?;
+                before.filter(|stamp| {
+                    stamp.bytes == bytes.len() as u64 && JournalStamp::read(&journal).ok() == before
+                })
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        (parse_ids(&bytes, deadline)?, stamp)
+    } else {
+        (read_ids(root, deadline)?, None)
+    };
     Ok(Some(ClaimedRecording {
         entry: UnfinishedRecording {
             id,
@@ -607,6 +672,7 @@ pub(crate) fn claim_recording_with(
             leased: true,
         },
         state: ids.state(id),
+        journal_stamp,
         lease: file,
     }))
 }

@@ -1450,16 +1450,19 @@ fn is_screenshot(root: &Path, id: CaptureId) -> bool {
     matches!(mdcap_library::capture_by_id(root, id), Ok(Some(c)) if c.kind == CaptureKind::Screenshot)
 }
 pub fn run(args: Vec<OsString>) -> i32 {
-    let [flag, id] = args.as_slice() else {
-        return mdcap_proto::exit::BAD_ARGUMENTS;
-    };
-    let Some(id) = id.to_str().and_then(CaptureId::parse) else {
-        return mdcap_proto::exit::BAD_ARGUMENTS;
+    let ([flag, id], root) = match args.as_slice() {
+        [flag, id] => ([flag, id], mdcap_library::default_root()),
+        [flag, id, library, path] if library == "--library" => {
+            ([flag, id], Ok(PathBuf::from(path)))
+        }
+        _ => return mdcap_proto::exit::BAD_ARGUMENTS,
     };
     if flag != "--open" {
         return mdcap_proto::exit::BAD_ARGUMENTS;
     }
-    let root = mdcap_library::default_root();
+    let Some(id) = id.to_str().and_then(CaptureId::parse) else {
+        return mdcap_proto::exit::BAD_ARGUMENTS;
+    };
     if root.as_ref().is_ok_and(|root| is_screenshot(root, id)) {
         eprintln!("screenshot editor not built yet");
         return mdcap_proto::exit::OK;
@@ -1505,6 +1508,23 @@ mod tests {
     use mdcap_model::journal::{self, CaptureKind, Record};
     use std::fs;
     struct Fixture(PathBuf);
+
+    #[test]
+    fn isolated_editor_reads_the_explicit_library() {
+        let fixture = Fixture::new();
+        let id = CaptureId::new(42, 0);
+        fixture.add_kind(id, b"", CaptureKind::Screenshot);
+        assert_eq!(
+            run(vec![
+                "--open".into(),
+                id.to_text().into(),
+                "--library".into(),
+                fixture.0.as_os_str().into(),
+            ]),
+            mdcap_proto::exit::OK
+        );
+    }
+
     impl Fixture {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(

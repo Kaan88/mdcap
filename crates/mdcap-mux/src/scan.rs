@@ -477,7 +477,9 @@ fn traf_prefix(bytes: &[u8], size: u32, media_offset: u32) -> Option<u32> {
     bytes
         .get(64..)
         .unwrap_or_default()
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .try_fold(media_offset, |offset, sample| {
             let size = be32(sample, 4)?;
             (size != 0).then(|| offset.checked_add(size)).flatten()

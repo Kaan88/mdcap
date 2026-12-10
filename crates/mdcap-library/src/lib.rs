@@ -2173,7 +2173,10 @@ pub use finish::{
     finish_recording, finish_recording_with_drops,
 };
 mod recovery;
-pub use recovery::{RecordingRecovery, RecoveredRecording, recover_recordings};
+pub use recovery::{
+    RecordingRecovery, RecoveredRecording, acknowledge_recovery_offers, pending_recovery_offers,
+    recover_recordings, recover_startup_recordings,
+};
 mod recording;
 mod verified_rewrite;
 pub use recording::{

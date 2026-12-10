@@ -405,6 +405,74 @@ fn unverified_payload_pair_is_deferred_when_its_comparison_budget_expires() {
 }
 
 #[test]
+fn startup_keeps_the_offer_across_an_interruption_after_journaling() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(FIXTURE));
+    let budget = Duration::from_secs(10);
+    let interrupted = recover_with_options(
+        &root.0,
+        &PLENTY,
+        Instant::now() + budget,
+        Some(budget),
+        |step| {
+            if step == Step::Finish(finish::Step::Journaled) {
+                assert!(
+                    pending_recovery_offers(&root.0)
+                        .unwrap()
+                        .iter()
+                        .any(|(id, _)| *id == take.id)
+                );
+                return Err(io::Error::other("interrupted before sending"));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(interrupted.recovered.is_empty());
+    assert_eq!(root.finished().len(), 1);
+    assert!(
+        recover_startup_recordings(&root.0, &PLENTY, budget)
+            .unwrap()
+            .recovered
+            .is_empty()
+    );
+    let pending = pending_recovery_offers(&root.0).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, take.id);
+    acknowledge_recovery_offers(&root.0, &[take.id]).unwrap();
+    assert!(pending_recovery_offers(&root.0).unwrap().is_empty());
+}
+
+#[test]
+fn an_over_budget_published_pair_has_a_startup_verification_window() {
+    let mut data = four_fragments();
+    let moof = *box_starts(&data, b"moof").last().unwrap();
+    let mdat = *box_starts(&data, b"mdat").last().unwrap();
+    let trun = moof
+        + data[moof..mdat]
+            .windows(4)
+            .position(|tag| tag == b"trun")
+            .unwrap();
+    let extra = 8 << 20;
+    for at in [mdat, trun + 20] {
+        let original = u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+        data[at..at + 4].copy_from_slice(&(original + extra).to_be_bytes());
+    }
+    data.resize(data.len() + extra as usize, 0);
+    let root = Root::new();
+    let take = Take::interrupted_finish_of(&root, finish::Step::Published, &PLENTY, &data);
+    verified_rewrite::remove(&take.directory).unwrap();
+
+    let budget = Duration::from_millis(750);
+    let bounded = recover_recordings(&root.0, &PLENTY, Instant::now() + budget).unwrap();
+    assert!(
+        matches!(bounded.retry.as_slice(), [(id, detail)] if *id == take.id && detail.contains("insufficient time"))
+    );
+    let startup = recover_startup_recordings(&root.0, &PLENTY, budget).unwrap();
+    take.assert_offered(&root, startup, Published::Progressive);
+}
+
+#[test]
 fn two_names_for_the_same_fragmented_file_need_no_payload_comparison() {
     let root = Root::new();
     let take = Take::abandoned(&root, Some(FIXTURE));
@@ -1115,6 +1183,7 @@ fn directory_iteration_errors_keep_prior_results_and_allow_later_recovery() {
         &root.0,
         &PLENTY,
         Instant::now() + TIMEOUT,
+        None,
         &|_| Ok(()),
         entries.into_iter(),
         &mut None,

@@ -1,16 +1,27 @@
 //! Startup recovery child scheduling, shared by the resident and headless integration tests.
 
-use std::path::{Path, PathBuf};
+use std::{
+    os::windows::io::AsRawHandle,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread::JoinHandle,
+};
 
 pub use crate::recovery::Offer;
 use mdcap_model::ids::CaptureId;
-use mdcap_proto::{args::RECOVER_RECORDINGS, recovery::Event};
-use windows::Win32::Foundation::HANDLE;
+use mdcap_proto::{
+    args::RECOVER_RECORDINGS,
+    recovery::{ACKNOWLEDGED, Event},
+};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 use super::child::{Child, Job};
 
 pub struct StartupRecovery {
     args: Option<Vec<String>>,
+    library: Option<PathBuf>,
+    launch: Option<JoinHandle<Result<Child, String>>>,
     worker: Option<(Child, crate::recovery::Batch)>,
 }
 
@@ -18,6 +29,8 @@ pub struct StartupRecovery {
 pub struct Update {
     pub log: Vec<String>,
     pub exit: Option<u32>,
+    pub started: Option<u32>,
+    pub ready: bool,
     completed: Option<crate::recovery::Batch>,
 }
 
@@ -29,7 +42,7 @@ impl Update {
 
 impl StartupRecovery {
     pub fn new(instance: Option<String>, library: Option<PathBuf>) -> Self {
-        let args = match (instance, library) {
+        let args = match (instance, library.as_ref()) {
             (None, None) => Some(vec![RECOVER_RECORDINGS.into()]),
             (Some(instance), Some(library)) => Some(vec![
                 RECOVER_RECORDINGS.into(),
@@ -40,31 +53,79 @@ impl StartupRecovery {
             ]),
             _ => None,
         };
-        Self { args, worker: None }
+        Self {
+            args,
+            library,
+            launch: None,
+            worker: None,
+        }
     }
 
-    pub fn standby_ready(&mut self, app: &Path, job: &Job) -> Result<Option<u32>, String> {
+    pub(crate) fn library(&self) -> Option<&Path> {
+        self.library.as_deref()
+    }
+
+    pub fn standby_ready(&mut self, app: &Path, job: &Arc<Job>) -> Result<bool, String> {
         let Some(args) = self.args.take() else {
-            return Ok(None);
+            return Ok(false);
         };
-        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        let child = Child::start_recovery(app, job, &args)?;
-        let pid = child.pid;
-        self.worker = Some((child, crate::recovery::Batch::default()));
-        Ok(Some(pid))
+        let app = app.to_path_buf();
+        let job = Arc::clone(job);
+        self.launch = Some(
+            std::thread::Builder::new()
+                .name("recovery-launch".into())
+                .spawn(move || {
+                    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+                    Child::start_recovery(&app, &job, &args)
+                })
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(true)
     }
 
     pub fn wait_handles(&self) -> impl Iterator<Item = HANDLE> {
-        self.worker
+        self.launch
             .iter()
-            .flat_map(|(child, _)| child.wait_handles().into_iter().map(|(handle, _)| handle))
+            .map(|launch| HANDLE(launch.as_raw_handle()))
+            .chain(
+                self.worker.iter().flat_map(|(child, _)| {
+                    child.wait_handles().into_iter().map(|(handle, _)| handle)
+                }),
+            )
+    }
+
+    pub fn acknowledge(&mut self) -> Result<(), String> {
+        self.worker
+            .as_mut()
+            .ok_or_else(|| "recovery worker already exited".to_owned())?
+            .0
+            .write(ACKNOWLEDGED)
     }
 
     pub fn poll(&mut self) -> Update {
-        let Some((child, batch)) = &mut self.worker else {
-            return Update::default();
-        };
         let mut result = Update::default();
+        // SAFETY: the thread handle is owned by the pending launch. Joining a signalled
+        // thread cannot wait for process creation on the resident's message thread.
+        if self.launch.as_ref().is_some_and(|launch| unsafe {
+            WaitForSingleObject(HANDLE(launch.as_raw_handle()), 0) == WAIT_OBJECT_0
+        }) {
+            match self.launch.take().unwrap().join() {
+                Ok(Ok(mut child)) => {
+                    child.read();
+                    result.started = Some(child.pid);
+                    self.worker = Some((child, crate::recovery::Batch::default()));
+                }
+                Ok(Err(error)) => result
+                    .log
+                    .push(format!("recording recovery: could not start: {error}")),
+                Err(_) => result
+                    .log
+                    .push("recording recovery: launch worker panicked".into()),
+            }
+        }
+        let Some((child, batch)) = &mut self.worker else {
+            return result;
+        };
         let exited = child.has_exited();
         let lines = if exited {
             child.drain_now()
@@ -75,6 +136,10 @@ impl StartupRecovery {
         };
         for line in lines {
             match Event::decode(&line) {
+                Ok(Event::OfferReady) => {
+                    result.ready = true;
+                    result.completed = Some(std::mem::take(batch));
+                }
                 Ok(event) => result.log.extend(batch.receive(event)),
                 Err(error) => result
                     .log
@@ -83,7 +148,6 @@ impl StartupRecovery {
         }
         if exited {
             result.exit = Some(child.exit_code());
-            result.completed = Some(std::mem::take(batch));
             self.worker = None;
         }
         result

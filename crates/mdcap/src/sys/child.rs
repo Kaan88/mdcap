@@ -11,7 +11,7 @@
 //! queue, in `MsgWaitForMultipleObjectsEx`. So the child's lines are read by the one resident
 //! thread with no reader thread and no polling: the thread sleeps until a line arrives, the child
 //! exits, or a message comes. This was chosen over a blocked reader thread per child because it
-//! keeps the resident at one thread at all times, which the idle requirement asks for, and makes
+//! keeps the resident at one thread while idle, which the idle requirement asks for, and makes
 //! the order of events (a line before the exit that followed it) one thread's order.
 //!
 //! Deliberately not here: what the lines mean (that is `mdcap-proto` and the standby machine).
@@ -41,8 +41,11 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    CreateEventW, CreateProcessW, GetExitCodeProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -50,6 +53,12 @@ use super::{Owned, wide};
 
 /// The job object every child is put into.
 pub struct Job(Owned);
+
+// SAFETY: Windows job handles can be used and closed from any thread. The handle
+// stays owned while a launch borrows it, and assignment only changes kernel state.
+unsafe impl Send for Job {}
+// SAFETY: Sharing a job only permits reading its handle and assigning processes to it.
+unsafe impl Sync for Job {}
 
 impl Job {
     /// A job that kills its processes when its last handle closes.
@@ -90,20 +99,57 @@ pub struct Child {
     pub exited: bool,
 }
 
+// SAFETY: The kernel uses the boxed buffer and OVERLAPPED at stable addresses. Moving
+// the sole owner between threads preserves these addresses and the cancellation on drop.
+unsafe impl Send for Child {}
+
 static PIPE_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+struct ProcessAttributes {
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _storage: Vec<usize>,
+}
+
+impl ProcessAttributes {
+    fn new() -> windows::core::Result<Self> {
+        let mut bytes = 0;
+        // SAFETY: the first call obtains the required allocation size, and the second
+        // initializes it in storage that stays live until DeleteProcThreadAttributeList.
+        unsafe {
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut bytes);
+            let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+            InitializeProcThreadAttributeList(Some(list), 1, None, &mut bytes)?;
+            Ok(Self {
+                list,
+                _storage: storage,
+            })
+        }
+    }
+}
+
+impl Drop for ProcessAttributes {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialized in the owned allocation and is deleted once.
+        unsafe { DeleteProcThreadAttributeList(self.list) };
+    }
+}
 
 impl Child {
     /// Start `app shot --standby` in `job`, with its output read by overlapped reads.
     pub fn start(app: &Path, job: &Job) -> Result<Child, String> {
-        Self::start_with_args(
+        let mut child = Self::start_with_args(
             app,
             job,
             &[mdcap_proto::args::SHOT, mdcap_proto::args::STANDBY],
             PROCESS_CREATION_FLAGS(0),
-        )
+        )?;
+        child.read();
+        Ok(child)
     }
 
-    /// The recovery child uses the same job and event-driven output as the capture child.
+    /// Start the recovery process on the launch thread. Its first read is armed on the
+    /// resident thread because Windows cancels I/O still pending when the issuer exits.
     pub fn start_recovery(app: &Path, job: &Job, args: &[&str]) -> Result<Child, String> {
         Self::start_with_args(app, job, args, BELOW_NORMAL_PRIORITY_CLASS)
     }
@@ -187,13 +233,30 @@ impl Child {
             )?
         });
 
-        let startup = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: child_in.raw(),
-            hStdOutput: child_out.raw(),
-            hStdError: child_err.raw(),
-            ..Default::default()
+        let inherited = [child_in.raw(), child_out.raw(), child_err.raw()];
+        let attributes = ProcessAttributes::new()?;
+        // Explicitly allow only this child's pipes, even while another child is starting.
+        unsafe {
+            UpdateProcThreadAttribute(
+                attributes.list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(inherited.as_ptr().cast()),
+                size_of_val(&inherited),
+                None,
+                None,
+            )?
+        };
+        let startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as u32,
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: child_in.raw(),
+                hStdOutput: child_out.raw(),
+                hStdError: child_err.raw(),
+                ..Default::default()
+            },
+            lpAttributeList: attributes.list,
         };
         let app_text = app.to_string_lossy();
         let args = args
@@ -213,10 +276,10 @@ impl Child {
                 None,
                 None,
                 true,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED | flags,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | flags,
                 None,
                 PCWSTR::null(),
-                &startup,
+                &startup.StartupInfo,
                 &mut info,
             )?
         };
@@ -237,7 +300,7 @@ impl Child {
         drop(thread);
         // The child's ends now belong to the child.
         drop((child_in, child_out, child_err));
-        let mut child = Child {
+        Ok(Child {
             pid: info.dwProcessId,
             process,
             stdin: Some(our_in),
@@ -249,13 +312,11 @@ impl Child {
             reading: false,
             ended: false,
             exited: false,
-        };
-        child.read();
-        Ok(child)
+        })
     }
 
     /// Start the next overlapped read, unless the output has ended.
-    fn read(&mut self) {
+    pub(super) fn read(&mut self) {
         if self.ended || self.reading {
             return;
         }
@@ -513,6 +574,31 @@ impl Drop for Child {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_child_does_not_inherit_another_launchs_pipes() {
+        use windows::Win32::{Foundation::ERROR_BROKEN_PIPE, System::Pipes::PeekNamedPipe};
+
+        let mut read = HANDLE::default();
+        let mut write = HANDLE::default();
+        let inherit = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            bInheritHandle: true.into(),
+            ..Default::default()
+        };
+        // SAFETY: the pipe outputs and attributes are live for this call.
+        unsafe { CreatePipe(&mut read, &mut write, Some(&inherit), 0) }.unwrap();
+        let (read, write) = (Owned(read), Owned(write));
+        let app = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/cmd.exe");
+        let job = Job::new().unwrap();
+        let mut child = Child::start_recovery(&app, &job, &["/D", "/Q"]).unwrap();
+        drop(write);
+        // SAFETY: a zero-length peek on our pipe observes EOF without waiting.
+        let result = unsafe { PeekNamedPipe(read.raw(), None, 0, None, None, None) };
+        child.kill();
+        assert_eq!(result.unwrap_err().code(), ERROR_BROKEN_PIPE.to_hresult());
+    }
 
     #[test]
     fn recovery_child_starts_at_below_normal_priority() {
