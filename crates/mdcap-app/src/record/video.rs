@@ -421,8 +421,17 @@ impl Session {
                 if effect == Effect::Discard
                     && let Some(recording) = &self.recording
                 {
-                    request_recording_discard(&self.root, recording)
-                        .map_err(|e| io_diagnostic("request discard", e))?;
+                    request_recording_discard(&self.root, recording).map_err(|error| {
+                        if recording.discard_revoked(&self.root).unwrap_or(false) {
+                            Reason::DiscardPending {
+                                operation: "request discard".into(),
+                                detail: error.to_string(),
+                                code: error.raw_os_error(),
+                            }
+                        } else {
+                            io_diagnostic("request discard", error)
+                        }
+                    })?;
                 }
                 self.close_pipeline(notify, true);
                 if let Some(recording) = &self.recording {
@@ -449,9 +458,10 @@ impl Session {
                     // The volume may still be stuck in the writer. Leave its lease and files alone.
                     return Ok(None);
                 }
-                // Salvage is available when there is no durable discard intent.
+                // Either durable record authorizes startup to finish the discard.
                 if self.recording.as_ref().is_some_and(|recording| {
                     recording.discard_requested(&self.root).unwrap_or(true)
+                        || recording.discard_revoked(&self.root).unwrap_or(true)
                 }) {
                     self.close_pipeline(notify, true);
                     return Ok(None);

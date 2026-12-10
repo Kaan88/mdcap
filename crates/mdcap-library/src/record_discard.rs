@@ -188,22 +188,32 @@ fn install_intent(
             if empty {
                 verify_empty(&started.directory, &intent, None)?;
             }
-            for entry in fs::read_dir(&started.directory)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if let Some(name) = name.to_str().filter(|name| is_cuts_artifact(name))
-                    && let Ok(Some(file)) = open_for_removal(&entry.path())
-                    && let Ok(identity) = OwnedFile::of(&file)
-                {
-                    intent.files.insert(name.to_owned(), identity);
-                }
-            }
+            collect_cuts(&started.directory, &mut intent, None)?;
         }
         save_intent(&path, &intent)?;
         intent
     };
     sync_dir(&tmp)?;
     Ok(intent)
+}
+
+fn collect_cuts(
+    directory: &Path,
+    intent: &mut Intent,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        check_deadline(deadline)?;
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(name) = name.to_str().filter(|name| is_cuts_artifact(name))
+            && let Ok(Some(file)) = open_for_removal(&entry.path())
+            && let Ok(identity) = OwnedFile::of(&file)
+        {
+            intent.files.insert(name.to_owned(), identity);
+        }
+    }
+    Ok(())
 }
 
 fn started_intent(started: &StartedRecording, relative: &str, empty: bool) -> Intent {
@@ -497,6 +507,19 @@ pub(crate) fn recover_revoked_discard(
             }
         }
         intent.files = verified;
+        collect_cuts(directory, &mut intent, Some(deadline))?;
+        for entry in fs::read_dir(directory)? {
+            check_deadline(Some(deadline))?;
+            let entry = entry?;
+            let name = entry.file_name();
+            if !entry.file_type()?.is_dir()
+                && !name
+                    .to_str()
+                    .is_some_and(|name| intent.files.contains_key(name))
+            {
+                log_preserved(root, id, &name.to_string_lossy());
+            }
+        }
     }
     save_intent(&intent_path(root, id), &intent)?;
     sync_dir(&root.join("tmp"))?;
@@ -538,6 +561,7 @@ fn complete(
                 && fs::symlink_metadata(&path)
                     .is_ok_and(|meta| !meta.is_file() || is_reparse_point(&meta))
             {
+                log_preserved(root, id, name);
                 continue;
             }
             match open_owned_for_removal(&path, identity) {
@@ -547,6 +571,7 @@ fn complete(
                     if !deleted {
                         return Err(io::Error::other(error));
                     }
+                    log_preserved(root, id, name);
                 }
                 Err(error) => return Err(error),
             }
@@ -587,6 +612,13 @@ fn complete(
     checkpoint(Step::MarkerRemoved)?;
     retire_intent(root, id)?;
     checkpoint(Step::IntentRemoved)
+}
+
+fn log_preserved(root: &Path, id: CaptureId, name: &str) {
+    crate::completion_log(
+        root,
+        &format!("{id}: discard preserved {name} because its identity could not be verified"),
+    );
 }
 
 fn open_for_removal(path: &Path) -> io::Result<Option<File>> {

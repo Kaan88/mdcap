@@ -257,15 +257,19 @@ pub(super) fn find_file_by_id(volume: &Path, expected: (u64, u128), length: u64)
     {
         return FileLookup::Unavailable;
     }
-    let Some(relative) = file_path(&file, VOLUME_NAME_NONE) else {
+    lookup_path(|format| file_path(&file, format))
+}
+
+fn lookup_path(
+    file_path: impl Fn(GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<PathBuf>,
+) -> FileLookup {
+    let Some(relative) = file_path(VOLUME_NAME_NONE) else {
         return FileLookup::Unavailable;
     };
     if is_recycle_bin_path(&relative) {
         return FileLookup::Recycled;
     }
-    file_path(&file, VOLUME_NAME_DOS)
-        .or_else(|| file_path(&file, VOLUME_NAME_GUID))
-        .map_or(FileLookup::Unavailable, FileLookup::Found)
+    file_path(VOLUME_NAME_DOS).map_or(FileLookup::Unavailable, FileLookup::Found)
 }
 
 fn file_path(file: &File, format: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<PathBuf> {
@@ -296,6 +300,21 @@ fn the_recycle_bin_must_be_at_the_root_of_the_volume() {
     assert!(!is_recycle_bin_path(Path::new(
         r"\$Recycle.Bin backup\clip.mp4"
     )));
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_with_only_a_volume_guid_path_stays_pending() {
+    let result = lookup_path(|format| {
+        if format == VOLUME_NAME_NONE {
+            Some(PathBuf::from(r"\Videos\clip.mp4"))
+        } else if format == VOLUME_NAME_GUID {
+            Some(PathBuf::from(r"\\?\Volume{a}\Videos\clip.mp4"))
+        } else {
+            None
+        }
+    });
+    assert!(matches!(result, FileLookup::Unavailable));
 }
 
 /// Whether a file system keeps a file's ID when the file is renamed inside a volume. FAT and

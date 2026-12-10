@@ -231,6 +231,8 @@ fn recovering_a_revoked_unfinished_take_preserves_a_replaced_part() {
     let moved = root.0.join("moved.part.mp4");
     fs::rename(&take.part, &moved).unwrap();
     fs::write(&take.part, b"replacement").unwrap();
+    let cuts = take.directory.join("cuts.txt");
+    fs::write(&cuts, b"trim").unwrap();
     recording.release();
 
     let report = root.pass(&PLENTY);
@@ -240,6 +242,12 @@ fn recovering_a_revoked_unfinished_take_preserves_a_replaced_part() {
     );
     assert!(crate::capture_by_id(&root.0, take.id).unwrap().is_none());
     assert_eq!(fs::read(&take.part).unwrap(), b"replacement");
+    assert!(!cuts.exists(), "discard left a cuts artifact");
+    let log = fs::read_to_string(root.0.join("completion.log")).unwrap();
+    assert!(
+        log.contains("clip.part.mp4") && log.contains("preserved"),
+        "{log}"
+    );
     assert_eq!(fs::read(moved).unwrap(), FIXTURE);
     assert!(!take.marker.exists());
     assert!(!crate::recording::discard_export_revocation(&root.0, take.id).exists());

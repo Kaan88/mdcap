@@ -2121,9 +2121,10 @@ fn a_confirmed_discard_whose_intent_fails_stays_out_of_completion() {
 }
 
 #[test]
-fn failure_to_record_discard_intent_reports_discard_failed_with_the_kept_duration() {
+fn failure_to_record_discard_intent_leaves_discard_for_startup_without_publishing() {
     let mut take = MediaTake::start(None, None);
-    take.drive(|s, settled| settled && s.durable.fragments > 0);
+    let running = take.drive(|s, settled| settled && s.durable.fragments > 0);
+    let id = running.capture_id.unwrap();
     let locked = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2133,21 +2134,39 @@ fn failure_to_record_discard_intent_reports_discard_failed_with_the_kept_duratio
     take.discard();
     let failed = take.drive(|s, _| s.phase == Phase::Failed);
     assert!(
-        matches!(failed.reason, Some(Reason::DiscardFailed { operation, .. }) if operation == "request discard")
+        matches!(failed.reason, Some(Reason::DiscardPending { operation, .. }) if operation == "request discard")
     );
     assert_eq!(failed.kept_100ns, None);
     drop(locked);
-    let kept = take.settled();
-    assert_eq!(kept.phase, Phase::Failed);
-    let duration = take.movie().video().unwrap().end_100ns() as u64;
-    assert_eq!(kept.kept_100ns, Some(duration));
-    assert!(matches!(kept.reason, Some(Reason::DiscardFailed { .. })));
+    let failed = take.settled();
+    assert_eq!(failed.phase, Phase::Failed);
+    assert_eq!(failed.kept_100ns, None);
+    assert!(
+        !files(&take.root)
+            .iter()
+            .any(|path| path.file_name().unwrap() == mdcap_library::CLIP_FILE)
+    );
     assert!(take.host.completion.is_none());
     drop(take.host);
     assert!(
         mdcap_library::pending_completions(&take.root)
             .unwrap()
             .is_empty()
+    );
+    let report = mdcap_library::recover_startup_recordings(
+        &take.root,
+        &mdcap_library::SystemFreeSpace,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(
+        report.recovered.is_empty() && report.retry.is_empty() && report.unrecoverable.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        mdcap_library::capture_by_id(&take.root, id)
+            .unwrap()
+            .is_none()
     );
     std::fs::remove_dir_all(take.root).unwrap();
 }

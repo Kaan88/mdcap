@@ -427,7 +427,10 @@ impl<W: Effects> Host<W> {
             WorkerEvent::PrefixKept { .. }
                 if !matches!(
                     self.recorder.status().reason,
-                    Some(mdcap_model::recording::Reason::DiscardFailed { .. })
+                    Some(
+                        mdcap_model::recording::Reason::DiscardFailed { .. }
+                            | mdcap_model::recording::Reason::DiscardPending { .. }
+                    )
                 ) =>
             {
                 Some(false)

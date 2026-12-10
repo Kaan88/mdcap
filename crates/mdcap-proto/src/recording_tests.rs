@@ -1216,9 +1216,29 @@ fn discard_failure_carries_diagnostics_and_the_published_duration() {
 }
 
 #[test]
+fn a_durable_pending_discard_carries_diagnostics_without_a_kept_duration() {
+    let message = FromRecorder::Status(Status {
+        reason: Some(Reason::DiscardPending {
+            operation: "request discard".into(),
+            detail: "journal busy".into(),
+            code: Some(33),
+        }),
+        ..populated_status(Phase::Failed)
+    });
+    assert!(
+        message
+            .encode()
+            .unwrap()
+            .contains("\tdiscard-pending\trequest discard\tjournal busy\t33")
+    );
+    response_round_trip(message);
+}
+
+#[test]
 fn unknown_reason_kinds_cannot_collide_with_the_typed_reason_words() {
     for kind in [
         "discard-failed",
+        "discard-pending",
         "disk-low",
         "target-closed",
         "target-minimized",

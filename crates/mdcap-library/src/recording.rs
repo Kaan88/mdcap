@@ -179,9 +179,14 @@ impl StartedRecording {
         Arc::strong_count(&self.lease) == 1
     }
 
-    /// Whether a confirmed discard is already durable for this recording.
+    /// Whether a full discard intent has been saved.
     pub fn discard_requested(&self, root: &Path) -> io::Result<bool> {
         discard::intent_path(root, self.id).try_exists()
+    }
+
+    /// Whether the worker has saved a confirmed discard for startup recovery.
+    pub fn discard_revoked(&self, root: &Path) -> io::Result<bool> {
+        discard_export_revocation(root, self.id).try_exists()
     }
 
     /// Removes the marker and syncs its directory while holding the lease. The journal lock

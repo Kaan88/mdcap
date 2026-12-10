@@ -74,6 +74,21 @@ impl RecordingView {
             )),
             (
                 Phase::Failed,
+                Some(Reason::DiscardPending {
+                    operation,
+                    detail,
+                    code,
+                }),
+                _,
+            ) => Some((
+                11,
+                Notice {
+                    text: "Discard will finish the next time mdcap starts.".into(),
+                    detail: Some(diagnostic(operation, detail, *code)),
+                },
+            )),
+            (
+                Phase::Failed,
                 Some(Reason::DiscardFailed {
                     operation,
                     detail,
@@ -341,7 +356,10 @@ impl RecordingView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdcap_model::{keytable::Mode, recording::{AttemptId, Recorder}};
+    use mdcap_model::{
+        keytable::Mode,
+        recording::{AttemptId, Recorder},
+    };
     #[test]
     fn controls_failure_notifies_once_while_recording() {
         let mut view = RecordingView::default();
@@ -485,6 +503,23 @@ mod tests {
         );
         failed.sequence += 1;
         assert!(view.update(failed, 2).is_none());
+    }
+
+    #[test]
+    fn a_durable_pending_discard_announces_startup_recovery() {
+        let mut view = RecordingView::default();
+        let mut failed = status(Phase::Failed);
+        failed.reason = Some(Reason::DiscardPending {
+            operation: "request discard".into(),
+            detail: "journal busy".into(),
+            code: None,
+        });
+        let notice = view.update(failed, 0).unwrap();
+        assert_eq!(
+            notice.text,
+            "Discard will finish the next time mdcap starts."
+        );
+        assert!(notice.detail.unwrap().contains("journal busy"));
     }
 
     #[test]
