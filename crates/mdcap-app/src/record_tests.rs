@@ -376,7 +376,8 @@ fn local_controls_cancel_confirmation_and_stop_without_a_client() {
     host.disconnected(1, Instant::now());
     host.local(ui::Action::Discard);
     assert!(host.recorder().status().discard_confirmation.is_some());
-    host.local(ui::Action::Answer(false));
+    let confirmation = host.recorder().status().discard_confirmation.unwrap();
+    host.local(ui::Action::Answer(false, confirmation));
     assert_eq!(host.recorder().status().discard_confirmation, None);
     assert_eq!(host.recorder().status().phase, Phase::Running);
     host.local(ui::Action::Stop);
@@ -393,8 +394,28 @@ fn local_confirm_discards_the_take() {
     arm(&mut host, &mut client);
     accept(&mut host, &mut client);
     host.local(ui::Action::Discard);
-    host.local(ui::Action::Answer(true));
+    let confirmation = host.recorder().status().discard_confirmation.unwrap();
+    host.local(ui::Action::Answer(true, confirmation));
     assert_eq!(host.recorder().status().phase, Phase::Discarded);
+}
+
+#[test]
+fn stale_local_confirmation_cannot_discard_a_new_prompt() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    accept(&mut host, &mut client);
+    host.local(ui::Action::Discard);
+    let old = host.recorder().status().discard_confirmation.unwrap();
+    host.local(ui::Action::Answer(false, old));
+    host.local(ui::Action::Discard);
+    let current = host.recorder().status().discard_confirmation.unwrap();
+    assert_ne!(old, current);
+    host.local(ui::Action::Answer(true, old));
+    assert_eq!(host.recorder().status().discard_confirmation, Some(current));
+    assert_eq!(host.recorder().status().phase, Phase::Running);
 }
 
 #[test]

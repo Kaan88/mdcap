@@ -1060,6 +1060,8 @@ mod tests {
             "mdcap frozen display",
             "mdcap selection shade",
             "mdcap-resident",
+            "mdcap record-bar",
+            "mdcap record-edge",
         ] {
             assert!(mdcap_class(&class.encode_utf16().collect::<Vec<_>>()));
         }

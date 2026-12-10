@@ -7,8 +7,12 @@ use std::{
     cell::RefCell,
     ffi::c_void,
     io, ptr,
-    sync::{Arc, Mutex, mpsc},
-    thread::{self, JoinHandle},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 use windows::{
@@ -35,7 +39,7 @@ use windows::{
 pub(super) enum Action {
     Stop,
     Discard,
-    Answer(bool),
+    Answer(bool, u64),
 }
 
 type Callback = Box<dyn Fn(Action) + Send>;
@@ -78,7 +82,7 @@ struct State {
     bar: HWND,
     edges: Vec<HWND>,
     scale: i32,
-    confirm_visible: bool,
+    confirm_visible: Option<u64>,
     flipped: Instant,
     pressed: Option<Action>,
     hover: Option<Action>,
@@ -86,13 +90,14 @@ struct State {
     bar_rect: Rect,
     edge_rects: Vec<Rect>,
     shown: bool,
+    closing: Arc<AtomicBool>,
 }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 
 pub(super) struct Controls {
     status: Arc<Mutex<Status>>,
     hwnd: isize,
-    thread: Option<JoinHandle<()>>,
+    closing: Arc<AtomicBool>,
 }
 impl Controls {
     pub(super) fn start(
@@ -107,11 +112,14 @@ impl Controls {
         }
         let status = Arc::new(Mutex::new(status));
         let shared = status.clone();
+        let closing = Arc::new(AtomicBool::new(false));
+        let thread_closing = closing.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("record-controls".into())
             .spawn(move || {
-                let result = unsafe { run(target, shared, Box::new(callback), &tx) };
+                let result =
+                    unsafe { run(target, shared, Box::new(callback), thread_closing, &tx) };
                 if let Err(error) = result {
                     let _ = tx.try_send(Err(error.to_string()));
                 }
@@ -120,7 +128,7 @@ impl Controls {
             Ok(Ok(hwnd)) => Ok(Self {
                 status,
                 hwnd,
-                thread: Some(thread),
+                closing,
             }),
             Ok(Err(error)) => {
                 let _ = thread.join();
@@ -152,6 +160,7 @@ impl Controls {
 }
 impl Drop for Controls {
     fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(self.hwnd as *mut _)),
@@ -159,9 +168,6 @@ impl Drop for Controls {
                 WPARAM(0),
                 LPARAM(0),
             );
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
         }
     }
 }
@@ -190,21 +196,24 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} GB", bytes as f64 / 1073741824.0)
     }
 }
-fn action_at(x: i32, scale: i32, width: i32, confirm: bool) -> Option<Action> {
+fn action_at(
+    x: i32,
+    y: i32,
+    scale: i32,
+    width: i32,
+    height: i32,
+    confirm: Option<u64>,
+) -> Option<Action> {
     let x = x * 96 / scale.max(1);
+    let y = y * 96 / scale.max(1);
+    if !(4..height * 96 / scale.max(1) - 4).contains(&y) {
+        return None;
+    }
     let left = (width * 96 / scale.max(1) - 200).max(0);
-    if (left..left + 85).contains(&x) {
-        Some(if confirm {
-            Action::Answer(true)
-        } else {
-            Action::Stop
-        })
-    } else if (left + 85..left + 200).contains(&x) {
-        Some(if confirm {
-            Action::Answer(false)
-        } else {
-            Action::Discard
-        })
+    if (left..left + 80).contains(&x) {
+        Some(confirm.map_or(Action::Stop, |id| Action::Answer(true, id)))
+    } else if (left + 85..left + 195).contains(&x) {
+        Some(confirm.map_or(Action::Discard, |id| Action::Answer(false, id)))
     } else {
         None
     }
@@ -324,6 +333,7 @@ unsafe fn run(
     target: Target,
     status: Arc<Mutex<Status>>,
     callback: Callback,
+    closing: Arc<AtomicBool>,
     tx: &mpsc::SyncSender<Result<isize, String>>,
 ) -> windows::core::Result<()> {
     unsafe {
@@ -331,11 +341,11 @@ unsafe fn run(
         let instance = GetModuleHandleW(None)?.into();
         for (name, proc) in [
             (
-                w!("mdcap-record-bar"),
+                w!("mdcap record-bar"),
                 Some(bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
             ),
             (
-                w!("mdcap-record-edge"),
+                w!("mdcap record-edge"),
                 Some(edge_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
             ),
         ] {
@@ -350,11 +360,11 @@ unsafe fn run(
                 return Err(windows::core::Error::from_thread());
             }
         }
-        let bar = create(w!("mdcap-record-bar"), false)?;
+        let bar = create(w!("mdcap record-bar"), false)?;
         let mut edges = Vec::new();
         if !matches!(target, Target::Display(_)) {
             for _ in 0..4 {
-                match create(w!("mdcap-record-edge"), true) {
+                match create(w!("mdcap record-edge"), true) {
                     Ok(edge) => edges.push(edge),
                     Err(e) => {
                         for edge in edges {
@@ -373,7 +383,7 @@ unsafe fn run(
             bar,
             edges,
             scale: 96,
-            confirm_visible: false,
+            confirm_visible: None,
             flipped: Instant::now()
                 .checked_sub(FLIP_GUARD)
                 .unwrap_or_else(Instant::now),
@@ -383,6 +393,7 @@ unsafe fn run(
             bar_rect: Rect::new(0, 0, 1, 1),
             edge_rects: Vec::new(),
             shown: false,
+            closing,
         }));
         let hook = SetWinEventHook(
             EVENT_OBJECT_LOCATIONCHANGE,
@@ -573,6 +584,13 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER => {
+                if STATE.with_borrow(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|s| s.closing.load(Ordering::Acquire))
+                }) {
+                    PostQuitMessage(0);
+                    return LRESULT(0);
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
@@ -587,18 +605,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             STATUS_CHANGED => {
                 STATE.with_borrow_mut(|slot| {
                     if let Some(s) = slot {
-                        let confirm = s
-                            .status
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .discard_confirmation
-                            .is_some();
-                        if confirm != s.confirm_visible {
-                            s.confirm_visible = confirm;
-                            s.flipped = Instant::now();
-                            s.pressed = None;
-                            let _ = SetWindowTextW(hwnd, if confirm { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else { w!("mdcap recording controls: Stop, Discard") });
-                        }
+                        s.pressed = None;
                     }
                 });
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -615,8 +622,10 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     if let Some(s) = slot {
                         s.hover = action_at(
                             (l.0 as u32 & 0xffff) as i16 as i32,
+                            ((l.0 as u32 >> 16) & 0xffff) as i16 as i32,
                             s.scale,
                             s.bar_rect.w,
+                            s.bar_rect.h,
                             s.confirm_visible,
                         );
                     }
@@ -649,8 +658,10 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     {
                         s.pressed = action_at(
                             (l.0 as u32 & 0xffff) as i16 as i32,
+                            ((l.0 as u32 >> 16) & 0xffff) as i16 as i32,
                             s.scale,
                             s.bar_rect.w,
+                            s.bar_rect.h,
                             s.confirm_visible,
                         );
                         if s.pressed.is_some() {
@@ -666,18 +677,21 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     if let Some(s) = slot {
                         let hit = action_at(
                             (l.0 as u32 & 0xffff) as i16 as i32,
+                            ((l.0 as u32 >> 16) & 0xffff) as i16 as i32,
                             s.scale,
                             s.bar_rect.w,
+                            s.bar_rect.h,
                             s.confirm_visible,
                         );
-                        if let Some(action) =
-                            s.pressed.take().filter(|pressed| Some(*pressed) == hit)
+                        let current = s
+                            .status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .discard_confirmation;
+                        if current == s.confirm_visible
+                            && let Some(action) =
+                                s.pressed.take().filter(|pressed| Some(*pressed) == hit)
                         {
-                            if action == Action::Discard {
-                                s.confirm_visible = true;
-                                s.flipped = Instant::now();
-                                let _ = SetWindowTextW(hwnd, w!("mdcap recording controls: Discard recording? Discard, Keep recording"));
-                            }
                             (s.callback)(action);
                         }
                     }
@@ -707,8 +721,9 @@ unsafe fn paint(hwnd: HWND) {
         let _ = EndPaint(hwnd, &ps);
         STATE.with_borrow_mut(|slot| {
             if let Some(s) = slot {
-                let status = s.status.lock().unwrap_or_else(|e| e.into_inner());
-                let text = if s.confirm_visible {
+                let status = s.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let confirm = status.discard_confirmation;
+                let text = if confirm.is_some() {
                     "Discard recording?".to_string()
                 } else {
                     format!(
@@ -720,18 +735,23 @@ unsafe fn paint(hwnd: HWND) {
                     )
                 };
                 let index = |action| match action {
-                    Some(Action::Stop | Action::Answer(true)) => Some(0),
-                    Some(Action::Discard | Action::Answer(false)) => Some(1),
+                    Some(Action::Stop | Action::Answer(true, _)) => Some(0),
+                    Some(Action::Discard | Action::Answer(false, _)) => Some(1),
                     None => None,
                 };
                 let view = mdcap_draw::RecordingControls {
                     text: &text,
-                    confirm: s.confirm_visible,
+                    confirm: confirm.is_some(),
                     hover: index(s.hover),
                     pressed: index(s.pressed),
                 };
                 if let Some(sprite) = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view) {
-                    let _ = present(hwnd, &sprite);
+                    if present(hwnd, &sprite).is_ok() && s.confirm_visible != confirm {
+                        s.confirm_visible = confirm;
+                        s.flipped = Instant::now();
+                        s.pressed = None;
+                        let _ = SetWindowTextW(hwnd, if confirm.is_some() { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else { w!("mdcap recording controls: Stop, Discard") });
+                    }
                 }
             }
         });
@@ -810,13 +830,24 @@ mod tests {
     }
     #[test]
     fn buttons_confirm_and_cancel() {
-        assert_eq!(action_at(460, 96, 650, false), Some(Action::Stop));
-        assert_eq!(action_at(550, 96, 650, false), Some(Action::Discard));
-        assert_eq!(action_at(690, 144, 975, true), Some(Action::Answer(true)));
-        assert_eq!(action_at(550, 96, 650, true), Some(Action::Answer(false)));
-        assert_eq!(action_at(100, 96, 650, true), None);
-        assert_eq!(action_at(160, 96, 300, false), Some(Action::Stop));
-        assert_eq!(action_at(250, 96, 300, true), Some(Action::Answer(false)));
+        assert_eq!(action_at(460, 20, 96, 650, 44, None), Some(Action::Stop));
+        assert_eq!(action_at(532, 20, 96, 650, 44, None), None);
+        assert_eq!(action_at(460, 0, 96, 650, 44, None), None);
+        assert_eq!(action_at(550, 20, 96, 650, 44, None), Some(Action::Discard));
+        assert_eq!(
+            action_at(690, 30, 144, 975, 66, Some(7)),
+            Some(Action::Answer(true, 7))
+        );
+        assert_eq!(
+            action_at(550, 20, 96, 650, 44, Some(7)),
+            Some(Action::Answer(false, 7))
+        );
+        assert_eq!(action_at(100, 20, 96, 650, 44, Some(7)), None);
+        assert_eq!(action_at(160, 20, 96, 300, 44, None), Some(Action::Stop));
+        assert_eq!(
+            action_at(250, 20, 96, 300, 44, Some(7)),
+            Some(Action::Answer(false, 7))
+        );
     }
     #[test]
     fn bar_uses_target_display_and_stays_on_screen() {

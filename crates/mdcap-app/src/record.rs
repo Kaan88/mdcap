@@ -313,16 +313,11 @@ impl<W: Effects> Host<W> {
                 desired: DesiredState::Stopped,
             },
             ui::Action::Discard => Command::RequestDiscard { selection },
-            ui::Action::Answer(confirm) => {
-                let Some(confirmation) = status.discard_confirmation else {
-                    return Vec::new();
-                };
-                Command::AnswerDiscard {
-                    selection,
-                    confirmation,
-                    confirm,
-                }
-            }
+            ui::Action::Answer(confirm, confirmation) => Command::AnswerDiscard {
+                selection,
+                confirmation,
+                confirm,
+            },
         };
         self.local_sequence += 1;
         let request = Request {
@@ -722,6 +717,7 @@ fn serve_with<W: Effects>(
     };
     let mut next_tick = Instant::now() + TICK;
     let mut controls: Option<ui::Controls> = None;
+    let mut controls_starting = None;
     let (ui_actions, local_actions) = mpsc::channel();
     let mut controls_attempted = false;
     loop {
@@ -787,30 +783,52 @@ fn serve_with<W: Effects>(
                 controls_attempted = true;
                 let sender = inputs.clone();
                 let actions = ui_actions.clone();
-                match ui::Controls::start(target, status.clone(), move |action| {
-                    if actions.send(action).is_ok() {
-                        let _ = sender.try_send(Input::Ui);
+                let initial_status = status.clone();
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let result = ui::Controls::start(target, initial_status, move |action| {
+                        if actions.send(action).is_ok() {
+                            let _ = sender.try_send(Input::Ui);
+                        }
+                    });
+                    let _ = ready_tx.send(result);
+                });
+                controls_starting = Some((ready_rx, Instant::now() + Duration::from_secs(5)));
+            }
+            if let Some((rx, deadline)) = &controls_starting {
+                let result = match rx.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(std::io::Error::other("controls thread stopped")))
                     }
-                }) {
-                    Ok(window) => controls = Some(window),
-                    Err(error) => {
-                        eprintln!("record: cannot show controls: {error}");
-                        if let Some(selection) = status.selection {
-                            let update = WorkerUpdate {
-                                selection,
-                                settled: false,
-                                event: Some(WorkerEvent::Warning(Some(
-                                    mdcap_model::recording::Reason::Diagnostic {
-                                        operation: "recording controls".into(),
-                                        detail: error.to_string(),
-                                        code: error.raw_os_error(),
-                                    },
-                                ))),
-                            };
-                            for message in host.worker_update(update) {
-                                if let Out::All(line) = message {
-                                    for (outbox, _) in clients.values() {
-                                        outbox.status(line.clone());
+                    Err(mpsc::TryRecvError::Empty) if Instant::now() >= *deadline => {
+                        Some(Err(std::io::Error::other("controls startup timed out")))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => None,
+                };
+                if let Some(result) = result {
+                    controls_starting = None;
+                    match result {
+                        Ok(window) => controls = Some(window),
+                        Err(error) => {
+                            eprintln!("record: cannot show controls: {error}");
+                            if let Some(selection) = status.selection {
+                                let update = WorkerUpdate {
+                                    selection,
+                                    settled: false,
+                                    event: Some(WorkerEvent::Warning(Some(
+                                        mdcap_model::recording::Reason::Diagnostic {
+                                            operation: "recording controls".into(),
+                                            detail: error.to_string(),
+                                            code: error.raw_os_error(),
+                                        },
+                                    ))),
+                                };
+                                for message in host.worker_update(update) {
+                                    if let Out::All(line) = message {
+                                        for (outbox, _) in clients.values() {
+                                            outbox.status(line.clone());
+                                        }
                                     }
                                 }
                             }
@@ -823,6 +841,7 @@ fn serve_with<W: Effects>(
             }
         } else {
             controls.take();
+            controls_starting = None;
             controls_attempted = false;
         }
         if host.should_exit(Instant::now()) {
