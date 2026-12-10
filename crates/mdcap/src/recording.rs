@@ -51,6 +51,23 @@ impl RecordingView {
         };
         let notice = match (&status.phase, &status.reason, status.kept_100ns) {
             (
+                _,
+                Some(Reason::Diagnostic {
+                    operation,
+                    detail,
+                    code,
+                }),
+                _,
+            ) if operation == "complete recording" => Some((
+                7,
+                Notice {
+                    text:
+                        "Recording saved, but completion needs attention. Details are in the log."
+                            .into(),
+                    detail: Some(diagnostic(operation, detail, *code)),
+                },
+            )),
+            (
                 Phase::Failed,
                 Some(Reason::DiscardFailed {
                     operation,
@@ -278,6 +295,25 @@ mod tests {
         );
         s.sequence += 1;
         s.reason = Some(Reason::DiskLow { free_bytes: 100 });
+        assert!(view.update(s, 1).is_none());
+    }
+    #[test]
+    fn completion_warning_is_shown_once_without_diagnostic_details() {
+        let mut view = RecordingView::default();
+        let mut s = status(Phase::Finalizing);
+        s.reason = Some(Reason::Diagnostic {
+            operation: "complete recording".into(),
+            detail: "private path".into(),
+            code: None,
+        });
+        let notice = view.update(s.clone(), 0).unwrap();
+        assert_eq!(
+            notice.text,
+            "Recording saved, but completion needs attention. Details are in the log."
+        );
+        assert!(notice.detail.unwrap().contains("private path"));
+        s.sequence += 1;
+        s.phase = Phase::Finished;
         assert!(view.update(s, 1).is_none());
     }
     #[test]

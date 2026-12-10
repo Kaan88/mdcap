@@ -303,6 +303,17 @@ impl Session {
             }
             Effect::Finalize => {
                 self.publish()?;
+                #[cfg(test)]
+                let do_completion = !self.hooks.is_fixture();
+                #[cfg(not(test))]
+                let do_completion = true;
+                if do_completion && let Some(recording) = &self.recording {
+                    let result =
+                        super::completion::complete(&self.root, &recording.directory, recording.id);
+                    if let Err(error) = result {
+                        notify(Warning(Some(diagnostic("complete recording", error))));
+                    }
+                }
                 Some(Published)
             }
             Effect::Discard | Effect::DiscardEmpty => {

@@ -272,6 +272,11 @@ pub(crate) fn append_finished(
     finish: &Finish,
     extra: Vec<String>,
 ) -> io::Result<()> {
+    let directory = finish
+        .path
+        .parent()
+        .ok_or_else(|| io::Error::other("Finished clip has no directory"))?;
+    crate::mark_export_pending(directory)?;
     let (mut file, tail) = journal_tail(root)?;
     append(
         &mut file,

@@ -45,6 +45,8 @@ use mdcap_proto::{
     },
 };
 
+#[path = "record/completion.rs"]
+mod completion;
 #[path = "record/video.rs"]
 mod video;
 
@@ -606,6 +608,13 @@ fn serve_with<W: Effects>(
             return exit::FAILED;
         }
     };
+    #[cfg(not(test))]
+    {
+        let root = library.to_owned();
+        let _ = thread::Builder::new()
+            .name("record-export-retry".into())
+            .spawn(move || completion::retry_pending(&root));
+    }
     let mut server = match mdcap_capture::PipeServer::bind(&pipe) {
         Ok(server) => server,
         Err(error) => {

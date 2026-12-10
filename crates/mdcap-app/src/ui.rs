@@ -433,8 +433,10 @@ fn is_screenshot(root: &Path, id: CaptureId) -> bool {
     matches!(mdcap_library::capture_by_id(root, id), Ok(Some(c)) if c.kind == CaptureKind::Screenshot)
 }
 pub fn run(args: Vec<OsString>) -> i32 {
-    let [flag, id] = args.as_slice() else {
-        return mdcap_proto::exit::BAD_ARGUMENTS;
+    let (flag, id, root) = match args.as_slice() {
+        [flag, id] => (flag, id, mdcap_library::default_root()),
+        [flag, id, library, path] if library == "--library" => (flag, id, Ok(PathBuf::from(path))),
+        _ => return mdcap_proto::exit::BAD_ARGUMENTS,
     };
     let Some(id) = id.to_str().and_then(CaptureId::parse) else {
         return mdcap_proto::exit::BAD_ARGUMENTS;
@@ -442,7 +444,6 @@ pub fn run(args: Vec<OsString>) -> i32 {
     if flag != "--open" {
         return mdcap_proto::exit::BAD_ARGUMENTS;
     }
-    let root = mdcap_library::default_root();
     if root.as_ref().is_ok_and(|root| is_screenshot(root, id)) {
         eprintln!("screenshot editor not built yet");
         return mdcap_proto::exit::OK;

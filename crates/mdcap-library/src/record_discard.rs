@@ -238,6 +238,8 @@ fn complete(
             PART_FILE,
             crate::CLIP_FILE,
             "meta.txt",
+            "export.pending",
+            "thumb.png",
             crate::verified_rewrite::RECEIPT,
         ] {
             let file = directory.join(name);

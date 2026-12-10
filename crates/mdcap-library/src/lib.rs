@@ -2156,6 +2156,10 @@ pub use finish::{
 };
 mod recovery;
 pub use recovery::{RecordingRecovery, RecoveredRecording, recover_recordings};
+mod completion;
+pub use completion::{
+    ExportOutcome, export_recording, mark_export_pending, pending_recording_exports,
+};
 mod recording;
 mod verified_rewrite;
 pub use recording::{
@@ -2169,7 +2173,11 @@ mod disk;
 #[cfg(windows)]
 mod paths;
 #[cfg(windows)]
+mod thumbnail;
+#[cfg(windows)]
 use disk::{create_temp, reveal, same_volume, sync_dir};
+#[cfg(windows)]
+pub use thumbnail::recording_thumbnail;
 #[cfg(not(windows))]
 mod disk {
     use super::*;

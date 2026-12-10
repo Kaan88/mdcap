@@ -167,7 +167,8 @@ impl Take {
         assert!(self.clip.is_file());
         assert!(!self.part.exists());
         assert!(!self.marker.exists());
-        assert_eq!(fs::read_dir(&self.directory).unwrap().count(), 2);
+        assert!(self.directory.join("export.pending").is_file());
+        assert_eq!(fs::read_dir(&self.directory).unwrap().count(), 3);
     }
 
     fn assert_offered(&self, root: &Root, report: RecordingRecovery, form: Published) {

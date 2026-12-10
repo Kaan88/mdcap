@@ -39,6 +39,9 @@ use crate::{
 #[path = "record_discard.rs"]
 mod discard;
 pub(crate) use discard::recording_discard_id;
+pub(crate) fn discard_pending(root: &Path, id: CaptureId) -> io::Result<bool> {
+    discard::intent_path(root, id).try_exists()
+}
 pub use discard::{
     discard_empty_recording, discard_recording, request_recording_discard, resume_recording_discard,
 };
