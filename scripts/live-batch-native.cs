@@ -48,6 +48,62 @@ public sealed class LiveBatchJob : IDisposable {
     }
 }
 
+public static class LiveBatchThread {
+    const uint QueryInformation = 0x0040;
+    const uint QueryLimitedInformation = 0x0800;
+    const int Win32StartAddress = 9; // ThreadQuerySetWin32StartAddress
+
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern SafeWaitHandle OpenThread(uint access, bool inherit, uint threadId);
+    [DllImport("kernel32.dll")] static extern uint GetProcessIdOfThread(SafeWaitHandle thread);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetThreadTimes(SafeWaitHandle thread, out long created, out long exited, out long kernel, out long user);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationThread(SafeWaitHandle thread, int kind, out IntPtr address, int size, IntPtr returned);
+
+    public sealed class Sample {
+        public long Created, Kernel, User;
+        public ulong StartAddress;
+        public string Error;
+    }
+
+    public static Sample Read(uint processId, uint threadId) {
+        using (var handle = OpenThread(QueryInformation, false, threadId)) {
+            if (!handle.IsInvalid) return Read(handle, processId, true);
+        }
+        // A limited-query handle may still provide CPU counters when the address is inaccessible.
+        using (var handle = OpenThread(QueryLimitedInformation, false, threadId)) {
+            if (handle.IsInvalid) return new Sample { Error = "OpenThread=" + Marshal.GetLastWin32Error() };
+            return Read(handle, processId, false);
+        }
+    }
+
+    static Sample Read(SafeWaitHandle handle, uint processId, bool queryAddress) {
+        var sample = new Sample();
+        if (GetProcessIdOfThread(handle) != processId) {
+            sample.Error = "Thread owner unavailable or changed";
+            return sample;
+        }
+        long exited;
+        if (!GetThreadTimes(handle, out sample.Created, out exited, out sample.Kernel, out sample.User)) {
+            return new Sample { Error = "GetThreadTimes=" + Marshal.GetLastWin32Error() };
+        }
+        if (!queryAddress) {
+            sample.Error = "Only limited thread query access";
+            return sample;
+        }
+        try {
+            IntPtr address;
+            int status = NtQueryInformationThread(handle, Win32StartAddress, out address, IntPtr.Size, IntPtr.Zero);
+            if (status >= 0) sample.StartAddress = unchecked((ulong)address.ToInt64());
+            else sample.Error = "NtQueryInformationThread=0x" + status.ToString("X8");
+        } catch (EntryPointNotFoundException) {
+            sample.Error = "NtQueryInformationThread unavailable";
+        }
+        return sample;
+    }
+}
+
 public static class LiveBatchTree {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr attrs,

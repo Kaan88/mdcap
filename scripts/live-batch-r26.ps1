@@ -156,59 +156,89 @@ function Open-RecoveredEditor {
     } finally { Stop-BatchCommand $command }
 }
 
-function Get-IdleThreadSample([Diagnostics.Process[]]$Processes) {
-    $now = [DateTime]::UtcNow
+function Get-IdleThreadSample([Diagnostics.Process[]]$Processes, [int]$Sample, [double]$Seconds) {
     $threads = @{}
+    $systemNtdll = Join-Path ([Environment]::SystemDirectory) 'ntdll.dll'
     foreach ($process in $Processes) {
         $process.Refresh()
+        $moduleError = $null
+        $modules = try { @($process.Modules) } catch { $moduleError = $_.Exception.Message }
         foreach ($thread in $process.Threads) {
-            # A thread can exit between enumeration and reading StartTime.
-            $born = try { $thread.StartTime.ToUniversalTime() } catch { $null }
+            $native = [LiveBatchThread]::Read($process.Id, $thread.Id)
+            $address = $native.StartAddress
+            $module = if ($address) {
+                foreach ($candidate in $modules) {
+                    $base = [uint64]$candidate.BaseAddress.ToInt64()
+                    if ($address -ge $base -and ($address - $base) -lt $candidate.ModuleMemorySize) { $candidate; break }
+                }
+            }
+            $image = if ($module) { $module.FileName }
+            $kind = if ($image -eq $systemNtdll) { 'ntdll' }
+                elseif ($module -and $module.ModuleName -match '^mdcap(?:[._-].*)?\.(exe|dll)$') { 'mdcap' }
+                elseif ($image) { 'other' }
+                else { 'unknown' }
             $threads["$($process.Id)/$($thread.Id)"] = [pscustomobject]@{
-                ProcessId = $process.Id; ThreadId = $thread.Id; Born = $born; Switches = $null
+                Sample = $Sample; Seconds = [Math]::Round($Seconds, 3)
+                Role = $(if ($process.Id -eq $Processes[0].Id) { 'resident' } else { 'standby' })
+                PID = $process.Id; TID = $thread.Id
+                CreatedFileTime = $(if ($native.Created) { $native.Created })
+                Kernel100ns = $(if ($native.Created) { $native.Kernel })
+                User100ns = $(if ($native.Created) { $native.User })
+                StartAddress = $(if ($address) { '0x{0:X}' -f $address })
+                StartModule = $image
+                ModuleOffset = $(if ($module) { '+0x{0:X}' -f ($address - [uint64]$module.BaseAddress.ToInt64()) })
+                StartKind = $kind; ContextSwitches = $null
+                QueryError = ((@($native.Error, $moduleError) | Where-Object { $_ }) -join '; ')
             }
         }
     }
-    $filter = ($Processes | ForEach-Object { "IDProcess=$($_.Id)" }) -join ' OR '
-    $counterError = $null
-    try {
-        foreach ($row in Get-CimInstance Win32_PerfRawData_PerfProc_Thread -OperationTimeoutSec 5 -Filter $filter) {
-            $key = "$($row.IDProcess)/$($row.IDThread)"
-            if ($threads.ContainsKey($key) -and $null -ne $row.ContextSwitchesPersec) {
-                $threads[$key].Switches = [long]$row.ContextSwitchesPersec
+    if ($Sample -in 0, 60) {
+        $filter = ($Processes | ForEach-Object { "IDProcess=$($_.Id)" }) -join ' OR '
+        try {
+            foreach ($row in Get-CimInstance Win32_PerfRawData_PerfProc_Thread -OperationTimeoutSec 5 -Filter $filter) {
+                $key = "$($row.IDProcess)/$($row.IDThread)"
+                if ($threads.ContainsKey($key) -and $null -ne $row.ContextSwitchesPersec) {
+                    $threads[$key].ContextSwitches = [long]$row.ContextSwitchesPersec
+                }
             }
-        }
-    } catch { $counterError = $_.Exception.Message }
-    [pscustomobject]@{ Threads = $threads; Time = $now; CounterError = $counterError }
+        } catch { Write-Warning "Idle context-switch query failed at sample ${Sample}: $($_.Exception.Message)" }
+    }
+    $threads.Values
 }
 
-function Compare-IdleThreadSamples($Start, $End) {
-    $keys = (@($Start.Threads.Keys) + @($End.Threads.Keys)) | Sort-Object -Unique
-    foreach ($key in $keys) {
-        $before = $Start.Threads[$key]
-        $after = $End.Threads[$key]
-        $delta = $null
-        $ended = !$after -or ($before -and $before.Born -and $after.Born -and $before.Born -ne $after.Born)
-        $new = $after -and $after.Born -and $after.Born -ge $Start.Time -and (!$before -or $ended)
-        $coverage = if ($new) {
-            $delta = $after.Switches
-            if ($null -eq $delta) { 'new thread, end counter unavailable' } else { 'new thread, counted since creation' }
-        } elseif (!$after) { 'start-only thread, final counter unavailable' }
-        elseif (!$before -or $ended -or !$before.Born -or !$after.Born) { 'thread identity or baseline unavailable' }
-        elseif ($null -eq $before.Switches -or $null -eq $after.Switches) { 'counter missing at a boundary' }
-        elseif ($after.Switches -lt $before.Switches) { 'counter decreased or wrapped' }
-        else {
-            $delta = $after.Switches - $before.Switches
-            'counted between boundaries'
+function Measure-IdleThreadCpu($Snapshots, [long]$StartFileTime, [int]$LastSample) {
+    # A TID can be reused. Never subtract counters across different creation times.
+    $lifetimes = $Snapshots | Where-Object CreatedFileTime | Group-Object PID, TID, CreatedFileTime
+    foreach ($lifetime in $lifetimes) {
+        $first = $lifetime.Group[0]
+        $last = $lifetime.Group[-1]
+        $fromCreation = $first.Sample -ne 0 -and $first.CreatedFileTime -ge $StartFileTime
+        $throughout = $first.Sample -eq 0 -and $last.Sample -eq $LastSample
+        $kernel = [long]$last.Kernel100ns
+        $user = [long]$last.User100ns
+        if (!$fromCreation) {
+            $kernel -= [long]$first.Kernel100ns
+            $user -= [long]$first.User100ns
         }
-        $identity = if ($after) { $after } else { $before }
+        # A resolved mdcap start always takes precedence, even if the thread retired.
+        $address = $lifetime.Group | Where-Object StartKind -eq 'mdcap' | Select-Object -First 1
+        $isMdcap = [bool]$address
+        if (!$address) { $address = $lifetime.Group | Where-Object StartModule | Select-Object -First 1 }
+        $category = if ($isMdcap -or $throughout) { 'strict' }
+            elseif ($address -and $address.StartKind -eq 'ntdll') { 'ntdll-worker-candidate' }
+            else { 'unattributed' }
+        $switches = if ($last.Sample -eq $LastSample -and $null -ne $last.ContextSwitches) {
+            if ($fromCreation) { $last.ContextSwitches }
+            elseif ($throughout -and $null -ne $first.ContextSwitches -and $last.ContextSwitches -ge $first.ContextSwitches) {
+                $last.ContextSwitches - $first.ContextSwitches
+            }
+        }
         [pscustomobject]@{
-            PID = $identity.ProcessId; TID = $identity.ThreadId
-            PresentAtStart = [bool]$before; PresentAtEnd = [bool]$after
-            NewThread = [bool]$new; EndedThread = [bool]$ended
-            StartSwitches = $(if ($before) { $before.Switches })
-            EndSwitches = $(if ($after) { $after.Switches })
-            CountedSwitches = $delta; Coverage = $coverage
+            PID = $first.PID; TID = $first.TID; CreatedFileTime = $first.CreatedFileTime
+            FirstSample = $first.Sample; LastSample = $last.Sample; FromCreation = $fromCreation
+            Category = $category; CountedSwitches = $switches
+            StartLocation = $(if ($address) { (Split-Path -Leaf $address.StartModule) + $address.ModuleOffset } else { 'unresolved' })
+            Cpu100ns = $(if ($kernel -ge 0 -and $user -ge 0) { $kernel + $user })
         }
     }
 }
@@ -237,9 +267,10 @@ function Measure-ResidentIdle {
         $standby = Get-Process -Id ([int]$childPid) -ErrorAction Stop
         $processes = @($process, $standby)
         Start-Sleep -Seconds 3
+        $startFileTime = [DateTime]::UtcNow.ToFileTimeUtc()
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $samples = [System.Collections.Generic.List[object]]::new()
-        $threads = @{}
+        $threads = [System.Collections.Generic.List[object]]::new()
         foreach ($i in 0..120) {
             $remaining = [int]($i * 5000 - $clock.ElapsedMilliseconds)
             if ($remaining -gt 0) { Start-Sleep -Milliseconds $remaining }
@@ -253,13 +284,15 @@ function Measure-ResidentIdle {
                     WorkingSet = $p.WorkingSet64
                 })
             }
-            if ($i -in 0, 120) {
-                $threads[$i] = Get-IdleThreadSample $processes
+            if ($i % 2 -eq 0) {
+                foreach ($thread in Get-IdleThreadSample $processes ($i / 2) $clock.Elapsed.TotalSeconds) {
+                    $threads.Add($thread)
+                }
             }
         }
         $samples | Export-Csv -LiteralPath (Join-Path $itemPath 'idle-samples.csv') -NoTypeInformation
-        $threadRows = @(Compare-IdleThreadSamples $threads[0] $threads[120])
-        $threadRows | Export-Csv -LiteralPath (Join-Path $itemPath 'idle-threads.csv') -NoTypeInformation
+        $threads | Export-Csv -LiteralPath (Join-Path $itemPath 'idle-threads.csv') -NoTypeInformation
+        $threadRows = @(Measure-IdleThreadCpu $threads $startFileTime 60)
         $summary = [System.Collections.Generic.List[string]]::new()
         $miss = [System.Collections.Generic.List[string]]::new()
         $review = [System.Collections.Generic.List[string]]::new()
@@ -271,20 +304,39 @@ function Measure-ResidentIdle {
             $cpu = $last.CpuMs - $first.CpuMs
             $peak = ($series.Group | Measure-Object PrivateBytes -Maximum).Maximum
             $processThreads = @($threadRows | Where-Object PID -eq $first.PID)
-            $startCount = @($processThreads | Where-Object PresentAtStart).Count
-            $endCount = @($processThreads | Where-Object PresentAtEnd).Count
-            $newCount = @($processThreads | Where-Object NewThread).Count
-            $endedCount = @($processThreads | Where-Object EndedThread).Count
+            $startCount = @($processThreads | Where-Object FirstSample -eq 0).Count
+            $endCount = @($processThreads | Where-Object LastSample -eq 60).Count
+            $newCount = @($processThreads | Where-Object FromCreation).Count
+            $endedCount = @($processThreads | Where-Object LastSample -ne 60).Count
             $counted = @($processThreads | Where-Object { $null -ne $_.CountedSwitches })
             $switches = 0L
             foreach ($threadRow in $counted) { $switches += [long]$threadRow.CountedSwitches }
-            $summary.Add(('{0}: {1:F3} ms CPU, {2} peak private bytes, {3} observed context switches on {4}/{5} thread IDs; {6} at start, {7} at end, {8} new, {9} exited or replaced' -f
+            $summary.Add(('{0}: {1:F3} ms process CPU, {2} peak private bytes, {3} observed context switches on {4}/{5} thread lifetimes; {6} at start, {7} at end, {8} new, {9} exited or replaced' -f
                 $series.Name, $cpu, $peak, $switches, $counted.Count, $processThreads.Count, $startCount, $endCount, $newCount, $endedCount))
+            $accounted = 0L
+            $workerCpu = 0L
+            foreach ($thread in $processThreads | Where-Object { $_.Cpu100ns -gt 0 }) {
+                $accounted += $thread.Cpu100ns
+                $detail = '{0} PID {1} TID {2} born {3}: {4:F4} ms CPU, start {5}, samples {6}-{7}, {8}' -f
+                    $series.Name, $thread.PID, $thread.TID, $thread.CreatedFileTime, ($thread.Cpu100ns / 10000),
+                    $thread.StartLocation, $thread.FirstSample, $thread.LastSample, $thread.Category
+                $summary.Add($detail)
+                if ($thread.Category -eq 'strict') { $miss.Add($detail) }
+                elseif ($thread.Category -eq 'ntdll-worker-candidate') { $workerCpu += $thread.Cpu100ns }
+                else { $review.Add($detail) }
+            }
+            if ($workerCpu) {
+                $review.Add(('{0} transient ntdll-start threads used {1:F4} ms CPU (worker candidates; see idle.txt)' -f
+                    $series.Name, ($workerCpu / 10000)))
+            }
+            $residual = $cpu - ($accounted / 10000)
+            if ($residual -gt 0.00005) {
+                $review.Add(('{0} has {1:F4} ms process CPU not attributed by the thread snapshots' -f $series.Name, $residual))
+            }
             $early = @($series.Group | Select-Object -First 12 | ForEach-Object PrivateBytes | Sort-Object)
             $late = @($series.Group | Select-Object -Last 12 | ForEach-Object PrivateBytes | Sort-Object)
             $growth = ($late[5] + $late[6] - $early[5] - $early[6]) / 2
             $summary.Add("$($series.Name) private-byte growth (last vs first minute median) = $growth bytes.")
-            if ($cpu -gt 0) { $miss.Add("$($series.Name) used CPU during the 10 min idle sample") }
             if ($growth -gt 1MB) { $miss.Add("$($series.Name) grew more than 1 MiB during the idle sample") }
             if ($series.Name -eq 'standby' -and $hdrPossible) {
                 $review.Add('HDR or unknown display state: standby peak is reported separately from the 10 MB no-GPU budget')
@@ -295,17 +347,15 @@ function Measure-ResidentIdle {
                 $review.Add("$($series.Name) wakeup proxy is incomplete; see idle-threads.csv")
             }
         }
-        foreach ($boundary in 0, 120) {
-            if ($threads[$boundary].CounterError) {
-                $summary.Add("Boundary $boundary counter query failed: $($threads[$boundary].CounterError)")
-            }
-        }
-        $summary.Add('Context switches are a wakeup proxy. The observed total excludes threads born and gone entirely between the snapshots, exited threads without final counters, and threads with unavailable, reset or unverifiable counters. Zero observed switches does not imply zero wakeups.')
+        $unresolved = @($threads | Where-Object { !$_.CreatedFileTime -or !$_.StartModule }).Count
+        $summary.Add("$unresolved thread snapshots lack timing or module attribution. See QueryError and StartAddress in idle-threads.csv.")
+        $summary.Add('CPU must stay at zero on mdcap-start threads and threads present at both boundaries. Transient ntdll-start threads may be Windows workers; module+offset cannot verify their routine or stack.')
+        $summary.Add('CPU snapshots can miss threads born and gone between samples and the final CPU of exited threads. Context-switch counts are read at the interval boundaries only and are a wakeup proxy.')
         [IO.File]::WriteAllLines((Join-Path $itemPath 'idle.txt'), $summary)
         Invoke-BatchCommand $resident ($argsBase + '--quit') -TimeoutSeconds 10
         if (!$command.Process.WaitForExit(10000) -or $command.Process.ExitCode -ne 0) { throw 'Resident did not exit cleanly.' }
         if ($miss.Count) { throw ($miss -join '; ') }
-        $review.Add('Endpoint snapshots cannot establish the wakeup budget; see idle.txt')
+        $review.Add('Thread snapshots cannot establish the full wakeup budget; see idle.txt')
         Set-StageOutcome REVIEW ($review -join '; ')
     } finally { Stop-BatchCommand $command }
 }

@@ -27,6 +27,38 @@ Assert-Equal (ConvertFrom-BatchPoll 'STARTED').State 'Unknown' 'truncated reply 
 Assert-Equal (ConvertFrom-BatchPoll ('STARTING ' + $crlf)).State 'Starting' 'missing start marker'
 Assert-Equal (ConvertFrom-BatchPoll ('DONE ' + $crlf + '17 ' + $crlf)).ExitCode 17 'DONE exit code'
 
+function New-IdleFixture($Tid, $Born, $Sample, $Cpu, $Kind) {
+    $module = if ($Kind -eq 'ntdll') { 'C:\Windows\System32\ntdll.dll' }
+        elseif ($Kind -eq 'mdcap') { 'C:\fixture\mdcap-app.exe' }
+    [pscustomobject]@{
+        PID = 101; TID = $Tid; CreatedFileTime = $Born; Sample = $Sample
+        Kernel100ns = $Cpu; User100ns = 0; StartKind = $Kind
+        StartModule = $module; ModuleOffset = '+0x10'; ContextSwitches = $null
+    }
+}
+$idle = @(
+    New-IdleFixture 1 90 0 500 ntdll
+    New-IdleFixture 2 90 0 200 mdcap
+    New-IdleFixture 3 90 0 350 ntdll
+    New-IdleFixture 2 90 1 1200 mdcap
+    New-IdleFixture 3 102 2 156250 ntdll
+    New-IdleFixture 4 102 2 1500 unknown
+    New-IdleFixture 1 90 60 1000 ntdll
+)
+$idleCpu = @(Measure-IdleThreadCpu $idle 100 60)
+$strict = @($idleCpu | Where-Object { $_.Category -eq 'strict' -and $_.Cpu100ns -gt 0 })
+Assert-Equal $strict.Count 2 'retired mdcap and long-lived ntdll both remain strict'
+Assert-Equal (($strict | Where-Object TID -eq 2).Cpu100ns) 1000 'subtract the initial CPU on a retired mdcap thread'
+Assert-Equal (($idleCpu | Where-Object Category -eq 'ntdll-worker-candidate').Cpu100ns) 156250 'count a new Windows worker candidate from creation'
+Assert-Equal (@($idleCpu | Where-Object TID -eq 3).Count) 2 'reused TID has two thread lifetimes'
+Assert-Equal (($idleCpu | Where-Object TID -eq 4).Category) 'unattributed' 'unresolved transient CPU has no worker attribution'
+$self = Get-Process -Id $PID
+try {
+    # Sample only this test process. Sample 1 bypasses the boundary WMI query.
+    $localThreads = @(Get-IdleThreadSample @($self) 1 10)
+    Assert-Equal (@($localThreads | Where-Object { $_.CreatedFileTime -and $_.StartModule -and $_.ModuleOffset }).Count -gt 0) $true 'read local thread times and resolve a native start address'
+} finally { $self.Dispose() }
+
 $zeroTests = "running 0 tests`r`ntest result: ok. 0 passed; 0 failed; 0 ignored; 59 filtered out`r`n"
 $batchError = $null
 try { Assert-BatchExactTest $zeroTests 'encoder::hardware_tests::example' }

@@ -268,14 +268,20 @@ on the machine.
   REVIEW and leaves ENOSPC write handling unverified. HDR smoke checks the v1 SDR/BT.709
   recording from an actual HDR output.
 - Ten-minute idle evidence contains resident/standby CPU, private bytes,
-  working set and Windows raw thread context-switch deltas as a wakeup
-  proxy. `idle-threads.csv` accounts for each thread observed at either
-  boundary, identifies new and exited threads, and logs missing counters.
-  Thread turnover during idle can be normal, including worker-thread retirement.
-  The snapshots do not identify the cause and cannot count short-lived
-  threads absent from both snapshots or read final counters for exited threads.
-  The row requires zero measured CPU and
-  checks that each process's last-minute median private bytes exceeds its
+  and working set. Every ten seconds `idle-threads.csv` records each
+  observed thread's creation time, start address and loaded module offset,
+  cumulative kernel and user CPU in 100 ns units, and any query error.
+  Creation time distinguishes reused thread IDs. Raw context-switch counts
+  are sampled at the two boundaries as a wakeup proxy.
+  The idle rule is no timers or repeated polling. Any measured CPU on a
+  thread that starts in an mdcap module or survives the full interval fails
+  the check. CPU on transient system `ntdll.dll` starts is reported separately
+  as REVIEW with module offsets, as these can be pool or loader workers.
+  A module offset alone cannot establish a Windows routine or show what its
+  callback ran. CPU without enough thread evidence also gets REVIEW.
+  Snapshots can miss threads that start and exit between samples or the
+  final CPU of an exited thread.
+  The row also checks that each process's last-minute median private bytes exceeds its
   first-minute median by at most 1 MiB. The median and 1 MiB allowance let
   small page and sampling fluctuations pass while flagging sustained growth.
   The no-GPU ceiling is DESIGN's decimal 10 MB for the resident and the SDR
