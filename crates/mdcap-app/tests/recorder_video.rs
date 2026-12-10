@@ -26,6 +26,8 @@ use mdcap_proto::recording::{
 const TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTTER_TOOLS: &str = r"C:\Program Files\Shutter Encoder\app\Library";
 
+#[path = "recorder_video/audio.rs"]
+mod audio;
 #[path = "recorder_video/window.rs"]
 mod window;
 
@@ -167,15 +169,19 @@ impl Recorder {
     }
 
     fn accept(&mut self, selection: Selection) {
-        self.request(Command::Accept {
+        self.accept_with(
             selection,
-            options: Options {
+            Options {
                 frame_rate: FrameRate::Fps30,
                 countdown: false,
                 cursor: false,
                 ..Options::default()
             },
-        });
+        );
+    }
+
+    fn accept_with(&mut self, selection: Selection, options: Options) {
+        self.request(Command::Accept { selection, options });
     }
 
     fn start(&mut self, display: u64, region: Option<Rect>) -> Selection {
@@ -204,7 +210,10 @@ impl Recorder {
                     return status;
                 }
                 assert!(
-                    !matches!(status.phase, Phase::Failed | Phase::Discarded | Phase::Finished | Phase::Cancelled),
+                    !matches!(
+                        status.phase,
+                        Phase::Failed | Phase::Discarded | Phase::Finished | Phase::Cancelled
+                    ),
                     "Unexpected terminal status: {status:?}"
                 );
                 last = Some(status);

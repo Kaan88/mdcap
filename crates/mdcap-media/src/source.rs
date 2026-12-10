@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Foundation::TypedEventHandler,
+    Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
@@ -511,6 +511,7 @@ impl WgcSource {
                 .session
                 .SetIsCursorCaptureEnabled(options.pointer)
                 .map_err(stage("Pointer setting"))?;
+            every_composition(&guard.session);
             let (tx, arrived) = mpsc::sync_channel(1);
             guard.tokens.0 = Some(
                 guard
@@ -637,6 +638,15 @@ pub(crate) fn create_device(
 }
 
 /// Starts the borderless access request without waiting, when asked.
+/// Asks for every composed picture. Without this WGC delivers at most about 60 pictures a
+/// second, on a 144 Hz display every third composition: the pacer's 120 and display rates
+/// would be out of reach, and a change could be stamped up to two refreshes after it was
+/// shown, which counts against the 20 ms sound sync budget. The pacer applies the ceiling.
+/// Builds before Windows 11 24H2 lack the setting and keep the default.
+pub(crate) fn every_composition(session: &GraphicsCaptureSession) {
+    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+}
+
 pub(crate) fn request_border(hide_border: bool) -> (BorderOutcome, Option<Pending>) {
     if hide_border {
         match GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {

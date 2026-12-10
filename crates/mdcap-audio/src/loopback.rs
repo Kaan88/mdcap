@@ -81,7 +81,10 @@ pub struct Loopback {
     ring: Ring,
     origin: u64,
     rate: u32,
+    delivery_latency: Duration,
 }
+
+type Ready = Result<(u64, u32, Duration), String>;
 
 impl Loopback {
     /// `Ok(None)` for `Source::Off`, without touching the audio system.
@@ -93,7 +96,7 @@ impl Loopback {
         let level = Arc::new(Level::default());
         let failure = Arc::new(Mutex::new(None));
         let ring = Ring::new(RING_FRAMES);
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u64, u32), String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Ready>();
         let thread = {
             let (stop, level, ring, failure) =
                 (stop.clone(), level.clone(), ring.clone(), failure.clone());
@@ -113,7 +116,7 @@ impl Loopback {
                 })?
         };
         match ready_rx.recv() {
-            Ok(Ok((origin, rate))) => Ok(Some(Loopback {
+            Ok(Ok((origin, rate, delivery_latency))) => Ok(Some(Loopback {
                 stop,
                 thread: Some(thread),
                 failure,
@@ -121,6 +124,7 @@ impl Loopback {
                 ring,
                 origin,
                 rate,
+                delivery_latency,
             })),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -141,6 +145,11 @@ impl Loopback {
     /// The sample rate of every packet: the endpoint's mix rate.
     pub fn sample_rate(&self) -> u32 {
         self.rate
+    }
+
+    /// Conservative delivery allowance for idle padding and the final capture drain.
+    pub fn delivery_latency(&self) -> Duration {
+        self.delivery_latency
     }
 
     pub fn level(&self) -> Arc<Level> {
@@ -232,7 +241,7 @@ fn capture(
     stop: &AtomicBool,
     level: &Level,
     ring: &Ring,
-    ready: mpsc::Sender<Result<(u64, u32), String>>,
+    ready: mpsc::Sender<Ready>,
 ) -> AudioResult<Counters> {
     let setup = || -> AudioResult<_> {
         unsafe {
@@ -261,13 +270,16 @@ fn capture(
             }
             let mut period = 0i64;
             client.GetDevicePeriod(Some(&mut period), None)?;
+            let latency = Duration::from_secs_f64(
+                f64::from(client.GetBufferSize()?) / f64::from(fmt.sample_rate),
+            ) + Duration::from_nanos(period.max(1) as u64 * 100);
             let event = Owned::new(CreateEventW(None, false, false, PCWSTR::null())?);
             client.SetEventHandle(*event)?;
             let cap: IAudioCaptureClient = client.GetService()?;
-            Ok((guard, client, cap, event, period, fmt))
+            Ok((guard, client, cap, event, period, latency, fmt))
         }
     };
-    let (_guard, client, cap, event, period, fmt) = match setup() {
+    let (_guard, client, cap, event, period, latency, fmt) = match setup() {
         Ok(v) => v,
         Err(e) => {
             let _ = ready.send(Err(e.to_string()));
@@ -290,25 +302,27 @@ fn capture(
         let _ = ready.send(Err(e.to_string()));
         return Err(e.into());
     }
-    let _ = ready.send(Ok((origin, fmt.sample_rate)));
+    let _ = ready.send(Ok((origin, fmt.sample_rate, latency)));
 
     let run = (|| -> AudioResult<()> {
         let mut last_delivery = Instant::now();
         unsafe {
-            while !stop.load(Ordering::SeqCst) {
-                match WaitForSingleObject(*event, 100) {
-                    WAIT_OBJECT_0 | WAIT_TIMEOUT => (),
-                    _ => return Err(windows::core::Error::from_thread().into()),
+            loop {
+                if !stop.load(Ordering::SeqCst) {
+                    match WaitForSingleObject(*event, 100) {
+                        WAIT_OBJECT_0 | WAIT_TIMEOUT => (),
+                        _ => return Err(windows::core::Error::from_thread().into()),
+                    }
                 }
                 while cap.GetNextPacketSize()? > 0 {
-                    let (mut data, mut n, mut flags, mut pos, mut qpc) =
+                    let (mut data, mut n, mut flags, mut pos, mut qpc_stamp) =
                         (std::ptr::null_mut(), 0, 0, 0u64, 0u64);
                     cap.GetBuffer(
                         &mut data,
                         &mut n,
                         &mut flags,
                         Some(&mut pos),
-                        Some(&mut qpc),
+                        Some(&mut qpc_stamp),
                     )?;
                     if n == 0 {
                         break;
@@ -329,8 +343,9 @@ fn capture(
                     let mut packet = Packet {
                         frames: n,
                         device_frame: pos,
+                        // GetBuffer already converts the stamp to 100 ns units.
                         qpc: (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
-                            .then_some(qpc),
+                            .then_some(qpc_stamp),
                         discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
                         silent,
                         samples,
@@ -340,6 +355,9 @@ fn capture(
                     }
                     ring.push(Entry::Packet(packet));
                     release?;
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
                 }
             }
         }
