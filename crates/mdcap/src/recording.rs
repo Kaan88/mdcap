@@ -51,7 +51,7 @@ impl RecordingView {
     pub fn pause_action(&self) -> Option<(SessionToken, Selection, DesiredState)> {
         if self.contact_unknown { return None; }
         let status = self.status.as_ref()?;
-        if status.discard_confirmation.is_some() { return None; }
+        if status.discard_confirmation.is_some() || status.desired == Some(DesiredState::Stopped) { return None; }
         let desired = match status.phase {
             Phase::Running => DesiredState::Paused,
             Phase::Paused => DesiredState::Running,
