@@ -928,6 +928,29 @@ mod tests {
     use std::{sync::mpsc, thread};
 
     #[test]
+    fn pipe_name_rebinds_with_old_client_handle_open() {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let (_, name) = recorder_names(Some(&format!(
+            "old-client-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+        .unwrap();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let client = connect_recorder(&name, 0).unwrap();
+        let server_conn = server.accept().unwrap();
+        server_conn.shutdown();
+        drop(server_conn);
+        drop(server);
+        let new_server = PipeServer::bind(&name);
+        drop(client);
+        assert!(
+            new_server.is_ok(),
+            "old client handle prevented pipe rebind"
+        );
+    }
+
+    #[test]
     fn fallback_only_for_denied_breakaway_outside_kill_on_close_job() {
         assert!(may_retry_without_breakaway(false, true));
         assert!(!may_retry_without_breakaway(true, true));
