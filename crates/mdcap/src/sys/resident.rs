@@ -1070,6 +1070,8 @@ impl App {
     /// Maintenance shutdown leaves all active work alone, including captures that sent
     /// "done" but haven't exited and recovery workers still writing to the library.
     fn prepare_quit(&mut self) -> bool {
+        // Retire an already-exited recovery worker before judging whether it is busy.
+        self.poll_recovery();
         self.recorder_events();
         let current = self.standby.current();
         if self.recording.active()
@@ -1084,17 +1086,27 @@ impl App {
             self.log.line("quit refused: capture, recording or recovery is still in progress");
             return false;
         }
+        // Check before touching the standby pipe. A recorder can inherit the job
+        // despite breakaway, so tracked children alone cannot establish that it is safe.
+        let standby_pid = current.and_then(|id| self.child(id).map(|child| child.pid));
+        if !self.job.wait_until_only(standby_pid, 250) {
+            self.log.line("quit refused: another process is still in the capture job");
+            return false;
+        }
+        // The installer will keep waiting for the helper if it outlasts the resident.
+        if let Err(error) = self.job.allow_exit_after_close() {
+            self.log.line(&format!(
+                "quit refused: could not clear kill-on-close for the capture job: {error}"
+            ));
+            return false;
+        }
+        // Commit to quit before the pipe closes, so an exit here cannot count as a
+        // failure or start a replacement.
+        self.feed(Event::Quit);
         if let Some(child) = current.and_then(|id| self.child(id))
             && !child.close_and_wait(1_000)
         {
-            self.log.line("quit refused: the idle capture helper did not exit");
-            return false;
-        }
-        // A recorder can inherit the job if Windows denies breakaway. Always check the
-        // job itself before closing it, even if none of the tracked helpers are busy.
-        if !self.job.is_empty() {
-            self.log.line("quit refused: the capture job is not empty");
-            return false;
+            self.log.line("quit: the idle capture helper is still exiting");
         }
         true
     }
@@ -1659,8 +1671,112 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 #[cfg(test)]
-mod recording_tip_tests {
+mod tests {
     use super::*;
+
+    // Launch the test runner as a headless stand-in. The job cleans it up on a test failure.
+    fn sleeping_child(job: &Job) -> Child {
+        Child::start_recovery(
+            &std::env::current_exe().unwrap(),
+            job,
+            &["--ignored", "--exact", "sys::resident::tests::quit_stdin_fixture"],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture started by the shutdown tests"]
+    fn quit_stdin_fixture() {
+        use std::io::Read;
+        std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    }
+
+    fn ready_standby() -> App {
+        let job = std::sync::Arc::new(Job::new().unwrap());
+        let mut standby = Standby::new();
+        assert!(matches!(standby.step(Event::Begin, 0).as_slice(), [Action::Start(1)]));
+        assert!(standby.step(Event::Ready(1), 1).is_empty());
+        App {
+            hwnd: HWND::default(),
+            log: Log::new(PathBuf::from("unused-quit-test.log")),
+            rows: Vec::new(),
+            paused: false,
+            standby,
+            children: vec![(1, sleeping_child(&job))],
+            job,
+            dpi: 96,
+            app: PathBuf::new(),
+            icons: Icons {
+                normal: HICON::default(),
+                warning: HICON::default(),
+                recording: HICON::default(),
+            },
+            icon_added: false,
+            menu_close_ms: None,
+            recording: crate::recording::RecordingView::default(),
+            watcher: None,
+            instance: None,
+            recovery: StartupRecovery::new(Some("quit-test".into()), None),
+            recovered: Vec::new(),
+            balloons: Balloons::default(),
+        }
+    }
+
+    #[test]
+    fn idle_quit_reaps_the_sleeping_standby_without_a_replacement() {
+        let mut app = ready_standby();
+        assert!(!app.child(1).unwrap().has_exited());
+        assert!(app.prepare_quit());
+        assert!(app.child(1).unwrap().has_exited());
+        app.poll_children();
+        assert!(app.children.is_empty());
+        assert_eq!(app.standby.word(), "quitting");
+        assert_eq!(app.standby.failures(), 0);
+    }
+
+    #[test]
+    fn quit_refuses_running_recovery_but_reaps_finished_recovery() {
+        use crate::sys::Owned;
+        use windows::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        };
+
+        let mut app = ready_standby();
+        let recovery = sleeping_child(&app.job);
+        // Keep a separate process reference even after startup recovery drops its handle.
+        let process =
+            Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, recovery.pid) }.unwrap());
+        app.recovery.track_test_worker(recovery);
+        assert!(!app.prepare_quit());
+        assert_eq!(app.standby.word(), "ready");
+        app.recovery.acknowledge().unwrap();
+        // SAFETY: the test owns this process handle.
+        assert_eq!(unsafe { WaitForSingleObject(process.raw(), 5_000) }, WAIT_OBJECT_0);
+        // No intervening resident loop turn was needed to reap the recovery worker.
+        assert!(app.prepare_quit());
+        assert!(!app.recovery.running());
+        assert_eq!(app.standby.failures(), 0);
+    }
+
+    #[test]
+    fn refused_quit_leaves_the_same_standby_ready_and_usable() {
+        let mut app = ready_standby();
+        let pid = app.child(1).unwrap().pid;
+        // Like a recorder whose breakaway failed: in the job, but outside the
+        // resident's tracked standby and recovery roles.
+        let _inherited = sleeping_child(&app.job);
+        assert!(!app.prepare_quit());
+        app.poll_children();
+        assert_eq!(app.standby.word(), "ready");
+        assert_eq!(app.standby.failures(), 0);
+        assert_eq!(app.children.len(), 1);
+        let child = app.child(1).unwrap();
+        assert_eq!(child.pid, pid);
+        assert!(!child.has_exited());
+        child.write("rem standby still accepts input\r\n").unwrap();
+    }
+
     #[test]
     fn editor_ready_refuses_each_kind_of_pending_capture() {
         assert!(editor_ready(false, false, false, false));

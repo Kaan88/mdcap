@@ -19,8 +19,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{
-    ERROR_IO_PENDING, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
-    WAIT_OBJECT_0,
+    ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+    SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
@@ -30,9 +30,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
-    CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
     QueryInformationJobObject, SetInformationJobObject,
 };
 use windows::Win32::System::Pipes::{
@@ -40,12 +40,12 @@ use windows::Win32::System::Pipes::{
     PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, CreateEventW,
+    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -61,38 +61,96 @@ unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
 impl Job {
-    /// Confirm that closing this job cannot terminate any processes.
-    pub(super) fn is_empty(&self) -> bool {
-        let mut stats = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: stats has the layout and size specified by the information class.
+    /// Give exited helpers a moment to leave the job's process list. The one
+    /// idle standby is allowed throughout.
+    pub(super) fn wait_until_only(&self, standby_pid: Option<u32>, timeout_ms: u64) -> bool {
+        let deadline = super::now_ms() + timeout_ms;
+        loop {
+            if self.has_only(standby_pid) {
+                return true;
+            }
+            if super::now_ms() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn has_only(&self, standby_pid: Option<u32>) -> bool {
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST with room for several IDs, including
+        // terminated processes that can remain associated while handles exist.
+        #[repr(C)]
+        #[derive(Default)]
+        struct ProcessIds {
+            assigned: u32,
+            listed: u32,
+            ids: [usize; 8],
+        }
+        let mut processes = ProcessIds::default();
+        // SAFETY: the buffer has the documented layout and the full size is supplied.
         let result = unsafe {
             QueryInformationJobObject(
                 Some(self.0.raw()),
-                JobObjectBasicAccountingInformation,
-                (&mut stats as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                std::mem::size_of_val(&stats) as u32,
+                JobObjectBasicProcessIdList,
+                (&mut processes as *mut ProcessIds).cast(),
+                size_of::<ProcessIds>() as u32,
                 None,
             )
         };
-        result.is_ok() && stats.ActiveProcesses == 0
+        // A truncated or unreadable list is busy. Check others by process
+        // handle, because a signalled process can still appear in the list.
+        if result.is_err() || processes.assigned != processes.listed {
+            return false;
+        }
+        processes
+            .ids
+            .get(..processes.listed as usize)
+            .is_some_and(|ids| {
+                ids.iter().all(|&pid| {
+                    u32::try_from(pid)
+                        .is_ok_and(|pid| Some(pid) == standby_pid || process_exited(pid))
+                })
+            })
+    }
+
+    /// A cooperative quit may leave the standby finishing after our wait expires.
+    pub(super) fn allow_exit_after_close(&self) -> windows::core::Result<()> {
+        self.set_limits(JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+    }
+
+    fn set_limits(&self, flags: JOB_OBJECT_LIMIT) -> windows::core::Result<()> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: the buffer and its size describe the job's limits.
+        unsafe {
+            SetInformationJobObject(
+                self.0.raw(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
     }
 
     /// A job that kills its processes when its last handle closes.
     pub fn new() -> windows::core::Result<Job> {
-        // SAFETY: plain creation; the limit structure is ours and its size is passed.
-        unsafe {
-            let job = Owned(CreateJobObjectW(None, PCWSTR::null())?);
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags =
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-            SetInformationJobObject(
-                job.raw(),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )?;
-            Ok(Job(job))
+        // SAFETY: no security attributes or name are supplied.
+        let job = Self(Owned(unsafe { CreateJobObjectW(None, PCWSTR::null())? }));
+        job.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+        Ok(job)
+    }
+}
+
+fn process_exited(pid: u32) -> bool {
+    // SAFETY: only asks for permission to wait on the process.
+    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(process) => {
+            let process = Owned(process);
+            // SAFETY: this handle remains owned through the zero-time wait.
+            (unsafe { WaitForSingleObject(process.raw(), 0) }) == WAIT_OBJECT_0
         }
+        // A PID from the snapshot may have disappeared before it could be opened.
+        Err(error) => error.code() == ERROR_INVALID_PARAMETER.to_hresult(),
     }
 }
 
@@ -334,7 +392,9 @@ impl Child {
                 None,
                 None,
                 true,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | flags,
+                // The standard streams are redirected. Detach so Windows does not
+                // add a hidden console host to the job for an idle standby.
+                DETACHED_PROCESS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | flags,
                 None,
                 PCWSTR::null(),
                 &startup.StartupInfo,

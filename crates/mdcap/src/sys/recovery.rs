@@ -70,6 +70,11 @@ impl StartupRecovery {
         self.launch.is_some() || self.worker.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn track_test_worker(&mut self, child: Child) {
+        self.worker = Some((child, crate::recovery::Batch::default()));
+    }
+
     pub fn standby_ready(&mut self, app: &Path, job: &Arc<Job>) -> Result<bool, String> {
         let Some(args) = self.args.take() else {
             return Ok(false);
