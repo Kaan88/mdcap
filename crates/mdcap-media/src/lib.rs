@@ -19,5 +19,5 @@ pub use source::{
 };
 
 pub use window::{
-    Fit, WindowEvent, WindowOptions, WindowSource, plan_fit, plan_fit_unscaled, reason_for_error,
+    Fit, WindowEvent, WindowItem, WindowOptions, WindowSource, plan_fit, plan_fit_unscaled, reason_for_error,
 };

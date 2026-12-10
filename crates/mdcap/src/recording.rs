@@ -124,6 +124,13 @@ impl RecordingView {
                     },
                 ))
             }
+            (Phase::Stopping | Phase::Discarding | Phase::Discarded, Some(Reason::TargetMinimized), _) => Some((
+                8,
+                Notice {
+                    text: Reason::TargetMinimized.window_start_notice().unwrap().into(),
+                    detail: None,
+                },
+            )),
             (_, Some(Reason::DiskLow { free_bytes }), _) => Some((
                 1,
                 Notice {

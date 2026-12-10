@@ -105,7 +105,11 @@ impl Pipeline {
             FrameRate::Fps30 => (Ceiling::Fps(30), 30),
             FrameRate::Fps60 => (Ceiling::Fps(60), 60),
             FrameRate::Fps120 => (Ceiling::Fps(120), 120),
-            FrameRate::Display if refresh > 1 => (Ceiling::Display, refresh),
+            FrameRate::Display if refresh > 1 => {
+                // A followed window can move to a faster display after H.264 negotiation.
+                let pace = if display.is_none() { Ceiling::Fps(refresh) } else { Ceiling::Display };
+                (pace, refresh)
+            }
             FrameRate::Display => return Err(diagnostic("display mode", "Unknown refresh rate")),
         };
         let (w, h) = source.size();
@@ -258,6 +262,7 @@ impl CapturePipeline for Pipeline {
             Err(error) => return Err(diagnostic("capture", error)),
         };
         let first = self.latest.is_none();
+        let before_offer = self.pacer.clone();
         let emit = if let Some(frame) = frame {
             if let Some(discarded) = frame.discarded_qpc
                 && let Some(time) = capture_time(self.clock, gate, discarded, first)
@@ -290,6 +295,13 @@ impl CapturePipeline for Pipeline {
             self.pacer
                 .tick(self.clock.hundred_ns(gate, self.clock.now()))
         };
+        for qpc in self.source.take_lost_frames() {
+            if let Some(time) = capture_time(self.clock, gate, qpc, first)
+                && before_offer.counts_coalesced_picture(time)
+            {
+                self.drops.capture += 1;
+            }
+        }
         if !self.border_reported
             && let Some(warning) = border_warning(self.source.border())
         {
@@ -652,6 +664,10 @@ mod tests {
             assert_eq!(
                 fail::effect_failure(effect, Reason::TargetClosed),
                 WorkerEvent::TargetClosed
+            );
+            assert_eq!(
+                fail::effect_failure(effect, Reason::TargetMinimized),
+                WorkerEvent::StartWindowUnavailable
             );
             let fault = diagnostic("capture", SourceError::DeviceLost);
             assert_eq!(

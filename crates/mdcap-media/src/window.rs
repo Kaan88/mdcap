@@ -165,7 +165,7 @@ pub fn plan_fit(canvas: (u32, u32), content: (u32, u32)) -> Fit {
             (0, len)
         } else {
             let len = (len & !1).max(2);
-            (((canvas - len) / 2) & !1, len)
+            (((canvas - len + 2) / 4) * 2, len)
         }
     };
     let (x, dw) = align(dw, cw);
@@ -202,10 +202,13 @@ fn pool_capacity(current: (u32, u32), content: (u32, u32)) -> Result<(u32, u32),
     if content.0 == 0 || content.1 == 0 || content.0 > limit || content.1 > limit {
         return Err(SourceError::GeometryChanged);
     }
-    Ok((
-        current.0.min(limit).max(content.0),
-        current.1.min(limit).max(content.1),
-    ))
+    const MAX_PIXELS: u64 = 32 * 1024 * 1024;
+    let area = |(w, h)| u64::from(w) * u64::from(h);
+    if area(content) > MAX_PIXELS {
+        return Err(SourceError::GeometryChanged);
+    }
+    let capacity = (current.0.min(limit).max(content.0), current.1.min(limit).max(content.1));
+    Ok(if area(capacity) > MAX_PIXELS { content } else { capacity })
 }
 
 /// Whether `hwnd` is still the window that was picked.
@@ -262,6 +265,58 @@ struct Scaler {
     outputs: Vec<ID3D11VideoProcessorOutputView>,
 }
 
+/// A capture item bound to a particular window lifetime before recording starts.
+pub struct WindowItem {
+    item: GraphicsCaptureItem,
+    closed: Arc<AtomicBool>,
+    token: i64,
+    hwnd: HWND,
+    pid: u32,
+    _thread: ThreadState,
+}
+
+impl WindowItem {
+    pub fn bind(hwnd: HWND, pid: u32) -> Result<Self, SourceError> {
+        let thread = ThreadState::enter();
+        pin_capture_runtime()?;
+        if !same_window(hwnd, pid) {
+            return Err(SourceError::ItemClosed);
+        }
+        let capture = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(stage("Capture factory"))?;
+        // SAFETY: The HWND is passed by value and WGC validates it.
+        let item: GraphicsCaptureItem = unsafe { capture.CreateForWindow(hwnd) }
+            .map_err(|error| if same_window(hwnd, pid) {
+                stage("Capture window")(error)
+            } else {
+                SourceError::ItemClosed
+            })?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&closed);
+        let token = item.Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
+            move |_, _| {
+                flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        )).map_err(stage("Window identity event"))?;
+        Ok(Self { item, closed, token, hwnd, pid, _thread: thread })
+    }
+
+    pub fn size(&self) -> Result<(u32, u32), SourceError> {
+        if self.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid) {
+            return Err(SourceError::ItemClosed);
+        }
+        let size = self.item.Size().map_err(stage("Capture size"))?;
+        Ok((size.Width.max(1) as u32, size.Height.max(1) as u32))
+    }
+}
+
+impl Drop for WindowItem {
+    fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.token);
+    }
+}
+
 /// Windows Graphics Capture of one window into a fixed canvas.
 pub struct WindowSource {
     // Field order is drop order: the session closes before the apartment is left.
@@ -280,13 +335,15 @@ pub struct WindowSource {
     ring: Vec<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     next: usize,
     scaler: Option<Scaler>,
-    refused_size: Option<(u32, u32)>,
+    refused_size: Option<((u32, u32), Instant)>,
+    padding: (Option<ID3D11Texture2D>, Option<ID3D11Texture2D>),
+    lost_frames: Vec<i64>,
     /// Whether the most recent scaling attempt failed.
     scaler_failed: bool,
     scaling_error: Option<SourceError>,
     allow_crop: bool,
     minimized: bool,
-    events: Vec<WindowEvent>,
+    event: Option<WindowEvent>,
     frequency: i64,
     border: BorderOutcome,
     pending: Option<Pending>,
@@ -309,6 +366,17 @@ impl WindowSource {
     /// Prepares a recording source without admitting frames. If scaling fails, skips the frame
     /// so the recorder can hold the last good picture.
     pub fn prepare(options: WindowOptions) -> Result<Self, SourceError> {
+        let bound = WindowItem::bind(options.hwnd, options.pid)?;
+        Self::prepare_bound(options, &bound)
+    }
+
+    /// Sets up the session on a window item already bound on this thread.
+    pub fn prepare_bound(options: WindowOptions, bound: &WindowItem) -> Result<Self, SourceError> {
+        if bound.hwnd != options.hwnd || bound.pid != options.pid
+            || bound.closed.load(Ordering::Acquire)
+        {
+            return Err(SourceError::ItemClosed);
+        }
         let thread = ThreadState::enter();
         if !same_window(options.hwnd, options.pid) {
             return Err(SourceError::ItemClosed);
@@ -330,16 +398,7 @@ impl WindowSource {
         let (device, context, winrt) = create_device(&found.adapter)?;
         // SAFETY: The native interfaces are created and used by this source only.
         unsafe {
-            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                .map_err(stage("Capture factory"))?;
-            let item: GraphicsCaptureItem =
-                interop.CreateForWindow(options.hwnd).map_err(|error| {
-                    if same_window(options.hwnd, options.pid) {
-                        stage("Capture window")(error)
-                    } else {
-                        SourceError::ItemClosed
-                    }
-                })?;
+            let item = bound.item.clone();
             let size = item.Size().map_err(stage("Capture size"))?;
             if size.Width <= 0 || size.Height <= 0 {
                 return Err(other("The window has no content"));
@@ -389,8 +448,8 @@ impl WindowSource {
                     )
                     .map_err(stage("Frame event"))?,
             );
-            let closed = Arc::new(AtomicBool::new(false));
-            let flag = closed.clone();
+            let closed = Arc::clone(&bound.closed);
+            let flag = Arc::clone(&closed);
             guard.tokens.1 = Some(
                 guard
                     .item
@@ -420,7 +479,7 @@ impl WindowSource {
             QueryPerformanceFrequency(&mut frequency).map_err(stage("Counter frequency"))?;
             Ok(Self {
                 session: guard,
-                device,
+                device: device.clone(),
                 context,
                 winrt,
                 pool_size,
@@ -435,11 +494,16 @@ impl WindowSource {
                 next: 0,
                 scaler: None,
                 refused_size: None,
+                padding: (
+                    (visible.0 != canvas.0).then(|| crop_texture(&device, 1, visible.1, options.pixel)).transpose()?,
+                    (visible.1 != canvas.1).then(|| crop_texture(&device, canvas.0, 1, options.pixel)).transpose()?,
+                ),
+                lost_frames: Vec::new(),
                 scaler_failed: false,
                 scaling_error: None,
                 allow_crop: false,
                 minimized: false,
-                events: Vec::new(),
+                event: None,
                 frequency,
                 border: BorderOutcome::default(),
                 pending: None,
@@ -450,9 +514,9 @@ impl WindowSource {
         }
     }
 
-    /// The next window event since the last call, oldest first.
+    /// The latest window availability change since the last call.
     pub fn take_event(&mut self) -> Option<WindowEvent> {
-        (!self.events.is_empty()).then(|| self.events.remove(0))
+        self.event.take()
     }
 
     /// Whether the window is minimized now (as last seen by [`CaptureSource::next_frame`]).
@@ -481,7 +545,7 @@ impl WindowSource {
         let now = is_minimized(self.hwnd);
         if now != self.minimized {
             self.minimized = now;
-            self.events.push(if now {
+            self.event = Some(if now {
                 WindowEvent::Minimized
             } else {
                 WindowEvent::Restored
@@ -596,6 +660,7 @@ impl WindowSource {
         unsafe { whole.GetDesc(&mut desc) };
         // A stale texture can still arrive after pool recreation. Wait for a fresh frame.
         if used.0 > desc.Width || used.1 > desc.Height {
+            self.note_loss(qpc, discarded_qpc);
             let _ = frame.Close();
             return Ok(None);
         }
@@ -604,6 +669,7 @@ impl WindowSource {
         let drawn = self.draw(&whole, used, slot);
         let _ = frame.Close();
         if !drawn {
+            self.note_loss(qpc, discarded_qpc);
             return Ok(None);
         }
         self.stats.frames += 1;
@@ -625,6 +691,11 @@ impl WindowSource {
         }))
     }
 
+    fn note_loss(&mut self, qpc: i64, discarded: Option<i64>) {
+        self.lost_frames.extend(discarded);
+        self.lost_frames.push(qpc);
+    }
+
     fn scale(
         &mut self,
         whole: &ID3D11Texture2D,
@@ -633,18 +704,28 @@ impl WindowSource {
         fit: Fit,
     ) -> Result<(), SourceError> {
         let previous = self.scaler.as_ref().map_or((0, 0), |s| s.size);
-        if used.0 > previous.0 || used.1 > previous.1 {
-            self.scaler =
-                Some(self.build_scaler((used.0.max(previous.0), used.1.max(previous.1)))?);
-        }
-        let scaler = self.scaler.as_ref().expect("scaler for nonempty content");
+        let replacement = if used.0 > previous.0 || used.1 > previous.1 {
+            Some(self.build_scaler(pool_capacity(previous, used)?)?)
+        } else {
+            None
+        };
+        let scaler = replacement.as_ref().or(self.scaler.as_ref())
+            .expect("scaler for nonempty content");
         let src = one_pixel_box(0, 0, used.0, used.1);
         // SAFETY: Both textures belong to this device and cover the source rectangle.
-        unsafe {
+        let result = unsafe {
             self.context
                 .CopySubresourceRegion(&scaler.input, 0, 0, 0, 0, whole, 0, Some(&src));
             blit(&self.context, scaler, slot, fit, self.canvas)
+        };
+        if result.is_ok() {
+            if replacement.is_some() {
+                self.scaler = replacement;
+            }
+        } else if replacement.is_none() {
+            self.scaler = None;
         }
+        result
     }
 
     /// Fits a complete picture into a ring slot and reports whether it can be delivered.
@@ -655,14 +736,16 @@ impl WindowSource {
         let mut scaled_ok = false;
         if !scaled.unscaled() {
             // A repeatedly refused size should not rebuild the processor on every frame.
-            if self.refused_size != Some(used) {
+            if retry_scaling(self.refused_size, used, Instant::now()) {
                 match self.scale(whole, used, slot, scaled) {
                     Ok(()) => scaled_ok = true,
-                    Err(error) => self.scaling_error = Some(error),
+                    Err(error) => {
+                        self.refused_size = Some((used, Instant::now() + Duration::from_millis(250)));
+                        self.scaling_error = Some(error);
+                    }
                 }
             }
             if !scaled_ok {
-                self.refused_size = Some(used);
                 self.scaler_failed = true;
                 self.stats.scaling_failures += 1;
                 if !self.allow_crop {
@@ -707,19 +790,29 @@ impl WindowSource {
                     Some(&src),
                 );
             }
-            if self.visible.0 < canvas.0 {
+            if let Some(scratch) = &self.padding.0 {
                 let col = one_pixel_box(self.visible.0 - 1, 0, 1, self.visible.1);
-                context.CopySubresourceRegion(&out, 0, self.visible.0, 0, 0, &out, 0, Some(&col));
+                context.CopySubresourceRegion(scratch, 0, 0, 0, 0, &out, 0, Some(&col));
+                context.CopySubresourceRegion(&out, 0, self.visible.0, 0, 0, scratch, 0, None);
             }
-            if self.visible.1 < canvas.1 {
+            if let Some(scratch) = &self.padding.1 {
                 let row = one_pixel_box(0, self.visible.1 - 1, canvas.0, 1);
-                context.CopySubresourceRegion(&out, 0, 0, self.visible.1, 0, &out, 0, Some(&row));
+                context.CopySubresourceRegion(scratch, 0, 0, 0, 0, &out, 0, Some(&row));
+                context.CopySubresourceRegion(&out, 0, 0, self.visible.1, 0, scratch, 0, None);
             }
             // Submit the copy before the capture buffer goes back to the pool.
             context.Flush();
         }
         true
     }
+}
+
+fn retry_scaling(
+    refused: Option<((u32, u32), Instant)>,
+    used: (u32, u32),
+    now: Instant,
+) -> bool {
+    refused.is_none_or(|(size, due)| size != used || now >= due)
 }
 
 /// Scales the scaler's input into ring slot `slot` with black bars.
@@ -822,6 +915,10 @@ impl CaptureSource for WindowSource {
         self.stats
     }
 
+    fn take_lost_frames(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.lost_frames)
+    }
+
     /// As for the display source; while the window is minimized no picture comes (`Ok(None)`)
     /// and [`WindowSource::take_event`] has the change. A closed window is
     /// [`SourceError::ItemClosed`].
@@ -845,11 +942,14 @@ impl CaptureSource for WindowSource {
                 let size = frame.ContentSize().map_err(stage("Frame size"))?;
                 let content = (size.Width.max(1) as u32, size.Height.max(1) as u32);
                 if content.0 > self.pool_size.0 || content.1 > self.pool_size.1 {
+                    self.note_loss(self.frame_qpc(&frame)?, discarded_qpc);
                     let _ = frame.Close();
                     let Ok(new_size) = pool_capacity(self.pool_size, content) else {
                         return Ok(None);
                     };
-                    while let Some(old) = self.try_next()? {
+                    for _ in 0..3 {
+                        let Some(old) = self.try_next()? else { break };
+                        self.lost_frames.push(self.frame_qpc(&old)?);
                         let _ = old.Close();
                     }
                     self.session
@@ -869,7 +969,19 @@ impl CaptureSource for WindowSource {
                     // returning no frame on timeout is preferable to returning cropped pixels.
                     continue;
                 }
-                return self.finish(frame, content, discarded_qpc);
+                let closed = Arc::clone(&self.closed);
+                let device = self.device.clone();
+                let (hwnd, pid) = (self.hwnd, self.pid);
+                return self.finish(frame, content, discarded_qpc).map_err(|error| {
+                    // SAFETY: This device handle remains live across the frame operation.
+                    if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+                        SourceError::DeviceLost
+                    } else if closed.load(Ordering::Acquire) || !same_window(hwnd, pid) {
+                        SourceError::ItemClosed
+                    } else {
+                        error
+                    }
+                });
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -901,10 +1013,21 @@ mod tests {
         assert_eq!(pool_capacity((3440, 1440), (800, 600)), Ok((3440, 1440)));
         assert_eq!(pool_capacity((3440, 1440), (4000, 500)), Ok((4000, 1440)));
         assert_eq!(pool_capacity((20_000, 1080), (800, 600)), Ok((16384, 1080)));
+        assert_eq!(pool_capacity((12_000, 900), (900, 10_000)), Ok((900, 10_000)));
         assert_eq!(
             pool_capacity((3440, 1440), (16385, 600)),
             Err(SourceError::GeometryChanged)
         );
+    }
+
+    #[test]
+    fn failed_scaler_retries_the_same_size_after_backoff() {
+        let now = Instant::now();
+        let used = (800, 600);
+        let due = now + Duration::from_millis(250);
+        assert!(!retry_scaling(Some((used, due)), used, now));
+        assert!(retry_scaling(Some((used, due)), used, due));
+        assert!(retry_scaling(Some((used, due)), (801, 600), now));
     }
 
     #[test]
@@ -945,9 +1068,9 @@ mod tests {
         assert_eq!(f.dst, Rect::new(250, 0, 300, 600));
         // Larger one way only.
         let f = plan_fit((800, 600), (900, 300));
-        assert_eq!(f.dst, Rect::new(0, 166, 800, 266));
+        assert_eq!(f.dst, Rect::new(0, 168, 800, 266));
         let f = plan_fit((801, 601), (399, 203));
-        assert_eq!(f.dst, Rect::new(200, 198, 398, 202));
+        assert_eq!(f.dst, Rect::new(202, 200, 398, 202));
         // Degenerate.
         let f = plan_fit((2, 2), (10_000, 1));
         assert_eq!((f.dst.w, f.dst.h), (2, 2));

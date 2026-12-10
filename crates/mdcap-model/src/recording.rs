@@ -362,6 +362,8 @@ pub enum WorkerEvent {
     },
     /// The capture target changed or closed. Stops the recording and keeps the prefix.
     TargetClosed,
+    /// The window became unavailable before admission opened.
+    StartWindowUnavailable,
     /// The recorded window was minimized. Pauses until the user resumes explicitly.
     TargetMinimized,
     /// Recent sound level in percent. Values above 100 are clamped. The worker rate-limits to a
@@ -877,6 +879,9 @@ impl Recorder {
                 Ok(Some(self.stop_with(Reason::DiskLow { free_bytes })))
             }
             TargetClosed if is_active(phase) => Ok(Some(self.stop_with(Reason::TargetClosed))),
+            StartWindowUnavailable if matches!(phase, Phase::Starting | Phase::Running) => {
+                Ok(Some(self.stop_with(Reason::TargetMinimized)))
+            }
             TargetMinimized if matches!(phase, Phase::Starting | Phase::Running) => {
                 self.status.desired = Some(DesiredState::Paused);
                 // Replaces a diagnostic warning, but never a stop notice.

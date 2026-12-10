@@ -239,7 +239,11 @@ impl Session {
                     .as_ref()
                     .filter(|prepared| prepared.request == target)
                     .ok_or_else(|| diagnostic("reserve", "The target is unavailable"))?;
-                let started = reserve(&self.root, self.identity, target.bounds, options)?;
+                let bounds = match &target.source {
+                    PreparedSource::Window(window) => window.bounds()?,
+                    PreparedSource::Display { .. } => target.bounds,
+                };
+                let started = reserve(&self.root, self.identity, bounds, options)?;
                 let id = started.id;
                 self.recording = Some(started);
                 self.reservation_made = true;
