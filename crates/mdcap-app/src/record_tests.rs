@@ -1442,6 +1442,47 @@ impl MediaTake {
 }
 
 #[test]
+fn prepared_paused_take_detects_target_close_before_admission() {
+    let mut take = MediaTake::start(None, Some(video::InjectedFault::PreparedTargetClosed));
+    let reply = take.send(Command::SetDesired {
+        selection: take.selection,
+        desired: DesiredState::Paused,
+    });
+    assert_eq!(reply.phase, Phase::Starting);
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Discarded);
+    assert_eq!(done.reason, Some(Reason::TargetClosed));
+    assert_eq!(done.durable.end_100ns, 0);
+    take.complete();
+}
+
+#[test]
+fn paused_checkpoint_detects_a_stalled_write_without_another_command() {
+    let mut take = MediaTake::start(None, Some(video::InjectedFault::StalledCheckpoint));
+    let before = take.drive(|s, settled| settled && s.durable.fragments == 1);
+    let reply = take.send(Command::SetDesired {
+        selection: take.selection,
+        desired: DesiredState::Paused,
+    });
+    assert_eq!(reply.phase, Phase::Paused);
+    assert_eq!(reply.durable, before.durable);
+    let failed = take.drive(|s, _| s.phase == Phase::Failed);
+    assert_eq!(failed.durable, before.durable);
+    assert!(
+        matches!(failed.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("stalled"))
+    );
+    // The injected append eventually returns, so recovery can read the part.
+    take.settled();
+    let root = take.root.clone();
+    drop(take);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Err(error) = std::fs::remove_dir_all(&root) {
+        assert!(Instant::now() < deadline, "remove fixture: {error}");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
 fn paused_worker_checkpoints_then_resumes_stops_or_discards() {
     for (resume, discard) in [(true, false), (false, false), (false, true)] {
         let mut take = MediaTake::start(None, None);
@@ -1600,9 +1641,11 @@ fn faults_keep_prefix_and_report_reason(display: Option<u64>, fault: video::Inje
                 ..
             })
         )),
-        InjectedFault::SlowStop | InjectedFault::StalledStop | InjectedFault::StopBeforeDrain => {
-            unreachable!()
-        }
+        InjectedFault::SlowStop
+        | InjectedFault::StalledStop
+        | InjectedFault::StalledCheckpoint
+        | InjectedFault::StopBeforeDrain
+        | InjectedFault::PreparedTargetClosed => unreachable!(),
     }
     let done = take.settled();
     assert_eq!(

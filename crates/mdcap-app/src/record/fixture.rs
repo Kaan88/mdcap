@@ -24,11 +24,13 @@ pub(super) fn target(request: Target) -> PreparedTarget {
 pub(super) struct Fixture {
     output: Output,
     frames: i64,
+    started: bool,
     paused: bool,
     next_frame: Instant,
     encoder_fault: bool,
     queue_at_stop: bool,
     stop_before_drain: bool,
+    close_before_start: bool,
 }
 
 impl Fixture {
@@ -53,11 +55,13 @@ impl Fixture {
         Ok(Self {
             output: Output::new(mux, file, events),
             frames: 0,
+            started: false,
             paused: false,
             next_frame: Instant::now(),
             encoder_fault: hooks.encoder_fault(),
             queue_at_stop: hooks.queue_at_stop(),
             stop_before_drain: hooks.stop_before_drain(),
+            close_before_start: hooks.close_before_start(),
         })
     }
 
@@ -75,12 +79,24 @@ impl Fixture {
 
 impl CapturePipeline for Fixture {
     fn start(&mut self) -> Result<(), Reason> {
+        self.started = true;
         self.picture()?;
         self.next_frame = Instant::now() + PERIOD;
         Ok(())
     }
 
+    fn admitting(&self) -> bool {
+        self.started && !self.paused
+    }
+
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
+        if !self.admitting() {
+            if !self.started && self.close_before_start {
+                notify(WorkerEvent::TargetClosed);
+                return Ok(false);
+            }
+            return self.output.poll_paused(notify).map(|stop| !stop);
+        }
         if self.output.poll(notify)? {
             return Ok(false);
         }
@@ -106,13 +122,16 @@ impl CapturePipeline for Fixture {
         Ok(())
     }
 
-    fn resume(&mut self) -> Result<(), Reason> {
+    fn resume(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
         self.paused = false;
         self.next_frame = Instant::now();
         Ok(())
     }
 
     fn stop(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        if !self.started {
+            return Ok(());
+        }
         if self.stop_before_drain {
             return Err(diagnostic(
                 "stop capture",

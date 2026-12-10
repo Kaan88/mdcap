@@ -61,11 +61,15 @@ impl Hooks {
             Some(
                 fault @ (InjectedFault::DiskFull
                 | InjectedFault::SlowStop
-                | InjectedFault::StalledStop),
+                | InjectedFault::StalledStop
+                | InjectedFault::StalledCheckpoint),
             ) => {
                 let mut limits = QueueLimits::default();
                 if matches!(fault, InjectedFault::StalledStop) {
                     limits.max_age = Duration::from_millis(600);
+                }
+                if matches!(fault, InjectedFault::StalledCheckpoint) {
+                    limits.max_age = Duration::from_millis(100);
                 }
                 return RecFileWorker::start_with_sink(
                     recording,
@@ -128,6 +132,11 @@ impl Hooks {
     pub(super) fn encoder_fault(&self) -> bool {
         matches!(self.fault, Some(InjectedFault::Encoder))
     }
+
+    #[cfg(test)]
+    pub(super) fn close_before_start(&self) -> bool {
+        matches!(self.fault, Some(InjectedFault::PreparedTargetClosed))
+    }
 }
 
 #[cfg(test)]
@@ -138,7 +147,9 @@ pub(in crate::record) enum InjectedFault {
     DiskFull,
     SlowStop,
     StalledStop,
+    StalledCheckpoint,
     StopBeforeDrain,
+    PreparedTargetClosed,
 }
 
 #[cfg(test)]
@@ -188,6 +199,7 @@ impl mdcap_library::BatchSink for TestSink {
                 (InjectedFault::StalledStop, 2) => loop {
                     thread::park();
                 },
+                (InjectedFault::StalledCheckpoint, 2) => thread::sleep(Duration::from_millis(1400)),
                 (InjectedFault::DiskFull, 2) => {
                     // Init and the first media fragment succeeded. Simulate an append failing
                     // partway through the next moof after a successful free-space check.

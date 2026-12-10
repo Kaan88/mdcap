@@ -230,6 +230,8 @@ pub trait CaptureSource {
     fn start(&mut self) -> Result<(), SourceError>;
     /// Starts a fresh capture session on the same device so a still target supplies a picture.
     fn refresh(&mut self) -> Result<(), SourceError>;
+    /// Checks the capture item and device without acquiring a picture.
+    fn check_target(&mut self) -> Result<(), SourceError>;
     /// The D3D11 device on the capture adapter.
     fn device(&self) -> &ID3D11Device;
     /// The immediate context of [`CaptureSource::device`].
@@ -484,20 +486,33 @@ impl Session {
         )
         .map_err(stage("Frame pool"))?;
         let mut next = Self::new(pool, self.item.clone(), pointer)?;
-        if border.border_off_accepted
-            && let Err(error) = next.session.SetIsBorderRequired(false)
-        {
-            border.border_off_accepted = false;
-            border.detail = error.to_string();
-        }
+        let border_error = border
+            .border_off_accepted
+            .then(|| next.session.SetIsBorderRequired(false).err())
+            .flatten();
         let arrived = next.watch_frames()?;
         next.session
             .StartCapture()
             .map_err(stage("Start capture"))?;
+        if let Some(error) = border_error {
+            border.border_off_accepted = false;
+            border.detail = error.to_string();
+        }
         next.tokens.1 = self.tokens.1.take();
         *self = next;
         Ok(arrived)
     }
+}
+
+/// A capture operation can race with a closed item or removed device.
+pub(crate) fn recheck_target<T>(
+    operation: Result<T, SourceError>,
+    check: impl FnOnce() -> Result<(), SourceError>,
+) -> Result<T, SourceError> {
+    operation.or_else(|error| {
+        check()?;
+        Err(error)
+    })
 }
 
 impl Drop for Session {
@@ -823,10 +838,15 @@ impl CaptureSource for WgcSource {
 
     fn refresh(&mut self) -> Result<(), SourceError> {
         self.check_alive()?;
-        self.arrived =
+        let refreshed =
             self.session
-                .refresh(&self.winrt, self.pixel, self.item_size, &mut self.border)?;
+                .refresh(&self.winrt, self.pixel, self.item_size, &mut self.border);
+        self.arrived = recheck_target(refreshed, || self.check_alive())?;
         Ok(())
+    }
+
+    fn check_target(&mut self) -> Result<(), SourceError> {
+        self.check_alive()
     }
 
     fn device(&self) -> &ID3D11Device {
@@ -982,6 +1002,16 @@ impl WgcSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_error_reports_target_closure_when_liveness_changed() {
+        let error = recheck_target::<()>(Err(other("replacement pool failed")), || {
+            Err(SourceError::ItemClosed)
+        });
+        assert!(matches!(error, Err(SourceError::ItemClosed)));
+        let error = recheck_target::<()>(Err(other("replacement pool failed")), || Ok(()));
+        assert_eq!(error.unwrap_err().to_string(), "replacement pool failed");
+    }
 
     #[test]
     fn crop_is_display_local_and_clamped() {

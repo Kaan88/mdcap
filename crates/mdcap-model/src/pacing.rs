@@ -168,6 +168,11 @@ impl Pacer {
         }
     }
 
+    /// The last timestamp allocated to a picture, even if admission later refused it.
+    pub fn last_emitted_pts(&self) -> Option<u64> {
+        self.last_pts
+    }
+
     /// Offer the newest captured frame at active time `t`.
     pub fn offer(&mut self, t: u64) -> Decision {
         self.last_offer = Some(self.last_offer.map_or(t, |l| l.max(t)));

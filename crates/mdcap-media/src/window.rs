@@ -29,7 +29,7 @@
 use crate::source::{
     BorderOutcome, CaptureSource, Frame, Pending, Pixel, Session, SourceError, SourceStats, Target,
     ThreadState, create_device, crop_texture, find_output, one_pixel_box, other,
-    pin_capture_runtime, poll_border, qpc_ticks, request_border, stage,
+    pin_capture_runtime, poll_border, qpc_ticks, recheck_target, request_border, stage,
 };
 use mdcap_model::{geom::Rect, recording::Reason};
 use std::{
@@ -774,10 +774,15 @@ impl CaptureSource for WindowSource {
         if self.minimized {
             return Ok(());
         }
-        self.arrived =
+        let refreshed =
             self.session
-                .refresh(&self.winrt, self.pixel, self.pool_size, &mut self.border)?;
+                .refresh(&self.winrt, self.pixel, self.pool_size, &mut self.border);
+        self.arrived = recheck_target(refreshed, || self.check_alive())?;
         Ok(())
+    }
+
+    fn check_target(&mut self) -> Result<(), SourceError> {
+        self.check_alive()
     }
 
     fn device(&self) -> &ID3D11Device {

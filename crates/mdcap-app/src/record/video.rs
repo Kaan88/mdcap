@@ -33,9 +33,10 @@ use pipeline::Pipeline;
 
 trait CapturePipeline {
     fn start(&mut self) -> Result<(), Reason>;
+    fn admitting(&self) -> bool;
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason>;
     fn pause(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
-    fn resume(&mut self) -> Result<(), Reason>;
+    fn resume(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
     fn stop(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
     fn drain_encoder(&mut self) -> Result<(), Reason>;
     fn output(&mut self) -> &mut Output;
@@ -161,6 +162,8 @@ struct Session {
     hooks: fail::Hooks,
 }
 
+const PAUSED_CHECK: Duration = Duration::from_millis(200);
+
 impl Session {
     fn run(
         &mut self,
@@ -169,10 +172,19 @@ impl Session {
     ) {
         loop {
             let work = if self.running.is_some() {
-                match effects.try_recv() {
+                let wait = if self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(|pipeline| pipeline.admitting())
+                {
+                    Duration::ZERO
+                } else {
+                    PAUSED_CHECK
+                };
+                match effects.recv_timeout(wait) {
                     Ok(work) => Some(work),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else {
                 let Ok(work) = effects.recv() else { break };
@@ -252,6 +264,9 @@ impl Session {
                     .recording
                     .as_ref()
                     .ok_or_else(|| diagnostic("prepare media", "The reservation is missing"))?;
+                // StartReady can leave the take paused before StartAdmission. Watch the
+                // prepared target in that state as well.
+                self.running = Some(selection);
                 #[cfg(test)]
                 if self.hooks.is_fixture() {
                     self.pipeline =
@@ -362,7 +377,7 @@ impl Session {
             }
             Effect::ResumeAdmission => {
                 if let Some(pipeline) = &mut self.pipeline {
-                    pipeline.resume()?;
+                    pipeline.resume(notify)?;
                 }
                 self.running = Some(selection);
                 None

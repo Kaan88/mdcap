@@ -51,6 +51,14 @@ struct Recorder {
 
 impl Recorder {
     fn spawn() -> Self {
+        Self::spawn_with_log(false)
+    }
+
+    fn spawn_logged() -> Self {
+        Self::spawn_with_log(true)
+    }
+
+    fn spawn_with_log(log: bool) -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -58,7 +66,12 @@ impl Recorder {
         let instance = format!("r14c-{}-{nonce}", std::process::id());
         let root = std::env::temp_dir().join(&instance);
         let (_, pipe) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
-        let child = Process::new(env!("CARGO_BIN_EXE_mdcap-app"))
+        let mut command = Process::new(env!("CARGO_BIN_EXE_mdcap-app"));
+        if log {
+            fs::create_dir_all(&root).unwrap();
+            command.stderr(File::create(root.join("recorder.log")).unwrap());
+        }
+        let child = command
             .arg("record")
             .arg("--library")
             .arg(&root)
@@ -77,6 +90,37 @@ impl Recorder {
         };
         recorder.connect();
         recorder
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.root.join("recorder.log")).unwrap()
+    }
+
+    fn assert_pause_counters(&self, checkpoints: usize, finished: bool) {
+        let log = self.log();
+        for (point, count) in [
+            ("checkpoint", checkpoints),
+            ("finish", usize::from(finished)),
+        ] {
+            let prefix = format!("record: {point} mux counters ");
+            let values: Vec<_> = log
+                .lines()
+                .filter_map(|line| line.strip_prefix(&prefix))
+                .collect();
+            assert_eq!(values.len(), count, "{log}");
+            assert!(
+                values
+                    .iter()
+                    .all(|&line| line == "0 late resumes, 0 dropped AAC packets"),
+                "{log}"
+            );
+        }
+        for line in log
+            .lines()
+            .filter(|line| line.contains(" pacing Counters "))
+        {
+            println!("{line}");
+        }
     }
 
     fn connect(&mut self) {

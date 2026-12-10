@@ -463,7 +463,8 @@ impl DriftController {
             }
             trim = u64::from(p.frames - before);
             p.frames = before;
-        } else if let Some(to) = self.last_resume
+        }
+        if let Some(to) = self.last_resume
             && let Some(q) = p.qpc.filter(|&q| q < to)
         {
             let before = self.frames_before(&p, to).expect("stamped packet");

@@ -337,10 +337,19 @@ fn fit_position(positions: &[(f64, f64)], at: f64) -> Option<f64> {
 }
 
 fn accept_sound(recorder: &mut Recorder, selection: Selection, sound: Sound) {
+    accept_at_rate(recorder, selection, sound, FrameRate::Fps60);
+}
+
+fn accept_at_rate(
+    recorder: &mut Recorder,
+    selection: Selection,
+    sound: Sound,
+    frame_rate: FrameRate,
+) {
     recorder.accept_with(
         selection,
         Options {
-            frame_rate: FrameRate::Fps60,
+            frame_rate,
             countdown: false,
             cursor: false,
             sound,
@@ -634,10 +643,14 @@ fn live_r16_flash_and_click_after_resume() {
         .find(|d| d.id != 0)
         .unwrap();
     let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
-    for region in [None, Some(Rect::new(20, 20, 640, 480))] {
-        let mut recorder = Recorder::spawn();
+    for (take, region) in (1..=5)
+        .flat_map(|take| [None, Some(Rect::new(20, 20, 640, 480))].map(|region| (take, region)))
+    {
+        let mut recorder = Recorder::spawn_logged();
         let selection = recorder.arm(display.id, region);
-        accept_sound(&mut recorder, selection, Sound::System);
+        // Give the recorder and reference the same composition-rate input. A preset
+        // ceiling adds its own frame-selection delay to a composition-time comparison.
+        accept_at_rate(&mut recorder, selection, Sound::System, FrameRate::Display);
         let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level.is_some());
         let paused = pause_checkpoint(&mut recorder, selection, &before);
         window.flash(true);
@@ -653,6 +666,21 @@ fn live_r16_flash_and_click_after_resume() {
         thread::sleep(Duration::from_millis(300));
         desire(&mut recorder, selection, DesiredState::Stopped);
         let done = recorder.until(|s| s.phase == Phase::Finished);
+        let target = if region.is_some() {
+            "region"
+        } else {
+            "display"
+        };
+        let label = format!("R16 {target} take {take}");
+        println!("{label}");
+        recorder.assert_pause_counters(1, true);
+        let log = recorder.log();
+        assert!(
+            log.lines()
+                .any(|line| line.contains(" pacing Counters ")
+                    && line.contains("skipped_ceiling: 0,")),
+            "{label}: frame ceiling contaminated the sync measurement\n{log}"
+        );
         let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
         let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
         let video = movie.video().unwrap();
@@ -667,13 +695,8 @@ fn live_r16_flash_and_click_after_resume() {
         );
         check_duration(&clip, done.durable.end_100ns);
         if Path::new(media_tool("ffmpeg.exe").get_program()).is_file() {
-            let label = if region.is_some() {
-                "R16 region"
-            } else {
-                "R16 display"
-            };
             let xy = if region.is_some() { 120 } else { 140 };
-            check_av(&clip, &movie, xy, None, &reference, label);
+            check_av(&clip, &movie, xy, None, &reference, &label);
         } else {
             println!("FFmpeg unavailable; skipped decoded flash/click offset");
         }
@@ -683,13 +706,31 @@ fn live_r16_flash_and_click_after_resume() {
 #[test]
 #[ignore = "requires a quiet Windows desktop, default render endpoint and hardware H.264"]
 fn live_r16_static_silent_ten_second_pause_and_stop_paused() {
+    check_window_close_while_paused();
+    assert!(
+        (0..3).any(|_| check_static_silent_take()),
+        "desktop playback prevented a quiet take"
+    );
+}
+
+fn check_static_silent_take() -> bool {
     let window = TestWindow::open(90, 90, false);
-    let mut recorder = Recorder::spawn();
+    // Observe the endpoint independently. An intermittent desktop sound can spoil a
+    // take, but quiet input must still decode as silence on the first attempt.
+    let monitor = mdcap_audio::Loopback::start(mdcap_audio::Source::System)
+        .unwrap()
+        .unwrap();
+    let meter = monitor.level();
+    let mut recorder = Recorder::spawn_logged();
     let selection = window.arm(&mut recorder);
     accept_sound(&mut recorder, selection, Sound::System);
     let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level == Some(0));
     let paused = pause_checkpoint(&mut recorder, selection, &before);
     let wall = Instant::now();
+    // Drive updates during pause so acquiring and discarding frames would show up.
+    window.flash(true);
+    thread::sleep(Duration::from_millis(300));
+    window.flash(false);
     thread::sleep(Duration::from_secs(10));
     let snapshot = recorder.request(Command::Snapshot);
     assert_eq!(snapshot.phase, Phase::Paused);
@@ -708,6 +749,17 @@ fn live_r16_static_silent_ten_second_pause_and_stop_paused() {
     assert!((second.elapsed_100ns - paused.elapsed_100ns) < 20_000_000);
     desire(&mut recorder, selection, DesiredState::Stopped);
     let done = recorder.until(|s| s.phase == Phase::Finished);
+    monitor.stop().unwrap();
+    let endpoint_peak = meter.take();
+    recorder.assert_pause_counters(2, true);
+    let log = recorder.log();
+    let frames = |point| {
+        let prefix = format!("record: {point} source frames ");
+        log.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap()
+    };
+    assert_eq!(frames("pause"), frames("resume"), "{log}");
     assert_eq!(done.durable.end_100ns, second.elapsed_100ns);
     let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
     let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
@@ -743,20 +795,63 @@ fn live_r16_static_silent_ten_second_pause_and_stop_paused() {
         let decoded = decoded_sound(&clip);
         assert_eq!(decoded.len() as u64, audio.end());
         let peak = decoded.iter().map(|x| x.unsigned_abs()).max().unwrap();
-        assert!(peak <= 2, "decoded peak on a quiet desktop was {peak}");
+        if peak > 2 && endpoint_peak > 2.0 / 32768.0 {
+            println!(
+                "desktop audio reached {endpoint_peak:.3}; retrying silence check (decoded peak {peak})"
+            );
+            return false;
+        }
+        assert!(peak <= 2, "decoded peak on a quiet endpoint was {peak}");
+    }
+    true
+}
+
+fn check_window_close_while_paused() {
+    for pre_gate in [true, false] {
+        let window = TestWindow::open(90, 90, false);
+        let mut recorder = Recorder::spawn_logged();
+        let selection = window.arm(&mut recorder);
+        if pre_gate {
+            let journal = recorder.hold_journal();
+            recorder.accept(selection);
+            assert_eq!(
+                desire(&mut recorder, selection, DesiredState::Paused).phase,
+                Phase::Starting
+            );
+            drop(journal);
+            recorder.until(|s| s.phase == Phase::Paused);
+            drop(window);
+            let done = recorder.until(|s| s.phase == Phase::Discarded);
+            assert_eq!(done.reason, Some(Reason::TargetClosed));
+            assert_eq!(done.durable.end_100ns, 0);
+            recorder.assert_pause_counters(0, false);
+        } else {
+            accept_sound(&mut recorder, selection, Sound::System);
+            let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level.is_some());
+            let paused = pause_checkpoint(&mut recorder, selection, &before);
+            drop(window);
+            let done = recorder.until(|s| s.phase == Phase::Finished);
+            assert_eq!(done.reason, Some(Reason::TargetClosed));
+            assert_eq!(done.durable.end_100ns, paused.elapsed_100ns);
+            let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+            let movie = read_index(&mut File::open(clip).unwrap()).unwrap();
+            assert_eq!(audio_track(&movie).end_100ns() as u64, paused.elapsed_100ns);
+            recorder.assert_pause_counters(1, true);
+        }
     }
 }
 
 #[test]
 #[ignore = "requires a Windows desktop, default render endpoint and hardware H.264"]
 fn live_r16_kill_while_paused_recovers_the_checkpoint() {
-    let mut recorder = Recorder::spawn();
+    let mut recorder = Recorder::spawn_logged();
     let selection = recorder.arm(display_id(), Some(Rect::new(17, 19, 641, 479)));
     accept_sound(&mut recorder, selection, Sound::System);
     let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level.is_some());
     let paused = pause_checkpoint(&mut recorder, selection, &before);
     recorder.child.kill().unwrap();
     recorder.child.wait().unwrap();
+    recorder.assert_pause_counters(1, false);
     let report =
         recover_recordings(&recorder.root, &SystemFreeSpace, Instant::now() + TIMEOUT).unwrap();
     assert_eq!(report.recovered.len(), 1, "{report:?}");
@@ -773,13 +868,36 @@ fn live_r16_kill_while_paused_recovers_the_checkpoint() {
         missing as f64 / 10_000.0
     );
     check_duration(&clip, paused.durable.end_100ns);
+
+    // A Pause reply acknowledges the command. Kill at that reply without waiting for
+    // sealing and recover at least the last fragment acknowledged before the request.
+    let mut recorder = Recorder::spawn_logged();
+    let selection = recorder.arm(display_id(), Some(Rect::new(17, 19, 641, 479)));
+    accept_sound(&mut recorder, selection, Sound::System);
+    let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level.is_some());
+    let accepted = desire(&mut recorder, selection, DesiredState::Paused);
+    assert_eq!(accepted.phase, Phase::Paused);
+    assert_eq!(accepted.durable, before.durable);
+    recorder.child.kill().unwrap();
+    recorder.child.wait().unwrap();
+    let report =
+        recover_recordings(&recorder.root, &SystemFreeSpace, Instant::now() + TIMEOUT).unwrap();
+    assert_eq!(report.recovered.len(), 1, "{report:?}");
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    assert!(movie.video().unwrap().end_100ns() as u64 >= accepted.durable.end_100ns);
+    println!(
+        "immediate kill recovered {:.6} s, {:.6} s acknowledged at Pause",
+        movie.video().unwrap().end_100ns() as f64 / 10_000_000.0,
+        accepted.durable.end_100ns as f64 / 10_000_000.0
+    );
 }
 
 #[test]
 #[ignore = "requires a Windows desktop and hardware H.264"]
 fn live_r16_sound_off_resume_and_discard_paused() {
     for discard in [false, true] {
-        let mut recorder = Recorder::spawn();
+        let mut recorder = Recorder::spawn_logged();
         let selection = recorder.arm(display_id(), Some(Rect::new(17, 19, 641, 479)));
         accept_sound(&mut recorder, selection, Sound::Off);
         let before = recorder.until(|s| s.durable.fragments > 1);
@@ -816,5 +934,6 @@ fn live_r16_sound_off_resume_and_discard_paused() {
             );
             check_duration(&clip, done.durable.end_100ns);
         }
+        recorder.assert_pause_counters(1, !discard);
     }
 }
