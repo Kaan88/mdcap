@@ -136,7 +136,8 @@ library and Videos known folder. Keep test environment overrides cleared.
 - [ ] Exercise failed-stage cleanup in the disposable profile. At a case
   prompt, report `failed` while the take is still running. Stop it with
   the bar when cleanup identifies the recorder, then verify the batch
-  reports the original case failure and the launched resident has exited.
+  reports the original case failure and verifies both the launched resident
+  and its default recorder have exited, even if the resident exits first.
 
 The product harness saves resident log excerpts and standby status per
 case. It checks recorded start routes, delivered tray and hotkey input,
@@ -148,8 +149,8 @@ newest editor. Cancel must report Done(Cancelled) with no new recording
 or Videos copy. The input log shows delivery of the key or menu selection.
 The operator verifies whether the requested control actually stopped the take.
 If it failed, enter `failed` at the prompt before using another control. On
-failure the batch preserves the first error and checks that the launched
-resident exits, prompting the operator to stop any active take before retrying
+failure the batch preserves the first error and checks the launched resident
+and default recorder separately, prompting the operator to stop any active take before retrying
 graceful quit. Physical input, focus, control exclusion, player behavior,
 failure and shell lifecycle checks remain operator observations. The stage
 stays REVIEW. Record those observations alongside the stage results.

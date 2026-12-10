@@ -108,6 +108,8 @@ public static class LiveBatchTree {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr attrs,
         uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint size, uint flags);
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, out AttributeTag data, uint size);
     [DllImport("kernel32.dll", SetLastError=true)]
@@ -120,6 +122,18 @@ public static class LiveBatchTree {
         if (path.StartsWith(@"\\?\")) return path;
         string full = Path.GetFullPath(path);
         return full.StartsWith(@"\\") ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
+    }
+
+    public static string CanonicalDirectory(string path) {
+        const uint ShareAll = 7, OpenExisting = 3, OpenDirectory = 0x02000000;
+        using (var handle = CreateFile(Extended(path), 0, ShareAll, IntPtr.Zero, OpenExisting, OpenDirectory, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception();
+            var result = new StringBuilder(32768);
+            uint length = GetFinalPathNameByHandle(handle, result, (uint)result.Capacity, 0);
+            if (length == 0) throw new Win32Exception();
+            if (length >= (uint)result.Capacity) throw new PathTooLongException();
+            return result.ToString();
+        }
     }
 
     public static void Remove(string path) {
@@ -201,6 +215,24 @@ public static class LiveBatchTree {
             try { return new FileStream(streamHandle, FileAccess.Read); }
             catch { streamHandle.Dispose(); throw; }
         }
+    }
+}
+
+public static class LiveBatchArguments {
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+
+    public static string[] Parse(string commandLine) {
+        int count;
+        IntPtr arguments = CommandLineToArgvW(commandLine, out count);
+        if (arguments == IntPtr.Zero) throw new Win32Exception();
+        try {
+            var result = new string[count];
+            for (int i = 0; i < count; i++)
+                result[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(arguments, i * IntPtr.Size));
+            return result;
+        } finally { LocalFree(arguments); }
     }
 }
 

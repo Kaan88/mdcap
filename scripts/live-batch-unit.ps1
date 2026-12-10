@@ -205,20 +205,34 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
 & {
     $WarningPreference = 'SilentlyContinue'
     $steps = [Collections.Generic.List[string]]::new()
+    $library = $PSScriptRoot
+    $canonical = [LiveBatchTree]::CanonicalDirectory($library)
+    $commandLine = '"fixture\mdcap-app.exe" "record" "--library" "' + $canonical + '"'
+    $app = 'fixture\mdcap-app.exe'
     function Invoke-BatchCommand($Exe, $Arguments) {
         $steps.Add(($Arguments -join ' '))
         if ($steps.Count -eq 1) { throw 'Quit refused during recording' }
     }
     function Get-CimInstance {
         [CmdletBinding()] param($ClassName, $Filter)
-        [pscustomobject]@{ SessionId = 3; ExecutablePath = 'fixturemdcap-app.exe'; CommandLine = 'mdcap-app.exe record --library fixture'; ProcessId = 24 }
+        if ('operator stopped identified take' -notin $steps) {
+            [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = $commandLine; ProcessId = 24 }
+        }
+        [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = "$commandLine --instance test"; ProcessId = 25 }
+        [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = '"mdcap-app.exe" "record" "--library" "' + (Split-Path -Parent $library) + '"'; ProcessId = 26 }
+        [pscustomobject]@{ SessionId = 4; ExecutablePath = $app; CommandLine = $commandLine; ProcessId = 27 }
+        [pscustomobject]@{ SessionId = 3; ExecutablePath = 'other\mdcap-app.exe'; CommandLine = $commandLine; ProcessId = 28 }
     }
     function Read-Host($Prompt) { $steps.Add('operator stopped identified take') }
+    Assert-Equal (@(Get-ProductRecorders 3 $app $library).ProcessId -join ',') 24 'quoted default recorder identity'
     $resident = [pscustomobject]@{ HasExited = $false; SessionId = 3; Id = 22 }
     $resident | Add-Member ScriptMethod WaitForExit { param($Timeout) $this.HasExited = $true; $true }
-    Stop-ProductRecordResident $resident 'fixturemdcap.exe' 'fixturemdcap-app.exe' 'missing-fixture.log'
+    Stop-ProductRecordResident $resident 3 'fixture\mdcap.exe' $app $library 'missing-fixture.log'
     Assert-Equal ($steps -join ',') '--quit,operator stopped identified take,--quit' 'busy resident retries quit after operator Stop'
     Assert-Equal $resident.HasExited $true 'cleanup waits for the launched resident to exit'
+    $steps.Clear()
+    Stop-ProductRecordResident $resident 3 'fixture\mdcap.exe' $app $library 'missing-fixture.log'
+    Assert-Equal ($steps -join ',') 'operator stopped identified take' 'cleanup checks the recorder after the resident has already exited'
 
     function Read-Host($Prompt) { 'failed' }
     $first = $null

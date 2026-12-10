@@ -15,24 +15,34 @@ function Get-ProductRecordStandby([string]$Resident, [string]$Name) {
     return [int]$standby.Groups[1].Value
 }
 
-function Stop-ProductRecordResident($Process, [string]$Resident, [string]$App, [string]$ResidentLog) {
-    while (!$Process.HasExited) {
-        try {
-            Invoke-BatchCommand $Resident @('--quit')
-            if ($Process.WaitForExit(5000)) { return }
-            throw "Resident PID $($Process.Id) has not exited."
-        } catch {
-            if ($Process.HasExited) { return }
-            Write-Warning $_.Exception.Message
-        }
+function Get-ProductRecorders([int]$SessionId, [string]$App, [string]$Library) {
+    $root = $null
+    foreach ($process in Get-CimInstance Win32_Process -Filter "Name='mdcap-app.exe' AND SessionId=$SessionId" -ErrorAction Stop) {
+        if ($process.SessionId -ne $SessionId) { continue }
+        if (!$process.ExecutablePath) { throw "Cannot identify mdcap-app PID $($process.ProcessId)." }
+        if ($process.ExecutablePath -ne $App) { continue }
+        if (!$process.CommandLine) { throw "Cannot read the arguments of mdcap-app PID $($process.ProcessId)." }
+        $words = [LiveBatchArguments]::Parse($process.CommandLine)
+        if ($words.Count -ne 4 -or $words[1] -cne 'record' -or $words[2] -cne '--library') { continue }
+        if (!$root) { $root = [LiveBatchTree]::CanonicalDirectory($Library) }
+        if ([LiveBatchTree]::CanonicalDirectory($words[3]) -eq $root) { $process }
+    }
+}
 
-        $recorder = @(Get-CimInstance Win32_Process -Filter "Name='mdcap-app.exe'" -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.SessionId -eq $Process.SessionId -and $_.ExecutablePath -eq $App -and
-                $_.CommandLine -match '\srecord\s+--library\s'
-            })
-        if ($recorder.Count -eq 1) {
-            Write-Host "Stop the take in recorder PID $($recorder[0].ProcessId) using its recording bar."
+function Stop-ProductRecordResident($Process, [int]$SessionId, [string]$Resident, [string]$App, [string]$Library, [string]$ResidentLog) {
+    while ($true) {
+        if (!$Process.HasExited) {
+            try {
+                Invoke-BatchCommand $Resident @('--quit')
+                if (!$Process.WaitForExit(5000)) { throw "Resident PID $($Process.Id) has not exited." }
+            } catch {
+                if (!$Process.HasExited) { Write-Warning $_.Exception.Message }
+            }
+        }
+        $recorders = @(Get-ProductRecorders $SessionId $App $Library)
+        if ($Process.HasExited -and !$recorders.Count) { return }
+        if ($recorders.Count) {
+            Write-Host "Stop any active take in recorder PID(s) $($recorders.ProcessId -join ', ') using the recording bar, then wait for the recorder to exit."
         } else {
             Write-Host "Cancel any open picker or wait for publishing in the mdcap session for resident PID $($Process.Id)."
         }
@@ -43,7 +53,7 @@ function Stop-ProductRecordResident($Process, [string]$Resident, [string]$App, [
             if ($accepted) { Write-Host "Last accepted take in the resident log $($accepted.Line)" }
         }
         if ((Read-Host 'Press Enter after stopping or cancelling to retry graceful quit, or type abort if cleanup is blocked') -eq 'abort') {
-            throw "Could not verify shutdown of resident PID $($Process.Id)."
+            throw "Could not verify shutdown of resident PID $($Process.Id) and its default recorder."
         }
     }
 }
@@ -94,6 +104,7 @@ function Invoke-ProductRecordRoute {
         @{ Name = 'back-to-back'; Count = 2; Intent = 'menu: capture record$'; Steps = 'Use tray Record for two takes. As soon as the first Stop finishes, start the second without waiting for the first editor or copy. Leave the second editor open.' }
     )
 
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $process = Start-Process -FilePath $resident -PassThru -WindowStyle Hidden
     Invoke-ProductRecordWithCleanup {
         Write-Host 'Use the checklist in docs/live-batch.md. Start and stop from the tray or physical hotkeys as prompted.'
@@ -192,7 +203,7 @@ function Invoke-ProductRecordRoute {
         Set-StageOutcome REVIEW 'Verified start logs, standby rearm, recording IDs, MP4 decode, Videos copies and editor command lines. Stop effectiveness by source is an operator observation. Record focus, controls, playback and lifecycle hand checks.'
     } {
         try {
-            Stop-ProductRecordResident $process $resident $app $residentLog
+            Stop-ProductRecordResident $process $sessionId $resident $app $root $residentLog
         } finally { $process.Dispose() }
     }
 }
