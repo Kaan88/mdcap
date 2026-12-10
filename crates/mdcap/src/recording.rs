@@ -143,7 +143,7 @@ impl RecordingView {
                     text: if detail == mdcap_model::recording::MEDIA_FEATURE_PACK_REQUIRED {
                         detail.clone()
                     } else {
-                        format!("Recording failed: could not {operation}. Details are in the log.")
+                        "Recording failed. Details are in the log.".into()
                     },
 
                     detail: Some(diagnostic(operation, detail, *code)),
