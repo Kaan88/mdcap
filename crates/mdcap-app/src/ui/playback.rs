@@ -99,7 +99,50 @@ impl PreviewClock {
         let at = self.at(pts);
         at.checked_sub(self.lead).unwrap_or(at)
     }
+
+    /// This clock moved toward the device's reading `device` at `now`, keeping its lead.
+    /// The time it reads never goes back:
+    ///
+    /// - While it holds (it starts later than `now`: a play waiting for the device's first
+    ///   sound, see `Transport::start_clock`), the device's reading is taken as it is.
+    /// - Within [`DEADBAND`] of the device it is left alone, so the device's coarse
+    ///   position steps make no judder.
+    /// - Up to [`HARD`] off it moves a quarter of the way at each refresh; further off it
+    ///   moves all the way at once.
+    /// - A move back becomes a hold: the clock stays where it is until the device has
+    ///   caught up.
+    pub fn follow(self, device: PreviewClock, now: Instant) -> Self {
+        let current = self.media_time_now(now);
+        let difference = device.media_time_now(now).saturating_sub(current);
+        let step = if self.started > now || difference.abs() > HARD {
+            difference
+        } else if difference.abs() <= DEADBAND {
+            return self;
+        } else {
+            difference / 4
+        };
+        if step >= 0 {
+            Self {
+                started: now,
+                pts: current.saturating_add(step),
+                lead: self.lead,
+            }
+        } else {
+            Self {
+                started: now + Duration::from_nanos(step.unsigned_abs().saturating_mul(100)),
+                pts: current,
+                lead: self.lead,
+            }
+        }
+    }
 }
+
+/// How far the preview clock may sit from the device's before it moves (3 ms).
+pub(super) const DEADBAND: i64 = 30_000;
+
+/// How far off the preview clock moves to the device's at once rather than in steps
+/// (20 ms).
+pub(super) const HARD: i64 = 200_000;
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -490,7 +533,7 @@ impl<'a> Index<'a> {
     }
 }
 
-fn pts(sample: &Sample, timescale: u32) -> i64 {
+pub(super) fn pts(sample: &Sample, timescale: u32) -> i64 {
     to_100ns(
         sample.time.saturating_add_signed(i64::from(sample.cto)),
         timescale,
@@ -879,6 +922,50 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn the_clock_follows_the_device_without_judder_and_never_steps_back() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let clock = PreviewClock {
+            started: now,
+            pts: 1_000_000,
+            lead: ms(20),
+        };
+        let device = |pts: i64| PreviewClock {
+            started: now,
+            pts,
+            lead: Duration::ZERO,
+        };
+        // Within 3 ms: left alone.
+        assert_eq!(clock.follow(device(1_025_000), now), clock);
+        assert_eq!(clock.follow(device(975_000), now), clock);
+        // 10 ms ahead: a quarter of the way, keeping the lead.
+        let ahead = clock.follow(device(1_100_000), now);
+        assert_eq!((ahead.started, ahead.pts, ahead.lead), (now, 1_025_000, ms(20)));
+        // 10 ms behind: a quarter of the way, as a hold of 2.5 ms; the time read never
+        // goes back.
+        let behind = clock.follow(device(900_000), now);
+        assert_eq!((behind.started, behind.pts), (now + Duration::from_micros(2500), 1_000_000));
+        assert_eq!(behind.media_time_now(now), 1_000_000);
+        assert_eq!(behind.media_time_now(now + ms(1)), 1_000_000);
+        assert_eq!(behind.media_time_now(now + ms(5)), 1_025_000);
+        // 50 ms ahead or behind: all the way at once (behind as a 50 ms hold).
+        assert_eq!(clock.follow(device(1_500_000), now).pts, 1_500_000);
+        let far = clock.follow(device(500_000), now);
+        assert_eq!((far.started, far.pts), (now + ms(50), 1_000_000));
+        // Holding for the device's first sound: its reading is taken as it is, even a
+        // millisecond ahead.
+        let holding = PreviewClock {
+            started: now + ms(500),
+            ..clock
+        };
+        let first = holding.follow(device(1_010_000), now);
+        assert_eq!((first.started, first.pts, first.lead), (now, 1_010_000, ms(20)));
+        // A device reading behind a holding clock keeps holding until it catches up.
+        let still = holding.follow(device(990_000), now);
+        assert_eq!((still.started, still.pts), (now + ms(1), 1_000_000));
+    }
 
     #[test]
     fn seeks_start_at_the_previous_clean_point_in_presentation_time() {

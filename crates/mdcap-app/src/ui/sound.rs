@@ -4,27 +4,37 @@
 //! **The device is the master clock.** While sound plays, the worker reads the stream's
 //! `IAudioClock` position at each of the engine's periods and publishes it as a
 //! [`PreviewClock`] (the recording time heard at a monotonic instant) for the generation
-//! it serves. The interface adopts the newest one at each refresh (`Transport::sync_clock`)
-//! and passes it on to the picture worker, so picture and sound read one time base. When
-//! there is no sound track, no device, or the device fails or stalls, nothing is
-//! published: the interface keeps the last mapping it had and runs on it, which is the
-//! silent clock R22 always used.
+//! it serves, and tells the interface when a run's first reading is out. The interface
+//! follows the newest one at each refresh (`Transport::sync_clock`, which slews and never
+//! steps back) and passes its own mapping on to the picture worker, so picture and sound
+//! read one time base. When there is no sound track, no device, or the device fails or
+//! stalls, nothing new is published: the interface keeps the mapping it had and runs on
+//! it, which is the silent clock R22 always used.
 //!
 //! **Generations.** [`Sound::play`] and [`Sound::pause`] each start a new generation. The
-//! worker halts the stream (stop and reset, so nothing queued for the old position is
-//! heard) before anything else when it sees one, and a clock published for an older
-//! generation is never returned. A seek is a pause followed by a play at the new place.
+//! worker halts the stream (a short fade, then stop and reset, so nothing queued for the
+//! old position is heard) before anything else when it sees one, and a clock published
+//! for an older generation is never returned. A seek is a pause followed by a play at the
+//! new place.
+//!
+//! **Devices.** A watch on the default output lives as long as the worker. A device that
+//! fails or freezes while playing is retried once on the current default at the current
+//! time; after that, and whenever the default output changes, the play moves to the new
+//! default.
 //!
 //! **Idle.** Paused, the worker waits on its wake event with no timeout, and the stream is
 //! stopped: no timer, no polling and no audio engine work. The device is opened at the
 //! first play, not when the editor opens.
 //!
-//! **Kept range.** Sound outside [`Sound::set_kept_range`] is written as silence, frame
-//! by frame, so the clock still runs through it. R23 sets the range; none means the whole
-//! recording.
+//! **Kept range.** The trim's kept range comes with every play and again after every edit
+//! ([`Sound::set_kept_range`]). Sound outside it is written as silence, frame by frame, so
+//! the clock still runs through it, with a few milliseconds of fade at its edges and at the
+//! start of every run.
 
-use super::playback::PreviewClock;
-use mdcap_media::sound::{self as edge, AacDecoder, Apartment, Block, Render, Wake, Woken};
+use super::{playback::PreviewClock, trim::Range};
+use mdcap_media::sound::{
+    self as edge, AacDecoder, Apartment, Block, DeviceWatch, Render, Wake, Woken,
+};
 use mdcap_mux::{
     aac,
     movie::{Kind, Movie, Sample, Track, to_100ns},
@@ -35,21 +45,32 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-
-/// A kept span of the recording, start inclusive and end exclusive, in 100 ns units.
-pub(super) type Range = (i64, i64);
 
 /// While playing, the worker wakes at least this often even without device events, so a
 /// device that went away is noticed. Never while paused.
 const WATCH: Duration = Duration::from_millis(100);
 
-/// A stream that has not begun to play this long after it was started has stalled; the
-/// preview goes on without it.
+/// A stream that has not begun to play this long after it was started has stalled.
 const STALL: Duration = Duration::from_secs(1);
+
+/// A stream whose position stands still this long after it began to play has stopped
+/// (a device that hangs rather than fails).
+const FROZEN: Duration = Duration::from_millis(400);
+
+/// The fade at the kept range's edges and at the start of a run, in 100 ns units.
+const FADE: i64 = 30_000;
+
+/// How long closing the editor waits for the worker, which can be inside a driver call
+/// that opens a device. The window is already hidden by then; after this the worker is
+/// left to end with the process.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Default)]
 struct Command {
@@ -68,7 +89,7 @@ struct Published {
 struct Shared {
     command: Mutex<Command>,
     published: Mutex<Published>,
-    wake: Wake,
+    wake: Arc<Wake>,
     #[cfg(test)]
     tap: Arc<Mutex<Vec<Written>>>,
 }
@@ -78,7 +99,7 @@ impl Shared {
         Ok(Self {
             command: Mutex::default(),
             published: Mutex::default(),
-            wake: Wake::new().map_err(io::Error::other)?,
+            wake: Arc::new(Wake::new().map_err(io::Error::other)?),
             #[cfg(test)]
             tap: Arc::default(),
         })
@@ -119,7 +140,9 @@ impl Stream {
                 channels: c.channels,
             }),
             Err(error) => {
-                eprintln!("preview sound: the sound track cannot be played ({error}); the preview is silent");
+                eprintln!(
+                    "preview sound: the sound track cannot be played ({error}); the preview is silent"
+                );
                 None
             }
         }
@@ -130,12 +153,19 @@ impl Stream {
 pub(super) struct Sound {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    /// Disconnected when the worker has ended.
+    ended: Option<Receiver<()>>,
 }
 
 impl Sound {
     /// The sound of `movie`, or `None` when it has no sound track this preview can decode.
     /// The worker starts asleep; nothing opens a device before the first [`play`](Self::play).
-    pub fn start(path: PathBuf, movie: Arc<Movie>) -> Option<Self> {
+    /// `heard` is called on the worker when a run's first device reading is published.
+    pub fn start(
+        path: PathBuf,
+        movie: Arc<Movie>,
+        heard: impl Fn() + Send + 'static,
+    ) -> Option<Self> {
         let stream = Stream::find(&movie)?;
         let shared = Arc::new(
             Shared::new()
@@ -143,29 +173,36 @@ impl Sound {
                 .ok()?,
         );
         let worker = Arc::clone(&shared);
+        let (alive, ended) = mpsc::channel::<()>();
         let thread = thread::Builder::new()
             .name("preview-sound".into())
-            .spawn(move || run(&worker, path, &movie, &stream))
+            .spawn(move || {
+                let _alive = alive;
+                run(&worker, path, &movie, &stream, &heard);
+            })
             .inspect_err(|e| eprintln!("preview sound: {e}; the preview is silent"))
             .ok()?;
         Some(Self {
             shared,
             thread: Some(thread),
+            ended: Some(ended),
         })
     }
 
     fn command(&self, change: impl FnOnce(&mut Command) -> bool) {
-        let changed = change(&mut self.shared.command.lock().unwrap());
-        if changed {
+        let wake = change(&mut self.shared.command.lock().unwrap());
+        if wake {
             self.shared.wake.signal();
         }
     }
 
-    /// Plays from `at` (100 ns). Whatever was queued is dropped first.
-    pub fn play(&self, at: i64) {
+    /// Plays from `at` (100 ns) within the kept range `range`. Whatever was queued is
+    /// dropped first.
+    pub fn play(&self, at: i64, range: Range) {
         self.command(|c| {
             c.generation += 1;
             c.play = Some(at);
+            c.range = Some(range);
             true
         });
     }
@@ -181,12 +218,12 @@ impl Sound {
         });
     }
 
-    /// Sound outside `range` plays as silence; `None` keeps the whole recording.
-    pub fn set_kept_range(&self, range: Option<Range>) {
+    /// The kept range after an edit: sound outside it is silent from the next write on.
+    /// The worker is not woken for it.
+    pub fn set_kept_range(&self, range: Range) {
         self.command(|c| {
-            let changed = c.range != range;
-            c.range = range;
-            changed
+            c.range = Some(range);
+            false
         });
     }
 
@@ -205,6 +242,7 @@ impl Sound {
         Self {
             shared: Arc::new(Shared::new().unwrap()),
             thread: None,
+            ended: None,
         }
     }
 
@@ -233,8 +271,21 @@ impl Drop for Sound {
             c.closed = true;
             true
         });
-        if let Some(thread) = self.thread.take() {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let finished = self.ended.take().is_none_or(|ended| {
+            matches!(
+                ended.recv_timeout(CLOSE_WAIT),
+                Ok(()) | Err(RecvTimeoutError::Disconnected)
+            )
+        });
+        if finished {
             let _ = thread.join();
+        } else {
+            eprintln!(
+                "preview sound: the worker is still in a device call; it ends with the process"
+            );
         }
     }
 }
@@ -256,10 +307,14 @@ trait Output {
 
 impl Output for Render {
     fn free(&mut self) -> Result<usize, String> {
-        Render::free(self).map(|f| f as usize).map_err(|e| e.to_string())
+        Render::free(self)
+            .map(|f| f as usize)
+            .map_err(|e| e.to_string())
     }
     fn queued(&mut self) -> Result<usize, String> {
-        Render::queued(self).map(|f| f as usize).map_err(|e| e.to_string())
+        Render::queued(self)
+            .map(|f| f as usize)
+            .map_err(|e| e.to_string())
     }
     fn write(&mut self, stereo: &[f32]) -> Result<(), String> {
         Render::write(self, stereo).map_err(|e| e.to_string())
@@ -277,12 +332,17 @@ impl Output for Render {
 
 /// Where sound comes from: Media Foundation's AAC decoder, or a fake in tests.
 trait Decode {
+    /// The rate and channel count of the PCM it gives.
+    fn layout(&self) -> (u32, u16);
     fn flush(&mut self) -> Result<(), String>;
     fn decode(&mut self, unit: &[u8], pts: i64, duration: i64) -> Result<Vec<Block>, String>;
     fn drain(&mut self) -> Result<Vec<Block>, String>;
 }
 
 impl Decode for AacDecoder {
+    fn layout(&self) -> (u32, u16) {
+        (self.rate(), self.channels())
+    }
     fn flush(&mut self) -> Result<(), String> {
         AacDecoder::flush(self).map_err(|e| e.to_string())
     }
@@ -307,15 +367,29 @@ fn unit_time(track: &Track, sample: &Sample) -> i64 {
     )
 }
 
-/// Silences the frames of `stereo` (whose first frame is `first` of a run starting at
-/// `start`) that fall outside `range`. A frame is kept when its time is at or after the
-/// range's start and before its end.
-fn mute_outside(stereo: &mut [f32], first: u64, start: i64, rate: u32, range: Option<Range>) {
-    let Some((from, to)) = range else { return };
+/// The gain of the frame at `t` in a run that starts at `start`: zero outside `range`, a
+/// linear fade over [`FADE`] inside each of its edges and after the run's start, one
+/// elsewhere.
+fn gain(t: i64, start: i64, range: Option<Range>) -> f32 {
+    let mut distance = t.saturating_sub(start);
+    if let Some(range) = range {
+        if !range.contains(t) {
+            return 0.0;
+        }
+        distance = distance
+            .min(t - range.start)
+            .min(range.end.saturating_sub(1) - t);
+    }
+    (distance as f32 / FADE as f32).clamp(0.0, 1.0)
+}
+
+/// Applies [`gain`] to the frames of `stereo`, whose first frame is `first` of a run
+/// starting at `start`.
+fn shape(stereo: &mut [f32], first: u64, start: i64, rate: u32, range: Option<Range>) {
     for (i, frame) in stereo.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let t = frame_time(start, first + i as u64, rate);
-        if t < from || t >= to {
-            *frame = [0.0; 2];
+        let g = gain(frame_time(start, first + i as u64, rate), start, range);
+        if g < 1.0 {
+            *frame = frame.map(|s| s * g);
         }
     }
 }
@@ -355,7 +429,8 @@ struct Feed {
     written: u64,
     drained: bool,
     started: Instant,
-    heard: bool,
+    /// The last position read and when it last moved, once the device has begun to play.
+    heard: Option<(i64, Instant)>,
 }
 
 impl Feed {
@@ -398,7 +473,9 @@ struct Player<'a, D> {
 }
 
 impl<'a, D: Decode> Player<'a, D> {
-    fn new(track: &'a Track, rate: u32, channels: u16, decoder: D) -> Self {
+    /// A player at the rate and in the channels the decoder gives.
+    fn new(track: &'a Track, decoder: D) -> Self {
+        let (rate, channels) = decoder.layout();
         Self {
             track,
             rate,
@@ -441,7 +518,7 @@ impl<'a, D: Decode> Player<'a, D> {
             written: 0,
             drained: false,
             started: Instant::now(),
-            heard: false,
+            heard: None,
         });
         #[cfg(test)]
         {
@@ -499,9 +576,13 @@ impl<'a, D: Decode> Player<'a, D> {
         let mut chunk: Vec<f32> = feed.queued.drain(..take * 2).collect();
         feed.ready += take as u64;
         chunk.resize(free as usize * 2, 0.0);
-        mute_outside(&mut chunk, feed.written, feed.start, rate, range);
+        shape(&mut chunk, feed.written, feed.start, rate, range);
         #[cfg(test)]
-        let queued_before = if feed.written == 0 { Some(output.queued()?) } else { None };
+        let queued_before = if feed.written == 0 {
+            Some(output.queued()?)
+        } else {
+            None
+        };
         output.write(&chunk)?;
         let first = feed.written;
         feed.written += free;
@@ -522,12 +603,14 @@ impl<'a, D: Decode> Player<'a, D> {
         Ok(())
     }
 
-    /// Tops the output up and reads its position: the device's clock once sound is heard.
+    /// Tops the output up and reads its position at `now`: the device's clock once sound
+    /// is heard. A device that never starts, or stops moving after it did, is an error.
     fn pump(
         &mut self,
         output: &mut impl Output,
         read: &mut impl FnMut(&Sample) -> io::Result<Vec<u8>>,
         range: Option<Range>,
+        now: Instant,
     ) -> Result<Option<PreviewClock>, String> {
         if self.feed.is_none() {
             return Ok(None);
@@ -535,13 +618,22 @@ impl<'a, D: Decode> Player<'a, D> {
         self.fill(output, read, range)?;
         let (heard, at) = output.position()?;
         let feed = self.feed.as_mut().expect("a run");
-        if heard <= 0 {
-            if !feed.heard && feed.started.elapsed() > STALL {
-                return Err("the output did not begin to play".into());
+        match feed.heard {
+            None if heard <= 0 => {
+                if now.saturating_duration_since(feed.started) > STALL {
+                    return Err("the output did not begin to play".into());
+                }
+                return Ok(None);
             }
-            return Ok(None);
+            Some((last, since)) if heard <= last => {
+                if now.saturating_duration_since(since) > FROZEN {
+                    return Err("the output stopped playing".into());
+                }
+                // Standing still for now: no new reading.
+                return Ok(None);
+            }
+            _ => feed.heard = Some((heard, now)),
         }
-        feed.heard = true;
         Ok(Some(PreviewClock {
             started: at,
             pts: feed.start.saturating_add(heard),
@@ -550,8 +642,112 @@ impl<'a, D: Decode> Player<'a, D> {
     }
 }
 
+/// What the worker knows of the play it serves.
+struct Play {
+    /// Where and when its current run began, for the time now without a reading.
+    origin: (Instant, i64),
+    last: Option<PreviewClock>,
+    /// A stream is running for it.
+    running: bool,
+    /// The one immediate retry after a failure has been spent.
+    retried: bool,
+}
+
+impl Play {
+    /// The recording time now: by the device's last reading, else from where the run began.
+    fn now(&self, now: Instant) -> i64 {
+        self.last.map_or_else(
+            || {
+                let (when, at) = self.origin;
+                at.saturating_add((now.saturating_duration_since(when).as_nanos() / 100) as i64)
+            },
+            |clock| clock.media_time_now(now),
+        )
+    }
+}
+
+/// What a run needs, opened as late as possible and kept between runs.
+struct Parts<'a> {
+    stream: &'a Stream,
+    track: &'a Track,
+    path: &'a Path,
+    file: Option<File>,
+    player: Option<Player<'a, AacDecoder>>,
+    device: Option<Render>,
+    #[cfg(test)]
+    tap: Arc<Mutex<Vec<Written>>>,
+}
+
+impl Parts<'_> {
+    /// Opens what a run needs and starts one at `at`. False when the preview has to go
+    /// on silently.
+    fn begin(&mut self, at: i64, range: Option<Range>) -> bool {
+        let opened = (|| -> Result<(), String> {
+            if self.file.is_none() {
+                self.file = Some(File::open(self.path).map_err(|e| e.to_string())?);
+            }
+            if self.player.is_none() {
+                let s = self.stream;
+                let decoder = AacDecoder::new(&s.config, s.rate, s.channels)
+                    .map_err(|e| format!("AAC decoder: {e}"))?;
+                #[allow(unused_mut)]
+                let mut created = Player::new(self.track, decoder);
+                #[cfg(test)]
+                {
+                    created.tap = Some(Arc::clone(&self.tap));
+                }
+                self.player = Some(created);
+            }
+            if self.device.is_none() {
+                let rate = self.player.as_ref().expect("made above").rate;
+                self.device = Some(Render::open(rate).map_err(|e| format!("output: {e}"))?);
+            }
+            Ok(())
+        })();
+        if let Err(error) = opened {
+            eprintln!("preview sound: {error}; playing without sound");
+            self.device = None;
+            return false;
+        }
+        let (Some(player), Some(render), Some(file)) = (
+            self.player.as_mut(),
+            self.device.as_mut(),
+            self.file.as_mut(),
+        ) else {
+            return false;
+        };
+        match player.begin(at, render, &mut |s| read_sample(file, s), range) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("preview sound: {error}; playing without sound");
+                self.stop();
+                false
+            }
+        }
+    }
+
+    /// Ends the run and closes the device.
+    fn stop(&mut self) {
+        self.device = None;
+        if let Some(player) = self.player.as_mut() {
+            player.stop();
+        }
+    }
+
+    fn pump(&mut self, range: Option<Range>) -> Result<Option<PreviewClock>, String> {
+        let (Some(player), Some(render), Some(file)) = (
+            self.player.as_mut(),
+            self.device.as_mut(),
+            self.file.as_mut(),
+        ) else {
+            return Err("the stream is gone".into());
+        };
+        player.pump(render, &mut |s| read_sample(file, s), range, Instant::now())
+    }
+}
+
 /// The worker: waits for commands, and while playing for the device's periods.
-fn run(shared: &Shared, path: PathBuf, movie: &Movie, stream: &Stream) {
+fn run(shared: &Shared, path: PathBuf, movie: &Movie, stream: &Stream, heard: &dyn Fn()) {
     let _apartment = match Apartment::enter() {
         Ok(apartment) => apartment,
         Err(error) => {
@@ -559,136 +755,123 @@ fn run(shared: &Shared, path: PathBuf, movie: &Movie, stream: &Stream) {
             return idle(shared);
         }
     };
-    let track = &movie.tracks[stream.track];
-    let mut file: Option<File> = None;
-    let mut player: Option<Player<'_, AacDecoder>> = None;
-    let mut device: Option<Render> = None;
+    let watch = DeviceWatch::new(Arc::clone(&shared.wake))
+        .inspect_err(|e| eprintln!("preview sound: no device watch ({e}); a new default output is taken at the next play"))
+        .ok();
+    let changed = || watch.as_ref().is_some_and(DeviceWatch::changed);
+    let mut parts = Parts {
+        stream,
+        track: &movie.tracks[stream.track],
+        path: &path,
+        file: None,
+        player: None,
+        device: None,
+        #[cfg(test)]
+        tap: Arc::clone(&shared.tap),
+    };
     let mut served = 0;
-    let mut playing = false;
-    let mut last: Option<PreviewClock> = None;
+    let mut play: Option<Play> = None;
     loop {
         let command = *shared.command.lock().unwrap();
         if command.closed {
             break;
         }
+        let now = Instant::now();
         let mut begin_at = None;
         if command.generation != served {
             served = command.generation;
             // The flush comes first: nothing queued for the old place may be heard.
-            if let Some(render) = device.as_mut()
+            if let Some(render) = parts.device.as_mut()
                 && let Err(error) = Output::halt(render)
             {
                 eprintln!("preview sound: {error}; the output is closed");
-                device = None;
+                parts.device = None;
             }
-            if let Some(player) = player.as_mut() {
+            if let Some(player) = parts.player.as_mut() {
                 player.stop();
             }
-            playing = false;
-            last = None;
-            begin_at = command.play;
-        } else if playing && device.as_ref().is_some_and(Render::device_changed) {
-            let at = last.map_or(command.play.unwrap_or(0), |clock| {
-                clock.media_time_now(Instant::now())
+            if changed() {
+                // The default output changed while paused: this play opens the new one.
+                parts.device = None;
+            }
+            play = command.play.map(|at| Play {
+                origin: (now, at),
+                last: None,
+                running: false,
+                retried: false,
             });
+            begin_at = command.play;
+        } else if let Some(current) = &play
+            && changed()
+        {
             eprintln!("preview sound: the default output changed; moving to it");
-            device = None;
-            begin_at = Some(at);
+            parts.stop();
+            begin_at = Some(current.now(now));
         }
-        if let Some(at) = begin_at {
-            playing = begin(shared, stream, track, &path, &mut file, &mut player, &mut device, at, command.range);
+        if let (Some(at), Some(current)) = (begin_at, play.as_mut()) {
+            current.running = parts.begin(at, command.range);
+            current.origin = (Instant::now(), at);
+            current.last = None;
         }
-        if !playing {
-            edge::wait(&shared.wake, None, None);
+        if !play.as_ref().is_some_and(|p| p.running) {
+            // Paused, or playing silently until a command or a new default output.
+            if edge::wait(&shared.wake, None, None) == Woken::Failed {
+                eprintln!("preview sound: waiting failed; the preview is silent from now on");
+                break;
+            }
             continue;
         }
-        if edge::wait(&shared.wake, device.as_ref(), Some(WATCH)) == Woken::Wake {
+        let woken = edge::wait(&shared.wake, parts.device.as_ref(), Some(WATCH));
+        if woken == Woken::Wake {
             // A command or a device change: looked at first.
             continue;
         }
-        let (Some(player), Some(render), Some(file)) = (player.as_mut(), device.as_mut(), file.as_mut()) else {
-            playing = false;
-            continue;
+        let result = if woken == Woken::Failed {
+            Err("waiting for the device failed".to_string())
+        } else {
+            parts.pump(shared.command.lock().unwrap().range)
         };
-        let range = shared.command.lock().unwrap().range;
-        match player.pump(render, &mut |s| read_sample(file, s), range) {
+        let current = play.as_mut().expect("a running play");
+        match result {
             Ok(Some(clock)) => {
-                last = Some(clock);
+                let first = current.last.is_none();
+                current.last = Some(clock);
                 shared.publish(served, clock);
+                if first {
+                    current.retried = false;
+                    heard();
+                }
             }
             Ok(None) => {}
             Err(error) => {
-                eprintln!("preview sound: {error}; the picture goes on with the silent clock");
-                device = None;
-                player.stop();
-                playing = false;
+                parts.stop();
+                current.running = false;
+                if current.retried {
+                    eprintln!(
+                        "preview sound: {error}; the picture goes on with the silent clock until the default output changes"
+                    );
+                } else {
+                    eprintln!("preview sound: {error}; trying the default output once more");
+                    current.retried = true;
+                    let at = current.now(Instant::now());
+                    current.running = parts.begin(at, command.range);
+                    current.origin = (Instant::now(), at);
+                    current.last = None;
+                }
             }
         }
     }
-    // The stream (and its device watch) goes before the wake event it may set.
-    drop(device);
-}
-
-/// Opens what a run needs and starts it. False when the preview has to go on silently.
-#[allow(clippy::too_many_arguments)]
-fn begin<'a>(
-    shared: &Shared,
-    stream: &Stream,
-    track: &'a Track,
-    path: &Path,
-    file: &mut Option<File>,
-    player: &mut Option<Player<'a, AacDecoder>>,
-    device: &mut Option<Render>,
-    at: i64,
-    range: Option<Range>,
-) -> bool {
-    if device.as_ref().is_some_and(Render::device_changed) {
-        // The default output changed while paused: this play goes to the new one.
-        *device = None;
-    }
-    let opened = (|| -> Result<(), String> {
-        if file.is_none() {
-            *file = Some(File::open(path).map_err(|e| e.to_string())?);
-        }
-        if player.is_none() {
-            let decoder = AacDecoder::new(&stream.config, stream.rate, stream.channels)
-                .map_err(|e| format!("AAC decoder: {e}"))?;
-            #[allow(unused_mut)]
-            let mut created = Player::new(track, stream.rate, stream.channels, decoder);
-            #[cfg(test)]
-            {
-                created.tap = Some(Arc::clone(&shared.tap));
-            }
-            *player = Some(created);
-        }
-        if device.is_none() {
-            *device = Some(Render::open(stream.rate, &shared.wake).map_err(|e| format!("output: {e}"))?);
-        }
-        Ok(())
-    })();
-    if let Err(error) = opened {
-        eprintln!("preview sound: {error}; playing without sound");
-        *device = None;
-        return false;
-    }
-    let (Some(player), Some(render), Some(file)) = (player.as_mut(), device.as_mut(), file.as_mut()) else {
-        return false;
-    };
-    match player.begin(at, render, &mut |s| read_sample(file, s), range) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("preview sound: {error}; playing without sound");
-            *device = None;
-            player.stop();
-            false
-        }
-    }
+    // The stream goes before the watch, and both before the wake event they may set.
+    drop(parts);
+    drop(watch);
 }
 
 /// Without Media Foundation the worker only waits to be closed.
 fn idle(shared: &Shared) {
     while !shared.command.lock().unwrap().closed {
-        edge::wait(&shared.wake, None, None);
+        if edge::wait(&shared.wake, None, None) == Woken::Failed {
+            return;
+        }
     }
 }
 
@@ -760,6 +943,9 @@ mod tests {
     const UNIT: u32 = 100;
 
     impl Decode for FakeDecoder {
+        fn layout(&self) -> (u32, u16) {
+            (RATE, 1)
+        }
         fn flush(&mut self) -> Result<(), String> {
             self.log.push("flush".into());
             self.held = None;
@@ -823,45 +1009,65 @@ mod tests {
     #[test]
     fn a_run_starts_at_its_own_frame_with_the_unit_before_as_pre_roll() {
         let track = track(0);
-        let mut player = Player::new(&track, RATE, 1, FakeDecoder::default());
+        let mut player = Player::new(&track, FakeDecoder::default());
         let mut output = FakeOutput {
             capacity: 150,
             ..Default::default()
         };
         // 0.25 s: inside unit 2 (frames 200..300), 50 frames in.
-        player.begin(2_500_000, &mut output, &mut read, None).unwrap();
+        player
+            .begin(2_500_000, &mut output, &mut read, None)
+            .unwrap();
         assert_eq!(player.decoder.log[..3], ["flush", "decode 1", "decode 2"]);
         assert_eq!(output.log, ["halt", "write 150", "start"]);
         let heard = left(&output.written);
         assert_eq!(heard.len(), 150);
-        // Frames 250..300 of unit 2, then unit 3.
-        assert!(heard[..50].iter().all(|&s| s == 3.0), "{:?}", &heard[..60]);
+        // Frames 250..300 of unit 2, then unit 3, faded in over the first 3 ms.
+        for (got, want) in heard[..3].iter().zip([0.0, 1.0, 2.0]) {
+            assert!((got - want).abs() < 1e-5, "{:?}", &heard[..3]);
+        }
+        assert!(heard[3..50].iter().all(|&s| s == 3.0), "{:?}", &heard[..60]);
         assert!(heard[50..].iter().all(|&s| s == 4.0));
     }
 
     #[test]
     fn a_new_run_flushes_before_writing_so_no_old_sound_is_heard() {
         let track = track(0);
-        let mut player = Player::new(&track, RATE, 1, FakeDecoder::default());
+        let mut player = Player::new(&track, FakeDecoder::default());
         let mut output = FakeOutput {
             capacity: 120,
             ..Default::default()
         };
         player.begin(0, &mut output, &mut read, None).unwrap();
         output.play(60);
-        assert!(player.pump(&mut output, &mut read, None).unwrap().is_some());
+        assert!(
+            player
+                .pump(&mut output, &mut read, None, Instant::now())
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(output.queued, 120);
         // A seek to 0.7 s: halted, flushed, and only unit 7's sound is written.
         player.decoder.log.clear();
         output.log.clear();
-        player.begin(7_000_000, &mut output, &mut read, None).unwrap();
+        player
+            .begin(7_000_000, &mut output, &mut read, None)
+            .unwrap();
         assert_eq!(output.log, ["halt", "write 120", "start"]);
         assert_eq!(player.decoder.log[..2], ["flush", "decode 6"]);
-        assert!(left(&output.written)[..100].iter().all(|&s| s == 8.0));
+        assert!(left(&output.written)[3..100].iter().all(|&s| s == 8.0));
         // Before the new run is heard, it publishes no clock; then the device's.
-        assert!(player.pump(&mut output, &mut read, None).unwrap().is_none());
+        assert!(
+            player
+                .pump(&mut output, &mut read, None, Instant::now())
+                .unwrap()
+                .is_none()
+        );
         output.play(30);
-        let clock = player.pump(&mut output, &mut read, None).unwrap().unwrap();
+        let clock = player
+            .pump(&mut output, &mut read, None, Instant::now())
+            .unwrap()
+            .unwrap();
         assert_eq!(clock.pts, 7_000_000 + 300_000);
     }
 
@@ -869,7 +1075,7 @@ mod tests {
     fn late_tracks_and_the_end_of_the_sound_are_silence_and_the_clock_runs_on() {
         // The track starts 30 frames late: those play as silence.
         let track = track(30);
-        let mut player = Player::new(&track, RATE, 1, FakeDecoder::default());
+        let mut player = Player::new(&track, FakeDecoder::default());
         let mut output = FakeOutput {
             capacity: 100,
             ..Default::default()
@@ -879,47 +1085,118 @@ mod tests {
         assert!(heard[..30].iter().all(|&s| s == 0.0));
         assert!(heard[30..].iter().all(|&s| s == 1.0));
         // Near the end (unit 9 holds 0.93..1.03 s): its sound, then silence after the drain.
-        player.begin(10_000_000, &mut output, &mut read, None).unwrap();
+        player
+            .begin(10_000_000, &mut output, &mut read, None)
+            .unwrap();
         let heard = left(&output.written);
-        assert!(heard[..30].iter().all(|&s| s == 10.0), "{:?}", &heard[..40]);
+        assert!(
+            heard[3..30].iter().all(|&s| s == 10.0),
+            "{:?}",
+            &heard[..40]
+        );
         assert!(heard[30..].iter().all(|&s| s == 0.0));
         assert!(player.decoder.log.ends_with(&["drain".into()]));
         for _ in 0..3 {
             output.play(100);
-            let clock = player.pump(&mut output, &mut read, None).unwrap().unwrap();
+            let clock = player
+                .pump(&mut output, &mut read, None, Instant::now())
+                .unwrap()
+                .unwrap();
             assert!(clock.pts > 10_000_000);
         }
         assert_eq!(output.written.len(), 400 * 2);
     }
 
     #[test]
-    fn sound_outside_the_kept_range_is_silent_to_the_frame() {
-        let mut stereo = vec![1.0; 20];
-        // Frames at 1 ms each from 10 ms: kept from 12 ms up to (not including) 15 ms.
-        mute_outside(&mut stereo, 0, 100_000, RATE, Some((120_000, 150_000)));
-        assert_eq!(left(&stereo), [0., 0., 1., 1., 1., 0., 0., 0., 0., 0.]);
-        // A boundary between two frames: the frame at the end is out, the one before in.
-        let mut stereo = vec![1.0; 6];
-        mute_outside(&mut stereo, 4, 0, RATE, Some((0, 50_001)));
-        assert_eq!(left(&stereo), [1., 1., 0.]);
-        let mut stereo = vec![1.0; 6];
-        mute_outside(&mut stereo, 0, 0, RATE, None);
-        assert!(stereo.iter().all(|&s| s == 1.0));
+    fn sound_outside_the_kept_range_is_silent_to_the_frame_and_its_edges_fade() {
+        let range = Range {
+            start: 1_000_000,
+            end: 2_000_000,
+        };
+        let run = -1_000_000;
+        // Outside: silent, at both edges to the frame.
+        assert_eq!(gain(999_999, run, Some(range)), 0.0);
+        assert_eq!(gain(2_000_000, run, Some(range)), 0.0);
+        // At the in point the fade starts from zero; half way through it, half.
+        assert_eq!(gain(1_000_000, run, Some(range)), 0.0);
+        assert_eq!(gain(1_000_000 + FADE / 2, run, Some(range)), 0.5);
+        assert_eq!(gain(1_000_000 + FADE, run, Some(range)), 1.0);
+        assert_eq!(gain(1_500_000, run, Some(range)), 1.0);
+        // Before the out point it fades to the last kept tick.
+        assert_eq!(gain(2_000_000 - 1 - FADE / 2, run, Some(range)), 0.5);
+        assert_eq!(gain(2_000_000 - 1, run, Some(range)), 0.0);
+        // A run fades in from its own start, with or without a range.
+        assert_eq!(gain(500_000, 500_000, None), 0.0);
+        assert_eq!(gain(500_000 + FADE / 2, 500_000, None), 0.5);
+        assert_eq!(gain(900_000, 500_000, None), 1.0);
+
         // In a run, the range is applied as written, so the clock still runs through it.
         let track = track(0);
-        let mut player = Player::new(&track, RATE, 1, FakeDecoder::default());
+        let mut player = Player::new(&track, FakeDecoder::default());
         let mut output = FakeOutput {
             capacity: 300,
             ..Default::default()
         };
         player
-            .begin(0, &mut output, &mut read, Some((1_000_000, 2_000_000)))
+            .begin(0, &mut output, &mut read, Some(range))
             .unwrap();
         let heard = left(&output.written);
         assert_eq!(heard.len(), 300);
-        assert!(heard[..100].iter().all(|&s| s == 0.0));
-        assert!(heard[100..200].iter().all(|&s| s == 2.0));
+        assert!(heard[..101].iter().all(|&s| s == 0.0));
+        assert!((heard[101] - 2.0 / 3.0).abs() < 1e-6);
+        assert!(heard[103..197].iter().all(|&s| s == 2.0));
+        assert!(heard[197] > heard[198] && heard[198] > heard[199] && heard[199] > 0.0);
         assert!(heard[200..].iter().all(|&s| s == 0.0));
+        // An edit moves the range for what is written next; the worker is not woken.
+        let sound = Sound::detached();
+        sound.play(0, range);
+        let moved = Range { start: 0, end: 10 };
+        sound.set_kept_range(moved);
+        assert_eq!(sound.kept_range(), Some(moved));
+    }
+
+    #[test]
+    fn a_device_that_stops_moving_after_it_began_is_an_error() {
+        let track = track(0);
+        let mut player = Player::new(&track, FakeDecoder::default());
+        let mut output = FakeOutput {
+            capacity: 100,
+            ..Default::default()
+        };
+        player.begin(0, &mut output, &mut read, None).unwrap();
+        let start = Instant::now();
+        output.play(20);
+        assert!(
+            player
+                .pump(&mut output, &mut read, None, start)
+                .unwrap()
+                .is_some()
+        );
+        // Standing still a moment is not yet a failure, and gives no new reading.
+        let later = start + Duration::from_millis(200);
+        assert!(
+            player
+                .pump(&mut output, &mut read, None, later)
+                .unwrap()
+                .is_none()
+        );
+        // Moving again is fine.
+        output.play(20);
+        let moved = player
+            .pump(&mut output, &mut read, None, later)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.pts, 400_000);
+        // Frozen past the limit: the run ends with an error.
+        let frozen = later + FROZEN + Duration::from_millis(1);
+        let error = player
+            .pump(&mut output, &mut read, None, frozen)
+            .unwrap_err();
+        assert!(error.contains("stopped"), "{error}");
+        // A device that never begins is caught as well.
+        player.begin(0, &mut output, &mut read, None).unwrap();
+        let never = Instant::now() + STALL + Duration::from_millis(1);
+        assert!(player.pump(&mut output, &mut read, None, never).is_err());
     }
 
     #[test]
@@ -936,7 +1213,8 @@ mod tests {
             pts: 5,
             lead: Duration::ZERO,
         };
-        sound.play(0);
+        let whole = Range { start: 0, end: 100 };
+        sound.play(0, whole);
         assert!(sound.clock().is_none());
         sound.shared.publish(1, clock);
         assert_eq!(sound.clock(), Some(clock));
@@ -948,7 +1226,7 @@ mod tests {
         // A pause while paused starts no generation.
         sound.pause();
         assert_eq!(sound.shared.command.lock().unwrap().generation, 2);
-        sound.play(10);
+        sound.play(10, whole);
         sound.shared.publish(3, clock);
         assert_eq!(sound.clock(), Some(clock));
     }

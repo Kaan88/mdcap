@@ -2102,6 +2102,11 @@ fn create_sibling_temp(
     }
 }
 
+/// Renames `from` over `to`, replacing it, and returns once the move is on disk.
+pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    publish(from, to, true)
+}
+
 #[cfg(windows)]
 fn publish(temp: &Path, path: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
