@@ -122,8 +122,8 @@ Answers the owner gave on 2026-12-04, in the order asked.
 | Re-editing | Annotations stay editable; the library keeps original pixels and objects |
 | History | Everything, cleaned by age and total size; starred captures are never cleaned |
 | Recording uses | Short bug clips; smooth high-frame-rate footage |
-| Video formats | MP4 with AV1, HEVC or H.264 (H.264 ticked in a later save of `FEATURES.md`); animated WebP. Not: GIF |
-| Sound | The whole system, or one application only. Not: microphone, separate tracks |
+| Video formats | H.264 MP4 in v1. AV1 and HEVC MP4 and animated WebP are post-v1. |
+| Sound | System sound in v1. Per-app sound is post-v1. |
 | Recording extras | Trim and export only |
 | HDR | Used. Correct SDR output, and the HDR original is kept and exportable |
 | Storage | A private library, plus a flat copy of each capture in an ordinary folder (can be turned off) |
@@ -150,7 +150,7 @@ named in each row.
 | Recording length, size and disk | No length or size cap. When free space on the recording's disk falls to about 1 GB, the recording stops by itself, the file is finished and kept, and a notice says why |
 | Trim preview sound | The trim editor's preview plays the sound, in step with the picture |
 | Default recording quality | High quality, normal colour (4:2:0). Coloured text edges may be slightly soft; accepted |
-| Codec | H.264 by default; AV1 and HEVC offered as choices. No automatic switch between codecs: if a chosen AV1 or HEVC encoder cannot start, mdcap falls back to H.264 and says so; if H.264 cannot start, recording reports an error |
+| Codec | H.264 in v1. AV1 and HEVC choices and their H.264 fallback are post-v1. If H.264 cannot start, recording reports an error. |
 | Recording source (Windows.Graphics.Capture or duplication) | **Pending:** decided from the step-0 measurements now running |
 
 ## Against Snipping Tool
@@ -173,9 +173,9 @@ installed one before the first release) and what mdcap does about it.
 | Colour picker | A colour picker on the overlay and in the editor, with a loupe |
 | Edit window shows the last capture | The main window shows all of them: strip, grid, search by date, application and window title |
 | Automatic save to `Pictures\Screenshots` | The library keeps everything; a flat copy goes to a folder of the owner's choice |
-| Screen recording to MP4, with pause | Region, window or screen; AV1, HEVC or H.264 on the GPU; up to the display's rate; pause; crash-safe file |
-| Microphone and system sound | System sound, or one application's sound; microphone left out |
-| Trim; export as GIF | Trim and cut; export as MP4 or animated WebP (no GIF) |
+| Screen recording to MP4, with pause | Region, window or screen with GPU H.264, up to the display's rate, pause, and crash-safe files. AV1 and HEVC are post-v1. |
+| Microphone and system sound | System sound in v1. Per-app sound is post-v1. |
+| Trim; export as GIF | Start/end trim and H.264 MP4 export in v1. Middle cuts and animated WebP are post-v1. |
 | HDR screenshots (often wrong) | HDR captured as HDR, converted to SDR by the rule in [Colour and HDR](#colour-and-hdr), original kept |
 | "Perfect screenshot" (Copilot+ PCs) | Element detection does the same job without a model |
 | Visual search with Bing, Edit in Clipchamp, Edit in Paint, Share | Left out |
@@ -440,8 +440,9 @@ keeping a reference in view.
 1. `Win+Shift+R`: the same frozen overlay, in recording colours. Select a region, click a window
    (the recording then follows that window, even when it moves or is covered) or press `F` for a
    display.
-2. A bar under the selection: sound (off, system, this application), frame rate (30, 60, 120,
-   display), codec (H.264, AV1, HEVC), pointer on or off, and **Record**. The last choices are kept.
+2. A bar under the selection: sound (off or system), frame rate (30, 60, 120,
+   display), pointer on or off, and **Record**. V1 records H.264. Codec choices come after v1.
+   The last choices are kept.
    `Enter` starts.
 3. A countdown of three (can be turned off), then the overlay goes away. What stays: a thin frame
    just outside the recorded region and the bar hanging on it. Both are left out of the recording
@@ -476,12 +477,9 @@ keeping a reference in view.
 - **Source:** Windows.Graphics.Capture for a followed window. For a display or a region, the
   choice between Windows.Graphics.Capture and DXGI duplication is **pending** the step-0
   measurements now running (2026-12-05).
-- **Codec:** H.264 by default, AV1 and HEVC as the other choices (owner, 2026-12-05), through
-  Media Foundation's hardware encoders (NVENC on the owner's card), constant quality with a
-  ceiling on the bit rate. There is no automatic switch between codecs: if the chosen AV1 or
-  HEVC encoder cannot start, mdcap records in H.264 and says so; if H.264 cannot start,
-  recording reports the error (the design does not hide a slow software encoder behind the
-  button). See spike S4.
+- **Codec:** V1 uses H.264 through Media Foundation's hardware encoder, with constant quality
+  and a bit-rate ceiling. If the encoder cannot start, mdcap reports the error. AV1 and HEVC
+  choices and their H.264 fallback are post-v1. See spike S4.
 - **Quality:** high by default, normal colour (4:2:0 chroma). Coloured text edges may come out
   slightly soft; the owner accepted this on 2026-12-05.
 - **Length and disk:** no cap on length or size. When free space on the recording's disk falls
@@ -497,16 +495,17 @@ keeping a reference in view.
   editors). It is 8 bits, so it is not offered together with "keep HDR" (shown on the bar). Its
   levels cap size times rate; measured in S4 at 3440 x 1440: level 5.2 stops at 107 frames a
   second, level 6.0 takes 143. mdcap asks for level 6.0 when the size and rate need it. On an
-  encoder that refuses it, the bar offers the highest rate that fits, or another codec. (H.264
-  gave the smallest file in S4's test pattern, 5.94 MB a minute against about 17 for the others;
+  encoder that refuses it, the bar offers the highest rate that fits. Codec alternatives are
+  post-v1. (H.264 gave the smallest file in S4's test pattern, 5.94 MB a minute against about 17
+  for the others;
   that pattern says nothing about equal quality.)
-- **Playing AV1 and HEVC back** (the trim editor, exports) goes through Media Foundation's
+- **Playing AV1 and HEVC back after v1** (the trim editor, exports) goes through Media Foundation's
   decoders, which for these two come from the Windows AV1 and HEVC Video Extensions (Store
   packages; installed on the owner's PC, where both decoded fully). mdcap checks for them and says
   so when one is missing (rule 5); H.264 needs nothing extra.
-- **Sound:** the system's mix through WASAPI loopback, or one application's sound (the recorded
-  window's process and its children) through the per-process loopback Windows offers since build
-  20348 (Microsoft's documentation also gives 20438 in one place; not tested). AAC in the MP4. A
+- **Sound:** the system's mix through WASAPI loopback in v1. Post-v1 adds one application's sound
+  (the recorded window's process and its children) through the per-process loopback Windows
+  offers since build 20348 (Microsoft's documentation also gives 20438 in one place; not tested). AAC in the MP4. A
   sound level mark on the bar shows that sound is arriving. Measured in S5 with two test tones:
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
   0.6 ms within a run, but the fixed offset between sound and the render clock was between about 5
@@ -548,18 +547,18 @@ proved (see [Crates](#crates)).
 ### Trim and export
 
 A small editor in the main window: the video, a timeline with a strip of frames, handles for the
-start and the end, and cuts in the middle (`I` and `O` mark, `X` cuts, `Ctrl+Z` undoes). Stepping
-frame by frame with the arrows. The preview plays the sound, in step with the picture (owner,
+start and the end. Post-v1 adds cuts in the middle (`I` and `O` mark, `X` cuts, `Ctrl+Z` undoes).
+The arrows step frame by frame. The preview plays the sound, in step with the picture (owner,
 2026-12-05). **Export:**
 
-- **MP4, exact:** the kept parts are encoded again on the GPU (fast for short clips), in the
+- **MP4, exact (post-v1):** the kept parts are encoded again on the GPU (fast for short clips), in the
   recording's codec or another of the three; H.264 here is the way to make a copy that plays
   anywhere from an AV1 recording.
 - **MP4, without re-encoding:** cuts snap to the nearest key frames (about a second apart); no
   quality is lost and it is instant.
-- **Animated WebP:** made in the helper program, with a choice of size, frame rate and quality,
+- **Animated WebP (post-v1):** made in the helper program, with a choice of size, frame rate and quality,
   and the resulting file size shown before it is written.
-- **A single frame** as a screenshot, which then is a capture like any other.
+- **A single frame (post-v1)** as a screenshot, which then is a capture like any other.
 
 The original recording stays in the library; an export is a new file.
 
@@ -1111,7 +1110,7 @@ GPU is not needed.
 | The GPU device or duplication fails, no frame arrives by the deadline, the display seems asleep, or the rebuild runs past 150 ms or fails | The picture is the GDI copy from the key, SDR only; the record says why |
 | The GPU step crashes inside the driver (native code, not a Rust panic) | The `shot` child ends, and the overlay with it; the original is already durable and stays. A separate GPU helper would contain it ([open question 23](#open-questions)) |
 | No standby child is ready when the key is pressed | A child is started at once (66 ms median to visible, measured) |
-| The AV1 or HEVC Video Extensions are missing | Recording in that codec still works; the trim editor says that playback needs the extension and offers H.264 for exports |
+| The AV1 or HEVC Video Extensions are missing (post-v1) | Recording in that codec still works; the trim editor says that playback needs the extension and offers H.264 for exports |
 | The `shot` child crashes | The resident starts the next standby child; whatever the child had written to the library stays |
 | The clipboard is held by another program | Retries for a second, then a notice names the holder with "Try again"; the capture is in the library regardless |
 | The folder cannot be written (full, removed, no permission) | The library still has it; a notice gives the reason and "Choose another folder" |
@@ -1119,7 +1118,7 @@ GPU is not needed.
 | The helper crashes or stalls | Ended and restarted once; the export is offered again; PNG and JPEG never depend on it |
 | The encoder fails in mid-recording | The file is closed at the last whole piece; the notice says how much was kept |
 | Free space on the recording's disk falls to about 1 GB | The recording stops by itself, the file is finished and kept, and a notice says why (no length or size cap otherwise) |
-| The chosen AV1 or HEVC encoder cannot start | Records in H.264 and says so; if H.264 cannot start either, recording reports the error |
+| The chosen AV1 or HEVC encoder cannot start (post-v1) | Records in H.264 and says so; if H.264 cannot start either, recording reports the error |
 | mdcap crashes | The toolkit's crash report; at the next start the journal is replayed, unfinished recordings are offered, hotkeys are taken again |
 | mdcap is not running when the key is pressed | Windows' own tool answers if its binding was left on; otherwise nothing. A scheduled task restarts mdcap after a crash (open question 9) |
 | UI Automation does not answer | Windows only, no elements, after 150 ms; asked again in the background |
@@ -1146,7 +1145,7 @@ All five were run on 2026-12-04; their reports are `spikes\s1-overlay\REPORT.md`
 | M0 | The five spikes. **Done** apart from the hand checks listed in the Status column under [Spikes](#spikes-what-must-be-proved-first) | Deciding what stays in the design |
 | M1 | First, as its first proof: the HDR-original check behind the overlay (a float frame arrives on a still desktop, the overlay stays out of it, and what it costs). Then: the lean resident `mdcap.exe` with the standby `shot` child, tray with the native menu, hotkeys, the GDI-first frozen overlay, rectangle, window and full screen, copy and save, the library's journal, pictures on the clipboard, the notice pill. Built in M1 ahead of plan: the folder copy, the loupe, rounded window corners, `Shift+Esc`, last region, the quiet thumbnail and live mode | Daily screenshots instead of Snipping Tool |
 | M2 | Annotation on the overlay (baseline tools), the main window with strip and editor, re-editing, the folder copy, drag out, copy as file, path and link | Bug reports with arrows |
-| M3 | Recording: region, window, screen; AV1, HEVC and H.264; sound; the bar; the crash-safe file; trim and export to MP4 | Bug clips |
+| M3 | Recording of regions, windows and screens in H.264, with system sound, the bar, crash-safe files, and start/end trim and MP4 export. AV1 and HEVC are post-v1. | Bug clips |
 | M4 | Elements, freeform, presets, delay, pins, the pointer layer; redaction, steps, callouts, spotlight, magnifier, measure | The full overlay |
 | M5 | The helper: WebP, AVIF, JPEG XL, animated WebP. Text recognition, QR, sensitive text. HDR originals and HDR export. Scrolling capture | Everything decided so far |
 | M6 | Settings complete, grid and search, updater, installer, accessibility, pieces offered to the toolkit | A release |

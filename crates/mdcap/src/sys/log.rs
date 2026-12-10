@@ -14,7 +14,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::logline::{self, CAP, Dropped, Write};
 
@@ -28,6 +28,10 @@ pub struct Log {
 }
 
 impl Log {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// A log at `path`; the older copy is `path` with `.old.log` for its ending. The folder is
     /// made on the first write.
     pub fn new(path: PathBuf) -> Log {

@@ -19,7 +19,7 @@ use mdcap_recorder_ipc::{
 
 #[derive(Debug)]
 pub enum Event {
-    Status(Status),
+    Status(Box<Status>),
     Disconnected,
     Error(String),
     StopFailed(String),
@@ -389,7 +389,7 @@ fn run(
                                 old.session != status.session || status.sequence > old.sequence
                             }) {
                                 latest = Some(status.clone());
-                                if events.send(Event::Status(status.clone())).is_err() {
+                                if events.send(Event::Status(Box::new(status.clone()))).is_err() {
                                     conn.shutdown();
                                     return;
                                 }
@@ -637,7 +637,7 @@ mod tests {
     fn next_status(watcher: &Watcher) -> Status {
         loop {
             if let Event::Status(s) = watcher.events.recv_timeout(Duration::from_secs(4)).unwrap() {
-                return s;
+                return *s;
             }
         }
     }

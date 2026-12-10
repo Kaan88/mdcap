@@ -36,6 +36,15 @@ use crate::{
     rect_text, reserve, reserved_path, sync_capture_dirs, write_new,
 };
 
+#[path = "record_discard.rs"]
+mod discard;
+pub(crate) use discard::{
+    DiscardReplay, Step as DiscardStep, recording_discard_id, resume_recording_discard_with,
+};
+pub use discard::{
+    discard_empty_recording, discard_recording, request_recording_discard, resume_recording_discard,
+};
+
 /// The extension of a recording's marker in `tmp`.
 pub(crate) const MARKER_EXTENSION: &str = "recording";
 
@@ -94,12 +103,32 @@ impl StartedRecording {
         Arc::strong_count(&self.lease) == 1
     }
 
+    /// Whether a confirmed discard is already durable for this recording.
+    pub fn discard_requested(&self, root: &Path) -> io::Result<bool> {
+        discard::intent_path(root, self.id).try_exists()
+    }
+
     /// Removes the marker and syncs its directory while holding the lease. The journal lock
     /// keeps a recovery claim from opening the marker just before it is unlinked and claiming
     /// it after the lease is dropped. If interrupted after journaling, R3b must remove any
     /// remaining part before retiring the marker when both `Finished` and `clip.mp4` exist.
     pub(crate) fn retire(self, root: &Path) -> io::Result<()> {
         self.retire_with(root, crate::sync_dir)
+    }
+
+    /// Releases the lease after a successful `finish_active_recording`.
+    pub fn retire_published(self, root: &Path) -> io::Result<()> {
+        if !self.owns_lease_alone()
+            || !self.directory.join(crate::CLIP_FILE).is_file()
+            || self.part_path().try_exists()?
+            || self.discard_requested(root)?
+        {
+            return Err(io::Error::other(
+                "The recording publication has not settled",
+            ));
+        }
+        let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
+        retire_marker(&self.marker, crate::sync_dir)
     }
 
     fn retire_with(
@@ -291,39 +320,6 @@ fn lock_reservation(root: &Path, deadline: Instant) -> io::Result<File> {
     })
 }
 
-/// Deletes a drained, empty take while its recorder still holds the marker lease.
-pub fn discard_empty_recording(root: &Path, started: StartedRecording) -> io::Result<()> {
-    if !started.owns_lease_alone() {
-        return Err(io::Error::other(
-            "The file worker still holds the recording lease",
-        ));
-    }
-    if started.directory.join(crate::CLIP_FILE).try_exists()? {
-        return Err(io::Error::other("A published recording cannot be empty"));
-    }
-    let part = started.part_path();
-    let has_part = match File::open(&part) {
-        Ok(mut file) if file.metadata()?.len() != 0 => {
-            if !mdcap_mux::reader_frag::is_init_only(&mut file)? {
-                return Err(io::Error::other(
-                    "The recording part is not a verified empty file",
-                ));
-            }
-            true
-        }
-        Ok(_) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    // Journal the tombstone before unlinking. Keep the lease and the lock through marker removal.
-    let _lock = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
-    append_deleted(root, started.id)?;
-    if !reap_empty_directory(&started.directory, has_part)? {
-        return Err(io::ErrorKind::DirectoryNotEmpty.into());
-    }
-    retire_marker(&started.marker, crate::sync_dir)
-}
-
 /// A recording marker found in `tmp`, as the later recovery step (R3b) needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnfinishedRecording {
@@ -365,7 +361,11 @@ pub(crate) fn marker_id(path: &Path) -> Option<CaptureId> {
     CaptureId::parse(path.file_stem()?.to_str()?)
 }
 
-fn marker_directory(root: &Path, file: &mut File, id: CaptureId) -> io::Result<Option<PathBuf>> {
+fn marker_directory(
+    root: &Path,
+    file: &mut impl Read,
+    id: CaptureId,
+) -> io::Result<Option<PathBuf>> {
     let mut text = String::new();
     match file.read_to_string(&mut text) {
         Ok(_) => Ok(reserved_path(&text, id).map(|p| root.join(p))),
@@ -375,7 +375,7 @@ fn marker_directory(root: &Path, file: &mut File, id: CaptureId) -> io::Result<O
 }
 
 struct JournalIds {
-    created: BTreeSet<CaptureId>,
+    created: BTreeMap<CaptureId, CaptureKind>,
     deleted: BTreeSet<CaptureId>,
     recordings: BTreeMap<CaptureId, bool>,
 }
@@ -397,7 +397,7 @@ impl JournalIds {
         match self.recordings.get(&id) {
             Some(false) => RecordingState::Unfinished,
             Some(true) => RecordingState::Finished,
-            None if self.created.contains(&id) => RecordingState::OtherCapture,
+            None if self.created.contains_key(&id) => RecordingState::OtherCapture,
             None => RecordingState::Unjournaled,
         }
     }
@@ -469,7 +469,7 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
         ));
     }
     let mut ids = JournalIds {
-        created: BTreeSet::new(),
+        created: BTreeMap::new(),
         deleted: BTreeSet::new(),
         recordings: replayed
             .captures
@@ -484,8 +484,8 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
             Ok(Record::Deleted { id, .. }) => {
                 ids.deleted.insert(id);
             }
-            Ok(Record::Created { id, .. }) => {
-                ids.created.insert(id);
+            Ok(Record::Created { id, kind, .. }) => {
+                ids.created.entry(id).or_insert(kind);
             }
             _ => {}
         }
@@ -524,6 +524,9 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
             let Some(id) = marker_id(&path) else {
                 return Ok(None);
             };
+            if discard::intent_path(root, id).try_exists()? {
+                return Ok(None);
+            }
             if !entry.file_type()?.is_file() {
                 return Ok(None);
             }
@@ -537,7 +540,7 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
                 id,
                 marker: path,
                 directory,
-                journaled: ids.created.contains(&id),
+                journaled: ids.created.contains_key(&id),
                 deleted: ids.deleted.contains(&id),
                 leased,
             }))
@@ -553,7 +556,7 @@ pub fn unfinished_recordings(root: &Path) -> io::Result<Vec<UnfinishedRecording>
 }
 
 /// Takes the exclusive lease of a dead recording for recovery, under the journal lock.
-/// `None` when the marker is gone or someone else holds the lease.
+/// `None` when the marker is gone, a discard is pending, or someone else holds the lease.
 pub fn claim_recording(root: &Path, id: CaptureId) -> io::Result<Option<ClaimedRecording>> {
     claim_recording_with(root, id, None)
 }
@@ -568,6 +571,9 @@ pub(crate) fn claim_recording_with(
         Some(end) => lock_journal_until(root, end)?,
         None => lock_journal(root)?,
     };
+    if discard::intent_path(root, id).try_exists()? {
+        return Ok(None);
+    }
     let metadata = match fs::symlink_metadata(&marker) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -593,7 +599,7 @@ pub(crate) fn claim_recording_with(
             id,
             marker,
             directory,
-            journaled: ids.created.contains(&id),
+            journaled: ids.created.contains_key(&id),
             deleted: ids.deleted.contains(&id),
             leased: true,
         },

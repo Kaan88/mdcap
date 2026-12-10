@@ -7,7 +7,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const RECEIPT: &str = ".clip-rewrite-verified";
+pub(crate) const RECEIPT: &str = ".clip-rewrite-verified";
 
 pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u128)> {
     #[cfg(windows)]

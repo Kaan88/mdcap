@@ -157,8 +157,9 @@ The record key stops a running take or cancels an armed attempt. Start remains g
 `RECORD_START_ENABLED`. A passive watcher does not keep a terminal or idle recorder alive.
 Older recorders that reject `watch` are disconnected while idle or terminal and need a startup
 event to be discovered again. If the event cannot be opened, startup attachment still works,
-but later discovery requires restarting the tray. Disk and window auto-stop notices are shown once, and only failed
-recordings display diagnostic error notices; full diagnostic details go to the log.
+but later discovery requires restarting the tray. Disk and target-change auto-stop notices
+are shown once. Failures put diagnostic details in the log. If the recorder publishes a
+playable prefix, the tray reports its published duration when that update arrives.
 
 The watcher and its race paths are tested using isolated fake named pipes, without starting a
 tray on the desktop. The actual shell icon, tooltip, balloon presentation and registered hotkey

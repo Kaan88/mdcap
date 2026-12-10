@@ -9,6 +9,7 @@ use mdcap_proto::recording::{
     encode_request, recorder_names,
 };
 use std::cell::Cell;
+use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 struct FakeWorker {
@@ -111,7 +112,7 @@ impl TestClient {
     fn request(&mut self, command: Command) -> Request {
         self.sequence += 1;
         Request {
-            session: if command == Command::Snapshot {
+            session: if matches!(command, Command::Snapshot | Command::Watch) {
                 None
             } else {
                 self.session
@@ -939,6 +940,45 @@ fn names_carry_user_session_and_instance() {
     );
 }
 
+struct PipeReader(mdcap_capture::PipeConn);
+
+impl Read for PipeReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+fn connect_pipe(pipe: &str) -> mdcap_capture::PipeConn {
+    for _ in 0..100 {
+        if let Ok(conn) = mdcap_capture::connect_recorder(pipe, 1000) {
+            return conn;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("no recorder pipe")
+}
+
+fn read_pipe(reader: &mut BufReader<PipeReader>) -> FromRecorder {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    FromRecorder::decode(&line).unwrap()
+}
+
+fn pipe_exchange(
+    conn: &mdcap_capture::PipeConn,
+    reader: &mut BufReader<PipeReader>,
+    client: &mut TestClient,
+    command: Command,
+) -> mdcap_proto::recording::Reply {
+    conn.write_all(client.line(command).as_bytes()).unwrap();
+    loop {
+        if let FromRecorder::Reply(reply) = read_pipe(reader) {
+            client.session = Some(reply.status.session);
+            return reply;
+        }
+    }
+}
+
 #[test]
 fn recorder_keeps_serving_when_start_signal_creation_fails() {
     let root = scratch();
@@ -1006,15 +1046,6 @@ fn recorder_keeps_serving_when_start_signal_creation_fails() {
 /// the pipe's DACL before that) cannot be made from a test without a second account.
 #[test]
 fn pipe_end_to_end() {
-    use std::io::{BufRead, BufReader, Read};
-
-    struct Reader(mdcap_capture::PipeConn);
-    impl Read for Reader {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            self.0.read(buffer)
-        }
-    }
-
     let root = scratch();
     let instance = format!(
         "test-{}-{}",
@@ -1038,40 +1069,15 @@ fn pipe_end_to_end() {
             })
         })
     };
-    let connect = || {
-        for _ in 0..100 {
-            if let Ok(conn) = mdcap_capture::connect_recorder(&pipe, 1000) {
-                return conn;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        panic!("no recorder pipe")
-    };
-    fn read_message(reader: &mut BufReader<Reader>) -> FromRecorder {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        FromRecorder::decode(&line).unwrap()
-    }
-    let exchange = |conn: &mdcap_capture::PipeConn,
-                    reader: &mut BufReader<Reader>,
-                    client: &mut TestClient,
-                    command: Command| {
-        conn.write_all(client.line(command).as_bytes()).unwrap();
-        loop {
-            if let FromRecorder::Reply(reply) = read_message(reader) {
-                client.session = Some(reply.status.session);
-                return reply;
-            }
-        }
-    };
+    let connect = || connect_pipe(&pipe);
 
     let first = connect();
     assert_eq!(first.server_process_id().unwrap(), std::process::id());
     // The singleton is taken while the recorder runs.
     assert!(mdcap_capture::claim_recorder(&mutex).unwrap().is_none());
-    let mut reader = BufReader::new(Reader(first.clone()));
+    let mut reader = BufReader::new(PipeReader(first.clone()));
     let mut picker = TestClient::new(1);
-    exchange(&first, &mut reader, &mut picker, Command::Snapshot);
+    pipe_exchange(&first, &mut reader, &mut picker, Command::Snapshot);
     assert!(startup.take(), "recorder startup must signal discovery");
 
     // Connect/close spam does not stop the accept loop.
@@ -1079,7 +1085,7 @@ fn pipe_end_to_end() {
         drop(connect());
     }
 
-    let reply = exchange(
+    let reply = pipe_exchange(
         &first,
         &mut reader,
         &mut picker,
@@ -1091,9 +1097,9 @@ fn pipe_end_to_end() {
     assert_eq!(reply.result, Ok(()));
     // A tray can attach during aiming and receive the cancellation when the picker leaves.
     let second = connect();
-    let mut watched = BufReader::new(Reader(second.clone()));
+    let mut watched = BufReader::new(PipeReader(second.clone()));
     let mut tray = TestClient::new(2);
-    let reply = exchange(&second, &mut watched, &mut tray, Command::Watch);
+    let reply = pipe_exchange(&second, &mut watched, &mut tray, Command::Watch);
     assert_eq!(reply.status.selection, Some(SELECTION));
     assert_eq!(reply.status.phase, Phase::Armed);
 
@@ -1101,7 +1107,7 @@ fn pipe_end_to_end() {
     drop(first);
     let (status, result) = mpsc::channel();
     let reading = thread::spawn(move || {
-        let _ = status.send(read_message(&mut watched));
+        let _ = status.send(read_pipe(&mut watched));
     });
     let message = result.recv_timeout(Duration::from_secs(5));
     if message.is_err() {
@@ -1128,4 +1134,552 @@ fn pipe_end_to_end() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn a_broken_pipe_during_discard_confirmation_keeps_the_recording() {
+    let root = scratch();
+    let instance = format!(
+        "discard-pipe-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let (_, pipe) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+    let server = {
+        let root = root.clone();
+        thread::spawn(move || {
+            serve_with(&root, Some(&instance), |root, updates| {
+                video::Worker::spawn_fixture(root, updates, None)
+            })
+        })
+    };
+    let mut first_status = {
+        let conn = connect_pipe(&pipe);
+        let mut reader = BufReader::new(PipeReader(conn.clone()));
+        let mut client = TestClient::new(1);
+        let mut exchange = |command| {
+            let reply = pipe_exchange(&conn, &mut reader, &mut client, command);
+            assert_eq!(reply.result, Ok(()));
+            reply.status
+        };
+        exchange(Command::Snapshot);
+        exchange(Command::Arm {
+            attempt: ATTEMPT,
+            monitor: 1,
+        });
+        exchange(Command::Accept {
+            selection: SELECTION,
+            options: Options::default(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let running = exchange(Command::Snapshot);
+            if running.durable.fragments > 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{running:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let status = exchange(Command::RequestDiscard {
+            selection: SELECTION,
+        });
+        assert!(status.discard_confirmation.is_some());
+        conn.shutdown();
+        status
+    };
+
+    {
+        let conn = connect_pipe(&pipe);
+        let mut reader = BufReader::new(PipeReader(conn.clone()));
+        let mut client = TestClient::new(2);
+        let mut exchange = |command| {
+            let reply = pipe_exchange(&conn, &mut reader, &mut client, command);
+            assert_eq!(reply.result, Ok(()));
+            reply.status
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let running = exchange(Command::Snapshot);
+            assert_eq!(running.phase, Phase::Running, "{running:?}");
+            assert_eq!(running.capture_id, first_status.capture_id);
+            if running.durable.fragments > first_status.durable.fragments {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{running:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        exchange(Command::SetDesired {
+            selection: SELECTION,
+            desired: DesiredState::Stopped,
+        });
+        loop {
+            first_status = exchange(Command::Snapshot);
+            if first_status.phase == Phase::Finished {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{first_status:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert_eq!(server.join().unwrap(), exit::OK);
+    let clip = files(&root)
+        .into_iter()
+        .find(|path| path.file_name().unwrap() == mdcap_library::CLIP_FILE)
+        .expect("Stop must publish the recording");
+    let movie =
+        mdcap_mux::reader::read_index(&mut std::fs::File::open(root.join(clip)).unwrap()).unwrap();
+    assert_eq!(
+        movie.video().unwrap().end_100ns() as u64,
+        first_status.durable.end_100ns
+    );
+    assert!(
+        mdcap_library::unfinished_recordings(&root)
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+struct MediaTake {
+    root: PathBuf,
+    host: Host<video::Worker>,
+    client: TestClient,
+    updates: mpsc::Receiver<Input>,
+    selection: Selection,
+}
+
+impl MediaTake {
+    fn start(display: Option<u64>, fault: Option<video::InjectedFault>) -> Self {
+        Self::start_in(scratch(), display, fault)
+    }
+
+    fn start_in(root: PathBuf, display: Option<u64>, fault: Option<video::InjectedFault>) -> Self {
+        use mdcap_model::recording::FrameRate;
+
+        let (tx, updates) = mpsc::sync_channel(MAX_INPUTS);
+        let worker = if display.is_some() {
+            video::Worker::spawn_fault(&root, tx, fault.unwrap())
+        } else {
+            video::Worker::spawn_fixture(&root, tx, fault)
+        }
+        .unwrap();
+        let mut take = Self {
+            root,
+            host: Host::new(SessionToken(99), worker, Instant::now()),
+            client: TestClient::new(1),
+            updates,
+            selection: SELECTION,
+        };
+        take.host.connected(1);
+        take.send(Command::Snapshot);
+        take.send(Command::Arm {
+            attempt: ATTEMPT,
+            monitor: display.unwrap_or(1),
+        });
+        take.drive(|s, _| s.phase == Phase::Armed);
+        if let Some(display) = display {
+            take.selection.generation = 2;
+            take.send(Command::Retarget {
+                selection: take.selection,
+                target: mdcap_proto::recording::Target::Region {
+                    display,
+                    rect: Rect::new(17, 19, 641, 479),
+                },
+            });
+        }
+        take.send(Command::Accept {
+            selection: take.selection,
+            options: Options {
+                frame_rate: FrameRate::Fps30,
+                cursor: false,
+                countdown: false,
+                ..Options::default()
+            },
+        });
+        take
+    }
+
+    fn send(&mut self, command: Command) -> Status {
+        let (result, status, _) = send(&mut self.host, &mut self.client, command);
+        assert_eq!(result, Ok(()));
+        status
+    }
+
+    fn stop(&mut self) {
+        self.send(Command::SetDesired {
+            selection: self.selection,
+            desired: DesiredState::Stopped,
+        });
+    }
+
+    fn discard(&mut self) {
+        let reply = self.send(Command::RequestDiscard {
+            selection: self.selection,
+        });
+        self.send(Command::AnswerDiscard {
+            selection: self.selection,
+            confirmation: reply.discard_confirmation.unwrap(),
+            confirm: true,
+        });
+    }
+
+    fn drive(&mut self, ready: impl Fn(&Status, bool) -> bool) -> Status {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = self.host.recorder().status();
+            if ready(status, self.host.pending == 0) {
+                return status.clone();
+            }
+            let input = self
+                .updates
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("{error}, last status {status:?}"));
+            let Input::Worker(update) = input else {
+                panic!("a worker update")
+            };
+            self.host.worker_update(update);
+        }
+    }
+
+    fn settled(&mut self) -> Status {
+        self.drive(|s, settled| {
+            settled && matches!(s.phase, Phase::Finished | Phase::Failed | Phase::Discarded)
+        })
+    }
+
+    fn movie(&self) -> mdcap_mux::movie::Movie {
+        let clip = files(&self.root)
+            .into_iter()
+            .find(|path| path.file_name().unwrap() == mdcap_library::CLIP_FILE)
+            .expect("the prefix was published");
+        mdcap_mux::reader::read_index(&mut std::fs::File::open(self.root.join(clip)).unwrap())
+            .unwrap()
+    }
+
+    fn complete(mut self) {
+        self.host.disconnected(1, Instant::now());
+        assert!(self.host.should_exit(Instant::now()));
+        drop(self.host);
+        assert!(
+            mdcap_library::unfinished_recordings(&self.root)
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::remove_dir_all(self.root).unwrap();
+    }
+}
+
+#[test]
+fn stop_waits_for_slow_sink_and_publishes_every_sample() {
+    let mut take = MediaTake::start(None, Some(video::InjectedFault::SlowStop));
+    take.drive(|s, settled| settled && s.phase == Phase::Running);
+    let began = Instant::now();
+    take.stop();
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Finished, "{done:?}");
+    assert!(began.elapsed() > Duration::from_secs(5));
+    assert_eq!(done.durable.fragments, 4);
+    let movie = take.movie();
+    let track = movie.video().unwrap();
+    assert_eq!(track.samples.len(), 4);
+    assert_eq!(track.end_100ns(), 6_000_000);
+    take.complete();
+}
+
+#[test]
+fn stop_forwards_acks_and_exits_when_a_write_hangs_during_drain() {
+    const CHILD_ROOT: &str = "MDCAP_R14C_STALL_CHILD_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let mut take =
+            MediaTake::start_in(root.into(), None, Some(video::InjectedFault::StalledStop));
+        take.drive(|s, settled| settled && s.phase == Phase::Running);
+        let began = Instant::now();
+        take.stop();
+        let ack = take.drive(|s, _| s.durable.fragments > 0 || s.phase == Phase::Failed);
+        assert_eq!(ack.phase, Phase::Stopping, "{ack:?}");
+        assert_eq!(ack.durable.fragments, 1);
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "ack was buffered until the stall alarm"
+        );
+        let failed = take.settled();
+        assert_eq!(failed.phase, Phase::Failed);
+        assert_eq!(failed.durable, ack.durable);
+        assert_eq!(failed.kept_100ns, None);
+        assert!(
+            matches!(failed.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("disk stalled"))
+        );
+        take.host.disconnected(1, Instant::now());
+        assert!(take.host.should_exit(Instant::now()));
+        drop(take.host);
+        assert!(
+            files(&take.root)
+                .iter()
+                .any(|p| p.file_name().unwrap() == mdcap_library::PART_FILE)
+        );
+        assert!(
+            !files(&take.root)
+                .iter()
+                .any(|p| p.file_name().unwrap() == mdcap_library::CLIP_FILE)
+        );
+        return;
+    }
+
+    // Only the child owns the parked file thread. The parent can fail promptly if a
+    // regression causes Stop or process teardown to join that thread.
+    let root = scratch();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "record::tests::stop_forwards_acks_and_exits_when_a_write_hangs_during_drain",
+        ])
+        .env(CHILD_ROOT, &root)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let prefix = status.filter(|status| status.success()).map(|_| {
+        let part = files(&root)
+            .into_iter()
+            .find(|path| path.file_name().unwrap() == mdcap_library::PART_FILE)
+            .unwrap();
+        mdcap_mux::reader_frag::read_fragmented_index(
+            &mut std::fs::File::open(root.join(part)).unwrap(),
+        )
+        .unwrap()
+    });
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        prefix.map(|prefix| prefix.fragments),
+        Some(1),
+        "stalled Stop did not exit with its recoverable prefix: {status:?}"
+    );
+}
+
+fn faults_keep_prefix_and_report_reason(display: Option<u64>, fault: video::InjectedFault) {
+    use video::InjectedFault;
+    let mut take = MediaTake::start(display, Some(fault));
+    let notice = take.drive(|s, _| matches!(s.phase, Phase::Stopping | Phase::Failed));
+    assert!(notice.durable.fragments > 0, "{fault:?}: {notice:?}");
+    assert_eq!(notice.kept_100ns, None);
+    match fault {
+        InjectedFault::LowDisk => assert_eq!(
+            notice.reason,
+            Some(Reason::DiskLow {
+                free_bytes: mdcap_library::LOW_DISK_BYTES - 1
+            })
+        ),
+        InjectedFault::Encoder => assert!(matches!(&notice.reason, Some(Reason::Diagnostic {
+            operation, detail, ..
+        }) if operation == "poll encoder" && detail.contains("injected"))),
+        InjectedFault::DiskFull => assert!(matches!(
+            notice.reason,
+            Some(Reason::Diagnostic {
+                code: Some(112),
+                ..
+            })
+        )),
+        InjectedFault::SlowStop | InjectedFault::StalledStop | InjectedFault::StopBeforeDrain => {
+            unreachable!()
+        }
+    }
+    let done = take.settled();
+    assert_eq!(
+        done.phase,
+        if matches!(fault, InjectedFault::LowDisk) {
+            Phase::Finished
+        } else {
+            Phase::Failed
+        }
+    );
+    assert_eq!(done.reason, notice.reason, "{fault:?}");
+    if matches!(fault, InjectedFault::DiskFull) {
+        assert_eq!(done.durable, notice.durable);
+    } else {
+        assert!(
+            done.durable.end_100ns > notice.durable.end_100ns,
+            "{fault:?}: the recorder must flush the buffered mux tail"
+        );
+    }
+    let movie = take.movie();
+    let track = movie.video().unwrap();
+    assert_eq!(track.end_100ns() as u64, done.durable.end_100ns);
+    assert_eq!(
+        done.kept_100ns,
+        (done.phase == Phase::Failed).then_some(track.end_100ns() as u64)
+    );
+    println!(
+        "{fault:?}: {} fragments, {} frames, {} ms saved",
+        done.durable.fragments,
+        track.samples.len(),
+        done.durable.end_100ns / 10_000
+    );
+    take.complete();
+}
+
+#[test]
+fn low_disk_finishes_and_keeps_the_take() {
+    faults_keep_prefix_and_report_reason(None, video::InjectedFault::LowDisk);
+}
+
+#[test]
+fn encoder_fault_finishes_and_reports_the_published_prefix() {
+    faults_keep_prefix_and_report_reason(None, video::InjectedFault::Encoder);
+}
+
+#[test]
+fn enospc_keeps_and_reports_the_acknowledged_prefix() {
+    faults_keep_prefix_and_report_reason(None, video::InjectedFault::DiskFull);
+}
+
+fn stop_fault_quiesces_and_publishes(display: Option<u64>) {
+    let mut take = MediaTake::start(display, Some(video::InjectedFault::StopBeforeDrain));
+    take.drive(|s, _| s.durable.fragments > 0);
+    take.stop();
+    let failed = take.drive(|s, _| s.phase == Phase::Failed);
+    let done = take.settled();
+    assert!(
+        matches!(&done.reason, Some(Reason::Diagnostic { operation, .. }) if operation == "stop capture")
+    );
+    let movie = take.movie();
+    let track = movie.video().unwrap();
+    assert_eq!(done.kept_100ns, Some(track.end_100ns() as u64));
+    assert!(done.durable.fragments > failed.durable.fragments);
+    if display.is_none() {
+        assert_eq!(done.durable.fragments, failed.durable.fragments + 2);
+    }
+    println!(
+        "Stop fault: {} fragments, {} frames, {} ms saved",
+        done.durable.fragments,
+        track.samples.len(),
+        track.end_100ns() / 10_000
+    );
+    take.complete();
+}
+
+#[test]
+fn quiesce_drains_the_encoder_after_stop_fails() {
+    stop_fault_quiesces_and_publishes(None);
+}
+
+fn block_publication(take: &MediaTake) -> PathBuf {
+    let part = files(&take.root)
+        .into_iter()
+        .find(|path| path.file_name().unwrap() == mdcap_library::PART_FILE)
+        .unwrap();
+    let blocked = take
+        .root
+        .join(part.parent().unwrap())
+        .join(mdcap_library::CLIP_FILE);
+    std::fs::create_dir(&blocked).unwrap();
+    blocked
+}
+
+#[test]
+fn failed_publication_does_not_claim_to_have_kept_a_clip() {
+    let mut take = MediaTake::start(None, Some(video::InjectedFault::StopBeforeDrain));
+    take.drive(|s, settled| settled && s.durable.fragments > 0);
+    let blocked = block_publication(&take);
+    take.stop();
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Failed);
+    assert!(done.durable.end_100ns > 0);
+    assert_eq!(done.kept_100ns, None);
+    assert_eq!(
+        mdcap_library::unfinished_recordings(&take.root)
+            .unwrap()
+            .len(),
+        1
+    );
+    std::fs::remove_dir(&blocked).unwrap();
+    take.discard();
+    assert_eq!(take.settled().phase, Phase::Discarded);
+    take.complete();
+}
+
+#[test]
+fn a_failed_discard_can_retry_using_its_original_reservation() {
+    let mut take = MediaTake::start(None, None);
+    let running = take.drive(|s, settled| settled && s.durable.fragments > 0);
+    let blocked = block_publication(&take);
+    take.discard();
+    let failed = take.settled();
+    assert_eq!(failed.capture_id, running.capture_id);
+    assert_eq!(failed.phase, Phase::Failed, "{failed:?}");
+    assert_eq!(failed.kept_100ns, None);
+    assert!(
+        matches!(failed.reason, Some(Reason::DiscardFailed { operation, .. }) if operation == "discard recording")
+    );
+    let marker = take
+        .root
+        .join("tmp")
+        .join(format!("{}.recording", failed.capture_id.unwrap()));
+    assert!(matches!(
+        std::fs::File::open(marker).unwrap().try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    std::fs::remove_dir(&blocked).unwrap();
+    take.discard();
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Discarded, "{done:?}");
+    assert!(
+        !files(&take.root)
+            .iter()
+            .any(|p| p.file_name().unwrap() == mdcap_library::PART_FILE)
+    );
+    take.complete();
+}
+
+#[test]
+fn failure_to_record_discard_intent_reports_discard_failed_with_the_kept_duration() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.durable.fragments > 0);
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(take.root.join("journal.lock"))
+        .unwrap();
+    locked.try_lock().unwrap();
+    take.discard();
+    let failed = take.drive(|s, _| s.phase == Phase::Failed);
+    assert!(
+        matches!(failed.reason, Some(Reason::DiscardFailed { operation, .. }) if operation == "request discard")
+    );
+    assert_eq!(failed.kept_100ns, None);
+    drop(locked);
+    let kept = take.settled();
+    assert_eq!(kept.phase, Phase::Failed);
+    let duration = take.movie().video().unwrap().end_100ns() as u64;
+    assert_eq!(kept.kept_100ns, Some(duration));
+    assert!(matches!(kept.reason, Some(Reason::DiscardFailed { .. })));
+    take.complete();
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_faults_keep_a_playable_prefix_and_report_the_reason() {
+    use video::InjectedFault;
+    let display = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id != 0)
+        .unwrap();
+    for fault in [
+        InjectedFault::LowDisk,
+        InjectedFault::Encoder,
+        InjectedFault::DiskFull,
+    ] {
+        faults_keep_prefix_and_report_reason(Some(display.id), fault);
+    }
+    stop_fault_quiesces_and_publishes(Some(display.id));
 }

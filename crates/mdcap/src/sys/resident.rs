@@ -6,8 +6,9 @@
 //! its process handle (see [`super::child`]). The wait has no time limit unless the standby
 //! machine has a deadline, which it has only while a child is starting (its five-second ready
 //! limit) or during a back-off wait. With a ready standby child, nothing wakes the thread until a
-//! key, a tray click, a notification or a line from the child arrives. There is no timer, no
-//! polling, no file watching and no other thread. (A timer exists for one moment only when a test
+//! key, a tray click, a notification or a line from a child arrives. The one-shot recovery child
+//! adds its handles only until it exits. There is no idle timer, polling or file watching.
+//! (A timer exists for one moment only when a test
 //! asks the menu to close itself, `MDCAP_MENU_CLOSE_MS`; it is killed with the menu.)
 //!
 //! The watcher thread blocks without timeouts while idle and while awaiting recorder data.
@@ -27,7 +28,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use mdcap_model::keytable::{After, KeyTable};
+use mdcap_model::{
+    ids::CaptureId,
+    keytable::{After, KeyTable},
+};
 use mdcap_proto::{FromChild, ToChild};
 use windows::Win32::Foundation::{
     HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
@@ -46,21 +50,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONHIDE, NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT,
+    NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
 use super::child::{Child, Job};
 use super::log::Log;
+use super::recovery::StartupRecovery;
 use super::{now_ms, qpc, wide};
 use crate::args::Request;
 use crate::icon;
 use crate::keys::{self, Held, RowState};
 use crate::menu::{self, Command, Item, MenuState};
-use crate::standby::{Action, ChildId, Event, Shot, Standby};
+use crate::recovery::{Balloon, Balloons};
+use crate::standby::{Action, ChildId, Event, Role, Shot, Standby};
 use crate::status::Status;
 use crate::takeover;
 
@@ -108,6 +114,7 @@ pub struct Config {
     /// The hidden window's title, which tells instances apart.
     pub title: String,
     pub instance: Option<String>,
+    pub recovery_library: Option<PathBuf>,
 }
 
 /// The tray icon's two pictures at one size.
@@ -195,6 +202,9 @@ struct App {
     menu_close_ms: Option<u32>,
     recording: crate::recording::RecordingView,
     watcher: Option<super::recording::Watcher>,
+    recovery: StartupRecovery,
+    recovered: Vec<(CaptureId, String)>,
+    balloons: Balloons,
 }
 
 /// The resident.
@@ -244,6 +254,7 @@ impl Resident {
             .ok()
             .and_then(|v| v.parse().ok());
         let window_id = hwnd.0 as isize;
+        let recovery = StartupRecovery::new(config.instance.clone(), config.recovery_library);
         let watcher = match super::recording::Watcher::start(config.instance, move || {
             // SAFETY: posts a message with no borrowed data to the resident window.
             unsafe {
@@ -276,11 +287,13 @@ impl Resident {
             menu_close_ms,
             recording: crate::recording::RecordingView::default(),
             watcher,
+            recovery,
+            recovered: Vec::new(),
+            balloons: Balloons::default(),
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         with_app(|a| {
             a.register_all("start");
-            a.tray(false);
             a.feed(Event::Begin);
             a.log.flush();
         });
@@ -398,16 +411,15 @@ fn run_loop() -> i32 {
         else {
             return 1;
         };
-        let raw: Vec<_> = handles.iter().map(|(h, _, _)| *h).collect();
         let timeout = match deadline {
             Some(d) => d.saturating_sub(now_ms()).min(u64::from(INFINITE - 1)) as u32,
             None => INFINITE,
         };
         // SAFETY: waits on handles owned by the app, which are not closed during the wait.
         let r = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&raw), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
-        let n = raw.len() as u32;
+        let n = handles.len() as u32;
         if r == WAIT_FAILED {
             with_app(|a| {
                 a.log.line("loop: the wait failed; quitting");
@@ -429,6 +441,7 @@ fn run_loop() -> i32 {
         }
         with_app(|a| {
             a.poll_children();
+            a.poll_recovery();
             if a.standby.deadline().is_some_and(|d| now_ms() >= d) {
                 a.feed(Event::Tick);
             }
@@ -438,11 +451,57 @@ fn run_loop() -> i32 {
 }
 
 impl App {
-    fn wait_handles(&self) -> Vec<(windows::Win32::Foundation::HANDLE, ChildId, bool)> {
+    fn wait_handles(&self) -> Vec<windows::Win32::Foundation::HANDLE> {
         self.children
             .iter()
-            .flat_map(|(id, c)| c.wait_handles().into_iter().map(move |(h, r)| (h, *id, r)))
+            .map(|(_, child)| child)
+            .flat_map(|child| child.wait_handles().into_iter().map(|(handle, _)| handle))
+            .chain(self.recovery.wait_handles())
             .collect()
+    }
+
+    fn start_recovery(&mut self) {
+        match self.recovery.standby_ready(&self.app, &self.job) {
+            Ok(Some(pid)) => self
+                .log
+                .line(&format!("recording recovery: started pid {pid}")),
+            Ok(None) => {}
+            Err(error) => self
+                .log
+                .line(&format!("recording recovery: could not start: {error}")),
+        }
+    }
+
+    fn poll_recovery(&mut self) {
+        let mut update = self.recovery.poll();
+        for detail in std::mem::take(&mut update.log) {
+            self.log.line(&detail);
+        }
+        if let Some(code) = update.exit {
+            if code != 0 {
+                self.log.line(&format!(
+                    "recording recovery: worker exited with code {code}"
+                ));
+            }
+            self.recorder_events();
+            if let Some(mut offer) = update.offer(self.recording.live_capture()) {
+                let open = offer.clips.first().map(|(id, _)| *id);
+                self.recovered = offer.clips;
+                if offer.warning {
+                    let location = format!(" See {}.", self.log.path().display());
+                    if offer.text.encode_utf16().count() + location.encode_utf16().count() <= 255 {
+                        offer.text.push_str(&location);
+                    } else {
+                        offer.text.push_str(" See the resident log.");
+                    }
+                }
+                self.queue_balloon(Balloon {
+                    text: offer.text,
+                    warning: offer.warning,
+                    open,
+                });
+            }
+        }
     }
 
     fn child(&mut self, id: ChildId) -> Option<&mut Child> {
@@ -457,6 +516,7 @@ impl App {
     fn feed(&mut self, event: Event) {
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
+            let standby_ready = matches!(event, Event::Ready(id) if self.standby.current() == Some(id) && self.standby.word() == "starting");
             let warned = self.standby.warned();
             for action in self.standby.step(event, now_ms()) {
                 match action {
@@ -494,17 +554,7 @@ impl App {
                             let _ = c.write(&ToChild::Quit.encode());
                         }
                     }
-                    Action::StartRole(role) => {
-                        let args = role.args();
-                        match super::child::start_role(&self.app, &args) {
-                            Ok(pid) => self
-                                .log
-                                .line(&format!("role: started {} (pid {pid})", args.join(" "))),
-                            Err(e) => self
-                                .log
-                                .line(&format!("role: could not start {}: {e}", args.join(" "))),
-                        }
-                    }
+                    Action::StartRole(role) => self.start_role(role),
                     Action::Log(text) => self.log.line(&text),
                     Action::Warn(_) => {}
                 }
@@ -512,6 +562,31 @@ impl App {
             if warned != self.standby.warned() {
                 self.tray(false);
             }
+            if standby_ready {
+                self.start_recovery();
+            }
+        }
+    }
+
+    fn start_role(&mut self, role: Role) {
+        let args = role.args();
+        match super::child::start_role(&self.app, &args) {
+            Ok(pid) => self
+                .log
+                .line(&format!("role: started {} (pid {pid})", args.join(" "))),
+            Err(error) => self.log.line(&format!(
+                "role: could not start {}: {error}",
+                args.join(" ")
+            )),
+        }
+    }
+
+    fn open_recovered(&mut self, id: CaptureId) {
+        self.recorder_events();
+        if let Some(role) =
+            crate::recovery::editor_for(id, &self.recovered, self.recording.live_capture())
+        {
+            self.start_role(role);
         }
     }
 
@@ -667,6 +742,7 @@ impl App {
             });
         }
         self.icon_added = added;
+        self.present_balloon();
     }
 
     /// Update only the tooltip on a recording timer tick.
@@ -692,7 +768,7 @@ impl App {
             let was_active = self.recording.active();
             match event {
                 super::recording::Event::Status(status) => {
-                    if let Some(notice) = self.recording.update(status, now_ms()) {
+                    if let Some(notice) = self.recording.update(*status, now_ms()) {
                         if let Some(detail) = notice.detail {
                             self.log.line(&format!("recording failure: {detail}"));
                         }
@@ -727,12 +803,38 @@ impl App {
 
     fn recording_notice(&mut self, text: &str) {
         self.log.line(&format!("recording: {text}"));
+        self.queue_balloon(Balloon {
+            text: text.into(),
+            warning: true,
+            open: None,
+        });
+    }
+
+    fn queue_balloon(&mut self, notice: Balloon) {
+        self.balloons.notify(notice);
+        self.present_balloon();
+    }
+
+    /// Submit the newest notice even when Explorer suppressed an earlier one's callbacks.
+    fn present_balloon(&mut self) {
+        if self.icon_added {
+            let hwnd = self.hwnd;
+            self.balloons
+                .present(|notice| Self::show_balloon(hwnd, notice));
+        }
+    }
+
+    fn show_balloon(hwnd: HWND, notice: &Balloon) -> bool {
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
+            hWnd: hwnd,
             uID: 1,
             uFlags: NIF_INFO,
-            dwInfoFlags: NIIF_WARNING,
+            dwInfoFlags: if notice.warning {
+                NIIF_WARNING
+            } else {
+                NIIF_INFO
+            },
             ..Default::default()
         };
         for (out, unit) in data
@@ -742,12 +844,26 @@ impl App {
         {
             *out = unit;
         }
-        for (out, unit) in data.szInfo.iter_mut().zip(text.encode_utf16().take(255)) {
+        for (out, unit) in data
+            .szInfo
+            .iter_mut()
+            .zip(notice.text.encode_utf16().take(255))
+        {
             *out = unit;
         }
         // SAFETY: the icon data and its strings live for the duration of the call.
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
+    }
+
+    fn balloon_event(&mut self, event: u32) {
+        if event == NIN_BALLOONSHOW {
+            self.balloons.shown();
+        } else if event == NIN_BALLOONUSERCLICK {
+            if let Some(id) = self.balloons.click() {
+                self.open_recovered(id);
+            }
+        } else {
+            self.balloons.dismiss();
         }
     }
 
@@ -757,6 +873,7 @@ impl App {
             self.dpi = window_dpi(self.hwnd);
             self.icons = Icons::new(self.dpi);
             self.icon_added = false;
+            self.balloons.explorer_restarted();
         }
         self.tray(new_taskbar);
         if self.paused {
@@ -911,7 +1028,7 @@ impl Resident {
     /// capture itself never does this: the hotkey path below writes one line to the child and
     /// takes no focus at all (rule 2).
     fn show_menu(hwnd: HWND) {
-        let Some((items, close_ms)) = with_app(|a| {
+        let Some((mut items, close_ms, recovered)) = with_app(|a| {
             let taken = super::backup_path().exists();
             let items = menu::build(&MenuState {
                 rows: &a.rows,
@@ -919,10 +1036,30 @@ impl Resident {
                 windows_keys_taken: taken,
                 standby: a.standby.word(),
             });
-            (items, a.menu_close_ms)
+            let recovered = crate::recovery::recent(&a.recovered, a.recording.live_capture());
+            (items, a.menu_close_ms, recovered)
         }) else {
             return;
         };
+        if !recovered.is_empty() {
+            let submenu = Item::Sub {
+                text: "Open recovered recording".into(),
+                items: recovered
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, label))| Item::Entry {
+                        id: menu::RECOVERED_MENU_BASE + index as u32,
+                        text: label.clone(),
+                        enabled: true,
+                        checked: false,
+                    })
+                    .collect(),
+            };
+            let index = items.iter().position(
+                |item| matches!(item, Item::Entry { id, .. } if *id == Command::Open.id()),
+            );
+            items.insert(index.map_or(0, |index| index + 1), submenu);
+        }
         // SAFETY: a popup menu we build, show and destroy; the app is not borrowed meanwhile,
         // because the menu runs its own message loop.
         let (chosen, shown_ms) = unsafe {
@@ -957,6 +1094,13 @@ impl Resident {
             a.log
                 .line(&format!("menu: shown for {shown_ms} ms, chose {chosen}"))
         });
+        if let Some((id, _)) = chosen
+            .checked_sub(menu::RECOVERED_MENU_BASE)
+            .and_then(|index| recovered.get(index as usize))
+        {
+            with_app(|a| a.open_recovered(*id));
+            return;
+        }
         let Some(command) = Command::from_id(chosen) else {
             return;
         };
@@ -1171,6 +1315,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     });
                 }
                 WM_CONTEXTMENU => Resident::show_menu(hwnd),
+                NIN_BALLOONSHOW | NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK => {
+                    with_app(|a| a.balloon_event(event));
+                }
                 _ => {}
             }
             LRESULT(0)

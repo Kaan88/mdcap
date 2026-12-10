@@ -26,19 +26,24 @@ FP16 smoke: a 3440x1440 R16G16B16A16_FLOAT frame arrives.
 
 Not covered: a second display, HDR FP16 content (R7), drops under load (S6 covers loss).
 
-Window capture reports minimized once when the target is minimized, hidden, or cloaked; it emits restored when all three conditions clear. The recorder must explicitly resume after restoration. Scaling failures use a cropped fallback for that frame, increment `SourceStats::scaling_failures`, and are retried on later frames; `scaling_error` exposes the latest reason.
+Window capture reports minimized once when the target is minimized, hidden, or cloaked; it emits restored when all three conditions clear. The recorder must explicitly resume after restoration. On a scaling refusal, the recorder holds the last good picture and retries when the window changes size. The standalone `open` API offers a cropped fallback. `SourceStats::scaling_failures` counts the affected frames and `scaling_error` exposes the latest reason.
 
-The window frame pool starts at the physical virtual-desktop size plus 64 pixels on each side for
-invisible maximized-window borders, or the window's initial content size, whichever is larger on
-each axis, capped at the D3D11 dimension limit. The scaler input has
-the same bound and its processor is reused across ordinary resizes. If content outgrows the pool,
-the source discards the clipped frame, recreates the existing pool and waits for a complete frame.
-WGC may not deliver that frame until the window next updates; a timeout returns no picture, never
-the clipped frame. Content exceeding the D3D11 dimension limit returns `GeometryChanged`.
+The window frame pool starts at the initial monitor size plus 64 pixels on each side for invisible
+maximized-window borders, or the window's initial content size, whichever is larger on each axis.
+The scaler allocates for window content and reuses its processor until content outgrows it. If
+content outgrows the pool, the source skips the clipped frame, recreates the pool and waits for a
+complete frame. WGC may wait for the window's next update. Stale textures after recreation and
+content exceeding the D3D11 dimension limit are skipped.
 
-On the reference desktop (3440 x 1440, BGRA8, 401 x 301 test window), a live test queried the
+Before content-sized scaling, a live test on the reference desktop (3440 x 1440, BGRA8,
+401 x 301 test window) queried the
 adapter's local `CurrentUsage`: 0 bytes before opening, 32,706,560 after the first frame, and
 82,477,056 after starting the scaler, a 49,770,496-byte increase. These process-level snapshots
 include device, canvas, test and driver allocations and do not isolate the pool; WGC may allocate
 buffers lazily. The 3568 x 1568 scaler texture has 22,378,496 bytes of pixel payload; three pool
 textures at that size have up to 67,135,488 bytes of pixel payload, before driver overhead.
+
+With content-sized scaling, the same test widened the window to 800 x 300 and allocated an
+800 x 300 scaler texture with 960,000 bytes of pixel payload. Local usage rose from 32,706,560 to
+35,946,496 bytes on that run. The live test also verified that a simulated processor refusal
+skips the resized frame and capture resumes when the size is supported again.

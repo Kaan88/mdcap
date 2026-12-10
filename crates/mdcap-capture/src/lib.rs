@@ -20,10 +20,10 @@ pub use clipboard::{ClipboardError, publish_clipboard};
 pub use desktop::{
     BackgroundThread, Capture, Clock, Cursor, Display, FrozenPixels, Metadata, Snapshot, Source,
     Window, display_bounds, displays, foreground, foreground_source, pointer_position,
-    process_usage, recording_display_mode, window_process_created,
+    process_usage, recording_display_mode, recording_window_bounds, window_process_created,
 };
 pub use gdi_bench::benchmark_gdi;
-pub use gpu::{GpuCancel, GpuJob, display_idle_ms};
+pub use gpu::{GpuCancel, GpuJob, RecordingDisplay, RecordingDisplaySample, display_idle_ms};
 pub use hdr::{Exact, FrameDecision, LateFrame, PrepareError, Reconstruction};
 pub use hover::hover_probe;
 pub use jxr::encode_jxr;

@@ -1226,6 +1226,7 @@ dependencies = [
 name = "mdcap-app"
 version = "0.0.0"
 dependencies = [
+ "mdcap",
  "mdcap-capture",
  "mdcap-clip",
  "mdcap-draw",
@@ -1237,6 +1238,7 @@ dependencies = [
  "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
+ "windows",
 ]
 
 [[package]]

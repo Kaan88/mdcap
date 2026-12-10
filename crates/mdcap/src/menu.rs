@@ -115,6 +115,7 @@ pub enum Item {
 
 /// The ids of the Keys submenu's rows: the row index plus this. They are shown, not chosen.
 pub const ROW_ID_BASE: u32 = 1000;
+pub const RECOVERED_MENU_BASE: u32 = 0x7000;
 
 /// What the menu depends on.
 pub struct MenuState<'a> {
@@ -143,6 +144,7 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
     let mut keys: Vec<Item> = state
         .rows
         .iter()
+        .take((RECOVERED_MENU_BASE - ROW_ID_BASE) as usize)
         .enumerate()
         .map(|(i, row)| Item::Entry {
             id: ROW_ID_BASE + u32::try_from(i).unwrap_or(0),

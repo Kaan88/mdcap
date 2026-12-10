@@ -304,6 +304,9 @@ fn a_journaled_clip_is_offered_even_when_cleanup_needs_a_retry() {
     .unwrap();
     assert_eq!(report.recovered.len(), 1);
     assert_eq!(report.recovered[0].id, take.id);
+    assert!(
+        matches!(report.retry.as_slice(), [(id, detail)] if *id == take.id && detail == "marker retirement failed")
+    );
     assert!(take.clip.exists() && take.marker.exists() && !take.part.exists());
 
     assert!(root.pass(&PLENTY).recovered.is_empty());
@@ -333,6 +336,33 @@ fn published_clip_with_part_gets_verified_and_journaled() {
         clip_samples(&take.clip, Published::Progressive),
         fixture_samples(FIXTURE)
     );
+}
+
+#[test]
+fn unverified_payload_pair_is_deferred_when_its_comparison_budget_expires() {
+    let root = Root::new();
+    let take = Take::interrupted_finish(&root, finish::Step::Published, &PLENTY);
+    verified_rewrite::remove(&take.directory).unwrap();
+    let clip = fs::read(&take.clip).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let report = recover_with(&root.0, &PLENTY, deadline, |step| {
+        if step == Step::ComparingPayload {
+            let comparison_deadline = deadline - PUBLISH_MARGIN;
+            while Instant::now() < comparison_deadline {
+                thread::sleep(comparison_deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(!report.timed_out && report.recovered.is_empty() && report.unrecoverable.is_empty());
+    assert!(
+        matches!(report.retry.as_slice(), [(id, detail)] if *id == take.id && detail.contains("insufficient time"))
+    );
+    assert!(take.marker.exists() && root.finished().is_empty());
+    assert_eq!(fs::read(&take.part).unwrap(), FIXTURE);
+    assert_eq!(fs::read(&take.clip).unwrap(), clip);
+    take.assert_offered(&root, root.pass(&PLENTY), Published::Progressive);
 }
 
 #[test]
@@ -769,6 +799,125 @@ fn a_deleted_take_is_never_published_or_rejournaled() {
 }
 
 #[test]
+fn recording_discard_intents_win_over_media_recovery_and_converge() {
+    for tombstoned in [false, true] {
+        let root = Root::new();
+        let (take, started) = Take::new(&root, Some(FIXTURE));
+        let intent = take.marker.with_extension(DISCARD_EXTENSION);
+        fs::write(
+            &intent,
+            take.directory
+                .strip_prefix(&root.0)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let note = take.directory.join("keep.txt");
+        fs::write(&note, b"user file").unwrap();
+        // A live marker still guards a take whose discard was requested before draining.
+        assert!(root.pass(&PLENTY).recovered.is_empty());
+        assert!(intent.exists() && take.part.exists());
+        if tombstoned {
+            journal_deletion(&root, take.id);
+        }
+        started.release();
+
+        for _ in 0..2 {
+            let report = root.pass(&PLENTY);
+            assert!(report.recovered.is_empty() && report.unrecoverable.is_empty());
+            assert!(!intent.exists() && !take.marker.exists());
+            assert!(
+                !take.clip.exists()
+                    && !take.part.exists()
+                    && !take.directory.join("meta.txt").exists()
+            );
+            assert_eq!(root.deleted(take.id), 1);
+            assert_eq!(fs::read(&note).unwrap(), b"user file");
+        }
+    }
+}
+
+#[test]
+fn recording_discard_intent_cannot_name_another_folder_or_publish_the_take() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(FIXTURE));
+    let intent = take.marker.with_extension(DISCARD_EXTENSION);
+    fs::write(&intent, "../another-capture").unwrap();
+
+    let report = root.pass(&PLENTY);
+    assert!(report.recovered.is_empty());
+    assert_eq!(report.unrecoverable.len(), 1);
+    assert_eq!(report.unrecoverable[0].0, take.id);
+    assert!(intent.exists() && take.marker.exists() && !take.clip.exists());
+    assert_eq!(fs::read(take.part).unwrap(), FIXTURE);
+    assert_eq!(root.deleted(take.id), 0);
+}
+
+#[test]
+fn orphan_discard_intent_is_logged_once_and_media_is_left_alone() {
+    let root = Root::new();
+    let take = Take::abandoned(&root, Some(FIXTURE));
+    fs::remove_file(&take.marker).unwrap();
+    let intent = take.marker.with_extension(DISCARD_EXTENSION);
+    fs::write(&intent, b"a path with no authoritative marker").unwrap();
+    let report = root.pass(&PLENTY);
+    assert!(
+        report.unrecoverable.is_empty() && report.retry.is_empty() && report.recovered.is_empty()
+    );
+    assert!(
+        matches!(report.diagnostics.as_slice(), [detail] if detail.contains("no recording marker"))
+    );
+    assert!(!intent.exists());
+    assert_eq!(fs::read(&take.part).unwrap(), FIXTURE);
+    assert_eq!(root.deleted(take.id), 0);
+    assert!(root.pass(&PLENTY).diagnostics.is_empty());
+}
+
+#[test]
+fn a_tombstone_for_a_screenshot_does_not_authorize_a_recording_discard() {
+    let root = Root::new();
+    let (take, started) = Take::new(&root, Some(FIXTURE));
+    let path = root.0.join("journal.txt");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut screenshot = journal::header();
+    for mut record in text
+        .lines()
+        .filter_map(|line| journal::decode_line(line).ok())
+    {
+        if let Record::Created { kind, .. } = &mut record {
+            *kind = journal::CaptureKind::Screenshot;
+        }
+        screenshot.push_str(&journal::encode(&record));
+    }
+    fs::write(path, screenshot).unwrap();
+    journal_deletion(&root, take.id);
+    let intent = take.marker.with_extension(DISCARD_EXTENSION);
+    fs::write(
+        &intent,
+        take.directory
+            .strip_prefix(&root.0)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    started.release();
+
+    let report = root.pass(&PLENTY);
+    assert!(report.recovered.is_empty());
+    assert_eq!(report.unrecoverable.len(), 1);
+    assert!(
+        report.unrecoverable[0]
+            .1
+            .contains("does not name a journaled recording")
+    );
+    assert!(intent.exists() && take.marker.exists());
+    assert_eq!(fs::read(take.part).unwrap(), FIXTURE);
+    assert_eq!(root.deleted(take.id), 1);
+}
+
+#[test]
 fn unjournaled_media_and_finished_without_a_clip_are_visible_and_untouched() {
     let root = Root::new();
     let result = crate::recording::start_with(&root.0, &start(), |step| {
@@ -835,6 +984,9 @@ fn directory_iteration_errors_keep_prior_results_and_allow_later_recovery() {
             .map(|found| found.id)
             .collect::<Vec<_>>(),
         [first.id, last.id]
+    );
+    assert!(
+        matches!(report.diagnostics.as_slice(), [detail] if detail.contains("injected directory iteration error"))
     );
     first.assert_clean();
     last.assert_clean();
@@ -1006,6 +1158,13 @@ const PROGRESSIVE_STOPS: [Step; 8] = [
     Step::MarkerRetired,
 ];
 
+const DISCARD_STOPS: [Step; 4] = [
+    Step::Discard(DiscardStep::Deleted),
+    Step::Discard(DiscardStep::FilesRemoved),
+    Step::Discard(DiscardStep::MarkerRemoved),
+    Step::Discard(DiscardStep::IntentRemoved),
+];
+
 #[test]
 fn recovery_crash_child() {
     let Some(root) = std::env::var_os("MDCAP_RECOVERY_CRASH_ROOT") else {
@@ -1020,8 +1179,13 @@ fn recovery_crash_child() {
     } else {
         PLENTY
     };
+    let stops: &[Step] = if std::env::var_os("MDCAP_RECOVERY_CRASH_DISCARD").is_some() {
+        &DISCARD_STOPS
+    } else {
+        &PROGRESSIVE_STOPS
+    };
     recover_with(Path::new(&root), &space, Instant::now() + TIMEOUT, |step| {
-        if step == PROGRESSIVE_STOPS[stop] {
+        if step == stops[stop] {
             // Exit without unwinding, so open leases and stale temps are left as on a crash.
             std::process::exit(79);
         }
@@ -1029,6 +1193,60 @@ fn recovery_crash_child() {
     })
     .unwrap();
     panic!("recovery did not reach {stop}");
+}
+
+#[test]
+fn each_discard_replay_crash_checkpoint_converges_after_restart() {
+    for (index, step) in DISCARD_STOPS.into_iter().enumerate() {
+        let root = Root::new();
+        let take = Take::abandoned(&root, Some(FIXTURE));
+        let intent = take.marker.with_extension(DISCARD_EXTENSION);
+        fs::write(
+            &intent,
+            take.directory
+                .strip_prefix(&root.0)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let note = take.directory.join("keep.txt");
+        fs::write(&note, b"user file").unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recovery::tests::recovery_crash_child"])
+            .env("MDCAP_RECOVERY_CRASH_ROOT", &root.0)
+            .env("MDCAP_RECOVERY_CRASH_STEP", index.to_string())
+            .env("MDCAP_RECOVERY_CRASH_DISCARD", "1")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(79), "{step:?}: {child:?}");
+        assert_eq!(root.deleted(take.id), 1);
+        assert_eq!(
+            take.part.exists(),
+            step == Step::Discard(DiscardStep::Deleted)
+        );
+        assert_eq!(take.marker.exists(), index < 2);
+        assert_eq!(intent.exists(), index < 3);
+
+        let report = root.pass(&PLENTY);
+        assert!(
+            report.recovered.is_empty()
+                && report.unrecoverable.is_empty()
+                && report.retry.is_empty()
+        );
+        if step == Step::Discard(DiscardStep::MarkerRemoved) {
+            assert!(
+                matches!(report.diagnostics.as_slice(), [detail] if detail.contains("no recording marker"))
+            );
+        }
+        assert!(
+            !take.marker.exists() && !intent.exists() && !take.part.exists() && !take.clip.exists()
+        );
+        assert_eq!(root.deleted(take.id), 1);
+        assert_eq!(fs::read(&note).unwrap(), b"user file");
+        let again = root.pass(&PLENTY);
+        assert!(again.diagnostics.is_empty() && again.unrecoverable.is_empty());
+    }
 }
 
 #[test]

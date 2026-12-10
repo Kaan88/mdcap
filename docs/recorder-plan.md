@@ -12,6 +12,10 @@ New crates: `mdcap-media` (Windows video edge), `mdcap-audio` (WASAPI, AAC; Wind
 
 Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(&[u8])` on a real clip. Finish, recovery, the index reader and export read and write by ranges in bounded chunks (64-bit offsets throughout).
 
+## Slim first version
+
+Record H.264 only. Export H.264 MP4 with a keyframe cut at the start and end. AV1, HEVC, middle cuts, other export formats and per-app sound are deferred until after v1.
+
 ## Steps
 
 ### Library and files
@@ -35,6 +39,11 @@ R3b publication recovery
 - When both names identify the same file, recovery skips payload comparison. A progressive clip with a matching verification receipt only needs its sample tables checked. The receipt is saved before rename and identifies both files by volume, file ID, size and modification time.
 - Empty takes and unfinished entries whose named directory is gone receive `Deleted`. If that tombstone is already present and the directory is gone, recovery retires the marker quietly. Recording discard and retries for deleted takes with files still present belong to R14c and R14e.
 - Parts with missing init or damage before the first playable fragment stay on disk and are reported to the caller. Give R14e's worker a generous deadline for scanning and verification. Recovery reserves time for the journal and fragmented rename if a rewrite would use up the budget.
+- Before recovering or offering recording media, replay `tmp/<id>.recording-discard` intents.
+  The library cleanup calls `resume_recording_discard`, which claims the matching recording
+  lease and completes `Deleted` and the owned-file cleanup. The recording lister and media
+  claim both skip a pending intent. A `Deleted` recording must never be republished,
+  including when it has a surviving part or finished clip.
 
 ### Protocol additions
 
@@ -64,17 +73,23 @@ R3b publication recovery
 
 ### Recorder process
 
+R14d uses R6's BGRA8 window source and fixes the visible size at WGC session setup. It centers the full window image, scales it down only when needed, and fills the remaining area with black. The coded size rounds up to even, with edge padding outside the visible area. The capture pool starts with room for the initial monitor and grows as needed. The GPU scaler is sized to window content and rebuilt on growth. Bar edges align to the chroma grid. If the scaler refuses a size, the recorder holds the last good picture until it can fit a complete frame again. The Display frame-rate option takes its initial rate from the window's monitor.
+
 | # | Goal | Touches | Deps | Test | Risk |
 |---|---|---|---|---|---|
 | R14a (1 h) | Process shell for `mdcap-app record`: creates and defines the live-recorder lease (named per-user object plus process identity; R3b and R14e honour it), singleton, control pipe on `mdcap-proto/recording.rs`, state machine driving fake workers, Arm/Accept (R1 ack)/Cancel/Stop/reconnect snapshot, role dispatch in `mdcap`. | `mdcap-app`, `mdcap` (dispatch) | R1, R13b | Fake picker: Cancel leaves no artifact; Accept creates one ID; duplicate Start/Stop; kill client, reattach; late Cancel cannot erase an accepted take. | O |
 | R14b (1.5 h) | Real video pipeline: capture, convert, encode, mux, file worker with R13 pacing; start gate; Stop goes to R3a finish. | `mdcap-app` (record) | R14a, R2, R3a, R5, R7, R8, R13 | Accept then Stop gives a playable `clip.mp4`; kill mid-run leaves a prefix; checkpoint keys visible in the file. | O |
 | R14c (1 h) | Failure and discard paths: auto-stop at about 1 GB free with notice (Finished, kept), encoder fault keeps the flushed prefix, write error after a good check, durable Discard and DiscardEmpty (intent, `Deleted`, remove only recorder-owned files; a broken pipe never implies discard). | `mdcap-app` (`record/fail.rs`), `mdcap-library` | R14b, R13b | Injected low disk, encoder fault, ENOSPC: prefix kept, notice raised; discard survives a crash between intent and delete. | O |
-| R14d (1 h) | Window target wiring: R6 source into the recorder; closed means stop and keep prefix; resize handled. (Minimize is R16b.) | `mdcap-app` (`record/window.rs`) | R14c, R6, R13b | Close and resize a recorded window mid-record; clip valid. | O |
-| R14e (1 h) | Startup recovery wiring: after hotkeys register, an on-demand worker runs R3b, the resident offers an unfinished recording, guarded by R14a's live-recorder lease and pipe so a running take is never "recovered". | `mdcap` (resident), `mdcap-app` | R3b, R14a | Kill recorder, restart tray: offered once; with a live recorder: not offered; recovery twice converges. | O |
+| R14d (1 h) | Window target wiring: R6 source into the recorder; closed means stop and keep prefix; resize fitted into a fixed canvas. (Minimize is R16b.) | `mdcap-app` (`record/window.rs`) | R14c, R6, R13b | Close and resize a recorded window mid-record; clip valid. | O |
+| R14e (1 h) | Startup recovery wiring: after hotkeys register and standby is ready, an on-demand worker runs R3b, the resident offers an unfinished recording, guarded by R14a's live-recorder lease and pipe so a running take is never "recovered". | `mdcap` (resident), `mdcap-app` | R3b, R14a | Kill recorder, restart tray: offered once; with a live recorder: not offered; recovery twice converges. | O |
 | R15 (1.5 h) | Sound in the recorder: loopback to resampler and clock to AAC to mux, one common QPC start gate, early-audio staging, bounded reorder, both tracks reconciled at stop. Require at least 200 ms without loopback packets before filling live idle silence and keep the fill target at least the delivery latency behind now. Drain captured packets before filling the tail at stop. Feed silence in chunks of at most 100 ms, draining output between chunks. | `mdcap-app` (`record/audio.rs`) | R14d, R11, R12 | Flash and click clip, display target and a region target: at most 20 ms error live, finished and recovered; sound before or after the first frame; video never blocks on audio. | O |
 | R16 (1.5 h) | Pause and resume, full NOTES contract: pause at the end `B` of a whole 1,024-sample block; that block end is the video checkpoint AND the first resumed key's timestamp; resume both clocks at `max(now, due_qpc(B))` and stamp PCM continuously from the block end; late pre-pause AAC packets are still submitted; AAC encoder left running; drain only at stop (also stop while paused) with drained packets submitted before `finish`; no wall time in either clock. | `mdcap-app` (record) | R15 | Pause mid-GOP and mid-AAC unit, 10 s pause, static screen, silent; decoded end equals active duration; `late_resumes()==0` and `dropped_audio()==0`; kill while paused recovers the prefix. | O |
-| R16b (1 h) | Minimize auto-pause: a minimized window target auto-pauses and waits for explicit resume (R13b event), through R16's pause path. | `mdcap-app` (`record/window.rs`) | R16, R14d | Minimize and restore a recorded window: gapless pause, resume on user action, clip valid. | O |
+| R16b (1 h) | Minimize auto-pause: a minimized window target auto-pauses and waits for explicit resume (R13b event), through R16's pause path. Hidden or cloaked windows count as minimized, including when apps such as Teams, Slack, Discord or Steam hide to the tray on close. | `mdcap-app` (`record/window.rs`) | R16, R14d | Minimize and restore a recorded window: gapless pause, resume on user action, clip valid. | O |
 | R17 (1 h) | Audio device change: invalidation or default-device change reopens, new clock segment, measured silence, warning; video continues. | `mdcap-audio`, `mdcap-app` | R15 | Inject unplug and a 44.1 kHz endpoint: one stereo track continues, gap counted once. | O |
+
+R14e starts the `recover-recordings` child at below-normal priority when standby first reports ready. The child probes the recorder singleton and control pipe, then uses the marker lease for each take. It runs one pass with a five-minute deadline and uses background I/O priority for scanning and rewriting. It restores ordinary I/O priority before journal-locked work. A live recorder can defer the pass until the next resident startup. Named resident test instances can pass `--instance` and `--library` together to use their own namespace and temporary library.
+
+Clicking the active recovery notice opens its most recent recovered clip. The tray menu lists up to ten clips from the pass, newest first, with local dates and times. If the notice has timed out or been dismissed, use the tray menu to open a clip from an old Action Center notification. The library remembers the IDs of unrecoverable takes it has reported until their markers are removed. Unrecoverable takes, retryable errors, and deferred passes are logged in `%LOCALAPPDATA%\mdcap\log\resident.log` by default, or at the path supplied with `--log`.
 
 ### Aiming and live controls
 
