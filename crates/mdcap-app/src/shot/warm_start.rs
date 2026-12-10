@@ -16,6 +16,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
@@ -62,16 +63,30 @@ impl Marker {
             "{kind}v{VERSION}-{}-{nanos}{SUFFIX}",
             std::process::id()
         ));
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .share_mode(FILE_SHARE_DELETE)
             .open(&path)?;
+        file.write_all(b"build")?;
         live.push(path.clone());
         Ok(Self {
             path,
             file: Some(file),
         })
+    }
+
+    pub(super) fn phase(&mut self, phase: &str) {
+        if let Some(file) = &mut self.file {
+            let result = (|| {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(phase.as_bytes())?;
+                file.set_len(phase.len() as u64)
+            })();
+            if let Err(error) = result {
+                eprintln!("Standby GPU marker phase: {error}");
+            }
+        }
     }
 
     pub(super) fn acquired(&self) {
@@ -122,9 +137,9 @@ pub(super) struct Assessment {
 /// Counts dead markers of this version and deletes expired ones of any version.
 pub(super) fn assess(dir: &Path, now: SystemTime) -> Assessment {
     let mut faults = 0;
-    for (path, current, modified) in dead_markers(dir) {
+    for (path, current, old_enough, modified, idle) in dead_markers(dir) {
         let age = modified.and_then(|m| now.duration_since(m).ok());
-        if age.is_some_and(|age| age >= EXPIRY) {
+        if old_enough && (idle || age.is_none()) || age.is_some_and(|age| age >= EXPIRY) {
             let _ = fs::remove_file(&path);
         } else if current && age.is_some() {
             faults += 1;
@@ -156,7 +171,7 @@ pub(super) fn write_status(dir: &Path, assessment: &Assessment) {
 
 /// Deletes this version's dead markers after the driver worked again.
 fn clear_faults(dir: &Path) {
-    for (path, current, _) in dead_markers(dir) {
+    for (path, current, _, _, _) in dead_markers(dir) {
         if current {
             let _ = fs::remove_file(path);
         }
@@ -164,7 +179,7 @@ fn clear_faults(dir: &Path) {
 }
 
 /// Markers no live process holds: (path, of this version, modified).
-fn dead_markers(dir: &Path) -> Vec<(PathBuf, bool, Option<SystemTime>)> {
+fn dead_markers(dir: &Path) -> Vec<(PathBuf, bool, bool, Option<SystemTime>, bool)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -184,17 +199,73 @@ fn dead_markers(dir: &Path) -> Vec<(PathBuf, bool, Option<SystemTime>)> {
             let current = version == format!("v{VERSION}")
                 && pid.parse::<u32>().is_ok()
                 && nanos.parse::<u128>().is_ok();
+            let old_enough = pid.parse::<u32>().is_ok()
+                && nanos.parse::<u128>().is_ok()
+                && version_not_newer(version.strip_prefix('v')?);
             // A live owner holds its marker open, so only a dead one can be opened exclusively.
-            let probe = OpenOptions::new()
+            let mut probe = OpenOptions::new()
                 .read(true)
                 .share_mode(0)
                 .open(entry.path())
                 .ok()?;
             let modified = probe.metadata().and_then(|m| m.modified()).ok();
+            let mut phase = [0];
+            let idle = probe.read(&mut phase).ok() == Some(0);
             drop(probe);
-            Some((entry.path(), current, modified))
+            Some((entry.path(), current, old_enough, modified, idle))
         })
         .collect()
+}
+
+fn version_not_newer(version: &str) -> bool {
+    fn parts(version: &str) -> Option<([u64; 3], Option<&str>)> {
+        let version = version.split('+').next()?;
+        let (core, pre) = version
+            .split_once('-')
+            .map_or((version, None), |(a, b)| (a, Some(b)));
+        let mut numbers = core.split('.');
+        let parts = [
+            numbers.next()?.parse().ok()?,
+            numbers.next()?.parse().ok()?,
+            numbers.next()?.parse().ok()?,
+        ];
+        if numbers.next().is_some() {
+            return None;
+        }
+        Some((parts, pre))
+    }
+    let (Some((found, found_pre)), Some((current, current_pre))) = (parts(version), parts(VERSION))
+    else {
+        return false;
+    };
+    found < current
+        || found == current
+            && match (found_pre, current_pre) {
+                (None, Some(_)) => false,
+                (Some(a), Some(b)) => {
+                    use std::cmp::Ordering;
+                    let mut a = a.split('.');
+                    let mut b = b.split('.');
+                    loop {
+                        match (a.next(), b.next()) {
+                            (None, _) => break true,
+                            (Some(_), None) => break false,
+                            (Some(x), Some(y)) => {
+                                let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                                    (Ok(x), Ok(y)) => x.cmp(&y),
+                                    (Ok(_), Err(_)) => Ordering::Less,
+                                    (Err(_), Ok(_)) => Ordering::Greater,
+                                    (Err(_), Err(_)) => x.cmp(y),
+                                };
+                                if order != Ordering::Equal {
+                                    break order == Ordering::Less;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => true,
+            }
 }
 
 type Built<T> = Result<(T, Option<Marker>), String>;
@@ -267,7 +338,7 @@ impl<T: Send + 'static> WarmStart<Option<Background<T>>> {
         thread::spawn(move || {
             let result = (|| {
                 if !classify()? {
-                    return Ok((None, None));
+                    return Ok(Some((None, None)));
                 }
                 if let Some(dir) = &dir {
                     let assessment = assess(dir, SystemTime::now());
@@ -279,11 +350,14 @@ impl<T: Send + 'static> WarmStart<Option<Background<T>>> {
                 if flag.load(Ordering::Acquire) {
                     return Err("standby GPU build abandoned".into());
                 }
-                let marker = dir.as_deref().and_then(|dir| marker(dir, "gpu-start-"));
+                let mut marker = dir.as_deref().and_then(|dir| marker(dir, "gpu-start-"));
                 let Some(value) = build(&flag)? else {
                     drop(marker);
-                    return Ok((None, None));
+                    return Ok(Some((None, None)));
                 };
+                if let Some(marker) = &mut marker {
+                    marker.phase("");
+                }
                 let (send_task, task) = mpsc::channel::<Task<T>>();
                 if tx
                     .send(Ok((Some(Background { task: send_task }), None)))
@@ -292,9 +366,9 @@ impl<T: Send + 'static> WarmStart<Option<Background<T>>> {
                 {
                     task(value, marker);
                 }
-                Err(String::new())
+                Ok(None)
             })();
-            if !matches!(&result, Err(error) if error.is_empty()) {
+            if let Some(result) = result.transpose() {
                 let _ = tx.send(result);
             }
         });
@@ -333,9 +407,25 @@ pub(super) fn writer_then_held<W, H>(
     (writer, held())
 }
 
+/// Deliver a result before performing marker filesystem cleanup on the worker.
+pub(super) fn send_then<T>(sender: mpsc::Sender<T>, value: T, cleanup: impl FnOnce()) {
+    let _ = sender.send(value);
+    cleanup();
+}
+
+pub(super) fn failed_attempt<T>(sender: mpsc::Sender<T>, value: T, marker: &mut Option<Marker>) {
+    let _ = sender.send(value);
+    if let Some(marker) = marker {
+        marker.phase("");
+    }
+}
+
+type LateResult<T> = mpsc::Receiver<(Instant, T)>;
+type CollectError<T> = (String, Option<LateResult<T>>);
+
 /// A driver call running on a helper thread with a deadline fixed when it started.
 pub(super) struct Bounded<T> {
-    rx: mpsc::Receiver<(Instant, T)>,
+    rx: LateResult<T>,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     limit: Duration,
@@ -365,22 +455,32 @@ impl<T: Send + 'static> Bounded<T> {
 
     /// Waits until the deadline set at start. On timeout the helper is told to stop at its next
     /// checkpoint and left to finish on its own.
+    #[cfg(test)]
     pub(super) fn collect(self) -> Result<T, String> {
-        let (completed, value) = self
+        self.collect_keep().map_err(|(reason, _)| reason)
+    }
+
+    /// Keeps the channel after a timeout so the caller can observe when the driver returns.
+    pub(super) fn collect_keep(self) -> Result<T, CollectError<T>> {
+        let received = self
             .rx
-            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| {
+            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()));
+        let (completed, value) = match received {
+            Ok(value) => value,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.cancel.store(true, Ordering::Release);
-                match error {
-                    mpsc::RecvTimeoutError::Timeout => {
-                        format!("exceeded {} ms", self.limit.as_millis())
-                    }
-                    mpsc::RecvTimeoutError::Disconnected => "helper thread stopped".into(),
-                }
-            })?;
+                return Err((
+                    format!("exceeded {} ms", self.limit.as_millis()),
+                    Some(self.rx),
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(("helper thread stopped".into(), None));
+            }
+        };
         if completed > self.deadline {
             self.cancel.store(true, Ordering::Release);
-            return Err(format!("exceeded {} ms", self.limit.as_millis()));
+            return Err((format!("exceeded {} ms", self.limit.as_millis()), None));
         }
         Ok(value)
     }
@@ -411,6 +511,90 @@ mod tests {
         LIVE.lock().unwrap().retain(|p| *p != path);
         std::mem::forget(marker);
         path
+    }
+
+    #[test]
+    fn idle_deaths_do_not_degrade_but_driver_phase_deaths_do() {
+        let dir = scratch("idle-vs-active");
+        for _ in 0..2 {
+            let path = dead(&dir, "gpu-start-");
+            fs::write(path, b"").unwrap();
+        }
+        assert!(!assess(&dir, SystemTime::now()).degraded);
+        for phase in [b"build".as_slice(), b"acquire".as_slice()] {
+            let path = dead(&dir, "gpu-start-");
+            fs::write(path, phase).unwrap();
+        }
+        assert!(assess(&dir, SystemTime::now()).degraded);
+    }
+
+    #[test]
+    fn result_is_delivered_before_slow_marker_cleanup() {
+        let (send, receive) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            send_then(send, 7, || {
+                gate.recv().unwrap();
+            })
+        });
+        assert_eq!(receive.recv_timeout(Duration::from_millis(200)).unwrap(), 7);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn empty_builder_error_is_not_a_completion_sentinel() {
+        let start = WarmStart::<Option<Background<()>>>::spawn_classified(
+            None,
+            || Ok(true),
+            |_| Err(String::new()),
+        );
+        assert_eq!(wait_for(&start).err().unwrap(), "");
+    }
+
+    #[test]
+    fn future_current_version_marker_is_removed() {
+        let dir = scratch("future");
+        let path = dead(&dir, "gpu-start-");
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(
+            fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(60)),
+        )
+        .unwrap();
+        drop(file);
+        assert_eq!(assess(&dir, SystemTime::now()).faults, 0);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn future_prerelease_marker_is_removed_but_newer_version_is_preserved() {
+        let dir = scratch("future-version");
+        let old = dir.join(format!("gpu-start-v{VERSION}-beta-1-2{SUFFIX}"));
+        let newer = dir.join(format!("gpu-start-v999.0.0-1-2{SUFFIX}"));
+        for path in [&old, &newer] {
+            fs::write(path, b"build").unwrap();
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(
+                fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+        }
+        assess(&dir, SystemTime::now());
+        assert!(!old.exists());
+        assert!(newer.exists());
+    }
+
+    #[test]
+    fn no_frame_does_not_clear_a_previous_acquisition_fault() {
+        let dir = scratch("no-frame");
+        dead(&dir, "gpu-start-");
+        let mut active = Some(Marker::create(&dir, "gpu-start-").unwrap());
+        active.as_mut().unwrap().phase("acquire");
+        let (send, receive) = mpsc::channel();
+        failed_attempt(send, "no-frame", &mut active);
+        assert_eq!(receive.recv().unwrap(), "no-frame");
+        drop(active);
+        assert_eq!(assess(&dir, SystemTime::now()).faults, 1);
     }
 
     fn markers(dir: &Path) -> usize {
@@ -490,6 +674,30 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(60));
         assert!(job.collect().unwrap_err().contains("exceeded"));
+    }
+
+    #[test]
+    fn timeout_keeps_completion_receiver_and_disconnect_is_not_timeout() {
+        let (release, gate) = mpsc::channel();
+        let job = Bounded::spawn(Duration::from_millis(10), move |_| {
+            gate.recv().unwrap();
+            42
+        });
+        let (reason, late) = job.collect_keep().unwrap_err();
+        assert!(reason.contains("exceeded"));
+        release.send(()).unwrap();
+        assert_eq!(
+            late.unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .1,
+            42
+        );
+        let stopped = Bounded::<()>::spawn(Duration::from_secs(1), |_| panic!("stopped"));
+        assert_eq!(
+            stopped.collect_keep().unwrap_err().0,
+            "helper thread stopped"
+        );
     }
 
     #[test]

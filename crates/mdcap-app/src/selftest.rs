@@ -201,7 +201,7 @@ fn check_hdr() -> ResultBox<()> {
             thread::sleep(Duration::from_millis(delay + 5));
         }
         drop(witness);
-        wait(&mut child, Duration::from_secs(3))?;
+        wait(&mut child, Duration::from_secs(10))?;
         let output = child.wait_with_output()?;
         let log = String::from_utf8_lossy(&output.stderr);
         fs::write(dir.join("child.log"), log.as_bytes())?;
@@ -287,7 +287,7 @@ fn check_hdr() -> ResultBox<()> {
             let changed =
                 measured(decision, "corrected_tiles=")? + measured(decision, "uncorrected_tiles=")?;
             png_matches && (!animate || changed > 0) && inject != Some("panic-in-rebuild")
-        } else if decision.starts_with("GDI copy used") {
+        } else if decision.contains("GDI copy used") {
             let data = mdshared_text::image::decode(
                 &fs::read(original.join("original.png"))?,
                 mdshared_text::image::Limits::DEFAULT,

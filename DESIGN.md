@@ -69,8 +69,9 @@ Contents: [Goals](#goals) · [The five rules](#the-five-rules) · [Decisions so 
    photographed. Hover is the one part not yet kept while the overlay is up (see
    [The overlay](#the-overlay) and [open question 22](#open-questions)).
 2. **It is there at once.** The picture is taken on the key press, not after a window has opened.
-3. **It never loses a capture.** Every capture is on disk before anything else is tried, and all of
-   them stay reachable, not only the last.
+3. **Captures stay reachable.** Captures are written to disk before external delivery, with the
+   held-GPU crash-window exception in rule 3 below; all stored captures stay reachable, not only
+   the last.
 4. **Recording is good:** smooth up to the display's own rate (143 Hz on the owner's PC), small
    files, a file that survives a crash, sound of the whole system or of one application.
 5. **It matches Snipping Tool feature for feature** where the feature is worth having, and says
@@ -93,8 +94,13 @@ Every part of the design is checked against these.
 2. **No focus.** No window of ours becomes the active window during a capture or a recording. The
    one exception is typing into a Text annotation, which takes the keyboard for as long as the
    text is being typed, after the picture is already taken.
-3. **Disk before anything.** A capture is written to the library before the clipboard, the folder
-   copy or any encoder is touched. A failure later costs a step, never the capture.
+3. **Disk before delivery.** A capture is written to the library before the clipboard, the folder
+   copy or any encoder is touched. The held-GPU acquisition is an accepted exception: a native
+   driver crash before the original becomes adoptable can lose that capture. The owner's earlier
+   measurements put acquisition about 50–70 ms before adoptability. Two unresolved build, acquire
+   or read crashes within seven days disable holding until a fault marker expires; a successful
+   readback clears earlier faults. The sleeping standby
+   builder also executes native GPU code in the capture process. See the measurement below.
 4. **Nothing waits on another program.** Calls into other programs and into the system that can
    stall (the clipboard, UI Automation, text recognition, codecs, the audio service) run off the
    interface thread with a time limit, and each has a fallback.
@@ -254,7 +260,8 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
    about 7 ms. The copy can be as quick as 19 ms on this PC (S1 measured 29 and 54 ms).
    Creating the overlay windows in advance stays off (owner, 2026-12-05,
    [open question 23](#open-questions)).
-5. Only once the original is durable does the child start the GPU step, behind the overlay. It
+5. Only once the original is durable does the child start the cold GPU rebuild, behind the overlay.
+   The held-GPU acquisition can run earlier, as noted in rule 3. The cold rebuild
    reads only the displays it is likely to need. Before there is a selection that is one
    speculative job for the display under the pointer; when the pointer has rested 100 ms on
    another display, that job is cancelled and, once it has let go of the GPU, replaced by one for
@@ -1109,13 +1116,23 @@ GPU is not needed.
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
 | Executables | under 6 MB together without the helper's encoders | not measured |
 
+Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, static fullscreen
+fixture, scripted real standby captures). Twenty baseline shots and twenty shots deferring acquire
+until `original.png` was published used the same 300 ms confirmation script. Baseline: 0/20 held
+pictures, 13 no-frame and 7 read deadline misses; key to visible 58.4/63.6/75.1 ms
+(min/median/max). Deferred: 0/20 held pictures, 19 no-frame and 1 acquisition timeout; visible
+62.7/72.7/104.2 ms. The held-frame rate did not meet the owner's 80% threshold, so the deferral
+was reverted and the crash window in rule 3 is accepted. Debug-build readback and timing may not
+represent release performance. Per-shot QPC and visible-time data: [measurement CSV](docs/gpu-standby-measurement.csv)
+(QPC frequency 10 MHz; `present_qpc=0` also covers an acquisition with no image).
+
 ## When things go wrong
 
 | Failure | What mdcap does |
 |---|---|
 | A hotkey is held by another program | Says which key at start-up and on the tray; offers another key; checks again after sleep, unlock and an Explorer restart |
 | The GPU device or duplication fails, no frame arrives by the deadline, the display seems asleep, or the rebuild runs past 150 ms or fails | The picture is the GDI copy from the key, SDR only; the record says why |
-| The GPU step crashes inside the driver (native code, not a Rust panic) | The `shot` child ends, and the overlay with it; the original is already durable and stays. A separate GPU helper would contain it ([open question 23](#open-questions)) |
+| The GPU step crashes inside the driver (native code, not a Rust panic) | The `shot` child and overlay end. If held acquisition crashes before the original is adoptable, that capture is lost; earlier owner measurements put this window at roughly 50–70 ms. Two unresolved GPU-work crashes disable holding for up to seven days. A separate GPU process would contain this risk. A crash in the later cold rebuild leaves the already durable original. |
 | No standby child is ready when the key is pressed | A child is started at once (66 ms median to visible, measured) |
 | The AV1 or HEVC Video Extensions are missing (post-v1) | Recording in that codec still works; the trim editor says that playback needs the extension and offers H.264 for exports |
 | The `shot` child crashes | The resident starts the next standby child; whatever the child had written to the library stays |

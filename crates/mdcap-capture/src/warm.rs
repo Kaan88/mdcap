@@ -32,6 +32,7 @@ struct Output {
     float: bool,
     rotation: DXGI_MODE_ROTATION,
     duplication: Option<IDXGIOutputDuplication>,
+    opened: u64,
     name: [u16; 32],
 }
 
@@ -153,6 +154,7 @@ impl Warm {
                         float: desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
                         rotation: desc.Rotation,
                         duplication: None,
+                        opened: 0,
                     });
                 }
                 if outputs.is_empty() {
@@ -171,6 +173,7 @@ impl Warm {
                 return Ok(None);
             }
             let mut adapters = Vec::new();
+            let clock = Clock::new().map_err(|e| e.to_string())?;
             for (adapter, mut outputs) in topology {
                 if abandoned.load(Ordering::Acquire) {
                     return Err("Standby GPU build abandoned".into());
@@ -182,6 +185,7 @@ impl Warm {
                             return Err("Standby GPU build abandoned".into());
                         }
                         output.duplication = Some(output.open(&device).map_err(|e| e.to_string())?);
+                        output.opened = clock.now();
                     }
                 }
                 adapters.push(Adapter {
@@ -252,7 +256,7 @@ impl Warm {
                     ImageStatus::Image(frame, presented) => Some((frame, presented)),
                     ImageStatus::Empty | ImageStatus::PointerOnly => None,
                 };
-                let frame = at_key(image, key)?;
+                let frame = at_key(image, key, output.opened)?;
                 let format = if output.float {
                     DXGI_FORMAT_R16G16B16A16_FLOAT
                 } else {
@@ -387,9 +391,14 @@ impl std::fmt::Display for KeyFrameError {
     }
 }
 
-fn at_key<T>(image: Option<(T, u64)>, key: u64) -> Result<T, KeyFrameError> {
+fn at_key<T>(image: Option<(T, u64)>, key: u64, opened: u64) -> Result<T, KeyFrameError> {
     match image {
-        Some((frame, presented)) if presented != 0 && presented <= key => Ok(frame),
+        Some((frame, presented))
+            if (presented != 0 && presented <= key)
+                || (presented == 0 && opened != 0 && opened <= key) =>
+        {
+            Ok(frame)
+        }
         _ => Err(KeyFrameError::NoFrame),
     }
 }
@@ -439,10 +448,11 @@ impl KeyFrame {
                     .map(|(_, white)| *white)
                     .ok_or("DisplayConfig did not supply the SDR white level")?;
                 let rgba = map_staging(&context, &staging, rotation, &time)?;
-                frames.push(LiveFrame::from_float(rect, rgba, white));
+                frames.push(LiveFrame::from_float(rect, rgba, white, true));
             } else {
                 let bgra = map_staging(&context, &staging, rotation, &time)?;
                 frames.push(LiveFrame {
+                    hdr: false,
                     bounds: rect,
                     bgra,
                     rgba: Vec::new(),
@@ -671,6 +681,7 @@ mod tests {
                         float: output.float,
                         rotation: output.rotation,
                         duplication: None,
+                        opened: output.opened,
                         name: output.name,
                     })
                     .zip(std::iter::repeat(adapter.device.clone()))
@@ -744,12 +755,17 @@ mod tests {
     #[test]
     fn only_an_image_presented_at_or_before_the_key_can_be_used() {
         assert_eq!(
-            at_key(Some(("already composed", 100)), 100),
+            at_key(Some(("already composed", 100)), 100, 90),
             Ok("already composed")
         );
-        assert_eq!(at_key(Some(((), 101)), 100), Err(KeyFrameError::NoFrame));
-        assert_eq!(at_key(Some(((), 0)), 100), Err(KeyFrameError::NoFrame));
-        assert_eq!(at_key::<()>(None, 100), Err(KeyFrameError::NoFrame));
+        assert_eq!(
+            at_key(Some(((), 101)), 100, 90),
+            Err(KeyFrameError::NoFrame)
+        );
+        assert_eq!(at_key(Some(((), 0)), 100, 101), Err(KeyFrameError::NoFrame));
+        assert_eq!(at_key(Some(((), 0)), 100, 100), Ok(()));
+        assert_eq!(at_key(Some(((), 0)), 100, 0), Err(KeyFrameError::NoFrame));
+        assert_eq!(at_key::<()>(None, 100, 90), Err(KeyFrameError::NoFrame));
     }
 
     #[test]

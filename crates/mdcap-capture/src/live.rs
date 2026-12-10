@@ -62,12 +62,14 @@ pub struct LiveFrame {
     pub bgra: Vec<u8>,
     /// Top-down half-float linear RGBA, or empty when the source supplied SDR bytes.
     pub rgba: Vec<u16>,
+    /// Whether the display's output colour space is HDR.
+    pub hdr: bool,
     /// Reference white on this display, in units of 80 nits.
     pub white: f64,
 }
 
 impl LiveFrame {
-    pub(crate) fn from_float(bounds: Rect, rgba: Vec<u16>, white: f64) -> Self {
+    pub(crate) fn from_float(bounds: Rect, rgba: Vec<u16>, white: f64, hdr: bool) -> Self {
         let table = hdr::srgb_table(white);
         let threshold = hdr::white_limit(white);
         let bgra = rgba
@@ -81,6 +83,7 @@ impl LiveFrame {
             bgra,
             rgba,
             white,
+            hdr,
         }
     }
 }
@@ -112,7 +115,7 @@ pub fn live_hdr_ordered(
         .iter()
         .find_map(|bounds| {
             clipped.clone().find_map(|(frame, _)| {
-                (frame.bounds == *bounds && !frame.rgba.is_empty()).then_some(frame.white)
+                (frame.bounds == *bounds && frame.hdr).then_some(frame.white)
             })
         })
         .unwrap_or(1.0);
@@ -518,6 +521,7 @@ fn open_outputs(targets: &[Rect]) -> Result<Vec<Output>, String> {
                     dev: dev.clone(),
                     context: context.clone(),
                     white,
+                    hdr,
                     last: None,
                 };
                 output
@@ -545,6 +549,7 @@ struct Output {
     dev: ID3D11Device,
     context: ID3D11DeviceContext,
     white: f64,
+    hdr: bool,
     last: Option<Direct3D11CaptureFrame>,
 }
 
@@ -596,7 +601,12 @@ impl Output {
             DXGI_MODE_ROTATION_IDENTITY,
             &deadline,
         )?;
-        Ok(LiveFrame::from_float(self.bounds, rgba, self.white))
+        Ok(LiveFrame::from_float(
+            self.bounds,
+            rgba,
+            self.white,
+            self.hdr,
+        ))
     }
 }
 
@@ -691,6 +701,7 @@ mod tests {
         let display = |x, white, value| LiveFrame {
             bounds: Rect::new(x, 0, 1, 1),
             white,
+            hdr: true,
             bgra: Vec::new(),
             rgba: vec![hdr::to_half(value), 0, 0, 0x3c00],
         };
@@ -708,12 +719,14 @@ mod tests {
         let hdr = LiveFrame {
             bounds: Rect::new(-1, 0, 1, 1),
             white: 3.0,
+            hdr: true,
             bgra: Vec::new(),
             rgba: vec![hdr::to_half(4.0), 0, 0, 0x3c00],
         };
         let sdr = LiveFrame {
             bounds: Rect::new(0, 0, 1, 1),
             white: 1.0,
+            hdr: false,
             bgra: vec![0, 128, 255, 0],
             rgba: Vec::new(),
         };
@@ -736,6 +749,7 @@ mod tests {
         let make = |x, white, red| LiveFrame {
             bounds: Rect::new(x, 0, 1, 1),
             white,
+            hdr: true,
             bgra: vec![0; 4],
             rgba: vec![hdr::to_half(red), 0, 0, 0x3c00],
         };
@@ -750,5 +764,28 @@ mod tests {
         .unwrap();
         assert_eq!(result[0], hdr::to_half(2.0));
         assert_eq!(result[4], hdr::to_half(4.0 / 3.0));
+    }
+
+    #[test]
+    fn fp16_sdr_frame_does_not_choose_the_hdr_reference_white() {
+        use super::*;
+        let sdr = LiveFrame {
+            bounds: Rect::new(0, 0, 1, 1),
+            bgra: vec![0; 4],
+            rgba: vec![hdr::to_half(1.0), 0, 0, 0x3c00],
+            white: 1.0,
+            hdr: false,
+        };
+        let hdr_frame = LiveFrame {
+            bounds: Rect::new(1, 0, 1, 1),
+            bgra: vec![0; 4],
+            rgba: vec![hdr::to_half(4.0), 0, 0, 0x3c00],
+            white: 3.0,
+            hdr: true,
+        };
+        let bounds = Rect::new(0, 0, 2, 1);
+        let result = live_hdr(bounds, &[sdr, hdr_frame], &[bounds]).unwrap();
+        assert_eq!(result[0], hdr::to_half(3.0));
+        assert_eq!(result[4], hdr::to_half(4.0));
     }
 }
