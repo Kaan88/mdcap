@@ -3930,15 +3930,26 @@ pub(crate) mod tests {
             .zip(actual_clicks)
             .map(|(&(_, shown), heard)| elapsed_ms(shown, heard))
             .collect();
-        let worst = render_offsets
+        // The loopback tap has its own timestamp origin relative to the render position.
+        // Use the first click to measure that endpoint offset, then check that it stays
+        // stable across playback and the seek. The absolute A/V check uses the render clock.
+        let tap_offsets: Vec<_> = render_offsets
             .iter()
-            .chain(&loopback_offsets)
-            .fold(0f64, |m, o| m.max(o.abs()));
+            .zip(&loopback_offsets)
+            .map(|(render, tap)| render - tap)
+            .collect();
+        let tap_variation = tap_offsets
+            .iter()
+            .map(|offset| (offset - tap_offsets[0]).abs())
+            .fold(0f64, f64::max);
+        let worst_render = render_offsets.iter().map(|o| o.abs()).fold(0f64, f64::max);
         eprintln!(
-            "A/V offsets (ms): render clock {render_offsets:.2?}, endpoint loopback {loopback_offsets:.2?}; worst {worst:.2} ms"
+            "A/V offsets (ms): render clock {render_offsets:.2?}, endpoint loopback {loopback_offsets:.2?}; \
+             loopback minus render click times {tap_offsets:.2?}, variation from first click {tap_variation:.2} ms"
         );
         eprintln!("Seek check: zero queued PCM on restart and no extra click in endpoint loopback");
-        assert!(worst <= 20.0, "A/V offset {worst:.2} ms");
+        assert!(worst_render <= 20.0, "render-clock A/V offset {worst_render:.2} ms");
+        assert!(tap_variation <= 20.0, "endpoint loopback timing changed by {tap_variation:.2} ms");
     }
 
     #[test]

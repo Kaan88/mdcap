@@ -799,6 +799,16 @@ impl Pcm {
                         let end =
                             stamp + i64::from(packet.frames) * 10_000_000 / i64::from(self.rate);
                         let delay = now - end;
+                        if self.delay.is_none()
+                            && self.endpoint.is_some_and(|generation| generation > 0)
+                        {
+                            eprintln!(
+                                "record: replacement loopback first active packet QPC {stamp}, device frame {}, \
+                                 {} frames, period {:.3} ms, delivered {:+.3} ms after stamped end",
+                                packet.device_frame, packet.frames, self.period as f64 / 10_000.0,
+                                delay as f64 / 10_000.0,
+                            );
+                        }
                         self.delay = Some(
                             self.delay
                                 .map_or((delay, delay), |(lo, hi)| (lo.min(delay), hi.max(delay))),
@@ -1159,7 +1169,15 @@ mod tests {
             "AAC must advance while there is no endpoint"
         );
         let reopen = 7_400_000;
-        let replacement = std::iter::once(endpoint(1, 44_100))
+        let replacement_format = EndpointFormat {
+            rate: 44_100,
+            period: Duration::from_millis(20),
+            delivery_latency: Duration::from_millis(300),
+        };
+        let replacement = std::iter::once(Entry::Endpoint {
+            generation: 1,
+            format: Some(replacement_format),
+        })
             .chain((0..22).map(|i| mono(i * 441, reopen + i as i64 * 100_000)))
             .collect();
         pcm.captured(replacement, GATE + 9_700_000, u64::MAX, &mut sink)
@@ -1169,6 +1187,8 @@ mod tests {
         pcm.finish_gap(end);
         assert_eq!((pcm.device_gaps, pcm.device_gap_frames), (1, 25_920));
         assert_eq!(pcm.clock.segments(), 2);
+        assert_eq!(pcm.period, 200_000);
+        assert_eq!(pcm.delivery_window(), 3_000_000);
         let stereo = samples.as_chunks::<2>().0;
         assert!(stereo[9_680..35_440].iter().all(|s| *s == [0.0; 2]));
         let onset = stereo[30_000..].iter().position(|s| s[0] > 0.25).unwrap() + 30_000;

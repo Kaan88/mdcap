@@ -386,6 +386,7 @@ fn live_window_minimized_before_accept_waits_for_resume() {
 }
 
 fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore: SHOW_WINDOW_CMD) {
+    const AUDIO_PREPARED: &str = "AAC ready, first loopback open";
     let window = TestWindow::spawn();
     let mut recorder = Recorder::spawn_logged();
     let selection = window.arm(&mut recorder);
@@ -399,7 +400,7 @@ fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore:
     assert_eq!(paused.reason, Some(Reason::TargetMinimized));
     assert_eq!(paused.elapsed_100ns, 0);
     assert!(find_file(&recorder.root, PART_FILE).is_none());
-    assert!(!recorder.log().contains("AAC and loopback ready"));
+    assert!(!recorder.log().contains(AUDIO_PREPARED));
     desire(&mut recorder, selection, DesiredState::Running);
     recorder.until(|s| s.phase == Phase::Paused && s.sequence > paused.sequence);
     window.show(restore);
@@ -409,7 +410,8 @@ fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore:
     let running = recorder.until(|s| {
         s.phase == Phase::Running && s.durable.fragments > 0 && s.sound_level.is_some()
     });
-    assert!(recorder.log().contains("AAC and loopback ready"));
+    let log = recorder.log();
+    assert!(log.contains(AUDIO_PREPARED), "{log}");
     assert_eq!(running.reason, None);
     window.show(SW_HIDE);
     let paused = recorder.until(|s| {

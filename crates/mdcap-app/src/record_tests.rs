@@ -2769,27 +2769,83 @@ fn live_fault_display() -> u64 {
 
 #[test]
 #[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+#[allow(unsafe_code)]
 fn live_slow_disk_recovers_checkpoints_and_counts_admission_drops() {
-    let mut take = MediaTake::start(
-        Some(live_fault_display()),
-        Some(video::InjectedFault::SlowLiveDisk),
-    );
-    let first = take.drive(|s, _| s.durable.fragments > 0 || s.phase == Phase::Failed);
-    assert_eq!(first.phase, Phase::Running, "{first:?}");
-    let pressure = take.drive(|s, _| s.dropped_frames > 0 || s.phase == Phase::Failed);
-    assert_eq!(pressure.phase, Phase::Running, "{pressure:?}");
-    let resumed = take.drive(|s, _| s.durable.end_100ns > 120_000_000 || s.phase == Phase::Failed);
-    assert_eq!(resumed.phase, Phase::Running, "{resumed:?}");
-    take.stop();
-    assert_eq!(take.settled().phase, Phase::Finished);
-    let journal = std::fs::read_to_string(take.root.join("journal.txt")).unwrap();
-    let dropped = journal
-        .lines()
-        .flat_map(|line| line.split_whitespace())
-        .find_map(|field| field.strip_prefix("drop_disk=")?.parse::<u64>().ok())
+    use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+
+    let display = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|display| display.id != 0)
         .unwrap();
-    assert!(dropped > 0, "{journal}");
-    take.complete();
+    thread::scope(|scope| {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let (ready, started) = mpsc::channel();
+        let (x, y) = (display.rect.x + 40, display.rect.y + 40);
+        // Maintenance copies on a static desktop reuse the last source QPC. Move a
+        // window inside the captured region so the writer can reject fresh pictures.
+        // SAFETY: The thread owns the window and pumps its messages until it destroys it.
+        scope.spawn(move || unsafe {
+            let window = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("mdcap disk pressure"),
+                WS_POPUP | WS_VISIBLE | WS_BORDER,
+                x,
+                y,
+                180,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            ready.send(()).unwrap();
+            let mut dx = 0;
+            while stopped.recv_timeout(Duration::from_millis(50))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                dx = 80 - dx;
+                SetWindowPos(
+                    window,
+                    None,
+                    x + dx,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .unwrap();
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&message);
+                }
+            }
+            DestroyWindow(window).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut take = MediaTake::start(Some(display.id), Some(video::InjectedFault::SlowLiveDisk));
+        let first = take.drive(|s, _| s.durable.fragments > 0 || s.phase == Phase::Failed);
+        assert_eq!(first.phase, Phase::Running, "{first:?}");
+        let pressure = take.drive(|s, _| s.dropped_frames > 0 || s.phase == Phase::Failed);
+        assert_eq!(pressure.phase, Phase::Running, "{pressure:?}");
+        let resumed = take.drive(|s, _| {
+            s.durable.end_100ns > 120_000_000.max(pressure.elapsed_100ns) || s.phase == Phase::Failed
+        });
+        assert_eq!(resumed.phase, Phase::Running, "{resumed:?}");
+        take.stop();
+        assert_eq!(take.settled().phase, Phase::Finished);
+        drop(stop);
+        let journal = std::fs::read_to_string(take.root.join("journal.txt")).unwrap();
+        let dropped = journal
+            .lines()
+            .flat_map(|line| line.split_whitespace())
+            .find_map(|field| field.strip_prefix("drop_disk=")?.parse::<u64>().ok())
+            .unwrap();
+        assert!(dropped > 0, "{journal}");
+        take.complete();
+    });
 }
 
 #[test]
