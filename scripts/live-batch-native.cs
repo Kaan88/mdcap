@@ -59,7 +59,18 @@ public static class LiveBatchTree {
     [StructLayout(LayoutKind.Sequential)]
     struct AttributeTag { public uint Attributes, ReparseTag; }
 
+    // Vendored crate trees exceed MAX_PATH under %TEMP%; use extended-length paths.
+    static string Extended(string path) {
+        if (path.StartsWith(@"\\?\")) return path;
+        string full = Path.GetFullPath(path);
+        return full.StartsWith(@"\\") ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
+    }
+
     public static void Remove(string path) {
+        RemoveTree(Extended(path));
+    }
+
+    static void RemoveTree(string path) {
         // Hold each ancestor open without FILE_SHARE_DELETE while descending.
         // The final component is always opened as a link, never followed.
         const uint DeleteAndReadAttributes = 0x10080, ShareRead = 1;
@@ -71,7 +82,7 @@ public static class LiveBatchTree {
             if (!GetFileInformationByHandleEx(handle, 9, out info, 8)) throw new Win32Exception();
             if ((info.Attributes & 0x400) != 0) throw new IOException("Retained reparse point: " + path);
             if ((info.Attributes & 0x10) != 0)
-                foreach (var child in Directory.EnumerateFileSystemEntries(path)) Remove(child);
+                foreach (var child in Directory.EnumerateFileSystemEntries(path)) RemoveTree(child);
             int delete = 1;
             if (!SetFileInformationByHandle(handle, 4, ref delete, 4)) throw new Win32Exception();
         }
