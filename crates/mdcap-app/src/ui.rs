@@ -13,8 +13,9 @@ use mdshared_ui::{
     theme::{DARK, LIGHT, Palette},
     window,
 };
-use playback::{Action, Failure, Frame, Reply, Worker};
+use playback::{Action, Failure, Frame, PreviewClock, QUEUE_DEPTH, Reply, Worker, latest_due};
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -47,7 +48,6 @@ enum State {
     Screenshot,
     Error(String),
     DecoderMissing(Clip, String),
-    PlaybackError(Clip, String),
 }
 enum Msg {
     Loaded(State),
@@ -187,31 +187,23 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
 
 const TICKS_PER_SECOND: f64 = 10_000_000.;
 const PRESENT: &str = "present video";
-
-/// A monotonic clock anchored to the picture timeline. R24 can use the same anchor
-/// for audio; seeking and pausing discard it and resuming establishes a new one.
-struct PreviewClock {
-    started: Instant,
-    pts: i64,
-}
-
-impl PreviewClock {
-    fn deadline(&self, pts: i64) -> Instant {
-        self.started
-            + Duration::from_nanos((pts.saturating_sub(self.pts).max(0) as u64).saturating_mul(100))
-    }
-}
+const DEFAULT_REFRESH: Duration = Duration::from_nanos(16_666_667);
 
 struct Transport {
     worker: Option<Worker>,
     displayed: Option<Frame>,
-    next: Option<Frame>,
+    queue: VecDeque<Frame>,
     play: bool,
     seeking: bool,
     requested: bool,
     ended: bool,
     duration: i64,
+    position: i64,
     clock: Option<PreviewClock>,
+    refresh: Duration,
+    next_tick: Option<Instant>,
+    bounds: (u32, u32),
+    error: Option<String>,
     slider: slider::Slider,
     play_pressed: bool,
 }
@@ -221,13 +213,18 @@ impl Default for Transport {
         Self {
             worker: None,
             displayed: None,
-            next: None,
+            queue: VecDeque::new(),
             play: false,
             seeking: false,
             requested: false,
             ended: false,
             duration: 0,
+            position: 0,
             clock: None,
+            refresh: DEFAULT_REFRESH,
+            next_tick: None,
+            bounds: (0, 0),
+            error: None,
             slider: slider::Slider::new(0., 1., 0.),
             play_pressed: false,
         }
@@ -235,17 +232,28 @@ impl Default for Transport {
 }
 
 impl Transport {
-    fn seek(&mut self, cx: &mut Cx<'_, Msg>, target: i64) {
-        if let Some(worker) = &self.worker {
-            worker.request(Action::Seek(target.clamp(0, self.duration)));
-            self.next = None;
-            self.clock = None;
-            self.ended = false;
-            self.seeking = true;
-            self.requested = false;
-            cx.cancel_timer(PRESENT);
-            cx.request_redraw_all();
+    fn dimensions(&mut self, cx: &mut Cx<'_, Msg>) {
+        let (w, h) = cx.size();
+        let bounds = device_bounds(preview_rect(w, h), cx.scale());
+        if self.bounds != bounds {
+            self.bounds = bounds;
+            if self.worker.is_some() {
+                self.seek(cx, self.media_time_now(cx.now()));
+            }
         }
+    }
+
+    fn seek(&mut self, cx: &mut Cx<'_, Msg>, target: i64) {
+        let Some(worker) = &self.worker else { return };
+        self.position = target.clamp(0, self.duration);
+        worker.request(Action::Seek(self.position), self.bounds);
+        self.queue.clear();
+        self.ended = false;
+        self.seeking = true;
+        self.requested = false;
+        self.error = None;
+        self.stop_clock(cx);
+        cx.request_redraw_all();
     }
 
     fn seek_thumb(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -261,67 +269,123 @@ impl Transport {
         self.displayed = Some(frame);
     }
 
+    fn media_time_now(&self, now: Instant) -> i64 {
+        self.clock
+            .map_or(self.position, |clock| clock.media_time_now(now))
+            .clamp(0, self.duration)
+    }
+
     fn toggle(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.worker.is_none() {
+            return;
+        }
         self.play = !self.play;
         if !self.play {
-            self.clock = None;
-            cx.cancel_timer(PRESENT);
-        } else if self.ended && self.next.is_none() {
-            self.seek(cx, 0);
+            self.position = self.media_time_now(cx.now());
+            self.stop_clock(cx);
+        } else if self.position >= self.duration || self.error.is_some() {
+            let at = if self.position >= self.duration {
+                0
+            } else {
+                self.position
+            };
+            self.seek(cx, at);
         } else {
-            self.advance(cx);
+            self.start_clock(cx);
         }
         cx.request_redraw_all();
     }
 
-    fn advance(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.play || self.seeking || self.slider.dragging() {
+    fn stop_clock(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.clock = None;
+        self.next_tick = None;
+        if let Some(worker) = &self.worker {
+            worker.set_clock(None);
+        }
+        cx.cancel_timer(PRESENT);
+    }
+
+    fn start_clock(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.play || self.seeking || self.slider.dragging() || self.displayed.is_none() {
             return;
         }
-        let Some(frame) = &self.displayed else { return };
-        let now = cx.now();
-        let clock = self.clock.get_or_insert(PreviewClock {
-            started: now,
-            pts: frame.pts,
-        });
-        if let Some(next) = &self.next {
-            let at = clock.deadline(next.pts);
-            if at > now {
-                cx.timer_at(PRESENT, at);
-                return;
+        if self.clock.is_none() {
+            self.refresh = cx
+                .window()
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .filter(|r| *r >= 1000)
+                .map_or(DEFAULT_REFRESH, |r| {
+                    Duration::from_secs_f64(1000. / f64::from(r))
+                });
+            let clock = PreviewClock {
+                started: cx.now(),
+                pts: self.position,
+            };
+            self.clock = Some(clock);
+            if let Some(worker) = &self.worker {
+                worker.set_clock(Some((clock, self.refresh)));
             }
-            let next = self.next.take().expect("pending picture");
-            self.show(next);
-            cx.request_redraw_all();
+            let at = cx.now() + self.refresh;
+            self.next_tick = Some(at);
+            cx.timer_at(PRESENT, at);
         }
-        if self.ended {
-            let at = self
-                .clock
-                .as_ref()
-                .expect("running clock")
-                .deadline(self.duration);
-            if at > now {
-                cx.timer_at(PRESENT, at);
-            } else {
-                self.play = false;
-                self.clock = None;
-                cx.request_redraw_all();
-            }
-        } else if !self.requested
+        self.refill();
+    }
+
+    fn refill(&mut self) {
+        // One worker request can be in flight. Refill as replies arrive so decode
+        // runs ahead of presentation without queuing extra full-size decoder surfaces.
+        if self.clock.is_some()
+            && !self.ended
+            && !self.requested
+            && self.queue.len() < QUEUE_DEPTH
             && let Some(worker) = &self.worker
         {
             self.requested = true;
-            worker.request(Action::Next);
+            worker.request(Action::Next, self.bounds);
         }
     }
+
+    fn refresh(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(previous) = self.next_tick else {
+            return;
+        };
+        let now = cx.now();
+        let wanted = self.media_time_now(now);
+        if let Some(frame) = latest_due(&mut self.queue, wanted, |frame| frame.pts) {
+            self.show(frame);
+            let (w, h) = cx.size();
+            let top = chrome::TITLE_H + 44.;
+            cx.request_redraw(Rect::new(0., top, w, h - top));
+        }
+        if wanted >= self.duration {
+            self.position = self.duration;
+            self.play = false;
+            self.stop_clock(cx);
+            cx.request_redraw_all();
+        } else {
+            self.refill();
+            let next = refresh_after(previous, now, self.refresh);
+            self.next_tick = Some(next);
+            cx.timer_at(PRESENT, next);
+        }
+    }
+}
+
+fn refresh_after(previous: Instant, now: Instant, period: Duration) -> Instant {
+    if now < previous {
+        return previous;
+    }
+    let elapsed = now.saturating_duration_since(previous).as_nanos();
+    let until = period.as_nanos() - elapsed % period.as_nanos();
+    now + Duration::from_nanos(until as u64)
 }
 
 impl State {
     fn clip(&self) -> Option<&Clip> {
         match self {
-            Self::Ready(clip) | Self::DecoderMissing(clip, _) | Self::PlaybackError(clip, _) => {
-                Some(clip)
-            }
+            Self::Ready(clip) | Self::DecoderMissing(clip, _) => Some(clip),
             _ => None,
         }
     }
@@ -329,18 +393,30 @@ impl State {
 
 impl Shell {
     fn playback_failed(&mut self, cx: &mut Cx<'_, Msg>, failure: Failure) {
-        let State::Ready(clip) = std::mem::replace(&mut self.state, State::Loading) else {
-            unreachable!("preview belongs to an open clip");
-        };
-        self.state = match failure {
-            Failure::DecoderMissing(error) => State::DecoderMissing(clip, error),
-            Failure::Playback(error) => State::PlaybackError(clip, error),
-        };
-        self.transport.play = false;
-        self.transport.clock = None;
-        self.transport.displayed = None;
-        self.transport.next = None;
-        cx.cancel_timer(PRESENT);
+        if !matches!(self.state, State::Ready(_)) {
+            return;
+        }
+        let transport = &mut self.transport;
+        match failure {
+            Failure::Cancelled => return,
+            Failure::DecoderMissing(error) if transport.displayed.is_none() => {
+                let State::Ready(clip) = std::mem::replace(&mut self.state, State::Loading) else {
+                    return;
+                };
+                self.state = State::DecoderMissing(clip, error);
+            }
+            Failure::DecoderMissing(error)
+            | Failure::Playback(error)
+            | Failure::Transform(error) => {
+                transport.error = Some(error);
+            }
+        }
+        transport.position = transport.media_time_now(cx.now());
+        transport.play = false;
+        transport.seeking = false;
+        transport.requested = false;
+        transport.queue.clear();
+        transport.stop_clock(cx);
     }
 
     fn receive_preview(&mut self, cx: &mut Cx<'_, Msg>, reply: Reply) {
@@ -353,23 +429,30 @@ impl Shell {
             return;
         }
         match (reply.action, reply.result) {
-            (_, Err(error)) => self.playback_failed(cx, error),
+            (_, Err(error)) => {
+                self.playback_failed(cx, error);
+                cx.request_redraw_all();
+            }
             (Action::Seek(_), Ok(frame)) => {
                 transport.seeking = false;
                 if let Some(frame) = frame {
                     transport.show(frame);
                 }
+                transport.start_clock(cx);
+                cx.request_redraw_all();
             }
             (Action::Next, Ok(frame)) => {
                 transport.requested = false;
                 transport.ended = frame.is_none();
-                transport.next = frame;
+                if let Some(frame) = frame {
+                    transport.queue.push_back(frame);
+                }
+                transport.refill();
             }
         }
-        self.transport.advance(cx);
-        cx.request_redraw_all();
     }
 }
+
 fn guarded_load(f: impl FnOnce() -> State) -> State {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
         State::Error("The recording could not be opened because the indexing worker failed.".into())
@@ -429,7 +512,7 @@ impl App for Shell {
             }) {
                 Ok(worker) => {
                     self.transport.worker = Some(worker);
-                    self.transport.seek(cx, 0);
+                    self.transport.dimensions(cx);
                 }
                 Err(error) => self.playback_failed(cx, Failure::Playback(error.to_string())),
             }
@@ -438,7 +521,7 @@ impl App for Shell {
     }
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         if name == PRESENT {
-            self.transport.advance(cx);
+            self.transport.refresh(cx);
         }
     }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
@@ -446,6 +529,7 @@ impl App for Shell {
         let (play, timeline, _) = transport_rects(w, h);
         let ready = matches!(self.state, State::Ready(_));
         match event {
+            Event::Resize { .. } | Event::Scale(_) if ready => self.transport.dimensions(cx),
             Event::Theme { dark } => {
                 self.pal = if dark { DARK } else { LIGHT };
                 cx.set_dark(dark);
@@ -515,7 +599,7 @@ impl App for Shell {
                     }
                     cx.request_redraw_all();
                 } else if self.transport.slider.release() {
-                    self.transport.advance(cx);
+                    self.transport.start_clock(cx);
                     cx.request_redraw_all();
                 }
             }
@@ -544,7 +628,7 @@ impl App for Shell {
                 self.pressed = None;
                 self.transport.play_pressed = false;
                 if self.transport.slider.release() {
-                    self.transport.advance(cx);
+                    self.transport.start_clock(cx);
                 }
                 cx.request_redraw_all();
             }
@@ -606,12 +690,7 @@ impl App for Shell {
             pal.muted,
             w - 140.,
         );
-        let preview = Rect::new(
-            24.,
-            row.bottom() + 24.,
-            (w - 48.).max(0.),
-            (h - row.bottom() - 110.).max(0.),
-        );
+        let preview = preview_rect(w, h);
         draw_preview(
             p,
             &pal,
@@ -619,6 +698,17 @@ impl App for Shell {
             &self.state,
             self.transport.displayed.as_ref(),
         );
+        if let Some(error) = &self.transport.error {
+            p.text(
+                Face::Ui,
+                12.,
+                preview.x,
+                preview.bottom() + 14.,
+                error,
+                pal.text,
+                preview.w,
+            );
+        }
         if matches!(self.state, State::Ready(_)) {
             let (play, timeline, time) = transport_rects(w, h);
             p.frame(
@@ -681,6 +771,18 @@ fn transport_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
     )
 }
 
+fn preview_rect(w: f32, h: f32) -> Rect {
+    let top = chrome::TITLE_H + 44.;
+    Rect::new(24., top + 24., (w - 48.).max(0.), (h - top - 110.).max(0.))
+}
+
+fn device_bounds(rect: Rect, scale: f32) -> (u32, u32) {
+    (
+        ((rect.right() * scale).round() - (rect.x * scale).round()).max(1.) as u32,
+        ((rect.bottom() * scale).round() - (rect.y * scale).round()).max(1.) as u32,
+    )
+}
+
 fn draw_preview(
     p: &mut Painter,
     pal: &Palette,
@@ -688,16 +790,11 @@ fn draw_preview(
     state: &State,
     frame: Option<&Frame>,
 ) {
-    p.fill(preview, pal.page);
     if let Some(frame) = frame {
-        let picture = &frame.picture;
-        let (width, height) = (picture.width as f32, picture.height as f32);
-        let scale = (preview.w / width).min(preview.h / height);
-        let (w, h) = (width * scale, height * scale);
-        let target = Rect::new(preview.cx() - w / 2., preview.cy() - h / 2., w, h);
-        p.image(&picture.rgba, picture.width, picture.height, target, 0., 1.);
+        paint_picture(p, pal, preview, &frame.picture);
         return;
     }
+    p.fill(preview, pal.page);
     let (message, detail) = match state {
         State::Loading => ("Opening recording".to_string(), String::new()),
         State::Unfinished => (
@@ -706,9 +803,7 @@ fn draw_preview(
         ),
         State::Screenshot => ("Screenshot editor not built yet".to_string(), String::new()),
         State::Error(e) => ("Recording unavailable".to_string(), e.clone()),
-        State::DecoderMissing(_, e) | State::PlaybackError(_, e) => {
-            ("Playback unavailable".to_string(), e.clone())
-        }
+        State::DecoderMissing(_, e) => ("Playback unavailable".to_string(), e.clone()),
         State::Ready(_) => ("Loading preview".to_string(), String::new()),
     };
     p.text_center(
@@ -730,6 +825,26 @@ fn draw_preview(
         &detail,
         pal.muted,
     );
+}
+
+fn paint_picture(
+    p: &mut Painter,
+    pal: &Palette,
+    preview: Rect,
+    picture: &mdshared_text::bitmap::Bitmap,
+) {
+    p.fill(preview, pal.page);
+    let (x, y, right, bottom) = p.dev_rect(preview);
+    let (w, h) = (picture.width as i32, picture.height as i32);
+    let clip = p.clip(preview);
+    p.blit(
+        picture,
+        0,
+        h,
+        x + (right - x - w) / 2,
+        y + (bottom - y - h) / 2,
+    );
+    p.restore(clip);
 }
 impl Drop for Shell {
     fn drop(&mut self) {
@@ -867,6 +982,13 @@ mod tests {
     #[test]
     #[ignore = "requires Windows Media Foundation and ffmpeg/ffprobe"]
     fn preview_pts_match_ffprobe_for_ordinary_and_fragmented_clips() {
+        use mdcap_media::decoder::{Backend, Factory};
+        let mut backends = vec![None, Some(Backend::Software)];
+        if Factory::new().unwrap().has_hardware_mft() {
+            backends.push(Some(Backend::HardwareMft));
+        } else {
+            eprintln!("No dedicated H.264 hardware MFT enumerated");
+        }
         let fixture = Fixture::new();
         let source = fixture.0.join("vfr-h264.mp4");
         media_output(
@@ -970,67 +1092,323 @@ mod tests {
             })
             .collect();
             assert!(reference.len() >= 4);
-            let (send, recv) = std::sync::mpsc::channel();
-            let worker = Worker::start(clip.path.clone(), Arc::clone(&clip.movie), move |reply| {
-                send.send(reply).unwrap()
-            })
-            .unwrap();
-            let request = |action| {
-                worker.request(action);
-                let reply = recv.recv_timeout(Duration::from_secs(15)).unwrap();
-                assert!(worker.is_current(&reply));
-                reply.result.unwrap()
-            };
-            let check = |frame: Frame, expected: i64| {
-                assert!(
-                    (frame.pts - expected).abs() <= 5,
-                    "actual {}, expected {expected}",
-                    frame.pts
+            for &backend in &backends {
+                let (send, recv) = std::sync::mpsc::channel();
+                let worker = Worker::start_with_backend(
+                    clip.path.clone(),
+                    Arc::clone(&clip.movie),
+                    backend,
+                    move |reply| send.send(reply).unwrap(),
+                )
+                .unwrap();
+                let at_size = |action, bounds| {
+                    worker.request(action, bounds);
+                    let reply = recv.recv_timeout(Duration::from_secs(15)).unwrap();
+                    assert!(worker.is_current(&reply));
+                    reply.result.unwrap()
+                };
+                let request = |action| at_size(action, size);
+                let check = |frame: Frame, expected: i64| {
+                    assert!(
+                        (frame.pts - expected).abs() <= 5,
+                        "actual {}, expected {expected}",
+                        frame.pts
+                    );
+                    assert_eq!((frame.picture.width, frame.picture.height), size);
+                    assert!(
+                        frame
+                            .picture
+                            .pixels
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|px| px[..3].iter().any(|&channel| channel > 32))
+                    );
+                };
+                let first = request(Action::Seek(0)).unwrap();
+                if let Some(backend) = backend {
+                    assert_eq!(first.backend, backend);
+                }
+                eprintln!("Media Foundation {:?} for {size:?}", first.backend);
+                let (w, h) = size;
+                let mut bitmap = mdshared_text::bitmap::Bitmap::new(w + 4, h + 4);
+                let mut gfx = mdshared_ui::gfx::Gfx::new();
+                let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+                paint_picture(
+                    &mut painter,
+                    &DARK,
+                    Rect::new(0., 0., (w + 4) as f32, h as f32),
+                    &first.picture,
                 );
-                assert_eq!((frame.picture.width, frame.picture.height), size);
-                assert!(
-                    frame
-                        .picture
-                        .rgba
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .any(|px| px[0] > 32)
+                let offset = (h / 2 * w + w / 2) as usize;
+                let pixel = first.picture.pixels.as_chunks::<4>().0[offset];
+                let offset = (h / 2 * (w + 4) + w / 2 + 2) as usize;
+                assert_eq!(bitmap.pixels.as_chunks::<4>().0[offset], pixel);
+                check(first, reference[0]);
+                let resized = at_size(Action::Seek(0), (w / 2, h)).unwrap();
+                assert!((resized.pts - reference[0]).abs() <= 5);
+                assert_eq!(resized.picture.width, w / 2);
+                assert!(resized.picture.height < h);
+                for &expected in &reference[1..] {
+                    check(request(Action::Next).unwrap(), expected);
+                }
+                assert!(request(Action::Next).is_none());
+                for i in [reference.len() - 2, 1, reference.len() / 2, 0] {
+                    let mid = (reference[i] + reference[i + 1]) / 2;
+                    check(request(Action::Seek(mid)).unwrap(), reference[i]);
+                    check(request(Action::Next).unwrap(), reference[i + 1]);
+                }
+                if !fragmented {
+                    request(Action::Seek(0)).unwrap();
+                    let ahead = reference[reference.len() / 2];
+                    worker.set_clock(Some((
+                        PreviewClock {
+                            started: Instant::now(),
+                            pts: ahead,
+                        },
+                        DEFAULT_REFRESH,
+                    )));
+                    let caught_up = request(Action::Next).unwrap();
+                    assert!(caught_up.skipped > 0);
+                    assert!(caught_up.pts >= ahead - 200_000);
+                    worker.set_clock(None);
+                }
+                eprintln!(
+                    "{} frames matched ffprobe for {size:?}, fragmented={fragmented}",
+                    reference.len()
                 );
-            };
-            let first = request(Action::Seek(0)).unwrap();
-            eprintln!("Media Foundation {:?} for {size:?}", first.backend);
-            let (w, h) = size;
-            let mut bitmap = mdshared_text::bitmap::Bitmap::new(w + 4, h + 4);
-            let mut gfx = mdshared_ui::gfx::Gfx::new();
-            let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
-            draw_preview(
-                &mut painter,
-                &DARK,
-                Rect::new(0., 0., (w + 4) as f32, h as f32),
-                &State::Ready(clip),
-                Some(&first),
-            );
-            let offset = (h / 2 * w + w / 2) as usize;
-            let [r, g, b, _] = first.picture.rgba.as_chunks::<4>().0[offset];
-            let offset = (h / 2 * (w + 4) + w / 2 + 2) as usize;
-            assert_eq!(bitmap.pixels.as_chunks::<4>().0[offset], [b, g, r, 255]);
-            check(first, reference[0]);
-            for &expected in &reference[1..] {
-                check(request(Action::Next).unwrap(), expected);
             }
-            assert!(request(Action::Next).is_none());
-            for i in [reference.len() - 2, 1, reference.len() / 2, 0] {
-                let mid = (reference[i] + reference[i + 1]) / 2;
-                check(request(Action::Seek(mid)).unwrap(), reference[i]);
-                check(request(Action::Next).unwrap(), reference[i + 1]);
+            if !fragmented {
+                use std::io::Write;
+                let corrupt = fixture.0.join("corrupt-sample.mp4");
+                fs::copy(&clip.path, &corrupt).unwrap();
+                let offset = clip.movie.video().unwrap().samples[0].offset;
+                let mut file = fs::OpenOptions::new().write(true).open(&corrupt).unwrap();
+                file.seek(SeekFrom::Start(offset)).unwrap();
+                file.write_all(&[0xff; 4]).unwrap();
+                drop(file);
+                let (send, recv) = std::sync::mpsc::channel();
+                let worker = Worker::start(corrupt, Arc::clone(&clip.movie), move |reply| {
+                    send.send(reply).unwrap();
+                })
+                .unwrap();
+                let seek = |pts| {
+                    worker.request(Action::Seek(pts), size);
+                    recv.recv_timeout(Duration::from_secs(15)).unwrap().result
+                };
+                let backend = seek(clip.duration).unwrap().unwrap().backend;
+                assert!(matches!(seek(0), Err(Failure::Playback(_))));
+                assert_eq!(seek(clip.duration).unwrap().unwrap().backend, backend);
             }
-            eprintln!(
-                "{} frames matched ffprobe for {size:?}, fragmented={fragmented}",
-                reference.len()
-            );
         }
     }
+    #[test]
+    fn late_refreshes_skip_queued_frames_without_moving_the_clock() {
+        let start = Instant::now();
+        let clock = PreviewClock {
+            started: start,
+            pts: 500_000,
+        };
+        let period = Duration::from_millis(16);
+        let mut queue = VecDeque::from([660_000, 820_000, 980_000]);
+        let stalled = start + Duration::from_millis(51);
+        assert_eq!(
+            latest_due(&mut queue, clock.media_time_now(stalled), |pts| *pts),
+            Some(980_000)
+        );
+        assert!(queue.is_empty());
+        let next = refresh_after(start + period, stalled, period);
+        assert_eq!(next, start + Duration::from_millis(64));
+        queue.extend([1_140_000, 1_300_000, 1_460_000]);
+        assert_eq!(
+            latest_due(&mut queue, clock.media_time_now(next), |pts| *pts),
+            Some(1_140_000)
+        );
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "release timing uses the Windows decoder and ffmpeg"]
+    fn measure_3440x1440_preview_playback() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("wide-60.mp4");
+        media_output(
+            media_tool("ffmpeg.exe")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=3440x1440:rate=60:duration=6",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "24",
+                    "-g",
+                    "60",
+                    "-bf",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                    "-chroma_sample_location",
+                    "left",
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(&path),
+        );
+        let (movie, _) = read_movie(&mut File::open(&path).unwrap()).unwrap();
+        let video = movie.video().unwrap();
+        assert_eq!(video.samples.len(), 360);
+        let duration = video.presentation_end_100ns();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = Worker::start(path, Arc::new(movie), move |reply| {
+            let _ = send.send(reply);
+        })
+        .unwrap();
+        let bounds = (1920, 1080);
+        worker.request(Action::Seek(0), bounds);
+        let first = recv
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .result
+            .unwrap()
+            .unwrap();
+        let image_size = (first.picture.width, first.picture.height);
+        let backend = first.backend;
+        let mut bitmap = mdshared_text::bitmap::Bitmap::new(bounds.0, bounds.1);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let viewport = Rect::new(0., 0., bounds.0 as f32, bounds.1 as f32);
+        let mut draw = |frame: &Frame| {
+            let start = Instant::now();
+            let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            paint_picture(&mut painter, &DARK, viewport, &frame.picture);
+            std::hint::black_box(&bitmap.pixels);
+            start.elapsed()
+        };
+        let mut convert = vec![first.conversion];
+        let mut paint = vec![draw(&first)];
+        let mut combined = vec![convert[0] + paint[0]];
+        let mut lag = vec![0];
+        let mut skipped = 0;
+        let mut displayed = first.pts;
+        let mut queue: VecDeque<Frame> = VecDeque::new();
+        let mut ended = false;
+        let mut in_flight = true;
+        let clock = PreviewClock {
+            started: Instant::now(),
+            pts: first.pts,
+        };
+        worker.set_clock(Some((clock, DEFAULT_REFRESH)));
+        worker.request(Action::Next, bounds);
+        let mut tick = clock.started + DEFAULT_REFRESH;
+        let elapsed = loop {
+            let now = Instant::now();
+            if now >= tick {
+                let wanted = clock.media_time_now(now);
+                if let Some(frame) = latest_due(&mut queue, wanted, |f| f.pts) {
+                    displayed = frame.pts;
+                    lag.push(wanted - displayed);
+                    let paint_time = draw(&frame);
+                    paint.push(paint_time);
+                    combined.push(frame.conversion + paint_time);
+                }
+                if wanted >= duration {
+                    break now.duration_since(clock.started);
+                }
+                tick = refresh_after(tick, now, DEFAULT_REFRESH);
+            }
+            if !ended && !in_flight && queue.len() < QUEUE_DEPTH {
+                worker.request(Action::Next, bounds);
+                in_flight = true;
+            }
+            match recv.recv_timeout(tick.saturating_duration_since(Instant::now())) {
+                Ok(reply) => {
+                    in_flight = false;
+                    if let Some(frame) = reply.result.unwrap() {
+                        convert.push(frame.conversion);
+                        skipped += frame.skipped;
+                        queue.push_back(frame);
+                    } else {
+                        ended = true;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => panic!("{error}"),
+            }
+        };
+        worker.set_clock(None);
+        let frames = paint.len();
+        let stats = |mut measures: Vec<Duration>| {
+            measures.sort_unstable();
+            let ms = |d: Duration| d.as_secs_f64() * 1000.;
+            (
+                ms(measures[measures.len() / 2]),
+                ms(measures[measures.len() * 95 / 100]),
+            )
+        };
+        lag.sort_unstable();
+        let p95_lag_ms = lag[lag.len() * 95 / 100] as f64 / 10_000.;
+        eprintln!(
+            "{backend:?} 3440×1440 → {image_size:?}, median/p95 ms readback+convert {:?}, toolkit paint {:?}, combined {:?}",
+            stats(convert),
+            stats(paint),
+            stats(combined)
+        );
+        eprintln!(
+            "{} pictures displayed, {skipped} skipped before readback, 6.000 s media in {:.3} s wall, p95 picture lag {p95_lag_ms:.1} ms, last PTS {:.3} s",
+            frames,
+            elapsed.as_secs_f64(),
+            displayed as f64 / TICKS_PER_SECOND
+        );
+        assert!(elapsed.as_secs_f64() < 6.2);
+        assert!(p95_lag_ms < 100.);
+        assert!(duration - displayed < 1_000_000);
+        assert!(frames > 240);
+
+        // Measure native-size conversion and paint independently of the playback
+        // clock. The sustained playback result above uses the editor viewport.
+        let native = (3440, 1440);
+        let mut bitmap = mdshared_text::bitmap::Bitmap::new(native.0, native.1);
+        let viewport = Rect::new(0., 0., native.0 as f32, native.1 as f32);
+        let mut native_combined = Vec::new();
+        for i in 0..30 {
+            let action = if i == 0 {
+                Action::Seek(0)
+            } else {
+                Action::Next
+            };
+            worker.request(action, native);
+            let reply = recv.recv_timeout(Duration::from_secs(15)).unwrap();
+            let reply = if worker.is_current(&reply) {
+                reply
+            } else {
+                recv.recv_timeout(Duration::from_secs(15)).unwrap()
+            };
+            let frame = reply.result.unwrap().unwrap();
+            assert_eq!((frame.picture.width, frame.picture.height), native);
+            let start = Instant::now();
+            let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            paint_picture(&mut painter, &DARK, viewport, &frame.picture);
+            std::hint::black_box(&bitmap.pixels);
+            if i > 0 {
+                native_combined.push(frame.conversion + start.elapsed());
+            }
+        }
+        eprintln!(
+            "3440×1440 native output, median/p95 combined ms {:?}",
+            stats(native_combined)
+        );
+    }
+
     #[test]
     fn opens_two_ids_and_fragmented_clip() {
         let f = Fixture::new();

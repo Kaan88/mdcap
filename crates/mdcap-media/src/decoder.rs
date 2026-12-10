@@ -4,6 +4,7 @@
 mod pixels;
 
 use std::{
+    cell::Cell,
     io,
     mem::ManuallyDrop,
     ptr::null_mut,
@@ -30,10 +31,10 @@ use windows::{
         Media::MediaFoundation::*,
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
     },
-    core::{AgileReference, Error, IUnknown, Interface, Ref, Result, implement},
+    core::{AgileReference, Error, GUID, HRESULT, IUnknown, Interface, Ref, Result, implement},
 };
 
-pub use pixels::{Crop, Picture};
+pub use pixels::{Converter, Crop, PictureError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -101,6 +102,7 @@ struct Events {
     source: IMFMediaEventGenerator,
     callback: IMFAsyncCallback,
     results: Receiver<Result<AgileReference<IMFAsyncResult>>>,
+    pending: bool,
 }
 
 impl Events {
@@ -115,24 +117,27 @@ impl Events {
             source,
             callback,
             results,
+            pending: false,
         }
     }
 
-    fn next(&self, current: &impl Fn() -> bool) -> Result<u32> {
+    fn next(&mut self, current: &impl Fn() -> bool) -> Result<IMFMediaEvent> {
         // SAFETY: Each BeginGetEvent has one callback. EndGetEvent consumes that result.
-        unsafe {
-            self.source
-                .BeginGetEvent(&self.callback, None::<&IUnknown>)?
-        };
+        if !self.pending {
+            unsafe {
+                self.source
+                    .BeginGetEvent(&self.callback, None::<&IUnknown>)?
+            };
+            self.pending = true;
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         while current() {
             match self.results.try_recv() {
                 Ok(result) => {
+                    self.pending = false;
                     let result = result?.resolve()?;
                     // SAFETY: This result belongs to this event generator.
-                    let event = unsafe { self.source.EndGetEvent(&result)? };
-                    unsafe { event.GetStatus()?.ok()? };
-                    return unsafe { event.GetType() };
+                    return unsafe { self.source.EndGetEvent(&result) };
                 }
                 Err(TryRecvError::Empty) if Instant::now() < deadline => {
                     thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -141,6 +146,34 @@ impl Events {
             }
         }
         Err(Error::from_hresult(E_ABORT))
+    }
+
+    fn discard_flushed(&mut self, current: &impl Fn() -> bool) -> Result<()> {
+        // SAFETY: The transform has flushed and has not begun the new stream. A
+        // barrier distinguishes queued old events when a callback already owns one.
+        unsafe {
+            if self.pending {
+                const BARRIER: GUID = GUID::from_u128(0x3743f50b_e80b_4d00_a49f_e2498bfb8474);
+                self.source.QueueEvent(
+                    MEUnknown.0 as u32,
+                    &BARRIER,
+                    HRESULT(0),
+                    &Default::default(),
+                )?;
+                loop {
+                    if self.next(current)?.GetExtendedType()? == BARRIER {
+                        return Ok(());
+                    }
+                }
+            }
+            loop {
+                match self.source.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(_) => {}
+                    Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
     }
 }
 
@@ -165,14 +198,35 @@ pub struct Decoder {
     _factory: Factory,
 }
 
-/// The decoder worker keeps one video device across seeks. Each run gets a fresh
-/// transform so queued events and reference pictures cannot carry across a seek.
+/// One decoder worker's device and cached Media Foundation activations.
 #[derive(Clone)]
 pub struct Factory(Rc<Resources>);
 
 struct Resources {
-    hardware: Option<(IMFDXGIDeviceManager, IMFAttributes)>,
+    hardware: Option<(IMFDXGIDeviceManager, Vec<IMFActivate>)>,
+    software: Result<Vec<IMFActivate>>,
+    in_use: Cell<bool>,
     _mf: MediaFoundation,
+}
+
+#[derive(Debug)]
+pub enum DecodeError {
+    Input(io::Error),
+    Transform(Error),
+    Cancelled,
+}
+
+impl DecodeError {
+    fn from_transform(error: Error) -> Self {
+        if matches!(
+            error.code(),
+            MF_E_INVALID_STREAM_DATA | MF_E_INVALID_FILE_FORMAT
+        ) {
+            Self::Input(io::Error::new(io::ErrorKind::InvalidData, error))
+        } else {
+            Self::Transform(error)
+        }
+    }
 }
 
 /// An access unit comprised of complete Annex B NAL units, in decode order.
@@ -188,29 +242,61 @@ impl Factory {
     pub fn new() -> Result<Self> {
         let mf = MediaFoundation::start()?;
         Ok(Self(Rc::new(Resources {
-            hardware: hardware_device().ok(),
+            hardware: hardware_device().ok().map(|(manager, adapter)| {
+                let candidates =
+                    enumerate(MFT_ENUM_FLAG_HARDWARE, Some(&adapter)).unwrap_or_default();
+                (manager, candidates)
+            }),
+            software: software_decoders(),
+            in_use: Cell::new(false),
             _mf: mf,
         })))
     }
 
     /// Opens the best available H.264 transform for one run from a clean point.
-    /// `software_only` also makes it possible to retry after a driver error.
-    pub fn open(&self, raster: (u32, u32), software_only: bool) -> Result<Decoder> {
-        let input = input_type(raster)?;
-        if !software_only && let Some((manager, adapter)) = &self.0.hardware {
-            if let Ok(candidates) = enumerate(MFT_ENUM_FLAG_HARDWARE, Some(adapter))
-                && let Ok(parts) = select(&input, &candidates, Some(manager))
-            {
-                return Ok(Decoder::start(parts, Backend::HardwareMft, self.clone()));
-            }
-            // The inbox H.264 decoder can expose DXVA on systems that register no
-            // separate hardware transform. It manages its own software fallback.
-            if let Ok(parts) = select(&input, &software_decoders()?, Some(manager)) {
-                return Ok(Decoder::start(parts, Backend::Dxva, self.clone()));
-            }
+    /// A specific backend can be selected for testing or recovery.
+    pub fn open(&self, raster: (u32, u32), backend: Option<Backend>) -> Result<Decoder> {
+        if self.0.in_use.get() {
+            return Err(Error::new(
+                MF_E_INVALIDREQUEST,
+                "Decoder factory already has an active transform",
+            ));
         }
-        let parts = select(&input, &software_decoders()?, None)?;
-        Ok(Decoder::start(parts, Backend::Software, self.clone()))
+        let input = input_type(raster)?;
+        let decoder = if let Some(backend) = backend {
+            self.open_backend(&input, backend)
+        } else {
+            self.open_backend(&input, Backend::HardwareMft)
+                .or_else(|_| self.open_backend(&input, Backend::Dxva))
+                .or_else(|_| self.open_backend(&input, Backend::Software))
+        }?;
+        self.0.in_use.set(true);
+        Ok(decoder)
+    }
+
+    pub fn has_hardware_mft(&self) -> bool {
+        self.0
+            .hardware
+            .as_ref()
+            .is_some_and(|(_, candidates)| !candidates.is_empty())
+    }
+
+    fn open_backend(&self, input: &IMFMediaType, backend: Backend) -> Result<Decoder> {
+        let unavailable = || Error::from_hresult(MF_E_TOPO_CODEC_NOT_FOUND);
+        let software = || self.0.software.as_deref().map_err(Clone::clone);
+        let (candidates, manager) = match backend {
+            Backend::HardwareMft => {
+                let (manager, candidates) = self.0.hardware.as_ref().ok_or_else(unavailable)?;
+                (candidates.as_slice(), Some(manager))
+            }
+            Backend::Dxva => {
+                let (manager, _) = self.0.hardware.as_ref().ok_or_else(unavailable)?;
+                (software()?, Some(manager))
+            }
+            Backend::Software => (software()?, None),
+        };
+        let parts = select(input, candidates, manager)?;
+        Ok(Decoder::start(parts, backend, self.clone()))
     }
 }
 
@@ -234,24 +320,56 @@ impl Decoder {
         self.backend
     }
 
+    pub fn reset(&mut self, current: impl Fn() -> bool) -> Result<()> {
+        // SAFETY: This worker owns the transform. Media types and the device remain set.
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
+            if let Some(events) = &mut self.events {
+                events.discard_flushed(&current)?;
+            }
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        }
+        self.draining = false;
+        self.ended = false;
+        self.discontinuity = true;
+        Ok(())
+    }
+
     /// Reads one display-ordered frame or drains to the end of the input. The packet
-    /// callback supplies exactly one sample when MF requests input. Cancellation makes
-    /// this run unusable. The client wakes the worker when it changes generation.
+    /// callback supplies exactly one sample when MF requests input. Reset the stream
+    /// after cancellation. The client wakes the worker when it changes generation.
     pub fn next(
         &mut self,
         mut input: impl FnMut(bool) -> io::Result<Option<Packet>>,
         current: impl Fn() -> bool,
-    ) -> io::Result<Option<Decoded>> {
+    ) -> std::result::Result<Option<Decoded>, DecodeError> {
         while current() && !self.ended {
-            if let Some(events) = &self.events {
-                match MF_EVENT_TYPE(events.next(&current).map_err(io::Error::other)? as i32) {
+            if let Some(events) = &mut self.events {
+                let event = events.next(&current).map_err(|error| {
+                    if current() {
+                        DecodeError::from_transform(error)
+                    } else {
+                        DecodeError::Cancelled
+                    }
+                })?;
+                // SAFETY: The event lives through these read-only queries.
+                let kind = unsafe {
+                    event
+                        .GetStatus()
+                        .and_then(|status| status.ok())
+                        .map_err(DecodeError::from_transform)?;
+                    event.GetType().map_err(DecodeError::from_transform)?
+                };
+                match MF_EVENT_TYPE(kind as i32) {
                     NEED_INPUT if !self.draining => self.feed(&mut input)?,
                     HAVE_OUTPUT => {
-                        if let Some(frame) = self.output().map_err(io::Error::other)? {
+                        if let Some(frame) = self.output().map_err(DecodeError::from_transform)? {
                             return Ok(Some(frame));
                         }
                     }
-                    DRAIN_COMPLETE => self.ended = true,
+                    DRAIN_COMPLETE if self.draining => self.ended = true,
                     _ => {}
                 }
             } else {
@@ -265,26 +383,24 @@ impl Decoder {
                             self.feed(&mut input)?;
                         }
                     }
-                    Err(error) => return Err(io::Error::other(error)),
+                    Err(error) => return Err(DecodeError::from_transform(error)),
                 }
             }
         }
         if current() {
             Ok(None)
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Decode cancelled",
-            ))
+            Err(DecodeError::Cancelled)
         }
     }
 
     fn feed(
         &mut self,
         input: &mut impl FnMut(bool) -> io::Result<Option<Packet>>,
-    ) -> io::Result<()> {
-        let packet = input(self.discontinuity)?;
-        self.feed_packet(packet).map_err(io::Error::other)
+    ) -> std::result::Result<(), DecodeError> {
+        let packet = input(self.discontinuity).map_err(DecodeError::Input)?;
+        self.feed_packet(packet)
+            .map_err(DecodeError::from_transform)
     }
 
     fn feed_packet(&mut self, packet: Option<Packet>) -> Result<()> {
@@ -306,6 +422,19 @@ impl Decoder {
     }
 
     fn output(&mut self) -> Result<Option<Decoded>> {
+        loop {
+            match self.output_once() {
+                Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // Retry the output that signaled the change, including when the
+                    // async transform has issued only one HaveOutput notification.
+                    (self.raster, self.stride) = set_nv12(&self.transform)?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn output_once(&self) -> Result<Option<Decoded>> {
         // SAFETY: The ManuallyDrop fields own the references returned by ProcessOutput.
         unsafe {
             let info = self.transform.GetOutputStreamInfo(0)?;
@@ -324,13 +453,6 @@ impl Decoder {
                 .ProcessOutput(0, std::slice::from_mut(&mut buffer), &mut 0);
             let sample = ManuallyDrop::take(&mut buffer.pSample);
             ManuallyDrop::drop(&mut buffer.pEvents);
-            if result
-                .as_ref()
-                .is_err_and(|e| e.code() == MF_E_TRANSFORM_STREAM_CHANGE)
-            {
-                (self.raster, self.stride) = set_nv12(&self.transform)?;
-                return Ok(None);
-            }
             result?;
             if buffer.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32
                 == MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32
@@ -360,6 +482,7 @@ impl Drop for Decoder {
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
+        self._factory.0.in_use.set(false);
     }
 }
 
@@ -474,7 +597,7 @@ fn input_type((width, height): (u32, u32)) -> Result<IMFMediaType> {
 fn set_nv12(transform: &IMFTransform) -> Result<((u32, u32), usize)> {
     // SAFETY: Only the worker changes the transform's output type.
     unsafe {
-        for index in 0.. {
+        for index in 0..u32::MAX {
             let ty = transform.GetOutputAvailableType(0, index)?;
             if ty.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_NV12 {
                 continue;
@@ -487,7 +610,10 @@ fn set_nv12(transform: &IMFTransform) -> Result<((u32, u32), usize)> {
             transform.SetOutputType(0, &ty, 0)?;
             return Ok(((w, h), stride as usize));
         }
-        unreachable!()
+        Err(Error::new(
+            MF_E_NO_MORE_TYPES,
+            "H.264 decoder does not offer NV12 output",
+        ))
     }
 }
 
@@ -567,6 +693,18 @@ mod tests {
         let input = input_type((160, 90)).unwrap();
         let error = select(&input, &[], None).err().expect("empty enumeration");
         assert_eq!(error.code(), MF_E_TOPO_CODEC_NOT_FOUND);
+    }
+
+    #[test]
+    fn invalid_stream_data_is_an_input_error() {
+        let error = DecodeError::from_transform(Error::from_hresult(MF_E_INVALID_STREAM_DATA));
+        assert!(
+            matches!(error, DecodeError::Input(error) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        assert!(matches!(
+            DecodeError::from_transform(Error::from_hresult(E_FAIL)),
+            DecodeError::Transform(_)
+        ));
     }
 
     #[test]
