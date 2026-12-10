@@ -121,8 +121,39 @@ fn admits(request: &Request) -> bool {
     !QUITTING.get() || !matches!(request, Request::Capture(_))
 }
 
-fn editor_ready(queued: bool, active: bool, capture: bool, connecting: bool) -> bool {
-    !(queued || active || capture || connecting)
+fn editor_ready(
+    queued: bool,
+    recording: &crate::recording::RecordingView,
+    capture: bool,
+    connecting: bool,
+) -> bool {
+    !(queued || recording.active() || recording.outstanding() || capture || connecting)
+}
+
+struct RecordingUi {
+    active: bool,
+    timer: bool,
+    tip: Option<String>,
+}
+
+impl RecordingUi {
+    fn read(view: &crate::recording::RecordingView) -> Self {
+        Self {
+            active: view.active(),
+            timer: view.timer_needed(),
+            tip: view.tip().map(str::to_owned),
+        }
+    }
+
+    fn changes(&self, view: &crate::recording::RecordingView) -> (bool, bool) {
+        let timer = view.timer_needed();
+        let timer_changed = timer != self.timer;
+        let redraw = self.active != view.active()
+            || timer_changed
+            || (!timer && self.tip.as_deref() != view.tip())
+            || view.tip() == Some("mdcap: recording status unknown");
+        (timer_changed, redraw)
+    }
 }
 fn editor_reply(ready: Option<bool>, register: impl FnOnce() -> bool) -> usize {
     if ready.unwrap_or(true) { 1 } else if register() { 2 } else { 0 }
@@ -229,6 +260,7 @@ struct App {
     icon_added: bool,
     menu_close_ms: Option<u32>,
     recording: crate::recording::RecordingView,
+    record_probe_at: Option<u64>,
     watcher: Option<super::recording::Watcher>,
     instance: Option<String>,
     recovery: StartupRecovery,
@@ -322,6 +354,7 @@ impl Resident {
             icon_added: false,
             menu_close_ms,
             recording: crate::recording::RecordingView::default(),
+            record_probe_at: None,
             watcher,
             instance: config.instance,
             recovery,
@@ -444,7 +477,11 @@ fn create_window(title: &str) -> Result<HWND, String> {
 /// is judged, and the disk is touched only after the work of the wake-up is done.
 fn run_loop() -> i32 {
     loop {
-        let Some((handles, deadline)) = with_app(|a| (a.wait_handles(), a.standby.deadline()))
+        let Some((handles, deadline)) = with_app(|a| {
+            let deadline = [a.standby.deadline(), a.recording.stop_deadline(), a.record_probe_at]
+                .into_iter().flatten().min();
+            (a.wait_handles(), deadline)
+        })
         else {
             return 1;
         };
@@ -486,6 +523,7 @@ fn run_loop() -> i32 {
             if a.standby.deadline().is_some_and(|d| now_ms() >= d) {
                 a.feed(Event::Tick);
             }
+            a.tick_recording(now_ms());
             a.log.flush();
         });
     }
@@ -568,15 +606,22 @@ impl App {
             match &event {
                 Event::RecordingAttempt(child, session, attempt) => {
                     self.recording.picker_attempt(*child, *session, *attempt);
-                    self.dispatch_deferred_stop();
+                    self.retry_deferred_stop();
+                    continue;
+                }
+                Event::RecordingAccepting(child, session, attempt, process) => {
+                    self.recording.picker_accepting(*child, *session, *attempt, *process);
+                    self.retry_deferred_stop();
                     continue;
                 }
                 Event::Done {
-                    child,
+                    child, id,
                     outcome: mdcap_proto::Outcome::RecordingStarted,
-                    ..
                 } => {
-                    self.recording.picker_handed_off(*child);
+                    if let Some(id) = CaptureId::parse(id) {
+                        self.recording.picker_handed_off(*child, id);
+                        self.retry_deferred_stop();
+                    }
                 }
                 Event::Done {
                     child,
@@ -647,7 +692,10 @@ impl App {
         if !self.standby.capture_pending() {
             self.recording.picker_idle();
         }
-        if was_busy && !self.standby.capture_pending() { wake_editor_waiters(); }
+        self.schedule_recording_probe(now_ms());
+        if was_busy && !self.standby.capture_pending() {
+            self.wake_ready_editors();
+        }
     }
 
     fn start_role(&mut self, role: Role) {
@@ -696,6 +744,9 @@ impl App {
             Ok(FromChild::Diagnostic { detail }) => Event::Diagnostic(id, detail),
             Ok(FromChild::RecordingAttempt { session, attempt }) => {
                 Event::RecordingAttempt(id, session, attempt)
+            }
+            Ok(FromChild::RecordingAccepting { session, attempt, process }) => {
+                Event::RecordingAccepting(id, session, attempt, process)
             }
             Err(e) => Event::BadLine(id, format!("{e}: {:?}", line.trim_end())),
         }
@@ -853,9 +904,7 @@ impl App {
             }
         }
         for event in events {
-            let was_active = self.recording.active();
-            let timer_was_needed = self.recording.timer_needed();
-            let tip_before = self.recording.tip().map(str::to_owned);
+            let before = RecordingUi::read(&self.recording);
             match event {
                 super::recording::Event::Status(status) => {
                     if let Some(notice) = self.recording.update(*status, now_ms()) {
@@ -867,11 +916,14 @@ impl App {
                     self.dispatch_deferred_stop();
                 }
                 super::recording::Event::Disconnected => self.recording.disconnect(),
-                super::recording::Event::ContactLost => {
+                super::recording::Event::AttachmentIdle => {}
+                super::recording::Event::ContactLost { stop_undelivered } => {
                     self.recording.contact_lost();
-                    self.recording_notice(
-                        "Lost contact with the recorder. Recording may still be active.",
-                    );
+                    self.recording_notice(if stop_undelivered {
+                        "Could not stop the recording. Recording may still be active."
+                    } else {
+                        "Lost contact with the recorder. Recording may still be active."
+                    });
                 }
                 super::recording::Event::Error(error) => {
                     self.log.line(&format!("recording: {error}"))
@@ -885,28 +937,44 @@ impl App {
                     self.recording_notice("Could not pause or resume the recording.");
                 }
             }
-            let active = self.recording.active();
-            if !active && !self.watcher.as_ref().is_some_and(|watcher| watcher.connecting()) { wake_editor_waiters(); }
-            let timer_needed = self.recording.timer_needed();
-            if timer_needed != timer_was_needed {
-                // SAFETY: this timer belongs to our hidden window.
-                unsafe {
-                    if timer_needed {
-                        SetTimer(Some(self.hwnd), RECORDING_TIMER, 1000, None);
-                    } else {
-                        let _ = KillTimer(Some(self.hwnd), RECORDING_TIMER);
-                    }
+            self.update_recording_ui(before);
+        }
+        self.schedule_recording_probe(now_ms());
+        self.wake_ready_editors();
+    }
+
+    fn update_recording_ui(&mut self, before: RecordingUi) {
+        let (timer_changed, redraw) = before.changes(&self.recording);
+        if timer_changed {
+            // SAFETY: this timer belongs to our hidden window.
+            unsafe {
+                if self.recording.timer_needed() {
+                    SetTimer(Some(self.hwnd), RECORDING_TIMER, 1000, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), RECORDING_TIMER);
                 }
             }
-            if active != was_active || timer_needed != timer_was_needed
-                || (!timer_needed && tip_before.as_deref() != self.recording.tip())
-                || matches!(
-                    self.recording.tip(),
-                    Some("mdcap: recording status unknown")
-                )
-            {
-                self.tray(false);
-            }
+        }
+        if redraw {
+            self.tray(false);
+        }
+    }
+
+    fn editor_ready(&self, queued: bool) -> bool {
+        editor_ready(
+            queued,
+            &self.recording,
+            self.standby.capture_pending(),
+            self.watcher
+                .as_ref()
+                .is_some_and(|watcher| watcher.connecting()),
+        )
+    }
+
+    fn wake_ready_editors(&self) {
+        let queued = REQUESTS.with_borrow(|requests| !requests.is_empty());
+        if self.editor_ready(queued) {
+            wake_editor_waiters();
         }
     }
 
@@ -1043,7 +1111,9 @@ impl App {
                     return;
                 }
                 KeyAction::Ignore => {
-                    self.recording.defer_stop();
+                    if self.recording.defer_stop(now_ms()) {
+                        self.retry_deferred_stop();
+                    }
                     return;
                 }
                 KeyAction::Start => self.recording.begin_pick(),
@@ -1055,16 +1125,47 @@ impl App {
     }
 
     fn recording_action(&mut self) -> KeyAction {
+        self.probe_recording_exit();
         let busy = self.standby.capture_pending();
         let connecting = self.watcher.as_ref().is_some_and(|w| w.connecting());
-        if self.recording.outstanding()
-            && !busy
-            && !connecting
-            && recorder_stopped(self.instance.as_deref())
-        {
-            self.recording.recorder_exited();
-        }
         self.recording.key_action(connecting, busy)
+    }
+
+    fn probe_recording_exit(&mut self) {
+        if !self.recording.handoff_pending() {
+            return;
+        }
+        let before = RecordingUi::read(&self.recording);
+        let exited = self.recording.reconcile_recorder_exit(
+            |process| {
+                mdcap_recorder_ipc::process_identity_is_alive((process.pid, process.created_at))
+            },
+            || recorder_stopped(self.instance.as_deref()),
+        );
+        if exited {
+            self.record_probe_at = None;
+            self.update_recording_ui(before);
+            self.wake_ready_editors();
+        }
+    }
+
+    fn schedule_recording_probe(&mut self, now: u64) {
+        if self.recording.handoff_pending() {
+            self.record_probe_at.get_or_insert(now.saturating_add(1000));
+        } else {
+            self.record_probe_at = None;
+        }
+    }
+
+    fn tick_recording(&mut self, now: u64) {
+        if self.record_probe_at.is_some_and(|deadline| now >= deadline) {
+            self.record_probe_at = None;
+            self.probe_recording_exit();
+            self.schedule_recording_probe(now);
+        }
+        if self.recording.expire_stop(now) {
+            self.recording_notice("Could not stop the recording.");
+        }
     }
 
     fn dispatch_deferred_stop(&mut self) {
@@ -1073,9 +1174,23 @@ impl App {
         }
     }
 
-    fn send_stop(&self, take: Stop, source: StopSource, phase: mdcap_proto::recording::Phase) {
-        if let Some(watcher) = &self.watcher {
-            watcher.stop(take, source, phase);
+    fn retry_deferred_stop(&mut self) {
+        self.dispatch_deferred_stop();
+        if self.recording.stop_deadline().is_some()
+            && !self.watcher.as_ref().is_some_and(super::recording::Watcher::reattach)
+        {
+            self.recording.expire_stop(u64::MAX);
+            self.recording_notice("Could not stop the recording.");
+        }
+    }
+
+    fn send_stop(&mut self, take: Stop, source: StopSource, phase: mdcap_proto::recording::Phase) {
+        if !self
+            .watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.stop(take, source, phase))
+        {
+            self.recording_notice("Could not stop the recording.");
         }
     }
 
@@ -1345,10 +1460,14 @@ impl Resident {
         };
         if command == Command::StopRecording {
             with_app(|a| {
+                let mut stop = None;
                 a.recording
                     .dispatch_displayed_stop(displayed_stop, |session, selection, phase| {
-                        a.send_stop(Stop { session, selection }, StopSource::Menu, phase);
+                        stop = Some((Stop { session, selection }, phase));
                     });
+                if let Some((take, phase)) = stop {
+                    a.send_stop(take, StopSource::Menu, phase);
+                }
             });
             return;
         }
@@ -1635,7 +1754,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 on_request(hwnd, r, at);
             }
-            if with_app(|a| !a.recording.active() && !a.standby.capture_pending() && !a.watcher.as_ref().is_some_and(|w| w.connecting())).unwrap_or(false) { wake_editor_waiters(); }
+            with_app(|a| a.wake_ready_editors());
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -1680,9 +1799,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 })),
                 Some(Request::EditorReady(pid)) => {
                     let queued = REQUESTS.with(|q| !q.borrow().is_empty());
-                    let ready = with_app(|a| {
-                        editor_ready(queued, a.recording.active(), a.standby.capture_pending(), a.watcher.as_ref().is_some_and(|watcher| watcher.connecting()))
-                    });
+                    let ready = with_app(|a| a.editor_ready(queued));
                     editor_reply(ready, || {
                         if let Ok(signal) = mdcap_recorder_ipc::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}")) {
                             EDITOR_WAITERS.with(|waiters| waiters.borrow_mut().push(signal));
@@ -1826,6 +1943,7 @@ mod tests {
             icon_added: false,
             menu_close_ms: None,
             recording: crate::recording::RecordingView::default(),
+            record_probe_at: None,
             watcher: None,
             instance: Some("quit-tests".into()),
             recovery: StartupRecovery::new(Some("quit-test".into()), None),
@@ -1933,15 +2051,42 @@ mod tests {
 
     #[test]
     fn editor_ready_refuses_each_kind_of_pending_capture() {
-        assert!(editor_ready(false, false, false, false));
-        assert!(!editor_ready(true, false, false, false));
-        assert!(!editor_ready(false, true, false, false));
-        assert!(!editor_ready(false, false, true, false));
-        assert!(!editor_ready(false, false, false, true));
+        let view = crate::recording::RecordingView::default();
+        assert!(editor_ready(false, &view, false, false));
+        assert!(!editor_ready(true, &view, false, false));
+        assert!(!editor_ready(false, &view, true, false));
+        assert!(!editor_ready(false, &view, false, true));
         assert_eq!(editor_reply(Some(false), || true), 2);
         assert_eq!(editor_reply(Some(false), || false), 0);
         assert_eq!(editor_reply(None, || panic!("unknown tray state must not wait")), 1);
         assert_eq!(editor_reply(Some(true), || panic!("ready tray must not register")), 1);
+    }
+
+    #[test]
+    fn editor_waits_through_done_before_watch_and_exit_updates_the_recording_ui() {
+        use mdcap_proto::recording::{AttemptId, Phase, Selection, SessionToken};
+        let mut view = crate::recording::RecordingView::default();
+        let id = CaptureId::new(3, 1);
+        view.begin_pick();
+        view.picker_sent(1);
+        view.picker_handed_off(1, id);
+        assert!(!editor_ready(false, &view, false, false));
+
+        let mut status = mdcap_model::recording::Recorder::new(SessionToken(1))
+            .status()
+            .clone();
+        status.phase = Phase::Running;
+        status.selection = Some(Selection {
+            attempt: AttemptId(1),
+            generation: 1,
+        });
+        status.capture_id = Some(id);
+        view.update(status, 0);
+        let ui = RecordingUi::read(&view);
+        assert!(ui.active && ui.timer);
+        assert!(view.reconcile_recorder_exit(|_| panic!("legacy recorder has no PID"), || true));
+        assert_eq!(ui.changes(&view), (true, true));
+        assert!(editor_ready(false, &view, false, false));
     }
 
     #[test]

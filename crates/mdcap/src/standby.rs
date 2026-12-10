@@ -148,6 +148,12 @@ pub enum Event {
         mdcap_proto::recording::SessionToken,
         mdcap_proto::recording::AttemptId,
     ),
+    RecordingAccepting(
+        ChildId,
+        mdcap_proto::recording::SessionToken,
+        mdcap_proto::recording::AttemptId,
+        mdcap_proto::recording::ProcessIdentity,
+    ),
     /// The child printed a line the protocol could not read; the text says what was wrong.
     BadLine(ChildId, String),
     /// Writing the capture line to the child's standard input failed.
@@ -169,6 +175,7 @@ impl Event {
             | Event::Failed(c, _)
             | Event::Diagnostic(c, _)
             | Event::RecordingAttempt(c, ..)
+            | Event::RecordingAccepting(c, ..)
             | Event::BadLine(c, _)
             | Event::WriteFailed(c, _)
             | Event::Exited(c, _)

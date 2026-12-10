@@ -151,6 +151,11 @@ fn every_from_child_variant_round_trips() {
         session: crate::recording::SessionToken(u128::MAX),
         attempt: crate::recording::AttemptId(u64::MAX),
     });
+    assert_round_trips_from_child(&FromChild::RecordingAccepting {
+        session: crate::recording::SessionToken(u128::MAX),
+        attempt: crate::recording::AttemptId(u64::MAX),
+        process: crate::recording::ProcessIdentity { pid: u32::MAX, created_at: u64::MAX },
+    });
     assert_round_trips_from_child(&FromChild::Visible {
         pixels_ms: 0,
         visible_ms: 0,

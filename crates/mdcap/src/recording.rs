@@ -1,9 +1,10 @@
 //! Tray-side interpretation of recorder snapshots. No I/O or clocks are read here.
 use crate::args::Request;
 use crate::standby::ChildId;
+use mdcap_model::ids::CaptureId;
 use mdcap_model::recording::DEVICE_SOUND_WARNING;
 use mdcap_proto::recording::{
-    AttemptId, DesiredState, Phase, Reason, Selection, SessionToken, Status,
+    AttemptId, DesiredState, Phase, ProcessIdentity, Reason, Selection, SessionToken, Status,
 };
 
 /// The balloon for a request from the completion process, which has no window of its own to
@@ -47,15 +48,23 @@ pub struct RecordingView {
 struct Launch {
     picker: Option<ChildId>,
     attempt: Option<(SessionToken, AttemptId)>,
-    stop_requested: bool,
+    stop_deadline: Option<u64>,
+    accepting: Option<ProcessIdentity>,
+    capture_id: Option<CaptureId>,
     handed_off: bool,
 }
 
 impl Launch {
     fn matches(&self, status: &Status) -> bool {
-        status
-            .selection
-            .is_some_and(|selection| self.attempt == Some((status.session, selection.attempt)))
+        match self.attempt {
+            Some((session, attempt)) => {
+                status.session == session
+                    && status
+                        .selection
+                        .is_some_and(|selection| selection.attempt == attempt)
+            }
+            None => self.capture_id.is_some() && self.capture_id == status.capture_id,
+        }
     }
 }
 
@@ -80,6 +89,7 @@ impl RecordingView {
         if let Some(launch) = &mut self.launch {
             launch.picker = Some(child);
             launch.attempt = None;
+            launch.accepting = None;
         }
     }
 
@@ -92,19 +102,39 @@ impl RecordingView {
         }
     }
 
-    pub fn picker_handed_off(&mut self, child: ChildId) {
+    pub fn picker_accepting(
+        &mut self,
+        child: ChildId,
+        session: SessionToken,
+        attempt: AttemptId,
+        process: ProcessIdentity,
+    ) {
+        if let Some(launch) = &mut self.launch
+            && launch.picker == Some(child)
+            && launch
+                .attempt
+                .is_none_or(|known| known == (session, attempt))
+        {
+            launch.attempt = Some((session, attempt));
+            launch.accepting = Some(process);
+        }
+    }
+
+    pub fn picker_handed_off(&mut self, child: ChildId, id: CaptureId) {
         if let Some(launch) = &mut self.launch
             && launch.picker == Some(child)
         {
             launch.handed_off = true;
+            launch.capture_id = Some(id);
+            self.bind_handoff();
             self.retire_finished_pick();
         }
     }
 
     pub fn picker_idle(&mut self) {
         if let Some(launch) = &mut self.launch {
-            if launch.attempt.is_some() || launch.handed_off {
-                // After Arm was possible, a failed picker may have lost its Accept reply.
+            if launch.accepting.is_some() || launch.handed_off {
+                // A picker can fail after sending Accept, even if it never reports Done.
                 launch.handed_off = true;
                 self.retire_finished_pick();
             } else {
@@ -127,6 +157,20 @@ impl RecordingView {
         self.launch.is_some()
     }
 
+    pub fn handoff_pending(&self) -> bool {
+        self.launch.as_ref().is_some_and(|launch| launch.handed_off)
+    }
+
+    fn bind_handoff(&mut self) {
+        if let (Some(launch), Some(status)) = (&mut self.launch, &self.status)
+            && launch.attempt.is_none()
+            && launch.matches(status)
+            && let Some(selection) = status.selection
+        {
+            launch.attempt = Some((status.session, selection.attempt));
+        }
+    }
+
     fn retire_finished_pick(&mut self) {
         if let (Some(launch), Some(status)) = (&self.launch, &self.status)
             && launch.handed_off
@@ -137,23 +181,63 @@ impl RecordingView {
         }
     }
 
-    pub fn recorder_exited(&mut self) {
-        if self.launch.as_ref().is_some_and(|launch| launch.handed_off) {
-            self.launch = None;
+    pub fn reconcile_recorder_exit(
+        &mut self,
+        process_alive: impl FnOnce(ProcessIdentity) -> bool,
+        singleton_stopped: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(launch) = self.launch.as_ref().filter(|launch| launch.handed_off) else {
+            return false;
+        };
+        if !launch
+            .accepting
+            .map_or_else(singleton_stopped, |process| !process_alive(process))
+        {
+            return false;
+        }
+        let clear_status = self
+            .status
+            .as_ref()
+            .is_some_and(|status| launch.matches(status));
+        self.launch = None;
+        if clear_status {
             self.contact_lost();
+        }
+        true
+    }
+
+    pub fn defer_stop(&mut self, now_ms: u64) -> bool {
+        if let Some(launch) = &mut self.launch {
+            launch
+                .stop_deadline
+                .get_or_insert(now_ms.saturating_add(12_000));
+            true
+        } else {
+            false
         }
     }
 
-    pub fn defer_stop(&mut self) {
-        if let Some(launch) = &mut self.launch {
-            launch.stop_requested = true;
+    pub fn stop_deadline(&self) -> Option<u64> {
+        self.launch.as_ref()?.stop_deadline
+    }
+
+    pub fn expire_stop(&mut self, now_ms: u64) -> bool {
+        if let Some(launch) = &mut self.launch
+            && launch
+                .stop_deadline
+                .is_some_and(|deadline| now_ms >= deadline)
+        {
+            launch.stop_deadline = None;
+            true
+        } else {
+            false
         }
     }
 
     pub fn take_deferred_stop(&mut self) -> Option<(SessionToken, Selection, Phase)> {
         let stop = self.stop_action()?;
         let launch = self.launch.as_mut()?;
-        std::mem::take(&mut launch.stop_requested).then_some(stop)
+        launch.stop_deadline.take().map(|_| stop)
     }
 
     fn stop_action(&self) -> Option<(SessionToken, Selection, Phase)> {
@@ -449,6 +533,7 @@ impl RecordingView {
         let was_unknown = self.contact_unknown;
         self.contact_unknown = false;
         self.status = Some(status);
+        self.bind_handoff();
         self.retire_finished_pick();
         if !self.active() {
             self.tip = None;
@@ -787,16 +872,18 @@ mod tests {
             view.begin_pick();
             view.picker_sent(1);
             let mut current = status(Phase::Running);
+            let id = CaptureId::new(8, 1);
+            current.capture_id = Some(id);
             let attempt = current.selection.unwrap().attempt;
             if press_after_done {
                 view.picker_attempt(1, current.session, attempt);
-                view.picker_handed_off(1);
+                view.picker_handed_off(1, id);
             }
             assert_eq!(
                 view.key_action(!press_after_done, !press_after_done),
                 KeyAction::Ignore
             );
-            view.defer_stop();
+            assert!(view.defer_stop(0));
             assert_eq!(view.take_deferred_stop(), None);
 
             // An idle snapshot and an unrelated take must never consume the deferred key.
@@ -811,7 +898,7 @@ mod tests {
                 view.picker_attempt(2, current.session, attempt);
                 assert_eq!(view.take_deferred_stop(), None);
                 view.picker_attempt(1, current.session, attempt);
-                view.picker_handed_off(1);
+                view.picker_handed_off(1, id);
             }
             assert_eq!(
                 view.take_deferred_stop(),
@@ -831,7 +918,8 @@ mod tests {
         let mut view = RecordingView::default();
         view.begin_pick();
         view.picker_sent(1);
-        view.defer_stop();
+        view.picker_attempt(1, SessionToken(1), AttemptId(1));
+        assert!(view.defer_stop(0));
         view.picker_idle();
         assert_eq!(view.key_action(false, false), KeyAction::Start);
         view.begin_pick();
@@ -843,14 +931,55 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_picker_after_arm_blocks_start_until_recorder_outcome_is_known() {
+    fn a_lost_picker_during_accept_blocks_start_until_that_recorder_exits() {
         let mut view = RecordingView::default();
         view.begin_pick();
         view.picker_sent(1);
-        view.picker_attempt(1, SessionToken(1), AttemptId(1));
+        let recorder = ProcessIdentity {
+            pid: 5,
+            created_at: 100,
+        };
+        view.picker_accepting(1, SessionToken(1), AttemptId(1), recorder);
         view.picker_idle();
         assert_eq!(view.key_action(false, false), KeyAction::Ignore);
-        view.recorder_exited();
+        assert!(!view.reconcile_recorder_exit(|identity| identity == recorder, || false));
+        assert!(view.reconcile_recorder_exit(
+            |identity| {
+                assert_eq!(identity, recorder);
+                false
+            },
+            || false
+        ));
+        assert_eq!(view.key_action(false, false), KeyAction::Start);
+    }
+
+    #[test]
+    fn a_legacy_handoff_binds_only_the_reported_capture_and_expires_an_unanswered_stop() {
+        let mut view = RecordingView::default();
+        view.begin_pick();
+        view.picker_sent(1);
+        let id = CaptureId::new(8, 1);
+        view.picker_handed_off(1, id);
+        assert!(view.defer_stop(10));
+        let mut running = status(Phase::Running);
+        running.capture_id = Some(CaptureId::new(9, 1));
+        view.update(running.clone(), 11);
+        assert_eq!(view.take_deferred_stop(), None);
+        assert!(!view.expire_stop(12_009));
+        assert!(view.expire_stop(12_010));
+        assert!(!view.expire_stop(12_011));
+        assert!(view.defer_stop(12_012));
+        running.capture_id = Some(id);
+        running.sequence += 1;
+        view.update(running.clone(), 12_013);
+        assert_eq!(
+            view.take_deferred_stop(),
+            Some((running.session, running.selection.unwrap(), Phase::Running))
+        );
+        running.phase = Phase::Finished;
+        running.capture_id = None;
+        running.sequence += 1;
+        view.update(running, 12_014);
         assert_eq!(view.key_action(false, false), KeyAction::Start);
     }
     #[test]

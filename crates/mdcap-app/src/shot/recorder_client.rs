@@ -147,10 +147,14 @@ impl RecorderLink for Client {
                         let session = protocol
                             .session
                             .ok_or("Recorder session was not verified")?;
-                        let _ = output.send(mdcap_proto::FromChild::RecordingAttempt {
-                            session,
-                            attempt: AttemptId(protocol.id.client),
-                        });
+                        let attempt = AttemptId(protocol.id.client);
+                        let server_pid = protocol
+                            .transport
+                            .pipe
+                            .server_process_id()
+                            .map_err(|error| format!("Cannot identify recorder: {error}"))?;
+                        let (pid, created_at) = mdcap_capture::process_identity_of(server_pid)
+                            .map_err(|error| format!("Cannot identify recorder: {error}"))?;
                         drive_with_heartbeat(
                             protocol,
                             inputs,
@@ -158,6 +162,27 @@ impl RecorderLink for Client {
                             &accept_gate,
                             Duration::from_secs(10),
                             || pulse.fresh(),
+                            |progress| match progress {
+                                PickerProgress::Armed => output
+                                    .send(mdcap_proto::FromChild::RecordingAttempt {
+                                        session,
+                                        attempt,
+                                    })
+                                    .map_err(|error| error.to_string()),
+                                PickerProgress::Accepting => {
+                                    // Flush the identity from this worker before sending Accept.
+                                    // The picker can die after the recorder receives Accept.
+                                    super::send(mdcap_proto::FromChild::RecordingAccepting {
+                                        session,
+                                        attempt,
+                                        process: mdcap_proto::recording::ProcessIdentity {
+                                            pid,
+                                            created_at,
+                                        },
+                                    })
+                                    .map_err(|error| error.to_string())
+                                }
+                            },
                         )
                     }
                     None => Ok(LinkEvent::Cancelled),
@@ -871,7 +896,14 @@ fn drive_connected<T: Transport>(
         &AtomicU8::new(0),
         Duration::from_secs(10),
         || true,
+        |_| Ok(()),
     )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PickerProgress {
+    Armed,
+    Accepting,
 }
 
 fn drive_with_heartbeat<T: Transport>(
@@ -881,6 +913,7 @@ fn drive_with_heartbeat<T: Transport>(
     accept_gate: &AtomicU8,
     interval: Duration,
     mut ui_active: impl FnMut() -> bool,
+    mut report: impl FnMut(PickerProgress) -> Result<(), String>,
 ) -> Result<LinkEvent, String> {
     let attempt = AttemptId(protocol.id.client);
     let mut selection = Selection {
@@ -896,6 +929,7 @@ fn drive_with_heartbeat<T: Transport>(
                     return Ok(LinkEvent::Cancelled);
                 }
                 protocol.command(Command::Arm { attempt, monitor })?;
+                report(PickerProgress::Armed)?;
                 target = Some(Target::Display(monitor));
                 heartbeat = Instant::now();
             }
@@ -943,6 +977,7 @@ fn drive_with_heartbeat<T: Transport>(
                 }
                 let mut options = decision.options;
                 options.countdown = false;
+                report(PickerProgress::Accepting)?;
                 return match protocol.finish_accept(selection, options, deadline) {
                     Ok(id) => Ok(LinkEvent::Accepted(id)),
                     Err(AcceptFailure::Cancelled) => Ok(LinkEvent::Cancelled),
@@ -1409,6 +1444,7 @@ mod tests {
                 &AtomicU8::new(0),
                 Duration::from_millis(10),
                 || true,
+                |_| Ok(()),
             )
         });
         sender.send(Input::Arm(8)).unwrap();
@@ -1430,6 +1466,66 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_arm_never_announces_an_attempt_and_accept_requires_publication() {
+        for refuse_arm in [true, false] {
+            let shared = Shared::default();
+            let mut protocol = Protocol::new(FakeTransport::new(shared.clone()));
+            let snapshot = protocol.command(Command::Snapshot).unwrap();
+            protocol.session = Some(snapshot.session);
+            if refuse_arm {
+                protocol
+                    .command(Command::Arm {
+                        attempt: AttemptId(88),
+                        monitor: 8,
+                    })
+                    .unwrap();
+            }
+            let (sender, inputs) = mpsc::channel();
+            sender.send(Input::Arm(8)).unwrap();
+            sender
+                .send(Input::Accept(
+                    Decision {
+                        target: Target::Display(8),
+                        options: Options::default(),
+                    },
+                    Instant::now() + WAIT,
+                ))
+                .unwrap();
+            let mut reported = Vec::new();
+            let result = drive_with_heartbeat(
+                protocol,
+                inputs,
+                &AtomicBool::new(false),
+                &AtomicU8::new(0),
+                Duration::from_secs(10),
+                || true,
+                |progress| {
+                    reported.push(progress);
+                    if progress == PickerProgress::Accepting {
+                        Err("resident pipe closed".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(result.is_err());
+            if refuse_arm {
+                assert!(reported.is_empty());
+            } else {
+                assert_eq!(reported, [PickerProgress::Armed, PickerProgress::Accepting]);
+            }
+            assert!(
+                !shared
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event == "accept")
+            );
+        }
+    }
+
+    #[test]
     fn a_hung_overlay_does_not_send_heartbeats() {
         let shared = Shared::default();
         let mut protocol = Protocol::new(FakeTransport::new(shared.clone()));
@@ -1444,6 +1540,7 @@ mod tests {
                 &AtomicU8::new(0),
                 Duration::from_millis(5),
                 || false,
+                |_| Ok(()),
             )
         });
         sender.send(Input::Arm(8)).unwrap();
@@ -1833,6 +1930,7 @@ mod tests {
             &AtomicU8::new(0),
             Duration::from_secs(10),
             || false,
+            |_| Ok(()),
         )
         .unwrap();
         assert!(matches!(result, LinkEvent::Cancelled));

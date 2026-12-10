@@ -109,10 +109,16 @@ pub enum FromChild {
     },
     /// Diagnostic detail for the resident log, without a user-facing failure notice.
     Diagnostic { detail: String },
-    /// The picker is about to arm this attempt on the verified recorder session.
+    /// The picker armed this attempt on the verified recorder session.
     RecordingAttempt {
         session: recording::SessionToken,
         attempt: recording::AttemptId,
+    },
+    /// The picker is about to send Accept. It may lose the reply or exit.
+    RecordingAccepting {
+        session: recording::SessionToken,
+        attempt: recording::AttemptId,
+        process: recording::ProcessIdentity,
     },
 }
 
@@ -243,6 +249,10 @@ impl FromChild {
                     session.0, attempt.0
                 )
             }
+            FromChild::RecordingAccepting { session, attempt, process } => format!(
+                "{VERSION}\trecording-accepting\t{}\t{}\t{}\t{}\n",
+                session.0, attempt.0, process.pid, process.created_at
+            ),
         }
     }
 
@@ -271,6 +281,14 @@ impl FromChild {
             "recording-attempt" => Ok(FromChild::RecordingAttempt {
                 session: recording::SessionToken(whole_number(&fields, 1, "session")?),
                 attempt: recording::AttemptId(whole_number(&fields, 2, "attempt")?),
+            }),
+            "recording-accepting" => Ok(FromChild::RecordingAccepting {
+                session: recording::SessionToken(whole_number(&fields, 1, "session")?),
+                attempt: recording::AttemptId(whole_number(&fields, 2, "attempt")?),
+                process: recording::ProcessIdentity {
+                    pid: whole_number(&fields, 3, "pid")?,
+                    created_at: whole_number(&fields, 4, "created_at")?,
+                },
             }),
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }
