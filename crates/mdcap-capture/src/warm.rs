@@ -32,6 +32,7 @@ struct Output {
     float: bool,
     rotation: DXGI_MODE_ROTATION,
     duplication: Option<IDXGIOutputDuplication>,
+    opened: u64,
     name: [u16; 32],
 }
 
@@ -66,6 +67,45 @@ pub struct Warm {
 }
 
 impl Warm {
+    /// Classifies attached outputs without creating a D3D device or duplication.
+    pub fn hdr_present() -> Result<bool, String> {
+        Ok(!Self::hdr_outputs()?.is_empty())
+    }
+
+    /// Returns the physical bounds of attached HDR outputs without creating a D3D device.
+    pub fn hdr_outputs() -> Result<Vec<Rect>, String> {
+        // SAFETY: The factory and output interfaces are local to this thread.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| e.to_string())?;
+            let mut attached = false;
+            let mut hdr = Vec::new();
+            for i in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(i) else {
+                    break;
+                };
+                for j in 0.. {
+                    let Ok(output) = adapter.EnumOutputs(j) else {
+                        break;
+                    };
+                    let output: IDXGIOutput6 = output.cast().map_err(|e| e.to_string())?;
+                    let desc = output.GetDesc1().map_err(|e| e.to_string())?;
+                    if desc.AttachedToDesktop.as_bool() {
+                        attached = true;
+                        if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                            hdr.push(desktop::physical(desc.DesktopCoordinates));
+                        }
+                    }
+                }
+            }
+            if attached {
+                Ok(hdr)
+            } else {
+                Err("No attached output".into())
+            }
+        }
+    }
+
     /// Opens devices for the attached outputs without creating a window.
     pub fn new(hold_duplication: bool) -> Result<Self, String> {
         Self::new_unless(hold_duplication, &AtomicBool::new(false))
@@ -74,11 +114,24 @@ impl Warm {
     /// Like [`Warm::new`], but stops before opening a duplication once `abandoned` is set, so a
     /// build nobody will use never holds an output another duplication in this process needs.
     pub fn new_unless(hold_duplication: bool, abandoned: &AtomicBool) -> Result<Self, String> {
+        Self::build(hold_duplication, abandoned, false)?.ok_or_else(|| "No attached output".into())
+    }
+
+    /// Classifies all attached outputs before creating any device or duplication.
+    pub fn hdr_only_unless(abandoned: &AtomicBool) -> Result<Option<Self>, String> {
+        Self::build(true, abandoned, true)
+    }
+
+    fn build(
+        hold_duplication: bool,
+        abandoned: &AtomicBool,
+        hdr_only: bool,
+    ) -> Result<Option<Self>, String> {
         // SAFETY: Per-monitor awareness applies to this thread. DXGI owns the queried interfaces.
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| e.to_string())?;
-            let mut adapters = Vec::new();
+            let mut topology = Vec::new();
             for index in 0.. {
                 let Ok(adapter) = factory.EnumAdapters1(index) else {
                     break;
@@ -101,10 +154,29 @@ impl Warm {
                         float: desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
                         rotation: desc.Rotation,
                         duplication: None,
+                        opened: 0,
                     });
                 }
                 if outputs.is_empty() {
                     continue;
+                }
+                topology.push((adapter, outputs));
+            }
+            if topology.is_empty() {
+                return Err("No attached output".into());
+            }
+            if hdr_only
+                && !topology
+                    .iter()
+                    .any(|(_, outputs)| outputs.iter().any(|output| output.float))
+            {
+                return Ok(None);
+            }
+            let mut adapters = Vec::new();
+            let clock = Clock::new().map_err(|e| e.to_string())?;
+            for (adapter, mut outputs) in topology {
+                if abandoned.load(Ordering::Acquire) {
+                    return Err("Standby GPU build abandoned".into());
                 }
                 let (device, context) = d3d(&adapter)?;
                 if hold_duplication {
@@ -113,6 +185,7 @@ impl Warm {
                             return Err("Standby GPU build abandoned".into());
                         }
                         output.duplication = Some(output.open(&device).map_err(|e| e.to_string())?);
+                        output.opened = clock.now();
                     }
                 }
                 adapters.push(Adapter {
@@ -124,11 +197,11 @@ impl Warm {
             if adapters.is_empty() {
                 return Err("No attached output".into());
             }
-            Ok(Self {
+            Ok(Some(Self {
                 factory,
                 adapters,
                 hold_duplication,
-            })
+            }))
         }
     }
 
@@ -156,7 +229,9 @@ impl Warm {
         desktop::check_input_desktop().map_err(KeyFrameError::from_native)?;
         // SAFETY: The factory is live and used synchronously on this thread.
         if !unsafe { self.factory.IsCurrent() }.as_bool() {
-            return Err(KeyFrameError::Lost);
+            return Err(KeyFrameError::LostDetail(
+                "DXGI factory is no longer current",
+            ));
         }
         let mut outputs = Vec::new();
         for adapter in self.adapters {
@@ -164,43 +239,55 @@ impl Warm {
                 if cancel.load(Ordering::Acquire) {
                     return Err(KeyFrameError::Failed("held frame acquire cancelled".into()));
                 }
-                let duplication = output.duplication.ok_or(KeyFrameError::Lost)?;
-                // SAFETY: The queried output is live. No other thread uses its duplication.
-                let desc =
-                    unsafe { output.output.GetDesc1() }.map_err(KeyFrameError::from_native)?;
-                if !desc.AttachedToDesktop.as_bool()
-                    || desktop::physical(desc.DesktopCoordinates) != output.rect
-                    || desc.Rotation != output.rotation
-                    || (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-                        != output.float
-                {
-                    return Err(KeyFrameError::Lost);
-                }
-                // The held duplication was never acquired, so this is its first frame.
-                let status =
-                    image_once_as(&duplication, 0, true).map_err(KeyFrameError::from_native)?;
-                let image = match status {
-                    ImageStatus::Image(frame, presented) => Some((frame, presented)),
-                    ImageStatus::Empty | ImageStatus::PointerOnly => None,
+                let rect = output.rect;
+                let rotation = output.rotation;
+                let hdr_name = output.float.then_some(output.name);
+                let staged = (|| {
+                    let duplication = output
+                        .duplication
+                        .ok_or(KeyFrameError::LostDetail("duplication missing"))?;
+                    // SAFETY: The queried output is live and owned by this worker.
+                    let desc =
+                        unsafe { output.output.GetDesc1() }.map_err(KeyFrameError::from_native)?;
+                    if !desc.AttachedToDesktop.as_bool()
+                        || desktop::physical(desc.DesktopCoordinates) != rect
+                        || desc.Rotation != rotation
+                        || (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+                            != output.float
+                    {
+                        return Err(KeyFrameError::LostDetail("output description changed"));
+                    }
+                    let status =
+                        image_once_as(&duplication, 0, true).map_err(KeyFrameError::from_native)?;
+                    let image = match status {
+                        ImageStatus::Image(frame, presented) => Some((frame, presented)),
+                        ImageStatus::Empty | ImageStatus::PointerOnly => None,
+                    };
+                    let frame = at_key(image, key, output.opened)?;
+                    let format = if output.float {
+                        DXGI_FORMAT_R16G16B16A16_FLOAT
+                    } else {
+                        DXGI_FORMAT_B8G8R8A8_UNORM
+                    };
+                    matches_display(&frame.texture, rect, rotation, format)
+                        .map_err(KeyFrameError::Failed)?;
+                    let staging = stage(&adapter.device, &adapter.context, &frame.texture)
+                        .map_err(KeyFrameError::from_native)?;
+                    frame.release().map_err(KeyFrameError::from_native)?;
+                    drop(duplication);
+                    Ok(staging)
+                })();
+                let (staging, error) = match staged {
+                    Ok(staging) => (Some(staging), None),
+                    Err(error) => (None, Some(error)),
                 };
-                let frame = at_key(image, key)?;
-                let format = if output.float {
-                    DXGI_FORMAT_R16G16B16A16_FLOAT
-                } else {
-                    DXGI_FORMAT_B8G8R8A8_UNORM
-                };
-                matches_display(&frame.texture, output.rect, output.rotation, format)
-                    .map_err(KeyFrameError::Failed)?;
-                let staging = stage(&adapter.device, &adapter.context, &frame.texture)
-                    .map_err(KeyFrameError::from_native)?;
-                frame.release().map_err(KeyFrameError::from_native)?;
-                drop(duplication);
                 outputs.push(KeyOutput {
                     staging,
+                    error,
                     context: adapter.context.clone(),
-                    rect: output.rect,
-                    rotation: output.rotation,
-                    hdr_name: output.float.then_some(output.name),
+                    rect,
+                    rotation,
+                    hdr_name,
                 });
             }
         }
@@ -278,7 +365,8 @@ pub struct KeyFrame {
 }
 
 struct KeyOutput {
-    staging: ID3D11Texture2D,
+    staging: Option<ID3D11Texture2D>,
+    error: Option<KeyFrameError>,
     context: ID3D11DeviceContext,
     rect: Rect,
     rotation: DXGI_MODE_ROTATION,
@@ -286,12 +374,14 @@ struct KeyOutput {
 }
 
 /// A held duplication could not supply the key image.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyFrameError {
     /// No desktop image was available at the key.
     NoFrame,
     /// The device, duplication or display topology changed.
     Lost,
+    /// A more specific topology or duplication loss.
+    LostDetail(&'static str),
     /// Another acquisition failure.
     Failed(String),
 }
@@ -299,10 +389,10 @@ pub enum KeyFrameError {
 impl KeyFrameError {
     fn from_native(error: windows::core::Error) -> Self {
         match error.code() {
-            DXGI_ERROR_ACCESS_LOST
-            | DXGI_ERROR_DEVICE_REMOVED
-            | DXGI_ERROR_DEVICE_RESET
-            | DXGI_ERROR_SESSION_DISCONNECTED => Self::Lost,
+            DXGI_ERROR_ACCESS_LOST => Self::LostDetail("DXGI access lost"),
+            DXGI_ERROR_DEVICE_REMOVED => Self::LostDetail("DXGI device removed"),
+            DXGI_ERROR_DEVICE_RESET => Self::LostDetail("DXGI device reset"),
+            DXGI_ERROR_SESSION_DISCONNECTED => Self::LostDetail("DXGI session disconnected"),
             _ => Self::Failed(error.to_string()),
         }
     }
@@ -313,19 +403,38 @@ impl std::fmt::Display for KeyFrameError {
         match self {
             Self::NoFrame => f.write_str("no desktop image available at the key"),
             Self::Lost => f.write_str("held duplication or display topology changed"),
+            Self::LostDetail(reason) => f.write_str(reason),
             Self::Failed(reason) => f.write_str(reason),
         }
     }
 }
 
-fn at_key<T>(image: Option<(T, u64)>, key: u64) -> Result<T, KeyFrameError> {
+fn at_key<T>(image: Option<(T, u64)>, key: u64, _opened: u64) -> Result<T, KeyFrameError> {
     match image {
-        Some((frame, presented)) if presented <= key => Ok(frame),
+        Some((frame, presented)) if presented != 0 && presented <= key => Ok(frame),
         _ => Err(KeyFrameError::NoFrame),
     }
 }
 
 impl KeyFrame {
+    /// Display bounds represented by this staged frame.
+    pub fn bounds(&self) -> Vec<Rect> {
+        self.outputs.iter().map(|output| output.rect).collect()
+    }
+
+    /// Per-output failures retained for selection-time decisions.
+    pub fn failures(&self) -> Vec<(Rect, bool, KeyFrameError)> {
+        self.outputs
+            .iter()
+            .filter_map(|output| {
+                output
+                    .error
+                    .clone()
+                    .map(|error| (output.rect, output.hdr_name.is_some(), error))
+            })
+            .collect()
+    }
+
     /// Rejects a partial or obsolete desktop before opening the captured picture.
     pub fn matches(&self, displays: &[Rect]) -> bool {
         self.outputs.len() == displays.len()
@@ -339,6 +448,16 @@ impl KeyFrame {
     /// stops it at the next deadline checkpoint. The caller transfers exclusive use of the
     /// immediate contexts here.
     pub fn read(self, cancel: &AtomicBool) -> Result<Vec<LiveFrame>, String> {
+        let displays = self.bounds();
+        self.read_selected(&displays, cancel)
+    }
+
+    /// Reads only requested displays while retaining the staged frame for later selections.
+    pub fn read_selected(
+        &self,
+        displays: &[Rect],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<LiveFrame>, String> {
         let time = Deadline {
             start: Instant::now(),
             cancel,
@@ -346,30 +465,59 @@ impl KeyFrame {
         let whites = self
             .outputs
             .iter()
-            .any(|output| output.hdr_name.is_some())
+            .any(|output| {
+                displays.contains(&output.rect)
+                    && output.hdr_name.is_some()
+                    && output.staging.is_some()
+            })
             .then(white_levels)
             .unwrap_or_default();
         let mut frames = Vec::with_capacity(self.outputs.len());
-        for output in self.outputs {
+        for output in &self.outputs {
+            if !displays.contains(&output.rect) {
+                continue;
+            }
             let KeyOutput {
                 staging,
                 context,
                 rect,
                 rotation,
                 hdr_name,
+                error: _,
             } = output;
+            if hdr_name.is_none() {
+                frames.push(LiveFrame {
+                    bounds: *rect,
+                    bgra: Vec::new(),
+                    rgba: Vec::new(),
+                    white: 1.0,
+                    hdr: false,
+                });
+                continue;
+            }
+            let Some(staging) = staging else {
+                frames.push(LiveFrame {
+                    bounds: *rect,
+                    bgra: Vec::new(),
+                    rgba: Vec::new(),
+                    white: 1.0,
+                    hdr: hdr_name.is_some(),
+                });
+                continue;
+            };
             if let Some(name) = hdr_name {
                 let white = whites
                     .iter()
-                    .find(|(display, _)| *display == name)
+                    .find(|(display, _)| *display == *name)
                     .map(|(_, white)| *white)
                     .ok_or("DisplayConfig did not supply the SDR white level")?;
-                let rgba = map_staging(&context, &staging, rotation, &time)?;
-                frames.push(LiveFrame::from_float(rect, rgba, white));
+                let rgba = map_staging(context, staging, *rotation, &time)?;
+                frames.push(LiveFrame::from_float(*rect, rgba, white, true));
             } else {
-                let bgra = map_staging(&context, &staging, rotation, &time)?;
+                let bgra = map_staging(context, staging, *rotation, &time)?;
                 frames.push(LiveFrame {
-                    bounds: rect,
+                    hdr: false,
+                    bounds: *rect,
                     bgra,
                     rgba: Vec::new(),
                     white: 1.0,
@@ -566,10 +714,8 @@ pub fn fp16_fixture() -> Result<String, String> {
 mod tests {
     use super::*;
 
-    /// Live: the sleeping child's held duplication, first acquired at the key, supplies the
-    /// desktop even when nothing presented since it opened (LastPresentTime == 0). The frame is
-    /// staged and every duplication released before freeze returns, so the rebuild path can open
-    /// its own duplication of the same output while the staged copy is read.
+    /// Live: after the first held acquire, every duplication is released so the rebuild path
+    /// can open the outputs again, including when the frame's timestamp is unproven.
     #[test]
     fn first_held_acquire_on_a_static_desktop_then_release_lets_the_rebuild_duplicate() {
         if let Some((idle, Some(limit))) = crate::gpu::display_idle_ms()
@@ -599,6 +745,7 @@ mod tests {
                         float: output.float,
                         rotation: output.rotation,
                         duplication: None,
+                        opened: output.opened,
                         name: output.name,
                     })
                     .zip(std::iter::repeat(adapter.device.clone()))
@@ -611,9 +758,16 @@ mod tests {
         thread::sleep(Duration::from_millis(150));
         let clock = Clock::new().unwrap();
         // The key is not limiting here: the test is whether the first acquire carries an image.
-        let frame = warm
-            .freeze(clock, u64::MAX, &AtomicBool::new(false))
-            .unwrap_or_else(|error| panic!("first held acquire: {error}"));
+        let frame = match warm.freeze(clock, u64::MAX, &AtomicBool::new(false)) {
+            Ok(frame) => frame,
+            Err(KeyFrameError::NoFrame) => {
+                for (output, device) in &outputs {
+                    assert!(output.open(device).is_ok());
+                }
+                return;
+            }
+            Err(error) => panic!("first held acquire: {error}"),
+        };
         assert_eq!(frame.outputs.len(), outputs.len());
         let reopened: Vec<_> = outputs
             .iter()
@@ -627,6 +781,9 @@ mod tests {
         drop(reopened);
         for (frame, (output, _)) in frames.iter().zip(&outputs) {
             assert_eq!(frame.bounds, output.rect);
+            if frame.bgra.is_empty() {
+                continue;
+            }
             assert_eq!(
                 frame.bgra.len(),
                 (output.rect.w * output.rect.h * 4) as usize
@@ -665,11 +822,17 @@ mod tests {
     #[test]
     fn only_an_image_presented_at_or_before_the_key_can_be_used() {
         assert_eq!(
-            at_key(Some(("already composed", 100)), 100),
+            at_key(Some(("already composed", 100)), 100, 90),
             Ok("already composed")
         );
-        assert_eq!(at_key(Some(((), 101)), 100), Err(KeyFrameError::NoFrame));
-        assert_eq!(at_key::<()>(None, 100), Err(KeyFrameError::NoFrame));
+        assert_eq!(
+            at_key(Some(((), 101)), 100, 90),
+            Err(KeyFrameError::NoFrame)
+        );
+        assert_eq!(at_key(Some(((), 0)), 100, 101), Err(KeyFrameError::NoFrame));
+        assert_eq!(at_key(Some(((), 0)), 100, 100), Err(KeyFrameError::NoFrame));
+        assert_eq!(at_key(Some(((), 0)), 100, 0), Err(KeyFrameError::NoFrame));
+        assert_eq!(at_key::<()>(None, 100, 90), Err(KeyFrameError::NoFrame));
     }
 
     #[test]
@@ -680,10 +843,10 @@ mod tests {
             DXGI_ERROR_DEVICE_REMOVED,
             DXGI_ERROR_SESSION_DISCONNECTED,
         ] {
-            assert_eq!(
+            assert!(matches!(
                 KeyFrameError::from_native(windows::core::Error::from_hresult(code)),
-                KeyFrameError::Lost
-            );
+                KeyFrameError::LostDetail(_)
+            ));
         }
         assert!(matches!(
             KeyFrameError::from_native(windows::core::Error::from_hresult(DXGI_ERROR_INVALID_CALL)),

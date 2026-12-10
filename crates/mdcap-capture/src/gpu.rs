@@ -333,11 +333,9 @@ pub(crate) enum ImageStatus {
     Empty,
 }
 
-/// Whether an acquired frame carries a desktop image. A duplication's first frame is the whole
-/// desktop even when nothing has presented since it opened, which DXGI reports as a zero
-/// LastPresentTime on a static desktop.
-pub(crate) fn carries_image(last_present: i64, first: bool) -> bool {
-    last_present != 0 || first
+/// A pointer-only acquisition is not a desktop image, even on the first acquisition.
+pub(crate) fn carries_image(last_present: i64, accumulated: u32) -> bool {
+    last_present != 0 && accumulated > 0
 }
 
 pub(crate) fn image_once(
@@ -351,7 +349,7 @@ pub(crate) fn image_once(
 pub(crate) fn image_once_as(
     dup: &IDXGIOutputDuplication,
     timeout: u32,
-    first: bool,
+    _first: bool,
 ) -> windows::core::Result<ImageStatus> {
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut resource = None;
@@ -362,7 +360,7 @@ pub(crate) fn image_once_as(
             Err(e) => return Err(e),
             Ok(()) => {}
         }
-        if !carries_image(info.LastPresentTime, first) {
+        if !carries_image(info.LastPresentTime, info.AccumulatedFrames) {
             dup.ReleaseFrame()?;
             return Ok(ImageStatus::PointerOnly);
         }
@@ -807,12 +805,13 @@ mod tests {
     }
 
     #[test]
-    fn a_first_frame_with_no_present_time_still_carries_the_desktop() {
-        assert!(carries_image(0, true));
-        assert!(carries_image(42, true));
-        assert!(carries_image(42, false));
-        // Later, a zero present time means only the pointer moved.
-        assert!(!carries_image(0, false));
+    fn a_pointer_only_first_frame_does_not_carry_the_desktop() {
+        assert!(!carries_image(0, 0));
+        assert!(carries_image(42, 1));
+        assert!(carries_image(42, 2));
+        assert!(!carries_image(42, 0));
+        // A zero present time means only the pointer moved.
+        assert!(!carries_image(0, 1));
     }
 
     #[test]
