@@ -1,11 +1,12 @@
 //! The recording editor. Indexing and preview decoding run off the window thread.
+mod export;
 mod playback;
 mod strip;
 mod trim;
 
 use mdcap_media::preview_timing::composition_timing;
 use mdcap_model::{ids::CaptureId, journal::CaptureKind};
-use mdcap_mux::movie::Movie;
+use mdcap_mux::{cut::FrameBoundaries, movie::Movie};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::{
     chrome::{self, WinButton},
@@ -20,7 +21,6 @@ use playback::{
     Action, CleanPoints, Failure, Frame, PreviewClock, QUEUE_DEPTH, Reply, Worker, clean_points,
     latest_due,
 };
-use trim::{Cuts, Frames, Handle, Range, Saver, Snapshot, Trim};
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -35,6 +35,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use trim::{Cuts, Frames, Handle, Range, Saver, Snapshot, Trim};
 
 thread_local! {
     static EDITOR_WORKERS: RefCell<Vec<JoinHandle<()>>> = const { RefCell::new(Vec::new()) };
@@ -75,11 +76,14 @@ struct Clip {
     /// Every picture's time, for stepping and snapping.
     frames: Frames,
     keys: CleanPoints,
+    boundaries: FrameBoundaries,
+    export_name: String,
 }
 struct FragmentInfo {
     problem: Option<&'static str>,
     lost_bytes: u64,
     truncated_at_eof: bool,
+    whole_end: u64,
 }
 
 impl FragmentInfo {
@@ -117,11 +121,13 @@ impl State {
     }
 }
 enum Msg {
-    Loaded(State),
+    Loaded(Box<State>),
     Preview(Reply),
     Thumb(Reply),
     ThumbStopped,
     Saved(u64, io::Result<()>),
+    ExportProgress(u8),
+    Exported(Result<PathBuf, String>),
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -137,7 +143,47 @@ enum SaveStatus {
 struct SaveProgress {
     edit: u64,
     status: SaveStatus,
-    close_after_save: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ExportClose {
+    #[default]
+    Idle,
+    Waiting,
+    TimedOut,
+}
+
+#[derive(Default)]
+struct CloseProgress {
+    requested: bool,
+    force_trim: bool,
+    export: ExportClose,
+}
+
+impl CloseProgress {
+    fn can_close(&self, save: &SaveProgress, exporting: bool) -> bool {
+        self.requested
+            && (save.status == SaveStatus::Saved || self.force_trim)
+            && (!exporting || self.export == ExportClose::TimedOut)
+    }
+
+    fn begin_export_wait(&mut self, cancel: &AtomicBool) -> bool {
+        if self.export != ExportClose::Idle {
+            return false;
+        }
+        self.export = ExportClose::Waiting;
+        cancel.store(true, Ordering::Relaxed);
+        true
+    }
+
+    fn waiting_for_save(&self, save: &SaveProgress) -> bool {
+        self.requested && save.status == SaveStatus::Saving && !self.force_trim
+    }
+
+    fn on_save_deadline(&self, save: &SaveProgress) -> Option<&'static str> {
+        self.waiting_for_save(save)
+            .then_some("The trim save is taking longer than expected.")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -167,15 +213,6 @@ impl SaveProgress {
         };
         true
     }
-
-    fn close_is_waiting_for_save(&self) -> bool {
-        self.close_after_save && self.status == SaveStatus::Saving
-    }
-
-    fn on_save_deadline(&self) -> Option<&'static str> {
-        self.close_is_waiting_for_save()
-            .then_some("The trim save is taking longer than expected.")
-    }
 }
 struct Shell {
     id: CaptureId,
@@ -194,6 +231,12 @@ struct Shell {
     note: Option<String>,
     save_error: Option<String>,
     save: SaveProgress,
+    closing: CloseProgress,
+    exporting: Option<Arc<AtomicBool>>,
+    export_progress: u8,
+    export_folder: Option<PathBuf>,
+    export_note: Option<String>,
+    export_range: Option<Range>,
 }
 
 /// Checks cancellation before every bounded read and seek. An in-flight OS call cannot
@@ -237,6 +280,7 @@ fn read_movie<R: Read + Seek>(file: &mut R) -> io::Result<(Movie, Option<Fragmen
                         problem: f.problem,
                         lost_bytes: f.lost_bytes(),
                         truncated_at_eof: f.truncated_at_eof,
+                        whole_end: f.whole_end,
                     };
                     Ok((f.movie, Some(info)))
                 }
@@ -327,9 +371,19 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
         let cuts = trim::load(path.parent().unwrap_or(Path::new(".")));
         file.check()?;
         let frames = Frames::new(video, duration);
-        let keys = clean_points(video, || !file.cancel.load(Ordering::Relaxed))
+        let current = || !file.cancel.load(Ordering::Relaxed);
+        let keys =
+            clean_points(video, current).ok_or_else(|| io::Error::other("Indexing cancelled"))?;
+        let boundaries = FrameBoundaries::with_clean_points(video, Arc::clone(&keys), current)
             .ok_or_else(|| io::Error::other("Indexing cancelled"))?;
         file.check()?;
+        let original = capture
+            .copied_to
+            .as_ref()
+            .and_then(|p| Path::new(p).file_stem())
+            .and_then(|p| p.to_str())
+            .unwrap_or(&title);
+        let export_name = format!("{} (trimmed).mp4", mdcap_model::names::sanitize(original));
         Ok(State::Ready(Clip {
             path,
             movie: Arc::new(movie),
@@ -339,6 +393,8 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
             cuts,
             frames,
             keys,
+            boundaries,
+            export_name,
         }))
     })();
     result.unwrap_or_else(|e| State::Error(format!("Cannot read this recording: {e}")))
@@ -350,6 +406,8 @@ const OPEN_DEADLINE: &str = "open recording deadline";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const SAVE_DEADLINE: &str = "close after saving trim";
 const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
+const CLOSE_EXPORT: &str = "close export";
+const CLOSE_EXPORT_WAIT: Duration = Duration::from_secs(3);
 const DEFAULT_REFRESH: Duration = Duration::from_nanos(16_666_667);
 
 struct Transport {
@@ -427,7 +485,11 @@ type Placement = (Monitor, Option<Duration>);
 impl Cadence {
     /// The grid for the monitor the editor is on. `monitor` is its position and size in
     /// device pixels and, when its rate was read, that rate in one refresh.
-    fn read(now: Instant, monitor: Option<Placement>, compositor: Option<(Instant, Duration)>) -> Self {
+    fn read(
+        now: Instant,
+        monitor: Option<Placement>,
+        compositor: Option<(Instant, Duration)>,
+    ) -> Self {
         let (location, nominal) = monitor.unzip();
         let nominal = nominal.flatten();
         let (phase, period) = composition_grid(now, nominal, compositor);
@@ -506,7 +568,9 @@ impl Transport {
         if self.clock.is_some() {
             self.seek_target(self.media_time_now(now))
         } else {
-            self.displayed.as_ref().map_or(self.position, |frame| frame.pts)
+            self.displayed
+                .as_ref()
+                .map_or(self.position, |frame| frame.pts)
         }
     }
 
@@ -587,7 +651,9 @@ impl Transport {
             if self.seeking && !self.rebuilding_video {
                 self.position
             } else {
-                self.displayed.as_ref().map_or(self.position, |frame| frame.pts)
+                self.displayed
+                    .as_ref()
+                    .map_or(self.position, |frame| frame.pts)
             }
         })
     }
@@ -636,7 +702,10 @@ impl Transport {
             // where it is.
             let kept = self.kept();
             let inside = kept.contains(self.position);
-            let excluded = self.displayed.as_ref().is_some_and(|frame| !self.accepts_picture(frame.pts));
+            let excluded = self
+                .displayed
+                .as_ref()
+                .is_some_and(|frame| !self.accepts_picture(frame.pts));
             if !inside || excluded || self.error.is_some() {
                 self.seek(cx, if inside { self.position } else { kept.start });
             } else {
@@ -688,7 +757,8 @@ impl Transport {
             && !self.ended
             && let Some(worker) = &self.worker
         {
-            self.outstanding += worker.prefetch(QUEUE_DEPTH.saturating_sub(self.queue.len() + self.outstanding));
+            self.outstanding +=
+                worker.prefetch(QUEUE_DEPTH.saturating_sub(self.queue.len() + self.outstanding));
         }
     }
 
@@ -757,7 +827,10 @@ impl Transport {
         }
         let cadence = self.cadence.expect("the cadence was just read");
         let stop = clock.due(self.kept().end);
-        let due = self.queue.front().map_or(stop, |frame| clock.due(frame.pts));
+        let due = self
+            .queue
+            .front()
+            .map_or(stop, |frame| clock.due(frame.pts));
         let next = next_tick(now, cadence, due.min(stop));
         if self.next_tick != Some(next) {
             self.next_tick = Some(next);
@@ -776,6 +849,31 @@ impl State {
 }
 
 impl Shell {
+    fn new(id: CaptureId, root: io::Result<PathBuf>, pal: Palette) -> Self {
+        Self {
+            id,
+            root,
+            state: State::Loading { slow: false },
+            pal,
+            hover: None,
+            pressed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            transport: Transport::default(),
+            thumbs: strip::Thumbs::default(),
+            saver: None,
+            grab: None,
+            note: None,
+            save_error: None,
+            save: SaveProgress::default(),
+            closing: CloseProgress::default(),
+            exporting: None,
+            export_progress: 0,
+            export_folder: None,
+            export_note: None,
+            export_range: None,
+        }
+    }
+
     fn playback_failed(&mut self, cx: &mut Cx<'_, Msg>, failure: Failure) {
         if !matches!(self.state, State::Ready(_)) {
             return;
@@ -784,7 +882,9 @@ impl Shell {
         match failure {
             Failure::Cancelled => return,
             Failure::DecoderMissing(error) if transport.displayed.is_none() => {
-                let State::Ready(clip) = std::mem::replace(&mut self.state, State::Loading { slow: false }) else {
+                let State::Ready(clip) =
+                    std::mem::replace(&mut self.state, State::Loading { slow: false })
+                else {
                     return;
                 };
                 self.state = State::DecoderMissing(clip, error);
@@ -815,7 +915,8 @@ impl Shell {
             return;
         }
         let seeked = matches!(reply.action, Action::Seek(_));
-        if seeked && reply.result.is_err()
+        if seeked
+            && reply.result.is_err()
             && let Some(target) = transport.pending_seek.take()
         {
             transport.seek(cx, target);
@@ -840,14 +941,23 @@ impl Shell {
                     }
                     let resizing_at_end = transport.rebuilding_video
                         && transport.position == transport.kept().end
-                        && transport.displayed.as_ref().is_some_and(|old| transport.kept().contains(old.pts));
+                        && transport
+                            .displayed
+                            .as_ref()
+                            .is_some_and(|old| transport.kept().contains(old.pts));
                     if resizing_at_end && !transport.kept().contains(frame.pts) {
                         // Keep the last displayed picture if damage prevented its rebuild.
                     } else if !transport.accepts_picture(frame.pts) {
                         if let Some(target) = transport.answered() {
                             transport.seek(cx, target);
                         } else {
-                            self.playback_failed(cx, Failure::Playback("No playable picture at this position in the kept range.".into()));
+                            self.playback_failed(
+                                cx,
+                                Failure::Playback(
+                                    "No playable picture at this position in the kept range."
+                                        .into(),
+                                ),
+                            );
                             cx.request_redraw_all();
                         }
                         return;
@@ -883,7 +993,7 @@ impl Shell {
     }
 
     fn kick_thumbs(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.transport.play {
+        if self.transport.play || self.closing.requested {
             self.thumbs.cancel();
             return;
         }
@@ -934,9 +1044,13 @@ impl Shell {
                 let clip = self.state.clip().expect("an edited recording");
                 let dir = clip.path.parent().expect("recording folder").to_owned();
                 let proxy = cx.proxy();
-                self.saver = Some(Saver::start(dir, clip.cuts.clone(), move |edit, result| {
-                    proxy.send(Msg::Saved(edit, result));
-                })?);
+                self.saver = Some(Saver::start(
+                    dir,
+                    clip.cuts.clone(),
+                    move |edit, result| {
+                        proxy.send(Msg::Saved(edit, result));
+                    },
+                )?);
             }
             self.saver
                 .as_ref()
@@ -956,26 +1070,43 @@ impl Shell {
     }
 
     fn request_close(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.begin_close(cx, false);
+    }
+
+    fn begin_close(&mut self, cx: &mut Cx<'_, Msg>, force_trim: bool) {
+        let was_waiting = self.closing.waiting_for_save(&self.save);
+        self.closing.requested = true;
+        self.closing.force_trim |= force_trim;
         self.transport.pause(cx);
         self.release_handle(cx);
-        if self.save.status == SaveStatus::Saved {
-            close(cx);
-            return;
-        }
-        if self.save.status == SaveStatus::Failed {
+        if self.closing.force_trim {
+            cx.cancel_timer(SAVE_DEADLINE);
+            self.save_error = None;
+        } else if self.save.status == SaveStatus::Failed {
             self.save_trim(cx);
         }
-        self.save.close_after_save = self.save.status == SaveStatus::Saving;
-        if self.save.close_after_save {
-            self.save_error = None;
+        if self.closing.waiting_for_save(&self.save) && !was_waiting {
             cx.timer_at(SAVE_DEADLINE, cx.now() + SAVE_TIMEOUT);
         }
+        if let Some(cancel) = &self.exporting
+            && self.closing.begin_export_wait(cancel)
+        {
+            cx.timer_at(CLOSE_EXPORT, cx.now() + CLOSE_EXPORT_WAIT);
+        }
+        self.finish_close_if_ready(cx);
         cx.request_redraw_all();
+    }
+
+    fn finish_close_if_ready(&self, cx: &mut Cx<'_, Msg>) {
+        if self.closing.can_close(&self.save, self.exporting.is_some()) {
+            close(cx);
+        }
     }
 
     /// After a change of the range: saved, and a playing clock that finds itself outside
     /// the new range goes to the in point.
     fn edited(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.clear_export_result();
         self.save_trim(cx);
         let kept = self.transport.kept();
         if self.transport.play
@@ -989,8 +1120,13 @@ impl Shell {
 
     /// `I` or `O` at the picture on screen.
     fn mark(&mut self, cx: &mut Cx<'_, Msg>, handle: Handle) {
-        let Some(frames) = frames_of(&self.state) else { return };
-        let changed = self.transport.trim.mark(handle, self.transport.current_pts(), frames);
+        let Some(frames) = frames_of(&self.state) else {
+            return;
+        };
+        let changed = self
+            .transport
+            .trim
+            .mark(handle, self.transport.current_pts(), frames);
         if changed {
             self.edited(cx);
         }
@@ -1002,7 +1138,9 @@ impl Shell {
         if self.transport.play {
             self.transport.toggle(cx);
         }
-        let Some(frames) = frames_of(&self.state) else { return };
+        let Some(frames) = frames_of(&self.state) else {
+            return;
+        };
         let raw = self.transport.current_pts();
         let at = frames.floor(raw).unwrap_or(raw);
         let target = if forward {
@@ -1032,9 +1170,15 @@ impl Shell {
         let kept = self.transport.trim.range();
         let at = |t: i64| strip.x + strip.w * (t as f64 / self.transport.duration as f64) as f32;
         let (start, end) = (at(kept.start), at(kept.end));
-        let near = |hx: f32| (x - hx).abs() <= HANDLE_GRAB && y >= strip.y - 6. && y <= strip.bottom() + 6.;
+        let near = |hx: f32| {
+            (x - hx).abs() <= HANDLE_GRAB && y >= strip.y - 6. && y <= strip.bottom() + 6.
+        };
         let handle = match (near(start), near(end)) {
-            (true, true) => Some(if x <= start { Handle::Start } else { Handle::End }),
+            (true, true) => Some(if x <= start {
+                Handle::Start
+            } else {
+                Handle::End
+            }),
             (true, false) => Some(Handle::Start),
             (false, true) => Some(Handle::End),
             _ => None,
@@ -1048,7 +1192,11 @@ impl Shell {
                 Handle::Start => kept.start,
                 Handle::End => kept.end,
             };
-            self.grab = Some(HandleGrab { handle, pointer: x, edge });
+            self.grab = Some(HandleGrab {
+                handle,
+                pointer: x,
+                edge,
+            });
         } else if strip.contains(x, y) {
             self.transport.slider.press(timeline, x, timeline.cy());
             self.transport.seek_thumb(cx);
@@ -1059,7 +1207,9 @@ impl Shell {
     /// picture it would keep.
     fn drag_handle(&mut self, cx: &mut Cx<'_, Msg>, strip: Rect, x: f32) {
         let Some(grab) = self.grab else { return };
-        let Some(frames) = frames_of(&self.state) else { return };
+        let Some(frames) = frames_of(&self.state) else {
+            return;
+        };
         let handle = grab.handle;
         let t = grab.target(x, strip.w, self.transport.duration);
         let range = self.transport.trim.range();
@@ -1070,21 +1220,23 @@ impl Shell {
                 frames.nearest(t).map_or(t, |p| frames.in_edge(p)),
                 frames.latest_in(range.end),
             ),
-            Handle::End => (
-                frames.out_edge(t),
-                frames.earliest_out(range.start),
-            ),
+            Handle::End => (frames.out_edge(t), frames.earliest_out(range.start)),
         };
-        let (edge, limit) = if t == grab.edge { (t, Some(t)) } else { (edge, limit) };
+        let (edge, limit) = if t == grab.edge {
+            (t, Some(t))
+        } else {
+            (edge, limit)
+        };
         self.transport.trim.drag(handle, edge, limit);
-        if range == self.transport.trim.range() {
+        let new_range = self.transport.trim.range();
+        if range == new_range {
             return;
         }
-        let range = self.transport.trim.range();
         let shown = match handle {
-            Handle::Start => range.start,
-            Handle::End => frames.floor(range.end - 1).unwrap_or(range.end),
+            Handle::Start => new_range.start,
+            Handle::End => frames.floor(new_range.end - 1).unwrap_or(new_range.end),
         };
+        self.clear_export_result();
         self.transport.seek_latest(cx, shown);
         cx.request_redraw_all();
     }
@@ -1120,6 +1272,10 @@ fn guarded_load(f: impl FnOnce() -> State) -> State {
         State::Error("The recording could not be opened because the indexing worker failed.".into())
     })
 }
+fn guarded_export<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(io::Error::other("Export worker failed")))
+}
 fn close(cx: &mut Cx<'_, Msg>) {
     cx.hide_window();
     cx.exit();
@@ -1135,6 +1291,74 @@ fn caption(w: f32, b: WinButton) -> Rect {
     )
 }
 impl Shell {
+    fn clear_export_result(&mut self) {
+        self.export_note = None;
+        self.export_folder = None;
+        self.export_range = None;
+    }
+
+    fn export(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.closing.requested {
+            return;
+        }
+        if let Some(cancel) = &self.exporting {
+            cancel.store(true, Ordering::Relaxed);
+            cx.request_redraw_all();
+            return;
+        }
+        let Some(clip) = self.state.clip() else {
+            return;
+        };
+        let range = self.transport.kept();
+        let full = self.transport.trim.is_full();
+        let resolved = (!full).then(|| clip.boundaries.bounds(range.start, range.end));
+        if resolved.as_ref().is_some_and(Result::is_err) {
+            self.export_note = Some("No decodable frames in this range.".into());
+            self.export_folder = None;
+            cx.request_redraw_all();
+            return;
+        }
+        let resolved = resolved.and_then(Result::ok);
+        let (path, movie, name) = (
+            clip.path.clone(),
+            Arc::clone(&clip.movie),
+            clip.export_name.clone(),
+        );
+        let validated_end = clip
+            .fragmented
+            .as_ref()
+            .filter(|f| f.lost_bytes > 0 || f.problem.is_some())
+            .map(|f| f.whole_end);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.exporting = Some(cancel.clone());
+        self.export_progress = 0;
+        self.clear_export_result();
+        self.export_range = Some(range);
+        let proxy = cx.proxy();
+        std::thread::spawn(move || {
+            let result = guarded_export(|| {
+                mdcap_library::recordings_folder().and_then(|folder| {
+                    export::run_validated(
+                        &path,
+                        &folder,
+                        &name,
+                        &movie,
+                        range,
+                        full,
+                        validated_end,
+                        resolved,
+                        &cancel,
+                        |p| {
+                            proxy.send(Msg::ExportProgress(p));
+                        },
+                    )
+                })
+            });
+            proxy.send(Msg::Exported(result.map_err(|e| e.to_string())));
+        });
+        cx.request_redraw_all();
+    }
+
     fn on_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         let (w, h) = cx.size();
         let (play, timeline, _) = transport_rects(w, h);
@@ -1146,7 +1370,7 @@ impl Shell {
             Event::Theme { dark } => {
                 self.pal = if dark { DARK } else { LIGHT };
                 cx.set_dark(dark);
-                cx.set_backdrop(Backdrop::Mica, &self.pal);
+                cx.set_backdrop(Backdrop::Acrylic, &self.pal);
                 cx.request_redraw_all();
             }
             Event::PointerMove { x, y } => {
@@ -1185,9 +1409,23 @@ impl Shell {
                     } else {
                         cx.drag_window();
                     }
+                } else if self.closing.requested {
+                    // Keep the close controls available while save and export finish.
                 } else if ready && export_rect(w).contains(x, y) {
-                    self.note = Some("Export comes in the next version.".into());
-                    cx.request_redraw_all();
+                    self.export(cx);
+                } else if ready
+                    && self.export_folder.is_some()
+                    && self.save_error.is_none()
+                    && self.note.is_none()
+                    && self.exporting.is_none()
+                    && y >= h - 30.
+                {
+                    let folder = self.export_folder.clone().unwrap();
+                    std::thread::spawn(move || {
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(folder)
+                            .spawn();
+                    });
                 } else if ready && play.contains(x, y) {
                     self.transport.play_pressed = true;
                     cx.request_redraw_all();
@@ -1232,10 +1470,13 @@ impl Shell {
             Event::CloseRequested => self.request_close(cx),
             Event::Key(k)
                 if k.name == Some(KeyName::Char('w'))
-                    && k.mods.ctrl && k.mods.shift && !k.mods.alt
-                    && self.save.status != SaveStatus::Saved && self.save_error.is_some() =>
+                    && k.mods.ctrl
+                    && k.mods.shift
+                    && !k.mods.alt
+                    && self.save.status != SaveStatus::Saved
+                    && self.save_error.is_some() =>
             {
-                close(cx)
+                self.begin_close(cx, true)
             }
             Event::Key(k)
                 if k.name == Some(KeyName::Escape)
@@ -1248,6 +1489,7 @@ impl Shell {
             }
             Event::Key(k)
                 if ready
+                    && !self.closing.requested
                     && !k.repeat
                     && k.name == Some(KeyName::Space)
                     && !k.mods.ctrl
@@ -1255,13 +1497,17 @@ impl Shell {
             {
                 self.transport.toggle(cx)
             }
-            Event::Key(k) if ready && !k.mods.alt => {
+            Event::Key(k) if ready && !self.closing.requested && !k.mods.alt => {
                 let plain = !k.mods.ctrl && !k.mods.shift;
                 // A handle in hand is not disturbed by the keyboard.
                 let free = self.grab.is_none();
                 match k.name {
-                    Some(KeyName::Char('i')) if plain && !k.repeat && free => self.mark(cx, Handle::Start),
-                    Some(KeyName::Char('o')) if plain && !k.repeat && free => self.mark(cx, Handle::End),
+                    Some(KeyName::Char('i')) if plain && !k.repeat && free => {
+                        self.mark(cx, Handle::Start)
+                    }
+                    Some(KeyName::Char('o')) if plain && !k.repeat && free => {
+                        self.mark(cx, Handle::End)
+                    }
                     Some(KeyName::Left) if !k.mods.ctrl && free => self.step(cx, false),
                     Some(KeyName::Right) if !k.mods.ctrl && free => self.step(cx, true),
                     Some(KeyName::Char('z')) if k.mods.ctrl && !k.mods.shift => self.undo(cx),
@@ -1288,20 +1534,26 @@ impl Shell {
 impl App for Shell {
     type Message = Msg;
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        cx.set_backdrop(Backdrop::Mica, &self.pal);
+        cx.set_backdrop(Backdrop::Acrylic, &self.pal);
         let proxy = cx.proxy();
         let id = self.id;
-        let root = self.root.as_ref().map(Clone::clone).map_err(ToString::to_string);
+        let root = self
+            .root
+            .as_ref()
+            .map(Clone::clone)
+            .map_err(ToString::to_string);
         let cancel = Arc::clone(&self.cancel);
         // The worker owns only read-only inputs. Detach it so that stalled I/O cannot
         // keep the editor alive after close.
-        let started = std::thread::Builder::new().name("recording index".into()).spawn(move || {
-            let state = guarded_load(|| match root {
-                Ok(root) => load(&root, id, cancel),
-                Err(e) => State::Error(format!("Cannot open the library: {e}")),
+        let started = std::thread::Builder::new()
+            .name("recording index".into())
+            .spawn(move || {
+                let state = guarded_load(|| match root {
+                    Ok(root) => load(&root, id, cancel),
+                    Err(e) => State::Error(format!("Cannot open the library: {e}")),
+                });
+                proxy.send(Msg::Loaded(Box::new(state)));
             });
-            proxy.send(Msg::Loaded(state));
-        });
         match started {
             Ok(worker) => {
                 track_worker(worker);
@@ -1314,7 +1566,7 @@ impl App for Shell {
         let state = match msg {
             Msg::Loaded(state) if matches!(self.state, State::Loading { .. }) => {
                 cx.cancel_timer(OPEN_DEADLINE);
-                state
+                *state
             }
             Msg::Loaded(_) => return,
             Msg::Preview(reply) => {
@@ -1343,16 +1595,46 @@ impl App for Shell {
                 match result {
                     Ok(()) => {
                         self.save_error = None;
-                        if std::mem::take(&mut self.save.close_after_save) {
-                            close(cx);
-                            return;
-                        }
                         self.note = None;
                     }
                     Err(e) => {
-                        self.save.close_after_save = false;
                         self.save_error = Some(format!("The trim could not be saved: {e}"));
                     }
+                }
+                self.finish_close_if_ready(cx);
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::ExportProgress(progress) => {
+                self.export_progress = progress;
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::Exported(result) => {
+                let cancelled = self
+                    .exporting
+                    .take()
+                    .is_some_and(|c| c.load(Ordering::Relaxed));
+                if self.closing.requested {
+                    cx.cancel_timer(CLOSE_EXPORT);
+                    self.finish_close_if_ready(cx);
+                    cx.request_redraw_all();
+                    return;
+                }
+                if self.export_range.take().is_none() {
+                    cx.request_redraw_all();
+                    return;
+                }
+                match result {
+                    Ok(path) => {
+                        self.export_folder = path.parent().map(Path::to_path_buf);
+                        self.export_note = Some(format!(
+                            "Exported {} — click here to open the folder.",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                    Err(_) if cancelled => self.export_note = Some("Export cancelled.".into()),
+                    Err(e) => self.export_note = Some(format!("Export failed: {e}")),
                 }
                 cx.request_redraw_all();
                 return;
@@ -1360,7 +1642,7 @@ impl App for Shell {
         };
         if matches!(state, State::Screenshot) {
             eprintln!("screenshot editor not built yet");
-            close(cx);
+            self.request_close(cx);
             return;
         }
         self.state = state;
@@ -1376,11 +1658,15 @@ impl App for Shell {
             self.transport.position = self.transport.trim.range().start;
             match &clip.cuts.cuts {
                 Cuts::Corrupt(why) => {
-                    self.note = Some(format!("cuts.txt could not be understood ({why}); the whole clip is shown."));
+                    self.note = Some(format!(
+                        "cuts.txt could not be understood ({why}); the whole clip is shown."
+                    ));
                 }
                 Cuts::Unreadable(why) => {
                     // The file may be fine: nothing is written until it can be read.
-                    self.note = Some(format!("cuts.txt could not be read ({why}). Existing cuts will be preserved."));
+                    self.note = Some(format!(
+                        "cuts.txt could not be read ({why}). Existing cuts will be preserved."
+                    ));
                 }
                 _ => {}
             }
@@ -1407,14 +1693,20 @@ impl App for Shell {
         cx.request_redraw_all();
     }
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
-        if name == PRESENT {
+        if name == CLOSE_EXPORT && self.closing.export == ExportClose::Waiting {
+            self.closing.export = ExportClose::TimedOut;
+            self.finish_close_if_ready(cx);
+            cx.request_redraw_all();
+        } else if name == PRESENT {
             self.transport.refresh(cx);
             self.kick_thumbs(cx);
         }
         if name == OPEN_DEADLINE && self.state.note_slow_open() {
             cx.request_redraw_all();
         }
-        if name == SAVE_DEADLINE && let Some(warning) = self.save.on_save_deadline() {
+        if name == SAVE_DEADLINE
+            && let Some(warning) = self.closing.on_save_deadline(&self.save)
+        {
             self.save_error = Some(warning.into());
             cx.request_redraw_all();
         }
@@ -1480,10 +1772,19 @@ impl App for Shell {
             w - 140.,
         );
         if matches!(self.state, State::Ready(_)) {
-            // R25 adds the export; until then the button stands here, disabled.
             let export = export_rect(w);
             p.frame(export, 6., pal.bar, pal.line);
-            p.text_center(Face::Semibold, 12., export, "Export", pal.faint);
+            p.text_center(
+                Face::Semibold,
+                12.,
+                export,
+                if self.exporting.is_some() {
+                    "Cancel"
+                } else {
+                    "Export"
+                },
+                pal.text,
+            );
         }
         let preview = preview_rect(w, h);
         draw_preview(
@@ -1493,7 +1794,11 @@ impl App for Shell {
             &self.state,
             self.transport.displayed.as_ref(),
         );
-        let warning = self.state.clip().and_then(|clip| clip.fragmented.as_ref()).and_then(FragmentInfo::warning);
+        let warning = self
+            .state
+            .clip()
+            .and_then(|clip| clip.fragmented.as_ref())
+            .and_then(FragmentInfo::warning);
         if let Some(error) = self.transport.error.as_deref().or(warning.as_deref()) {
             p.text(
                 Face::Ui,
@@ -1555,6 +1860,8 @@ impl App for Shell {
                 pal.muted,
                 time.w,
             );
+        } else if self.closing.requested || self.save_error.is_some() {
+            self.draw_footer(p, strip_rect(w, h), h, String::new);
         }
     }
 }
@@ -1587,6 +1894,7 @@ impl Shell {
         let pal = self.pal;
         let transport = &self.transport;
         if transport.duration <= 0 || strip.w <= 0. {
+            self.draw_footer(p, strip, h, String::new);
             return;
         }
         let at = |t: i64| strip.x + strip.w * (t as f64 / transport.duration as f64) as f32;
@@ -1596,66 +1904,133 @@ impl Shell {
         if !tiles.is_empty() {
             let cell = strip.w / tiles.len() as f32;
             for (i, tile) in tiles.iter().enumerate() {
-                let (Some(picture), cell) = (tile, Rect::new(strip.x + i as f32 * cell, strip.y, cell, strip.h)) else {
+                let (Some(picture), cell) = (
+                    tile,
+                    Rect::new(strip.x + i as f32 * cell, strip.y, cell, strip.h),
+                ) else {
                     continue;
                 };
                 let (x, y, right, bottom) = p.dev_rect(cell);
                 let (pw, ph) = (picture.width as i32, picture.height as i32);
                 let inner = p.clip(cell);
-                p.blit(picture, 0, ph, x + (right - x - pw) / 2, y + (bottom - y - ph) / 2);
+                p.blit(
+                    picture,
+                    0,
+                    ph,
+                    x + (right - x - pw) / 2,
+                    y + (bottom - y - ph) / 2,
+                );
                 p.restore(inner);
             }
         }
         let kept = transport.kept();
         let (start, end) = (at(kept.start), at(kept.end));
+        let actual = if self.transport.trim.is_full() {
+            Some((0, 0, 0, self.transport.duration))
+        } else {
+            self.state
+                .clip()
+                .and_then(|c| c.boundaries.bounds(kept.start, kept.end).ok())
+        };
+        let (shown_start, shown_end) = actual.map_or((start, end), |(_, _, a, b)| (at(a), at(b)));
         // What is trimmed away is dimmed.
-        for cut in [Rect::new(strip.x, strip.y, start - strip.x, strip.h), Rect::new(end, strip.y, strip.right() - end, strip.h)] {
+        for cut in [
+            Rect::new(strip.x, strip.y, shown_start - strip.x, strip.h),
+            Rect::new(shown_end, strip.y, strip.right() - shown_end, strip.h),
+        ] {
             if cut.w > 0. {
                 p.fill_a(cut, pal.pane, 0.78);
             }
         }
         p.restore(clip);
-        p.fill(Rect::new(start, strip.y - 2., (end - start).max(0.), 2.), pal.accent);
-        p.fill(Rect::new(start, strip.bottom(), (end - start).max(0.), 2.), pal.accent);
+        p.fill(
+            Rect::new(start, strip.y - 2., (end - start).max(0.), 2.),
+            pal.accent,
+        );
+        p.fill(
+            Rect::new(start, strip.bottom(), (end - start).max(0.), 2.),
+            pal.accent,
+        );
         for x in [start, end] {
             let handle = Rect::new(x - HANDLE_W / 2., strip.y - 4., HANDLE_W, strip.h + 8.);
             p.rbox(handle, 3., pal.accent);
-            p.rbox(Rect::new(handle.cx() - 1., handle.cy() - 8., 2., 16.), 1., pal.on_accent);
+            p.rbox(
+                Rect::new(handle.cx() - 1., handle.cy() - 8., 2., 16.),
+                1.,
+                pal.on_accent,
+            );
+        }
+        if let Some((_, _, snapped, _)) = actual {
+            p.fill(
+                Rect::new(at(snapped) - 1., strip.y - 4., 2., strip.h + 8.),
+                pal.warn,
+            );
         }
         let head = transport
             .displayed
             .as_ref()
             .map_or(transport.position, |frame| frame.pts);
-        p.fill(Rect::new(at(head) - 1., strip.y - 6., 2., strip.h + 12.), pal.text);
-        let line = if let Some(error) = &self.save_error {
-            error.clone()
-        } else if self.save.close_is_waiting_for_save() {
-            "Saving trim before closing…".into()
-        } else if let Some(note) = &self.note {
-            note.clone()
-        } else {
-            format!(
-                "Keep {:.3} to {:.3} s ({:.3} s)      I and O set the in and out points      Left and Right step a picture      Ctrl+Z undoes, Ctrl+Y redoes",
-                kept.start as f64 / TICKS_PER_SECOND,
-                kept.end as f64 / TICKS_PER_SECOND,
-                (kept.end - kept.start) as f64 / TICKS_PER_SECOND,
+        p.fill(
+            Rect::new(at(head) - 1., strip.y - 6., 2., strip.h + 12.),
+            pal.text,
+        );
+        self.draw_footer(p, strip, h, || {
+            actual.map_or_else(
+                || "No decodable frames in this range".into(),
+                |(_, _, a, b)| {
+                    format!(
+                        "Export: {:.3} to {:.3} s (preceding keyframe; audio uses whole packets)",
+                        a as f64 / TICKS_PER_SECOND,
+                        b as f64 / TICKS_PER_SECOND
+                    )
+                },
             )
-        };
-        let warn = self.save_error.is_some() || self.note.is_some();
+        });
+    }
+
+    fn footer_status(&self) -> Option<String> {
+        if let Some(error) = &self.save_error {
+            Some(error.clone())
+        } else if self.closing.waiting_for_save(&self.save) {
+            Some("Saving trim before closing…".into())
+        } else if let Some(cancel) = &self.exporting {
+            let status = if cancel.load(Ordering::Relaxed) {
+                "Cancelling export…".into()
+            } else {
+                format!("Exporting {}% — press Cancel to stop", self.export_progress)
+            };
+            Some(status)
+        } else {
+            self.note.clone().or_else(|| self.export_note.clone())
+        }
+    }
+
+    fn draw_footer(&self, p: &mut Painter, strip: Rect, h: f32, idle: impl FnOnce() -> String) {
+        let pal = self.pal;
+        let status = self.footer_status();
+        let warn = status.is_some();
+        let line = status.unwrap_or_else(idle);
+        let offer_force = self.save_error.is_some()
+            && self.save.status != SaveStatus::Saved
+            && !self.closing.force_trim;
         p.text(
             Face::Ui,
             12.,
             strip.x - slider::THUMB / 2.,
-            h - if self.save_error.is_some() { 25. } else { 14. },
+            h - if offer_force { 25. } else { 14. },
             &line,
             if warn { pal.warn } else { pal.muted },
             (strip.w + slider::THUMB).max(0.),
         );
-        if self.save_error.is_some() && self.save.status != SaveStatus::Saved {
+        if offer_force {
             p.text(
-                Face::Ui, 12., strip.x - slider::THUMB / 2., h - 11.,
+                Face::Ui,
+                12.,
+                strip.x - slider::THUMB / 2.,
+                h - 11.,
                 "Ctrl+Shift+W closes without waiting for the trim to save.",
-                pal.warn, (strip.w + slider::THUMB).max(0.),
+                pal.warn,
+                (strip.w + slider::THUMB).max(0.),
             );
         }
     }
@@ -1672,7 +2047,12 @@ fn transport_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
 
 fn preview_rect(w: f32, h: f32) -> Rect {
     let top = chrome::TITLE_H + 44.;
-    Rect::new(24., top + 24., (w - 48.).max(0.), (h - top - BOTTOM).max(0.))
+    Rect::new(
+        24.,
+        top + 24.,
+        (w - 48.).max(0.),
+        (h - top - BOTTOM).max(0.),
+    )
 }
 
 fn device_bounds(rect: Rect, scale: f32) -> (u32, u32) {
@@ -1748,6 +2128,9 @@ fn paint_picture(
 }
 impl Drop for Shell {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.exporting {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
@@ -1768,22 +2151,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     };
     let root = library.map_or_else(mdcap_library::default_root, Ok);
     let dark = platform::system_is_dark();
-    let shell = Shell {
-        id,
-        root,
-        state: State::Loading { slow: false },
-        cancel: Arc::new(AtomicBool::new(false)),
-        pal: if dark { DARK } else { LIGHT },
-        hover: None,
-        pressed: None,
-        transport: Transport::default(),
-        thumbs: strip::Thumbs::default(),
-        saver: None,
-        grab: None,
-        note: None,
-        save_error: None,
-        save: SaveProgress::default(),
-    };
+    let shell = Shell::new(id, root, if dark { DARK } else { LIGHT });
     match host::run(
         Config::new("mdcap")
             .size(1000., 700.)
@@ -1803,6 +2171,102 @@ pub fn run(args: Vec<OsString>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_requests_cancel_once_and_has_a_bounded_deadline() {
+        let cancel = AtomicBool::new(false);
+        let mut closing = CloseProgress::default();
+        assert!(closing.begin_export_wait(&cancel));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!closing.begin_export_wait(&cancel));
+        assert_eq!(CLOSE_EXPORT_WAIT, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn close_waits_for_both_latest_trim_and_export() {
+        let mut closing = CloseProgress {
+            requested: true,
+            ..CloseProgress::default()
+        };
+        let cancel = AtomicBool::new(false);
+        assert!(closing.begin_export_wait(&cancel));
+        let mut save = SaveProgress {
+            edit: 2,
+            status: SaveStatus::Saving,
+        };
+        assert!(!save.acknowledge(1, &Ok(())));
+        assert!(!closing.can_close(&save, true));
+        assert!(
+            !closing.can_close(&save, false),
+            "export finished before save"
+        );
+        assert!(save.acknowledge(2, &Err(io::Error::other("disk error"))));
+        assert!(
+            !closing.can_close(&save, false),
+            "export finished but save failed"
+        );
+        assert!(
+            !closing.can_close(&save, true),
+            "export still running and save failed"
+        );
+
+        closing.force_trim = true;
+        assert!(
+            !closing.can_close(&save, true),
+            "forcing trim still waits for export"
+        );
+        assert!(closing.can_close(&save, false));
+        closing.force_trim = false;
+        closing.export = ExportClose::TimedOut;
+        assert!(
+            !closing.can_close(&save, true),
+            "export timed out but save failed"
+        );
+        save.status = SaveStatus::Saving;
+        save.edit = 3;
+        assert!(
+            !closing.can_close(&save, true),
+            "export timed out but save is still pending"
+        );
+        assert!(save.acknowledge(3, &Ok(())));
+        assert!(closing.can_close(&save, true));
+
+        closing.export = ExportClose::Waiting;
+        assert!(
+            !closing.can_close(&save, true),
+            "save completed before export"
+        );
+        assert!(closing.can_close(&save, false));
+    }
+
+    #[test]
+    fn export_feedback_clears_with_trim_and_save_errors_win() {
+        let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), LIGHT);
+        shell.export_folder = Some(PathBuf::from("folder"));
+        shell.export_note = Some("Exported".into());
+        shell.export_range = Some(Range { start: 0, end: 10 });
+        assert_eq!(shell.footer_status().as_deref(), Some("Exported"));
+        shell.save_error = Some("save error".into());
+        shell.note = Some("note".into());
+        shell.exporting = Some(Arc::new(AtomicBool::new(false)));
+        assert_eq!(shell.footer_status().as_deref(), Some("save error"));
+        shell.clear_export_result();
+        assert!(
+            shell.export_note.is_none()
+                && shell.export_folder.is_none()
+                && shell.export_range.is_none()
+        );
+        shell.save_error = None;
+        shell.note = None;
+        shell.exporting = None;
+        shell.export_note = Some("No decodable frames".into());
+        shell.clear_export_result();
+        assert_eq!(shell.footer_status(), None);
+    }
+    #[test]
+    fn export_panic_becomes_completion_error() {
+        let error = guarded_export::<()>(|| panic!("export panic")).unwrap_err();
+        assert_eq!(error.to_string(), "Export worker failed");
+    }
     use mdcap_model::journal::{self, CaptureKind, Record};
     use std::fs;
     struct Fixture(PathBuf);
@@ -2039,7 +2503,10 @@ mod tests {
                     Backend::Software => assert_eq!(first.path, PicturePath::Processor),
                     Backend::HardwareMft => {}
                 }
-                eprintln!("Media Foundation {:?} via {:?} for {size:?}", first.backend, first.path);
+                eprintln!(
+                    "Media Foundation {:?} via {:?} for {size:?}",
+                    first.backend, first.path
+                );
                 if !fragmented {
                     firsts.push((first.backend, first.picture.pixels.clone()));
                 }
@@ -2276,7 +2743,10 @@ mod tests {
                 last = tick;
             }
         }
-        assert!((1439..=1440).contains(&wakes), "{wakes} wakes in ten seconds");
+        assert!(
+            (1439..=1440).contains(&wakes),
+            "{wakes} wakes in ten seconds"
+        );
     }
 
     #[test]
@@ -2300,20 +2770,33 @@ mod tests {
         let blank = start + Duration::from_millis(3);
         // Agrees with the monitor within half a millisecond: its phase is used.
         assert_eq!(
-            composition_grid(start, Some(period + Duration::from_micros(400)), Some((blank, period))),
+            composition_grid(
+                start,
+                Some(period + Duration::from_micros(400)),
+                Some((blank, period))
+            ),
             (blank, period)
         );
         // The compositor times another monitor: the monitor's rate, counted from now.
         let slow = Duration::from_nanos(16_666_667);
-        assert_eq!(composition_grid(start, Some(slow), Some((blank, period))), (start, slow));
+        assert_eq!(
+            composition_grid(start, Some(slow), Some((blank, period))),
+            (start, slow)
+        );
         // No monitor and no compositor.
-        assert_eq!(composition_grid(start, None, None), (start, DEFAULT_REFRESH));
+        assert_eq!(
+            composition_grid(start, None, None),
+            (start, DEFAULT_REFRESH)
+        );
         assert_eq!(
             composition_grid(start, None, Some((blank, Duration::ZERO))),
             (start, DEFAULT_REFRESH)
         );
         // No monitor: the compositor's own grid.
-        assert_eq!(composition_grid(start, None, Some((blank, period))), (blank, period));
+        assert_eq!(
+            composition_grid(start, None, Some((blank, period))),
+            (blank, period)
+        );
     }
 
     #[test]
@@ -2575,9 +3058,13 @@ mod tests {
     #[test]
     fn video_rebuild_keeps_the_running_clock_and_advances_the_generation() {
         let now = Instant::now();
-        let worker = Worker::start(PathBuf::new(), Arc::new(Movie { tracks: vec![] }), |_| {}).unwrap();
+        let worker =
+            Worker::start(PathBuf::new(), Arc::new(Movie { tracks: vec![] }), |_| {}).unwrap();
         let mut transport = Transport {
-            clock: Some(PreviewClock { started: now, pts: 20 }),
+            clock: Some(PreviewClock {
+                started: now,
+                pts: 20,
+            }),
             worker: Some(worker),
             play: true,
             duration: 100,
@@ -2600,14 +3087,23 @@ mod tests {
     fn backward_step_jumps_over_the_skipped_gop() {
         let fixture = Fixture::new();
         let id = CaptureId::new(908, 0);
-        fixture.add(id, include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"));
+        fixture.add(
+            id,
+            include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"),
+        );
         let clip = ready(&fixture, id);
         let frames = &clip.frames;
         let first = frames.first().unwrap();
         let start = frames.next(first).unwrap();
         let recovered = frames.next(start).unwrap();
-        assert_eq!(previous_playable_frame(frames, recovered, None), Some(start));
-        assert_eq!(previous_playable_frame(frames, recovered, Some((start, recovered))), Some(first));
+        assert_eq!(
+            previous_playable_frame(frames, recovered, None),
+            Some(start)
+        );
+        assert_eq!(
+            previous_playable_frame(frames, recovered, Some((start, recovered))),
+            Some(first)
+        );
     }
 
     #[test]
@@ -2623,7 +3119,9 @@ mod tests {
                 assert!(Instant::now() < until);
                 std::thread::yield_now();
             }
-        }).join().unwrap();
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -2654,7 +3152,11 @@ mod tests {
 
     #[test]
     fn a_handle_grab_preserves_the_pointer_offset() {
-        let grab = HandleGrab { handle: Handle::End, pointer: 508., edge: 5_000 };
+        let grab = HandleGrab {
+            handle: Handle::End,
+            pointer: 508.,
+            edge: 5_000,
+        };
         assert_eq!(grab.target(508., 1_000., 10_000), 5_000);
         assert_eq!(grab.target(500., 1_000., 10_000), 4_920);
     }
@@ -2662,7 +3164,12 @@ mod tests {
     #[test]
     fn close_requires_acknowledgement_for_the_latest_trim() {
         let mut save = SaveProgress {
-            edit: 2, status: SaveStatus::Saving, close_after_save: true,
+            edit: 2,
+            status: SaveStatus::Saving,
+        };
+        let closing = CloseProgress {
+            requested: true,
+            ..CloseProgress::default()
         };
         assert!(!save.acknowledge(1, &Ok(())));
         assert!(save.status == SaveStatus::Saving);
@@ -2671,10 +3178,10 @@ mod tests {
         assert!(!save.acknowledge(2, &Ok(())));
         save.edit = 3;
         save.status = SaveStatus::Saving;
-        assert!(save.on_save_deadline().is_some());
+        assert!(closing.on_save_deadline(&save).is_some());
         assert!(save.acknowledge(3, &Ok(())));
         assert!(save.status == SaveStatus::Saved);
-        assert!(save.close_after_save);
+        assert!(closing.can_close(&save, false));
     }
 
     #[test]
@@ -2698,7 +3205,8 @@ mod tests {
         let (send, replies) = std::sync::mpsc::channel();
         let saver = Saver::start(dir.clone(), clip.cuts.clone(), move |edit, result| {
             send.send((edit, result)).unwrap();
-        }).unwrap();
+        })
+        .unwrap();
         let save = |edit, range| {
             saver.save(edit, range).unwrap();
             let (answered, result) = replies.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2721,7 +3229,11 @@ mod tests {
         };
         assert_eq!(saved, wanted);
         assert_eq!(Trim::new(reopened.duration, Some(saved)).range(), wanted);
-        assert_eq!(fs::read(&reopened.path).unwrap(), source, "the source file is never modified");
+        assert_eq!(
+            fs::read(&reopened.path).unwrap(),
+            source,
+            "the source file is never modified"
+        );
         // Playback of the kept range: it starts at the in point, from outside it, and
         // does not begin at the end of one.
         let kept = Trim::new(reopened.duration, Some(saved)).range();
@@ -2778,7 +3290,10 @@ mod tests {
             "--library".into(),
             "custom library".into(),
         ];
-        assert_eq!(open_args(&args), Some((id, Some(PathBuf::from("custom library")))));
+        assert_eq!(
+            open_args(&args),
+            Some((id, Some(PathBuf::from("custom library"))))
+        );
         assert_eq!(open_args(&args[..2]), Some((id, None)));
         assert_eq!(open_args(&args[..3]), None);
     }
@@ -2786,9 +3301,16 @@ mod tests {
     fn unverified_clip_with_part_waits_for_recovery() {
         let f = Fixture::new();
         let id = CaptureId::new(42, 0);
-        f.add(id, include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"));
+        f.add(
+            id,
+            include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"),
+        );
         let path = mdcap_library::recording_clip(&f.0, id).unwrap().unwrap();
-        fs::write(path.with_file_name(mdcap_library::PART_FILE), b"source part").unwrap();
+        fs::write(
+            path.with_file_name(mdcap_library::PART_FILE),
+            b"source part",
+        )
+        .unwrap();
         assert!(matches!(
             load(&f.0, id, Arc::new(AtomicBool::new(false))),
             State::Unfinished
@@ -2946,22 +3468,8 @@ mod tests {
         assert!(reader.read(&mut [0; 1]).is_err());
         assert!(reader.seek(SeekFrom::Start(0)).is_err());
         let cancel = Arc::new(AtomicBool::new(false));
-        let shell = Shell {
-            id: CaptureId::new(0, 0),
-            root: Ok(PathBuf::new()),
-            state: State::Loading { slow: false },
-            pal: LIGHT,
-            hover: None,
-            pressed: None,
-            cancel: cancel.clone(),
-            transport: Transport::default(),
-            thumbs: strip::Thumbs::default(),
-            saver: None,
-            grab: None,
-            note: None,
-            save_error: None,
-            save: SaveProgress::default(),
-        };
+        let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), LIGHT);
+        shell.cancel = cancel.clone();
         drop(shell);
         assert!(cancel.load(Ordering::Relaxed));
     }

@@ -179,7 +179,11 @@ impl Trim {
             }
             Handle::End => {
                 let end = t.clamp(span, self.duration);
-                let start = if end - self.range.start < span { 0 } else { self.range.start };
+                let start = if end - self.range.start < span {
+                    0
+                } else {
+                    self.range.start
+                };
                 Range { start, end }
             }
         };
@@ -338,7 +342,10 @@ impl Frames {
         let start = range.start.clamp(0, self.end);
         let end = range.end.clamp(0, self.end);
         if end <= start {
-            return Range { start: 0, end: self.end };
+            return Range {
+                start: 0,
+                end: self.end,
+            };
         }
         if let Some(pts) = self.after(start - 1).filter(|&pts| pts < end) {
             return Range {
@@ -347,8 +354,14 @@ impl Frames {
             };
         }
         match self.floor(start).or_else(|| self.first()) {
-            Some(pts) => Range { start: self.in_edge(pts), end: self.frame_end(pts) },
-            None => Range { start: 0, end: self.end },
+            Some(pts) => Range {
+                start: self.in_edge(pts),
+                end: self.frame_end(pts),
+            },
+            None => Range {
+                start: 0,
+                end: self.end,
+            },
         }
     }
 
@@ -491,14 +504,18 @@ struct TrimConflict;
 
 impl std::fmt::Display for TrimConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("cuts.txt changed since it was read. Reopen the recording to load the saved trim.")
+        f.write_str(
+            "cuts.txt changed since it was read. Reopen the recording to load the saved trim.",
+        )
     }
 }
 
 impl std::error::Error for TrimConflict {}
 
 pub(super) fn is_conflict(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|cause| cause.is::<TrimConflict>())
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<TrimConflict>())
 }
 
 fn save(dir: &Path, range: Option<Range>, snapshot: &mut Snapshot) -> io::Result<()> {
@@ -562,7 +579,9 @@ impl Saver {
     }
 
     pub fn save(&self, edit: u64, range: Option<Range>) -> io::Result<()> {
-        self.sender.send((edit, range)).map_err(|_| io::Error::other("The trim save worker stopped."))
+        self.sender
+            .send((edit, range))
+            .map_err(|_| io::Error::other("The trim save worker stopped."))
     }
 }
 
@@ -874,7 +893,12 @@ mod tests {
         let leftover = d.join(format!("{FILE_NAME}.{}.0.tmp", std::process::id()));
         fs::write(&leftover, "old").unwrap();
         let range = Range { start: 3, end: 9 };
-        write_atomic(&d.join(FILE_NAME), render(range).as_bytes(), &AtomicU64::new(0)).unwrap();
+        write_atomic(
+            &d.join(FILE_NAME),
+            render(range).as_bytes(),
+            &AtomicU64::new(0),
+        )
+        .unwrap();
         assert_eq!(load(&d).cuts, Cuts::Range(range));
         assert_eq!(fs::read(&leftover).unwrap(), b"old");
         fs::remove_dir_all(&d).unwrap();
@@ -899,7 +923,8 @@ mod tests {
         fs::create_dir(d.join(CORRUPT_NAME)).unwrap();
         fs::write(d.join(CORRUPT_NAME).join("x"), "x").unwrap();
         let (tx, rx) = mpsc::channel();
-        let saver = Saver::start(d.clone(), load(&d), move |_, r| tx.send(r.is_ok()).unwrap()).unwrap();
+        let saver =
+            Saver::start(d.clone(), load(&d), move |_, r| tx.send(r.is_ok()).unwrap()).unwrap();
         saver.save(1, Some(Range { start: 1, end: 2 })).unwrap();
         assert!(!rx.recv().unwrap());
         assert_eq!(fs::read_to_string(d.join(FILE_NAME)).unwrap(), "garbage");
@@ -978,9 +1003,21 @@ mod tests {
         let frames = Frames::new(&track, 210_000);
         let mut trim = Trim::new(210_000, None);
         assert!(trim.mark(Handle::End, 0, &frames));
-        assert_eq!(trim.range(), Range { start: 0, end: 70_000 });
+        assert_eq!(
+            trim.range(),
+            Range {
+                start: 0,
+                end: 70_000
+            }
+        );
         assert!(trim.mark(Handle::Start, 140_000, &frames));
-        assert_eq!(trim.range(), Range { start: 140_000, end: 210_000 });
+        assert_eq!(
+            trim.range(),
+            Range {
+                start: 140_000,
+                end: 210_000
+            }
+        );
         assert_eq!(frames.out_edge(140_000), 140_000);
     }
 
@@ -990,11 +1027,29 @@ mod tests {
         let frames = Frames::new(&track, 1_500_000);
         let mut trim = Trim::new(1_500_000, None);
         assert!(trim.mark(Handle::End, 0, &frames));
-        assert_eq!(trim.range(), Range { start: 0, end: 830_000 });
-        assert_eq!(frames.normalize(Range { start: 0, end: 500_000 }), trim.range());
         assert_eq!(
-            frames.normalize(Range { start: 510_000, end: 900_000 }),
-            Range { start: 830_000, end: 900_000 }
+            trim.range(),
+            Range {
+                start: 0,
+                end: 830_000
+            }
+        );
+        assert_eq!(
+            frames.normalize(Range {
+                start: 0,
+                end: 500_000
+            }),
+            trim.range()
+        );
+        assert_eq!(
+            frames.normalize(Range {
+                start: 510_000,
+                end: 900_000
+            }),
+            Range {
+                start: 830_000,
+                end: 900_000
+            }
         );
     }
 
@@ -1038,14 +1093,27 @@ mod tests {
         let (sent, reports) = mpsc::channel();
         let saver = Saver::start(d.clone(), load(&d), move |edit, result| {
             sent.send((edit, result)).unwrap();
-        }).unwrap();
+        })
+        .unwrap();
         for edit in 1..=20 {
-            saver.save(edit, Some(Range { start: edit as i64, end: 100 })).unwrap();
+            saver
+                .save(
+                    edit,
+                    Some(Range {
+                        start: edit as i64,
+                        end: 100,
+                    }),
+                )
+                .unwrap();
         }
         loop {
-            let (edit, result) = reports.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let (edit, result) = reports
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             result.unwrap();
-            if edit == 20 { break; }
+            if edit == 20 {
+                break;
+            }
         }
         assert_eq!(
             load(&d).cuts,
@@ -1063,10 +1131,23 @@ mod tests {
         fs::write(d.join(FILE_NAME), b"bad cuts").unwrap();
         let mut first = load(&d);
         let mut second = load(&d);
-        let range = Range { start: 10, end: 100 };
+        let range = Range {
+            start: 10,
+            end: 100,
+        };
         save(&d, Some(range), &mut first).unwrap();
         assert!(is_conflict(&save(&d, None, &mut second).unwrap_err()));
-        assert!(save(&d, Some(Range { start: 20, end: 100 }), &mut second).is_err());
+        assert!(
+            save(
+                &d,
+                Some(Range {
+                    start: 20,
+                    end: 100
+                }),
+                &mut second
+            )
+            .is_err()
+        );
         assert_eq!(load(&d).cuts, Cuts::Range(range));
         assert_eq!(fs::read(d.join(CORRUPT_NAME)).unwrap(), b"bad cuts");
         fs::remove_dir_all(&d).unwrap();
@@ -1081,7 +1162,10 @@ mod tests {
         assert!(matches!(opened.cuts, Cuts::Unreadable(_)));
         assert!(save(&d, None, &mut opened).is_err());
         fs::remove_dir(&path).unwrap();
-        let saved = Range { start: 10, end: 100 };
+        let saved = Range {
+            start: 10,
+            end: 100,
+        };
         fs::write(&path, render(saved)).unwrap();
         assert!(save(&d, None, &mut opened).is_err());
         assert_eq!(load(&d).cuts, Cuts::Range(saved));

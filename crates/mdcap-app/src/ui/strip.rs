@@ -65,7 +65,9 @@ impl Thumbs {
     }
 
     pub fn suspend(&mut self) {
-        if self.in_flight && let Some(worker) = &self.worker {
+        if self.in_flight
+            && let Some(worker) = &self.worker
+        {
             worker.supersede();
             self.in_flight = false;
         }
@@ -112,7 +114,10 @@ impl Thumbs {
             }
         }
         let time = snap(keys, tile_time(self.next, count, duration));
-        self.worker.as_ref().expect("active strip worker").request(Action::Seek(time), bounds);
+        self.worker
+            .as_ref()
+            .expect("active strip worker")
+            .request(Action::Seek(time), bounds);
         self.in_flight = true;
     }
 
@@ -199,21 +204,30 @@ mod tests {
     #[test]
     fn scrubbing_supersedes_a_tile_and_reuses_the_strip_worker() {
         use mdcap_mux::movie::Movie;
-        use std::{sync::{Arc, mpsc}, time::Duration};
+        use std::{
+            sync::{Arc, mpsc},
+            time::Duration,
+        };
 
         let (send, replies) = mpsc::channel();
         let mut thumbs = Thumbs::default();
         let geometry = (300., 16. / 9., 1.);
         let keys = [(0, 0)];
         thumbs.advance(geometry, 100, &keys, || {
-            Worker::start(Default::default(), Arc::new(Movie { tracks: vec![] }), move |reply| {
-                send.send(reply).unwrap();
-            })
+            Worker::start(
+                Default::default(),
+                Arc::new(Movie { tracks: vec![] }),
+                move |reply| {
+                    send.send(reply).unwrap();
+                },
+            )
         });
         let old = replies.recv_timeout(Duration::from_secs(5)).unwrap();
         thumbs.suspend();
         assert!(!thumbs.receive(old));
-        thumbs.advance(geometry, 100, &keys, || panic!("strip worker should be reused"));
+        thumbs.advance(geometry, 100, &keys, || {
+            panic!("strip worker should be reused")
+        });
         assert!(thumbs.in_flight);
         assert!(!thumbs.retiring);
         let new = replies.recv_timeout(Duration::from_secs(5)).unwrap();

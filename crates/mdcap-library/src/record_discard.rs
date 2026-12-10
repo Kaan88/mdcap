@@ -312,7 +312,8 @@ fn is_cuts_artifact(name: &str) -> bool {
         .and_then(|tail| tail.strip_suffix(".tmp"))
         .and_then(|sequence| sequence.split_once('.'))
         .is_some_and(|(pid, serial)| {
-            pid.parse::<u32>().is_ok_and(|n| n.to_string() == pid)
+            pid.parse::<u32>()
+                .is_ok_and(|n| n != 0 && n.to_string() == pid)
                 && serial.parse::<u64>().is_ok_and(|n| n.to_string() == serial)
         })
 }
@@ -349,6 +350,7 @@ mod tests {
         "cuts.txt.123.tmp",
         "cuts.txt.123.0.tmp.bak",
         "cuts.txt.0123.0.tmp",
+        "cuts.txt.0.0.tmp",
         "cuts.txt.123.x.tmp",
     ];
 
@@ -517,7 +519,11 @@ mod tests {
                 assert!(!capture.join(name).exists(), "{point}: {name}");
             }
             for name in OTHER_FILES {
-                assert_eq!(fs::read(capture.join(name)).unwrap(), b"user-owned", "{point}: {name}");
+                assert_eq!(
+                    fs::read(capture.join(name)).unwrap(),
+                    b"user-owned",
+                    "{point}: {name}"
+                );
             }
             assert!(capture.join("cuts.txt.123.1.tmp").is_dir());
             fs::remove_dir_all(root).unwrap();
