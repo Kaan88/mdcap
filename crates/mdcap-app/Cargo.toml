@@ -18,3 +18,6 @@ mdcap-mux = { path = "../mdcap-mux" }
 mdshared-text.workspace = true
 mdshared-ui = { workspace = true, features = ["host"] }
 mdshared-app.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+mdcap = { path = "../mdcap" }

@@ -188,6 +188,18 @@ impl RecordingView {
             )
         })
     }
+
+    pub(crate) fn live_capture(&self) -> Option<mdcap_model::ids::CaptureId> {
+        let status = self.status.as_ref()?;
+        if matches!(
+            status.phase,
+            Phase::Idle | Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
+        ) {
+            None
+        } else {
+            status.capture_id
+        }
+    }
     pub fn key_action(&self, connecting: bool, start_enabled: bool) -> KeyAction {
         if connecting {
             return KeyAction::Ignore;
@@ -396,6 +408,24 @@ mod tests {
         s.sequence += 1;
         view.update(s, 20);
         assert_eq!(view.tip(), None);
+    }
+
+    #[test]
+    fn recovery_can_identify_a_live_take_until_its_terminal_status() {
+        let id = mdcap_model::ids::CaptureId::new(7, 1);
+        let mut view = RecordingView::default();
+        let mut state = status(Phase::Finalizing);
+        state.capture_id = Some(id);
+        view.update(state.clone(), 0);
+        assert_eq!(view.live_capture(), Some(id));
+        state.phase = Phase::Discarding;
+        state.sequence += 1;
+        view.update(state.clone(), 10);
+        assert_eq!(view.live_capture(), Some(id));
+        state.phase = Phase::Discarded;
+        state.sequence += 1;
+        view.update(state, 20);
+        assert_eq!(view.live_capture(), None);
     }
 
     #[test]

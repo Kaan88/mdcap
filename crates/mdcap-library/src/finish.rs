@@ -51,6 +51,14 @@ const CHUNK: usize = 1 << 20;
 // stops a rewrite when the volume is slower than the estimate.
 const REWRITE_BYTES_PER_SECOND: u64 = 16 << 20;
 
+pub(crate) fn streaming_estimate(bytes: u64) -> Duration {
+    Duration::from_millis(
+        bytes
+            .saturating_mul(1000)
+            .div_ceil(REWRITE_BYTES_PER_SECOND),
+    )
+}
+
 /// Which form `clip.mp4` was published in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Published {
@@ -432,11 +440,7 @@ fn rewrite(
     let check = || check_deadline(options.deadline).map_err(Rewrote::Stopped);
     check()?;
     let plan = progressive(movie).map_err(|e| Rewrote::Skipped(format!("no rewrite: {e}")))?;
-    let estimate = Duration::from_millis(
-        plan.len()
-            .saturating_mul(1000)
-            .div_ceil(REWRITE_BYTES_PER_SECOND),
-    );
+    let estimate = streaming_estimate(plan.len());
     if options
         .deadline
         .is_some_and(|end| end.saturating_duration_since(Instant::now()) < estimate)
