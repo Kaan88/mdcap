@@ -5,6 +5,7 @@ use crate::{is_reparse_point, remove, replace_small, safe_capture_directory, syn
 use std::io::Seek;
 
 const EXTENSION: &str = "recording-discard";
+const MAX_INTENT_BYTES: usize = 32 * 1024;
 const NAMES: [&str; 4] = [
     PART_FILE,
     crate::CLIP_FILE,
@@ -15,7 +16,7 @@ const NAMES: [&str; 4] = [
 struct Intent {
     relative: String,
     empty: bool,
-    files: BTreeMap<&'static str, OwnedFile>,
+    files: BTreeMap<String, OwnedFile>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,22 +141,36 @@ fn install_intent(
         }
         intent
     } else {
-        let intent = Intent {
+        let mut intent = Intent {
             relative: relative.to_owned(),
             empty,
             files: started
                 .owned
                 .lock()
                 .expect("recording inventory lock")
-                .clone(),
+                .iter()
+                .map(|(&name, &identity)| (name.to_owned(), identity))
+                .collect(),
         };
         if started.has_unverified_media() {
             return Err(io::Error::other(
                 "The recording media has no verified file identity",
             ));
         }
-        if empty && safe_capture_directory(root, &started.directory)? {
-            verify_empty(&started.directory, &intent, None)?;
+        if safe_capture_directory(root, &started.directory)? {
+            if empty {
+                verify_empty(&started.directory, &intent, None)?;
+            }
+            for entry in fs::read_dir(&started.directory)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if let Some(name) = name.to_str().filter(|name| is_cuts_artifact(name))
+                    && let Ok(Some(file)) = open_for_removal(&entry.path())
+                    && let Ok(identity) = OwnedFile::of(&file)
+                {
+                    intent.files.insert(name.to_owned(), identity);
+                }
+            }
         }
         let mut text = format!(
             "1\n{}\n{relative}\n",
@@ -163,6 +178,9 @@ fn install_intent(
         );
         for (name, OwnedFile(volume, id, created)) in &intent.files {
             text.push_str(&format!("{name} {volume} {id} {created}\n"));
+        }
+        if text.len() > MAX_INTENT_BYTES {
+            return Err(io::Error::other("Recording discard inventory is too large"));
         }
         replace_small(&path, text.as_bytes())?;
         intent
@@ -297,8 +315,10 @@ fn retire_intent(root: &Path, id: CaptureId) -> io::Result<()> {
 
 fn read_intent(path: &Path, id: CaptureId) -> io::Result<Option<Intent>> {
     let mut text = String::new();
-    File::open(path)?.take(4097).read_to_string(&mut text)?;
-    if text.len() > 4096 {
+    File::open(path)?
+        .take(MAX_INTENT_BYTES as u64 + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > MAX_INTENT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Recording discard path is too long",
@@ -328,14 +348,17 @@ fn read_intent(path: &Path, id: CaptureId) -> io::Result<Option<Intent>> {
     for line in lines {
         let mut fields = line.split_whitespace();
         let name = fields.next().ok_or_else(bad)?;
-        let name = NAMES
-            .into_iter()
-            .find(|allowed| *allowed == name)
-            .ok_or_else(bad)?;
+        if !NAMES.contains(&name) && !is_cuts_artifact(name) {
+            return Err(bad());
+        }
         let volume = fields.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
         let id = fields.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
         let created = fields.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
-        if fields.next().is_some() || files.insert(name, OwnedFile(volume, id, created)).is_some() {
+        if fields.next().is_some()
+            || files
+                .insert(name.to_owned(), OwnedFile(volume, id, created))
+                .is_some()
+        {
             return Err(bad());
         }
     }
@@ -365,11 +388,12 @@ fn complete(
                 ordinary_file(&directory.join(name))?;
             }
         }
-        for (&name, &identity) in &intent.files {
+        for (name, &identity) in &intent.files {
             let path = directory.join(name);
-            if deleted && fs::symlink_metadata(&path).is_ok_and(|meta| {
-                !meta.is_file() || is_reparse_point(&meta)
-            }) {
+            if deleted
+                && fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| !meta.is_file() || is_reparse_point(&meta))
+            {
                 continue;
             }
             match open_owned_for_removal(&path, identity) {
@@ -384,7 +408,9 @@ fn complete(
             }
         }
         if intent.empty && !deleted {
-            let part = removals.iter().find(|(name, _, _)| *name == PART_FILE);
+            let part = removals
+                .iter()
+                .find(|(name, _, _)| name.as_str() == PART_FILE);
             verify_empty(directory, intent, part.map(|(_, _, file)| file))?;
         }
     }
@@ -416,7 +442,7 @@ fn complete(
     checkpoint(Step::IntentRemoved)
 }
 
-fn open_owned_for_removal(path: &Path, expected: OwnedFile) -> io::Result<Option<File>> {
+fn open_for_removal(path: &Path) -> io::Result<Option<File>> {
     #[cfg(windows)]
     let opened = crate::disk::open_for_removal(path);
     #[cfg(not(windows))]
@@ -427,10 +453,7 @@ fn open_owned_for_removal(path: &Path, expected: OwnedFile) -> io::Result<Option
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || is_reparse_point(&metadata)
-        || OwnedFile::of(&file).ok() != Some(expected)
-    {
+    if !metadata.is_file() || is_reparse_point(&metadata) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -442,6 +465,22 @@ fn open_owned_for_removal(path: &Path, expected: OwnedFile) -> io::Result<Option
     Ok(Some(file))
 }
 
+fn open_owned_for_removal(path: &Path, expected: OwnedFile) -> io::Result<Option<File>> {
+    let file = open_for_removal(path)?;
+    if file
+        .as_ref()
+        .is_some_and(|file| OwnedFile::of(file).ok() != Some(expected))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Recording file was replaced or is unverified: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
 fn remove_owned_handle(_path: &Path, file: File) -> io::Result<()> {
     #[cfg(windows)]
     return crate::disk::remove_by_handle(&file);
@@ -454,6 +493,20 @@ pub(crate) fn remove_owned(path: &Path, expected: OwnedFile) -> io::Result<()> {
         remove_owned_handle(path, file)?;
     }
     Ok(())
+}
+
+fn is_cuts_artifact(name: &str) -> bool {
+    if matches!(name, "cuts.txt" | "cuts.txt.lock" | "cuts.txt.corrupt") {
+        return true;
+    }
+    name.strip_prefix("cuts.txt.")
+        .and_then(|tail| tail.strip_suffix(".tmp"))
+        .and_then(|sequence| sequence.split_once('.'))
+        .is_some_and(|(pid, serial)| {
+            pid.parse::<u32>()
+                .is_ok_and(|n| n != 0 && n.to_string() == pid)
+                && serial.parse::<u64>().is_ok_and(|n| n.to_string() == serial)
+        })
 }
 
 fn ordinary_file(path: &Path) -> io::Result<bool> {
@@ -476,6 +529,21 @@ mod tests {
 
     const CHILD_ROOT: &str = "MDCAP_R14C_DISCARD_CHILD_ROOT";
     const CHILD_POINT: &str = "MDCAP_R14C_DISCARD_CHILD_POINT";
+    const CUTS_ARTIFACTS: &[&str] = &[
+        "cuts.txt",
+        "cuts.txt.lock",
+        "cuts.txt.corrupt",
+        "cuts.txt.123.0.tmp",
+    ];
+    const OTHER_FILES: &[&str] = &[
+        "notes.txt",
+        "cuts.txt.backup",
+        "cuts.txt.123.tmp",
+        "cuts.txt.123.0.tmp.bak",
+        "cuts.txt.0123.0.tmp",
+        "cuts.txt.0.0.tmp",
+        "cuts.txt.123.x.tmp",
+    ];
 
     #[test]
     fn discard_child() {
@@ -501,7 +569,13 @@ mod tests {
         )
         .unwrap();
         let id = started.id;
-        fs::write(started.directory.join("notes.txt"), b"user-owned").unwrap();
+        for name in CUTS_ARTIFACTS {
+            fs::write(started.directory.join(name), b"cuts").unwrap();
+        }
+        for name in OTHER_FILES {
+            fs::write(started.directory.join(name), b"user-owned").unwrap();
+        }
+        fs::create_dir(started.directory.join("cuts.txt.123.1.tmp")).unwrap();
         if empty {
             let file = File::create(started.part_path()).unwrap();
             started.register(PART_FILE, OwnedFile::of(&file).unwrap());
@@ -596,6 +670,8 @@ mod tests {
             if point == "foreign-after-deleted" {
                 fs::rename(&foreign, capture.join("renamed-original")).unwrap();
                 fs::write(&foreign, b"foreign clip after tombstone").unwrap();
+                fs::rename(capture.join("cuts.txt"), capture.join("renamed-cuts")).unwrap();
+                fs::write(capture.join("cuts.txt"), b"foreign cuts after tombstone").unwrap();
             }
             if point == "marker-removed" {
                 assert!(
@@ -667,7 +743,22 @@ mod tests {
                     assert!(!path.exists(), "{point}: {name}");
                 }
             }
-            assert_eq!(fs::read(capture.join("notes.txt")).unwrap(), b"user-owned");
+            for name in CUTS_ARTIFACTS {
+                let path = capture.join(name);
+                if point == "foreign-after-deleted" && *name == "cuts.txt" {
+                    assert_eq!(fs::read(path).unwrap(), b"foreign cuts after tombstone");
+                } else {
+                    assert!(!path.exists(), "{point}: {name}");
+                }
+            }
+            for name in OTHER_FILES {
+                assert_eq!(
+                    fs::read(capture.join(name)).unwrap(),
+                    b"user-owned",
+                    "{point}: {name}"
+                );
+            }
+            assert!(capture.join("cuts.txt.123.1.tmp").is_dir());
             fs::remove_dir_all(root).unwrap();
         }
     }

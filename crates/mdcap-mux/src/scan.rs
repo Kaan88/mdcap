@@ -164,6 +164,7 @@ impl Scan {
                             &bytes[header_len..],
                             end - start - header_len as u64,
                             self.recorder_layout.then_some(self.fragments as u64 + 1),
+                            header_len,
                         );
                     }
                     return self.stop("the file ends inside a box");
@@ -212,12 +213,26 @@ impl Scan {
         if (bytes.len() < 8 || (bytes.len() < 16 && be32(bytes, 0) == Some(1)))
             && bytes.len() as u64 == self.file_len - self.pos
         {
-            self.truncated_at_eof = self
-                .pending
-                .as_ref()
-                .map_or(self.pos == self.whole_end, |fragment| {
-                    fragment.start == self.whole_end && fragment.media_follows(self.pos)
-                });
+            self.truncated_at_eof = if let Some(fragment) = &self.pending {
+                fragment.start == self.whole_end
+                    && fragment.media_follows(self.pos)
+                    && (!self.recorder_layout
+                        || fragment
+                            .media_end(self.pos + 8)
+                            .is_some_and(|end| box_prefix(bytes, (end - self.pos) as u32, b"mdat")))
+            } else {
+                self.pos == self.whole_end
+                    && (!self.recorder_layout || {
+                        let mut size = [0; 4];
+                        let n = bytes.len().min(4);
+                        size[..n].copy_from_slice(&bytes[..n]);
+                        let first = u32::from_be_bytes(size) as u64;
+                        let last = first | (u64::from(u32::MAX) >> (n * 8));
+                        first <= MAX_HEADER_BOX
+                            && last >= 68
+                            && b"moof".starts_with(bytes.get(4..).unwrap_or_default())
+                    })
+            };
             return self.stop("the file ends inside a box header");
         }
         let Some((kind, hlen, size)) = header(bytes) else {
@@ -383,7 +398,7 @@ impl Scan {
 
 /// Checks the bytes actually present in an incomplete recorder moof. In particular, a
 /// damaged moof size must not swallow the following mdat or later intact fragments.
-fn moof_prefix(bytes: &[u8], declared: u64, sequence: Option<u64>) -> bool {
+fn moof_prefix(bytes: &[u8], declared: u64, sequence: Option<u64>, header_len: usize) -> bool {
     const MFHD: &[u8] = b"\0\0\0\x10mfhd\0\0\0\0";
     // mfhd, then one or more traf boxes. A recorder traf contains at least tfhd and tfdt.
     const MIN_TRAF: u64 = 44;
@@ -398,6 +413,7 @@ fn moof_prefix(bytes: &[u8], declared: u64, sequence: Option<u64>) -> bool {
     }
     let mut remainder = &bytes[16..];
     let mut declared = declared - 16;
+    let mut media_offset = declared as u32 + 24 + header_len as u32;
     while remainder.len() >= 8 {
         let Some((kind, _, Some(size))) = header(remainder) else {
             return false;
@@ -408,13 +424,72 @@ fn moof_prefix(bytes: &[u8], declared: u64, sequence: Option<u64>) -> bool {
         let Ok(size) = usize::try_from(size) else {
             return false;
         };
+        let available = &remainder[..size.min(remainder.len())];
+        if sequence.is_some() {
+            let Some(next) = traf_prefix(available, size as u32, media_offset) else {
+                return false;
+            };
+            media_offset = next;
+        }
         if size > remainder.len() {
             return true;
         }
         remainder = &remainder[size..];
         declared -= size as u64;
     }
-    declared >= MIN_TRAF && b"traf".starts_with(remainder.get(4..).unwrap_or_default())
+    declared >= MIN_TRAF
+        && b"traf".starts_with(remainder.get(4..).unwrap_or_default())
+        && be32(remainder, 0).is_none_or(|size| (MIN_TRAF..=declared).contains(&u64::from(size)))
+}
+
+fn prefix(bytes: &[u8], at: usize, expected: &[u8]) -> bool {
+    let available = bytes.get(at..).unwrap_or_default();
+    expected.starts_with(&available[..available.len().min(expected.len())])
+}
+
+fn box_prefix(bytes: &[u8], size: u32, kind: &[u8; 4]) -> bool {
+    prefix(bytes, 0, &size.to_be_bytes()) && prefix(bytes, 4, kind)
+}
+
+/// A recorder traf has fixed tfhd/tfdt boxes and, when it carries media, exactly one trun.
+/// The trun length, sample count and media offset give independent checks on the outer sizes.
+fn traf_prefix(bytes: &[u8], size: u32, media_offset: u32) -> Option<u32> {
+    let empty = size == 44;
+    let flags = if empty { 3 } else { 2 };
+    if !prefix(
+        bytes,
+        8,
+        &[0, 0, 0, 16, b't', b'f', b'h', b'd', 0, flags, 0, 0],
+    ) || !(prefix(bytes, 20, &1u32.to_be_bytes())
+        || !empty && prefix(bytes, 20, &2u32.to_be_bytes()))
+        || !prefix(bytes, 24, b"\0\0\0\x14tfdt\x01\0\0\0")
+    {
+        return None;
+    }
+    if empty {
+        return Some(media_offset);
+    }
+    let sample_bytes = size.checked_sub(64)?;
+    let count = sample_bytes / 12;
+    if !sample_bytes.is_multiple_of(12)
+        || !(1..=MAX_FRAGMENT_SAMPLES as u32).contains(&count)
+        || !prefix(bytes, 44, &(size - 44).to_be_bytes())
+        || !prefix(bytes, 48, b"trun\0\0\x07\x01")
+        || !prefix(bytes, 56, &count.to_be_bytes())
+        || !prefix(bytes, 60, &media_offset.to_be_bytes())
+    {
+        return None;
+    }
+    bytes
+        .get(64..)
+        .unwrap_or_default()
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .try_fold(media_offset, |offset, sample| {
+            let size = be32(sample, 4)?;
+            (size != 0).then(|| offset.checked_add(size)).flatten()
+        })
 }
 
 impl crate::reader::Walk for Scan {

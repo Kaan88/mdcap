@@ -67,7 +67,8 @@ impl Hooks {
             ) => {
                 let mut limits = QueueLimits::default();
                 if matches!(fault, InjectedFault::SlowLiveDisk) {
-                    limits.max_age = Duration::from_millis(150);
+                    // Exercise admission refusal without shortening the production watchdog.
+                    limits.max_bytes = 1;
                 } else if matches!(fault, InjectedFault::StalledStop) {
                     limits.max_age = Duration::from_millis(600);
                 }

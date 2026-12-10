@@ -4,7 +4,21 @@ use mdcap_model::names::Fields;
 use std::{io, path::PathBuf};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::{Com::CoTaskMemFree, Time::*};
-use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+};
+
+/// The user's Videos/Screen Recordings folder, including redirected known folders.
+pub fn recordings_folder() -> io::Result<PathBuf> {
+    // SAFETY: The shell allocates the returned string with the COM allocator.
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DONT_VERIFY, None)
+            .map_err(io::Error::other)?;
+        let value = path.to_string();
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(PathBuf::from(value.map_err(io::Error::other)?).join("Screen Recordings"))
+    }
+}
 
 /// Gets the user's real Pictures directory and appends `Screenshots` without creating it.
 pub fn default_folder() -> io::Result<PathBuf> {

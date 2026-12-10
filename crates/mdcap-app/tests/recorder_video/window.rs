@@ -156,7 +156,9 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                     l.0 as i32,
                     SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
                 )
-                .is_ok(),
+                .is_ok()
+                    && InvalidateRect(Some(hwnd), None, false).as_bool()
+                    && UpdateWindow(hwnd).as_bool(),
             )),
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
@@ -196,11 +198,24 @@ fn live_window_accept_resize_and_close_keeps_the_clip() {
     let window = TestWindow::spawn();
     let mut recorder = Recorder::spawn();
     let selection = window.arm(&mut recorder);
-    recorder.accept(selection);
+    recorder.accept_with(
+        selection,
+        Options {
+            frame_rate: FrameRate::Display,
+            countdown: false,
+            cursor: false,
+            ..Options::default()
+        },
+    );
     let initial = recorder.until(|s| s.durable.fragments >= 2);
     window.resize(800, 300);
+    // Let DWM resize the redirection surface, then paint into the new surface.
+    thread::sleep(Duration::from_millis(80));
+    window.flash(false);
     let grown = recorder.until(|s| s.durable.end_100ns >= initial.elapsed_100ns + 15_000_000);
     window.resize(200, 100);
+    thread::sleep(Duration::from_millis(80));
+    window.flash(false);
     let shrunk = recorder.until(|s| s.durable.end_100ns >= grown.elapsed_100ns + 15_000_000);
     drop(window);
 
