@@ -39,8 +39,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    thread::{self, JoinHandle},
-    time::Duration,
+    thread,
 };
 
 use super::playback::pts as sample_pts;
@@ -51,6 +50,7 @@ pub(super) const MIN_SPAN: i64 = 100_000;
 const UNDO_DEPTH: usize = 100;
 pub(super) const FILE_NAME: &str = "cuts.txt";
 const CORRUPT_NAME: &str = "cuts.txt.corrupt";
+const LOCK_NAME: &str = "cuts.txt.lock";
 const HEADER: &str = "mdcap-cuts 1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,26 +142,52 @@ impl Trim {
         true
     }
 
-    /// `I`: the in point. At or after the out point, the out point moves to the clip's end.
-    pub fn set_in(&mut self, t: i64) -> bool {
-        let start = t.clamp(0, self.duration - self.span());
-        let end = if self.range.end - start < self.span() {
-            self.duration
-        } else {
-            self.range.end
+    /// Mark the indexed picture in or out. Crossing the opposite edge resets it
+    /// to the corresponding clip edge.
+    pub fn mark(&mut self, handle: Handle, t: i64, frames: &Frames) -> bool {
+        let Some(at) = frames.floor(t).or_else(|| frames.first()) else {
+            return self.set_edge(handle, t, self.span());
         };
-        self.commit(Range { start, end })
+        let edge = match handle {
+            Handle::Start => frames.in_edge(at),
+            Handle::End => frames.frame_end(at),
+        };
+        self.set_edge(handle, edge, 1)
     }
 
-    /// `O`: the out point. At or before the in point, the in point moves to the clip's start.
+    #[cfg(test)]
+    pub fn set_in(&mut self, t: i64) -> bool {
+        self.set_edge(Handle::Start, t, self.span())
+    }
+
+    #[cfg(test)]
     pub fn set_out(&mut self, t: i64) -> bool {
-        let end = t.clamp(self.span(), self.duration);
-        let start = if end - self.range.start < self.span() {
-            0
-        } else {
-            self.range.start
+        self.set_edge(Handle::End, t, self.span())
+    }
+
+    fn set_edge(&mut self, handle: Handle, t: i64, span: i64) -> bool {
+        let span = span.min(self.duration);
+        let range = match handle {
+            Handle::Start => {
+                let start = t.clamp(0, self.duration - span);
+                let end = if self.range.end - start < span {
+                    self.duration
+                } else {
+                    self.range.end
+                };
+                Range { start, end }
+            }
+            Handle::End => {
+                let end = t.clamp(span, self.duration);
+                let start = if end - self.range.start < span {
+                    0
+                } else {
+                    self.range.start
+                };
+                Range { start, end }
+            }
         };
-        self.commit(Range { start, end })
+        self.commit(range)
     }
 
     /// A handle drag begins: all its moves are one undo step.
@@ -303,6 +329,42 @@ impl Frames {
         self.after(pts).unwrap_or(self.end)
     }
 
+    /// Snap an out handle to the nearest exclusive picture boundary.
+    pub fn out_edge(&self, t: i64) -> i64 {
+        self.nearest(t)
+            .filter(|&edge| edge.abs_diff(t) <= self.end.abs_diff(t))
+            .unwrap_or(self.end)
+    }
+
+    /// Keep the selected pictures in a saved range. If it falls entirely in a
+    /// presentation gap, restore the closest preceding picture (or the first).
+    pub fn normalize(&self, range: Range) -> Range {
+        let start = range.start.clamp(0, self.end);
+        let end = range.end.clamp(0, self.end);
+        if end <= start {
+            return Range {
+                start: 0,
+                end: self.end,
+            };
+        }
+        if let Some(pts) = self.after(start - 1).filter(|&pts| pts < end) {
+            return Range {
+                start: if start == 0 { 0 } else { pts },
+                end,
+            };
+        }
+        match self.floor(start).or_else(|| self.first()) {
+            Some(pts) => Range {
+                start: self.in_edge(pts),
+                end: self.frame_end(pts),
+            },
+            None => Range {
+                start: 0,
+                end: self.end,
+            },
+        }
+    }
+
     /// An in point at `t`. A recording whose first picture comes late starts at 0 when the
     /// in point is at or before that picture, so the whole clip stays "whole".
     pub fn in_edge(&self, t: i64) -> i64 {
@@ -373,120 +435,153 @@ pub(super) fn parse(text: &str) -> Result<Range, String> {
     found.ok_or_else(|| "no kept range".into())
 }
 
-/// Reads the trim in a recording's folder.
-pub(super) fn load(dir: &Path) -> Cuts {
+/// A byte-for-byte snapshot. An unreadable file has no known revision.
+#[derive(Debug, Clone)]
+pub(super) struct Snapshot {
+    pub cuts: Cuts,
+    revision: Option<Revision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Revision {
+    Missing,
+    Present(Vec<u8>),
+}
+
+fn revision(dir: &Path) -> io::Result<Revision> {
     match fs::read(dir.join(FILE_NAME)) {
-        Ok(bytes) => match std::str::from_utf8(&bytes) {
-            Ok(text) => parse(text).map_or_else(Cuts::Corrupt, Cuts::Range),
-            Err(_) => Cuts::Corrupt("the file is not text".into()),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Cuts::None,
-        Err(e) => Cuts::Unreadable(e.to_string()),
+        Ok(bytes) => Ok(Revision::Present(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Revision::Missing),
+        Err(e) => Err(e),
     }
 }
 
-/// Renames over an existing file and waits for the disk (`MoveFileExW` with
-/// `REPLACE_EXISTING | WRITE_THROUGH`).
-fn replace(from: &Path, to: &Path) -> io::Result<()> {
-    mdcap_library::replace_file(from, to)
+/// Reads the trim in a recording's folder.
+pub(super) fn load(dir: &Path) -> Snapshot {
+    let (cuts, revision) = match revision(dir) {
+        Ok(Revision::Missing) => (Cuts::None, Some(Revision::Missing)),
+        Ok(Revision::Present(bytes)) => {
+            let cuts = match std::str::from_utf8(&bytes) {
+                Ok(text) => parse(text).map_or_else(Cuts::Corrupt, Cuts::Range),
+                Err(_) => Cuts::Corrupt("the file is not text".into()),
+            };
+            (cuts, Some(Revision::Present(bytes)))
+        }
+        Err(e) => (Cuts::Unreadable(e.to_string()), None),
+    };
+    Snapshot { cuts, revision }
 }
 
 static TEMPS: AtomicU64 = AtomicU64::new(0);
 
-/// Writes the trim: a uniquely named temporary file beside it, flushed, then renamed over
-/// `cuts.txt`, so a reader or a crash sees the old file or the new one. `None` removes the
-/// file. With `quarantine`, a bad file already there is set aside first; if that cannot be
-/// done the save fails and the bad file is left alone.
-pub(super) fn save(dir: &Path, range: Option<Range>, quarantine: bool) -> io::Result<()> {
-    let path = dir.join(FILE_NAME);
-    if quarantine {
-        match replace(&path, &dir.join(CORRUPT_NAME)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+fn write_atomic(path: &Path, bytes: &[u8], sequence: &AtomicU64) -> io::Result<()> {
+    let (temp, mut file) = loop {
+        let temp = path.with_file_name(format!(
+            "{FILE_NAME}.{}.{}.tmp",
+            std::process::id(),
+            sequence.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
-    }
-    let Some(range) = range else {
-        return match fs::remove_file(&path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
     };
-    let temp = dir.join(format!(
-        "{FILE_NAME}.{}.{}.tmp",
-        std::process::id(),
-        TEMPS.fetch_add(1, Ordering::Relaxed)
-    ));
     let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(render(range).as_bytes())?;
-        file.sync_all()
-    })()
-    .and_then(|()| replace(&temp, &path));
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        mdcap_library::replace_file(&temp, path)
+    })();
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
     written
 }
 
-/// How long closing waits for the last save: a hung disk must not hang the window.
-const SAVE_GRACE: Duration = Duration::from_secs(3);
+#[derive(Debug)]
+struct TrimConflict;
+
+impl std::fmt::Display for TrimConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "cuts.txt changed since it was read. Reopen the recording to load the saved trim.",
+        )
+    }
+}
+
+impl std::error::Error for TrimConflict {}
+
+pub(super) fn is_conflict(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<TrimConflict>())
+}
+
+fn save(dir: &Path, range: Option<Range>, snapshot: &mut Snapshot) -> io::Result<()> {
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_NAME))?;
+    lock.lock()?;
+    let current = revision(dir)?;
+    if snapshot.revision.as_ref().unwrap_or(&Revision::Missing) != &current {
+        return Err(io::Error::other(TrimConflict));
+    }
+    if matches!(snapshot.cuts, Cuts::Corrupt(_))
+        && let Revision::Present(bytes) = &current
+    {
+        // Keep the original active until the replacement succeeds.
+        write_atomic(&dir.join(CORRUPT_NAME), bytes, &TEMPS)?;
+    }
+    let path = dir.join(FILE_NAME);
+    if let Some(range) = range {
+        let bytes = render(range).into_bytes();
+        write_atomic(&path, &bytes, &TEMPS)?;
+        snapshot.cuts = Cuts::Range(range);
+        snapshot.revision = Some(Revision::Present(bytes));
+    } else {
+        if current != Revision::Missing {
+            fs::remove_file(path)?;
+        }
+        snapshot.cuts = Cuts::None;
+        snapshot.revision = Some(Revision::Missing);
+    }
+    Ok(())
+}
 
 /// Writes `cuts.txt` off the window thread. Saves in flight are coalesced to the latest, and
-/// dropping the saver waits (up to [`SAVE_GRACE`]) for the last one, so a close right after
-/// an edit loses nothing. A save that outlasts the wait is left to finish on its thread.
+/// each acknowledgement identifies the edit written, so the shell can finish closing
+/// only once the latest edit is confirmed.
 pub(super) struct Saver {
-    sender: Option<mpsc::Sender<Option<Range>>>,
-    thread: Option<JoinHandle<()>>,
-    done: mpsc::Receiver<()>,
+    sender: mpsc::Sender<(u64, Option<Range>)>,
 }
 
 impl Saver {
     pub fn start(
         dir: PathBuf,
-        mut quarantine: bool,
-        report: impl Fn(io::Result<()>) + Send + 'static,
+        mut snapshot: Snapshot,
+        report: impl Fn(u64, io::Result<()>) + Send + 'static,
     ) -> io::Result<Self> {
-        let (sender, receiver) = mpsc::channel::<Option<Range>>();
-        let (finished, done) = mpsc::channel();
-        let thread = thread::Builder::new()
+        let (sender, receiver) = mpsc::channel::<(u64, Option<Range>)>();
+        thread::Builder::new()
             .name("trim-save".into())
             .spawn(move || {
                 while let Ok(mut latest) = receiver.recv() {
                     while let Ok(newer) = receiver.try_recv() {
                         latest = newer;
                     }
-                    let result = save(&dir, latest, quarantine);
-                    // The bad file stays to be set aside until a save has succeeded.
-                    quarantine &= result.is_err();
-                    report(result);
+                    report(latest.0, save(&dir, latest.1, &mut snapshot));
                 }
-                let _ = finished.send(());
             })?;
-        Ok(Self {
-            sender: Some(sender),
-            thread: Some(thread),
-            done,
-        })
+        Ok(Self { sender })
     }
 
-    pub fn save(&self, range: Option<Range>) {
-        if let Some(sender) = &self.sender {
-            let _ = sender.send(range);
-        }
-    }
-}
-
-impl Drop for Saver {
-    fn drop(&mut self) {
-        self.sender = None;
-        if let Some(thread) = self.thread.take()
-            && self.done.recv_timeout(SAVE_GRACE).is_ok()
-        {
-            let _ = thread.join();
-        }
+    pub fn save(&self, edit: u64, range: Option<Range>) -> io::Result<()> {
+        self.sender
+            .send((edit, range))
+            .map_err(|_| io::Error::other("The trim save worker stopped."))
     }
 }
 
@@ -499,6 +594,10 @@ mod tests {
 
     fn trim() -> Trim {
         Trim::new(10 * S, None)
+    }
+
+    fn save_current(dir: &Path, range: Option<Range>) -> io::Result<()> {
+        save(dir, range, &mut load(dir))
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -747,27 +846,28 @@ mod tests {
     #[test]
     fn save_and_load_round_trip_with_no_temp_left_behind() {
         let d = dir("roundtrip");
-        assert_eq!(load(&d), Cuts::None);
+        assert_eq!(load(&d).cuts, Cuts::None);
         let a = Range {
             start: S,
             end: 5 * S,
         };
-        save(&d, Some(a), false).unwrap();
-        assert_eq!(load(&d), Cuts::Range(a));
+        save_current(&d, Some(a)).unwrap();
+        assert_eq!(load(&d).cuts, Cuts::Range(a));
         let b = Range {
             start: 2 * S,
             end: 3 * S,
         };
-        save(&d, Some(b), false).unwrap();
-        assert_eq!(load(&d), Cuts::Range(b));
-        let names: Vec<_> = fs::read_dir(&d)
+        save_current(&d, Some(b)).unwrap();
+        assert_eq!(load(&d).cuts, Cuts::Range(b));
+        let mut names: Vec<_> = fs::read_dir(&d)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names, [FILE_NAME]);
-        save(&d, None, false).unwrap();
-        assert_eq!(load(&d), Cuts::None);
-        save(&d, None, false).unwrap();
+        names.sort();
+        assert_eq!(names, [FILE_NAME, LOCK_NAME]);
+        save_current(&d, None).unwrap();
+        assert_eq!(load(&d).cuts, Cuts::None);
+        save_current(&d, None).unwrap();
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -776,12 +876,13 @@ mod tests {
         let d = dir("failed");
         // The destination is a directory, so the final rename fails.
         fs::create_dir(d.join(FILE_NAME)).unwrap();
-        assert!(save(&d, Some(Range { start: 0, end: S }), false).is_err());
-        let names: Vec<_> = fs::read_dir(&d)
+        assert!(save_current(&d, Some(Range { start: 0, end: S })).is_err());
+        let mut names: Vec<_> = fs::read_dir(&d)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names, [FILE_NAME], "no temp file is left behind");
+        names.sort();
+        assert_eq!(names, [FILE_NAME, LOCK_NAME], "no temp file is left behind");
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -789,15 +890,17 @@ mod tests {
     fn temp_names_are_unique_and_never_reuse_a_leftover() {
         let d = dir("temps");
         // A leftover of an older crashed save does not stop a new one.
-        fs::write(
-            d.join(format!("{FILE_NAME}.{}.0.tmp", std::process::id())),
-            "old",
+        let leftover = d.join(format!("{FILE_NAME}.{}.0.tmp", std::process::id()));
+        fs::write(&leftover, "old").unwrap();
+        let range = Range { start: 3, end: 9 };
+        write_atomic(
+            &d.join(FILE_NAME),
+            render(range).as_bytes(),
+            &AtomicU64::new(0),
         )
         .unwrap();
-        for i in 1..4 {
-            save(&d, Some(Range { start: i, end: 9 }), false).unwrap();
-        }
-        assert_eq!(load(&d), Cuts::Range(Range { start: 3, end: 9 }));
+        assert_eq!(load(&d).cuts, Cuts::Range(range));
+        assert_eq!(fs::read(&leftover).unwrap(), b"old");
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -808,7 +911,7 @@ mod tests {
         // The set-aside name is taken by a non-empty directory, so the rename fails.
         fs::create_dir(d.join(CORRUPT_NAME)).unwrap();
         fs::write(d.join(CORRUPT_NAME).join("x"), "x").unwrap();
-        assert!(save(&d, Some(Range { start: 1, end: 2 }), true).is_err());
+        assert!(save_current(&d, Some(Range { start: 1, end: 2 })).is_err());
         assert_eq!(fs::read_to_string(d.join(FILE_NAME)).unwrap(), "garbage");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -820,16 +923,17 @@ mod tests {
         fs::create_dir(d.join(CORRUPT_NAME)).unwrap();
         fs::write(d.join(CORRUPT_NAME).join("x"), "x").unwrap();
         let (tx, rx) = mpsc::channel();
-        let saver = Saver::start(d.clone(), true, move |r| tx.send(r.is_ok()).unwrap()).unwrap();
-        saver.save(Some(Range { start: 1, end: 2 }));
+        let saver =
+            Saver::start(d.clone(), load(&d), move |_, r| tx.send(r.is_ok()).unwrap()).unwrap();
+        saver.save(1, Some(Range { start: 1, end: 2 })).unwrap();
         assert!(!rx.recv().unwrap());
         assert_eq!(fs::read_to_string(d.join(FILE_NAME)).unwrap(), "garbage");
         fs::remove_dir_all(d.join(CORRUPT_NAME)).unwrap();
-        saver.save(Some(Range { start: 1, end: 2 }));
+        saver.save(2, Some(Range { start: 1, end: 2 })).unwrap();
         assert!(rx.recv().unwrap());
         drop(saver);
         assert_eq!(fs::read_to_string(d.join(CORRUPT_NAME)).unwrap(), "garbage");
-        assert_eq!(load(&d), Cuts::Range(Range { start: 1, end: 2 }));
+        assert_eq!(load(&d).cuts, Cuts::Range(Range { start: 1, end: 2 }));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -838,7 +942,7 @@ mod tests {
         let d = dir("unreadable");
         // A directory named cuts.txt cannot be read as a file.
         fs::create_dir(d.join(FILE_NAME)).unwrap();
-        assert!(matches!(load(&d), Cuts::Unreadable(_)));
+        assert!(matches!(load(&d).cuts, Cuts::Unreadable(_)));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -894,6 +998,62 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_marks_preserve_a_single_high_rate_frame() {
+        let track = track(1_000, &[(0, 0), (7, 0), (14, 0)]);
+        let frames = Frames::new(&track, 210_000);
+        let mut trim = Trim::new(210_000, None);
+        assert!(trim.mark(Handle::End, 0, &frames));
+        assert_eq!(
+            trim.range(),
+            Range {
+                start: 0,
+                end: 70_000
+            }
+        );
+        assert!(trim.mark(Handle::Start, 140_000, &frames));
+        assert_eq!(
+            trim.range(),
+            Range {
+                start: 140_000,
+                end: 210_000
+            }
+        );
+        assert_eq!(frames.out_edge(140_000), 140_000);
+    }
+
+    #[test]
+    fn pre_first_seek_and_saved_gap_both_keep_an_indexed_picture() {
+        let track = track(1_000, &[(50, 0), (83, 0), (116, 0)]);
+        let frames = Frames::new(&track, 1_500_000);
+        let mut trim = Trim::new(1_500_000, None);
+        assert!(trim.mark(Handle::End, 0, &frames));
+        assert_eq!(
+            trim.range(),
+            Range {
+                start: 0,
+                end: 830_000
+            }
+        );
+        assert_eq!(
+            frames.normalize(Range {
+                start: 0,
+                end: 500_000
+            }),
+            trim.range()
+        );
+        assert_eq!(
+            frames.normalize(Range {
+                start: 510_000,
+                end: 900_000
+            }),
+            Range {
+                start: 830_000,
+                end: 900_000
+            }
+        );
+    }
+
+    #[test]
     fn a_late_first_picture_keeps_the_whole_clip_whole() {
         // The first picture comes 50 ms in.
         let t = track(1000, &[(50, 0), (83, 0), (116, 0)]);
@@ -913,42 +1073,102 @@ mod tests {
     fn a_corrupt_file_is_reported_then_set_aside_by_the_first_save() {
         let d = dir("corrupt");
         fs::write(d.join(FILE_NAME), "garbage").unwrap();
-        assert!(matches!(load(&d), Cuts::Corrupt(_)));
+        assert!(matches!(load(&d).cuts, Cuts::Corrupt(_)));
         fs::write(d.join(FILE_NAME), [0xff, 0xfe, 0]).unwrap();
-        assert!(matches!(load(&d), Cuts::Corrupt(_)));
+        assert!(matches!(load(&d).cuts, Cuts::Corrupt(_)));
         fs::write(d.join(FILE_NAME), "garbage").unwrap();
         let r = Range {
             start: S,
             end: 2 * S,
         };
-        save(&d, Some(r), true).unwrap();
-        assert_eq!(load(&d), Cuts::Range(r));
+        save_current(&d, Some(r)).unwrap();
+        assert_eq!(load(&d).cuts, Cuts::Range(r));
         assert_eq!(fs::read_to_string(d.join(CORRUPT_NAME)).unwrap(), "garbage");
         fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
-    fn the_saver_coalesces_and_finishes_the_last_save_when_dropped() {
+    fn the_saver_acknowledges_the_latest_edit() {
         let d = dir("saver");
-        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = reports.clone();
-        let saver = Saver::start(d.clone(), false, move |r| {
-            seen.lock().unwrap().push(r.is_ok())
+        let (sent, reports) = mpsc::channel();
+        let saver = Saver::start(d.clone(), load(&d), move |edit, result| {
+            sent.send((edit, result)).unwrap();
         })
         .unwrap();
-        for i in 1..=20 {
-            saver.save(Some(Range { start: i, end: 100 }));
+        for edit in 1..=20 {
+            saver
+                .save(
+                    edit,
+                    Some(Range {
+                        start: edit as i64,
+                        end: 100,
+                    }),
+                )
+                .unwrap();
         }
-        drop(saver);
+        loop {
+            let (edit, result) = reports
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            result.unwrap();
+            if edit == 20 {
+                break;
+            }
+        }
         assert_eq!(
-            load(&d),
+            load(&d).cuts,
             Cuts::Range(Range {
                 start: 20,
                 end: 100
             })
         );
-        let reports = reports.lock().unwrap();
-        assert!(!reports.is_empty() && reports.iter().all(|ok| *ok));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn stale_editors_cannot_replace_or_remove_another_edit() {
+        let d = dir("stale");
+        fs::write(d.join(FILE_NAME), b"bad cuts").unwrap();
+        let mut first = load(&d);
+        let mut second = load(&d);
+        let range = Range {
+            start: 10,
+            end: 100,
+        };
+        save(&d, Some(range), &mut first).unwrap();
+        assert!(is_conflict(&save(&d, None, &mut second).unwrap_err()));
+        assert!(
+            save(
+                &d,
+                Some(Range {
+                    start: 20,
+                    end: 100
+                }),
+                &mut second
+            )
+            .is_err()
+        );
+        assert_eq!(load(&d).cuts, Cuts::Range(range));
+        assert_eq!(fs::read(d.join(CORRUPT_NAME)).unwrap(), b"bad cuts");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn formerly_unreadable_cuts_are_preserved_on_retry() {
+        let d = dir("retry");
+        let path = d.join(FILE_NAME);
+        fs::create_dir(&path).unwrap();
+        let mut opened = load(&d);
+        assert!(matches!(opened.cuts, Cuts::Unreadable(_)));
+        assert!(save(&d, None, &mut opened).is_err());
+        fs::remove_dir(&path).unwrap();
+        let saved = Range {
+            start: 10,
+            end: 100,
+        };
+        fs::write(&path, render(saved)).unwrap();
+        assert!(save(&d, None, &mut opened).is_err());
+        assert_eq!(load(&d).cuts, Cuts::Range(saved));
         fs::remove_dir_all(&d).unwrap();
     }
 

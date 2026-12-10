@@ -521,6 +521,10 @@ impl<R> CheckedReader<R> {
     pub(crate) fn inner(&self) -> &R {
         &self.inner
     }
+
+    pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
 }
 
 impl<R: Read> Read for CheckedReader<R> {
@@ -553,19 +557,18 @@ fn verify(
         }
         let mut file = CheckedReader::new(file, deadline);
         let read = read_index(&mut file)?;
-        compare_samples(movie, &read, Some((part, &mut file)), Some(plan), deadline)?;
+        compare_samples(movie, &read, (part, &mut file), Some(plan), deadline)?;
         Ok(verified_rewrite::receipt(part.inner(), file.inner()).ok())
     };
     verify().map_err(skip("verify the rewrite"))
 }
 
-/// Checks that the destination covers every source sample. Without payload readers, both
-/// files have a matching verification receipt and must still have the same sample tables.
-/// A newly written temp must also have exactly the offsets the plan specifies.
+/// Checks that the destination covers every source sample and that its payload bytes match.
+/// With a rewrite plan the destination must also have exactly the planned sample offsets.
 pub(crate) fn compare_samples(
     movie: &Movie,
     dest_movie: &Movie,
-    payloads: Option<(&mut CheckedReader<File>, &mut CheckedReader<File>)>,
+    (part, clip): (&mut CheckedReader<File>, &mut CheckedReader<File>),
     plan: Option<&Rewrite>,
     deadline: Option<Instant>,
 ) -> io::Result<()> {
@@ -573,14 +576,13 @@ pub(crate) fn compare_samples(
     if dest_movie.tracks.len() != movie.tracks.len() {
         return Err(bad("track count"));
     }
-    let exact = plan.is_some() || payloads.is_none();
-    let mut payloads =
-        payloads.map(|(part, clip)| (part, clip, vec![0u8; CHUNK], vec![0u8; CHUNK]));
+    let mut source = vec![0u8; CHUNK];
+    let mut rewritten = vec![0u8; CHUNK];
     for (a, b) in movie.tracks.iter().zip(&dest_movie.tracks) {
         if (a.id, a.kind, a.timescale, a.width, a.height, &a.entry)
             != (b.id, b.kind, b.timescale, b.width, b.height, &b.entry)
             || a.samples.len() > b.samples.len()
-            || (exact && a.samples.len() != b.samples.len())
+            || (plan.is_some() && a.samples.len() != b.samples.len())
         {
             return Err(bad("track description or sample count"));
         }
@@ -604,19 +606,17 @@ pub(crate) fn compare_samples(
                     return Err(bad("sample offset"));
                 }
             }
-            if let Some((part, clip, source, rewritten)) = &mut payloads {
-                part.seek(SeekFrom::Start(x.offset))?;
-                clip.seek(SeekFrom::Start(y.offset))?;
-                let mut left = x.size as usize;
-                while left > 0 {
-                    let n = left.min(CHUNK);
-                    part.read_exact(&mut source[..n])?;
-                    clip.read_exact(&mut rewritten[..n])?;
-                    if source[..n] != rewritten[..n] {
-                        return Err(bad("sample bytes"));
-                    }
-                    left -= n;
+            part.seek(SeekFrom::Start(x.offset))?;
+            clip.seek(SeekFrom::Start(y.offset))?;
+            let mut left = x.size as usize;
+            while left > 0 {
+                let n = left.min(CHUNK);
+                part.read_exact(&mut source[..n])?;
+                clip.read_exact(&mut rewritten[..n])?;
+                if source[..n] != rewritten[..n] {
+                    return Err(bad("sample bytes"));
                 }
+                left -= n;
             }
         }
     }

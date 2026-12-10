@@ -3,10 +3,14 @@
 
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command},
-    sync::atomic::{AtomicU32, Ordering},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -14,7 +18,10 @@ use std::{
 use mdcap::sys::{child::Job, recovery::StartupRecovery};
 use mdcap_library::{CLIP_FILE, RecordingStart, StartedRecording, start_recording};
 use mdcap_model::{geom::Rect, ids::CaptureId, names::Fields};
-use mdcap_proto::{args::RECOVER_RECORDINGS, recovery::Event};
+use mdcap_proto::{
+    args::RECOVER_RECORDINGS,
+    recovery::{ACKNOWLEDGED, Event, OFFER_ACK_ARG},
+};
 
 const FIXTURE: &[u8] =
     include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-phase-521-56930bc.fragmented.mp4");
@@ -40,23 +47,41 @@ impl Library {
     }
 
     fn startup(&self) -> Vec<Event> {
-        let output = Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
+        self.run_startup(true)
+    }
+
+    fn run_startup(&self, acknowledge: bool) -> Vec<Event> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 RECOVER_RECORDINGS,
+                OFFER_ACK_ARG,
                 "--instance",
                 &self.instance,
                 "--library",
             ])
             .arg(&self.path)
-            .output()
+            .stdout(Stdio::piped())
+            .stdin(if acknowledge {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
             .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .map(|line| Event::decode(line).unwrap())
-            .collect()
+        let mut events = Vec::new();
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            match Event::decode(&line.unwrap()).unwrap() {
+                Event::OfferReady => {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin.write_all(ACKNOWLEDGED.as_bytes()).unwrap();
+                    }
+                }
+                event => events.push(event),
+            }
+        }
+        assert!(child.wait().unwrap().success(), "{events:?}");
+        events
     }
 
     fn recorder(&self, namespace: bool) -> Recorder {
@@ -97,10 +122,62 @@ impl Drop for Recorder {
 }
 
 fn take(root: &Path, bytes: &[u8]) -> StartedRecording {
+    take_at(root, bytes, 10)
+}
+
+#[test]
+fn a_legacy_resident_can_keep_stdin_open_without_waiting_or_consuming_offers() {
+    let root = Library::new();
+    let take = take(&root.path, FIXTURE);
+    let id = take.id;
+    take.release();
+    for _ in 0..2 {
+        let mut child = Recorder(
+            Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    RECOVER_RECORDINGS,
+                    "--instance",
+                    &root.instance,
+                    "--library",
+                ])
+                .arg(&root.path)
+                .stdout(Stdio::piped())
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "helper waited on a legacy resident's input"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            BufReader::new(child.0.stdout.take().unwrap())
+                .lines()
+                .all(|line| {
+                    matches!(Event::decode(&line.unwrap()).unwrap(), Event::Diagnostic(_))
+                })
+        );
+        assert_eq!(
+            mdcap_library::pending_recovery_offers(&root.path).unwrap()[0].0,
+            id
+        );
+    }
+}
+
+fn take_at(root: &Path, bytes: &[u8], time_ms: u64) -> StartedRecording {
     let take = start_recording(
         root,
         &RecordingStart {
-            time_ms: 10,
+            time_ms,
             fields: Fields {
                 year: 2026,
                 month: 12,
@@ -203,7 +280,7 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
     let id = mdcap_library::unfinished_recordings(&root.path).unwrap()[0].id;
     drop(recorder);
 
-    let job = Job::new().unwrap();
+    let job = Arc::new(Job::new().unwrap());
     let app = Path::new(env!("CARGO_BIN_EXE_mdcap-app"));
     for expect_offer in [true, false] {
         let (command, options) = mdcap::args::parse([
@@ -217,23 +294,26 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
         let mut worker = StartupRecovery::new(options.instance, options.library.map(PathBuf::from));
         assert_eq!(worker.wait_handles().count(), 0);
         assert!(worker.poll().offer(None).is_none());
-        assert!(worker.standby_ready(app, &job).unwrap().is_some());
-        assert_eq!(worker.wait_handles().count(), 2);
-        assert!(worker.standby_ready(app, &job).unwrap().is_none());
+        assert!(worker.standby_ready(app, &job).unwrap());
+        assert_eq!(worker.wait_handles().count(), 1);
+        assert!(!worker.standby_ready(app, &job).unwrap());
         let deadline = Instant::now() + TIMEOUT;
+        let mut offered = false;
         loop {
             let mut update = worker.poll();
             assert!(update.log.is_empty(), "{:?}", update.log);
+            if update.ready {
+                let offer = update.offer(None);
+                assert!(
+                    matches!(offer.unwrap().clips.as_slice(), [(actual, label)] if *actual == id && label.len() == 19)
+                );
+                offered = true;
+                assert!(update.offer(None).is_none());
+                worker.acknowledge().unwrap();
+            }
             if let Some(exit) = update.exit {
                 assert_eq!(exit, 0);
-                let offer = update.offer(None);
-                assert_eq!(offer.is_some(), expect_offer);
-                if let Some(offer) = offer {
-                    assert!(
-                        matches!(offer.clips.as_slice(), [(actual, label)] if *actual == id && label.len() == 19)
-                    );
-                }
-                assert!(update.offer(None).is_none());
+                assert_eq!(offered, expect_offer);
                 break;
             }
             assert!(Instant::now() < deadline);
@@ -241,6 +321,66 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
         }
         assert_eq!(worker.wait_handles().count(), 0);
     }
+}
+
+#[test]
+fn startup_replays_offers_and_warnings_until_they_are_acknowledged() {
+    let root = Library::new();
+    let first = take(&root.path, FIXTURE);
+    let first_id = first.id;
+    first.release();
+    let second = take(&root.path, FIXTURE);
+    let second_id = second.id;
+    second.release();
+    let bad = take(&root.path, b"damaged header");
+    let warning_id = bad.id;
+    bad.release();
+
+    let before_acceptance = root.run_startup(false);
+    assert!(
+        matches!(before_acceptance.as_slice(), [Event::Recovered(newer, _), Event::Recovered(older, _), Event::Unrecoverable { id, .. }]
+        if *newer == second_id && *older == first_id && *id == warning_id)
+    );
+    assert_eq!(root.run_startup(false), before_acceptance);
+    assert_eq!(root.startup(), before_acceptance);
+    assert!(root.startup().is_empty());
+}
+
+#[test]
+fn startup_labels_use_journal_time_when_the_clock_moves_back() {
+    let root = Library::new();
+    let early = take_at(&root.path, FIXTURE, 65_000);
+    early.release();
+    let later = take_at(&root.path, FIXTURE, 10);
+    let id = later.id;
+    assert_eq!(id.time_ms(), 65_000);
+    later.release();
+
+    let events = root.startup();
+    let time = mdcap_library::local_fields(10).unwrap();
+    let expected = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        time.year, time.month, time.day, time.hour, time.minute, time.second
+    );
+    assert!(matches!(&events[0], Event::Recovered(found, label) if *found == id && *label == expected));
+}
+
+#[test]
+fn notice_lock_contention_is_reported_and_the_next_pass_offers_the_warning() {
+    let root = Library::new();
+    let bad = take(&root.path, b"damaged header");
+    let id = bad.id;
+    bad.release();
+    let lock = fs::File::create(root.path.join("recording-recovery-notices.lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(
+        matches!(root.startup().as_slice(), [Event::Diagnostic(detail)] if detail.contains("notice state is busy"))
+    );
+    drop(lock);
+    assert!(
+        matches!(root.startup().as_slice(), [Event::Unrecoverable { id: seen, .. }] if *seen == id)
+    );
+    assert!(root.startup().is_empty());
 }
 
 #[test]

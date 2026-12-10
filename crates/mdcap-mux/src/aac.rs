@@ -96,6 +96,96 @@ pub fn esds(asc: &[u8]) -> Vec<u8> {
     o.buf
 }
 
+/// The AudioSpecificConfig inside an `mp4a` sample entry (the whole box, as
+/// [`Track::entry`](crate::movie::Track::entry) keeps it): the decoder specific info of the
+/// `esds` box's decoder config descriptor. The config itself is returned as stored; check it
+/// with [`parse_config`]. Anything else, or a box that does not hold one, gives
+/// [`Error::BadAudioConfig`].
+pub fn config_from_entry(entry: &[u8]) -> Result<Vec<u8>, Error> {
+    entry_config(entry).map(<[u8]>::to_vec).ok_or(Error::BadAudioConfig)
+}
+
+fn entry_config(entry: &[u8]) -> Option<&[u8]> {
+    if entry.get(4..8)? != b"mp4a" {
+        return None;
+    }
+    let size = u32::from_be_bytes(entry.get(0..4)?.try_into().ok()?) as usize;
+    let entry = entry.get(..size)?;
+    // The sample entry's own fields (8) and the audio fields of version 0 (20); versions 1
+    // and 2 (QuickTime) carry 16 and 36 bytes more.
+    let version = u16::from_be_bytes(entry.get(16..18)?.try_into().ok()?);
+    let mut at = 8 + 28 + match version {
+        0 => 0,
+        1 => 16,
+        2 => 36,
+        _ => return None,
+    };
+    while at + 8 <= entry.len() {
+        let len = u32::from_be_bytes(entry.get(at..at + 4)?.try_into().ok()?) as usize;
+        if len < 8 || at + len > entry.len() {
+            return None;
+        }
+        if &entry[at + 4..at + 8] == b"esds" {
+            // Version and flags, then the descriptors.
+            return es_config(entry.get(at + 12..at + len)?);
+        }
+        at += len;
+    }
+    None
+}
+
+/// One descriptor: its tag and body, and what follows it.
+fn read_descriptor(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, mut rest) = b.split_first()?;
+    let mut len = 0usize;
+    for _ in 0..4 {
+        let (&byte, r) = rest.split_first()?;
+        rest = r;
+        len = (len << 7) | usize::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    (rest.len() >= len).then(|| (tag, &rest[..len], &rest[len..]))
+}
+
+fn es_config(b: &[u8]) -> Option<&[u8]> {
+    let (tag, es, _) = read_descriptor(b)?;
+    if tag != 0x03 {
+        return None;
+    }
+    // ES_ID, then the flags saying which optional fields follow.
+    let flags = *es.get(2)?;
+    let mut at = 3;
+    if flags & 0x80 != 0 {
+        at += 2;
+    }
+    if flags & 0x40 != 0 {
+        at += 1 + usize::from(*es.get(at)?);
+    }
+    if flags & 0x20 != 0 {
+        at += 2;
+    }
+    let mut rest = es.get(at..)?;
+    while !rest.is_empty() {
+        let (tag, body, next) = read_descriptor(rest)?;
+        if tag == 0x04 {
+            // Object type, stream type, buffer size, two bit rates: 13 bytes.
+            let mut inner = body.get(13..)?;
+            while !inner.is_empty() {
+                let (tag, body, next) = read_descriptor(inner)?;
+                if tag == 0x05 {
+                    return Some(body);
+                }
+                inner = next;
+            }
+            return None;
+        }
+        rest = next;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +224,28 @@ mod tests {
         assert_eq!(parse_config(&[0x12]), Err(Error::BadAudioConfig));
         assert_eq!(parse_config(&[]), Err(Error::BadAudioConfig));
         assert_eq!(parse_config(&[0x12, 0x00]), Err(Error::BadAudioConfig));
+    }
+
+    #[test]
+    fn the_config_reads_back_from_the_sample_entry() {
+        for asc in [&[0x11, 0x90][..], &[0x12, 0x10], &[0x17, 0x80, 0x5d, 0xc0, 0x10]] {
+            let (entry, _) = crate::entry::audio(asc).unwrap();
+            assert_eq!(config_from_entry(&entry).unwrap(), asc);
+        }
+        // ffmpeg's esds: one-byte lengths and a stream dependence flag with its ES_ID.
+        let mut entry = vec![0, 0, 0, 0];
+        entry.extend_from_slice(b"mp4a");
+        entry.extend_from_slice(&[0; 28]);
+        let es = [3, 27, 0, 1, 0x80, 0, 2, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0x11, 0x90, 6, 1, 2];
+        entry.extend_from_slice(&((12 + es.len()) as u32).to_be_bytes());
+        entry.extend_from_slice(b"esds\0\0\0\0");
+        entry.extend_from_slice(&es);
+        let len = entry.len() as u32;
+        entry[..4].copy_from_slice(&len.to_be_bytes());
+        assert_eq!(config_from_entry(&entry).unwrap(), [0x11, 0x90]);
+        assert_eq!(config_from_entry(&entry[..entry.len() - 1]), Err(Error::BadAudioConfig));
+        entry[4..8].copy_from_slice(b"avc1");
+        assert_eq!(config_from_entry(&entry), Err(Error::BadAudioConfig));
     }
 
     #[test]

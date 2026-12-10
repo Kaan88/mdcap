@@ -368,6 +368,34 @@ mod tests {
     }
 
     #[test]
+    fn key_menu_rows_stop_before_the_first_recovered_command() {
+        let (defaults, _) = plan(&KeyTable::defaults());
+        let cap = (RECOVERED_MENU_BASE - ROW_ID_BASE) as usize;
+        let rows = vec![defaults[0].clone(); cap + 1];
+        let items = build(&MenuState {
+            rows: &rows,
+            paused: false,
+            windows_keys_taken: false,
+            standby: "ready",
+        });
+        let Some(Item::Sub { items: keys, .. }) =
+            items.iter().find(|item| matches!(item, Item::Sub { .. }))
+        else {
+            panic!("no Keys submenu");
+        };
+        let ids: Vec<_> = keys
+            .iter()
+            .filter_map(|item| match item {
+                Item::Entry { id, .. } if *id >= ROW_ID_BASE => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), cap);
+        assert_eq!(ids.first().copied(), Some(ROW_ID_BASE));
+        assert_eq!(ids.last().copied(), Some(RECOVERED_MENU_BASE - 1));
+    }
+
+    #[test]
     fn an_empty_table_says_so_in_the_keys_submenu() {
         let items = build(&MenuState {
             recording_can_stop: false,
