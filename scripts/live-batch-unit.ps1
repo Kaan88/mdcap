@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'live-batch-stages.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-support.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-remote-acl.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-retire.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-r26.ps1')
 Add-Type -Path (Join-Path $PSScriptRoot 'live-batch-native.cs')
 
@@ -42,7 +43,20 @@ Assert-Equal (Get-FullDecodeErrors @($muxNoise, $decoderError)) $decoderError 'o
 
 $firstCommit = '1' * 40
 $secondCommit = '2' * 40
-$testRoot = Join-Path $env:SystemRoot 'mdcap-live-batch\test'
+$testRoot = 'C:\ProgramData\mdcap-live-batch\test'
+Assert-RemoteSeedPath $testRoot
+$testSid = 'S-1-5-21-1-2-3-1001'
+foreach ($output in $false, $true) {
+    $acl = New-RemoteDirectoryAcl $testSid -Output:$output
+    Assert-Equal $acl.AreAccessRulesProtected $true 'directory ACL disables inheritance'
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    Assert-Equal $rules.Count 4 'explicit system, admins, owner rights and tester entries'
+    foreach ($sid in 'S-1-5-18','S-1-5-32-544') {
+        Assert-Equal ($rules | Where-Object { $_.IdentityReference.Value -eq $sid }).FileSystemRights FullControl 'system and admins full control'
+    }
+    $testRights = ($rules | Where-Object { $_.IdentityReference.Value -eq $testSid }).FileSystemRights
+    Assert-Equal ([bool]($testRights -band [Security.AccessControl.FileSystemRights]::WriteData)) $output 'tester writes only to outputs'
+}
 $firstDeployment = Get-RemoteDeploymentPath $testRoot $firstCommit
 Assert-Equal ($firstDeployment -ne (Get-RemoteDeploymentPath $testRoot $secondCommit)) $true 'distinct target per revision'
 Assert-Equal (Get-RemoteDeploymentPath $testRoot $firstCommit) $firstDeployment 'switch back uses only the original target'
@@ -99,6 +113,40 @@ $imagePaths = Get-BatchVhdPaths $fakeRun 'low-disk'
 $journal = Join-Path $fakeRun 'restore.json'
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $imagePaths.Image))
+    $legacy = Join-Path $scratch 'legacy-layout'
+    $legacyPath = 'C:\Users\kaank\mdcap-batch'
+    $oldId = '20261210-170439-0b23c528'
+    $oldRequest = Join-Path $legacy "runs\request-$oldId"
+    try {
+        [void][IO.Directory]::CreateDirectory((Join-Path $legacy 'src\scripts'))
+        [void][IO.Directory]::CreateDirectory($oldRequest)
+        foreach ($relative in 'src\Cargo.toml','src\Cargo.lock','src\scripts\live-batch-task.ps1') {
+            [IO.File]::WriteAllText((Join-Path $legacy $relative), '')
+        }
+        $record = @{ Control = "$legacyPath\runs\request-$oldId"; Source = "$legacyPath\src"; Runs = "$legacyPath\runs" }
+        $record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $oldRequest 'config.json')
+        Assert-Equal (Get-LegacyBatchRequests $legacy $legacyPath) $oldId 'verified legacy layout'
+        foreach ($extra in 'personal.txt','deployment.lock','runs\request-20261210-170439-0b23c528\restore.json') {
+            $path = Join-Path $legacy $extra
+            [IO.File]::WriteAllText($path, '')
+            $rejected = $false
+            try { Get-LegacyBatchRequests $legacy $legacyPath | Out-Null } catch { $rejected = $true }
+            Assert-Equal $rejected $true "legacy check refuses $extra"
+            [IO.File]::Delete($path)
+        }
+        $record.Source = 'C:\Other'
+        $record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $oldRequest 'config.json')
+        $rejected = $false
+        try { Get-LegacyBatchRequests $legacy $legacyPath | Out-Null } catch { $rejected = $true }
+        Assert-Equal $rejected $true 'legacy check refuses a foreign source'
+        $junction = Join-Path $legacy 'src\link'
+        New-Item -ItemType Junction -Path $junction -Target $oldRequest | Out-Null
+        try {
+            $rejected = $false
+            try { Get-LegacyBatchRequests $legacy $legacyPath | Out-Null } catch { $rejected = $_.Exception.Message -like '*reparse point*' }
+            Assert-Equal $rejected $true 'legacy check refuses a reparse point'
+        } finally { [IO.Directory]::Delete($junction, $false) }
+    } finally { [LiveBatchTree]::Remove($legacy) }
     $state = Join-Path $scratch 'pointer-state'
     [void][IO.Directory]::CreateDirectory($state)
     $ownedRun = Join-Path $state '20261210-120000-000-123'

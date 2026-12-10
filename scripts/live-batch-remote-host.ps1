@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Request,
-    [Parameter(Mandatory)][ValidateSet('Claim','Deploy','Start','Finish','CancelMain','Restore','Retrieve','Clean','Release','Check','Pending')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Claim','Deploy','Start','Finish','CancelMain','Restore','Retrieve','Clean','Release','Check','Pending','RetireOldRoot')][string]$Action,
     [ValidateRange(1,365)][int]$OlderThanDays = 7,
     [switch]$RetryRecovery
 )
@@ -20,7 +20,7 @@ $diskJournal = Join-Path $storage 'restore.json'
 $configPath = Join-Path $control 'config.json'
 Assert-RemoteProtected $configPath
 $config = [IO.File]::ReadAllText($configPath) | ConvertFrom-Json
-if ($config.Request -ne $Request -or $config.RunAs -notmatch '^[a-zA-Z0-9_.-]+\[a-zA-Z0-9_.-]+$') { throw 'Invalid protected request configuration.' }
+if ($config.Request -ne $Request -or $config.RunAs -notmatch '^[a-zA-Z0-9_.-]+\\[a-zA-Z0-9_.-]+$') { throw 'Invalid protected request configuration.' }
 $runSid = [Security.Principal.NTAccount]::new($config.RunAs).Translate([Security.Principal.SecurityIdentifier])
 $deployments = Join-Path $Root 'deployments'
 $source = if ($config.Commit) { Get-RemoteDeploymentPath $Root $config.Commit }
@@ -44,13 +44,6 @@ function Assert-RequestOwner([string]$Directory) {
     $marker = Join-Path $Directory 'request.v2'
     Assert-RemoteProtected $marker
     if ([IO.File]::ReadAllText($marker) -cne (Split-Path -Leaf $Directory)) { throw 'Unrecognized request marker.' }
-}
-
-function Grant-RequestWrite([string]$Path) {
-    $acl = Get-Acl -LiteralPath $Path
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        $runSid, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-    Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
 function Enter-DeploymentLease {
@@ -112,8 +105,9 @@ function Remove-RequestTask([string]$Name, [switch]$StopMain) {
 
 function Assert-Deployment {
     if (!$source) { throw 'Request does not specify a commit.' }
-    Assert-RemoteProtected $deployments
-    Assert-RemoteProtected $source
+    Assert-RemoteDirectoryAcl $deployments $runSid.Value
+    Assert-RemoteDirectoryAcl $source $runSid.Value
+    Assert-RemoteDirectoryAcl (Join-Path $source 'target') $runSid.Value -Output
     $stamp = Join-Path $source 'deployment.v2'
     Assert-RemoteProtected $stamp
     if ([IO.File]::ReadAllText($stamp) -cne "$($config.Commit)/$runSid") { throw 'Deployment commit or build account does not match.' }
@@ -261,8 +255,9 @@ function New-LogsArchive {
     else { [IO.File]::Move($pending, $final) }
 }
 
-Assert-RemoteBatchRoot $Root
-Assert-RemoteProtected $runs
+Assert-RemoteBatchRoot $Root $runSid.Value
+Assert-RemoteDirectoryAcl $runs $runSid.Value
+Assert-RemoteDirectoryAcl $control $runSid.Value
 Assert-RequestOwner $control
 $mutex = [Threading.Mutex]::new($false, 'Global\mdcap-remote-live-batch-host-v2')
 try {
@@ -296,8 +291,8 @@ try {
                 Assert-RemoteProtected $stamp
                 if ((Get-FileHash -LiteralPath $tar).Hash -cne [IO.File]::ReadAllText($stamp)) { throw 'Source archive hash mismatch.' }
                 if (!$source) { throw 'Invalid source revision.' }
-                if (![IO.Directory]::Exists($deployments)) { New-RemoteProtectedDirectory $deployments }
-                Assert-RemoteProtected $deployments
+                if (![IO.Directory]::Exists($deployments)) { New-RemoteProtectedDirectory $deployments $runSid.Value }
+                Assert-RemoteDirectoryAcl $deployments $runSid.Value
                 if (![IO.Directory]::Exists($source)) {
                     $staging = Join-Path $control 'staging'
                     if (Test-Path -LiteralPath $staging) { throw 'Staging directory already exists.' }
@@ -314,16 +309,15 @@ try {
                         }
                         & $bsdtar -xzf $tar -C $staging --no-same-owner --no-same-permissions
                         if ($LASTEXITCODE -ne 0) { throw 'Vendored source extraction failed.' }
-                        foreach ($required in 'live-batch-task.ps1', 'live-batch-remote-acl.ps1', 'live-batch-disk.ps1') {
+                        foreach ($required in 'live-batch-task.ps1', 'live-batch-remote-acl.ps1', 'live-batch-disk.ps1', 'live-batch-retire.ps1') {
                             if (![IO.File]::Exists((Join-Path $staging "scripts\$required"))) {
-                                throw 'Source predates the protected deployment protocol.'
+                                throw 'Source predates the ProgramData deployment protocol.'
                             }
                         }
                         Set-RemoteTrustedOwner $staging -Tree
                         [IO.Directory]::Move($staging, $source)
                         $target = Join-Path $source 'target'
-                        New-RemoteProtectedDirectory $target $runSid.Value
-                        Grant-RequestWrite $target
+                        New-RemoteProtectedDirectory $target $runSid.Value -Output
                         Write-RemoteProtectedText (Join-Path $source 'deployment.v2') "$($config.Commit)/$runSid"
                     } finally {
                         if ([IO.Directory]::Exists($staging)) { [LiveBatchTree]::Remove($staging) }
@@ -337,8 +331,7 @@ try {
                 Assert-Deployment
                 if ([LiveBatchDesktop]::ACLine() -ne 'Online') { throw 'Laptop requires AC power.' }
                 if ((Get-RequestTask $mainTask) -or (Test-Path -LiteralPath $state)) { throw 'Request has already started.' }
-                New-RemoteProtectedDirectory $state $runSid.Value
-                Grant-RequestWrite $state
+                New-RemoteProtectedDirectory $state $runSid.Value -Output
                 New-RequestStorage
                 Start-RequestTask $mainTask
             }
@@ -386,6 +379,38 @@ try {
                 'RESTORING'
             }
             Retrieve { New-LogsArchive }
+            RetireOldRoot {
+                if (!$config.RetireOldRoot) { throw 'Retirement requires its own explicit maintenance request.' }
+                . (Join-Path $control 'host-retire.ps1')
+                $legacy = 'C:\Users\kaank\mdcap-batch'
+                Assert-PlainPath $legacy
+                if (!(Test-Path -LiteralPath $legacy)) { 'Legacy root is already absent.'; break }
+                $oldIds = @(Get-LegacyBatchRequests $legacy $legacy)
+                # Look up the scheduler once with terminating errors, then match only old batch tasks.
+                $names = @(foreach ($id in $oldIds) { "mdcap-live-batch-$id"; "mdcap-live-batch-restore-$id" })
+                $legacyArgument = [regex]::Escape($legacy + '\')
+                $tasks = @(Get-ScheduledTask -TaskPath '\' | Where-Object {
+                    $_.TaskName -like 'mdcap-live-batch-*' -and
+                    ($_.TaskName -in $names -or @($_.Actions | Where-Object Arguments -match $legacyArgument).Count)
+                })
+                if ($tasks.Count) { throw 'Legacy batch tasks still exist. Finish or recover them with the original launcher.' }
+
+                # Move within C: into the protected request before revalidating and
+                # deleting. An old launcher can no longer write via its old paths.
+                $retiring = Join-Path $control 'retiring-legacy'
+                [IO.Directory]::Move($legacy, $retiring)
+                try {
+                    $verifiedIds = @(Get-LegacyBatchRequests $retiring $legacy)
+                    if (Compare-Object $oldIds $verifiedIds) { throw 'The legacy requests changed during retirement.' }
+                } catch {
+                    try { [IO.Directory]::Move($retiring, $legacy) }
+                    catch { throw "The legacy tree failed revalidation and could not be returned. Inspect $retiring. $($_.Exception.Message)" }
+                    throw
+                }
+                try { [LiveBatchTree]::Remove($retiring) }
+                catch { throw "Retirement was interrupted. Inspect $retiring. $($_.Exception.Message)" }
+                "Retired the verified legacy tree at $legacy."
+            }
             Clean {
                 Assert-Lease
                 $cutoff = (Get-Date).AddDays(-$OlderThanDays)
@@ -395,7 +420,8 @@ try {
                         Assert-RequestOwner $entry.FullName
                         $old = $entry.Name.Substring(8)
                         if ((Get-RequestTask "mdcap-live-batch-$old") -or (Get-RequestTask "mdcap-live-batch-restore-$old") -or
-                            (Test-Path -LiteralPath (Join-Path $entry.FullName 'storage\restore.json'))) { continue }
+                            (Test-Path -LiteralPath (Join-Path $entry.FullName 'storage\restore.json')) -or
+                            (Test-Path -LiteralPath (Join-Path $entry.FullName 'retiring-legacy'))) { continue }
                         $oldRun = Get-RunPath $entry.FullName
                         if ($oldRun -and (Test-Path -LiteralPath (Join-Path $oldRun 'restore.json'))) { continue }
                         [LiveBatchTree]::Remove($entry.FullName)

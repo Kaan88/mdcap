@@ -12,55 +12,83 @@ function Assert-RemoteProtected([string]$Path) {
 }
 
 function Assert-RemoteSeedPath([string]$Root) {
-    $anchor = Join-Path $env:SystemRoot 'mdcap-live-batch'
+    $anchor = 'C:\ProgramData\mdcap-live-batch'
     if ((Split-Path -Parent $Root) -ne $anchor -or (Split-Path -Leaf $Root) -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_-]*$') {
         throw "Use a dedicated child directory under $anchor"
     }
-    # The Windows directory itself may allow trusted servicing identities.
-    # Ordinary users must not be able to rename/delete a child of it.
-    $windows = Get-Item -LiteralPath $env:SystemRoot -Force
-    if ($windows.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Windows directory is a reparse point.' }
-    $acl = Get-Acl -LiteralPath $windows.FullName
+    # ProgramData permits ordinary users to create directories. It must not
+    # permit them to delete/rename our existing anchor through the parent ACL.
+    $parent = Get-Item -LiteralPath 'C:\ProgramData' -Force
+    if (!$parent.PSIsContainer -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'ProgramData is not a plain directory.'
+    }
+    $acl = Get-Acl -LiteralPath $parent.FullName
     $trustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $trusted = 'S-1-5-32-544','S-1-5-18',$trustedInstaller
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { throw 'Untrusted ProgramData owner.' }
     foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -eq 'Allow' -and
             !($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
             ($rule.FileSystemRights -band (64 -bor 262144 -bor 524288)) -and
-            $rule.IdentityReference.Value -notin @('S-1-5-32-544','S-1-5-18',$trustedInstaller)) {
-            throw 'The Windows directory permits an untrusted principal to alter children.'
+            $rule.IdentityReference.Value -notin $trusted) {
+            throw 'ProgramData permits an untrusted principal to alter existing children.'
         }
     }
 }
 
-function New-RemoteProtectedDirectory([string]$Path, [string]$Reader = 'S-1-5-32-545') {
+function New-RemoteDirectoryAcl([string]$Reader, [switch]$Output) {
+    $readerSid = [Security.Principal.SecurityIdentifier]::new($Reader)
+    if ($readerSid.Value -notmatch '^S-1-5-21-(?:\d+-){3}\d+$') { throw 'Expected the interactive Windows account SID.' }
     $acl = [Security.AccessControl.DirectorySecurity]::new()
     $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
     $acl.SetOwner($admins)
     $acl.SetAccessRuleProtection($true, $false)
     # OWNER RIGHTS overrides implicit WRITE_DAC for files while an uploaded
     # file still belongs to the uploading account. Admin/SYSTEM grants remain.
+    $rights = if ($Output) { 'Modify' } else { 'ReadAndExecute' }
     foreach ($entry in @(@('S-1-5-32-544', 'FullControl'), @('S-1-5-18', 'FullControl'),
-        @('S-1-3-4', 'ReadPermissions'), @($Reader, 'ReadAndExecute'))) {
+        @('S-1-3-4', 'ReadPermissions'), @($Reader, $rights))) {
         $sid = [Security.Principal.SecurityIdentifier]::new($entry[0])
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, $entry[1], 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
     }
-    [void][IO.Directory]::CreateDirectory($Path, $acl)
-    Assert-RemoteProtected $Path
+    return $acl
 }
 
-function Initialize-RemoteBatchRoot([string]$Root) {
+function Assert-RemoteDirectoryAcl([string]$Path, [string]$Reader = '', [switch]$Output) {
+    if (!$Output) { Assert-RemoteProtected $Path }
+    $item = Get-Item -LiteralPath $Path -Force
+    $acl = Get-Acl -LiteralPath $Path
+    if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$acl.AreAccessRulesProtected -or
+        $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-32-544','S-1-5-18') {
+        throw "Expected a plain directory with an explicit admin-owned ACL: $Path"
+    }
+    if ($Output -and !$Reader) { throw 'An output ACL must name its interactive account.' }
+    if ($Reader) {
+        $expected = @((New-RemoteDirectoryAcl $Reader -Output:$Output).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+        $observed = @( $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) )
+        $properties = 'IdentityReference','FileSystemRights','AccessControlType','InheritanceFlags','PropagationFlags','IsInherited'
+        if (Compare-Object $expected $observed -Property $properties) { throw "Unexpected account grants on $Path" }
+    }
+}
+
+function New-RemoteProtectedDirectory([string]$Path, [string]$Reader, [switch]$Output) {
+    [void][IO.Directory]::CreateDirectory($Path, (New-RemoteDirectoryAcl $Reader -Output:$Output))
+    Assert-RemoteDirectoryAcl $Path $Reader -Output:$Output
+}
+
+function Initialize-RemoteBatchRoot([string]$Root, [string]$Reader) {
     Assert-RemoteSeedPath $Root
     $anchor = Split-Path -Parent $Root
     foreach ($path in $anchor, $Root) {
-        if (![IO.Directory]::Exists($path)) { New-RemoteProtectedDirectory $path }
-        Assert-RemoteProtected $path
+        if (![IO.Directory]::Exists($path)) { New-RemoteProtectedDirectory $path $Reader }
+        Assert-RemoteDirectoryAcl $path $Reader
     }
     $marker = Join-Path $Root 'batch-root.v2'
     if (![IO.File]::Exists($marker)) {
         if (@(Get-ChildItem -LiteralPath $Root -Force).Count) { throw 'RemoteRoot is not an empty dedicated batch directory.' }
         Write-RemoteProtectedText $marker "mdcap live batch v2: $Root"
     }
-    Assert-RemoteBatchRoot $Root
+    Assert-RemoteBatchRoot $Root $Reader
 }
 
 function Set-RemoteTrustedOwner([string]$Path, [switch]$Tree) {
@@ -83,10 +111,10 @@ function Write-RemoteProtectedText([string]$Path, [string]$Value) {
     Set-RemoteTrustedOwner $Path
 }
 
-function Assert-RemoteBatchRoot([string]$Root) {
+function Assert-RemoteBatchRoot([string]$Root, [string]$Reader = '') {
     Assert-RemoteSeedPath $Root
-    Assert-RemoteProtected (Split-Path -Parent $Root)
-    Assert-RemoteProtected $Root
+    Assert-RemoteDirectoryAcl (Split-Path -Parent $Root) $Reader
+    Assert-RemoteDirectoryAcl $Root $Reader
     $marker = Join-Path $Root 'batch-root.v2'
     Assert-RemoteProtected $marker
     if ([IO.File]::ReadAllText($marker) -cne "mdcap live batch v2: $Root") { throw 'Unrecognized batch root marker.' }
@@ -105,15 +133,19 @@ function Get-RemoteBatchRequest([string]$Control) {
     if ((Split-Path -Leaf $runs) -ne 'runs' -or $leaf -notmatch '^request-\d{8}-\d{6}-[a-f0-9]{8}$') {
         throw 'Invalid protected request path.'
     }
-    Assert-RemoteBatchRoot $root
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    Assert-RemoteBatchRoot $root $sid
     foreach ($path in $runs, $full, (Join-Path $full 'request.v2'), (Join-Path $full 'config.json')) { Assert-RemoteProtected $path }
+    Assert-RemoteDirectoryAcl $runs $sid
+    Assert-RemoteDirectoryAcl $full $sid
     if ([IO.File]::ReadAllText((Join-Path $full 'request.v2')) -cne $leaf) { throw 'Unexpected request ownership marker.' }
     $request = [IO.File]::ReadAllText((Join-Path $full 'config.json')) | ConvertFrom-Json
     if ($request.Request -ne $leaf.Substring(8) -or $request.Commit -notmatch '^[a-f0-9]{40}$') { throw 'Invalid request configuration.' }
     $source = Get-RemoteDeploymentPath $root $request.Commit
+    Assert-RemoteDirectoryAcl (Split-Path -Parent $source) $sid
+    Assert-RemoteDirectoryAcl $source $sid
     $state = Join-Path $full 'state'
-    $stateInfo = Get-Item -LiteralPath $state -Force
-    if (!$stateInfo.PSIsContainer -or ($stateInfo.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid request state directory.' }
+    Assert-RemoteDirectoryAcl $state $sid -Output
     [pscustomobject]@{ Config = $request; Source = $source; State = $state }
 }
 

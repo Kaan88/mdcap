@@ -96,10 +96,13 @@ launched from Git Bash. It archives the chosen commit, vendors the locked depend
 writes Cargo's source replacements to the staged `.cargo/config.toml`, and
 uploads a tarball. The laptop builds and tests with `--offline --locked`.
 Source, targets, logs and VHDs stay on C: under the dedicated root
-`C:\Windows\mdcap-live-batch\laptop`. A custom `-RemoteRoot` must be a
-dedicated child of `%SystemRoot%\mdcap-live-batch`. Bootstrap verifies the
-ACL and creates an ownership marker in an empty root. Previous user-profile
-deployments and their logs are left there for inspection.
+`C:\ProgramData\mdcap-live-batch\laptop`. A custom `-RemoteRoot` must be a
+dedicated child of `C:\ProgramData\mdcap-live-batch`. Bootstrap creates an
+ownership marker in an empty root and verifies explicit ACLs with inheritance
+disabled. SYSTEM and Administrators have full control. The interactive account
+has read/execute access to scripts and configuration, and can write to run
+state, Cargo build output and its dedicated VHD volumes. Windows Defender
+settings and exclusions are left alone.
 Each resolved commit gets its own protected source and default Cargo target.
 Rerunning the same commit reuses its build. Launching another revision
 uses its own build and intermediate files. Packaging and upload share a
@@ -108,6 +111,22 @@ uses its own build and intermediate files. Packaging and upload share a
 Use `-Clean -OlderThanDays 7` to remove owned old requests and unreferenced
 deployments in this root. A live task, pending storage cleanup or pending
 desktop journal protects the request. Cleanup refuses reparse points.
+
+To retire the previous `C:\Users\kaank\mdcap-batch` tree, save any earlier
+logs, recordings or build artifacts you want to keep, then run the following
+from this PC. The second command permanently deletes the legacy tree.
+
+```powershell
+.\scripts\live-batch-remote.ps1 -RetireOldRoot -DryRun
+.\scripts\live-batch-remote.ps1 -RetireOldRoot
+```
+
+Retirement checks for the old `src` build tree, `runs`, and matching
+`request-*` records. It refuses unfamiliar layout, reparse points, legacy tasks
+or a lease, leftover VHDs, or a pending restore journal. It never runs during
+regular deployment or `-Clean`. If deletion stops after the verified tree has
+moved to a protected request's `retiring-legacy` folder, the launcher reports
+that path for inspection. Ordinary cleanup leaves it in place.
 
 The launcher registers a triggerless, normal-priority, limited task over
 admin SSH for the exact interactive account and starts it with `schtasks /Run`.
@@ -165,8 +184,8 @@ session for audio and cursor recovery. Monitor an already-started restore
 with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
 
 ```powershell
-.\scripts\live-batch-remote.ps1 -Restore <request-id> -RemoteRoot C:\Windows\mdcap-live-batch\laptop
-.\scripts\live-batch-remote.ps1 -Resume <request-id> -RemoteRoot C:\Windows\mdcap-live-batch\laptop
+.\scripts\live-batch-remote.ps1 -Restore <request-id> -RemoteRoot C:\ProgramData\mdcap-live-batch\laptop
+.\scripts\live-batch-remote.ps1 -Resume <request-id> -RemoteRoot C:\ProgramData\mdcap-live-batch\laptop
 .\scripts\live-batch.ps1 -Restore <path-to-timestamped-run>
 ```
 

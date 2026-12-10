@@ -4,8 +4,8 @@ param(
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9.-]*$')][string]$ComputerName = '192.168.1.161',
     [ValidatePattern('^[a-zA-Z0-9_.-]+$')][string]$SshUser = 'kaank',
     [ValidatePattern('^[a-zA-Z0-9_.-]+\\[a-zA-Z0-9_.-]+$')][string]$RunAs = 'desktop-k1f333g\kaank',
-    [ValidatePattern('^[a-zA-Z]:\\[a-zA-Z0-9_-]+\\mdcap-live-batch\\[a-zA-Z0-9][a-zA-Z0-9_-]*$')]
-    [string]$RemoteRoot = 'C:\Windows\mdcap-live-batch\laptop',
+    [ValidatePattern('^C:\\ProgramData\\mdcap-live-batch\\[a-zA-Z0-9][a-zA-Z0-9_-]*$')]
+    [string]$RemoteRoot = 'C:\ProgramData\mdcap-live-batch\laptop',
     [string]$Out = (Join-Path $env:LOCALAPPDATA 'mdcap\live-batch-remote'),
     [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Phase,
     [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Skip,
@@ -13,6 +13,7 @@ param(
     [ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Resume,
     [ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Restore,
     [switch]$Clean,
+    [switch]$RetireOldRoot,
     [ValidateRange(1,365)][int]$OlderThanDays = 7,
     [ValidateRange(1, 245)][int]$TimeoutMinutes = 240,
     [switch]$DryRun
@@ -21,12 +22,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 if ($RemoteRoot -match '(?:^|\\)\.\.?(?:\\|$)') { throw 'RemoteRoot must be a dedicated C: directory.' }
-if (@(@($Resume, $Restore, $Clean) | Where-Object { $_ }).Count -gt 1) {
-    throw 'Choose one of -Resume, -Restore, or -Clean.'
+if (@(@($Resume, $Restore, $Clean, $RetireOldRoot) | Where-Object { $_ }).Count -gt 1) {
+    throw 'Choose one of -Resume, -Restore, -Clean, or -RetireOldRoot.'
 }
 if ($DryRun) {
     "Remote $SshUser@$ComputerName, interactive user $RunAs, root $RemoteRoot"
-    if ($Resume -or $Restore -or $Clean) { & (Join-Path $PSScriptRoot 'live-batch-parse.ps1') }
+    if ($Resume -or $Restore -or $Clean -or $RetireOldRoot) { & (Join-Path $PSScriptRoot 'live-batch-parse.ps1') }
+    if ($RetireOldRoot) { 'Check the legacy layout at C:\Users\kaank\mdcap-batch and permanently remove that tree if verified and inactive.'; return }
     if ($Resume) { "Resume polling request $Resume at $RemoteRoot and retrieve its logs archive."; return }
     if ($Restore) { "Delete the request task, restore request $Restore, and retrieve recovery logs."; return }
     if ($Clean) { "Remove expired batch runs and obsolete source deployments older than $OlderThanDays days."; return }
@@ -71,7 +73,7 @@ $data = [ordered]@{
     Request = $id
     RunAs = $RunAs; Phases = @($Phase | Where-Object { $_ }); Skipped = @($Skip | Where-Object { $_ })
     Only = @($Only | Where-Object { $_ })
-    Commit = ''; Endpoint = 'CABLE Input'; Clean = [bool]$Clean
+    Commit = ''; Endpoint = 'CABLE Input'; Clean = [bool]$Clean; RetireOldRoot = [bool]$RetireOldRoot
 }
 $hostInputs = [ordered]@{
     'host.ps1' = 'live-batch-remote-host.ps1'
@@ -79,6 +81,7 @@ $hostInputs = [ordered]@{
     'host-restore.ps1' = 'live-batch-restore.ps1'
     'host-disk.ps1' = 'live-batch-disk.ps1'
     'host-stages.ps1' = 'live-batch-stages.ps1'
+    'host-retire.ps1' = 'live-batch-retire.ps1'
 }
 
 function Format-RequestCommand([string]$Mode) {
@@ -188,7 +191,7 @@ function Invoke-HostAction([string]$Action) {
 Assert-RemoteBatchRoot '$RemoteRoot'
 foreach (`$path in '$RemoteRoot\runs', '$control', '$control\config.json') { Assert-RemoteProtected `$path }
 `$verified = [IO.File]::ReadAllText('$control\config.json') | ConvertFrom-Json
-foreach (`$name in 'host.ps1', 'host-native.cs', 'host-restore.ps1', 'host-disk.ps1', 'host-stages.ps1') {
+foreach (`$name in 'host.ps1', 'host-native.cs', 'host-restore.ps1', 'host-disk.ps1', 'host-stages.ps1', 'host-retire.ps1') {
     `$file = Join-Path '$control' `$name
     Assert-RemoteProtected `$file
     if ((Get-FileHash -LiteralPath `$file).Hash -cne `$verified.HostHashes.`$name) { throw "Host input failed verification: `$name" }
@@ -272,11 +275,11 @@ function Publish-Request {
     $data.HostHashes = $hashes
     $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($data | ConvertTo-Json -Compress -Depth 5)))
     Invoke-Remote @"
-Initialize-RemoteBatchRoot '$RemoteRoot'
-if (![IO.Directory]::Exists('$RemoteRoot\runs')) { New-RemoteProtectedDirectory '$RemoteRoot\runs' }
-Assert-RemoteProtected '$RemoteRoot\runs'
-if (Test-Path -LiteralPath '$control') { throw 'Request directory already exists.' }
 `$reader = [Security.Principal.NTAccount]::new('$RunAs').Translate([Security.Principal.SecurityIdentifier]).Value
+Initialize-RemoteBatchRoot '$RemoteRoot' `$reader
+if (![IO.Directory]::Exists('$RemoteRoot\runs')) { New-RemoteProtectedDirectory '$RemoteRoot\runs' `$reader }
+Assert-RemoteDirectoryAcl '$RemoteRoot\runs' `$reader
+if (Test-Path -LiteralPath '$control') { throw 'Request directory already exists.' }
 New-RemoteProtectedDirectory '$control' `$reader
 New-RemoteProtectedDirectory '$control\host-temp' `$reader
 `$json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payload'))
@@ -291,7 +294,7 @@ Write-RemoteProtectedText '$control\request.v2' 'request-$id'
 Assert-RemoteBatchRoot '$RemoteRoot'
 Assert-RemoteProtected '$RemoteRoot\runs'
 Assert-RemoteProtected '$control'
-foreach (`$name in 'host.ps1', 'host-native.cs', 'host-restore.ps1', 'host-disk.ps1', 'host-stages.ps1') {
+foreach (`$name in 'host.ps1', 'host-native.cs', 'host-restore.ps1', 'host-disk.ps1', 'host-stages.ps1', 'host-retire.ps1') {
     Set-RemoteTrustedOwner (Join-Path '$control' `$name)
 }
 "@ -Acl | Out-Null
@@ -314,9 +317,9 @@ function Send-Source {
         Invoke-LauncherProcess $tarExe @('-xf', $archive, '-C', $source) $deadline | Out-Null
         $config = Join-Path $source '.cargo\config.toml'
         if (Test-Path -LiteralPath (Join-Path $source '.cargo')) { throw 'Archived source has its own .cargo directory; reconcile it with the vendor configuration.' }
-        foreach ($required in 'live-batch-task.ps1', 'live-batch-remote-acl.ps1', 'live-batch-disk.ps1') {
+        foreach ($required in 'live-batch-task.ps1', 'live-batch-remote-acl.ps1', 'live-batch-disk.ps1', 'live-batch-retire.ps1') {
             if (!(Test-Path -LiteralPath (Join-Path $source "scripts\$required") -PathType Leaf)) {
-                throw 'The selected commit predates the protected deployment protocol.'
+                throw 'The selected commit predates the ProgramData deployment protocol.'
             }
         }
         $cargoExe = (Get-Command cargo.exe -ErrorAction Stop).Source
@@ -356,7 +359,7 @@ try {
         $known = $true
         if ($Resume -and $requestState -eq 'RESTORE') { $resumeKind = 'restore-' }
     } else {
-        if (!$Clean) {
+        if (!$Clean -and !$RetireOldRoot) {
             if ($Commit -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_/.-]*$') { throw 'Commit must be a ref or object ID.' }
             $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
             $resolved = Invoke-LauncherProcess $git @('-C', $repo, 'rev-parse', '--verify', "$Commit^{commit}") ([DateTime]::UtcNow.AddMinutes(1))
@@ -365,10 +368,15 @@ try {
         }
         Publish-Request
         $known = $true
-        $claimed = $true
-        Invoke-HostAction Claim | Out-Null
+        if (!$RetireOldRoot) {
+            $claimed = $true
+            Invoke-HostAction Claim | Out-Null
+        }
     }
-    if ($Clean) {
+    if ($RetireOldRoot) {
+        Invoke-HostAction RetireOldRoot | Write-Host
+        $code = 0
+    } elseif ($Clean) {
         Invoke-HostAction Clean | Write-Host
         $code = 0
     } elseif ($Restore) {
@@ -435,7 +443,7 @@ try {
             }
         }
     }
-    if ($known -and !$leavePending -and (!$couldHaveTask -or $finalizeTask)) {
+    if ($known -and !$RetireOldRoot -and !$leavePending -and (!$couldHaveTask -or $finalizeTask)) {
         try {
             if (!$Clean) {
                 if ($Resume -and $code -ne 0 -and (Test-RemotePendingJournal)) {
@@ -464,7 +472,9 @@ try {
         }
     }
 }
-if ($leavePending) {
+if ($leavePending -and $RetireOldRoot) {
+    Write-Warning "Retirement result is unknown. Inspect the fixed legacy root and $control\retiring-legacy before retrying."
+} elseif ($leavePending) {
     Write-Warning 'Remote observation stopped. Resume with the command below.'
     Write-Host (Format-RequestCommand 'Resume')
 }
