@@ -64,11 +64,31 @@ fn shot_control() -> String {
     word
 }
 
+fn is_ui_role(words: &[&str]) -> bool {
+    let ["ui", options @ ..] = words else {
+        return false;
+    };
+    let mut seen = Vec::new();
+    for pair in options.chunks(2) {
+        let [name, value] = pair else { return false };
+        if seen.contains(name) || value.is_empty() {
+            return false;
+        }
+        match *name {
+            "--open" | "--library" => {}
+            "--instance" if mdcap::args::valid_instance(value) => {}
+            _ => return false,
+        }
+        seen.push(*name);
+    }
+    true
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
-        ["ui", "--open", _] | ["pin", "--add", _] => {
+        role if is_ui_role(role) || matches!(role, ["pin", "--add", _]) => {
             if let Some(roles) = std::env::var_os("MDCAP_FAKE_ROLES") {
                 let mut f = std::fs::OpenOptions::new()
                     .create(true)
@@ -182,5 +202,31 @@ fn main() {
             std::process::exit(exit::OK);
         }
         Err(_) => std::process::exit(exit::PROTOCOL),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ui_role;
+
+    #[test]
+    fn fake_editor_accepts_the_named_resident_launcher_arguments() {
+        assert!(is_ui_role(&["ui"]));
+        assert!(is_ui_role(&[
+            "ui",
+            "--open",
+            "fake-1",
+            "--instance",
+            "selftest-7"
+        ]));
+        assert!(is_ui_role(&[
+            "ui",
+            "--library",
+            "test library",
+            "--instance",
+            "selftest-7"
+        ]));
+        assert!(!is_ui_role(&["ui", "--instance"]));
+        assert!(!is_ui_role(&["ui", "--instance", "a", "--instance", "b"]));
     }
 }

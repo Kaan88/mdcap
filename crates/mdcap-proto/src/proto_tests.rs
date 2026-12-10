@@ -144,6 +144,7 @@ fn every_mode_and_every_after_round_trips() {
 #[test]
 fn every_from_child_variant_round_trips() {
     assert_round_trips_from_child(&FromChild::Ready);
+    assert_round_trips_from_child(&FromChild::Edit { id: "123-1".into() });
     assert_round_trips_from_child(&FromChild::Diagnostic {
         detail: "recorder\tfailed\nmore".into(),
     });

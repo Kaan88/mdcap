@@ -13,6 +13,7 @@ use mdcap_model::{
 pub(super) enum Action {
     Copy,
     CopyFile,
+    Edit,
     Save,
     Cancel,
     DisplaysChanged,
@@ -25,7 +26,10 @@ pub(super) enum Action {
 
 impl Action {
     pub fn uses_selection(self) -> bool {
-        matches!(self, Self::Copy | Self::CopyFile | Self::Save | Self::Quiet)
+        matches!(
+            self,
+            Self::Copy | Self::CopyFile | Self::Save | Self::Quiet | Self::Edit
+        )
     }
 }
 
@@ -326,6 +330,12 @@ impl<'a> Aim<'a> {
                     .rect()
                     .filter(|r| !r.is_empty())
                     .map(|_| Action::Copy);
+            }
+            Event::Key(Key::Edit) => {
+                if self.selection.rect().is_none() {
+                    self.pick_window();
+                }
+                return self.selection.rect().map(|_| Action::Edit);
             }
             Event::Key(Key::CopyFile) => {
                 return self

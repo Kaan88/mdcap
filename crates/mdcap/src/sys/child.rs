@@ -609,6 +609,16 @@ pub fn split_lines(buffer: &mut Vec<u8>, at_end: bool) -> Vec<String> {
 /// resident quitting or crashing), breaking away from any job the resident itself runs in where
 /// that is allowed, and with no inherited handles.
 pub fn start_role(app: &Path, args: &[String]) -> Result<u32, String> {
+    if args
+        .first()
+        .is_some_and(|role| role == mdcap_proto::args::UI)
+    {
+        let mut child =
+            Process::start(app, args, Priority::Normal, true).map_err(|error| error.to_string())?;
+        super::single::allow_foreground(child.pid);
+        child.resume().map_err(|error| error.to_string())?;
+        return Ok(child.pid);
+    }
     let app_text = app.to_string_lossy();
     let mut line = format!("\"{app_text}\"");
     for a in args {

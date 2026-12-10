@@ -193,7 +193,7 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
             KeyAction::Stop(..) => entry(Command::StopRecording, "Stop recording", true, false),
             KeyAction::Ignore => entry(Command::Record, "Record", false, false),
         },
-        entry(Command::Open, "Open mdcap\tnot built yet", false, false),
+        entry(Command::Open, "Open mdcap", true, false),
         Item::Separator,
         entry(Command::PauseHotkeys, "Pause hotkeys", true, state.paused),
         Item::Sub {
@@ -337,7 +337,7 @@ mod tests {
         );
         assert!(matches!(
             find(&items, Command::Open),
-            Item::Entry { enabled: false, .. }
+            Item::Entry { enabled: true, .. }
         ));
         assert!(matches!(
             find(&items, Command::PauseHotkeys),

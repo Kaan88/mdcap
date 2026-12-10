@@ -24,6 +24,7 @@ function Get-BatchStagePlan([string[]]$Phases, [object[]]$Inventory, [string[]]$
                 'first-flush', 'second-flush', 'steady', 'paused',
                 'recovered-editor', 'hdr-display', 'disk-start-refused', 'low-disk', 'short-scratch', 'enospc',
                 'idle-10min', 'media-probe', 'manual-playback'
+                $Inventory | Where-Object Scope -eq 'main-window-hand' | ForEach-Object { $_.Test }
             }
             'gpu-held' {
                 'hardware-gate', 'desktop-A', 'desktop-B', 'bitblt-determinism',
@@ -42,7 +43,7 @@ function Get-BatchStagePlan([string[]]$Phases, [object[]]$Inventory, [string[]]$
                 continue
             }
             $included = switch ($name) {
-                regression { $true }
+                regression { $test.Scope -ne 'main-window-hand' }
                 r26 { $test.Scope -eq 'hdr' -or $test.Test -eq 'window::live_window_accept_resize_and_close_keeps_the_clip' }
                 'gpu-held' { $test.Scope -eq 'gpu-held' }
                 r19c { $test.Test -match 'live_controls_are_excluded_and_do_not_activate|minimized_window_hides_and_restores_recording_bar' }

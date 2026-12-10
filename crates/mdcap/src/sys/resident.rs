@@ -265,6 +265,7 @@ struct App {
     instance: Option<String>,
     recovery: StartupRecovery,
     recovered: Vec<(CaptureId, String)>,
+    pending_editor: Option<Role>,
     balloons: Balloons,
 }
 
@@ -359,6 +360,7 @@ impl Resident {
             instance: config.instance,
             recovery,
             recovered: Vec::new(),
+            pending_editor: None,
             balloons: Balloons::default(),
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -520,6 +522,7 @@ fn run_loop() -> i32 {
         with_app(|a| {
             a.poll_children();
             a.poll_recovery();
+            a.open_pending_editor();
             if a.standby.deadline().is_some_and(|d| now_ms() >= d) {
                 a.feed(Event::Tick);
             }
@@ -699,7 +702,41 @@ impl App {
     }
 
     fn start_role(&mut self, role: Role) {
-        let args = role.args();
+        if matches!(role, Role::Pin(_)) {
+            self.launch_role(role);
+        } else if !matches!(role, Role::Main) || self.pending_editor.is_none() {
+            self.pending_editor = Some(role);
+        }
+    }
+
+    fn open_pending_editor(&mut self) {
+        if self.pending_editor.is_none() || QUITTING.get() {
+            return;
+        }
+        let queued = REQUESTS.with_borrow(|requests| !requests.is_empty());
+        let connecting = self
+            .watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.connecting());
+        if !(queued || self.recording.active() || self.standby.capture_pending() || connecting)
+            && let Some(role) = self.pending_editor.take()
+        {
+            self.launch_role(role);
+        }
+    }
+
+    fn launch_role(&mut self, role: Role) {
+        let mut args = role.args();
+        if !matches!(role, Role::Pin(_)) {
+            if !matches!(role, Role::LibraryEditor(..))
+                && let Some(root) = self.recovery.library()
+            {
+                args.extend(["--library".into(), root.to_string_lossy().into_owned()]);
+            }
+            if let Some(instance) = &self.instance {
+                args.extend(["--instance".into(), instance.clone()]);
+            }
+        }
         match super::child::start_role(&self.app, &args) {
             Ok(pid) => self
                 .log
@@ -740,6 +777,7 @@ impl App {
                 id: cap,
                 outcome,
             },
+            Ok(FromChild::Edit { id: capture }) => Event::Edit(id, capture),
             Ok(FromChild::Failed { reason }) => Event::Failed(id, reason),
             Ok(FromChild::Diagnostic { detail }) => Event::Diagnostic(id, detail),
             Ok(FromChild::RecordingAttempt { session, attempt }) => {
@@ -1344,7 +1382,7 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
-        Request::Foreground(_) | Request::EditorReady(_) => false, // Handled synchronously in WM_COPYDATA.
+        Request::Foreground(_) | Request::EditorReady(_) | Request::EditorAdmission => false, // Handled synchronously in WM_COPYDATA.
         Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
             if let Some(text) = crate::recording::completion_text(&request) {
                 app.completion_notice(text);
@@ -1490,6 +1528,9 @@ impl Resident {
             return;
         }
         match command {
+            Command::Open => {
+                with_app(|a| a.start_role(Role::Main));
+            }
             Command::PauseHotkeys => {
                 with_app(|a| {
                     if a.paused {
@@ -1786,6 +1827,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     std::str::from_utf8(bytes).ok().and_then(Request::decode)
                 }
             };
+            // The foreground check uses the same admission decision as completion.
+            // PID zero is internal and asks for a result without registering a waiter.
+            let request = match request {
+                Some(Request::EditorAdmission) if QUITTING.get() => return LRESULT(0),
+                Some(Request::EditorAdmission) => Some(Request::EditorReady(0)),
+                request => request,
+            };
             // Accepted now, served from the queue when the resident is free: a request that
             // arrives during a nested wait is never refused for it.
             let ok = match request {
@@ -1801,6 +1849,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let queued = REQUESTS.with(|q| !q.borrow().is_empty());
                     let ready = with_app(|a| a.editor_ready(queued));
                     editor_reply(ready, || {
+                        if pid == 0 {
+                            return false;
+                        }
                         if let Ok(signal) = mdcap_recorder_ipc::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}")) {
                             EDITOR_WAITERS.with(|waiters| waiters.borrow_mut().push(signal));
                             true
@@ -1948,6 +1999,7 @@ mod tests {
             instance: Some("quit-tests".into()),
             recovery: StartupRecovery::new(Some("quit-test".into()), None),
             recovered: Vec::new(),
+            pending_editor: None,
             balloons: Balloons::default(),
         }
     }

@@ -101,6 +101,8 @@ pub enum FromChild {
         /// What happened to the capture.
         outcome: Outcome,
     },
+    /// The user asked to edit a screenshot from its post-capture thumbnail.
+    Edit { id: String },
     /// Something failed; `reason` is one line for the tray notice.
     Failed {
         /// Why it failed, in plain words; a line break inside it is escaped, so it still
@@ -239,6 +241,7 @@ impl FromChild {
             FromChild::Done { id, outcome } => {
                 format!("{VERSION}\tdone\t{}\t{}\n", escape(id), outcome.to_text())
             }
+            FromChild::Edit { id } => format!("{VERSION}\tedit\t{}\n", escape(id)),
             FromChild::Failed { reason } => format!("{VERSION}\tfailed\t{}\n", escape(reason)),
             FromChild::Diagnostic { detail } => {
                 format!("{VERSION}\tdiagnostic\t{}\n", escape(detail))
@@ -271,6 +274,9 @@ impl FromChild {
             "done" => Ok(FromChild::Done {
                 id: unescape_field(&fields, 1, "id")?,
                 outcome: outcome_at(&fields, 2)?,
+            }),
+            "edit" => Ok(FromChild::Edit {
+                id: unescape_field(&fields, 1, "id")?,
             }),
             "failed" => Ok(FromChild::Failed {
                 reason: unescape_field(&fields, 1, "reason")?,
