@@ -4,21 +4,34 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::mpsc,
+    time::Duration,
 };
 
-use mdcap_library::{SystemFreeSpace, recover_recordings};
+use mdcap_library::{
+    SystemFreeSpace, acknowledge_recovery_offers, pending_recovery_offers,
+    recover_startup_recordings,
+};
 use mdcap_model::ids::CaptureId;
-use mdcap_proto::{exit, recovery::Event};
+use mdcap_proto::{
+    exit,
+    recovery::{ACKNOWLEDGED, Event, OFFER_ACK_ARG},
+};
 
 const BUDGET: Duration = Duration::from_secs(300);
+const ACK_WAIT: Duration = Duration::from_secs(30);
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
     let mut library = None;
     let mut instance = None;
+    let mut offer_ack = false;
     while let Some(flag) = args.next() {
+        if flag == OFFER_ACK_ARG && !offer_ack {
+            offer_ack = true;
+            continue;
+        }
         match (flag.to_str(), args.next()) {
             (Some("--library"), Some(value)) if library.is_none() => {
                 library = Some(PathBuf::from(value))
@@ -41,7 +54,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
     let mut out = io::stdout().lock();
     let result = library
         .map_or_else(mdcap_library::default_root, Ok)
-        .and_then(|root| recover(&root, instance.as_deref(), complete, &mut out));
+        .and_then(|root| recover(&root, instance.as_deref(), complete, &mut out, offer_ack));
     match result {
         Ok(()) => exit::OK,
         Err(error) => {
@@ -56,6 +69,7 @@ fn recover(
     instance: Option<&str>,
     complete: bool,
     out: &mut impl Write,
+    offer_ack: bool,
 ) -> io::Result<()> {
     let (mutex, pipe) = mdcap_capture::recorder_names(instance)?;
     if mdcap_capture::recorder_exists(&mutex)? {
@@ -89,20 +103,23 @@ fn recover(
     }
     // A recorder can start after the probes. R3b's exclusive per-take marker lease is the
     // authority for each take, including takes held in another instance or Windows session.
-    let report = recover_recordings(root, &SystemFreeSpace, Instant::now() + BUDGET)?;
-    // A recovered clip is completed like any other, in the process of its own and at low
-    // priority. Nobody asked to see it, so no editor opens; the tray offers it instead.
-    for item in report.recovered {
-        if complete
-            && let Err(error) = crate::completion::spawn(root, item.id, instance, false)
-        {
+    let report = recover_startup_recordings(root, &SystemFreeSpace, BUDGET)?;
+    let mut offered = Vec::new();
+    let mut labels = BTreeSet::new();
+    for (id, captured_at) in pending_recovery_offers(root)? {
+        // An earlier startup may have recovered this clip and exited before starting
+        // completion. Replaying the offer also retries completion, without opening an editor.
+        if complete && let Err(error) = crate::completion::spawn(root, id, instance, false) {
             emit(
                 out,
-                Event::Diagnostic(format!("{}: cannot start completion: {error}", item.id)),
+                Event::Diagnostic(format!("{id}: cannot start completion: {error}")),
             )?;
         }
-        let label = mdcap_library::local_fields(item.id.time_ms()).map_or_else(
-            |_| item.id.to_text(),
+        if !offer_ack {
+            continue;
+        }
+        let mut label = mdcap_library::local_fields(captured_at).map_or_else(
+            |_| id.to_text(),
             |local| {
                 format!(
                     "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -110,7 +127,11 @@ fn recover(
                 )
             },
         );
-        emit(out, Event::Recovered(item.id, label))?;
+        if !labels.insert(label.clone()) {
+            label.push_str(&format!(" ({id})"));
+        }
+        emit(out, Event::Recovered(id, label))?;
+        offered.push(id);
     }
     for (id, detail) in report.retry {
         emit(
@@ -127,7 +148,68 @@ fn recover(
             Event::Diagnostic("startup recovery reached its deadline".into()),
         )?;
     }
-    emit_new_issues(root, report.unrecoverable, out)
+    if !offer_ack {
+        // A legacy resident has no acknowledgement path. Leave the offers for a capable tray.
+        return Ok(());
+    }
+    let warnings = emit_new_issues(root, report.unrecoverable, out)?;
+    if offered.is_empty() && warnings.is_empty() {
+        return Ok(());
+    }
+    emit(out, Event::OfferReady)?;
+    if wait_for_acknowledgement(ACK_WAIT, read_acknowledgement)? {
+        acknowledge_recovery_offers(root, &offered)?;
+        if !warnings.is_empty() {
+            update_seen_issues(root, &warnings)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_acknowledgement() -> io::Result<bool> {
+    let mut ack = [0; ACKNOWLEDGED.len()];
+    match io::stdin().lock().read_exact(&mut ack) {
+        Ok(()) if ack == ACKNOWLEDGED.as_bytes() => Ok(true),
+        Ok(()) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid recovery acknowledgement",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn wait_for_acknowledgement(
+    timeout: Duration,
+    read: impl FnOnce() -> io::Result<bool> + Send + 'static,
+) -> io::Result<bool> {
+    let (send, receive) = mpsc::channel();
+    // This is a one-shot child. On timeout the role returns and process exit closes stdin.
+    std::thread::Builder::new()
+        .name("recovery-ack".into())
+        .spawn(move || {
+            let _ = send.send(read());
+        })?;
+    match receive.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("recovery acknowledgement reader exited"))
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn acknowledgement_wait_ends_even_when_the_input_stays_open() {
+    let (release, blocked) = mpsc::channel();
+    let acknowledged = wait_for_acknowledgement(Duration::from_millis(20), move || {
+        let _ = blocked.recv();
+        Ok(true)
+    })
+    .unwrap();
+    assert!(!acknowledged);
+    release.send(()).unwrap();
 }
 
 fn emit(out: &mut impl Write, event: Event) -> io::Result<()> {
@@ -139,11 +221,30 @@ fn emit_new_issues(
     root: &Path,
     issues: Vec<(CaptureId, String)>,
     out: &mut impl Write,
-) -> io::Result<()> {
-    let path = root.join("recording-recovery-notices.txt");
-    if issues.is_empty() && !path.try_exists()? {
-        return Ok(());
+) -> io::Result<Vec<CaptureId>> {
+    if issues.is_empty() && !root.join("recording-recovery-notices.txt").try_exists()? {
+        return Ok(Vec::new());
     }
+    let seen = match update_seen_issues(root, &[]) {
+        Ok(seen) => seen,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            emit(out, Event::Diagnostic(error.to_string()))?;
+            // No state was acknowledged. Leave these conditions eligible for the next pass.
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut announced = BTreeSet::new();
+    for (id, detail) in issues {
+        if !seen.contains(&id) && announced.insert(id) {
+            emit(out, Event::Unrecoverable { id, detail })?;
+        }
+    }
+    Ok(announced.into_iter().collect())
+}
+
+fn update_seen_issues(root: &Path, acknowledged: &[CaptureId]) -> io::Result<BTreeSet<CaptureId>> {
+    let path = root.join("recording-recovery-notices.txt");
     // A separate lock keeps the deduplication serialized across a state-file replacement.
     let lock = OpenOptions::new()
         .read(true)
@@ -153,7 +254,12 @@ fn emit_new_issues(
         .open(path.with_extension("lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "recording recovery notice state is busy; warnings remain pending",
+            ));
+        }
         Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
     let old = match fs::read_to_string(&path) {
@@ -171,19 +277,30 @@ fn emit_new_issues(
             seen.insert(id);
         }
     }
-    for (id, detail) in issues {
-        if seen.insert(id) {
-            emit(out, Event::Unrecoverable { id, detail })?;
+    for &id in acknowledged {
+        if tmp.join(format!("{id}.recording")).try_exists()? {
+            seen.insert(id);
         }
     }
-    let new: String = seen.into_iter().map(|id| format!("{id}\n")).collect();
+    let new: String = seen.iter().map(|id| format!("{id}\n")).collect();
     if new != old {
-        let temp = path.with_extension("new");
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(new.as_bytes())?;
-        file.sync_all()?;
+        // The lock serializes writers. Create a new file so a stale temporary file
+        // cannot redirect writes, and publish it with the library's write-through rename.
+        let mut attempt = 0u64;
+        let (temp, mut file) = loop {
+            let temp = path.with_extension(format!("{}-{attempt}.new", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(error) => return Err(error),
+            }
+        };
+        let written = file.write_all(new.as_bytes()).and_then(|()| file.sync_all());
         drop(file);
-        fs::rename(temp, path)?;
+        if let Err(error) = written.and_then(|()| mdcap_library::replace_file(&temp, &path)) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
     }
-    Ok(())
+    Ok(seen)
 }

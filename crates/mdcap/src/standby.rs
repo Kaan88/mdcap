@@ -80,6 +80,8 @@ pub struct Shot {
 pub enum Role {
     /// The main window, opened on this capture id: `mdcap-app ui --open <id>`.
     Editor(String),
+    /// Opens a recovered recording from an isolated resident's library.
+    LibraryEditor(String, std::path::PathBuf),
     /// The pin process, given this capture id: `mdcap-app pin --add <id>`.
     Pin(String),
 }
@@ -93,6 +95,11 @@ impl Role {
                 String::from("--open"),
                 id.clone(),
             ],
+            Role::LibraryEditor(id, root) => {
+                let mut args = Role::Editor(id.clone()).args();
+                args.extend(["--library".into(), root.to_string_lossy().into_owned()]);
+                args
+            }
             Role::Pin(id) => vec![
                 String::from(mdcap_proto::args::PIN),
                 String::from("--add"),

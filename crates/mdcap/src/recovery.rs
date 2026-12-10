@@ -11,9 +11,14 @@ pub(crate) fn editor_for(
     id: CaptureId,
     recovered: &[(CaptureId, String)],
     live: Option<CaptureId>,
+    library: Option<&std::path::Path>,
 ) -> Option<Role> {
-    (recovered.iter().any(|(recovered, _)| *recovered == id) && live != Some(id))
-        .then(|| Role::Editor(id.to_text()))
+    (recovered.iter().any(|(recovered, _)| *recovered == id) && live != Some(id)).then(|| {
+        match library {
+            Some(root) => Role::LibraryEditor(id.to_text(), root.to_path_buf()),
+            None => Role::Editor(id.to_text()),
+        }
+    })
 }
 
 #[derive(Default)]
@@ -40,6 +45,7 @@ impl Batch {
                 Some(format!("recording recovery: {id}: {detail}"))
             }
             Event::Diagnostic(detail) => Some(format!("recording recovery: {detail}")),
+            Event::OfferReady => None,
         }
     }
 
@@ -48,9 +54,16 @@ impl Batch {
             self.recovered.remove(&id);
             self.issues.remove(&id);
         }
-        let clips: Vec<_> = self.recovered.into_iter().rev().collect();
+        let count = self.recovered.len();
+        // Leave room for one entry filtered by the current recorder when the menu opens.
+        let clips = self
+            .recovered
+            .into_iter()
+            .rev()
+            .take(MENU_LIMIT + 1)
+            .collect();
         let warnings = self.issues.len();
-        let mut text = match clips.len() {
+        let mut text = match count {
             0 => String::new(),
             1 => "Recovered a recording. Click to open it.".into(),
             count => format!(
@@ -246,11 +259,24 @@ mod tests {
         let id = CaptureId::new(12, 1);
         let recovered = [(id, "2026-12-10 12:19:02".into())];
         assert_eq!(
-            editor_for(id, &recovered, None).unwrap().args(),
+            editor_for(id, &recovered, None, None).unwrap().args(),
             ["ui".into(), "--open".into(), id.to_text()]
         );
-        assert!(editor_for(id, &recovered, Some(id)).is_none());
-        assert!(editor_for(id, &[], None).is_none());
+        assert!(editor_for(id, &recovered, Some(id), None).is_none());
+        assert!(editor_for(id, &[], None, None).is_none());
+        let library = std::path::Path::new(r"C:\Isolated Recovery\library");
+        assert_eq!(
+            editor_for(id, &recovered, None, Some(library))
+                .unwrap()
+                .args(),
+            [
+                "ui".to_owned(),
+                "--open".into(),
+                id.to_text(),
+                "--library".into(),
+                library.to_string_lossy().into_owned()
+            ]
+        );
     }
 
     #[test]
@@ -486,7 +512,7 @@ mod tests {
         balloons.shown();
         balloons.dismiss();
         assert_eq!(balloons.click(), None);
-        assert!(editor_for(id, &[(id, "date".into())], None).is_some());
+        assert!(editor_for(id, &[(id, "date".into())], None, None).is_some());
     }
 
     #[test]
@@ -502,5 +528,12 @@ mod tests {
             assert!(u16::try_from(id).is_ok());
             assert!(crate::menu::Command::from_id(id).is_none());
         }
+        let mut batch = Batch::default();
+        for (id, label) in recovered {
+            batch.receive(Event::Recovered(id, label));
+        }
+        let offer = batch.offer(None).unwrap();
+        assert_eq!(offer.clips.len(), MENU_LIMIT + 1);
+        assert!(offer.text.contains("Recovered 15 recordings"));
     }
 }

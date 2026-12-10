@@ -47,7 +47,7 @@ fn main() {
             experiments::warm(args.next().and_then(|a| a.into_string().ok()).as_deref())
         }
         #[cfg(windows)]
-        Some(mdcap_proto::args::UI) => ui::run(args.collect()),
+        Some(mdcap_proto::args::UI) => ui::exit(ui::run(args.collect())),
         Some(mdcap_proto::args::PIN) => {
             eprintln!("not built yet");
             match (args.next(), args.next(), args.next()) {
@@ -73,7 +73,7 @@ fn main() {
             mdcap_proto::exit::BAD_ARGUMENTS
         }
         _ => {
-            eprintln!("usage: mdcap-app shot | record");
+            eprintln!("usage: mdcap-app shot | record | ui --open ID [--library DIR]");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
     };

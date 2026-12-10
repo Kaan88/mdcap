@@ -495,7 +495,20 @@ fn finalization_can_discard_a_take_found_empty_on_disk() {
         Ok(Some(Effect::Finalize))
     );
     assert_eq!(take.status().phase, Phase::Finalizing);
+    assert_eq!(
+        take.send(Command::RequestDiscard { selection: INITIAL }),
+        Ok(None)
+    );
+    let confirmation = take.status().discard_confirmation.unwrap();
     assert_eq!(take.worker(WorkerEvent::Discarded), Ok(None));
+    assert_eq!(
+        take.send(Command::AnswerDiscard {
+            selection: INITIAL,
+            confirmation,
+            confirm: true
+        }),
+        Err(ControlError::ConfirmationMismatch)
+    );
     assert_eq!(take.status().phase, Phase::Discarded);
 }
 
