@@ -66,6 +66,8 @@ pub struct Finish {
     pub path: PathBuf,
     pub published: Published,
     pub duration_ms: u64,
+    /// Presentation length before rounding to milliseconds.
+    pub duration_100ns: u64,
     pub bytes: u64,
     /// Why the progressive rewrite was skipped or abandoned, when it was.
     pub fallback: Option<String>,
@@ -148,6 +150,49 @@ pub fn finish_recording_with_drops(
     })
 }
 
+/// Publishes a drained take while leaving its marker leased by the recorder. This lets a
+/// discard confirmed during finalization delete the same take. Retire it when control exits.
+pub fn finish_active_recording(
+    root: &Path,
+    started: &StartedRecording,
+    close: &CloseReport,
+    space: &dyn FreeSpace,
+    drops: RecordingDrops,
+) -> io::Result<Finish> {
+    require_drained(root, started, close)?;
+    let part = started.part_path();
+    if close.status.failed.is_some() {
+        // A failed append or sync can leave otherwise valid unacknowledged bytes.
+        if close.status.durable_end <= 0 || close.status.durable_bytes == 0 {
+            return Err(io::Error::other(
+                "The recorder did not acknowledge any video",
+            ));
+        }
+        let file = File::options().write(true).open(&part)?;
+        let end = close.status.durable_bytes;
+        match file.metadata()?.len().cmp(&end) {
+            std::cmp::Ordering::Less => {
+                return Err(io::Error::other("The recording lost acknowledged bytes"));
+            }
+            std::cmp::Ordering::Greater => {
+                file.set_len(end)?;
+                file.sync_data()?;
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+    let (scan, len) = scan_recording_part(&mut File::open(&part)?)?;
+    let scanned = movie_of(scan, len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    finish_scanned(
+        root,
+        started,
+        &scanned,
+        space,
+        drops.journal_fields(),
+        |_| Ok(()),
+    )
+}
+
 pub(crate) fn finish_with(
     root: &Path,
     started: StartedRecording,
@@ -158,6 +203,18 @@ pub(crate) fn finish_with(
     finish_with_extra(root, started, close, space, Vec::new(), checkpoint)
 }
 
+fn require_drained(root: &Path, started: &StartedRecording, close: &CloseReport) -> io::Result<()> {
+    if !close.finished || !started.owns_lease_alone() {
+        return Err(io::Error::other(
+            "The file worker did not drain; the part is left for recovery",
+        ));
+    }
+    if started.discard_requested(root)? {
+        return Err(io::Error::other("The recording has a discard intent"));
+    }
+    Ok(())
+}
+
 fn finish_with_extra(
     root: &Path,
     started: StartedRecording,
@@ -166,27 +223,35 @@ fn finish_with_extra(
     extra: Vec<String>,
     checkpoint: impl Fn(Step) -> io::Result<()>,
 ) -> io::Result<Option<Finish>> {
-    if !close.finished || !started.owns_lease_alone() {
-        return Err(io::Error::other(
-            "The file worker did not drain; the part is left for recovery",
-        ));
-    }
-    let directory = started.directory.clone();
-    let part = started.part_path();
-    let (scan, len) = scan_recording_part(&mut File::open(&part)?)?;
+    require_drained(root, &started, close)?;
+    let (scan, len) = scan_recording_part(&mut File::open(started.part_path())?)?;
     if len == 0 {
-        discard_empty_recording(root, started)?;
+        discard_empty_recording(root, &started)?;
         return Ok(None);
     }
-    let scanned =
-        movie_of(scan, len).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let scanned = movie_of(scan, len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let finished = finish_scanned(root, &started, &scanned, space, extra, checkpoint)?;
+    started.retire(root)?;
+    Ok(Some(finished))
+}
+
+fn finish_scanned(
+    root: &Path,
+    started: &StartedRecording,
+    scanned: &Fragmented,
+    space: &dyn FreeSpace,
+    extra: Vec<String>,
+    checkpoint: impl Fn(Step) -> io::Result<()>,
+) -> io::Result<Finish> {
+    let directory = &started.directory;
+    let part = started.part_path();
     let options = RewriteOptions {
         space,
         deadline: None,
         checkpoint: &checkpoint,
     };
-    let prepared = prepare_part(&part, &directory, &scanned, false, &options)?;
-    let finished = publish_part(&part, &directory, &scanned.movie, prepared)?;
+    let prepared = prepare_part(&part, directory, scanned, false, &options)?;
+    let finished = publish_part(&part, directory, &scanned.movie, prepared)?;
     checkpoint(Step::Published)?;
     {
         let _lock = lock_journal(root)?;
@@ -194,11 +259,10 @@ fn finish_with_extra(
     }
     checkpoint(Step::Journaled)?;
     if finished.published == Published::Progressive || cfg!(not(windows)) {
-        retire_part(&part, &directory)?;
+        retire_part(&part, directory)?;
     }
     checkpoint(Step::PartRetired)?;
-    started.retire(root)?;
-    Ok(Some(finished))
+    Ok(finished)
 }
 
 /// The caller holds the journal lock.
@@ -236,10 +300,12 @@ pub(crate) fn finish_details(
     fallback: Option<String>,
 ) -> io::Result<Finish> {
     let bytes = fs::metadata(&path)?.len();
+    let duration_100ns = presentation_end(movie);
     Ok(Finish {
         path,
         published,
-        duration_ms: duration_ms(movie),
+        duration_ms: duration_100ns.div_ceil(10_000),
+        duration_100ns,
         bytes,
         fallback,
     })
@@ -333,15 +399,15 @@ pub(crate) fn publish_part(
     finish_details(clip, movie, Published::Fragmented, Some(fallback))
 }
 
-/// The movie's presentation length, rounded up to a millisecond.
-fn duration_ms(movie: &Movie) -> u64 {
+/// The movie's presentation length in 100 ns units.
+fn presentation_end(movie: &Movie) -> u64 {
     let end = movie
         .tracks
         .iter()
         .map(|t| t.presentation_end_100ns())
         .max()
         .unwrap_or(0);
-    (end.max(0) as u64).div_ceil(10_000)
+    end.max(0) as u64
 }
 
 enum Rewrote {

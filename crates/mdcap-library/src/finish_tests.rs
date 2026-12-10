@@ -182,7 +182,7 @@ fn discard_empty_removes_the_reservation_and_tombstones_it() {
         if let Some(bytes) = bytes {
             fs::write(started.part_path(), bytes).unwrap();
         }
-        crate::discard_empty_recording(&root.0, started).unwrap();
+        crate::discard_empty_recording(&root.0, &started).unwrap();
         assert!(!directory.exists());
         assert!(!marker.exists());
         let log = fs::read_to_string(root.0.join("journal.txt")).unwrap();
@@ -204,7 +204,7 @@ fn discard_empty_preserves_video_or_a_damaged_part() {
         };
         let part = started.part_path();
         let marker = started.marker.clone();
-        assert!(crate::discard_empty_recording(&root.0, started).is_err());
+        assert!(crate::discard_empty_recording(&root.0, &started).is_err());
         assert!(part.is_file());
         assert!(marker.is_file());
         let log = fs::read_to_string(root.0.join("journal.txt")).unwrap();
@@ -213,6 +213,68 @@ fn discard_empty_preserves_video_or_a_damaged_part() {
                 .any(|line| matches!(journal::decode_line(line), Ok(Record::Deleted { .. })))
         );
     }
+}
+
+#[test]
+fn publication_retains_the_lease_for_a_confirmed_discard() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let id = started.id;
+    let finish = finish_active_recording(
+        &root.0,
+        &started,
+        &done(),
+        &PLENTY,
+        RecordingDrops::default(),
+    )
+    .unwrap();
+    assert!(finish.path.is_file());
+    assert!(started.marker.is_file());
+    assert!(crate::claim_recording(&root.0, id).unwrap().is_none());
+
+    crate::request_recording_discard(&root.0, &started).unwrap();
+    assert!(!crate::resume_recording_discard(&root.0, id, None).unwrap());
+    assert!(finish.path.is_file());
+    crate::discard_recording(&root.0, &started).unwrap();
+    assert!(!finish.path.exists());
+    assert!(!crate::resume_recording_discard(&root.0, id, None).unwrap());
+}
+
+#[test]
+fn write_failure_publishes_only_acknowledged_fragments() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let index = read_fragmented_index(&mut File::open(started.part_path()).unwrap()).unwrap();
+    let track = index.movie.video().unwrap();
+    assert_eq!(track.samples.len(), 4);
+    // Model a sync failure after the later fragments reached the file. Even structurally
+    // valid bytes beyond the durable acknowledgement cannot be part of the saved take.
+    let first = &track.samples[0];
+    let close = CloseReport {
+        finished: true,
+        status: RecFileStatus {
+            durable_bytes: first.offset + u64::from(first.size),
+            durable_end: SECOND,
+            failed: Some("disk full".into()),
+            ..Default::default()
+        },
+    };
+    let finish = finish_active_recording(
+        &root.0,
+        &started,
+        &close,
+        &PLENTY,
+        RecordingDrops::default(),
+    )
+    .unwrap();
+    let saved = read_index(&mut File::open(finish.path).unwrap()).unwrap();
+    assert_eq!(
+        saved.video().unwrap().samples.len(),
+        1,
+        "unacknowledged fragments were published"
+    );
+    assert_eq!(saved.video().unwrap().end_100ns(), SECOND);
+    started.retire_published(&root.0).unwrap();
 }
 
 /// Every sample's bytes of a file, read through its index.
@@ -468,7 +530,7 @@ fn duration_follows_the_furthest_presentation_end() {
         .movie;
     let video = &mut movie.tracks[0];
     video.samples[2].cto = 2 * video.timescale as i32;
-    assert_eq!(duration_ms(&movie), 5000);
+    assert_eq!(presentation_end(&movie), 50_000_000);
 }
 
 #[test]

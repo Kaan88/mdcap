@@ -3,7 +3,9 @@
 use std::{cell::Cell, ffi::c_void, marker::PhantomData, path::Path, rc::Rc, slice};
 
 use mdcap_model::geom::{Pt, Rect};
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE, HWND, LPARAM, POINT, RECT,
+};
 use windows::Win32::Graphics::{Dwm::*, Gdi::*};
 use windows::Win32::System::{Performance::*, StationsAndDesktops::*, Threading::*};
 use windows::Win32::UI::{
@@ -263,12 +265,12 @@ fn with_physical_display_coordinates<T>(operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
-/// The nominal refresh rate and the scRGB SDR-white multiple for a physical display.
-pub fn recording_display_mode(bounds: Rect) -> Result<(u32, f64)> {
+/// The initial refresh rate, SDR white, and device identity of a physical display.
+pub fn recording_display_mode(bounds: Rect) -> Result<(u32, f64, crate::RecordingDisplay)> {
     with_physical_display_coordinates(|| physical_display_mode(bounds))
 }
 
-fn physical_display_mode(bounds: Rect) -> Result<(u32, f64)> {
+fn physical_display_mode(bounds: Rect) -> Result<(u32, f64, crate::RecordingDisplay)> {
     let rect = RECT {
         left: bounds.x,
         top: bounds.y,
@@ -292,11 +294,16 @@ fn physical_display_mode(bounds: Rect) -> Result<(u32, f64)> {
         )
         .ok()?;
     }
-    let white = crate::gpu::white_levels()
-        .into_iter()
-        .find(|(name, _)| *name == info.szDevice)
-        .map_or(1.0, |(_, white)| white);
-    Ok((mode.dmDisplayFrequency, white))
+    let device = monitor_device(info.szDevice)
+        .ok_or_else(|| Error::new(E_FAIL, "The recording display has no device path"))?;
+    // SAFETY: ENUM_CURRENT_SETTINGS with a display device fills the display-mode member.
+    let orientation = unsafe { mode.Anonymous1.Anonymous2.dmDisplayOrientation };
+    let display = crate::RecordingDisplay::new(device.DeviceID, bounds, orientation);
+    let white = match display.sample() {
+        crate::RecordingDisplaySample::Present { white: Some(white) } => white,
+        _ => 1.0,
+    };
+    Ok((mode.dmDisplayFrequency, white, display))
 }
 
 fn enumerate<T>(callback: MONITORENUMPROC) -> Result<Vec<T>> {
@@ -730,24 +737,13 @@ unsafe extern "system" fn display(
 fn monitor_id(monitor: HMONITOR) -> u64 {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let mut device = DISPLAY_DEVICEW {
-        cb: size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: Both structures remain valid for these calls and szDevice is NUL-terminated.
-    let found = unsafe {
-        GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool()
-            && EnumDisplayDevicesW(
-                PCWSTR(info.szDevice.as_ptr()),
-                0,
-                &mut device,
-                EDD_GET_DEVICE_INTERFACE_NAME,
-            )
-            .as_bool()
-    };
-    if !found || device.DeviceID[0] == 0 {
+    // SAFETY: The output structure remains valid throughout the call.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
         return 0;
     }
+    let Some(device) = monitor_device(info.szDevice) else {
+        return 0;
+    };
     device
         .DeviceID
         .into_iter()
@@ -755,6 +751,24 @@ fn monitor_id(monitor: HMONITOR) -> u64 {
         .fold(0xcbf29ce484222325, |hash, c| {
             (hash ^ u64::from(c)).wrapping_mul(0x100000001b3)
         })
+}
+
+fn monitor_device(name: [u16; 32]) -> Option<DISPLAY_DEVICEW> {
+    let mut device = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The GDI device name is NUL-terminated and the output buffer remains valid.
+    let found = unsafe {
+        EnumDisplayDevicesW(
+            PCWSTR(name.as_ptr()),
+            0,
+            &mut device,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        )
+        .as_bool()
+    };
+    (found && device.DeviceID[0] != 0).then_some(device)
 }
 
 fn mdcap_class(class: &[u16]) -> bool {

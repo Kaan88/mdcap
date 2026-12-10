@@ -1,0 +1,133 @@
+//! Capture/encoder substitute for exercising the recorder without a desktop or GPU.
+
+use super::*;
+use mdcap_media::encoder::EncodedFrame;
+use mdcap_mux::fragment::{Codec, Cutting, FragmentWriter, VideoFormat};
+
+const HEADER: &[u8] = include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720.header");
+const IDR: &[u8] = include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720-idr.annexb");
+const PERIOD: Duration = Duration::from_millis(150);
+const SAMPLE_100NS: i64 = (PERIOD.as_nanos() / 100) as i64;
+
+pub(super) fn target(request: Target) -> PreparedTarget {
+    let display = Rect::new(0, 0, 1280, 720);
+    PreparedTarget {
+        request,
+        display,
+        source: mdcap_media::Target::Display(display),
+        bounds: display,
+    }
+}
+
+pub(super) struct Fixture {
+    output: Output,
+    frames: i64,
+    next_frame: Instant,
+    encoder_fault: bool,
+    queue_at_stop: bool,
+    stop_before_drain: bool,
+}
+
+impl Fixture {
+    pub(super) fn prepare(
+        recording: &StartedRecording,
+        hooks: &fail::Hooks,
+    ) -> Result<Self, Reason> {
+        let mux = FragmentWriter::new_at(
+            VideoFormat {
+                codec: Codec::H264,
+                colour: Default::default(),
+            },
+            None,
+            Cutting::Caller,
+            0,
+        )
+        .and_then(|mux| mux.with_nominal_frame_duration(SAMPLE_100NS))
+        .map_err(|e| diagnostic("prepare test mux", e))?;
+        let (file, events) = hooks
+            .start_file(recording)
+            .map_err(|e| io_diagnostic("prepare file", e))?;
+        Ok(Self {
+            output: Output::new(mux, file, events),
+            frames: 0,
+            next_frame: Instant::now(),
+            encoder_fault: hooks.encoder_fault(),
+            queue_at_stop: hooks.queue_at_stop(),
+            stop_before_drain: hooks.stop_before_drain(),
+        })
+    }
+
+    fn picture(&mut self) -> Result<(), Reason> {
+        let frame = EncodedFrame {
+            data: [HEADER, IDR].concat(),
+            time: self.frames * SAMPLE_100NS,
+            key: true,
+            key_requested: true,
+        };
+        self.frames += 1;
+        self.output.push(&frame)
+    }
+}
+
+impl CapturePipeline for Fixture {
+    fn start(&mut self) -> Result<(), Reason> {
+        self.picture()?;
+        self.next_frame = Instant::now() + PERIOD;
+        Ok(())
+    }
+
+    fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
+        if self.output.poll(notify)? {
+            return Ok(false);
+        }
+        if self.encoder_fault && self.output.durable().fragments > 0 {
+            return Err(diagnostic("poll encoder", "injected encoder fault"));
+        }
+        if !self.queue_at_stop && Instant::now() >= self.next_frame {
+            self.picture()?;
+            self.next_frame += PERIOD;
+        }
+        thread::sleep(Duration::from_millis(5));
+        Ok(true)
+    }
+
+    fn stop(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        if self.stop_before_drain {
+            return Err(diagnostic(
+                "stop capture",
+                "injected fault before encoder drain",
+            ));
+        }
+        // In this scenario the first media write begins only after Stop.
+        if self.queue_at_stop {
+            for _ in 0..3 {
+                self.picture()?;
+            }
+        }
+        self.drain_encoder()?;
+        self.output.finish(Some(self.frames * SAMPLE_100NS))
+    }
+
+    fn drain_encoder(&mut self) -> Result<(), Reason> {
+        if self.encoder_fault {
+            return Err(diagnostic("drain encoder", "injected encoder fault"));
+        }
+        if self.stop_before_drain {
+            // One sample was still buffered in the encoder at Stop.
+            self.picture()?;
+        }
+        Ok(())
+    }
+
+    fn output(&mut self) -> &mut Output {
+        &mut self.output
+    }
+
+    fn into_output(self: Box<Self>) -> Output {
+        self.output
+    }
+
+    fn drops(&self) -> RecordingDrops {
+        RecordingDrops::default()
+    }
+}

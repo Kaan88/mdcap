@@ -136,6 +136,43 @@ fn wait_acked(w: &RecFileWorker, n: u64) {
     }
 }
 
+#[test]
+fn draining_keeps_queued_work_while_the_disk_makes_progress() {
+    let dir = TestDir::new();
+    let part = dir.0.join("clip.part.mp4");
+    let limits = QueueLimits {
+        max_age: Duration::from_millis(180),
+        ..limits()
+    };
+    let (mut worker, events, permits) = gated(&part, limits, None, plenty());
+    let jobs = batches();
+    let n = jobs.len();
+    let end = *expected_ends(&jobs).last().unwrap();
+    for (batch, end) in jobs {
+        worker.submit(batch, end).unwrap();
+    }
+    let permits = thread::spawn(move || {
+        for _ in 0..n {
+            thread::sleep(Duration::from_millis(300));
+            if permits.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut notified = Vec::new();
+    let report = worker.drain(|| notified.extend(events.try_iter()));
+    permits.join().unwrap();
+    assert!(report.finished, "{report:?}");
+    assert_eq!(report.status.acked, n as u64);
+    assert_eq!(report.status.durable_end, end);
+    assert!(
+        notified
+            .iter()
+            .all(|event| matches!(event, RecEvent::Flushed(_)))
+    );
+    assert!(!notified.is_empty());
+}
+
 const LONG: Duration = Duration::from_secs(10);
 
 /// The durable end after each batch, as the producer should expect it: the end time of the
@@ -453,7 +490,9 @@ fn full_disk_stops_writing_and_reports_last_saved_end() {
         flushed(&rx);
     }
     match rx.recv_timeout(LONG).unwrap() {
-        RecEvent::WriteFailed { durable_end, error } => {
+        RecEvent::WriteFailed {
+            durable_end, error, ..
+        } => {
             assert_eq!(durable_end, want_end);
             assert!(error.contains("disk full"));
         }
