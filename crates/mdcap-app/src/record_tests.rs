@@ -1329,6 +1329,38 @@ fn pipe_end_to_end() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    let next_server = {
+        let root = root.clone();
+        let instance = instance.clone();
+        thread::spawn(move || {
+            serve_with(&root, Some(&instance), |root, _| {
+                Ok(FakeWorker {
+                    root: root.to_owned(),
+                    lease: None,
+                })
+            })
+        })
+    };
+    let next = connect_pipe(&pipe);
+    let mut next_reader = BufReader::new(PipeReader(next.clone()));
+    let mut next_picker = TestClient::new(3);
+    pipe_exchange(&next, &mut next_reader, &mut next_picker, Command::Snapshot);
+    assert_eq!(
+        pipe_exchange(
+            &next,
+            &mut next_reader,
+            &mut next_picker,
+            Command::Arm {
+                attempt: ATTEMPT,
+                monitor: 1
+            }
+        )
+        .result,
+        Ok(())
+    );
+    drop(next_reader);
+    drop(next);
+    assert_eq!(next_server.join().unwrap(), exit::OK);
     drop(second);
 }
 

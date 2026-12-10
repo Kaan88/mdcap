@@ -373,6 +373,7 @@ mod tests {
         let cap = (RECOVERED_MENU_BASE - ROW_ID_BASE) as usize;
         let rows = vec![defaults[0].clone(); cap + 1];
         let items = build(&MenuState {
+            recording_can_stop: false,
             rows: &rows,
             paused: false,
             windows_keys_taken: false,
