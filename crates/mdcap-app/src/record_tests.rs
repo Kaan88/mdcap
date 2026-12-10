@@ -2771,7 +2771,13 @@ fn live_fault_display() -> u64 {
 #[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
 #[allow(unsafe_code)]
 fn live_slow_disk_recovers_checkpoints_and_counts_admission_drops() {
-    use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+    use windows::{
+        Win32::UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            WindowsAndMessaging::*,
+        },
+        core::w,
+    };
 
     let display = mdcap_capture::displays()
         .unwrap()
@@ -2786,6 +2792,11 @@ fn live_slow_disk_recovers_checkpoints_and_counts_admission_drops() {
         // window inside the captured region so the writer can reject fresh pictures.
         // SAFETY: The thread owns the window and pumps its messages until it destroys it.
         scope.spawn(move || unsafe {
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            assert!(
+                !previous.0.is_null(),
+                "set per-monitor DPI awareness for test window"
+            );
             let window = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("STATIC"),

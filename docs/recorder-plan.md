@@ -173,8 +173,11 @@ R17 laptop rerun (10 December 2026, Windows 11). Switching from Realtek Speakers
 VB-Audio CABLE endpoint put the independent loopback click 83.1 to 97.3 ms after the render
 clock in nine takes. The recorded clip matched the independent loopback reference within
 0.57 ms. The test checks the 20 ms placement limit against loopback on every endpoint. It
-also limits the render-to-loopback difference to 20 ms on hardware endpoints and flags known
-virtual endpoints for review.
+also limits both render-to-loopback disagreement and clip error against the render reference
+to 20 ms on hardware endpoints. For a verified virtual endpoint, set
+`MDCAP_R17_RENDER_ID` to its Windows render endpoint ID without the trailing NUL. R17 logs
+the selected ID and flags render timing for review only when the ID matches that setting,
+ignoring ASCII case. Set this variable only for verified virtual endpoints.
 
 R15 sync measurement (10 December 2026, reference desktop, 143.975 Hz, Sound BlasterX G6). An earlier test measured the clip's click minus flash and saw the sound 20 to 110 ms early. Traces of both tracks against absolute QPC showed the recorder placed every AAC sample within 1 ms of its loopback stamp and every picture at its WGC `SystemRelativeTime`. The test's reference was wrong: it took the paint call as the flash time, but the compositor shows a GDI paint 10 to 35 ms later. The trace also found a recorder fault: WGC without `MinUpdateInterval` delivers at most about 60 pictures a second, every third composition at 144 Hz. Each session has its own phase, so a change could be stamped up to two refreshes late, and the 120 fps and display-rate options could not be reached. The sources now ask for every composition, as the S4 and S6 spikes did; the pacer applies the ceiling. The live test now takes the flash time from its own WGC session and the click time from a line fitted to the render clock's position reports. Its error is the clip's offset minus that reference offset. Across twelve display and region takes the error was +9.4 to +9.9 ms when the click stream was already playing at the gate. It was -0.5 to +1.0 ms (once -5.9 ms) when the stream started after the gate. Each take was checked live and again finished or recovered, with the same result. One earlier run with a single render-clock reading as the reference gave +17.1 ms. The +9 ms is the loopback stamps' offset from the render clock (S5: 5 to 13 ms). A new render stream's first two or three loopback packets carry stamps about 8 ms earlier than the steady ones. That step is under the ring's one-second threshold, so R11 slews it out at 500 ppm or less over about 20 s instead of splicing.
 

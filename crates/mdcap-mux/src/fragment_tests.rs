@@ -634,22 +634,46 @@ fn pause_inside_aac_packet_is_rejected_and_retry_keeps_whole_packets() {
     assert_eq!(w.dropped_audio(), 1);
 }
 
+fn cut_inside_written_aac_packet(w: &mut FragmentWriter) -> Vec<u8> {
+    let key = h264_key();
+    let aac = include_bytes!("../tests/fixtures/aac-lc.raw");
+    let mut file = w.push_video(key_at(&key, 0)).unwrap();
+    for block in 0..3 {
+        assert_eq!(w.push_audio(aac, active_time(block)), AudioOutcome::Accepted);
+    }
+    file.extend(
+        w.push_video(VideoSample {
+            cut_here: true,
+            ..key_at(&key, movie::to_100ns(1536, 48_000))
+        })
+        .unwrap(),
+    );
+    file
+}
+
+#[test]
+fn invalid_held_video_checkpoint_matches_with_or_without_written_aac_history() {
+    compare_index_modes(|mut w| {
+        let mut file = cut_inside_written_aac_packet(&mut w);
+        assert_eq!(w.written_audio_requests.contains(&0), w.keep_full_index);
+        assert_eq!(
+            w.checkpoint(movie::to_100ns(512, 48_000)),
+            Err(Error::Malformed("invalid video checkpoint end"))
+        );
+        assert_eq!(w.bytes_written(), file.len() as u64);
+        assert!(w.take_video_duration_patches().is_empty());
+        assert!(w.checkpoint.is_none());
+        assert!(w.video.last().unwrap().duration.is_none());
+        file.extend(w.checkpoint(active_time(2)).unwrap());
+        file
+    });
+}
+
 #[test]
 fn index_tail_keeps_the_written_aac_packet_that_can_straddle_a_checkpoint() {
     let key = h264_key();
-    let aac = include_bytes!("../tests/fixtures/aac-lc.raw");
     let write = |mut w: FragmentWriter| {
-        let mut file = w.push_video(key_at(&key, 0)).unwrap();
-        for block in 0..3 {
-            assert_eq!(w.push_audio(aac, active_time(block)), AudioOutcome::Accepted);
-        }
-        file.extend(
-            w.push_video(VideoSample {
-                cut_here: true,
-                ..key_at(&key, movie::to_100ns(1536, 48_000))
-            })
-            .unwrap(),
-        );
+        let mut file = cut_inside_written_aac_packet(&mut w);
         if !w.keep_full_index {
             assert_eq!(w.written_audio_requests, [1024]);
         }

@@ -518,7 +518,7 @@ fn check_av(
     first_click_sample: u64,
     reference: &Reference,
     label: &str,
-) {
+) -> f64 {
     let (x, y) = (xy, xy);
     let video = movie.video().unwrap();
     let audio = audio_track(movie);
@@ -579,6 +579,7 @@ fn check_av(
         (reference.shown - reference.requested) as f64 / 10_000.0,
     );
     assert!(error.abs() <= 20.0, "{label}: A/V error {error:+.3} ms");
+    error
 }
 
 fn live_sound(region: bool) {
@@ -1227,27 +1228,52 @@ fn endpoint_friendly_name(device: &IMMDevice) -> windows::core::Result<String> {
     }
 }
 
-fn check_r17_render_reference(name: &str, tap_offset: f64) -> Result<(), String> {
-    let name_upper = name.to_ascii_uppercase();
-    if ["CABLE", "VIRTUAL"].iter().any(|part| name_upper.contains(part)) {
+fn check_r17_render_reference(
+    name: &str,
+    endpoint_id: &str,
+    virtual_endpoint_id: Option<&str>,
+    tap_offset: f64,
+    clip_error_against_loopback: f64,
+) -> Result<(), String> {
+    if virtual_endpoint_id.is_some_and(|id| endpoint_id.eq_ignore_ascii_case(id)) {
         println!(
             "REVIEW: virtual endpoint, render timing unverifiable ({name}, {tap_offset:+.3} ms)"
         );
-    } else if tap_offset.abs() > 20.0 {
+        return Ok(());
+    }
+    if tap_offset.abs() > 20.0 {
         return Err(format!(
             "R17 endpoint {name:?}: render and loopback differ by {tap_offset:+.3} ms"
+        ));
+    }
+    // The clip error subtracts the loopback click time relative to the flash.
+    // Adding loopback minus render changes the reference to the render clock.
+    let clip_error_against_render = clip_error_against_loopback + tap_offset;
+    if clip_error_against_render.abs() > 20.0 {
+        return Err(format!(
+            "R17 endpoint {name:?}: clip A/V error against render {clip_error_against_render:+.3} ms"
         ));
     }
     Ok(())
 }
 
 #[test]
-fn r17_checks_render_disagreement_except_on_known_virtual_endpoints() {
-    assert!(check_r17_render_reference("Speakers (Realtek)", -20.0).is_ok());
-    assert!(check_r17_render_reference("Speakers (Realtek)", -20.01).is_err());
-    assert!(check_r17_render_reference("HDMI (NVIDIA)", 90.0).is_err());
-    assert!(check_r17_render_reference("CABLE In 16ch", 90.0).is_ok());
-    assert!(check_r17_render_reference("Example Virtual Output", 90.0).is_ok());
+fn r17_checks_signed_clip_error_against_hardware_render_clock() {
+    let check = |tap, clip| check_r17_render_reference("Speakers", "hardware-id", None, tap, clip);
+    assert!(check(16.0, 4.0).is_ok());
+    assert!(check(16.0, -10.0).is_ok());
+    assert!(check(-16.0, 10.0).is_ok());
+    assert!(check(16.0, 10.0).unwrap_err().contains("+26.000 ms"));
+    assert!(check(-16.0, -10.0).unwrap_err().contains("-26.000 ms"));
+    assert!(check(20.01, -10.0).is_err());
+}
+
+#[test]
+fn r17_exempts_only_the_explicit_endpoint_id() {
+    let check = |name, id, exempt| check_r17_render_reference(name, id, exempt, 90.0, 0.0);
+    assert!(check("USB Cable Speakers", "physical-id", None).is_err());
+    assert!(check("CABLE Input", "physical-id", Some("virtual-id")).is_err());
+    assert!(check("Renamed Speakers", "virtual-id", Some("VIRTUAL-ID")).is_ok());
 }
 
 #[test]
@@ -1346,7 +1372,9 @@ fn live_r17_switch(take: u32) {
             new_mix,
         )
     };
-    println!("R17 switch {take}: replacement render endpoint {other_name:?}");
+    let other_id = String::from_utf16_lossy(&other[..other.len() - 1]);
+    let virtual_endpoint_id = std::env::var("MDCAP_R17_RENDER_ID").ok();
+    println!("R17 switch {take}: replacement render endpoint {other_name:?}, ID {other_id:?}");
     let display = mdcap_capture::displays()
         .unwrap()
         .into_iter()
@@ -1453,7 +1481,7 @@ fn live_r17_switch(take: u32) {
             <= 60
     );
     let since_switch = mdcap_mux::movie::from_100ns(changed.elapsed_100ns as i64, RATE);
-    check_av(
+    let clip_error_against_loopback = check_av(
         &clip,
         &movie,
         140,
@@ -1462,5 +1490,12 @@ fn live_r17_switch(take: u32) {
         &reference,
         &format!("R17 switch {take}, {old_mix:?} to {new_mix:?}"),
     );
-    check_r17_render_reference(&other_name, tap_offset).unwrap_or_else(|error| panic!("{error}"));
+    check_r17_render_reference(
+        &other_name,
+        &other_id,
+        virtual_endpoint_id.as_deref(),
+        tap_offset,
+        clip_error_against_loopback,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
 }

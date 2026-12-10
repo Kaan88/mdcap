@@ -515,7 +515,7 @@ impl FragmentWriter {
     }
 
     /// Seals the held video through `end_time` on the shared active clock. An invalid end
-    /// leaves the writer unchanged.
+    /// leaves the writer unchanged. Invalid video ends take precedence over AAC straddles.
     ///
     /// Pause at the end of a whole AAC input block when recording sound. A checkpoint inside
     /// a known AAC packet is rejected. A repeated checkpoint can advance the sealed end and
@@ -536,6 +536,17 @@ impl FragmentWriter {
         }
         let relative_end = end_time.saturating_sub(self.origin);
         let end_ticks = movie::from_100ns(relative_end, VIDEO_TIMESCALE);
+        let duration = self
+            .video
+            .last()
+            .map(|last| {
+                end_ticks
+                    .checked_sub(last.time)
+                    .and_then(|ticks| u32::try_from(ticks).ok())
+                    .filter(|&d| d > 0)
+                    .ok_or(Error::Malformed("invalid video checkpoint end"))
+            })
+            .transpose()?;
         let audio_end = movie::from_100ns(relative_end, self.audio_rate);
         let frames = u64::from(self.audio_frame_samples);
         let preceding = self.audio_start_before(audio_end.saturating_sub(AUDIO_ROUNDING_SLACK));
@@ -554,12 +565,7 @@ impl FragmentWriter {
         }
         let mut boundary = None;
         if let Some(last) = self.video.last_mut() {
-            let duration = end_ticks
-                .checked_sub(last.time)
-                .and_then(|ticks| u32::try_from(ticks).ok())
-                .filter(|&d| d > 0)
-                .ok_or(Error::Malformed("invalid video checkpoint end"))?;
-            last.duration = Some(duration);
+            last.duration = duration;
         } else if let Some(checkpoint) = &self.checkpoint {
             if end_ticks > checkpoint.end_ticks {
                 boundary = Some(end_ticks);

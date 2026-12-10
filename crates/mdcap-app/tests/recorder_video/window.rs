@@ -406,6 +406,9 @@ fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore:
     window.show(restore);
     thread::sleep(Duration::from_secs(1));
     assert_eq!(recorder.request(Command::Snapshot).phase, Phase::Paused);
+    assert!(find_file(&recorder.root, PART_FILE).is_none());
+    let log = recorder.log();
+    assert!(!log.contains(AUDIO_PREPARED), "{log}");
     desire(&mut recorder, selection, DesiredState::Running);
     let running = recorder.until(|s| {
         s.phase == Phase::Running && s.durable.fragments > 0 && s.sound_level.is_some()
