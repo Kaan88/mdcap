@@ -137,12 +137,33 @@ impl Drop for ProcessAttributes {
 impl Child {
     /// Start `app shot --standby` in `job`, with its output read by overlapped reads.
     pub fn start(app: &Path, job: &Job) -> Result<Child, String> {
-        let mut child = Self::start_with_args(
-            app,
-            job,
-            &[mdcap_proto::args::SHOT, mdcap_proto::args::STANDBY],
-            PROCESS_CREATION_FLAGS(0),
-        )?;
+        Self::start_with_isolation(app, job, None)
+    }
+
+    pub(crate) fn start_with_isolation(
+        app: &Path,
+        job: &Job,
+        isolation: Option<(&str, &Path)>,
+    ) -> Result<Child, String> {
+        let mut args = vec![mdcap_proto::args::SHOT, mdcap_proto::args::STANDBY];
+        let folder;
+        if let Some((instance, library)) = isolation {
+            folder = library.join("exports");
+            let (library, folder) = library
+                .to_str()
+                .zip(folder.to_str())
+                .ok_or("The standby library or export path is not Unicode")?;
+            args.extend([
+                "--library",
+                library,
+                "--folder",
+                folder,
+                "--recorder-instance",
+                instance,
+                "--no-clipboard",
+            ]);
+        }
+        let mut child = Self::start_with_args(app, job, &args, PROCESS_CREATION_FLAGS(0))?;
         child.read();
         Ok(child)
     }

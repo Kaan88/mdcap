@@ -2641,8 +2641,7 @@ mod tests {
     }
 
     fn test_root(label: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        std::env::temp_dir()
             .join(format!(
                 "test-{label}-{}-{}",
                 std::process::id(),
@@ -3607,8 +3606,7 @@ mod tests {
 
     #[test]
     fn two_writers_resume_ids_and_leave_a_torn_tail_readable() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let path = std::env::temp_dir()
             .join(format!(
                 "library-test-{}-{:?}",
                 std::process::id(),

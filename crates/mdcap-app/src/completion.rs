@@ -494,6 +494,16 @@ fn frame(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> {
 /// process of its own that inherits no handle. It is started suspended so the resident, which
 /// or this process can hand it the right to come to the foreground before its window exists.
 fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> {
+    editor_with(root, id, instance, &std::env::current_exe()?, || {}).map(|_| ())
+}
+
+fn editor_with(
+    root: &Path,
+    id: CaptureId,
+    instance: Option<&str>,
+    app: &Path,
+    mut waiting: impl FnMut(),
+) -> io::Result<Option<u32>> {
     // A completion can outlive its recorder. Wait until the resident has finished any later
     // capture before starting an editor that may take foreground or appear in captured pixels.
     let (_, title) = mdcap::args::names(instance);
@@ -506,6 +516,7 @@ fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> 
         resident.set(window);
         window.and_then(|window| mdcap::sys::single::send_result(window, &mdcap::args::Request::EditorReady(pid)))
     }, || {
+        waiting();
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let resident_pid = resident.get().map_or(0, mdcap::sys::single::window_pid);
         if left.is_zero() { return Ok(Some(false)); }
@@ -514,7 +525,7 @@ fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> 
         Some(deferred) => deferred,
         None => {
             log(root, &format!("{id}: skipped automatic editor after 30 minute deferral"));
-            return Ok(());
+            return Ok(None);
         }
     };
     if deferred {
@@ -522,18 +533,21 @@ fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> 
         let replay = mdcap_model::journal::replay(&String::from_utf8_lossy(&journal));
         if newer_finished_recording(&replay.captures, id) {
             log(root, &format!("{id}: skipped older deferred editor"));
-            return Ok(());
+            return Ok(None);
         }
     }
-    let arguments = [
+    let mut arguments = vec![
         String::from(args::UI),
         String::from("--open"),
         id.to_text(),
         String::from("--library"),
         text(root)?,
     ];
+    if let Some(instance) = instance {
+        arguments.extend(["--instance".to_owned(), instance.to_owned()]);
+    }
     let mut child = Process::start(
-        &std::env::current_exe()?,
+        app,
         &arguments,
         Priority::Normal,
         true,
@@ -541,7 +555,8 @@ fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> 
     if !mdcap::sys::single::allow_foreground(child.pid) {
         let _ = request(instance, &mdcap::args::Request::Foreground(child.pid));
     }
-    child.resume()
+    child.resume()?;
+    Ok(Some(child.pid))
 }
 
 fn editor_is_busy(answer: Option<usize>) -> bool { answer == Some(2) }

@@ -1173,6 +1173,76 @@ mod tests {
     /// One duplication of an output per process: live tests take turns.
     static NATIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[test]
+    #[ignore = "compares real per-output and virtual desktop BitBlts on an unchanged HDR desktop"]
+    fn per_output_bitblt_matches_the_virtual_desktop_crop() {
+        let _native = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !Warm::hdr_outputs().unwrap().is_empty(),
+            "enable HDR before the BitBlt check"
+        );
+        let outputs = crate::displays().unwrap();
+        assert!(!outputs.is_empty());
+        let expected = outputs.len() * 5;
+        let clock = Clock::new().unwrap();
+        let different = |a: u32, b: u32| (a ^ b) & 0x00ff_ffff != 0;
+        let mut matches_checked = 0;
+        let mut crop_misses = 0;
+        for display in outputs {
+            let rect = display.rect;
+            for sample in 1..=5 {
+                let first = Capture::take_rect(clock, rect).unwrap();
+                first.flush(clock).unwrap();
+                let whole = Capture::take(clock).unwrap();
+                whole.flush(clock).unwrap();
+                let second = Capture::take_rect(clock, rect).unwrap();
+                second.flush(clock).unwrap();
+                assert_eq!(rect.intersect(whole.rect), Some(rect));
+                let width = rect.w as usize;
+                let stride = whole.rect.w as usize;
+                let x = (rect.x - whole.rect.x) as usize;
+                let y = (rect.y - whole.rect.y) as usize;
+                let mut per_output_misses = 0;
+                let mut virtual_crop_misses = 0;
+                for (row, (before, after)) in first
+                    .pixels()
+                    .chunks_exact(width)
+                    .zip(second.pixels().chunks_exact(width))
+                    .enumerate()
+                {
+                    let offset = (y + row) * stride + x;
+                    let crop = &whole.pixels()[offset..offset + width];
+                    per_output_misses += before
+                        .iter()
+                        .zip(after)
+                        .filter(|&(&a, &b)| different(a, b))
+                        .count();
+                    virtual_crop_misses += before
+                        .iter()
+                        .zip(crop)
+                        .filter(|&(&a, &b)| different(a, b))
+                        .count();
+                }
+                println!(
+                    "sample={sample} output={rect:?} dpi={} per_output_diff={per_output_misses} virtual_crop_diff={virtual_crop_misses} first_blit_us={} virtual_blit_us={} last_blit_us={}",
+                    display.dpi, clock.us(first.blit_started, first.held),
+                    clock.us(whole.blit_started, whole.held), clock.us(second.blit_started, second.held)
+                );
+                if per_output_misses == 0 {
+                    matches_checked += 1;
+                    crop_misses += virtual_crop_misses;
+                }
+            }
+        }
+        assert_eq!(
+            crop_misses, 0,
+            "stable per-output BitBlts disagreed with the virtual-desktop crop"
+        );
+        if matches_checked != expected {
+            println!("R26_RESULT=REVIEW {matches_checked}/{expected} per-output pairs were stable; inspect changed samples");
+        }
+    }
+
     /// Live: after the first held acquire, every duplication is released so the rebuild path
     /// can open the outputs again, including when the frame's timestamp is unproven.
     #[test]

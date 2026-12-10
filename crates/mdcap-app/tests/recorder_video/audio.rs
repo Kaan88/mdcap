@@ -28,6 +28,10 @@ fn click_wave(seconds: f64) -> f64 {
     ((phase * 2000.0).sin() + (phase * 3600.0).sin()) * envelope
 }
 
+pub(super) fn play_recovery_test_click() {
+    Click::start(false).play();
+}
+
 struct Click {
     trigger: mpsc::Sender<()>,
     due: mpsc::Receiver<i64>,
@@ -1442,11 +1446,14 @@ fn live_r17_switch(take: u32) {
         let endpoints = enumerator
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .unwrap();
+        let requested = std::env::var("MDCAP_R17_RENDER_ID").ok();
         let (other, replacement, new_mix) = (0..endpoints.GetCount().unwrap())
             .filter_map(|i| {
                 let device = endpoints.Item(i).unwrap();
                 let id = endpoint_id(&device);
-                (id != original)
+                (id != original && requested.as_ref().is_none_or(|wanted| {
+                    String::from_utf16_lossy(&id[..id.len() - 1]).eq_ignore_ascii_case(wanted)
+                }))
                     .then(|| endpoint_mix(&device).ok().map(|mix| (id, device, mix)))
                     .flatten()
             })

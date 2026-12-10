@@ -78,17 +78,25 @@ public static class Held {
         }
     }
     // A small window that changes colour each time `trigger` appears, until `stop` exists.
-    public static void Marker(Rectangle where, string trigger, string stop) {
+    public static void Marker(Rectangle where, string trigger, string stop, string ready) {
         var f = new Anim { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual,
             Bounds = where, TopMost = true, ShowInTaskbar = false, BackColor = Color.FromArgb(255, 200, 60, 40) };
         f.Show();
+        System.IO.File.WriteAllText(ready, "ready");
         int n = 0;
+        bool painted = false;
         while (!System.IO.File.Exists(stop)) {
             if (System.IO.File.Exists(trigger)) {
-                System.IO.File.Delete(trigger);
-                n++;
-                f.BackColor = (n % 2 == 1) ? Color.FromArgb(255, 40, 160, 220) : Color.FromArgb(255, 200, 60, 40);
-                f.Refresh(); DwmFlush();
+                if (!painted) {
+                    n++;
+                    f.BackColor = (n % 2 == 1) ? Color.FromArgb(255, 40, 160, 220) : Color.FromArgb(255, 200, 60, 40);
+                    f.Refresh();
+                    painted = true;
+                }
+                if (DwmFlush() >= 0) {
+                    System.IO.File.Delete(trigger);
+                    painted = false;
+                }
             }
             Application.DoEvents(); Thread.Sleep(20);
         }
@@ -160,8 +168,9 @@ if ($Cover) {
 }
 if ($Marker) {
     $stop = Join-Path $Work "marker.stop"; $trigger = Join-Path $Work "recolour"
-    Remove-Item $stop, $trigger -ErrorAction SilentlyContinue
-    [Held]::Marker([System.Drawing.Rectangle]::new(200, 200, 200, 200), $trigger, $stop)
+    $readyFile = Join-Path $Work "marker.ready"
+    Remove-Item $stop, $trigger, $readyFile -ErrorAction SilentlyContinue
+    [Held]::Marker([System.Drawing.Rectangle]::new(200, 200, 200, 200), $trigger, $stop, $readyFile)
     return
 }
 if ($Animate) {
@@ -183,12 +192,16 @@ $events = Join-Path $Work "events.txt"
     Set-Content -NoNewline -Encoding ascii $events
 $freq = [Diagnostics.Stopwatch]::Frequency
 if (-not (Test-Path $Csv)) {
-    "desktop,build,arm,shot,held,held_source,visible_ms,key_to_visible_us,prime_us,prime_copy_us,primed,prime_private_bytes,prime_gpu_local_bytes,prime_gpu_nonlocal_bytes,prime_copy_private_bytes,prime_copy_gpu_local_bytes,prime_copy_gpu_nonlocal_bytes,standby_private_bytes,exact_vs_gdi,gpu_frame_ms,screen,original_uniform,prime_mode,prime_gdi_us,prime_unsettled,gap_s,changed,display_off,held_reason" |
+    "desktop,build,arm,shot,held,held_source,visible_ms,key_to_visible_us,prime_us,prime_copy_us,primed,prime_private_bytes,prime_gpu_local_bytes,prime_gpu_nonlocal_bytes,prime_copy_private_bytes,prime_copy_gpu_local_bytes,prime_copy_gpu_nonlocal_bytes,standby_private_bytes,exact_vs_gdi,gpu_frame_ms,screen,original_uniform,prime_mode,prime_gdi_us,prime_unsettled,gap_s,changed,display_off,held_reason,change_ack_qpc,key_qpc,actual_gap_ms" |
         Set-Content -Encoding ascii $Csv
 }
 function Word($line, $key) {
     foreach ($w in ($line -split ' ')) { if ($w.StartsWith("$key=")) { return $w.Substring($key.Length + 1) } }
     return ""
+}
+$measurement = [guid]::NewGuid().ToString('N').Substring(0, 12)
+$markerOutput = if ($Arm -eq 'D') {
+    [Windows.Forms.Screen]::FromPoint([Drawing.Point]::new(200, 200)).DeviceName -replace '^.*\\', ''
 }
 for ($n = 1; $n -le $Count; $n++) {
     [Held]::KeepDisplayOn()
@@ -196,7 +209,7 @@ for ($n = 1; $n -le $Count; $n++) {
     New-Item -ItemType Directory -Force $dir | Out-Null
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $Exe
-    $psi.Arguments = "shot --standby --no-clipboard --hdr-copy-test --library `"$dir\library`" --folder `"$dir\export`" --script `"$events`""
+    $psi.Arguments = "shot --standby --no-clipboard --hdr-copy-test --recorder-instance held-$measurement-$n --library `"$dir\library`" --folder `"$dir\export`" --script `"$events`""
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -204,10 +217,13 @@ for ($n = 1; $n -le $Count; $n++) {
     $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables["MDCAP_PROFILE"] = "1"
     if ($AcquireOnly) { $psi.EnvironmentVariables["MDCAP_PRIME_ACQUIRE_ONLY"] = "1" }
-    $gap = 2; $changed = 0
+    $gap = 2; $changed = 0; $ack = $null
     $p = [Diagnostics.Process]::Start($psi)
+    try {
     $err = $p.StandardError.ReadToEndAsync()
-    $ready = $p.StandardOutput.ReadLine()
+    $readReady = $p.StandardOutput.ReadLineAsync()
+    if (!$readReady.Wait(15000)) { throw 'Capture child did not report Ready.' }
+    $ready = $readReady.Result
     if ($ready -notmatch "ready") { throw "No Ready: $ready" }
     if ($Arm -eq "B") {
         Start-Sleep -Milliseconds 700
@@ -218,11 +234,20 @@ for ($n = 1; $n -le $Count; $n++) {
         # Let the standby start finish its copy, then change the screen once.
         Start-Sleep -Milliseconds 1000
         if ($DisplayOff) { [Held]::DisplayOff(); Start-Sleep -Milliseconds 2000 }
-        New-Item -ItemType File -Force (Join-Path $Work "recolour") | Out-Null
-        $changed = 1
-        $wait = $gap * 1000
-        if ($DisplayOff) { $wait = [Math]::Max(0, $wait - 2000) }
-        Start-Sleep -Milliseconds $wait
+        $changeFile = Join-Path $Work "recolour"
+        New-Item -ItemType File -Force $changeFile | Out-Null
+        $markerDeadline = [DateTime]::UtcNow.AddSeconds(3)
+        while ((Test-Path -LiteralPath $changeFile) -and [DateTime]::UtcNow -lt $markerDeadline) {
+            Start-Sleep -Milliseconds 20
+        }
+        if (Test-Path -LiteralPath $changeFile) {
+            if (!$DisplayOff) { throw 'Arm D marker did not acknowledge its colour change' }
+            Write-Output 'REVIEW: Display-off marker did not acknowledge a compositor change before wake.'
+        } else {
+            $ack = [Diagnostics.Stopwatch]::GetTimestamp()
+            $changed = 1
+        }
+        Start-Sleep -Seconds $gap
         # A key press would wake the display; a pointer nudge stands in for it.
         if ($DisplayOff) { [Held]::KeepDisplayOn() }
     } else {
@@ -231,12 +256,13 @@ for ($n = 1; $n -le $Count; $n++) {
     $p.Refresh(); $private = $p.PrivateMemorySize64
     $key = [Diagnostics.Stopwatch]::GetTimestamp()
     $p.StandardInput.Write("v1`tshot`tselect`tannotate`t$key`n"); $p.StandardInput.Flush()
-    $visible = $p.StandardOutput.ReadLine()
-    $rest = $p.StandardOutput.ReadToEnd()
-    if (-not $p.WaitForExit(15000)) { $p.Kill(); throw "child did not exit" }
+    $readOutput = $p.StandardOutput.ReadToEndAsync()
+    if (-not $p.WaitForExit(15000) -or !$readOutput.Wait(3000) -or !$err.Wait(3000)) { throw "child did not exit cleanly" }
+    $visible, $rest = $readOutput.Result -split '\r?\n', 2
     $log = $err.Result
     Set-Content -Encoding utf8 (Join-Path $dir "child.log") $log
     Set-Content -Encoding utf8 (Join-Path $dir "stdout.txt") "$ready`n$visible`n$rest"
+    if ($p.ExitCode -ne 0) { throw "Capture child exited $($p.ExitCode) in shot $n." }
     $picture = ($log -split "`n" | Where-Object { $_.StartsWith("picture=") } | Select-Object -Last 1)
     $profile = ($log -split "`n" | Where-Object { $_.StartsWith("profile pipe_us=") } | Select-Object -First 1)
     $first = ($log -split "`n" | Where-Object { $_.StartsWith("first_frame ") } | Select-Object -First 1)
@@ -254,6 +280,7 @@ for ($n = 1; $n -le $Count; $n++) {
         $original = Join-Path $exact.DirectoryName "original.png"
         $compare = [Held]::Compare($exact.FullName, $original, $region.x, $region.y)
     }
+    $actualGap = if ($null -ne $ack) { [long][Math]::Floor(($key - $ack) * 1000.0 / $freq) }
     $row = @($Desktop, $Build, $Arm, $n, (Word $picture "held"), (Word $picture "held_source"), $visibleMs, $keyToVisible,
         (Word $picture "prime_us"), (Word $picture "prime_copy_us"), (Word $picture "primed"),
         (Word $picture "prime_private_bytes"), (Word $picture "prime_gpu_local_bytes"),
@@ -261,10 +288,15 @@ for ($n = 1; $n -le $Count; $n++) {
         (Word $picture "prime_copy_gpu_local_bytes"), (Word $picture "prime_copy_gpu_nonlocal_bytes"),
         $private, $compare, (Word $picture "gpu_frame_ms"), $Screen, $uniform, (Word $picture "prime_mode"),
         (Word $picture "prime_gdi_us"), (Word $picture "prime_unsettled"), $gap, $changed, [int][bool]$DisplayOff,
-        $reason) -join ","
+        $reason, $ack, $key, $actualGap) -join ","
     Add-Content -Encoding ascii $Csv $row
-    if ($Arm -eq "D" -and (Word $picture "held") -eq "used" -and (Word $picture "held_source") -match ':copy(;|$)') {
+    if ($Arm -eq "D" -and (Word $picture "held") -eq "used" -and "${markerOutput}:copy" -in ((Word $picture "held_source") -split ';')) {
         Write-Warning "FAIL: shot $n used the startup copy after the screen changed"
     }
     Start-Sleep -Milliseconds 500
+    } finally {
+        if ($DisplayOff) { [Held]::KeepDisplayOn() }
+        if (!$p.HasExited) { $p.Kill() }
+        $p.Dispose()
+    }
 }

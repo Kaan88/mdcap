@@ -1086,6 +1086,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "captures the real desktop twice; changing content can invalidate the HDR comparison"]
     fn a_real_wgc_display_frame_converts() {
         let Some(display_white) = primary_hdr_white() else {
             eprintln!(

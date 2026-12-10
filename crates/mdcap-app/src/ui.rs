@@ -2470,26 +2470,31 @@ impl Drop for Shell {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
-fn open_args(args: &[OsString]) -> Option<(CaptureId, Option<PathBuf>)> {
-    let (flag, id, library) = match args {
-        [flag, id] => (flag, id, None),
-        [flag, id, option, dir] if option == "--library" => (flag, id, Some(PathBuf::from(dir))),
+fn open_args(args: &[OsString]) -> Option<(CaptureId, Option<PathBuf>, Option<&str>)> {
+    let (flag, id, library, instance) = match args {
+        [flag, id] => (flag, id, None, None),
+        [flag, id, option, dir] if option == "--library" => (flag, id, Some(PathBuf::from(dir)), None),
+        [flag, id, option, dir, named, instance] if option == "--library" && named == "--instance" => {
+            let instance = instance.to_str().filter(|name| mdcap::args::valid_instance(name))?;
+            (flag, id, Some(PathBuf::from(dir)), Some(instance))
+        }
         _ => return None,
     };
     if flag != "--open" {
         return None;
     }
-    Some((CaptureId::parse(id.to_str()?)?, library))
+    Some((CaptureId::parse(id.to_str()?)?, library, instance))
 }
 pub fn run(args: Vec<OsString>) -> i32 {
-    let Some((id, library)) = open_args(&args) else {
+    let Some((id, library, instance)) = open_args(&args) else {
         return mdcap_proto::exit::BAD_ARGUMENTS;
     };
     let root = library.map_or_else(mdcap_library::default_root, Ok);
     let dark = platform::system_is_dark();
     let shell = Shell::new(id, root, if dark { DARK } else { LIGHT });
+    let title = instance.map_or_else(|| "mdcap".into(), |name| format!("mdcap ({name})"));
     match host::run(
-        Config::new("mdcap")
+        Config::new(&title)
             .size(1000., 700.)
             .min_size(480., 320.)
             .dark(dark)
@@ -3610,17 +3615,14 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "opens the real editor and captures default-endpoint audio; needs a desktop and ffmpeg"]
     fn flash_and_click_play_in_step_and_a_seek_leaves_no_stale_sound() {
-        let status = std::process::Command::new(env!("CARGO"))
-            .args([
-                "test",
-                "--locked",
-                "--test",
-                "preview_sound_live",
-                "--",
-                "--run-live-r24",
-            ])
-            .status()
-            .unwrap();
+        let mut cargo = std::process::Command::new(env!("CARGO"));
+        cargo.args(["test", "--locked"]);
+        if !cfg!(debug_assertions) {
+            cargo.arg("--release");
+        }
+        let status = cargo
+            .args(["--test", "preview_sound_live", "--", "--run-live-r24"])
+            .status().unwrap();
         assert!(status.success(), "live preview test exited with {status}");
     }
 
@@ -4500,9 +4502,15 @@ pub(crate) mod tests {
         ];
         assert_eq!(
             open_args(&args),
-            Some((id, Some(PathBuf::from("custom library"))))
+            Some((id, Some(PathBuf::from("custom library")), None))
         );
-        assert_eq!(open_args(&args[..2]), Some((id, None)));
+        assert_eq!(open_args(&args[..2]), Some((id, None, None)));
+        let named = [args.as_slice(), &["--instance".into(), "live-editor".into()]].concat();
+        assert_eq!(
+            open_args(&named),
+            Some((id, Some(PathBuf::from("custom library")), Some("live-editor")))
+        );
+        assert!(open_args(&[&args[..2], &named[4..]].concat()).is_none());
         assert_eq!(open_args(&args[..3]), None);
     }
     #[test]
