@@ -926,7 +926,12 @@ mod tests {
         let root = Fixture::new();
         let id = CaptureId::new(4, 0);
         let directory = root.directory(id);
-        let mut records = shot_records(id, 2, true, &["selection=-1,0,2,64", "selection_rounding=none"]);
+        let mut records = shot_records(
+            id,
+            2,
+            true,
+            &["selection=-1,0,2,64", "selection_rounding=none"],
+        );
         if let Record::Created { height, extra, .. } = &mut records[0] {
             *height = 64;
             extra[0] = "region=-1,0,2,64".into();

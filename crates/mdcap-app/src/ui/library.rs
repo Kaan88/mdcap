@@ -1,12 +1,17 @@
 use super::{CaptureId, Face, Painter, Palette, Rect, chrome};
-use mdcap_library::HistoryEntry;
+use mdcap_library::{HistoryEntry, Output};
 use mdcap_model::journal::CaptureKind;
 use mdshared_text::{bitmap::Bitmap, image::Image};
-use mdshared_ui::overlay::draw_dialog_button;
+use mdshared_ui::overlay::{draw_dialog_button, draw_dialog_button_disabled};
 use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use windows::{
     Win32::Foundation::HWND,
@@ -21,6 +26,74 @@ pub(super) const TOP: f32 = chrome::TITLE_H + 44.;
 const ROW: f32 = 104.;
 const FOOT: f32 = 29.;
 
+/// How many screenshot decodes the window runs at once, the selected capture's and the
+/// thumbnails' together. Each can hold a full crop in memory, so this bounds the worst case
+/// however fast the user moves through the strip.
+const DECODES: usize = 2;
+
+/// The window's decode permits.
+pub(super) static DECODE_GATE: DecodeGate = DecodeGate::new(DECODES);
+
+/// A counting gate whose waiters give up when their work is cancelled.
+///
+/// A load takes a permit before it opens a capture's pixels and holds it until the pixels are
+/// decoded or the load is abandoned. A load that was superseded while it waited never starts.
+pub(super) struct DecodeGate {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// One decode's place at the gate, given back when dropped.
+pub(super) struct Permit<'a>(&'a DecodeGate);
+
+impl DecodeGate {
+    pub const fn new(permits: usize) -> Self {
+        Self {
+            free: Mutex::new(permits),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Wait for a permit. `None` once `cancel` is set, without having taken one.
+    pub fn acquire(&self, cancel: &AtomicBool) -> Option<Permit<'_>> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if *free > 0 {
+                *free -= 1;
+                return Some(Permit(self));
+            }
+            // A cancelled waiter is not woken by anyone, so it looks again by itself.
+            free = self
+                .freed
+                .wait_timeout(free, Duration::from_millis(20))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// The one batch of thumbnail jobs that may be running.
+///
+/// A batch is started only when none is recorded here, and the record is cleared only by the
+/// batch's own report, which its worker always sends, cancelled or not. So two batches never
+/// run together, and a history refresh cancels the running batch without forgetting it.
+pub(super) struct ThumbnailBatch {
+    pub id: u64,
+    /// The history revision its jobs were read from; results for another revision are dropped.
+    pub revision: u64,
+    pub cancel: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     pub entries: Vec<HistoryEntry>,
@@ -29,14 +102,80 @@ pub(super) struct History {
     pub revision: u64,
     pub reading: bool,
     pub refresh_requested: bool,
-    pub thumbnails: HashMap<CaptureId, Option<Image>>,
-    pub loading_thumbnails: bool,
+    /// Finished thumbnails with the entry each was made from. `None` is a placeholder.
+    pub thumbnails: HashMap<CaptureId, (HistoryEntry, Option<Image>)>,
+    pub batch: Option<ThumbnailBatch>,
+    pub batches: u64,
     offset: usize,
 }
 
 impl History {
     fn visible(h: f32) -> usize {
         (((h - TOP - FOOT) / ROW).floor() as usize).max(1)
+    }
+
+    /// Take a fresh snapshot. Thumbnails stay for entries that did not change; a placeholder
+    /// is forgotten so a file that has since appeared is tried again. The running batch read
+    /// the old snapshot: it is cancelled, and stays recorded until it reports.
+    pub fn replace(&mut self, entries: Vec<HistoryEntry>) {
+        self.revision += 1;
+        self.has_snapshot = true;
+        self.thumbnails.retain(|id, (from, image)| {
+            image.is_some()
+                && entries
+                    .iter()
+                    .any(|entry| entry.capture.id == *id && entry == from)
+        });
+        self.entries = entries;
+        if let Some(batch) = &self.batch {
+            batch.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The visible entries without a thumbnail, as a new batch; `None` while a batch runs or
+    /// when nothing is missing.
+    pub fn next_batch(&mut self, h: f32) -> Option<(u64, Arc<AtomicBool>, Vec<HistoryEntry>)> {
+        if self.batch.is_some() {
+            return None;
+        }
+        let page = self.page(h);
+        let jobs: Vec<_> = page
+            .iter()
+            .filter(|entry| !self.thumbnails.contains_key(&entry.capture.id))
+            .cloned()
+            .collect();
+        if jobs.is_empty() {
+            return None;
+        }
+        if self.thumbnails.len() > 128 {
+            let keep: Vec<_> = page.iter().map(|entry| entry.capture.id).collect();
+            self.thumbnails.retain(|id, _| keep.contains(id));
+        }
+        self.batches += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.batch = Some(ThumbnailBatch {
+            id: self.batches,
+            revision: self.revision,
+            cancel: Arc::clone(&cancel),
+        });
+        Some((self.batches, cancel, jobs))
+    }
+
+    /// A batch reported. Its results are kept when they were made from the current snapshot.
+    /// False for a report that is not the running batch's.
+    pub fn finish_batch(&mut self, id: u64, results: Vec<(HistoryEntry, Option<Image>)>) -> bool {
+        if self.batch.as_ref().is_none_or(|batch| batch.id != id) {
+            return false;
+        }
+        let batch = self.batch.take().expect("checked above");
+        if batch.revision == self.revision {
+            self.thumbnails.extend(
+                results
+                    .into_iter()
+                    .map(|(entry, image)| (entry.capture.id, (entry, image))),
+            );
+        }
+        true
     }
 
     pub fn page(&self, h: f32) -> &[HistoryEntry] {
@@ -83,7 +222,7 @@ impl History {
             }
             p.rbox(r, 4., pal.field);
             let recording = capture.kind == CaptureKind::Recording;
-            if let Some(Some(thumbnail)) = self.thumbnails.get(&capture.id) {
+            if let Some((_, Some(thumbnail))) = self.thumbnails.get(&capture.id) {
                 let aspect = thumbnail.width as f32 / thumbnail.height as f32;
                 let width = r.w.min(r.h * aspect);
                 let height = width / aspect;
@@ -150,13 +289,41 @@ impl History {
     }
 }
 
-pub(super) fn thumbnail(entry: &HistoryEntry) -> Option<Image> {
+/// One strip thumbnail. A screenshot's is decoded under a permit of `gate` and stops between
+/// rows once `cancel` is set; a recording's is a small bounded file.
+pub(super) fn thumbnail(
+    entry: &HistoryEntry,
+    gate: &DecodeGate,
+    cancel: &AtomicBool,
+) -> Option<Image> {
     let picture = if entry.capture.kind == CaptureKind::Recording {
         mdcap_library::thumbnail_picture(entry).ok()?
     } else {
-        mdcap_library::screenshot_picture(entry).ok()?
+        let _permit = gate.acquire(cancel)?;
+        mdcap_library::screenshot_picture(entry, &|| super::check_load(cancel)).ok()?
     };
     picture.scaled_to_fit(248, 144)
+}
+
+/// Run a batch's jobs in order, stopping at the first one that finds the batch cancelled.
+pub(super) fn thumbnails(
+    jobs: Vec<HistoryEntry>,
+    cancel: &AtomicBool,
+    mut make: impl FnMut(&HistoryEntry) -> Option<Image>,
+) -> Vec<(HistoryEntry, Option<Image>)> {
+    let mut results = Vec::with_capacity(jobs.len());
+    for entry in jobs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let image = make(&entry);
+        // A job cut short by the cancellation has no result, not an empty one.
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        results.push((entry, image));
+    }
+    results
 }
 
 fn paint_image(p: &mut Painter, clip: Rect, placed: Rect, image: &Image, background: [u8; 3]) {
@@ -239,6 +406,19 @@ impl Viewer {
         }
     }
 
+    /// Whether Copy and Save As are offered, and if not, why.
+    pub fn output(&self) -> Output {
+        self.source.output()
+    }
+
+    /// The status line's last part: the reason the picture is view-only, else the last note.
+    fn status(&self) -> String {
+        match self.output() {
+            Output::ViewOnly(reason) => format!("View only: {reason}."),
+            Output::Allowed => self.note.clone(),
+        }
+    }
+
     pub fn canvas(w: f32, h: f32) -> Rect {
         Rect::new(WIDTH, TOP, (w - WIDTH).max(0.), (h - TOP - FOOT).max(0.))
     }
@@ -308,8 +488,14 @@ impl Viewer {
         p.shadow(placed, 0., pal.dark);
         paint_image(p, canvas, placed, &self.image, pal.field);
         p.restore(clip);
+        let view_only = matches!(self.output(), Output::ViewOnly(_));
         for (tool, label, r) in Self::buttons(w) {
-            draw_dialog_button(p, pal, r, label, matches!(tool, Tool::Copy), false, false);
+            let primary = matches!(tool, Tool::Copy);
+            if view_only && matches!(tool, Tool::Copy | Tool::Save) {
+                draw_dialog_button_disabled(p, pal, r, label, primary);
+            } else {
+                draw_dialog_button(p, pal, r, label, primary, false, false);
+            }
         }
         let status = Rect::new(0., h - FOOT, w, FOOT);
         p.fill(status, pal.bar);
@@ -318,7 +504,7 @@ impl Viewer {
             self.image.width,
             self.image.height,
             self.viewport.scale(canvas, &self.image) * 100.,
-            self.note
+            self.status()
         );
         p.text(Face::Ui, 12., 16., status.cy(), &detail, pal.muted, w - 32.);
     }
@@ -381,4 +567,171 @@ pub(super) fn save(image: &Image, path: &Path, library: &Path) -> io::Result<()>
         .file_name()
         .ok_or_else(|| io::Error::other("Choose a file name"))?;
     mdcap_library::save_png_as(&parent.join(name), image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdcap_model::journal::Capture;
+
+    fn entry(n: u64) -> HistoryEntry {
+        HistoryEntry {
+            capture: Capture::new(CaptureId::new(n, 0), n, CaptureKind::Screenshot),
+            directory: None,
+            journal_uncertain: false,
+        }
+    }
+
+    fn picture() -> Option<Image> {
+        Image::new(1, 1, vec![1, 2, 3, 255])
+    }
+
+    #[test]
+    fn a_view_only_screenshot_shows_its_reason_and_offers_no_output() {
+        use mdcap_model::{geom::Rect as Area, names::Fields};
+        let root = std::env::temp_dir().join(format!("mdcap-view-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bounds = Area::new(0, 0, 2, 1);
+        let shot = mdcap_library::Shot {
+            time_ms: 10,
+            fields: Fields {
+                year: 2026,
+                month: 12,
+                day: 11,
+                ..Fields::default()
+            },
+            bounds,
+            pointer: None,
+            displays: "",
+            coverage: &[bounds],
+            cursor: None,
+        };
+        let stored = mdcap_library::store(&root, &shot, &[0x010203, 0x040506]).unwrap();
+        let load = || {
+            let entry = mdcap_library::history(&root).unwrap().entries.remove(0);
+            let (image, source) = mdcap_library::load_screenshot(&entry, &|| Ok(())).unwrap();
+            Viewer::new(image, source)
+        };
+        // Not confirmed yet: the whole original, to look at only.
+        let mut unused = load();
+        unused.note = "Copied".into();
+        assert!(matches!(unused.output(), Output::ViewOnly(_)));
+        assert_eq!(
+            unused.status(),
+            "View only: no selection was confirmed for this screenshot."
+        );
+        let rounding = ["selection_rounding=none".to_string()];
+        let crop = Area::new(1, 0, 1, 1);
+        mdcap_library::finish(&root, &stored, Some(crop), "copied", None, "sdr", &rounding)
+            .unwrap();
+        let mut confirmed = load();
+        assert_eq!(confirmed.output(), Output::Allowed);
+        assert_eq!(confirmed.image.rgba, [4, 5, 6, 255]);
+        confirmed.note = "Copied".into();
+        assert_eq!(confirmed.status(), "Copied");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_gate_never_lets_more_decodes_run_than_it_has_permits() {
+        static GATE: DecodeGate = DecodeGate::new(2);
+        let running = std::sync::atomic::AtomicUsize::new(0);
+        let most = std::sync::atomic::AtomicUsize::new(0);
+        let never = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    let _permit = GATE.acquire(&never).unwrap();
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(most.load(Ordering::SeqCst), 2);
+        assert_eq!(*GATE.free.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_cancelled_load_leaves_the_gate_without_decoding() {
+        let gate = DecodeGate::new(1);
+        let never = AtomicBool::new(false);
+        let held = gate.acquire(&never).unwrap();
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| gate.acquire(&cancel).is_some());
+            std::thread::sleep(Duration::from_millis(30));
+            cancel.store(true, Ordering::Relaxed);
+            assert!(!waiter.join().unwrap());
+        });
+        // A load cancelled before it asks does not take a free permit either.
+        drop(held);
+        assert!(gate.acquire(&cancel).is_none());
+        assert_eq!(*gate.free.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn one_thumbnail_batch_runs_at_a_time_and_a_refresh_does_not_forget_it() {
+        let mut history = History::default();
+        history.replace(vec![entry(2), entry(1)]);
+        let (first, cancel, jobs) = history.next_batch(740.).unwrap();
+        assert_eq!(jobs.len(), 2);
+        // While it runs, nothing else starts, before or after a refresh.
+        assert!(history.next_batch(740.).is_none());
+        history.replace(vec![entry(3), entry(2), entry(1)]);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(history.next_batch(740.).is_none());
+        // A stray report does not clear the record.
+        assert!(!history.finish_batch(first + 1, Vec::new()));
+        assert!(history.next_batch(740.).is_none());
+        // Its own report does, and results from the old snapshot are dropped.
+        assert!(history.finish_batch(first, vec![(entry(2), picture())]));
+        assert!(history.thumbnails.is_empty());
+        let (second, cancel, jobs) = history.next_batch(740.).unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(history.finish_batch(second, vec![(entry(3), picture()), (entry(2), None)]));
+        assert_eq!(history.thumbnails.len(), 2);
+    }
+
+    #[test]
+    fn a_refresh_keeps_thumbnails_of_unchanged_entries_and_retries_placeholders() {
+        let mut history = History::default();
+        history.replace(vec![entry(3), entry(2), entry(1)]);
+        let (batch, _, _) = history.next_batch(740.).unwrap();
+        let results = vec![
+            (entry(3), picture()),
+            (entry(2), picture()),
+            (entry(1), None),
+        ];
+        assert!(history.finish_batch(batch, results));
+        let mut changed = entry(2);
+        changed.capture.used = false;
+        history.replace(vec![entry(3), changed, entry(1)]);
+        // Unchanged with a picture: kept. Changed: remade. Placeholder: tried again.
+        assert_eq!(
+            history.thumbnails.keys().copied().collect::<Vec<_>>(),
+            [CaptureId::new(3, 0)]
+        );
+        let (_, _, jobs) = history.next_batch(740.).unwrap();
+        let ids: Vec<_> = jobs.iter().map(|entry| entry.capture.id).collect();
+        assert_eq!(ids, [CaptureId::new(2, 0), CaptureId::new(1, 0)]);
+    }
+
+    #[test]
+    fn a_cancelled_batch_stops_between_jobs() {
+        let cancel = AtomicBool::new(false);
+        let mut made = 0;
+        let results = thumbnails(vec![entry(3), entry(2), entry(1)], &cancel, |_| {
+            made += 1;
+            if made == 2 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            picture()
+        });
+        // The second job was cut short; the third never started.
+        assert_eq!(made, 2);
+        assert_eq!(results.len(), 1);
+    }
 }

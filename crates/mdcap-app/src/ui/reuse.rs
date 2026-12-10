@@ -1,35 +1,53 @@
+//! One main window per library and instance.
+//!
+//! The first `ui` process for a library claims a mutex named after the library and becomes the
+//! host. A later launch finds the host's message-only window and forwards its request to it
+//! with `WM_COPYDATA`, then exits. Four rules keep that hand-off honest:
+//!
+//! - **Scope.** The names come from [`LibraryKey`]: the library directory's identity, or its
+//!   case-preserving canonical path when the volume reports no usable id, plus the resident's
+//!   instance name. Two libraries never share a window and a zero id never stands for one.
+//! - **One build.** A request starts with the build's version token. A host of another build
+//!   refuses it with a distinct answer and the launcher tells the user to restart; it never
+//!   reports success for a request an older window could not read.
+//! - **Accepted means served.** The host's [`Inbox`] takes a request inside the window
+//!   procedure, so it is accepted even while a modal Save As dialog pumps messages. A request
+//!   in the inbox is always served: the host cannot commit to closing while one waits.
+//! - **Refused means not served.** A request carries the moment its launcher gives up. The
+//!   host refuses it after that, so a launcher that reported failure is never followed by a
+//!   late selection.
+
 use super::{CaptureId, Msg};
 use mdcap_capture::Signal;
 use mdshared_ui::host::Proxy;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
+    collections::VecDeque,
     ffi::OsString,
-    fs::OpenOptions,
     hash::{DefaultHasher, Hash, Hasher},
     io,
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM},
-        Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo,
-            GetFileInformationByHandleEx,
-        },
-        System::DataExchange::COPYDATASTRUCT,
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        System::{DataExchange::COPYDATASTRUCT, SystemInformation::GetTickCount64},
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, FindWindowExW, HWND_MESSAGE, IsIconic,
-                SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA,
+                MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG, SW_RESTORE,
+                SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE,
+                WINDOW_STYLE, WM_COPYDATA,
             },
         },
     },
     core::{PCWSTR, w},
 };
+
+pub(super) use mdcap::sys::single::Admission;
 
 const MAGIC: usize = 0x6d646375;
 
@@ -68,39 +86,41 @@ impl<'a> Open<'a> {
     }
 }
 
-fn endpoint_name(root: &Path, instance: Option<&str>) -> io::Result<String> {
-    let directory = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(root)?;
-    let mut identity = FILE_ID_INFO::default();
-    // SAFETY: the directory handle and correctly sized output buffer outlive the query.
-    unsafe {
-        GetFileInformationByHandleEx(
-            HANDLE(directory.as_raw_handle()),
-            FileIdInfo,
-            (&mut identity as *mut FILE_ID_INFO).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    }
-    .map_err(io::Error::other)?;
-    Ok(scope_name(
-        identity.VolumeSerialNumber,
-        identity.FileId.Identifier,
-        instance,
-    ))
+/// What tells one library from another for window reuse.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum LibraryKey {
+    /// The directory's volume serial number and file id: the same for every spelling of its
+    /// path, different for two directories whose names differ only in case.
+    Directory(u64, u128),
+    /// The canonical path with its case kept, for a volume that reports no usable id.
+    Path(OsString),
 }
 
-fn scope_name(volume: u64, file_id: [u8; 16], instance: Option<&str>) -> String {
+/// The key of the library at `root`, which the caller has canonicalized.
+///
+/// `identify` is the library crate's checked identity: the 128-bit id, else the older 64-bit
+/// index, else an error. An error or a zero id falls back to the path, so an unsupported
+/// query never keeps a readable library from opening and never merges two libraries.
+fn library_key(root: &Path, identify: impl FnOnce(&Path) -> io::Result<(u64, u128)>) -> LibraryKey {
+    match identify(root) {
+        Ok((volume, file)) if file != 0 => LibraryKey::Directory(volume, file),
+        Ok(_) | Err(_) => LibraryKey::Path(root.as_os_str().to_owned()),
+    }
+}
+
+fn scope_name(key: &LibraryKey, instance: Option<&str>) -> String {
     let mut hash = DefaultHasher::new();
-    volume.hash(&mut hash);
-    file_id.hash(&mut hash);
+    key.hash(&mut hash);
     mdcap::args::names(instance).0.hash(&mut hash);
     format!("mdcap-main-{:016x}", hash.finish())
 }
 
-pub(super) fn admitted(instance: Option<&str>) -> bool {
-    mdcap::sys::single::editor_admission(instance, 75) == mdcap::sys::single::Admission::Admit
+/// How long a resident that exists but does not answer can keep the window waiting.
+pub(super) const UNANSWERED_LIMIT: Duration = Duration::from_secs(5);
+
+/// Ask the resident whether the window may come up now.
+pub(super) fn admission(instance: Option<&str>) -> Admission {
+    mdcap::sys::single::editor_admission(instance, 75)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -111,57 +131,178 @@ pub(super) enum Show {
     Stay,
 }
 
-pub(super) fn show_decision(admitted: bool, hidden: bool, background: bool) -> Show {
-    match (admitted, hidden, background) {
+/// What to do with the window, and whether to tell the user to restart mdcap.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Gate {
+    pub show: Show,
+    pub restart_notice: bool,
+}
+
+/// The window's next step for the resident's answer.
+///
+/// - `Admit`: show it.
+/// - `Busy`: a capture or recording is in the way; wait and ask again.
+/// - `Unanswered`: wait and ask again, until the resident has been silent for
+///   [`UNANSWERED_LIMIT`]; then show it. A hung resident must not hide the window forever.
+/// - `VersionMismatch`: the resident is another build and can never admit this window. Show it
+///   at once with the restart notice.
+pub(super) fn gate(
+    admission: Admission,
+    unanswered_for: Duration,
+    hidden: bool,
+    background: bool,
+) -> Gate {
+    let admitted = match admission {
+        Admission::Admit | Admission::VersionMismatch => true,
+        Admission::Busy => false,
+        Admission::Unanswered => unanswered_for >= UNANSWERED_LIMIT,
+    };
+    let show = match (admitted, hidden, background) {
         (false, _, _) => Show::Defer,
         (true, true, _) => Show::Reveal,
         (true, false, false) => Show::Activate,
         (true, false, true) => Show::Stay,
+    };
+    Gate {
+        show,
+        restart_notice: admission == Admission::VersionMismatch,
     }
 }
 
-pub(super) struct SelectionStatus(PathBuf);
+/// The host's published selection: `selected=<id>` or `selected=-` in
+/// `<library>\log\main-window-<pid>.txt`, for tools that verify which capture a window shows.
+///
+/// The library's status writer does the work, so publishing can never truncate or replace a
+/// capture file and dropping removes only the file this window published.
+pub(super) struct SelectionStatus(mdcap_library::StatusFile);
 
 impl SelectionStatus {
-    pub fn new(root: &Path) -> Self {
-        Self(
-            root.join("log")
-                .join(format!("main-window-{}.txt", std::process::id())),
-        )
+    pub fn new(root: &Path) -> io::Result<Self> {
+        mdcap_library::StatusFile::new(root, &format!("main-window-{}.txt", std::process::id()))
+            .map(Self)
     }
 
-    pub fn publish(&self, id: Option<CaptureId>) -> io::Result<()> {
-        let path = &self.0;
-        let temporary = path.with_extension("tmp");
-        let result = (|| {
-            std::fs::create_dir_all(path.parent().expect("status has a log directory"))?;
-            let id = id.map_or_else(|| "-".into(), CaptureId::to_text);
-            std::fs::write(&temporary, format!("selected={id}\n"))?;
-            mdcap_library::replace_file(&temporary, path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-            let _ = std::fs::remove_file(path);
+    pub fn publish(&mut self, id: Option<CaptureId>) -> io::Result<()> {
+        let id = id.map_or_else(|| "-".into(), CaptureId::to_text);
+        self.0.publish(format!("selected={id}\n").as_bytes())
+    }
+}
+
+/// The requests the host has accepted and not yet served, and whether it still accepts.
+///
+/// The window procedure adds to it and the application drains it, so a request is accepted
+/// the moment it arrives even when the application is inside a modal dialog. The two states:
+///
+/// - **Open**: [`Inbox::accept`] queues the request and answers yes.
+/// - **Closed**: the host has committed to exit; every request is refused and the launcher
+///   waits for the process to go, then takes over.
+///
+/// [`Inbox::close`] moves from open to closed only when nothing is queued. With requests
+/// waiting it hands them back instead and stays open, so an accepted request is always served.
+#[derive(Clone, Default)]
+pub(super) struct Inbox(Arc<Mutex<InboxState>>);
+
+#[derive(Default)]
+struct InboxState {
+    closed: bool,
+    pending: VecDeque<Option<CaptureId>>,
+}
+
+impl Inbox {
+    fn state(&self) -> std::sync::MutexGuard<'_, InboxState> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Queue a request and wake the application with `notify`. False when the host is closing
+    /// or cannot be woken; the request is then not queued.
+    fn accept(&self, id: Option<CaptureId>, notify: impl FnOnce() -> bool) -> bool {
+        let mut state = self.state();
+        if state.closed {
+            return false;
         }
-        result
+        state.pending.push_back(id);
+        if !notify() {
+            state.pending.pop_back();
+            return false;
+        }
+        true
+    }
+
+    /// The accepted requests, oldest first.
+    pub fn take(&self) -> Vec<Option<CaptureId>> {
+        self.state().pending.drain(..).collect()
+    }
+
+    /// Stop accepting. When requests are waiting, the inbox stays open and they are returned:
+    /// the caller serves them and does not exit.
+    pub fn close(&self) -> Vec<Option<CaptureId>> {
+        let mut state = self.state();
+        let pending: Vec<_> = state.pending.drain(..).collect();
+        state.closed = pending.is_empty();
+        pending
     }
 }
 
-impl Drop for SelectionStatus {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// The request a launcher sends: this build's token, its process id, the tick count after
+/// which it no longer waits, and the capture to select (empty for a plain Open).
+fn encode(sender: u32, deadline_tick: u64, id: Option<CaptureId>) -> String {
+    format!(
+        "{}\t{sender}\t{deadline_tick}\t{}",
+        mdcap_proto::VERSION,
+        id.map_or_else(String::new, CaptureId::to_text)
+    )
 }
 
-pub(super) struct ForwardOpen {
-    pub id: Option<CaptureId>,
-    ack: Signal,
+#[derive(Debug, PartialEq, Eq)]
+enum Incoming {
+    Open {
+        sender: u32,
+        id: Option<CaptureId>,
+    },
+    /// Sent by another build, an older one's `pid:id` form included.
+    VersionMismatch,
+    /// Its launcher has stopped waiting.
+    Expired,
+    Invalid,
 }
 
-impl ForwardOpen {
-    pub fn acknowledge(self) {
-        let _ = self.ack.set();
+fn decode(bytes: &[u8], now_tick: u64) -> Incoming {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Incoming::Invalid;
+    };
+    let mut fields = text.split('\t');
+    if fields.next() != Some(mdcap_proto::VERSION) {
+        return Incoming::VersionMismatch;
     }
+    let (Some(sender), Some(deadline), Some(id), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Incoming::Invalid;
+    };
+    let (Some(sender), Ok(deadline)) = (
+        sender.parse().ok().filter(|&pid: &u32| pid != 0),
+        deadline.parse::<u64>(),
+    ) else {
+        return Incoming::Invalid;
+    };
+    let id = match id {
+        "" => None,
+        id => match CaptureId::parse(id) {
+            Some(id) => Some(id),
+            None => return Incoming::Invalid,
+        },
+    };
+    if now_tick >= deadline {
+        return Incoming::Expired;
+    }
+    Incoming::Open { sender, id }
+}
+
+fn tick() -> u64 {
+    // SAFETY: reads the system's millisecond counter.
+    unsafe { GetTickCount64() }
 }
 
 fn ack_name(pid: u32) -> String {
@@ -176,22 +317,79 @@ pub(super) enum Launch {
     Forwarded,
 }
 
+/// Why a launch neither became the host nor reached one.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LaunchError {
+    /// The open window is another build of mdcap.
+    VersionMismatch,
+    /// The open window did not accept the request in time.
+    NoResponse,
+    Failed(String),
+}
+
+impl LaunchError {
+    /// What the user is told. Nobody reads this process's standard error.
+    pub fn notice(&self) -> String {
+        match self {
+            LaunchError::VersionMismatch => mdcap_proto::RESTART_NOTICE.into(),
+            LaunchError::NoResponse => "The open mdcap window did not respond. If mdcap was \
+                                        just updated, close that window and try again."
+                .into(),
+            LaunchError::Failed(error) => error.clone(),
+        }
+    }
+}
+
+/// Tell the user why no window came up. In a background (automation) run it only goes to
+/// standard error, so a test never leaves a dialog on screen.
+pub(super) fn notify(error: &LaunchError) {
+    let text = error.notice();
+    eprintln!("{text}");
+    let background = std::env::var(mdshared_ui::host::BACKGROUND_ENV).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if background || matches!(error, LaunchError::Failed(_)) {
+        return;
+    }
+    let text = mdcap::sys::wide(&text);
+    // SAFETY: a modal box with live, terminated strings and no owner window.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("mdcap"),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    }
+}
+
+/// How long a launcher tries to reach or become the host.
+const LAUNCH_WAIT: Duration = Duration::from_secs(5);
+/// The host refuses a request this long before its launcher gives up, so an acceptance is
+/// always seen by the launcher that is still waiting for it.
+const ACCEPT_MARGIN_MS: u64 = 250;
+
 /// A claim is held until the window loop is gone. A simultaneous second launch waits
 /// for the receiving window, or takes over if the first process exits during startup.
 pub(super) fn rendezvous(
     root: &Path,
     instance: Option<&str>,
     id: Option<CaptureId>,
-) -> Result<Launch, String> {
-    let name = endpoint_name(root, instance)
-        .map_err(|e| format!("Cannot identify the library directory: {e}"))?;
+) -> Result<Launch, LaunchError> {
+    let key = library_key(root, mdcap_library::library_identity);
+    let name = scope_name(&key, instance);
     let mutex = format!("Local\\{name}");
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + LAUNCH_WAIT;
+    let deadline_tick = tick() + (LAUNCH_WAIT.as_millis() as u64 - ACCEPT_MARGIN_MS);
     let pid = std::process::id();
-    let ack = Signal::named(&ack_name(pid)).map_err(|e| e.to_string())?;
+    let ack = Signal::named(&ack_name(pid)).map_err(|e| LaunchError::Failed(e.to_string()))?;
+    let request = encode(pid, deadline_tick, id);
     let claim = claim_or_forward(
-        || mdcap::sys::single::claim(&mutex),
-        || forward(&name, id, pid, &ack, until),
+        || mdcap::sys::single::claim(&mutex).map_err(LaunchError::Failed),
+        || forward(&name, &request, &ack),
         || Instant::now() >= until,
         || std::thread::sleep(Duration::from_millis(40)),
     )?;
@@ -204,27 +402,52 @@ pub(super) fn rendezvous(
     })
 }
 
+/// One attempt to hand the request to the host.
+#[derive(Debug, PartialEq, Eq)]
+enum Forward {
+    /// The host took the request into its inbox.
+    Accepted,
+    /// No host window yet, or it is starting, closing or busy. Try again.
+    Retry,
+    /// The host is another build.
+    VersionMismatch,
+}
+
 fn claim_or_forward<T>(
-    mut claim: impl FnMut() -> Result<Option<T>, String>,
-    mut forward: impl FnMut() -> bool,
+    mut claim: impl FnMut() -> Result<Option<T>, LaunchError>,
+    mut forward: impl FnMut() -> Forward,
     expired: impl Fn() -> bool,
     mut wait: impl FnMut(),
-) -> Result<Option<T>, String> {
+) -> Result<Option<T>, LaunchError> {
     loop {
         if let Some(owner) = claim()? {
             return Ok(Some(owner));
         }
-        if forward() {
-            return Ok(None);
+        match forward() {
+            Forward::Accepted => return Ok(None),
+            Forward::VersionMismatch => return Err(LaunchError::VersionMismatch),
+            Forward::Retry => {}
         }
         if expired() {
-            return Err("The mdcap window did not respond.".into());
+            return Err(LaunchError::NoResponse);
         }
         wait();
     }
 }
 
-fn forward(name: &str, id: Option<CaptureId>, sender: u32, ack: &Signal, until: Instant) -> bool {
+/// The meaning of the host's answer to a forwarded request. `accepted` is the host's own
+/// signal, which also covers a send that timed out after the host had taken the request.
+fn forward_outcome(answer: Option<usize>, accepted: bool) -> Forward {
+    use mdcap::args::reply;
+    match answer {
+        _ if accepted => Forward::Accepted,
+        Some(reply::YES) => Forward::Accepted,
+        Some(reply::VERSION_MISMATCH) => Forward::VersionMismatch,
+        Some(_) | None => Forward::Retry,
+    }
+}
+
+fn forward(name: &str, request: &str, ack: &Signal) -> Forward {
     let title = mdcap::sys::wide(name);
     // SAFETY: searches the message-only window namespace using a live UTF-16 string.
     let Ok(target) = (unsafe {
@@ -235,24 +458,16 @@ fn forward(name: &str, id: Option<CaptureId>, sender: u32, ack: &Signal, until: 
             PCWSTR(title.as_ptr()),
         )
     }) else {
-        return false;
+        return forward_outcome(None, ack.take());
     };
     let pid = mdcap::sys::single::window_pid(target);
     mdcap::sys::single::allow_foreground(pid);
-    let bytes = format!(
-        "{sender}:{}",
-        id.map_or_else(String::new, CaptureId::to_text)
-    );
     let data = COPYDATASTRUCT {
         dwData: MAGIC,
-        cbData: bytes.len() as u32,
-        lpData: bytes.as_ptr() as *mut _,
+        cbData: request.len() as u32,
+        lpData: request.as_ptr() as *mut _,
     };
     let mut response = 0;
-    let timeout = until
-        .saturating_duration_since(Instant::now())
-        .as_millis()
-        .clamp(1, 500) as u32;
     // SAFETY: SendMessageTimeout copies the data to the receiver synchronously.
     let sent = unsafe {
         SendMessageTimeoutW(
@@ -261,33 +476,30 @@ fn forward(name: &str, id: Option<CaptureId>, sender: u32, ack: &Signal, until: 
             WPARAM(0),
             LPARAM(&data as *const _ as isize),
             SMTO_ABORTIFHUNG,
-            timeout,
+            500,
             Some(&mut response),
         )
     };
-    if sent.0 != 0 && response == 1 {
-        let remaining = until.saturating_duration_since(Instant::now()).as_millis() as u32;
-        if ack.take() {
-            return true;
-        }
-        return matches!(
-            ack.wait_timeout_or_process_exit(pid, remaining),
-            Ok(Some(true))
-        ) || ack.take();
-    }
-    ack.take()
+    forward_outcome((sent.0 != 0).then_some(response), ack.take())
+}
+
+/// What the window procedure reaches through the subclass: the way to wake the application
+/// and the inbox it shares with it.
+struct Receiver {
+    proxy: Proxy<Msg>,
+    inbox: Inbox,
 }
 
 pub(super) struct Endpoint {
     window: HWND,
     // The box stays alive through destruction of the subclass.
-    _proxy: Box<Proxy<Msg>>,
+    _receiver: Box<Receiver>,
 }
 
 impl Endpoint {
-    pub fn new(name: &str, proxy: Proxy<Msg>) -> windows::core::Result<Self> {
+    pub fn new(name: &str, proxy: Proxy<Msg>, inbox: Inbox) -> windows::core::Result<Self> {
         let title = mdcap::sys::wide(name);
-        let proxy = Box::new(proxy);
+        let receiver = Box::new(Receiver { proxy, inbox });
         // SAFETY: the message-only control and its subclass belong to this UI thread.
         unsafe {
             let window = CreateWindowExW(
@@ -308,7 +520,7 @@ impl Endpoint {
                 window,
                 Some(receive),
                 1,
-                (&*proxy as *const Proxy<Msg>) as usize,
+                (&*receiver as *const Receiver) as usize,
             )
             .as_bool()
             {
@@ -317,7 +529,7 @@ impl Endpoint {
             }
             Ok(Self {
                 window,
-                _proxy: proxy,
+                _receiver: receiver,
             })
         }
     }
@@ -325,7 +537,7 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        // SAFETY: same thread that installed the subclass, with the proxy still alive.
+        // SAFETY: same thread that installed the subclass, with the receiver still alive.
         unsafe {
             let _ = RemoveWindowSubclass(self.window, Some(receive), 1);
             let _ = DestroyWindow(self.window);
@@ -333,15 +545,18 @@ impl Drop for Endpoint {
     }
 }
 
-fn decode(bytes: &[u8]) -> Option<(u32, Option<CaptureId>)> {
-    let (pid, id) = std::str::from_utf8(bytes).ok()?.split_once(':')?;
-    let pid = pid.parse().ok().filter(|&pid| pid != 0)?;
-    let id = if id.is_empty() {
-        None
-    } else {
-        Some(CaptureId::parse(id)?)
-    };
-    Some((pid, id))
+/// The host's answer to one request, and its effect on the inbox.
+fn answer(
+    incoming: Incoming,
+    inbox: &Inbox,
+    notify: impl FnOnce() -> bool,
+) -> (usize, Option<u32>) {
+    use mdcap::args::reply;
+    match incoming {
+        Incoming::Open { sender, id } if inbox.accept(id, notify) => (reply::YES, Some(sender)),
+        Incoming::VersionMismatch => (reply::VERSION_MISMATCH, None),
+        Incoming::Open { .. } | Incoming::Expired | Incoming::Invalid => (0, None),
+    }
 }
 
 unsafe extern "system" fn receive(
@@ -350,24 +565,29 @@ unsafe extern "system" fn receive(
     wp: WPARAM,
     lp: LPARAM,
     _: usize,
-    proxy: usize,
+    receiver: usize,
 ) -> LRESULT {
     if msg == WM_COPYDATA && lp.0 != 0 {
         // SAFETY: Windows marshals WM_COPYDATA for the duration of the call. Only the
-        // installed subclass can supply the stable pointer to our host proxy.
+        // installed subclass can supply the stable pointer to our receiver.
         let data = unsafe { &*(lp.0 as *const COPYDATASTRUCT) };
-        if data.dwData == MAGIC && data.cbData <= 64 {
+        if data.dwData == MAGIC && data.cbData <= 256 {
             let bytes = match data.cbData {
                 0 => &[],
                 _ if data.lpData.is_null() => return LRESULT(0),
                 n => unsafe { std::slice::from_raw_parts(data.lpData.cast(), n as usize) },
             };
-            if let Some((pid, id)) = decode(bytes)
-                && let Ok(ack) = Signal::named(&ack_name(pid))
+            let receiver = unsafe { &*(receiver as *const Receiver) };
+            let (reply, accepted) = answer(decode(bytes, tick()), &receiver.inbox, || {
+                receiver.proxy.send(Msg::Open)
+            });
+            // The signal reaches a launcher whose send timed out before this answer.
+            if let Some(sender) = accepted
+                && let Ok(ack) = Signal::named(&ack_name(sender))
             {
-                let proxy = unsafe { &*(proxy as *const Proxy<Msg>) };
-                return LRESULT(isize::from(proxy.send(Msg::Open(ForwardOpen { id, ack }))));
+                let _ = ack.set();
             }
+            return LRESULT(reply as isize);
         }
         return LRESULT(0);
     }
@@ -416,15 +636,72 @@ mod tests {
     }
 
     #[test]
-    fn reuse_protocol_keeps_selection_for_plain_open_and_validates_capture_ids() {
+    fn requests_carry_the_build_and_expire_with_their_launcher() {
         let id = CaptureId::new(1, 2);
-        assert_eq!(decode(b"9:"), Some((9, None)));
         assert_eq!(
-            decode(format!("9:{}", id.to_text()).as_bytes()),
-            Some((9, Some(id)))
+            decode(encode(9, 100, None).as_bytes(), 99),
+            Incoming::Open {
+                sender: 9,
+                id: None
+            }
         );
-        assert_eq!(decode(b"0:"), None);
-        assert_eq!(decode(b"invalid"), None);
+        assert_eq!(
+            decode(encode(9, 100, Some(id)).as_bytes(), 0),
+            Incoming::Open {
+                sender: 9,
+                id: Some(id)
+            }
+        );
+        // At and after the launcher's deadline the request is dead.
+        assert_eq!(
+            decode(encode(9, 100, Some(id)).as_bytes(), 100),
+            Incoming::Expired
+        );
+        // The form an older build sends, and any other build's token.
+        assert_eq!(decode(b"9:", 0), Incoming::VersionMismatch);
+        assert_eq!(decode(b"v1\t9\t100\t", 0), Incoming::VersionMismatch);
+        let version = mdcap_proto::VERSION;
+        for bad in [
+            format!("{version}\t0\t100\t"),
+            format!("{version}\t9\t100\tnot-an-id"),
+            format!("{version}\t9\tsoon\t"),
+            format!("{version}\t9\t100"),
+            format!("{version}\t9\t100\t\textra"),
+        ] {
+            assert_eq!(decode(bad.as_bytes(), 0), Incoming::Invalid, "{bad:?}");
+        }
+        assert_eq!(decode(&[0xff], 0), Incoming::Invalid);
+    }
+
+    #[test]
+    fn a_host_of_another_build_is_reported_and_never_counted_as_success() {
+        use mdcap::args::reply;
+        assert_eq!(forward_outcome(Some(reply::YES), false), Forward::Accepted);
+        assert_eq!(
+            forward_outcome(Some(reply::VERSION_MISMATCH), false),
+            Forward::VersionMismatch
+        );
+        // Zero is what a closing host, and a host too old to read the request, both answer.
+        assert_eq!(forward_outcome(Some(0), false), Forward::Retry);
+        assert_eq!(forward_outcome(None, false), Forward::Retry);
+        // The host's signal covers a send that timed out after acceptance.
+        assert_eq!(forward_outcome(None, true), Forward::Accepted);
+
+        let mismatch = claim_or_forward(
+            || Ok(None::<()>),
+            || Forward::VersionMismatch,
+            || false,
+            || panic!("a mismatch is not retried"),
+        );
+        assert_eq!(mismatch, Err(LaunchError::VersionMismatch));
+        assert_eq!(
+            LaunchError::VersionMismatch.notice(),
+            mdcap_proto::RESTART_NOTICE
+        );
+        // An old host answers zero until the launcher gives up: a failure with a notice.
+        let silent = claim_or_forward(|| Ok(None::<()>), || Forward::Retry, || true, || panic!());
+        assert_eq!(silent, Err(LaunchError::NoResponse));
+        assert!(LaunchError::NoResponse.notice().contains("updated"));
     }
 
     #[test]
@@ -432,7 +709,13 @@ mod tests {
         let attempts = std::cell::Cell::new(0);
         let forwarded = claim_or_forward(
             || Ok(None::<()>),
-            || attempts.get() == 1,
+            || {
+                if attempts.get() == 1 {
+                    Forward::Accepted
+                } else {
+                    Forward::Retry
+                }
+            },
             || false,
             || attempts.set(attempts.get() + 1),
         );
@@ -440,47 +723,104 @@ mod tests {
         assert_eq!(attempts.get(), 1);
         let takeover = claim_or_forward(
             || Ok((attempts.get() == 2).then_some(())),
-            || false,
+            || Forward::Retry,
             || false,
             || attempts.set(attempts.get() + 1),
         );
         assert_eq!(takeover, Ok(Some(())));
-        assert!(claim_or_forward(|| Ok(None::<()>), || false, || true, || panic!()).is_err());
     }
 
     #[test]
-    fn capture_admission_is_required_to_reveal_or_activate() {
-        assert_eq!(show_decision(false, true, false), Show::Defer);
-        assert_eq!(show_decision(false, false, false), Show::Defer);
-        assert_eq!(show_decision(true, true, false), Show::Reveal);
-        assert_eq!(show_decision(true, false, false), Show::Activate);
-        assert_eq!(show_decision(true, false, true), Show::Stay);
+    fn the_window_waits_for_capture_but_never_forever() {
+        let none = Duration::ZERO;
+        let show = |gate: Gate| gate.show;
+        assert_eq!(show(gate(Admission::Busy, none, true, false)), Show::Defer);
+        assert_eq!(show(gate(Admission::Busy, none, false, false)), Show::Defer);
+        assert_eq!(
+            show(gate(Admission::Admit, none, true, false)),
+            Show::Reveal
+        );
+        assert_eq!(
+            show(gate(Admission::Admit, none, false, false)),
+            Show::Activate
+        );
+        assert_eq!(show(gate(Admission::Admit, none, false, true)), Show::Stay);
+        // A silent resident defers only for a bounded time.
+        let nearly = UNANSWERED_LIMIT - Duration::from_millis(1);
+        assert_eq!(
+            show(gate(Admission::Unanswered, nearly, true, false)),
+            Show::Defer
+        );
+        assert_eq!(
+            gate(Admission::Unanswered, UNANSWERED_LIMIT, true, false),
+            Gate {
+                show: Show::Reveal,
+                restart_notice: false
+            }
+        );
+        // A resident of another build can never admit: show at once, with the notice.
+        assert_eq!(
+            gate(Admission::VersionMismatch, none, true, false),
+            Gate {
+                show: Show::Reveal,
+                restart_notice: true
+            }
+        );
+        assert!(!gate(Admission::Busy, none, true, false).restart_notice);
     }
 
     #[test]
-    fn host_acceptance_is_a_separate_signal_from_message_delivery() {
-        let ack = Signal::new().unwrap();
-        let request = ForwardOpen {
+    fn an_accepted_request_is_served_even_across_a_close() {
+        let inbox = Inbox::default();
+        let id = CaptureId::new(3, 0);
+        let open = |id| Incoming::Open { sender: 7, id };
+        // Accepted in the window procedure, while the application is busy in a dialog.
+        assert_eq!(answer(open(Some(id)), &inbox, || true), (1, Some(7)));
+        assert_eq!(answer(open(None), &inbox, || true), (1, Some(7)));
+        // The host tries to close: the waiting requests come back and it stays open.
+        assert_eq!(inbox.close(), [Some(id), None]);
+        assert_eq!(answer(open(None), &inbox, || true), (1, Some(7)));
+        assert_eq!(inbox.take(), [None]);
+        // With nothing waiting the close commits, and later requests are refused so the
+        // launcher takes over once the process is gone.
+        assert!(inbox.close().is_empty());
+        assert_eq!(
+            answer(open(Some(id)), &inbox, || panic!("closed")),
+            (0, None)
+        );
+        assert!(inbox.take().is_empty());
+    }
+
+    #[test]
+    fn a_request_that_cannot_wake_the_application_is_not_accepted() {
+        let inbox = Inbox::default();
+        let open = Incoming::Open {
+            sender: 7,
             id: None,
-            ack: ack.clone(),
         };
-        assert!(!ack.take());
-        request.acknowledge();
-        assert!(ack.take());
-        let lost = ForwardOpen {
-            id: None,
-            ack: ack.clone(),
-        };
-        drop(lost);
-        assert!(!ack.take());
+        assert_eq!(answer(open, &inbox, || false), (0, None));
+        assert!(inbox.take().is_empty());
+        assert_eq!(answer(Incoming::Expired, &inbox, || panic!()), (0, None));
+        assert_eq!(answer(Incoming::Invalid, &inbox, || panic!()), (0, None));
+        assert_eq!(
+            answer(Incoming::VersionMismatch, &inbox, || panic!()),
+            (3, None)
+        );
+        assert!(inbox.take().is_empty());
     }
 
     #[test]
     fn selection_status_tracks_the_owner_after_multiple_loads() {
         let root =
             std::env::temp_dir().join(format!("mdcap-selection-status-{}", std::process::id()));
-        let status = SelectionStatus::new(&root);
-        let path = status.0.clone();
+        std::fs::create_dir_all(&root).unwrap();
+        let mut status = SelectionStatus::new(&root).unwrap();
+        let path = status.0.path();
+        assert_eq!(
+            path,
+            root.join("log")
+                .join(format!("main-window-{}.txt", std::process::id()))
+        );
         let old = CaptureId::new(1, 0);
         let new = CaptureId::new(2, 0);
         status.publish(Some(old)).unwrap();
@@ -499,13 +839,48 @@ mod tests {
 
     #[test]
     fn reuse_scope_includes_library_and_instance() {
-        let main = scope_name(1, [2; 16], None);
-        assert_ne!(main, scope_name(2, [2; 16], None));
-        assert_ne!(main, scope_name(1, [3; 16], None));
-        assert_ne!(main, scope_name(1, [2; 16], Some("isolated")));
+        let key = |volume, file| LibraryKey::Directory(volume, file);
+        let main = scope_name(&key(1, 2), None);
+        assert_ne!(main, scope_name(&key(2, 2), None));
+        assert_ne!(main, scope_name(&key(1, 3), None));
+        assert_ne!(main, scope_name(&key(1, 2), Some("isolated")));
         assert_ne!(
-            scope_name(1, [2; 16], Some("A")),
-            scope_name(1, [2; 16], Some("a"))
+            scope_name(&key(1, 2), Some("A")),
+            scope_name(&key(1, 2), Some("a"))
+        );
+    }
+
+    #[test]
+    fn a_volume_without_file_ids_keys_the_library_by_its_case_preserving_path() {
+        let upper = Path::new("X:\\Captures\\A");
+        let lower = Path::new("X:\\Captures\\a");
+        let unsupported = |_: &Path| Err(io::Error::other("unsupported"));
+        let zero = |_: &Path| Ok((7, 0));
+        // An unsupported query still opens the library, keyed by path.
+        assert_eq!(
+            library_key(upper, unsupported),
+            LibraryKey::Path(upper.as_os_str().to_owned())
+        );
+        // A zero id never stands for a directory: two libraries on that volume stay apart.
+        assert_eq!(library_key(upper, zero), library_key(upper, unsupported));
+        assert_ne!(library_key(upper, zero), library_key(lower, zero));
+        assert_ne!(
+            scope_name(&library_key(upper, zero), None),
+            scope_name(&library_key(lower, zero), None)
+        );
+        // A usable id wins over the spelling.
+        assert_eq!(
+            library_key(upper, |_| Ok((7, 9))),
+            LibraryKey::Directory(7, 9)
+        );
+        assert_eq!(
+            library_key(upper, |_| Ok((7, 9))),
+            library_key(lower, |_| Ok((7, 9)))
+        );
+        // A path key and an id key never collide by construction.
+        assert_ne!(
+            scope_name(&LibraryKey::Path(OsString::new()), None),
+            scope_name(&LibraryKey::Directory(0, 0), None)
         );
     }
 }
