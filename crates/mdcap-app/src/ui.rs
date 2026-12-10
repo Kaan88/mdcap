@@ -1,8 +1,14 @@
-//! The recording editor. Indexing and preview decoding run off the window thread.
+//! The library window and recording editor. Media loads and preview decoding run off the window thread.
 #[path = "ui/export.rs"]
 mod export;
+#[path = "ui/library.rs"]
+#[allow(unsafe_code)]
+mod library;
 #[path = "ui/playback.rs"]
 mod playback;
+#[path = "ui/reuse.rs"]
+#[allow(unsafe_code)]
+mod reuse;
 #[path = "ui/sound.rs"]
 mod sound;
 #[path = "ui/strip.rs"]
@@ -122,7 +128,8 @@ enum State {
     Loading { slow: bool },
     Ready(Clip),
     Unfinished,
-    Screenshot,
+    Empty,
+    Screenshot(Box<library::Viewer>),
     Error(String),
     DecoderMissing(Clip, String),
 }
@@ -137,6 +144,11 @@ impl State {
     }
 }
 enum Msg {
+    Open(Option<CaptureId>),
+    History(io::Result<Vec<mdcap_library::HistoryEntry>>),
+    Thumbnails(u64, Vec<(CaptureId, Option<mdshared_text::image::Image>)>),
+    Item(u64, Box<Msg>),
+    ScreenshotOutput(Result<String, String>),
     Loaded(Box<State>),
     Preview(Reply),
     Thumb(Reply),
@@ -214,7 +226,14 @@ impl SaveProgress {
     }
 }
 struct Shell {
-    id: CaptureId,
+    id: Option<CaptureId>,
+    next_item: Option<CaptureId>,
+    generation: u64,
+    history: library::History,
+    pointer: (f32, f32),
+    endpoint_name: Option<String>,
+    endpoint: Option<reuse::Endpoint>,
+    screenshot_output: bool,
     root: io::Result<PathBuf>,
     state: State,
     pal: Palette,
@@ -294,11 +313,16 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
     let result = (|| -> io::Result<State> {
         check_load(&cancel)?;
         let Some(capture) = mdcap_library::capture_by_id(root, id)? else {
-            return Ok(State::Error("Recording not found in the library.".into()));
+            return Ok(State::Error("Capture not found in the library.".into()));
         };
         check_load(&cancel)?;
         if capture.kind == CaptureKind::Screenshot {
-            return Ok(State::Screenshot);
+            return Ok(
+                match mdcap_library::screenshot_by_capture(root, capture, || check_load(&cancel)) {
+                    Ok(image) => State::Screenshot(Box::new(library::Viewer::new(image))),
+                    Err(error) => State::Error(format!("Screenshot unavailable: {error}")),
+                },
+            );
         }
         if capture.kind != CaptureKind::Recording {
             return Ok(State::Error("This capture is not a recording.".into()));
@@ -1100,11 +1124,23 @@ impl State {
 }
 
 impl Shell {
-    fn new(id: CaptureId, root: io::Result<PathBuf>, pal: Palette) -> Self {
+    fn new(id: impl Into<Option<CaptureId>>, root: io::Result<PathBuf>, pal: Palette) -> Self {
+        let id = id.into();
         Self {
             id,
+            next_item: None,
+            generation: 0,
+            history: library::History::default(),
+            pointer: (0., 0.),
+            endpoint_name: None,
+            endpoint: None,
+            screenshot_output: false,
             root,
-            state: State::Loading { slow: false },
+            state: if id.is_some() {
+                State::Loading { slow: false }
+            } else {
+                State::Empty
+            },
             pal,
             hover: None,
             pressed: None,
@@ -1269,22 +1305,22 @@ impl Shell {
         let aspect = track
             .filter(|track| track.height > 0)
             .map_or(16. / 9., |track| track.width as f32 / track.height as f32);
+        let proxy = self.item_sender(cx);
+        let stopped = self.item_sender(cx);
         self.thumbs.advance(
             (strip_rect(w, h).w, aspect, cx.scale()),
             clip.duration,
             &clip.keys,
             || {
-                let proxy = cx.proxy();
-                let stopped = cx.proxy();
                 Worker::start_indexed(
                     clip.path.clone(),
                     Arc::clone(&clip.movie),
                     Arc::clone(&clip.keys),
                     move |reply| {
-                        proxy.send(Msg::Thumb(reply));
+                        proxy(Msg::Thumb(reply));
                     },
                     move || {
-                        stopped.send(Msg::ThumbStopped);
+                        stopped(Msg::ThumbStopped);
                     },
                 )
             },
@@ -1300,12 +1336,12 @@ impl Shell {
             if self.saver.is_none() {
                 let clip = self.state.clip().expect("an edited recording");
                 let dir = clip.path.parent().expect("recording folder").to_owned();
-                let proxy = cx.proxy();
+                let proxy = self.item_sender(cx);
                 self.saver = Some(Saver::start(
                     dir,
                     clip.cuts.clone(),
                     move |edit, result| {
-                        proxy.send(Msg::Saved(edit, result));
+                        proxy(Msg::Saved(edit, result));
                     },
                 )?);
             }
@@ -1331,6 +1367,9 @@ impl Shell {
     }
 
     fn allows_close(&mut self) -> bool {
+        if self.screenshot_output {
+            return false;
+        }
         if self.exporting.is_some() {
             self.export_note = Some("Export in progress. Wait for it to finish before closing.".into());
             false
@@ -1344,6 +1383,7 @@ impl Shell {
             cx.request_redraw_all();
             return;
         }
+        self.next_item = None;
         let was_waiting = self.closing.waiting_for_save(&self.save);
         self.pause_for_close(cx.now(), force_trim);
         cx.cancel_timer(PRESENT);
@@ -1379,6 +1419,7 @@ impl Shell {
         self.transport.worker = None;
         self.thumbs.cancel();
         self.cancel.store(true, Ordering::Relaxed);
+        self.endpoint.take();
         cx.hide_window();
         cx.exit();
     }
@@ -1624,7 +1665,7 @@ impl Shell {
         self.export_progress = 0;
         self.clear_export_result();
         self.export_range = Some(range);
-        let proxy = cx.proxy();
+        let proxy = self.item_sender(cx);
         std::thread::spawn(move || {
             let result = guarded_export(|| {
                 mdcap_library::recordings_folder().and_then(|folder| {
@@ -1639,12 +1680,12 @@ impl Shell {
                         resolved,
                         &cancel,
                         |p| {
-                            proxy.send(Msg::ExportProgress(p));
+                            proxy(Msg::ExportProgress(p));
                         },
                     )
                 })
             });
-            proxy.send(Msg::Exported(result.map_err(|e| e.to_string())));
+            proxy(Msg::Exported(result.map_err(|e| e.to_string())));
         });
         cx.request_redraw_all();
     }
@@ -1664,6 +1705,12 @@ impl Shell {
                 cx.request_redraw_all();
             }
             Event::PointerMove { x, y } => {
+                self.pointer = (x, y);
+                if let State::Screenshot(viewer) = &mut self.state
+                    && viewer.pan(library::Viewer::canvas(w, h), (x, y))
+                {
+                    cx.request_redraw_all();
+                }
                 if ready && self.grab.is_some() {
                     self.drag_handle(cx, strip_rect(w, h), x);
                 } else if ready && self.transport.slider.drag(timeline, x, y) {
@@ -1701,6 +1748,22 @@ impl Shell {
                     }
                 } else if self.closing.requested {
                     // Keep the close controls available while save and export finish.
+                } else if let Some(id) = self.history.hit(h, x, y) {
+                    self.select(cx, id);
+                } else if matches!(self.state, State::Screenshot(_)) {
+                    let canvas = library::Viewer::canvas(w, h);
+                    if let Some(tool) = library::Viewer::hit(w, x, y) {
+                        self.screenshot_tool(cx, tool, (canvas.cx(), canvas.cy()));
+                    } else if let State::Screenshot(viewer) = &mut self.state
+                        && canvas.contains(x, y)
+                    {
+                        if clicks == 2 {
+                            viewer.fit();
+                            cx.request_redraw_all();
+                        } else {
+                            viewer.drag(Some((x, y)));
+                        }
+                    }
                 } else if ready && export_rect(w).contains(x, y) {
                     self.export(cx);
                 } else if ready
@@ -1708,6 +1771,7 @@ impl Shell {
                     && self.save_error.is_none()
                     && self.note.is_none()
                     && self.exporting.is_none()
+                    && x >= library::WIDTH
                     && y >= h - 30.
                 {
                     let folder = self.export_folder.clone().unwrap();
@@ -1741,6 +1805,8 @@ impl Shell {
                         }
                     }
                     cx.request_redraw_all();
+                } else if let State::Screenshot(viewer) = &mut self.state {
+                    viewer.drag(None);
                 } else if std::mem::take(&mut self.transport.play_pressed) && ready {
                     if play.contains(x, y) {
                         self.transport.toggle(cx);
@@ -1756,6 +1822,54 @@ impl Shell {
                     }
                     cx.request_redraw_all();
                 }
+            }
+            Event::Wheel { dy, .. } if dy != 0. && !self.closing.requested => {
+                let (x, y) = self.pointer;
+                if x < library::WIDTH && y >= library::TOP {
+                    self.history.scroll(h, if dy > 0. { -1 } else { 1 });
+                    cx.request_redraw_all();
+                } else if let State::Screenshot(viewer) = &mut self.state {
+                    let canvas = library::Viewer::canvas(w, h);
+                    if canvas.contains(x, y) {
+                        viewer.zoom(canvas, (x, y), if dy > 0. { 1.25 } else { 0.8 });
+                        cx.request_redraw_all();
+                    }
+                }
+            }
+            Event::Key(k)
+                if !k.mods.ctrl
+                    && !k.mods.alt
+                    && !k.mods.shift
+                    && matches!(k.name, Some(KeyName::Up | KeyName::Down)) =>
+            {
+                let current = self
+                    .history
+                    .entries
+                    .iter()
+                    .position(|entry| Some(entry.capture.id) == self.id);
+                let index = match (current, k.name) {
+                    (Some(index), Some(KeyName::Up)) => index.saturating_sub(1),
+                    (Some(index), _) => index + 1,
+                    (None, _) => 0,
+                };
+                if let Some(entry) = self.history.entries.get(index) {
+                    self.select(cx, entry.capture.id);
+                }
+            }
+            Event::Key(k)
+                if k.mods.ctrl
+                    && !k.mods.alt
+                    && !k.repeat
+                    && matches!(self.state, State::Screenshot(_))
+                    && matches!(k.name, Some(KeyName::Char('c' | 's' | '0'))) =>
+            {
+                let tool = match k.name {
+                    Some(KeyName::Char('c')) => library::Tool::Copy,
+                    Some(KeyName::Char('s')) => library::Tool::Save,
+                    _ => library::Tool::Fit,
+                };
+                let canvas = library::Viewer::canvas(w, h);
+                self.screenshot_tool(cx, tool, (canvas.cx(), canvas.cy()));
             }
             Event::CloseRequested => self.request_close(cx),
             Event::Key(k)
@@ -1810,6 +1924,9 @@ impl Shell {
                 button: Button::Left,
             } => {
                 self.pressed = None;
+                if let State::Screenshot(viewer) = &mut self.state {
+                    viewer.drag(None);
+                }
                 self.release_handle(cx);
                 self.transport.play_pressed = false;
                 if self.transport.slider.release() {
@@ -1821,12 +1938,130 @@ impl Shell {
         }
     }
 }
-impl App for Shell {
-    type Message = Msg;
-    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        cx.set_backdrop(Backdrop::Acrylic, &self.pal);
+impl Shell {
+    fn item_sender(&self, cx: &Cx<'_, Msg>) -> impl Fn(Msg) + use<> {
+        let generation = self.generation;
         let proxy = cx.proxy();
-        let id = self.id;
+        move |message| {
+            proxy.send(Msg::Item(generation, Box::new(message)));
+        }
+    }
+
+    fn refresh_history(&mut self, cx: &Cx<'_, Msg>) {
+        if self.history.reading {
+            self.history.refresh_requested = true;
+            return;
+        }
+        self.history.reading = true;
+        let proxy = cx.proxy();
+        let root = self
+            .root
+            .as_ref()
+            .map(Clone::clone)
+            .map_err(ToString::to_string);
+        track_worker(std::thread::spawn(move || {
+            let result = root
+                .map_err(io::Error::other)
+                .and_then(|root| mdcap_library::history(&root));
+            proxy.send(Msg::History(result));
+        }));
+    }
+
+    fn visible_thumbnails(&mut self, cx: &Cx<'_, Msg>) {
+        if self.history.loading_thumbnails {
+            return;
+        }
+        let page = self.history.page(cx.size().1);
+        let jobs: Vec<_> = page
+            .iter()
+            .filter(|entry| !self.history.thumbnails.contains_key(&entry.capture.id))
+            .cloned()
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        if self.history.thumbnails.len() > 128 {
+            let keep = page
+                .iter()
+                .map(|entry| entry.capture.id)
+                .collect::<Vec<_>>();
+            self.history.thumbnails.retain(|id, _| keep.contains(id));
+        }
+        self.history.loading_thumbnails = true;
+        let revision = self.history.revision;
+        let proxy = cx.proxy();
+        track_worker(std::thread::spawn(move || {
+            let results = jobs
+                .iter()
+                .map(|entry| (entry.capture.id, library::thumbnail(entry)))
+                .collect();
+            proxy.send(Msg::Thumbnails(revision, results));
+        }));
+    }
+
+    fn select(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        if self.closing.requested {
+            return;
+        }
+        if self.id == Some(id) && !matches!(self.state, State::Error(_) | State::Unfinished) {
+            self.next_item = None;
+            return;
+        }
+        if self.screenshot_output {
+            self.next_item = Some(id);
+            return;
+        }
+        if self.exporting.is_some() {
+            self.export_note =
+                Some("Export in progress. Finish or cancel it before switching.".into());
+            cx.request_redraw_all();
+            return;
+        }
+        self.release_handle(cx);
+        self.next_item = Some(id);
+        if self.save.status == SaveStatus::Failed {
+            self.save_trim(cx);
+        }
+        self.switch_if_saved(cx);
+        cx.request_redraw_all();
+    }
+
+    fn switch_if_saved(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.save.status != SaveStatus::Saved
+            || self.screenshot_output
+            || self.closing.requested
+            || self.exporting.is_some()
+        {
+            return;
+        }
+        let Some(id) = self.next_item.take() else {
+            return;
+        };
+        self.retire_sound();
+        self.thumbs.cancel();
+        self.cancel.store(true, Ordering::Relaxed);
+        for timer in [PRESENT, OPEN_DEADLINE, SAVE_DEADLINE] {
+            cx.cancel_timer(timer);
+        }
+        self.transport = Transport::default();
+        self.thumbs = strip::Thumbs::default();
+        self.saver = None;
+        self.save = SaveProgress::default();
+        self.save_error = None;
+        self.note = None;
+        self.clear_export_result();
+        self.generation += 1;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.id = Some(id);
+        self.state = State::Loading { slow: false };
+        cx.set_title("mdcap");
+        self.history.reveal(cx.size().1, id);
+        self.visible_thumbnails(cx);
+        self.start_load(cx, id);
+    }
+
+    fn start_load(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        let proxy = self.item_sender(cx);
         let root = self
             .root
             .as_ref()
@@ -1836,24 +2071,180 @@ impl App for Shell {
         // The worker owns only read-only inputs. Detach it so that stalled I/O cannot
         // keep the editor alive after close.
         let started = std::thread::Builder::new()
-            .name("recording index".into())
+            .name("capture open".into())
             .spawn(move || {
                 let state = guarded_load(|| match root {
                     Ok(root) => load(&root, id, cancel),
                     Err(e) => State::Error(format!("Cannot open the library: {e}")),
                 });
-                proxy.send(Msg::Loaded(Box::new(state)));
+                proxy(Msg::Loaded(Box::new(state)));
             });
         match started {
             Ok(worker) => {
                 track_worker(worker);
                 cx.timer_at(OPEN_DEADLINE, Instant::now() + OPEN_TIMEOUT);
             }
-            Err(e) => self.state = State::Error(format!("Cannot start recording indexing: {e}")),
+            Err(e) => self.state = State::Error(format!("Cannot start opening capture: {e}")),
         }
     }
+    fn screenshot_tool(&mut self, cx: &mut Cx<'_, Msg>, tool: library::Tool, at: (f32, f32)) {
+        use library::Tool;
+        let State::Screenshot(viewer) = &mut self.state else {
+            return;
+        };
+        let (w, h) = cx.size();
+        match tool {
+            Tool::Fit => viewer.fit(),
+            Tool::ZoomIn | Tool::ZoomOut => {
+                viewer.zoom(
+                    library::Viewer::canvas(w, h),
+                    at,
+                    if matches!(tool, Tool::ZoomIn) {
+                        1.25
+                    } else {
+                        0.8
+                    },
+                );
+            }
+            Tool::Copy | Tool::Save => {
+                if self.screenshot_output {
+                    return;
+                }
+                let image = Arc::clone(&viewer.image);
+                let job = if matches!(tool, Tool::Save) {
+                    let Some((parent, id)) = reuse::hwnd(cx.window()).zip(self.id) else {
+                        return;
+                    };
+                    let Ok(root) = self.root.as_ref() else { return };
+                    match library::choose_path(parent, id) {
+                        Ok(Some(path)) => Some((path, root.clone())),
+                        Ok(None) => return,
+                        Err(error) => {
+                            viewer.note = error.to_string();
+                            cx.request_redraw_all();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                viewer.note = if job.is_some() {
+                    "Saving…"
+                } else {
+                    "Copying…"
+                }
+                .into();
+                self.screenshot_output = true;
+                let proxy = self.item_sender(cx);
+                track_worker(std::thread::spawn(move || {
+                    let result = match job {
+                        Some((path, root)) => library::save(&image, &path, &root)
+                            .map(|()| {
+                                format!(
+                                    "Saved {}",
+                                    path.file_name().unwrap_or_default().to_string_lossy()
+                                )
+                            })
+                            .map_err(|error| format!("Save failed: {error}")),
+                        None => library::copy(&image)
+                            .map(|()| "Copied".into())
+                            .map_err(|error| format!("Copy failed: {error}")),
+                    };
+                    proxy(Msg::ScreenshotOutput(result));
+                }));
+            }
+        }
+        cx.request_redraw_all();
+    }
+}
+
+impl App for Shell {
+    type Message = Msg;
+    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        cx.set_backdrop(Backdrop::Acrylic, &self.pal);
+        if let Some(name) = self.endpoint_name.take() {
+            match reuse::Endpoint::new(&name, cx.proxy()) {
+                Ok(endpoint) => self.endpoint = Some(endpoint),
+                Err(error) => {
+                    eprintln!("Cannot receive Open requests: {error}");
+                    cx.exit();
+                    return;
+                }
+            }
+        }
+        self.refresh_history(cx);
+        if let Some(id) = self.id {
+            self.start_load(cx, id);
+        } else {
+            self.state = State::Loading { slow: false };
+        }
+    }
+
     fn message(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
+        let msg = match msg {
+            Msg::Item(generation, msg) if generation == self.generation => *msg,
+            Msg::Item(..) => return,
+            msg => msg,
+        };
         let state = match msg {
+            Msg::Open(id) => {
+                if !cx.background() {
+                    reuse::activate(cx.window());
+                }
+                self.closing = CloseProgress::default();
+                cx.cancel_timer(SAVE_DEADLINE);
+                self.refresh_history(cx);
+                if let Some(id) = id {
+                    self.select(cx, id);
+                }
+                return;
+            }
+            Msg::History(result) => {
+                self.history.reading = false;
+                self.history.revision += 1;
+                self.history.loading_thumbnails = false;
+                if std::mem::take(&mut self.history.refresh_requested) {
+                    self.refresh_history(cx);
+                }
+                match result {
+                    Ok(entries) => {
+                        self.history.entries = entries;
+                        self.history.thumbnails.clear();
+                        self.history.error = None;
+                        if let Some(id) = self.id {
+                            self.history.reveal(cx.size().1, id);
+                        } else if let Some(first) = self.history.entries.first() {
+                            self.select(cx, first.capture.id);
+                        } else {
+                            self.state = State::Empty;
+                        }
+                        self.visible_thumbnails(cx);
+                    }
+                    Err(error) if self.id.is_none() => {
+                        self.state = State::Error(format!("Cannot read the library: {error}"))
+                    }
+                    Err(error) => self.history.error = Some(format!("Cannot refresh: {error}")),
+                }
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::Thumbnails(revision, thumbnails) if revision == self.history.revision => {
+                self.history.loading_thumbnails = false;
+                self.history.thumbnails.extend(thumbnails);
+                self.visible_thumbnails(cx);
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::ScreenshotOutput(result) => {
+                self.screenshot_output = false;
+                if let State::Screenshot(viewer) = &mut self.state {
+                    viewer.note = result.unwrap_or_else(|error| error);
+                    cx.request_redraw_all();
+                }
+                self.switch_if_saved(cx);
+                return;
+            }
+            Msg::Thumbnails(..) | Msg::Item(..) => return,
             Msg::Loaded(state) if matches!(self.state, State::Loading { .. }) => {
                 cx.cancel_timer(OPEN_DEADLINE);
                 *state
@@ -1902,6 +2293,7 @@ impl App for Shell {
                     }
                 }
                 self.finish_close_if_ready(cx);
+                self.switch_if_saved(cx);
                 cx.request_redraw_all();
                 return;
             }
@@ -1934,12 +2326,10 @@ impl App for Shell {
                 return;
             }
         };
-        if matches!(state, State::Screenshot) {
-            eprintln!("screenshot editor not built yet");
-            self.request_close(cx);
-            return;
-        }
         self.state = state;
+        if matches!(self.state, State::Screenshot(_)) {
+            cx.set_title("Screenshot - mdcap");
+        }
         if let State::Ready(clip) = &self.state {
             cx.set_title(&format!("{} - mdcap", clip.title));
             self.transport.duration = clip.duration;
@@ -1967,24 +2357,24 @@ impl App for Shell {
             let State::Ready(clip) = &self.state else {
                 return;
             };
-            let proxy = cx.proxy();
+            let proxy = self.item_sender(cx);
             match Worker::start_indexed(
                 clip.path.clone(),
                 Arc::clone(&clip.movie),
                 Arc::clone(&clip.keys),
                 move |reply| {
-                    proxy.send(Msg::Preview(reply));
+                    proxy(Msg::Preview(reply));
                 },
                 || {},
             ) {
                 Ok(worker) => {
                     self.transport.worker = Some(worker);
-                    let proxy = cx.proxy();
+                    let proxy = self.item_sender(cx);
                     match Sound::start(
                         clip.path.clone(),
                         Arc::clone(&clip.movie),
                         move |generation, result| {
-                            proxy.send(Msg::SoundStatus(generation, result));
+                            proxy(Msg::SoundStatus(generation, result));
                         },
                     ) {
                         Ok(sound) => self.transport.sound = sound,
@@ -2019,7 +2409,11 @@ impl App for Shell {
         }
     }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if matches!(event, Event::Focus(true)) && !self.closing.requested {
+            self.refresh_history(cx);
+        }
         self.on_event(cx, event);
+        self.visible_thumbnails(cx);
         // Playing may have stopped: the strip's tiles go on.
         self.kick_thumbs(cx);
     }
@@ -2058,26 +2452,35 @@ impl App for Shell {
         cx.set_maximize_button(Some(max));
         let row = Rect::new(0., chrome::TITLE_H, w, 44.);
         p.fill(row, pal.bar);
-        p.text(
-            Face::Semibold,
-            13.,
-            20.,
-            row.cy(),
-            "Recording",
-            pal.text,
-            120.,
-        );
-        p.text(
-            Face::Ui,
-            12.,
-            125.,
-            row.cy(),
-            self.state
-                .clip()
-                .map_or("Recording", |clip| clip.title.as_str()),
-            pal.muted,
-            w - 140.,
-        );
+        cx.frost(p, row);
+        p.text(Face::Semibold, 13., 16., row.cy(), "Recent", pal.text, 120.);
+        self.history.draw(p, &pal, h, self.id);
+        if self.history.error.is_some() {
+            p.text(
+                Face::Ui,
+                11.,
+                16.,
+                row.bottom() - 8.,
+                "Refresh failed",
+                pal.warn,
+                library::WIDTH - 24.,
+            );
+        }
+        if let State::Screenshot(viewer) = &self.state {
+            viewer.draw(p, &pal, w, h);
+            return;
+        }
+        if let Some(clip) = self.state.clip() {
+            p.text(
+                Face::Ui,
+                13.,
+                library::WIDTH + 24.,
+                row.cy(),
+                &clip.title,
+                pal.text,
+                (w - library::WIDTH - 152.).max(0.),
+            );
+        }
         if matches!(self.state, State::Ready(_)) {
             let export = export_rect(w);
             p.frame(export, 6., pal.bar, pal.line);
@@ -2093,7 +2496,11 @@ impl App for Shell {
                 pal.text,
             );
         }
-        let preview = preview_rect(w, h);
+        let preview = if self.state.clip().is_some() {
+            preview_rect(w, h)
+        } else {
+            library::Viewer::canvas(w, h).inset(12.)
+        };
         draw_preview(
             p,
             &pal,
@@ -2304,6 +2711,8 @@ impl Shell {
     fn footer_status(&self) -> Option<String> {
         if let Some(error) = &self.save_error {
             Some(error.clone())
+        } else if self.next_item.is_some() && self.save.status == SaveStatus::Saving {
+            Some("Saving trim before switching…".into())
         } else if self.closing.waiting_for_save(&self.save) {
             Some("Saving trim before closing…".into())
         } else if let Some(cancel) = &self.exporting {
@@ -2354,8 +2763,13 @@ impl Shell {
 fn transport_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
     let y = h - 63.;
     (
-        Rect::new(24., y, 66., 34.),
-        Rect::new(105., y, (w - 286.).max(0.), 34.),
+        Rect::new(library::WIDTH + 24., y, 66., 34.),
+        Rect::new(
+            library::WIDTH + 105.,
+            y,
+            (w - library::WIDTH - 286.).max(0.),
+            34.,
+        ),
         Rect::new(w - 168., y, 144., 34.),
     )
 }
@@ -2363,9 +2777,9 @@ fn transport_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
 fn preview_rect(w: f32, h: f32) -> Rect {
     let top = chrome::TITLE_H + 44.;
     Rect::new(
-        24.,
+        library::WIDTH + 24.,
         top + 24.,
-        (w - 48.).max(0.),
+        (w - library::WIDTH - 48.).max(0.),
         (h - top - BOTTOM).max(0.),
     )
 }
@@ -2390,14 +2804,18 @@ fn draw_preview(
     }
     p.fill(preview, pal.page);
     let (message, detail) = match state {
-        State::Loading { slow: false } => ("Opening recording".to_string(), String::new()),
-        State::Loading { slow: true } => ("Still opening recording…".to_string(), String::new()),
+        State::Loading { slow: false } => ("Opening capture".to_string(), String::new()),
+        State::Loading { slow: true } => ("Still opening capture…".to_string(), String::new()),
         State::Unfinished => (
             "Recording unavailable".to_string(),
             "This recording is still being recorded or waiting for recovery.".to_string(),
         ),
-        State::Screenshot => ("Screenshot editor not built yet".to_string(), String::new()),
-        State::Error(e) => ("Recording unavailable".to_string(), e.clone()),
+        State::Empty => (
+            "No captures yet".to_string(),
+            "Take a screenshot to start your library.".into(),
+        ),
+        State::Screenshot(_) => return,
+        State::Error(e) => ("Capture unavailable".to_string(), e.clone()),
         State::DecoderMissing(_, e) => ("Playback unavailable".to_string(), e.clone()),
         State::Ready(_) => ("Loading preview".to_string(), String::new()),
     };
@@ -2450,33 +2868,40 @@ impl Drop for Shell {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
-fn open_args(args: &[OsString]) -> Option<(CaptureId, Option<PathBuf>, Option<&str>)> {
-    let (flag, id, library, instance) = match args {
-        [flag, id] => (flag, id, None, None),
-        [flag, id, option, dir] if option == "--library" => (flag, id, Some(PathBuf::from(dir)), None),
-        [flag, id, option, dir, named, instance] if option == "--library" && named == "--instance" => {
-            let instance = instance.to_str().filter(|name| mdcap::args::valid_instance(name))?;
-            (flag, id, Some(PathBuf::from(dir)), Some(instance))
-        }
-        _ => return None,
-    };
-    if flag != "--open" {
-        return None;
-    }
-    Some((CaptureId::parse(id.to_str()?)?, library, instance))
-}
 pub fn run(args: Vec<OsString>) -> i32 {
-    let Some((id, library, instance)) = open_args(&args) else {
+    let Some(open) = reuse::Open::parse(&args) else {
         return mdcap_proto::exit::BAD_ARGUMENTS;
     };
-    let root = library.map_or_else(mdcap_library::default_root, Ok);
+    let root = open
+        .library
+        .map_or_else(mdcap_library::default_root, Ok)
+        .and_then(|root| {
+            std::fs::create_dir_all(&root)?;
+            root.canonicalize()
+        });
+    let launch = match &root {
+        Ok(root) => match reuse::rendezvous(root, open.instance, open.id) {
+            Ok(reuse::Launch::Forwarded) => return mdcap_proto::exit::OK,
+            Ok(launch) => Some(launch),
+            Err(error) => {
+                eprintln!("{error}");
+                return mdcap_proto::exit::FAILED;
+            }
+        },
+        Err(_) => None,
+    };
     let dark = platform::system_is_dark();
-    let shell = Shell::new(id, root, if dark { DARK } else { LIGHT });
-    let title = instance.map_or_else(|| "mdcap".into(), |name| format!("mdcap ({name})"));
+    let mut shell = Shell::new(open.id, root, if dark { DARK } else { LIGHT });
+    if let Some(reuse::Launch::Host { name, .. }) = &launch {
+        shell.endpoint_name = Some(name.clone());
+    }
+    let title = open
+        .instance
+        .map_or_else(|| "mdcap".into(), |name| format!("mdcap ({name})"));
     match host::run(
         Config::new(&title)
-            .size(1000., 700.)
-            .min_size(480., 320.)
+            .size(1120., 740.)
+            .min_size(560., 360.)
             .dark(dark)
             .background_from_env(),
         shell,
@@ -4452,28 +4877,6 @@ pub(crate) mod tests {
         ));
     }
     #[test]
-    fn open_accepts_an_explicit_library() {
-        let id = CaptureId::new(42, 0);
-        let args = [
-            "--open".into(),
-            id.to_string().into(),
-            "--library".into(),
-            "custom library".into(),
-        ];
-        assert_eq!(
-            open_args(&args),
-            Some((id, Some(PathBuf::from("custom library")), None))
-        );
-        assert_eq!(open_args(&args[..2]), Some((id, None, None)));
-        let named = [args.as_slice(), &["--instance".into(), "live-editor".into()]].concat();
-        assert_eq!(
-            open_args(&named),
-            Some((id, Some(PathBuf::from("custom library")), Some("live-editor")))
-        );
-        assert!(open_args(&[&args[..2], &named[4..]].concat()).is_none());
-        assert_eq!(open_args(&args[..3]), None);
-    }
-    #[test]
     fn unverified_clip_with_part_waits_for_recovery() {
         let f = Fixture::new();
         let id = CaptureId::new(42, 0);
@@ -4595,7 +4998,7 @@ pub(crate) mod tests {
         assert!(mdcap_library::recording_clip(&f.0, shot).unwrap().is_none());
         assert!(matches!(
             load(&f.0, shot, Arc::new(AtomicBool::new(false))),
-            State::Screenshot
+            State::Error(_)
         ));
         let recording = CaptureId::new(41, 0);
         f.add(recording, b"");

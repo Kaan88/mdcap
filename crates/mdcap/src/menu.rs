@@ -202,7 +202,7 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
             state.recording_can_stop || crate::recording::RECORD_START_ENABLED,
             false,
         ),
-        entry(Command::Open, "Open mdcap\tnot built yet", false, false),
+        entry(Command::Open, "Open mdcap", true, false),
         Item::Separator,
         entry(Command::PauseHotkeys, "Pause hotkeys", true, state.paused),
         Item::Sub {
@@ -315,7 +315,7 @@ mod tests {
         ));
         assert!(matches!(
             find(&items, Command::Open),
-            Item::Entry { enabled: false, .. }
+            Item::Entry { enabled: true, .. }
         ));
         assert!(matches!(
             find(&items, Command::PauseHotkeys),

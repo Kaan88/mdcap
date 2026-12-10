@@ -843,8 +843,9 @@ fn take(
     }
     let clock = Clock::new()?;
     let start = stamp.unwrap_or_else(|| clock.now());
+    let open_editor = options.after == Some(After::OpenEditor);
     let mut quiet = options.after == Some(After::Quiet);
-    let mut needs_overlay = !options.headless && (!quiet || *mode == Mode::Select);
+    let mut needs_overlay = !options.headless && (!(quiet || open_editor) || *mode == Mode::Select);
     let profile = std::env::var_os("MDCAP_PROFILE").is_some() && options.script.is_some();
     let begin_keys = clock.now();
     let early =
@@ -1075,7 +1076,7 @@ fn take(
         } else if *mode == Mode::LastRegion {
             aim.wants_last = true;
         }
-        if quiet && *mode == Mode::Window {
+        if (quiet || open_editor) && *mode == Mode::Window {
             aim.pick_window();
         }
         let (done, completed) = mpsc::channel();
@@ -1204,8 +1205,13 @@ fn take(
                     repeat: None,
                     picture: live::PickedPicture::Key,
                 }
-            } else if quiet && (aim.selection.rect().is_some() || *mode == Mode::Window) {
+            } else if (quiet || open_editor && !needs_overlay)
+                && (aim.selection.rect().is_some() || *mode == Mode::Window)
+            {
                 let mut pick = quiet_pick(aim.selection.rect());
+                if open_editor && pick.rect.is_some() {
+                    pick.action = Action::Edit;
+                }
                 pick.rounded = aim.rounded;
                 pick.window = aim.window;
                 pick.repeat = aim.repeat.clone();
@@ -1332,17 +1338,13 @@ fn take(
                     id: report.id.clone(),
                     outcome: report.outcome,
                 };
-                if options.after == Some(After::OpenEditor) {
-                    let encoded = done.encode();
-                    let mut stdout = io::stdout().lock();
-                    writeln!(
-                        stdout,
-                        "{}\tUsing the capture toolbar. Open editor is unavailable in M1.",
-                        encoded.trim_end_matches('\n')
-                    )?;
-                    stdout.flush()?;
-                } else {
-                    send(done)?;
+                send(done)?;
+                if report.outcome == Outcome::OpenedInEditor
+                    && !options.standby
+                    && options.script.is_none()
+                    && !options.headless
+                {
+                    open_screenshot(&root, &options, &report.id)?;
                 }
                 if options.script.is_some() {
                     eprintln!("done_before_fade=true");
@@ -1356,9 +1358,16 @@ fn take(
             {
                 drop(live_notice);
                 let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
-                if let Err(error) =
+                let result =
                     quiet_thumbnail(draw, &aim, image, path, options.script.is_some(), clock)
-                {
+                        .and_then(|edit| {
+                            if edit {
+                                open_screenshot(&root, &options, &report.id)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                if let Err(error) = result {
                     eprintln!("Quiet thumbnail: {error}");
                 }
             } else {
@@ -1641,7 +1650,7 @@ fn interact(
                 "max_active_pump_gap_us={}",
                 max_pump_us.max(clock.us(last_pump, clock.now()))
             ));
-            let action = if quiet && action.uses_selection() {
+            let action = if quiet && action.uses_selection() && action != Action::Edit {
                 Action::Quiet
             } else {
                 action
@@ -1880,6 +1889,20 @@ fn show_notice(
     Ok(Some(LiveNotice { window, sprite }))
 }
 
+fn open_screenshot(root: &Path, options: &Options, id: &str) -> ResultBox<()> {
+    let id = mdcap_model::ids::CaptureId::parse(id).ok_or("Invalid screenshot ID")?;
+    let instance = options.recorder_instance.as_deref();
+    if options.standby {
+        return Ok(send(FromChild::Edit { id: id.to_text() })?);
+    }
+    let mut args = mdcap::standby::Role::LibraryEditor(id.to_text(), root.to_path_buf()).args();
+    if let Some(instance) = instance {
+        args.extend(["--instance".into(), instance.into()]);
+    }
+    mdcap::sys::child::start_role(&std::env::current_exe()?, &args)?;
+    Ok(())
+}
+
 fn quiet_thumbnail(
     draw: &mut Draw,
     aim: &Aim<'_>,
@@ -1887,7 +1910,7 @@ fn quiet_thumbnail(
     path: &Path,
     scripted: bool,
     clock: Clock,
-) -> ResultBox<()> {
+) -> ResultBox<bool> {
     use mdcap_model::overlay::{ThumbnailAction, ThumbnailGesture};
     let Some(display) = aim
         .displays
@@ -1895,11 +1918,11 @@ fn quiet_thumbnail(
         .find(|d| d.rect.contains(aim.pointer))
         .or_else(|| aim.displays.first())
     else {
-        return Ok(());
+        return Ok(false);
     };
     let bounds = mdcap_capture::work_area(display.rect);
     let Some(sprite) = draw.thumbnail(bounds, display.dpi, picture) else {
-        return Ok(());
+        return Ok(false);
     };
     let tile = Tile {
         rect: sprite.rect,
@@ -1950,7 +1973,7 @@ fn quiet_thumbnail(
         if let Some(action) = action {
             window.capture_pointer(false);
             match action {
-                ThumbnailAction::Edit => {} // The screenshot editor is still a stub.
+                ThumbnailAction::Edit => return Ok(true),
                 ThumbnailAction::Drag => {
                     let path = path.to_owned();
                     let (finished, wait) = mpsc::channel();
@@ -1969,13 +1992,12 @@ fn quiet_thumbnail(
                         }
                         next_event(Some(30))?;
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             }
-            break;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn event_closed(event: Event) -> bool {
@@ -2873,9 +2895,25 @@ fn write_shot(
             "{information} held={held_kind} {held_source} durable_ms={durable_ms} gpu_frame_ms={gpu_frame_ms:?} gpu_frame_us={gpu_frame_us:?} gpu_after_store_us={started:?} confirm_to_decision_ms={}",
             confirmed.elapsed().as_millis()
         );
+        if let Some(rounded) = rounded {
+            let r = rounded.frame;
+            provenance_update.push(format!(
+                "selection_rounding={},{},{},{},{}",
+                r.x, r.y, r.w, r.h, rounded.radius
+            ));
+        }
+        if let Some(pieces) = repeat {
+            let coverage = pieces
+                .iter()
+                .map(|r| format!("{},{},{},{}", r.x, r.y, r.w, r.h))
+                .collect::<Vec<_>>()
+                .join(";");
+            provenance_update.push(format!("selection_coverage={coverage}"));
+        }
+        let editing = pick.action == Action::Edit || options.after == Some(After::OpenEditor);
         let copying = matches!(pick.action, Action::Copy | Action::Quiet) && !options.no_clipboard;
         let copying_file = pick.action == Action::CopyFile && !options.no_clipboard;
-        if saving || copying || exact.is_some() {
+        if saving || copying || editing || exact.is_some() {
             fields.width = rect.w as u32;
             fields.height = rect.h as u32;
             let fallback;
@@ -3072,6 +3110,12 @@ fn write_shot(
         }
     }
     if outcome != Outcome::Discarded {
+        if final_rect.is_some()
+            && failure.is_none()
+            && (pick.action == Action::Edit || options.after == Some(After::OpenEditor))
+        {
+            outcome = Outcome::OpenedInEditor;
+        }
         mdcap_library::finish(
             root,
             stored,

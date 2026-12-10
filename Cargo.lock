@@ -1240,6 +1240,7 @@ dependencies = [
  "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
+ "raw-window-handle",
  "windows",
 ]
 

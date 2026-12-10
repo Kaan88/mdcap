@@ -404,6 +404,33 @@ fn done_with_editor_or_pin_starts_the_role_with_its_arguments() {
 }
 
 #[test]
+fn thumbnail_edit_routes_only_after_the_shot_finishes() {
+    let mut machine = busy_machine();
+    let child = cur(&machine);
+    let edit = Event::Edit(child, "1000-0".into());
+    assert!(
+        !machine
+            .step(edit.clone(), 149)
+            .iter()
+            .any(|action| matches!(action, Action::StartRole(_)))
+    );
+    done(&mut machine, Outcome::Saved, 150);
+    let current = machine.current();
+    assert_eq!(
+        machine.step(edit.clone(), 151),
+        vec![Action::StartRole(Role::Editor("1000-0".into()))]
+    );
+    assert_eq!(machine.current(), current);
+    machine.step(Event::Exited(child, 0), 152);
+    assert!(
+        !machine
+            .step(edit, 153)
+            .iter()
+            .any(|action| matches!(action, Action::StartRole(_)))
+    );
+}
+
+#[test]
 fn events_from_unknown_children_are_logged_and_change_nothing() {
     let mut m = ready_machine();
     let before = m.clone();

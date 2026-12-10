@@ -231,6 +231,7 @@ struct App {
     instance: Option<String>,
     recovery: StartupRecovery,
     recovered: Vec<(CaptureId, String)>,
+    pending_editor: Option<Role>,
     balloons: Balloons,
 }
 
@@ -324,6 +325,7 @@ impl Resident {
             instance: config.instance,
             recovery,
             recovered: Vec::new(),
+            pending_editor: None,
             balloons: Balloons::default(),
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -484,6 +486,7 @@ fn run_loop() -> i32 {
             if a.standby.deadline().is_some_and(|d| now_ms() >= d) {
                 a.feed(Event::Tick);
             }
+            a.open_pending_editor();
             a.log.flush();
         });
     }
@@ -621,7 +624,45 @@ impl App {
     }
 
     fn start_role(&mut self, role: Role) {
-        let args = role.args();
+        if matches!(role, Role::Pin(_)) {
+            self.launch_role(role);
+        } else if !matches!(role, Role::Main) || self.pending_editor.is_none() {
+            self.pending_editor = Some(role);
+        }
+    }
+
+    fn open_pending_editor(&mut self) {
+        if self.pending_editor.is_none() || QUITTING.get() {
+            return;
+        }
+        let queued = REQUESTS.with_borrow(|requests| !requests.is_empty());
+        let connecting = self
+            .watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.connecting());
+        if editor_ready(
+            queued,
+            self.recording.active(),
+            self.standby.capture_pending(),
+            connecting,
+        ) && let Some(role) = self.pending_editor.take()
+        {
+            self.launch_role(role);
+        }
+    }
+
+    fn launch_role(&mut self, role: Role) {
+        let mut args = role.args();
+        if !matches!(role, Role::Pin(_)) {
+            if !matches!(role, Role::LibraryEditor(..))
+                && let Some(root) = self.recovery.library()
+            {
+                args.extend(["--library".into(), root.to_string_lossy().into_owned()]);
+            }
+            if let Some(instance) = &self.instance {
+                args.extend(["--instance".into(), instance.clone()]);
+            }
+        }
         match super::child::start_role(&self.app, &args) {
             Ok(pid) => self
                 .log
@@ -662,6 +703,7 @@ impl App {
                 id: cap,
                 outcome,
             },
+            Ok(FromChild::Edit { id: capture }) => Event::Edit(id, capture),
             Ok(FromChild::Failed { reason }) => Event::Failed(id, reason),
             Ok(FromChild::Diagnostic { detail }) => Event::Diagnostic(id, detail),
             Err(e) => Event::BadLine(id, format!("{e}: {:?}", line.trim_end())),
@@ -1313,6 +1355,9 @@ impl Resident {
             return;
         }
         match command {
+            Command::Open => {
+                with_app(|a| a.start_role(Role::Main));
+            }
             Command::PauseHotkeys => {
                 with_app(|a| {
                     if a.paused {
@@ -1772,6 +1817,7 @@ mod tests {
             instance: Some("quit-tests".into()),
             recovery: StartupRecovery::new(Some("quit-test".into()), None),
             recovered: Vec::new(),
+            pending_editor: None,
             balloons: Balloons::default(),
         }
     }

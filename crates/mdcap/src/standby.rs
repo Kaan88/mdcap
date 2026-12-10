@@ -78,6 +78,8 @@ pub struct Shot {
 /// A long-lived role of `mdcap-app` the resident starts after a capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Role {
+    /// The main window without an explicit selection.
+    Main,
     /// The main window, opened on this capture id: `mdcap-app ui --open <id>`.
     Editor(String),
     /// Opens a recovered recording from an isolated resident's library.
@@ -90,6 +92,7 @@ impl Role {
     /// The role's command-line arguments, after the program's name.
     pub fn args(&self) -> Vec<String> {
         match self {
+            Role::Main => vec![String::from(mdcap_proto::args::UI)],
             Role::Editor(id) => vec![
                 String::from(mdcap_proto::args::UI),
                 String::from("--open"),
@@ -138,6 +141,8 @@ pub enum Event {
         /// What happened to the capture.
         outcome: Outcome,
     },
+    /// A child that finished its shot asked to open it from the thumbnail.
+    Edit(ChildId, String),
     /// The child printed `failed` with a reason.
     Failed(ChildId, String),
     /// The child provided diagnostic detail for the log only.
@@ -160,6 +165,7 @@ impl Event {
         match self {
             Event::StartFailed(c, _)
             | Event::Ready(c)
+            | Event::Edit(c, _)
             | Event::Failed(c, _)
             | Event::Diagnostic(c, _)
             | Event::BadLine(c, _)
@@ -406,6 +412,7 @@ impl Standby {
     /// An event from a child that has said `done`.
     fn lingering_event(&mut self, child: ChildId, event: Event, out: &mut Vec<Action>) {
         match event {
+            Event::Edit(_, id) => out.push(Action::StartRole(Role::Editor(id))),
             Event::Exited(_, code) => {
                 self.lingering.retain(|&(id, _)| id != child);
                 out.push(Action::Log(format!(
