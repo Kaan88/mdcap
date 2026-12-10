@@ -1495,6 +1495,150 @@ impl MediaTake {
 }
 
 #[test]
+fn prepared_paused_take_detects_target_close_before_admission() {
+    let mut take = MediaTake::start(None, Some(video::InjectedFault::PreparedTargetClosed));
+    let reply = take.send(Command::SetDesired {
+        selection: take.selection,
+        desired: DesiredState::Paused,
+    });
+    assert_eq!(reply.phase, Phase::Starting);
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Discarded);
+    assert_eq!(done.reason, Some(Reason::TargetClosed));
+    assert_eq!(done.durable.end_100ns, 0);
+    take.complete();
+}
+
+#[test]
+fn paused_checkpoint_detects_a_stalled_write_without_another_command() {
+    let mut take = MediaTake::start(None, Some(video::InjectedFault::StalledCheckpoint));
+    let before = take.drive(|s, settled| settled && s.durable.fragments == 1);
+    let reply = take.send(Command::SetDesired {
+        selection: take.selection,
+        desired: DesiredState::Paused,
+    });
+    assert_eq!(reply.phase, Phase::Paused);
+    assert_eq!(reply.durable, before.durable);
+    let failed = take.drive(|s, _| s.phase == Phase::Failed);
+    assert_eq!(failed.durable, before.durable);
+    assert!(
+        matches!(failed.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("stalled"))
+    );
+    // The injected append eventually returns, so recovery can read the part.
+    take.settled();
+    let root = take.root.clone();
+    drop(take);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Err(error) = std::fs::remove_dir_all(&root) {
+        assert!(Instant::now() < deadline, "remove fixture: {error}");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn paused_worker_checkpoints_then_resumes_stops_or_discards() {
+    for (resume, discard) in [(true, false), (false, false), (false, true)] {
+        let mut take = MediaTake::start(None, None);
+        let before = take.drive(|s, settled| settled && s.durable.fragments > 0);
+        take.send(Command::SetDesired {
+            selection: take.selection,
+            desired: DesiredState::Paused,
+        });
+        let paused = take.drive(|s, settled| {
+            settled && s.phase == Phase::Paused && s.durable.end_100ns > before.durable.end_100ns
+        });
+        if resume {
+            take.send(Command::SetDesired {
+                selection: take.selection,
+                desired: DesiredState::Running,
+            });
+            take.drive(|s, settled| settled && s.durable.end_100ns > paused.durable.end_100ns);
+        }
+        if discard {
+            take.discard();
+            assert_eq!(take.settled().phase, Phase::Discarded);
+        } else {
+            take.stop();
+            assert_eq!(take.settled().phase, Phase::Finished);
+            let movie = take.movie();
+            let video = movie.video().unwrap();
+            let boundary =
+                mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, video.timescale);
+            if resume {
+                assert!(video.samples.iter().any(|s| s.time == boundary && s.key));
+            } else {
+                assert_eq!(video.end(), boundary);
+            }
+        }
+        take.complete();
+    }
+}
+
+#[test]
+fn stop_and_discard_preempt_a_slow_pause_seal() {
+    for discard in [false, true] {
+        let mut take = MediaTake::start(None, Some(video::InjectedFault::SlowPauseSeal));
+        let before = take.drive(|s, settled| settled && s.durable.fragments > 0);
+        let started = Instant::now();
+        take.send(Command::SetDesired {
+            selection: take.selection,
+            desired: DesiredState::Paused,
+        });
+        let acknowledged = take.drive(|s, settled| settled && s.phase == Phase::Paused);
+        assert_eq!(acknowledged.durable, before.durable);
+        if discard {
+            take.discard();
+            assert_eq!(take.settled().phase, Phase::Discarded);
+        } else {
+            take.stop();
+            assert_eq!(take.settled().phase, Phase::Finished);
+        }
+        assert!(started.elapsed() < Duration::from_secs(4));
+        take.complete();
+    }
+}
+
+#[test]
+fn pause_and_resume_settlements_survive_worker_update_coalescing() {
+    let (wake, _inputs) = mpsc::sync_channel(1);
+    let updates = WorkerUpdates::new(wake);
+    for elapsed in [1, 2] {
+        updates.send(WorkerUpdate {
+            selection: SELECTION,
+            event: None,
+            settled: true,
+        });
+        for elapsed_100ns in [elapsed * 10, elapsed * 10 + 1] {
+            updates.send(WorkerUpdate {
+                selection: SELECTION,
+                event: Some(WorkerEvent::Progress {
+                    elapsed_100ns,
+                    dropped_frames: 0,
+                }),
+                settled: false,
+            });
+        }
+    }
+    let pending = updates.take();
+    assert_eq!(pending.len(), 4);
+    assert!(pending[0].settled && pending[2].settled);
+    assert!(matches!(
+        pending[1].event,
+        Some(WorkerEvent::Progress {
+            elapsed_100ns: 11,
+            ..
+        })
+    ));
+    assert!(matches!(
+        pending[3].event,
+        Some(WorkerEvent::Progress {
+            elapsed_100ns: 21,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn missing_media_foundation_fails_before_creating_a_reservation() {
     let mut take = MediaTake::start(None, Some(video::InjectedFault::MissingMediaFoundation));
     let status = take.settled();
@@ -1630,14 +1774,15 @@ fn faults_keep_prefix_and_report_reason(display: Option<u64>, fault: video::Inje
         )),
         InjectedFault::SlowStop
         | InjectedFault::StalledStop
+        | InjectedFault::StalledCheckpoint
+        | InjectedFault::SlowPauseSeal
+        | InjectedFault::PreparedTargetClosed
         | InjectedFault::StopBeforeDrain
         | InjectedFault::SlowLiveDisk
         | InjectedFault::NoInitialIdr
         | InjectedFault::InvalidAudioConfig
         | InjectedFault::FinalAudioFailure
-        | InjectedFault::MissingMediaFoundation => {
-            unreachable!()
-        }
+        | InjectedFault::MissingMediaFoundation => unreachable!(),
     }
     let done = take.settled();
     assert_eq!(

@@ -25,10 +25,15 @@ pub(super) fn target(request: Target) -> PreparedTarget {
 pub(super) struct Fixture {
     output: Output,
     frames: i64,
+    started: bool,
+    paused: bool,
     next_frame: Instant,
     encoder_fault: bool,
     queue_at_stop: bool,
     stop_before_drain: bool,
+    close_before_start: bool,
+    slow_pause_seal: bool,
+    seal_at: Option<Instant>,
 }
 
 impl Fixture {
@@ -53,10 +58,15 @@ impl Fixture {
         Ok(Self {
             output: Output::new(mux, file, events),
             frames: 0,
+            started: false,
+            paused: false,
             next_frame: Instant::now(),
             encoder_fault: hooks.encoder_fault(),
             queue_at_stop: hooks.queue_at_stop(),
             stop_before_drain: hooks.stop_before_drain(),
+            close_before_start: hooks.close_before_start(),
+            slow_pause_seal: hooks.has_fault(fail::InjectedFault::SlowPauseSeal),
+            seal_at: None,
         })
     }
 
@@ -70,23 +80,49 @@ impl Fixture {
         self.frames += 1;
         self.output.push(&frame, frame.key_requested)
     }
+
+    fn seal(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        let end = self.frames * SAMPLE_100NS;
+        self.output.checkpoint(end)?;
+        notify(WorkerEvent::Progress {
+            elapsed_100ns: end as u64,
+            dropped_frames: 0,
+        });
+        Ok(())
+    }
 }
 
 impl CapturePipeline for Fixture {
     fn start(&mut self) -> Result<(), Reason> {
+        self.started = true;
         self.picture()?;
         self.next_frame = Instant::now() + PERIOD;
         Ok(())
     }
 
+    fn admitting(&self) -> bool {
+        self.started && !self.paused
+    }
+
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
+        if !self.admitting() {
+            if self.seal_at.is_some_and(|at| Instant::now() >= at) {
+                self.seal_at = None;
+                self.seal(notify)?;
+            }
+            if !self.started && self.close_before_start {
+                notify(WorkerEvent::TargetClosed);
+                return Ok(false);
+            }
+            return self.output.poll_paused(notify).map(|stop| !stop);
+        }
         if self.output.poll(notify)? {
             return Ok(false);
         }
         if self.encoder_fault && self.output.durable().fragments > 0 {
             return Err(diagnostic("poll encoder", "injected encoder fault"));
         }
-        if !self.queue_at_stop && Instant::now() >= self.next_frame {
+        if !self.paused && !self.queue_at_stop && Instant::now() >= self.next_frame {
             self.picture()?;
             self.next_frame += PERIOD;
         }
@@ -94,7 +130,25 @@ impl CapturePipeline for Fixture {
         Ok(true)
     }
 
+    fn pause(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        self.paused = true;
+        if self.slow_pause_seal {
+            self.seal_at = Some(Instant::now() + Duration::from_secs(5));
+            return Ok(());
+        }
+        self.seal(notify)
+    }
+
+    fn resume(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        self.paused = false;
+        self.next_frame = Instant::now();
+        Ok(())
+    }
+
     fn stop(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        if !self.started {
+            return Ok(());
+        }
         if self.stop_before_drain {
             return Err(diagnostic(
                 "stop capture",
