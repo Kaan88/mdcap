@@ -2193,7 +2193,7 @@ mod disk {
 #[cfg(not(windows))]
 use disk::{create_temp, reveal, same_volume, sync_dir};
 #[cfg(windows)]
-pub use paths::{default_folder, local_fields};
+pub use paths::{default_folder, default_recording_folder, local_fields};
 
 /// Looks up a live capture and its kind in the journal. Deleted IDs are absent.
 pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::Capture>> {
