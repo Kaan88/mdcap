@@ -59,7 +59,9 @@ fn finished(root: &Path, fields: Fields) -> CaptureId {
         .unwrap();
     }
     mark_export_pending(&start.directory).unwrap();
-    start.id
+    let id = start.id;
+    start.retire(root).unwrap();
+    id
 }
 
 /// A recording still being recorded: created, never finished.
@@ -745,19 +747,109 @@ fn space_taken_during_the_copy_drops_the_stage_and_stays_pending() {
 }
 
 #[test]
-fn a_new_recording_defers_the_copy_only_on_the_shared_volume() {
+fn a_new_recording_defers_the_copy_even_to_a_different_volume() {
     let f = Fixture::new();
     let active = start_recording(&f.root, &sample(Fields::default())).unwrap();
     assert!(recording_in_progress(&f.root).unwrap());
     assert_eq!(f.run(PLENTY).unwrap(), ExportOutcome::DeferredForRecording);
     assert!(f.files().is_empty());
     assert!(f.pending().is_file());
-    assert!(matches!(
+    assert_eq!(
         f.export(&Space(PLENTY, false), stable_identity, |_| Ok(()))
             .unwrap(),
-        ExportOutcome::Exported(_)
-    ));
+        ExportOutcome::DeferredForRecording
+    );
     drop(active);
+}
+
+#[test]
+fn an_unavailable_unnamed_stage_does_not_block_a_fresh_export() {
+    let f = Fixture::new();
+    let staged = f.owned_stage(f.id, b"partial");
+    let old = f.root.join("old-destination");
+    fs::rename(&f.dest, &old).unwrap();
+    fs::create_dir(&f.dest).unwrap();
+    assert_eq!(
+        f.run(PLENTY).unwrap(),
+        ExportOutcome::Exported(f.dest.join("clip.mp4"))
+    );
+    assert!(old.join(staged.file_name().unwrap()).exists());
+    fs::rename(&f.dest, f.root.join("new-destination")).unwrap();
+    fs::rename(old, &f.dest).unwrap();
+    let lock = ExportLock::acquire(&f.root).unwrap();
+    assert_eq!(sweep_export_stages(&lock, &f.root).unwrap(), 1);
+    assert!(!staged.exists());
+}
+
+#[test]
+fn a_released_publication_lock_leaves_no_per_take_file() {
+    let f = Fixture::new();
+    assert!(matches!(f.run(PLENTY).unwrap(), ExportOutcome::Exported(_)));
+    assert!(
+        !f.root
+            .join("tmp")
+            .join(format!("{}.export-publish.lock", f.id))
+            .exists()
+    );
+}
+
+#[test]
+fn deletion_at_the_target_checkpoint_prevents_the_rename() {
+    let f = Fixture::new();
+    let result = f
+        .export(&Space(PLENTY, true), stable_identity, |step| {
+            if step == Step::Target {
+                let _journal = crate::open_journal_lock(&f.root)?;
+                _journal.lock()?;
+                crate::recording::append_deleted(&f.root, f.id)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(result, ExportOutcome::NotPending);
+    assert!(!f.dest.join("clip.mp4").exists());
+}
+
+#[test]
+fn an_active_lease_probe_times_out_when_the_journal_is_busy() {
+    let f = Fixture::new();
+    let journal = crate::open_journal_lock(&f.root).unwrap();
+    journal.lock().unwrap();
+    let (result, finished) = std::sync::mpsc::channel();
+    let root = f.root.clone();
+    let probe = std::thread::spawn(move || result.send(recording_in_progress(&root)).unwrap());
+    let while_locked = finished.recv_timeout(Duration::from_secs(6));
+    drop(journal);
+    probe.join().unwrap();
+    assert_eq!(
+        while_locked
+            .expect("lease probe exceeded its lock bound")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+}
+
+#[test]
+fn export_and_publication_waits_are_bounded_without_splitting_the_lock() {
+    let f = Fixture::new();
+    let export = ExportLock::acquire(&f.root).unwrap();
+    let wait = Duration::from_millis(40);
+    let error = ExportLock::acquire_within(&f.root, wait).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    drop(export);
+    assert!(ExportLock::acquire_within(&f.root, wait).is_ok());
+
+    let owner = publication_lock(&f.root, f.id).unwrap();
+    let error = publication_lock_until(&f.root, f.id, Instant::now() + wait)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let path = owner.path.clone();
+    assert!(path.is_file());
+    drop(owner);
+    assert!(!path.exists());
+    assert!(publication_lock_until(&f.root, f.id, Instant::now() + wait).is_ok());
 }
 
 #[test]
@@ -786,6 +878,10 @@ fn a_recording_that_starts_during_the_copy_reclaims_the_stage_space() {
         );
         assert!(f.files().is_empty());
         assert!(f.pending().is_file());
+        assert!(
+            !f.receipt().exists(),
+            "a deferral kept the deleted stage receipt"
+        );
         drop(active);
     });
     assert!(matches!(f.run(PLENTY).unwrap(), ExportOutcome::Exported(_)));
@@ -826,16 +922,17 @@ fn moving_videos_cleans_an_old_stage_and_recovers_an_old_final_copy() {
 fn an_unavailable_destination_or_replacement_directory_cannot_redirect_recovery() {
     let f = Fixture::new();
     assert!(
-        f.export(
-            &Space(PLENTY, true),
-            stable_identity,
-            crash_at(Step::Renamed)
-        )
-        .is_err()
+        f.export(&Space(PLENTY, true), no_identity, crash_at(Step::Renamed))
+            .is_err()
     );
     let old = f.root.join("unmounted");
     fs::rename(&f.dest, &old).unwrap();
     assert_eq!(f.run(PLENTY).unwrap(), ExportOutcome::DeferredDestination);
+    let log = fs::read_to_string(f.root.join(LOG)).unwrap();
+    assert_eq!(
+        log.matches("original export could not be verified").count(),
+        1
+    );
     fs::create_dir(&f.dest).unwrap();
     assert_eq!(f.run(PLENTY).unwrap(), ExportOutcome::DeferredDestination);
     assert!(f.receipt().exists());
@@ -845,6 +942,53 @@ fn an_unavailable_destination_or_replacement_directory_cannot_redirect_recovery(
     fs::rename(old, &f.dest).unwrap();
     assert!(matches!(f.run(PLENTY).unwrap(), ExportOutcome::Exported(_)));
     assert_eq!(f.exported(), 1);
+}
+
+#[test]
+fn the_original_volume_finds_a_moved_export_by_file_id() {
+    let f = Fixture::new();
+    assert!(
+        f.export(
+            &Space(PLENTY, true),
+            stable_identity,
+            crash_at(Step::Renamed)
+        )
+        .is_err()
+    );
+    let moved = f.root.join("elsewhere");
+    fs::rename(&f.dest, &moved).unwrap();
+    let moved_clip = moved.join("my recording.mp4");
+    fs::rename(moved.join("clip.mp4"), &moved_clip).unwrap();
+    let ExportOutcome::Exported(found) = f.run(PLENTY).unwrap() else {
+        panic!("the file ID lookup did not find the moved copy");
+    };
+    assert_eq!(
+        found.canonicalize().unwrap(),
+        moved_clip.canonicalize().unwrap()
+    );
+    assert!(!f.dest.exists());
+    assert_eq!(f.exported(), 1);
+}
+
+#[test]
+fn a_deleted_export_on_the_original_volume_is_journaled_without_another_copy() {
+    let f = Fixture::new();
+    assert!(
+        f.export(
+            &Space(PLENTY, true),
+            stable_identity,
+            crash_at(Step::Renamed)
+        )
+        .is_err()
+    );
+    fs::remove_file(f.dest.join("clip.mp4")).unwrap();
+    assert_eq!(f.run(PLENTY).unwrap(), ExportOutcome::NotPending);
+    assert_eq!(f.run(PLENTY).unwrap(), ExportOutcome::NotPending);
+    assert!(f.files().is_empty());
+    assert_eq!(f.exported(), 1);
+    let capture = crate::capture_by_id(&f.root, f.id).unwrap().unwrap();
+    assert_eq!(capture.copied_to.as_deref(), Some(""));
+    assert_eq!(capture.extras.exported, ["copy_deleted=1"]);
 }
 
 #[test]
@@ -1281,6 +1425,19 @@ fn the_shell_is_given_paths_without_the_verbatim_prefix() {
         Path::new(&relative).is_absolute() && !relative.starts_with(r"\\?\"),
         "{relative}"
     );
+}
+
+#[test]
+fn the_thumbnail_timeout_budget_is_independent_and_capped() {
+    let f = Fixture::new();
+    let timeout_path = f.dir.join("thumb.timeouts");
+    fs::write(&timeout_path, b"4\n").unwrap();
+    assert!(thumbnail_needed(&f.dir).unwrap());
+    note_thumbnail_timeout(&f.root, &f.dir, f.id).unwrap();
+    note_thumbnail_timeout(&f.root, &f.dir, f.id).unwrap();
+    assert_eq!(fs::read(timeout_path).unwrap(), b"5\n");
+    assert!(!thumbnail_needed(&f.dir).unwrap());
+    assert!(!f.dir.join(THUMBNAIL_FAILURES).exists());
 }
 
 #[test]

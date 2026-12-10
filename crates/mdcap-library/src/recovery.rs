@@ -136,7 +136,8 @@ pub fn pending_recovery_offers(root: &Path) -> io::Result<Vec<(CaptureId, u64)>>
         .filter_map(|capture| {
             (ids.remove(&capture.id)
                 && capture.kind == CaptureKind::Recording
-                && capture.finished.is_some())
+                && capture.finished.is_some()
+                && !crate::completion::completion_revoked(root, capture.id).unwrap_or(true))
             .then_some((capture.id, capture.time_ms))
         })
         .collect();

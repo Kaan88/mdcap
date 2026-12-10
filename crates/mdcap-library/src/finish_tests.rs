@@ -105,7 +105,7 @@ fn pending_write_failure_does_not_prevent_finished_journal() {
         let _lock = lock_journal(&root.0).unwrap();
         append_finished(&root.0, id, &finish, Vec::new()).unwrap();
     }
-    take.release();
+    take.retire(&root.0).unwrap();
     let text = fs::read_to_string(root.0.join("journal.txt")).unwrap();
     assert!(text.lines().any(|line| matches!(journal::decode_line(line), Ok(Record::Finished { id: found, .. }) if found == id)));
     assert!(

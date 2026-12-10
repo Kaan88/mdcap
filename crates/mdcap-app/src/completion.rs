@@ -28,6 +28,7 @@ use mdcap_library::{ExportLock, ExportOutcome, SystemFreeSpace, THUMBNAIL};
 use mdcap_model::ids::CaptureId;
 use mdcap_proto::{args, exit};
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     io,
     path::{Path, PathBuf},
@@ -260,6 +261,7 @@ fn complete(
     frame: &impl Fn(CaptureId) -> io::Result<()>,
     editor: &impl Fn(CaptureId) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut held = None;
     let mut notices = coordinate(
         &|line| log(root, &format!("{id}: {line}")),
         settings.editor,
@@ -267,14 +269,15 @@ fn complete(
         || frame(id),
         || editor(id),
         || {
-            // Waits while another export runs: that one is working, not stuck, and a false
-            // "could not copy" would be worse than a late copy.
-            let lock = ExportLock::acquire(root)?;
-            export(&lock, root, directory, id, &settings.destination(root)?)
+            let lock = held.insert(ExportLock::acquire(root)?);
+            export(lock, root, directory, id, &settings.destination(root)?)
         },
     );
     for notice in notices.drain(..) {
         notify(settings.instance.as_deref(), notice);
+    }
+    if let Some(lock) = held {
+        drain_exports(&lock, root, settings, Some(id))?;
     }
     Ok(())
 }
@@ -301,16 +304,14 @@ fn coordinate(
         Ok(
             ExportOutcome::Exported(_)
             | ExportOutcome::NotPending
-            | ExportOutcome::DeferredForRecording,
+            | ExportOutcome::DeferredForRecording
+            | ExportOutcome::DeferredDestination,
         ) => None,
-        Ok(ExportOutcome::DeferredDestination) => {
-            log("folder copy pending: the original destination or copy could not be verified");
-            Some(Notice::Failed)
-        }
         Ok(ExportOutcome::Pending) => {
             log("not copied to the Videos folder: not enough space; it will be tried again");
             Some(Notice::LowSpace)
         }
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => None,
         Err(error) => {
             log(&format!("folder copy: {error}"));
             Some(Notice::Failed)
@@ -363,7 +364,10 @@ fn retry(root: &Path, settings: &Settings, completed: Option<CaptureId>) -> io::
             log(root, &format!("{}: thumbnail: {error}", pending.id));
         }
     }
-    if !pending.iter().any(|pending| pending.export) && !mdcap_library::has_export_receipts(root)? {
+    if completed.is_some()
+        || (!pending.iter().any(|pending| pending.export)
+            && !mdcap_library::has_export_receipts(root)?)
+    {
         return Ok(());
     }
     // Copies wait while another export runs (it does the work) and while a recording is
@@ -371,46 +375,59 @@ fn retry(root: &Path, settings: &Settings, completed: Option<CaptureId>) -> io::
     if mdcap_library::recording_in_progress(root)? {
         return Ok(());
     }
-    let lock = ExportLock::acquire(root)?;
-    if let Err(error) = mdcap_library::sweep_export_stages(&lock, root) {
-        log(root, &format!("leftover copies: {error}"));
+    match ExportLock::acquire(root) {
+        Ok(lock) => drain_exports(&lock, root, settings, None),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
+        Err(error) => Err(error),
     }
-    if !pending.iter().any(|pending| pending.export) {
+}
+
+/// The lock holder checks again after its last copy. A waiter can time out while we are
+/// blocked on a destination, and its durable obligation will still be picked up here.
+fn drain_exports(
+    lock: &ExportLock,
+    root: &Path,
+    settings: &Settings,
+    first: Option<CaptureId>,
+) -> io::Result<()> {
+    if mdcap_library::recording_in_progress(root)? {
         return Ok(());
     }
-    let destination = settings.destination(root)?;
-    // Only an intent that already exists is carried out; none is written here.
-    for pending in pending.iter().filter(|pending| pending.export) {
-        if mdcap_library::recording_in_progress(root)? {
-            break;
+    if let Err(error) = mdcap_library::sweep_export_stages(lock, root) {
+        log(root, &format!("leftover copies: {error}"));
+    }
+    let mut seen = first.into_iter().collect::<BTreeSet<_>>();
+    loop {
+        let pending: Vec<_> = mdcap_library::pending_completions(root)?
+            .into_iter()
+            .filter(|candidate| candidate.export && seen.insert(candidate.id))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
         }
-        match export(&lock, root, &pending.directory, pending.id, &destination) {
-            Ok(ExportOutcome::Pending) => {
-                log(
+        let destination = settings.destination(root)?;
+        for pending in pending {
+            if mdcap_library::recording_in_progress(root)? {
+                return Ok(());
+            }
+            match export(lock, root, &pending.directory, pending.id, &destination) {
+                Ok(ExportOutcome::DeferredForRecording) => return Ok(()),
+                Ok(ExportOutcome::Pending) => log(
                     root,
                     &format!(
                         "{}: pending folder copy: still not enough space",
                         pending.id
                     ),
-                );
-            }
-            Ok(ExportOutcome::DeferredDestination) => {
-                log(
+                ),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(()),
+                Err(error) => log(
                     root,
-                    &format!(
-                        "{}: pending folder copy: original destination or copy unavailable",
-                        pending.id
-                    ),
-                );
+                    &format!("{}: pending folder copy: {error}", pending.id),
+                ),
             }
-            Ok(_) => {}
-            Err(error) => log(
-                root,
-                &format!("{}: pending folder copy: {error}", pending.id),
-            ),
         }
     }
-    Ok(())
 }
 
 fn make_frame(
@@ -419,8 +436,18 @@ fn make_frame(
     id: CaptureId,
     instance: Option<&str>,
 ) -> io::Result<()> {
-    if mdcap_library::thumbnail_needed(directory)? {
-        frame(root, id, instance)?;
+    if mdcap_library::thumbnail_needed(directory)?
+        && let Err(error) = frame(root, id, instance)
+    {
+        if error.kind() == io::ErrorKind::TimedOut
+            && let Err(count_error) = mdcap_library::note_thumbnail_timeout(root, directory, id)
+        {
+            log(
+                root,
+                &format!("{id}: thumbnail timeout count: {count_error}"),
+            );
+        }
+        return Err(error);
     }
     Ok(())
 }

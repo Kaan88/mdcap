@@ -44,6 +44,10 @@ pub(crate) use discard::{
 pub(crate) fn discard_pending(root: &Path, id: CaptureId) -> io::Result<bool> {
     discard::intent_path(root, id).try_exists()
 }
+
+pub(crate) fn discard_export_revocation(root: &Path, id: CaptureId) -> PathBuf {
+    root.join("tmp").join(format!("{id}.recording-no-export"))
+}
 /// Where a recording's discard intent lies, for tests that stage a discard.
 #[cfg(test)]
 pub(crate) fn discard_intent_path(root: &Path, id: CaptureId) -> PathBuf {
@@ -619,7 +623,7 @@ pub(crate) fn any_recording_lease(root: &Path) -> io::Result<bool> {
     if !tmp.try_exists()? {
         return Ok(false);
     }
-    let _journal = lock_journal(root)?;
+    let _journal = lock_journal_until(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
     for entry in fs::read_dir(tmp)? {
         let path = entry?.path();
         if marker_id(&path).is_some() && lease_held(&path)? {
@@ -629,9 +633,11 @@ pub(crate) fn any_recording_lease(root: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Checks a take's own lease before exposing its finished files to completion.
-pub(crate) fn recording_lease_held(root: &Path, id: CaptureId) -> io::Result<bool> {
-    lease_held(&root.join("tmp").join(format!("{id}.{MARKER_EXTENSION}")))
+/// An unretired marker requires recorder or startup recovery settlement.
+pub(crate) fn recording_marker_present(root: &Path, id: CaptureId) -> io::Result<bool> {
+    root.join("tmp")
+        .join(format!("{id}.{MARKER_EXTENSION}"))
+        .try_exists()
 }
 
 fn lease_held(path: &Path) -> io::Result<bool> {

@@ -3,8 +3,12 @@
 use std::{
     fs::{File, OpenOptions},
     io,
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
-    path::Path,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Path, PathBuf},
 };
 use windows::{
     Win32::{
@@ -110,9 +114,7 @@ pub(super) fn remove_identified(path: &Path, expected: (u64, u128)) -> io::Resul
     {
         return Ok(false);
     }
-    let disposition = FILE_DISPOSITION_INFO {
-        DeleteFile: true,
-    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: The live handle has DELETE access and disposition is initialized and sized.
     unsafe {
         SetFileInformationByHandle(
@@ -130,6 +132,12 @@ pub(super) fn remove_identified(path: &Path, expected: (u64, u128)) -> io::Resul
 /// can be recognised again. `None` on a volume where a rename may change the ID (FAT, exFAT)
 /// and when neither the file system nor the ID can be read.
 pub(super) fn stable_file_identity(file: &File) -> Option<(u64, u128)> {
+    keeps_file_ids(&filesystem_name(file)?)
+        .then(|| file_identity(file).ok())
+        .flatten()
+}
+
+fn filesystem_name(file: &File) -> Option<String> {
     let mut name = [0u16; MAX_PATH as usize + 1];
     // SAFETY: The handle is live and the name buffer is writable for its whole length.
     unsafe {
@@ -147,9 +155,116 @@ pub(super) fn stable_file_identity(file: &File) -> Option<(u64, u128)> {
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(name.len());
-    keeps_file_ids(&String::from_utf16_lossy(&name[..len]))
-        .then(|| file_identity(file).ok())
-        .flatten()
+    Some(String::from_utf16_lossy(&name[..len]))
+}
+
+pub(super) fn volume_root(path: &Path) -> Option<PathBuf> {
+    let name = volume(path).ok()?;
+    let end = name.iter().position(|&unit| unit == 0)?;
+    Some(std::ffi::OsString::from_wide(&name[..end]).into())
+}
+
+pub(super) enum FileLookup {
+    Found(PathBuf),
+    Missing,
+    Unavailable,
+}
+
+/// Only a successful lookup on a verified original volume can establish that a file is gone.
+pub(super) fn find_file_by_id(volume: &Path, expected: (u64, u128)) -> FileLookup {
+    let open = || {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(volume)
+    };
+    let Ok(hint) = open() else {
+        return FileLookup::Unavailable;
+    };
+    let Ok((serial, hint_id)) = file_identity(&hint) else {
+        return FileLookup::Unavailable;
+    };
+    if serial != expected.0 {
+        return FileLookup::Unavailable;
+    }
+    let Some(fs) = filesystem_name(&hint) else {
+        return FileLookup::Unavailable;
+    };
+    let ntfs = fs.eq_ignore_ascii_case("NTFS");
+    if !(fs.eq_ignore_ascii_case("ReFS") || ntfs && expected.1 <= u128::from(u64::MAX)) {
+        return FileLookup::Unavailable;
+    }
+    let open_id = |id: u128| {
+        let (kind, id) = if ntfs {
+            (
+                FileIdType,
+                FILE_ID_DESCRIPTOR_0 {
+                    FileId: id as u64 as i64,
+                },
+            )
+        } else {
+            (
+                ExtendedFileIdType,
+                FILE_ID_DESCRIPTOR_0 {
+                    ExtendedFileId: FILE_ID_128 {
+                        Identifier: id.to_le_bytes(),
+                    },
+                },
+            )
+        };
+        let descriptor = FILE_ID_DESCRIPTOR {
+            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: kind,
+            Anonymous: id,
+        };
+        // SAFETY: The volume hint is live and the descriptor matches the filesystem. The
+        // returned handle is transferred to File and closed once.
+        unsafe {
+            OpenFileById(
+                HANDLE(hint.as_raw_handle()),
+                &descriptor,
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+            .map(|handle| File::from_raw_handle(handle.0))
+            .map_err(os_error)
+        }
+    };
+    let file = match open_id(expected.1) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return FileLookup::Missing,
+        // NTFS can report INVALID_PARAMETER for a deleted file reference. Check that the
+        // exact same request accepts the volume root's known-live ID before treating it as
+        // a stale file reference. The caller also requires evidence the stage was renamed.
+        Err(error)
+            if ntfs
+                && error.kind() == io::ErrorKind::InvalidInput
+                && open_id(hint_id)
+                    .is_ok_and(|file| file_identity(&file).ok() == Some((serial, hint_id))) =>
+        {
+            return FileLookup::Missing;
+        }
+        Err(_) => return FileLookup::Unavailable,
+    };
+
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && !crate::is_reparse_point(&meta))
+        || file_identity(&file).ok() != Some(expected)
+    {
+        return FileLookup::Unavailable;
+    }
+    let mut name = vec![0; 32_768];
+    // SAFETY: The handle is still live and the buffer is writable.
+    let count = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut name, VOLUME_NAME_DOS)
+    } as usize;
+    if count == 0 || count >= name.len() {
+        return FileLookup::Unavailable;
+    }
+    FileLookup::Found(std::ffi::OsString::from_wide(&name[..count]).into())
 }
 
 /// Whether a file system keeps a file's ID when the file is renamed inside a volume. FAT and

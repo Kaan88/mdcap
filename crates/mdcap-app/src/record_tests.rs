@@ -1796,6 +1796,56 @@ fn a_failed_discard_can_retry_using_its_original_reservation() {
 }
 
 #[test]
+fn a_confirmed_discard_whose_intent_fails_stays_out_of_completion() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.phase == Phase::Running);
+    take.stop();
+    let id = take
+        .drive(|s, _| s.phase == Phase::Finalizing)
+        .capture_id
+        .unwrap();
+    let Input::Worker(published) = take.updates.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected publication");
+    };
+    assert_eq!(published.event, Some(WorkerEvent::Published));
+    let journal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(take.root.join("journal.lock"))
+        .unwrap();
+    journal.lock().unwrap();
+    take.discard();
+    take.host.worker_update(published);
+    assert_eq!(take.settled().phase, Phase::Failed);
+    drop(take.host);
+    drop(journal);
+    assert!(
+        take.root
+            .join("tmp")
+            .join(format!("{id}.recording-no-export"))
+            .is_file()
+    );
+    assert!(
+        take.root
+            .join("tmp")
+            .join(format!("{id}.recording"))
+            .is_file()
+    );
+    assert!(
+        !take
+            .root
+            .join("tmp")
+            .join(format!("{id}.recording-discard"))
+            .exists()
+    );
+    let pending = mdcap_library::pending_completions(&take.root).unwrap();
+    assert!(!pending.iter().any(|work| work.id == id), "{pending:?}");
+    assert!(!take.root.join("exports").exists());
+    std::fs::remove_dir_all(take.root).unwrap();
+}
+
+#[test]
 fn failure_to_record_discard_intent_reports_discard_failed_with_the_kept_duration() {
     let mut take = MediaTake::start(None, None);
     take.drive(|s, settled| settled && s.durable.fragments > 0);
@@ -1817,7 +1867,14 @@ fn failure_to_record_discard_intent_reports_discard_failed_with_the_kept_duratio
     let duration = take.movie().video().unwrap().end_100ns() as u64;
     assert_eq!(kept.kept_100ns, Some(duration));
     assert!(matches!(kept.reason, Some(Reason::DiscardFailed { .. })));
-    take.complete();
+    assert!(take.host.completion.is_none());
+    drop(take.host);
+    assert!(
+        mdcap_library::pending_completions(&take.root)
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_dir_all(take.root).unwrap();
 }
 
 #[test]

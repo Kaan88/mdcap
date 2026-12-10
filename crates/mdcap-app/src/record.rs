@@ -361,7 +361,14 @@ impl<W: Effects> Host<W> {
     fn apply_worker_event(&mut self, selection: Selection, event: WorkerEvent) -> Option<Effect> {
         let editor = match event {
             WorkerEvent::Published => Some(true),
-            WorkerEvent::PrefixKept { .. } => Some(false),
+            WorkerEvent::PrefixKept { .. }
+                if !matches!(
+                    self.recorder.status().reason,
+                    Some(mdcap_model::recording::Reason::DiscardFailed { .. })
+                ) =>
+            {
+                Some(false)
+            }
             _ => None,
         };
         let effect = self.recorder.worker(selection, event).ok()?;

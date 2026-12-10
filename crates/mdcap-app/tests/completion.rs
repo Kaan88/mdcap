@@ -78,7 +78,7 @@ impl Library {
             mark_export_pending(&start.directory).unwrap();
         }
         let (id, directory) = (start.id, start.directory.clone());
-        start.release();
+        start.retire_published(&self.root).unwrap();
         (id, directory)
     }
 

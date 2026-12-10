@@ -2279,8 +2279,8 @@ mod completion;
 pub use completion::{
     ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,
     THUMBNAIL_ATTEMPTS, THUMBNAIL_FAILURES, claim_thumbnail, completion_log, export_recording,
-    has_export_receipts, mark_export_pending, note_thumbnail_failure, pending_completions,
-    recording_in_progress, sweep_export_stages, thumbnail_needed,
+    has_export_receipts, mark_export_pending, note_thumbnail_failure, note_thumbnail_timeout,
+    pending_completions, recording_in_progress, sweep_export_stages, thumbnail_needed,
 };
 mod recording;
 mod verified_rewrite;

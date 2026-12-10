@@ -101,6 +101,7 @@ impl Worker {
                     drops: RecordingDrops::default(),
                     running: None,
                     published: false,
+                    discard_confirmed: false,
                     hooks,
                 }
                 .run(effects, updates);
@@ -162,6 +163,7 @@ struct Session {
     drops: RecordingDrops,
     running: Option<Selection>,
     published: bool,
+    discard_confirmed: bool,
     hooks: fail::Hooks,
 }
 
@@ -205,11 +207,20 @@ impl Session {
                 }
             }
         }
-        if self.published
-            && let Some(recording) = self.recording.take()
-            && let Err(error) = recording.retire_published(&self.root)
-        {
-            eprintln!("record: {error}");
+        if let Some(recording) = self.recording.take() {
+            if self.discard_confirmed {
+                // A failed discard may have left only the export revocation. Retry the
+                // full intent before releasing the lease so startup can finish the discard.
+                if !recording.discard_requested(&self.root).unwrap_or(false)
+                    && let Err(error) = request_recording_discard(&self.root, &recording)
+                {
+                    eprintln!("record: {error}");
+                }
+            } else if self.published
+                && let Err(error) = recording.retire_published(&self.root)
+            {
+                eprintln!("record: {error}");
+            }
         }
     }
 
@@ -312,6 +323,7 @@ impl Session {
             }
             Effect::Discard | Effect::DiscardEmpty => {
                 self.running = None;
+                self.discard_confirmed |= effect == Effect::Discard;
                 if effect == Effect::Discard
                     && let Some(recording) = &self.recording
                 {

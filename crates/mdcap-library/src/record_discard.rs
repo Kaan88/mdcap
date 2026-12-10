@@ -29,6 +29,15 @@ pub(super) fn intent_path(root: &Path, id: CaptureId) -> PathBuf {
 /// once the recording lease is no longer held.
 pub fn request_recording_discard(root: &Path, started: &StartedRecording) -> io::Result<()> {
     check_marker_path(root, started)?;
+    // The take's lease authorizes revocation without waiting for the journal. If saving
+    // the full discard fails, later completion must still leave this take alone.
+    if ordinary_file(&started.marker)? && safe_capture_directory(root, &root.join("tmp"))? {
+        let revocation = discard_export_revocation(root, started.id);
+        if !ordinary_file(&revocation)? {
+            write_new(&revocation, b"confirmed\n")?;
+        }
+        sync_dir(&root.join("tmp"))?;
+    }
     let _publication = crate::completion::publication_lock(root, started.id)?;
     let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
     let ids = read_ids(root, None)?;
@@ -183,7 +192,10 @@ pub(crate) fn resume_recording_discard_with(
     if !ordinary_file(&intent)? {
         return Ok(DiscardReplay::Pending);
     }
-    let _publication = crate::completion::publication_lock(root, id)?;
+    let _publication = match deadline {
+        Some(end) => crate::completion::publication_lock_until(root, id, end)?,
+        None => crate::completion::publication_lock(root, id)?,
+    };
     let _journal = match deadline {
         Some(deadline) => lock_journal_until(root, deadline)?,
         None => lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?,
@@ -279,6 +291,7 @@ fn complete(
             crate::completion::THUMBNAIL,
             crate::completion::THUMBNAIL_TEMP,
             crate::completion::THUMBNAIL_FAILURES,
+            crate::completion::THUMBNAIL_TIMEOUTS,
             crate::completion::THUMBNAIL_LOCK,
             crate::completion::LEGACY_THUMBNAIL_MARKER,
             crate::verified_rewrite::RECEIPT,
@@ -310,6 +323,7 @@ fn complete(
     }
     checkpoint(Step::FilesRemoved)?;
     let tmp = root.join("tmp");
+    remove(&discard_export_revocation(root, id))?;
     remove(marker)?;
     sync_dir(&tmp)?;
     checkpoint(Step::MarkerRemoved)?;
