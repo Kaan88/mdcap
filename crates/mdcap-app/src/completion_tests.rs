@@ -21,7 +21,8 @@ fn only_an_explicit_busy_answer_defers_the_editor() {
     for answer in [None, Some(0)] {
         assert_eq!(wait_for_editor(|| answer, || panic!("legacy tray must not wait")).unwrap(), Some(false));
     }
-    assert_eq!(wait_for_editor(|| Some(2), || Ok(false)).unwrap(), None);
+    assert_eq!(wait_for_editor(|| Some(2), || Ok(Some(false))).unwrap(), None);
+    assert_eq!(wait_for_editor(|| Some(2), || Ok(None)).unwrap(), Some(true));
 }
 #[test]
 fn newer_finished_recording_supersedes_only_an_older_editor() {
