@@ -451,7 +451,6 @@ impl Line {
                 tail.push_str("\t-");
             }
             tail.push_str("\tcontrols-unavailable");
-
         }
         self.field(status.session.0);
         self.field(status.sequence);
@@ -482,15 +481,18 @@ impl Line {
                     operation,
                     detail,
                     code,
+                }
+                | Reason::DiscardPending {
+                    operation,
+                    detail,
+                    code,
                 },
             ) => {
-                self.field(
-                    if matches!(&status.reason, Some(Reason::DiscardFailed { .. })) {
-                        "discard-failed"
-                    } else {
-                        "reason"
-                    },
-                );
+                self.field(match &status.reason {
+                    Some(Reason::DiscardFailed { .. }) => "discard-failed",
+                    Some(Reason::DiscardPending { .. }) => "discard-pending",
+                    _ => "reason",
+                });
                 let code = code.map_or_else(|| "-".to_owned(), |code| code.to_string());
                 // Reserve the separators, code, optional tail and newline before adding text.
                 let budget = MAX_FRAME_BYTES
@@ -758,22 +760,26 @@ impl<'line> Fields<'_, 'line> {
             discard_confirmation: self.optional("confirmation", str::parse)?,
             reason: match self.optional_word("reason_kind")? {
                 None => None,
-                Some(kind @ ("reason" | "discard-failed")) => {
+                Some(kind @ ("reason" | "discard-failed" | "discard-pending")) => {
                     let operation = self.text("operation")?;
                     let detail = self.text("reason")?;
                     let code = self.optional("error_code", str::parse)?;
-                    Some(if kind == "discard-failed" {
-                        Reason::DiscardFailed {
+                    Some(match kind {
+                        "discard-failed" => Reason::DiscardFailed {
                             operation,
                             detail,
                             code,
-                        }
-                    } else {
-                        Reason::Diagnostic {
+                        },
+                        "discard-pending" => Reason::DiscardPending {
                             operation,
                             detail,
                             code,
-                        }
+                        },
+                        _ => Reason::Diagnostic {
+                            operation,
+                            detail,
+                            code,
+                        },
                     })
                 }
                 Some("target-closed") => Some(Reason::TargetClosed),
@@ -809,11 +815,13 @@ impl<'line> Fields<'_, 'line> {
                 [_, "kept", duration, ..] => duration.parse().ok().filter(|&end| end > 0),
                 _ => None,
             },
-            controls_unavailable: matches!(self.0,
+            controls_unavailable: matches!(
+                self.0,
                 [_, "controls-unavailable", ..]
-                | [_, "sound-warning", _, "controls-unavailable", ..]
-                | [_, "kept", _, "controls-unavailable", ..]
-                | [_, "kept", _, "sound-warning", _, "controls-unavailable", ..]),
+                    | [_, "sound-warning", _, "controls-unavailable", ..]
+                    | [_, "kept", _, "controls-unavailable", ..]
+                    | [_, "kept", _, "sound-warning", _, "controls-unavailable", ..]
+            ),
         })
     }
 }
@@ -821,7 +829,13 @@ impl<'line> Fields<'_, 'line> {
 fn is_known_reason_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "reason" | "discard-failed" | "disk-low" | "target-closed" | "target-minimized" | "controls-unavailable-stop"
+        "reason"
+            | "discard-failed"
+            | "discard-pending"
+            | "disk-low"
+            | "target-closed"
+            | "target-minimized"
+            | "controls-unavailable-stop"
     )
 }
 

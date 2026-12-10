@@ -35,8 +35,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use mdcap_model::recording::{
-    Client, Command, ControlError, Effect, Recorder, Selection, Status, WorkerEvent,
+use mdcap_model::{
+    ids::CaptureId,
+    recording::{Client, Command, ControlError, Effect, Recorder, Selection, Status, WorkerEvent},
 };
 use mdcap_proto::{
     exit,
@@ -190,6 +191,7 @@ pub(crate) struct Host<W: Effects> {
     exit: bool,
     pushed: u64,
     local_sequence: u64,
+    completion: Option<(CaptureId, bool)>,
     pub(crate) library_identity: Option<String>,
     stop_on_picker_loss: bool,
     accepted_picker: Option<ClientId>,
@@ -213,6 +215,7 @@ impl<W: Effects> Host<W> {
             exit: false,
             pushed,
             local_sequence: 0,
+            completion: None,
             library_identity: None,
             stop_on_picker_loss: false,
             accepted_picker: None,
@@ -363,8 +366,12 @@ impl<W: Effects> Host<W> {
             return self.cancel_picker();
         }
         let status = self.recorder.status();
-        if status.controls_unavailable && self.watchers.is_empty()
-            && matches!(status.phase, Phase::Starting | Phase::Running | Phase::Paused)
+        if status.controls_unavailable
+            && self.watchers.is_empty()
+            && matches!(
+                status.phase,
+                Phase::Starting | Phase::Running | Phase::Paused
+            )
         {
             let since = *self.controls_lost_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= CONTROLS_GRACE
@@ -419,8 +426,7 @@ impl<W: Effects> Host<W> {
             match self.worker.dispatch(selection, next) {
                 Dispatch::Pending => self.pending += 1,
                 Dispatch::Done(event) => {
-                    effect = event
-                        .and_then(|event| self.recorder.worker(selection, event).ok().flatten());
+                    effect = event.and_then(|event| self.apply_worker_event(selection, event));
                 }
             }
         }
@@ -489,11 +495,36 @@ impl<W: Effects> Host<W> {
         }
         let effect = update
             .event
-            .and_then(|event| self.recorder.worker(update.selection, event).ok().flatten());
+            .and_then(|event| self.apply_worker_event(update.selection, event));
         self.run(effect);
         let mut out = Vec::new();
         self.push(&mut out);
         out
+    }
+
+    fn apply_worker_event(&mut self, selection: Selection, event: WorkerEvent) -> Option<Effect> {
+        let editor = match event {
+            WorkerEvent::Published => Some(true),
+            WorkerEvent::PrefixKept { .. }
+                if !matches!(
+                    self.recorder.status().reason,
+                    Some(
+                        mdcap_model::recording::Reason::DiscardFailed { .. }
+                            | mdcap_model::recording::Reason::DiscardPending { .. }
+                    )
+                ) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        };
+        let effect = self.recorder.worker(selection, event).ok()?;
+        if let Some(editor) = editor
+            && let Some(id) = self.recorder.status().capture_id
+        {
+            self.completion = Some((id, editor));
+        }
+        effect
     }
 
     /// Exit only once workers settle and no active clients remain; flush passive watchers.
@@ -668,7 +699,11 @@ enum Input {
     Gone(ClientId),
     Ui,
 }
-fn publish_controls_ready<T>(ready: &mpsc::SyncSender<T>, result: T, wake: &mpsc::SyncSender<Input>) {
+fn publish_controls_ready<T>(
+    ready: &mpsc::SyncSender<T>,
+    result: T,
+    wake: &mpsc::SyncSender<Input>,
+) {
     let _ = ready.send(result);
     let _ = wake.try_send(Input::Ui);
 }
@@ -681,11 +716,19 @@ fn start_controls_async<T: Send + 'static>(
     thread::spawn(move || publish_controls_ready(&tx, start(), &wake));
     (rx, Instant::now() + timeout)
 }
-fn poll_controls_start<T>(rx: &mpsc::Receiver<io::Result<T>>, deadline: Instant, now: Instant) -> Option<io::Result<T>> {
+fn poll_controls_start<T>(
+    rx: &mpsc::Receiver<io::Result<T>>,
+    deadline: Instant,
+    now: Instant,
+) -> Option<io::Result<T>> {
     match rx.try_recv() {
         Ok(result) => Some(result),
-        Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::Error::other("controls thread stopped"))),
-        Err(mpsc::TryRecvError::Empty) if now >= deadline => Some(Err(io::Error::other("controls startup timed out"))),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            Some(Err(io::Error::other("controls thread stopped")))
+        }
+        Err(mpsc::TryRecvError::Empty) if now >= deadline => {
+            Some(Err(io::Error::other("controls startup timed out")))
+        }
         Err(mpsc::TryRecvError::Empty) => None,
     }
 }
@@ -826,16 +869,44 @@ pub fn run(args: Vec<OsString>) -> i32 {
     if stop_on_picker_loss && instance.is_none() {
         return exit::BAD_ARGUMENTS;
     }
-    if stop_on_picker_loss {
-        serve_with_options(&library, instance.as_deref(), true, video::Worker::spawn)
-    } else {
-        serve(&library, instance.as_deref())
+    serve_with_options(&library, instance.as_deref(), stop_on_picker_loss)
+}
+
+/// How a recorder hands its finished recordings to the completion process: a detached
+/// `mdcap-app complete` that it never waits for.
+#[derive(Clone)]
+pub(crate) struct Completion {
+    /// This recorder's `--instance`, when it is a test recorder.
+    instance: Option<String>,
+}
+
+impl Completion {
+    pub(crate) fn new(instance: Option<&str>) -> Self {
+        Self {
+            instance: instance.map(str::to_owned),
+        }
+    }
+
+    /// One pass over what earlier completions left undone, at every recorder start.
+    fn retry(&self, root: &Path) {
+        if let Err(error) = crate::completion::spawn_retry(root, self.instance.as_deref()) {
+            crate::completion::log(root, &format!("Cannot start the completion retry: {error}"));
+        }
     }
 }
 
 /// Run the recorder until it should exit.
-pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
-    serve_with(library, instance, video::Worker::spawn)
+fn serve_with_options(library: &Path, instance: Option<&str>, stop_on_picker_loss: bool) -> i32 {
+    let completion = Completion::new(instance);
+    serve_inner(
+        library,
+        Some(&completion),
+        instance,
+        stop_on_picker_loss,
+        video::Worker::spawn,
+        Arc::new(ui::Controls::start),
+        Duration::from_secs(5),
+    )
 }
 
 pub(crate) fn canonical_library(root: &Path) -> io::Result<(PathBuf, String)> {
@@ -853,28 +924,36 @@ fn library_key(path: &std::ffi::OsStr) -> String {
     format!("{hash:032x}")
 }
 
+#[cfg(test)]
 fn serve_with<W: Effects>(
     library: &Path,
     instance: Option<&str>,
     make_worker: impl FnOnce(&Path, WorkerUpdates) -> io::Result<W>,
 ) -> i32 {
-    serve_with_options(library, instance, false, make_worker)
-}
-
-fn serve_with_options<W: Effects>(
-    library: &Path,
-    instance: Option<&str>,
-    stop_on_picker_loss: bool,
-    make_worker: impl FnOnce(&Path, WorkerUpdates) -> io::Result<W>,
-) -> i32 {
-    serve_inner(library, instance, stop_on_picker_loss, make_worker,
+    serve_inner(
+        library,
+        None,
+        instance,
+        false,
+        make_worker,
         Arc::new(ui::Controls::start),
-        Duration::from_secs(5))
+        Duration::from_secs(5),
+    )
 }
 
-type ControlsFactory = Arc<dyn Fn(mdcap_model::recording::Target, Status, bool, Box<dyn Fn(ui::Action) + Send>) -> io::Result<ui::Controls> + Send + Sync>;
+type ControlsFactory = Arc<
+    dyn Fn(
+            mdcap_model::recording::Target,
+            Status,
+            bool,
+            Box<dyn Fn(ui::Action) + Send>,
+        ) -> io::Result<ui::Controls>
+        + Send
+        + Sync,
+>;
 fn serve_inner<W: Effects>(
     library: &Path,
+    completion: Option<&Completion>,
     instance: Option<&str>,
     stop_on_picker_loss: bool,
     make_worker: impl FnOnce(&Path, WorkerUpdates) -> io::Result<W>,
@@ -895,7 +974,7 @@ fn serve_inner<W: Effects>(
             return exit::FAILED;
         }
     };
-    let _singleton = match mdcap_capture::claim_recorder(&mutex) {
+    let singleton = match mdcap_capture::claim_recorder(&mutex) {
         Ok(Some(singleton)) => singleton,
         Ok(None) => {
             eprintln!("record: a recorder is already running");
@@ -925,10 +1004,17 @@ fn serve_inner<W: Effects>(
             None
         }
     };
+    // Off the start path: the pipe serves and the start is signalled first, and the process
+    // is started from a thread of its own.
+    if let Some(completion) = completion {
+        let (completion, library) = (completion.clone(), library.to_owned());
+        let _ = thread::Builder::new()
+            .name("completion-retry".into())
+            .spawn(move || completion.retry(&library));
+    }
     let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
     let worker_updates = WorkerUpdates::new(inputs.clone());
     let worker = match make_worker(&library, worker_updates.clone()) {
-
         Ok(worker) => worker,
         Err(error) => {
             eprintln!("record: cannot start the media worker: {error}");
@@ -1017,11 +1103,21 @@ fn serve_inner<W: Effects>(
             let (tx, rx) = mpsc::sync_channel(1);
             thread::spawn(move || {
                 use std::io::Write;
-                let result = std::fs::OpenOptions::new().write(true).create_new(true)
-                    .open(path).and_then(|mut file| {
+                let result = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .and_then(|mut file| {
                         file.write_all(b"controls-unavailable-stop\n")?;
                         file.sync_all()
-                    }).or_else(|error| if error.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(error) });
+                    })
+                    .or_else(|error| {
+                        if error.kind() == io::ErrorKind::AlreadyExists {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    });
                 let _ = tx.send(result);
             });
             notice_write = Some((rx, now + Duration::from_secs(2)));
@@ -1029,10 +1125,14 @@ fn serve_inner<W: Effects>(
         if let Some((rx, deadline)) = &notice_write {
             match rx.try_recv() {
                 Ok(result) => {
-                    if let Err(error) = result { eprintln!("record: cannot persist controls notice: {error}"); }
+                    if let Err(error) = result {
+                        eprintln!("record: cannot persist controls notice: {error}");
+                    }
                     notice_write = None;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => { notice_write = None; }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    notice_write = None;
+                }
                 Err(mpsc::TryRecvError::Empty) if now >= *deadline => {
                     eprintln!("record: controls notice write timed out");
                     notice_write = None;
@@ -1083,13 +1183,22 @@ fn serve_inner<W: Effects>(
                     .recorder
                     .options()
                     .is_some_and(|options| options.sound != mdcap_model::recording::Sound::Off);
-                controls_starting = Some(start_controls_async(move || {
-                        factory(target, initial_status, sound_enabled, Box::new(move |action| {
-                            if actions.send(action).is_ok() {
-                                let _ = sender.try_send(Input::Ui);
-                            }
-                        }))
-                }, ready_wake, controls_timeout));
+                controls_starting = Some(start_controls_async(
+                    move || {
+                        factory(
+                            target,
+                            initial_status,
+                            sound_enabled,
+                            Box::new(move |action| {
+                                if actions.send(action).is_ok() {
+                                    let _ = sender.try_send(Input::Ui);
+                                }
+                            }),
+                        )
+                    },
+                    ready_wake,
+                    controls_timeout,
+                ));
             }
             if let Some((rx, deadline)) = &controls_starting {
                 let result = poll_controls_start(rx, *deadline, Instant::now());
@@ -1132,7 +1241,10 @@ fn serve_inner<W: Effects>(
             controls_starting = None;
             controls_attempted = false;
         }
-        if notice_write.is_none() && host.should_exit(Instant::now()) {
+        if notice_write.is_none()
+            && (host.should_exit(Instant::now())
+                || (completion.is_some() && host.completion.is_some() && host.pending == 0))
+        {
             break;
         }
     }
@@ -1158,6 +1270,18 @@ fn serve_inner<W: Effects>(
         }
     }
     drop(inputs);
+    let handoff = host.completion;
+    // Another recorder can start as soon as this pipe closes. The finished take remains
+    // leased until its media worker retires it, including during a winning discard.
+    drop(singleton);
+    drop(host);
+    if let Some(completion) = completion {
+        if let Some((id, editor)) = handoff {
+            crate::completion::launch(&library, id, completion.instance.as_deref(), editor);
+        } else {
+            completion.retry(&library);
+        }
+    }
     exit::OK
 }
 

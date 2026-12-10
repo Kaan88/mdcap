@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
+mod completion;
+#[cfg(windows)]
 mod experiments;
 #[cfg(windows)]
 mod mf;
@@ -28,6 +30,8 @@ fn main() {
         Some(mdcap_proto::args::SHOT) => shot::run(args.collect()),
         #[cfg(windows)]
         Some(mdcap_proto::args::RECORD) => record::run(args.collect()),
+        #[cfg(windows)]
+        Some(mdcap_proto::args::COMPLETE) => completion::run(args),
         #[cfg(windows)]
         Some(mdcap_proto::args::RECOVER_RECORDINGS) => recovery::run(args),
         #[cfg(windows)]

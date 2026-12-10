@@ -27,6 +27,7 @@ impl Effects for FakeWorker {
                     Some((1234, 5678)),
                     Rect::new(0, 0, 1, 1),
                     options,
+                    mdcap_capture::Source::default(),
                 ) {
                     Ok(lease) => {
                         let id = lease.id;
@@ -228,9 +229,14 @@ fn failed_controls_stop_after_grace_unless_a_tray_attaches() {
         host.tick(now + CONTROLS_GRACE, |_| true);
         assert_eq!(host.recorder().status().phase == Phase::Running, attach);
         if !attach {
-            assert_eq!(host.recorder().status().reason, Some(Reason::Diagnostic {
-                operation: "finish".into(), detail: "test worker has no media".into(), code: None,
-            }));
+            assert_eq!(
+                host.recorder().status().reason,
+                Some(Reason::Diagnostic {
+                    operation: "finish".into(),
+                    detail: "test worker has no media".into(),
+                    code: None,
+                })
+            );
         }
         drop(host);
         let _ = std::fs::remove_dir_all(root);
@@ -251,8 +257,13 @@ fn watch_never_injects_a_previous_recorders_stop_reason() {
     host.connected(1);
     arm(&mut host, &mut picker);
     accept(&mut host, &mut picker);
-    host.recorder.worker(SELECTION, WorkerEvent::DiskLow { free_bytes: 1 }).unwrap();
-    assert_eq!(send(&mut host, &mut tray, Command::Watch).1.reason, Some(Reason::DiskLow { free_bytes: 1 }));
+    host.recorder
+        .worker(SELECTION, WorkerEvent::DiskLow { free_bytes: 1 })
+        .unwrap();
+    assert_eq!(
+        send(&mut host, &mut tray, Command::Watch).1.reason,
+        Some(Reason::DiskLow { free_bytes: 1 })
+    );
     drop(host);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -938,8 +949,14 @@ fn failed_recorder_waits_for_quiesce_after_client_leaves() {
     host.worker_update(update(Some(WorkerEvent::Flushed(progress)), false));
     assert_eq!(host.recorder().status().durable, progress);
     assert!(!host.should_exit(now));
-    host.worker_update(update(None, true));
+    host.worker_update(update(
+        Some(WorkerEvent::PrefixKept {
+            end_100ns: progress.end_100ns,
+        }),
+        true,
+    ));
     assert!(host.should_exit(now));
+    assert_eq!(host.completion, Some((CaptureId::new(1, 0), false)));
 }
 
 #[test]
@@ -1126,7 +1143,10 @@ fn long_library_identity_is_fixed_size_and_distinct() {
     assert_eq!(id.len(), 32);
     assert_eq!(id, library_key(&path));
     assert_ne!(id, library_key(&other));
-    assert_eq!(library_key(std::ffi::OsStr::new("abc")), "d6016002763c64bf6f105ccc14f3dc15");
+    assert_eq!(
+        library_key(std::ffi::OsStr::new("abc")),
+        "d6016002763c64bf6f105ccc14f3dc15"
+    );
 }
 
 #[test]
@@ -1141,22 +1161,40 @@ fn ready_controls_wake_the_recorder_loop() {
 #[test]
 fn stuck_controls_startup_is_async_and_has_a_deadline() {
     let (release, blocked) = mpsc::channel::<()>();
-    let releaser = thread::spawn(move || { thread::sleep(Duration::from_millis(600)); let _ = release.send(()); });
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(600));
+        let _ = release.send(());
+    });
     let (wake, _) = mpsc::sync_channel(1);
     let started = Instant::now();
-    let (ready, deadline) = start_controls_async(move || { let _ = blocked.recv(); Ok(()) }, wake, Duration::from_millis(100));
+    let (ready, deadline) = start_controls_async(
+        move || {
+            let _ = blocked.recv();
+            Ok(())
+        },
+        wake,
+        Duration::from_millis(100),
+    );
     let returned = started.elapsed() < Duration::from_millis(300);
     let still_waiting = poll_controls_start(&ready, deadline, started).is_none();
-    let timed_out = poll_controls_start(&ready, deadline, deadline).is_some_and(|value| value.is_err());
+    let timed_out =
+        poll_controls_start(&ready, deadline, deadline).is_some_and(|value| value.is_err());
     releaser.join().unwrap();
     assert!(returned, "controls startup blocked the recorder");
-    assert!(still_waiting && timed_out, "controls startup had no deadline");
+    assert!(
+        still_waiting && timed_out,
+        "controls startup had no deadline"
+    );
 }
 
 #[test]
 fn serve_loop_continues_and_reports_a_stuck_controls_startup() {
     let root = scratch();
-    let instance = format!("stuck-ui-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+    let instance = format!(
+        "stuck-ui-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
     let pipe = mdcap_capture::recorder_names(Some(&instance)).unwrap().1;
     let (release, blocked) = mpsc::channel::<()>();
     let blocked = Arc::new(Mutex::new(blocked));
@@ -1167,8 +1205,22 @@ fn serve_loop_continues_and_reports_a_stuck_controls_startup() {
             let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(5));
             Err(io::Error::other("test startup released"))
         });
-        thread::spawn(move || serve_inner(&root, Some(&instance), false,
-            |root, _| Ok(FakeWorker { root: root.to_owned(), lease: None }), factory, Duration::from_millis(200)))
+        thread::spawn(move || {
+            serve_inner(
+                &root,
+                None,
+                Some(&instance),
+                false,
+                |root, _| {
+                    Ok(FakeWorker {
+                        root: root.to_owned(),
+                        lease: None,
+                    })
+                },
+                factory,
+                Duration::from_millis(200),
+            )
+        })
     };
     let (reported, result) = mpsc::channel();
     let client = thread::spawn(move || {
@@ -1176,22 +1228,51 @@ fn serve_loop_continues_and_reports_a_stuck_controls_startup() {
         let mut reader = BufReader::new(PipeReader(conn.clone()));
         let mut picker = TestClient::new(1);
         pipe_exchange(&conn, &mut reader, &mut picker, Command::Snapshot);
-        pipe_exchange(&conn, &mut reader, &mut picker, Command::Arm { attempt: ATTEMPT, monitor: 1 });
-        pipe_exchange(&conn, &mut reader, &mut picker, Command::Accept { selection: SELECTION, options: Options::default() });
+        pipe_exchange(
+            &conn,
+            &mut reader,
+            &mut picker,
+            Command::Arm {
+                attempt: ATTEMPT,
+                monitor: 1,
+            },
+        );
+        pipe_exchange(
+            &conn,
+            &mut reader,
+            &mut picker,
+            Command::Accept {
+                selection: SELECTION,
+                options: Options::default(),
+            },
+        );
         loop {
             let status = pipe_exchange(&conn, &mut reader, &mut picker, Command::Snapshot).status;
-            if status.controls_unavailable { break; }
+            if status.controls_unavailable {
+                break;
+            }
             thread::sleep(Duration::from_millis(25));
         }
         let _ = reported.send(());
-        pipe_exchange(&conn, &mut reader, &mut picker, Command::SetDesired { selection: SELECTION, desired: DesiredState::Stopped });
+        pipe_exchange(
+            &conn,
+            &mut reader,
+            &mut picker,
+            Command::SetDesired {
+                selection: SELECTION,
+                desired: DesiredState::Stopped,
+            },
+        );
     });
     let deadline_observed = result.recv_timeout(Duration::from_secs(2)).is_ok();
     let _ = release.send(());
     client.join().unwrap();
     assert_eq!(server.join().unwrap(), exit::OK);
     let _ = std::fs::remove_dir_all(root);
-    assert!(deadline_observed, "the recorder stalled or failed to report the controls deadline");
+    assert!(
+        deadline_observed,
+        "the recorder stalled or failed to report the controls deadline"
+    );
 }
 
 #[test]
@@ -1293,23 +1374,63 @@ fn connect_pipe(pipe: &str) -> mdcap_capture::PipeConn {
 fn old_controls_marker_never_overwrites_watch_or_take_status() {
     let root = scratch();
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("controls-failsafe-notice"), b"controls-unavailable-stop\n").unwrap();
-    let instance = format!("old-controls-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+    std::fs::write(
+        root.join("controls-failsafe-notice"),
+        b"controls-unavailable-stop\n",
+    )
+    .unwrap();
+    let instance = format!(
+        "old-controls-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
     let pipe = mdcap_capture::recorder_names(Some(&instance)).unwrap().1;
     let server = {
-        let root = root.clone(); let instance = instance.clone();
-        thread::spawn(move || serve_with(&root, Some(&instance), |root, _| Ok(FakeWorker { root: root.to_owned(), lease: None })))
+        let root = root.clone();
+        let instance = instance.clone();
+        thread::spawn(move || {
+            serve_with(&root, Some(&instance), |root, _| {
+                Ok(FakeWorker {
+                    root: root.to_owned(),
+                    lease: None,
+                })
+            })
+        })
     };
     let conn = connect_pipe(&pipe);
     let mut reader = BufReader::new(PipeReader(conn.clone()));
     let mut client = TestClient::new(1);
-    assert_eq!(pipe_exchange(&conn, &mut reader, &mut client, Command::Watch).status.reason, None);
-    assert_eq!(pipe_exchange(&conn, &mut reader, &mut client, Command::Watch).status.reason, None);
-    pipe_exchange(&conn, &mut reader, &mut client, Command::Arm { attempt: ATTEMPT, monitor: 1 });
-    let cancelled = pipe_exchange(&conn, &mut reader, &mut client, Command::Cancel { attempt: ATTEMPT });
+    assert_eq!(
+        pipe_exchange(&conn, &mut reader, &mut client, Command::Watch)
+            .status
+            .reason,
+        None
+    );
+    assert_eq!(
+        pipe_exchange(&conn, &mut reader, &mut client, Command::Watch)
+            .status
+            .reason,
+        None
+    );
+    pipe_exchange(
+        &conn,
+        &mut reader,
+        &mut client,
+        Command::Arm {
+            attempt: ATTEMPT,
+            monitor: 1,
+        },
+    );
+    let cancelled = pipe_exchange(
+        &conn,
+        &mut reader,
+        &mut client,
+        Command::Cancel { attempt: ATTEMPT },
+    );
     assert_eq!(cancelled.status.phase, Phase::Cancelled);
     assert_eq!(cancelled.status.reason, None);
-    drop(reader); drop(conn);
+    drop(reader);
+    drop(conn);
     assert_eq!(server.join().unwrap(), exit::OK);
     assert!(root.join("controls-failsafe-notice").exists());
     std::fs::remove_dir_all(root).unwrap();
@@ -1851,21 +1972,34 @@ fn controls_fail_safe_stops_and_publishes_the_recording() {
     assert_eq!(done.phase, Phase::Finished, "{done:?}");
     assert_eq!(done.reason, Some(Reason::ControlsUnavailable));
     assert!(take.movie().video().is_some());
+    let id = done.capture_id.unwrap();
+    assert_eq!(take.host.completion, Some((id, true)));
+    assert!(take.host.failsafe_triggered);
     take.complete();
 }
 
 #[test]
 fn paused_take_only_fails_safe_on_real_controls_failure_and_keeps_the_file() {
     let mut take = MediaTake::start(None, None);
-    let before = take.drive(|s, settled| settled && s.phase == Phase::Running && s.durable.fragments > 0);
-    take.send(Command::SetDesired { selection: take.selection, desired: DesiredState::Paused });
-    let paused = take.drive(|s, settled| settled && s.phase == Phase::Paused && s.durable.end_100ns > before.durable.end_100ns);
+    let before =
+        take.drive(|s, settled| settled && s.phase == Phase::Running && s.durable.fragments > 0);
+    take.send(Command::SetDesired {
+        selection: take.selection,
+        desired: DesiredState::Paused,
+    });
+    let paused = take.drive(|s, settled| {
+        settled && s.phase == Phase::Paused && s.durable.end_100ns > before.durable.end_100ns
+    });
     let now = Instant::now();
     // Temporary hiding does not mark controls unavailable, even while paused.
     take.host.tick(now, |_| true);
-    take.host.tick(now + CONTROLS_GRACE + CONTROLS_GRACE, |_| true);
+    take.host
+        .tick(now + CONTROLS_GRACE + CONTROLS_GRACE, |_| true);
     assert_eq!(take.host.recorder().status().phase, Phase::Paused);
-    assert_eq!(take.host.recorder().status().elapsed_100ns, paused.elapsed_100ns);
+    assert_eq!(
+        take.host.recorder().status().elapsed_100ns,
+        paused.elapsed_100ns
+    );
     take.host.local(ui::Action::Unavailable);
     let lost = now + CONTROLS_GRACE + CONTROLS_GRACE;
     take.host.tick(lost, |_| true);
@@ -1876,7 +2010,10 @@ fn paused_take_only_fails_safe_on_real_controls_failure_and_keeps_the_file() {
     assert_eq!(done.reason, Some(Reason::ControlsUnavailable));
     let movie = take.movie();
     let video = movie.video().unwrap();
-    assert_eq!(video.end(), mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, video.timescale));
+    assert_eq!(
+        video.end(),
+        mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, video.timescale)
+    );
     take.complete();
 }
 
@@ -2085,7 +2222,6 @@ fn missing_media_foundation_fails_before_creating_a_reservation() {
     ));
     assert_eq!(status.capture_id, None);
     assert!(!take.root.exists(), "{:?}", files(&take.root));
-
 }
 
 #[test]
@@ -2102,6 +2238,78 @@ fn stop_waits_for_slow_sink_and_publishes_every_sample() {
     let track = movie.video().unwrap();
     assert_eq!(track.samples.len(), 4);
     assert_eq!(track.end_100ns(), 6_000_000);
+    take.complete();
+}
+
+#[test]
+fn reservation_journals_the_source_program_and_title() {
+    let root = scratch();
+    let take = video::reserve(
+        &root,
+        None,
+        Rect::new(0, 0, 10, 10),
+        Options::default(),
+        mdcap_capture::Source {
+            app: "Editor".into(),
+            title: "Notes".into(),
+        },
+    )
+    .unwrap();
+    let capture = mdcap_library::capture_by_id(&root, take.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(capture.app, "Editor");
+    assert_eq!(capture.title, "Notes");
+    take.release();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_accepted_publication_queues_completion_without_pending_worker_work() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.phase == Phase::Running);
+    take.stop();
+
+    let done = take.drive(|s, _| s.phase == Phase::Finished);
+    let id = done.capture_id.unwrap();
+    assert_eq!(take.host.completion, Some((id, true)));
+    assert_eq!(take.host.pending, 0);
+    take.complete();
+}
+
+#[test]
+fn a_confirmed_discard_rejects_publication_and_never_queues_completion() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.phase == Phase::Running);
+    let journal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(take.root.join("journal.lock"))
+        .unwrap();
+    journal.lock().unwrap();
+    take.stop();
+    take.drive(|s, _| s.phase == Phase::Finalizing);
+    take.discard();
+    assert_eq!(take.host.recorder().status().phase, Phase::Discarding);
+    drop(journal);
+    assert_eq!(take.settled().phase, Phase::Discarded);
+    assert!(take.host.completion.is_none());
+    assert!(!take.root.join("exports").exists());
+    assert!(
+        mdcap_library::pending_completions(&take.root)
+            .unwrap()
+            .is_empty()
+    );
+    take.complete();
+}
+
+#[test]
+fn a_recording_without_a_hand_off_still_publishes_and_exits() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.phase == Phase::Running);
+    take.stop();
+    assert_eq!(take.settled().phase, Phase::Finished);
+    take.movie();
     take.complete();
 }
 
@@ -2281,6 +2489,10 @@ fn stop_fault_quiesces_and_publishes(display: Option<u64>) {
     let movie = take.movie();
     let track = movie.video().unwrap();
     assert_eq!(done.kept_100ns, Some(track.end_100ns() as u64));
+    assert_eq!(
+        take.host.completion,
+        Some((done.capture_id.unwrap(), false))
+    );
     assert!(done.durable.fragments > failed.durable.fragments);
     if display.is_none() {
         assert_eq!(done.durable.fragments, failed.durable.fragments + 2);
@@ -2368,9 +2580,116 @@ fn a_failed_discard_can_retry_using_its_original_reservation() {
 }
 
 #[test]
-fn failure_to_record_discard_intent_reports_discard_failed_with_the_kept_duration() {
+fn a_confirmed_discard_whose_intent_fails_stays_out_of_completion() {
     let mut take = MediaTake::start(None, None);
-    take.drive(|s, settled| settled && s.durable.fragments > 0);
+    take.drive(|s, settled| settled && s.phase == Phase::Running);
+    take.stop();
+    let id = take
+        .drive(|s, _| s.phase == Phase::Finalizing)
+        .capture_id
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let published = loop {
+        if let Some(update) = take
+            .mailbox
+            .take()
+            .into_iter()
+            .find(|update| update.settled)
+        {
+            break update;
+        }
+        take.updates
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+    };
+    assert_eq!(published.event, Some(WorkerEvent::Published));
+    let journal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(take.root.join("journal.lock"))
+        .unwrap();
+    journal.lock().unwrap();
+    take.discard();
+    take.host.worker_update(published);
+    assert_eq!(take.settled().phase, Phase::Failed);
+    drop(take.host);
+    // The recorder bounds its worker join. Keep the journal locked until the worker's
+    // final attempt has failed and released the take's lease.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let marker = take.root.join("tmp").join(format!("{id}.recording"));
+    let lease = std::fs::File::open(&marker).unwrap();
+    loop {
+        match lease.try_lock_shared() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                assert!(Instant::now() < deadline, "discard worker kept its lease");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("checking discard lease: {error}"),
+        }
+    }
+    drop(lease);
+    drop(journal);
+    assert!(
+        take.root
+            .join("tmp")
+            .join(format!("{id}.recording-no-export"))
+            .is_file()
+    );
+    assert!(marker.is_file());
+    assert!(
+        !take
+            .root
+            .join("tmp")
+            .join(format!("{id}.recording-discard"))
+            .exists()
+    );
+    let pending = mdcap_library::pending_completions(&take.root).unwrap();
+    assert!(!pending.iter().any(|work| work.id == id), "{pending:?}");
+    assert!(!take.root.join("exports").exists());
+    let offer = take
+        .root
+        .join("tmp")
+        .join(format!("{id}.recording-recovery-offer"));
+    std::fs::write(&offer, b"").unwrap();
+    let report = mdcap_library::recover_startup_recordings(
+        &take.root,
+        &mdcap_library::SystemFreeSpace,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(
+        report.recovered.is_empty() && report.retry.is_empty() && report.unrecoverable.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        mdcap_library::capture_by_id(&take.root, id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !files(&take.root)
+            .iter()
+            .any(|path| path.file_name().unwrap() == mdcap_library::CLIP_FILE)
+    );
+    assert!(!offer.exists());
+    for extension in ["recording", "recording-no-export", "recording-discard"] {
+        assert!(
+            !take
+                .root
+                .join("tmp")
+                .join(format!("{id}.{extension}"))
+                .exists()
+        );
+    }
+    std::fs::remove_dir_all(take.root).unwrap();
+}
+
+#[test]
+fn failure_to_record_discard_intent_leaves_discard_for_startup_without_publishing() {
+    let mut take = MediaTake::start(None, None);
+    let running = take.drive(|s, settled| settled && s.durable.fragments > 0);
+    let id = running.capture_id.unwrap();
     let locked = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2380,16 +2699,41 @@ fn failure_to_record_discard_intent_reports_discard_failed_with_the_kept_duratio
     take.discard();
     let failed = take.drive(|s, _| s.phase == Phase::Failed);
     assert!(
-        matches!(failed.reason, Some(Reason::DiscardFailed { operation, .. }) if operation == "request discard")
+        matches!(failed.reason, Some(Reason::DiscardPending { operation, .. }) if operation == "request discard")
     );
     assert_eq!(failed.kept_100ns, None);
     drop(locked);
-    let kept = take.settled();
-    assert_eq!(kept.phase, Phase::Failed);
-    let duration = take.movie().video().unwrap().end_100ns() as u64;
-    assert_eq!(kept.kept_100ns, Some(duration));
-    assert!(matches!(kept.reason, Some(Reason::DiscardFailed { .. })));
-    take.complete();
+    let failed = take.settled();
+    assert_eq!(failed.phase, Phase::Failed);
+    assert_eq!(failed.kept_100ns, None);
+    assert!(
+        !files(&take.root)
+            .iter()
+            .any(|path| path.file_name().unwrap() == mdcap_library::CLIP_FILE)
+    );
+    assert!(take.host.completion.is_none());
+    drop(take.host);
+    assert!(
+        mdcap_library::pending_completions(&take.root)
+            .unwrap()
+            .is_empty()
+    );
+    let report = mdcap_library::recover_startup_recordings(
+        &take.root,
+        &mdcap_library::SystemFreeSpace,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(
+        report.recovered.is_empty() && report.retry.is_empty() && report.unrecoverable.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        mdcap_library::capture_by_id(&take.root, id)
+            .unwrap()
+            .is_none()
+    );
+    std::fs::remove_dir_all(take.root).unwrap();
 }
 
 fn live_fault_display() -> u64 {

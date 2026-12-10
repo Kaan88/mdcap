@@ -1,8 +1,23 @@
 //! Tray-side interpretation of recorder snapshots. No I/O or clocks are read here.
+use crate::args::Request;
 use mdcap_proto::recording::{DesiredState, Phase, Reason, Selection, SessionToken, Status};
 
 /// Flip only when the complete recording start pipeline is wired.
 pub const RECORD_START_ENABLED: bool = false;
+
+/// The balloon for a request from the completion process, which has no window of its own to
+/// show one. Each recording's completion asks at most once.
+pub fn completion_text(request: &Request) -> Option<&'static str> {
+    match request {
+        Request::CompletionLowSpace => Some(
+            "Saved in mdcap. Not copied to Videos\\Screen Recordings: not enough space. mdcap will try again next time you record.",
+        ),
+        Request::CompletionFailed => Some(
+            "Saved in mdcap. Could not copy the recording to Videos\\Screen Recordings. mdcap will try again next time you record.",
+        ),
+        _ => None,
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -87,6 +102,21 @@ impl RecordingView {
                 },
             )),
 
+            (
+                Phase::Failed,
+                Some(Reason::DiscardPending {
+                    operation,
+                    detail,
+                    code,
+                }),
+                _,
+            ) => Some((
+                11,
+                Notice {
+                    text: "Discard will finish the next time mdcap starts.".into(),
+                    detail: Some(diagnostic(operation, detail, *code)),
+                },
+            )),
             (
                 Phase::Failed,
                 Some(Reason::DiscardFailed {
@@ -399,7 +429,10 @@ mod tests {
     }
 
     use super::*;
-    use mdcap_model::recording::{AttemptId, Recorder};
+    use mdcap_model::{
+        keytable::Mode,
+        recording::{AttemptId, Recorder},
+    };
     #[test]
     fn controls_failure_notifies_once_while_recording() {
         let mut view = RecordingView::default();
@@ -542,6 +575,27 @@ mod tests {
         s.reason = Some(Reason::DiskLow { free_bytes: 100 });
         assert!(view.update(s, 1).is_none());
     }
+
+    #[test]
+    fn completion_requests_carry_their_own_notice_and_nothing_else_does() {
+        // A completion failure is reported by the completion process, which has no window:
+        // the resident shows the words for it.
+        assert_eq!(
+            completion_text(&Request::CompletionLowSpace).unwrap(),
+            "Saved in mdcap. Not copied to Videos\\Screen Recordings: not enough space. mdcap will try again next time you record."
+        );
+        let failed = completion_text(&Request::CompletionFailed).unwrap();
+        assert!(failed.starts_with("Saved in mdcap."), "{failed}");
+        assert!(failed.contains("Videos\\Screen Recordings"), "{failed}");
+        for other in [
+            Request::Menu,
+            Request::Quit,
+            Request::Capture(Mode::Window),
+            Request::Status(String::from("s.txt")),
+        ] {
+            assert_eq!(completion_text(&other), None);
+        }
+    }
     #[test]
     fn diagnostics_only_notify_on_failure_and_hide_details() {
         let mut view = RecordingView::default();
@@ -589,6 +643,23 @@ mod tests {
         );
         failed.sequence += 1;
         assert!(view.update(failed, 2).is_none());
+    }
+
+    #[test]
+    fn a_durable_pending_discard_announces_startup_recovery() {
+        let mut view = RecordingView::default();
+        let mut failed = status(Phase::Failed);
+        failed.reason = Some(Reason::DiscardPending {
+            operation: "request discard".into(),
+            detail: "journal busy".into(),
+            code: None,
+        });
+        let notice = view.update(failed, 0).unwrap();
+        assert_eq!(
+            notice.text,
+            "Discard will finish the next time mdcap starts."
+        );
+        assert!(notice.detail.unwrap().contains("journal busy"));
     }
 
     #[test]

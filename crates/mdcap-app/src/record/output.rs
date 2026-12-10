@@ -259,8 +259,14 @@ mod tests {
             .as_nanos();
         let root =
             std::env::temp_dir().join(format!("mdcap-r16-startup-{}-{nonce}", std::process::id()));
-        let recording =
-            reserve(&root, None, Rect::new(0, 0, 1280, 720), Options::default()).unwrap();
+        let recording = reserve(
+            &root,
+            None,
+            Rect::new(0, 0, 1280, 720),
+            Options::default(),
+            mdcap_capture::Source::default(),
+        )
+        .unwrap();
         let (file, events) = fail::Hooks::fixture(None).start_file(&recording).unwrap();
         let mux = FragmentWriter::new_at(
             VideoFormat {

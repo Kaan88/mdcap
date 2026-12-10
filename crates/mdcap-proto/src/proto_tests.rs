@@ -520,6 +520,7 @@ fn the_arguments_and_exit_codes_match_the_design() {
     assert_eq!(args::UI, "ui");
     assert_eq!(args::RECORD, "record");
     assert_eq!(args::RECOVER_RECORDINGS, "recover-recordings");
+    assert_eq!(args::COMPLETE, "complete");
     assert_eq!(args::CODEC, "codec");
     assert_eq!(args::PIN, "pin");
     assert_eq!(args::STANDBY, "--standby");
