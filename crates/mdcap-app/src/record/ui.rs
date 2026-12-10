@@ -27,7 +27,8 @@ use windows::{
                 ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             },
             Shell::{
-                QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+                QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE,
+                QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
             },
             WindowsAndMessaging::*,
         },
@@ -520,6 +521,10 @@ fn usable_bar(work: Rect, dpi: i32) -> bool {
     width >= 140 && work.h >= (mdcap_draw::recording_controls_height(width) * dpi + 95) / 96
 }
 
+fn suppress_controls(_target: Target, state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+    state == QUNS_PRESENTATION_MODE || state == QUNS_RUNNING_D3D_FULL_SCREEN
+}
+
 unsafe fn controls_failed(s: &mut State) {
     if s.failed {
         return;
@@ -639,10 +644,8 @@ unsafe fn place() {
                 return;
             }
             s.edge_rects = new_edges.into_iter().collect();
-            let hidden = matches!(s.target, Target::Display(_))
-                && SHQueryUserNotificationState().is_ok_and(|state| {
-                    state == QUNS_PRESENTATION_MODE || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                });
+            let hidden = SHQueryUserNotificationState()
+                .is_ok_and(|state| suppress_controls(s.target, state));
             if s.shown == hidden {
                 let _ = ShowWindow(s.bar, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
                 for (edge, rect) in s.edges.iter().zip(&s.edge_rects) {
@@ -686,6 +689,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     PostQuitMessage(0);
                     return LRESULT(0);
                 }
+                place();
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
@@ -929,6 +933,20 @@ mod tests {
             action_at(240, 312, 288, 480, 396, Some(9)),
             Some(Action::Answer(false, 9))
         );
+    }
+    #[test]
+    fn presentation_suppresses_controls_for_every_target() {
+        let targets = [
+            Target::Display(1),
+            Target::Region {
+                display: 1,
+                rect: Rect::new(0, 0, 100, 100),
+            },
+        ];
+        for target in targets {
+            assert!(suppress_controls(target, QUNS_PRESENTATION_MODE));
+            assert!(suppress_controls(target, QUNS_RUNNING_D3D_FULL_SCREEN));
+        }
     }
     #[test]
     fn placement_uses_side_space_and_clips_frame_to_work_area() {
