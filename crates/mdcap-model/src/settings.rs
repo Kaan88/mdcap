@@ -42,6 +42,12 @@ pub enum PictureFormat {
     JpegXl,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureEncoding {
+    EncoderDefault,
+    Lossless,
+    Lossy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
     System,
     Light,
@@ -52,6 +58,94 @@ pub enum Backdrop {
     Off,
     Mica,
     Acrylic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingSound {
+    Off,
+    System,
+    /// The application is chosen at recording time; a process identity is never persisted.
+    Application,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingQuality {
+    High,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingSettings {
+    pub codec: recording::Codec,
+    pub frame_rate: recording::FrameRate,
+    pub constant_frame_rate: bool,
+    pub keep_hdr: bool,
+    pub cursor: bool,
+    pub countdown: bool,
+    pub sound: RecordingSound,
+    pub quality: RecordingQuality,
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        let options = recording::Options::default();
+        Self {
+            codec: options.codec,
+            frame_rate: options.frame_rate,
+            constant_frame_rate: options.constant_frame_rate,
+            keep_hdr: options.keep_hdr,
+            cursor: options.cursor,
+            countdown: options.countdown,
+            sound: RecordingSound::Off,
+            quality: RecordingQuality::High,
+        }
+    }
+}
+
+impl RecordingSettings {
+    /// Build picker options, supplying the current process identity for application sound.
+    pub fn options(
+        &self,
+        application: Option<recording::ProcessIdentity>,
+    ) -> Option<recording::Options> {
+        let sound = match self.sound {
+            RecordingSound::Off => recording::Sound::Off,
+            RecordingSound::System => recording::Sound::System,
+            RecordingSound::Application => recording::Sound::Application(application?),
+        };
+        Some(recording::Options {
+            codec: self.codec,
+            frame_rate: self.frame_rate,
+            constant_frame_rate: self.constant_frame_rate,
+            keep_hdr: self.keep_hdr,
+            cursor: self.cursor,
+            countdown: self.countdown,
+            sound,
+        })
+    }
+
+    /// Keep the picker's choices without persisting a transient process identity.
+    pub fn remember(&mut self, options: &recording::Options) {
+        self.codec = options.codec;
+        self.frame_rate = options.frame_rate;
+        self.constant_frame_rate = options.constant_frame_rate;
+        self.keep_hdr = options.keep_hdr;
+        self.cursor = options.cursor;
+        self.countdown = options.countdown;
+        self.sound = match options.sound {
+            recording::Sound::Off => RecordingSound::Off,
+            recording::Sound::System => RecordingSound::System,
+            recording::Sound::Application(_) => RecordingSound::Application,
+        };
+    }
+}
+
+/// A named pixel size or aspect ratio for the overlay's numbered shortcuts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub aspect_ratio: bool,
 }
 
 /// The folder defaults are supplied by the operating system when these paths are `None`.
@@ -71,7 +165,11 @@ pub struct Settings {
     pub screenshot_after: ScreenshotAfter,
     pub folder_copy: FolderCopy,
     pub picture_format: PictureFormat,
-    pub recording: recording::Options,
+    pub picture_encoding: PictureEncoding,
+    /// Encoder quality override, from 0 through 100; `None` uses the encoder default.
+    pub picture_quality: Option<u8>,
+    pub presets: Vec<Preset>,
+    pub recording: RecordingSettings,
     pub silent_recording_stop: bool,
     pub exclude_pins: bool,
     pub restore_pins: bool,
@@ -95,7 +193,10 @@ impl Default for Settings {
                 filename_template: "{yyyy}-{MM}-{dd} {HH}.{mm}.{ss} {program}".into(),
             },
             picture_format: PictureFormat::Png,
-            recording: recording::Options::default(),
+            picture_encoding: PictureEncoding::EncoderDefault,
+            picture_quality: None,
+            presets: Vec::new(),
+            recording: RecordingSettings::default(),
             silent_recording_stop: false,
             exclude_pins: true,
             restore_pins: false,
@@ -105,6 +206,13 @@ impl Default for Settings {
             start_with_windows: false,
             check_updates_at_start: true,
         }
+    }
+}
+
+impl Settings {
+    /// Resolve the inherited screenshot action at dispatch time.
+    pub const fn resolve_after(&self, after: After) -> After {
+        self.screenshot_after.resolve(after)
     }
 }
 
@@ -125,7 +233,7 @@ mod tests {
             settings.screenshot_after.resolve(After::Quiet),
             After::Quiet
         );
-        assert_eq!(settings.recording, recording::Options::default());
+        assert_eq!(settings.recording, RecordingSettings::default());
         assert_eq!(settings.retention.max_age_days, 90);
         assert_eq!(settings.retention.unused_age_days, 1);
     }

@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 mdcap-model = { path = "../mdcap-model" }
+mdcap-settings = { path = "../mdcap-settings" }
 mdcap-proto = { path = "../mdcap-proto" }
 
 [target.'cfg(windows)'.dependencies]

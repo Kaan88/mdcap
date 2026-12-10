@@ -21,6 +21,7 @@ path = "src/bin/mdcap-fake-app.rs"
 
 [dependencies]
 mdcap-model = { path = "../mdcap-model" }
+mdcap-settings = { path = "../mdcap-settings" }
 mdcap-recorder-ipc = { path = "../mdcap-recorder-ipc" }
 mdcap-proto = { path = "../mdcap-proto" }
 

@@ -1219,6 +1219,7 @@ dependencies = [
  "mdcap-model",
  "mdcap-proto",
  "mdcap-recorder-ipc",
+ "mdcap-settings",
  "windows",
 ]
 
@@ -1237,6 +1238,7 @@ dependencies = [
  "mdcap-model",
  "mdcap-mux",
  "mdcap-proto",
+ "mdcap-settings",
  "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
@@ -1322,6 +1324,14 @@ name = "mdcap-recorder-ipc"
 version = "0.1.0"
 dependencies = [
  "mdcap-proto",
+ "windows",
+]
+
+[[package]]
+name = "mdcap-settings"
+version = "0.1.0"
+dependencies = [
+ "mdcap-model",
  "windows",
 ]
 
