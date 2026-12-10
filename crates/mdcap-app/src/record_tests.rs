@@ -480,6 +480,7 @@ fn controls_failure_survives_a_later_warning_and_wire_roundtrip() {
     host.worker_update(WorkerUpdate {
         selection: SELECTION,
         settled: false,
+        minimized_at: None,
         event: Some(WorkerEvent::Warning(Some(Reason::Diagnostic {
             operation: "capture border".into(),
             detail: "denied".into(),
@@ -718,6 +719,7 @@ fn passive_watcher_waits_for_pending_terminal_worker() {
         selection: SELECTION,
         event: None,
         settled: true,
+        minimized_at: None,
     });
     assert_eq!(host.pending, 0);
     assert!(host.should_exit(Instant::now()));
@@ -895,6 +897,7 @@ fn failed_recorder_waits_for_quiesce_after_client_leaves() {
         selection: SELECTION,
         event,
         settled,
+        minimized_at: None,
     };
     host.worker_update(update(Some(WorkerEvent::TargetReady), true));
     let (result, _, _) = send(
@@ -1653,12 +1656,14 @@ fn telemetry_and_settlement_do_not_wait_for_a_full_input_pipe() {
                     },
                 )),
                 settled: false,
+                minimized_at: None,
             });
         }
         sender.send(WorkerUpdate {
             selection: SELECTION,
             event: Some(WorkerEvent::Published),
             settled: true,
+            minimized_at: None,
         });
         let _ = sent.send(());
     });
@@ -1681,6 +1686,19 @@ impl MediaTake {
     }
 
     fn start_in(root: PathBuf, display: Option<u64>, fault: Option<video::InjectedFault>) -> Self {
+        Self::start_target(root, display, fault, None)
+    }
+
+    fn start_window(fault: Option<video::InjectedFault>, state: Result<(), Reason>) -> Self {
+        Self::start_target(scratch(), None, fault, Some(state))
+    }
+
+    fn start_target(
+        root: PathBuf,
+        display: Option<u64>,
+        fault: Option<video::InjectedFault>,
+        window: Option<Result<(), Reason>>,
+    ) -> Self {
         use mdcap_model::recording::FrameRate;
 
         let (tx, updates) = mpsc::sync_channel(MAX_INPUTS);
@@ -1715,6 +1733,20 @@ impl MediaTake {
                     rect: Rect::new(17, 19, 641, 479),
                 },
             });
+        }
+        if let Some(state) = window {
+            use mdcap_model::recording::{ProcessIdentity, Target};
+            take.selection.generation = 2;
+            take.send(Command::Retarget {
+                selection: take.selection,
+                target: Target::Window {
+                    handle: 1,
+                    process: ProcessIdentity { pid: 1, created_at: 1 },
+                },
+            });
+            let selection = take.selection;
+            take.drive(|s, _| s.phase == Phase::Armed && s.selection == Some(selection));
+            take.host.worker.fixture_window(take.selection, state, false);
         }
         take.send(Command::Accept {
             selection: take.selection,
@@ -1866,7 +1898,7 @@ fn prepared_paused_take_detects_target_close_before_admission() {
 
 #[test]
 fn paused_checkpoint_detects_a_stalled_write_without_another_command() {
-    let mut take = MediaTake::start(None, Some(video::InjectedFault::StalledCheckpoint));
+    let mut take = MediaTake::start_window(Some(video::InjectedFault::StalledCheckpoint), Ok(()));
     let before = take.drive(|s, settled| settled && s.durable.fragments == 1);
     let reply = take.send(Command::SetDesired {
         selection: take.selection,
@@ -1888,6 +1920,51 @@ fn paused_checkpoint_detects_a_stalled_write_without_another_command() {
         assert!(Instant::now() < deadline, "remove fixture: {error}");
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+fn r16b_event_driven_window_defers_and_closes_without_a_pipeline() {
+    let mut take = MediaTake::start_window(None, Err(Reason::TargetMinimized));
+    let paused = take.drive(|s, settled| settled && s.phase == Phase::Paused);
+    assert_eq!(paused.reason, Some(Reason::TargetMinimized));
+    assert!(!files(&take.root).iter().any(|path| path.ends_with(mdcap_library::PART_FILE)));
+    take.host.worker.fixture_window(take.selection, Err(Reason::TargetClosed), true);
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Discarded);
+    assert_eq!(done.reason, Some(Reason::TargetClosed));
+    take.complete();
+}
+
+#[test]
+fn r16b_deferred_resume_starts_once_and_drops_a_stale_minimize() {
+    let mut take = MediaTake::start_window(None, Err(Reason::TargetMinimized));
+    let paused = take.drive(|s, settled| settled && s.phase == Phase::Paused);
+    let resume = Command::SetDesired { selection: take.selection, desired: DesiredState::Running };
+    take.send(resume.clone());
+    take.drive(|s, settled| settled && s.phase == Phase::Paused && s.sequence > paused.sequence);
+    take.host.worker.fixture_window(take.selection, Ok(()), false);
+    take.send(resume);
+    let barrier = take.host.resumed_at.unwrap();
+    take.host.worker_update(WorkerUpdate {
+        selection: take.selection,
+        event: Some(WorkerEvent::TargetMinimized),
+        settled: false,
+        minimized_at: Some(barrier),
+    });
+    take.drive(|s, settled| settled && s.phase == Phase::Running && s.durable.fragments > 0);
+    // A new observation after the barrier still pauses the take.
+    take.host.worker_update(WorkerUpdate {
+        selection: take.selection,
+        event: Some(WorkerEvent::TargetMinimized),
+        settled: false,
+        minimized_at: Some(barrier + 1),
+    });
+    take.drive(|s, settled| settled && s.phase == Phase::Paused && s.durable.end_100ns > 0);
+    take.host.worker.fixture_window(take.selection, Err(Reason::TargetClosed), true);
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Finished);
+    assert_eq!(done.reason, Some(Reason::TargetClosed));
+    take.complete();
 }
 
 #[test]
@@ -1962,6 +2039,7 @@ fn pause_and_resume_settlements_survive_worker_update_coalescing() {
             selection: SELECTION,
             event: None,
             settled: true,
+            minimized_at: None,
         });
         for elapsed_100ns in [elapsed * 10, elapsed * 10 + 1] {
             updates.send(WorkerUpdate {
@@ -1971,6 +2049,7 @@ fn pause_and_resume_settlements_survive_worker_update_coalescing() {
                     dropped_frames: 0,
                 }),
                 settled: false,
+                minimized_at: None,
             });
         }
     }

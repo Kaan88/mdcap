@@ -217,7 +217,12 @@ fn format_size(bytes: u64) -> String {
     }
 }
 fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
-    let paused = if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" };
+    use mdcap_model::recording::{Phase, Reason};
+    let paused = match (&status.phase, &status.reason) {
+        (Phase::Paused, Some(Reason::TargetMinimized)) => "Paused – window hidden  ",
+        (Phase::Paused, _) => "Paused  ",
+        _ => "",
+    };
     let warning = if status.sound_warning.is_some() { "Sound lost  " } else { "" };
     let sound = if !sound_enabled {
         "off".into()
@@ -1152,6 +1157,9 @@ mod tests {
         for compact in [false, true] {
             let text = status_text(&status, true, compact);
             assert!(text.contains("Paused") && text.contains("Sound lost") && text.contains("0:12"));
+            status.reason = Some(mdcap_model::recording::Reason::TargetMinimized);
+            assert!(status_text(&status, true, compact).starts_with("Paused – window hidden"));
+            status.reason = None;
         }
     }
     #[test]

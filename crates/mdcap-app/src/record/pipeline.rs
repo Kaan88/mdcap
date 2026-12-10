@@ -427,6 +427,10 @@ impl CapturePipeline for Pipeline {
                 tick_while_waiting_for_capture(&mut self.pacer, self.resume_key, now)
             }
         } else {
+            if self.source.take_window_event() == Some(mdcap_media::WindowEvent::Minimized) {
+                notify(WorkerEvent::TargetMinimized);
+                return Ok(true);
+            }
             let now = segment.at(audio::qpc(self.clock));
             tick_while_waiting_for_capture(&mut self.pacer, self.resume_key, now)
         };
@@ -919,7 +923,7 @@ impl Pipeline {
         self.sound_lost.lose(reason);
     }
 
-    fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
+    pub(super) fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
         if let Some(reason) = self.sound_lost.report() {
             let detail = match reason {
                 Reason::Diagnostic {
@@ -1311,6 +1315,7 @@ mod tests {
         for effect in [
             Effect::PrepareMedia(Options::default()),
             Effect::StartAdmission,
+            Effect::ResumeAdmission,
         ] {
             assert_eq!(
                 fail::effect_failure(effect, Reason::TargetClosed),
@@ -1320,6 +1325,12 @@ mod tests {
             assert_eq!(
                 fail::effect_failure(effect, fault.clone()),
                 WorkerEvent::Failed(fault)
+            );
+        }
+        for effect in [Effect::StartAdmission, Effect::ResumeAdmission] {
+            assert_eq!(
+                fail::effect_failure(effect, Reason::TargetMinimized),
+                WorkerEvent::TargetMinimized
             );
         }
     }

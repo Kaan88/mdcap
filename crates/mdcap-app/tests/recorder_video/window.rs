@@ -3,9 +3,12 @@ use mdcap_model::recording::ProcessIdentity;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{
-            BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
-            PAINTSTRUCT, UpdateWindow,
+        Graphics::{
+            Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+            Gdi::{
+                BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
+                PAINTSTRUCT, UpdateWindow,
+            },
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -93,9 +96,18 @@ impl TestWindow {
         assert_eq!(painted.0, 1);
     }
 
-    pub(super) fn minimize(&self) {
-        self.show(SW_MINIMIZE);
-        assert!(unsafe { IsIconic(self.hwnd()) }.as_bool());
+    pub(super) fn minimize_from_another_process(&self) {
+        let helper = Process::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "window::live_minimize_helper"])
+            .env("MDCAP_TEST_MINIMIZE_HWND", self.handle.to_string())
+            .output()
+            .unwrap();
+        assert!(helper.status.success(), "{}", String::from_utf8_lossy(&helper.stdout));
+        let deadline = Instant::now() + TIMEOUT;
+        while !unsafe { IsIconic(self.hwnd()) }.as_bool() {
+            assert!(Instant::now() < deadline, "cross-process minimize did not take effect");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub(super) fn restore(&self) {
@@ -145,6 +157,16 @@ impl TestWindow {
         };
         assert_eq!(result.0, 1);
     }
+}
+
+#[test]
+#[ignore = "child of the cross-process minimize test"]
+fn live_minimize_helper() {
+    let hwnd = std::env::var("MDCAP_TEST_MINIMIZE_HWND")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(unsafe { ShowWindowAsync(HWND(hwnd as *mut _), SW_MINIMIZE) }.as_bool());
 }
 
 impl Drop for TestWindow {
@@ -365,19 +387,29 @@ fn live_window_minimized_before_accept_waits_for_resume() {
 
 fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore: SHOW_WINDOW_CMD) {
     let window = TestWindow::spawn();
-    let mut recorder = Recorder::spawn();
+    let mut recorder = Recorder::spawn_logged();
     let selection = window.arm(&mut recorder);
     window.show(unavailable);
-    recorder.accept(selection);
+    recorder.accept_with(selection, Options {
+        sound: mdcap_model::recording::Sound::System,
+        countdown: false,
+        ..Options::default()
+    });
     let paused = recorder.until(|s| s.phase == Phase::Paused);
     assert_eq!(paused.reason, Some(Reason::TargetMinimized));
     assert_eq!(paused.elapsed_100ns, 0);
+    assert!(find_file(&recorder.root, PART_FILE).is_none());
+    assert!(!recorder.log().contains("AAC and loopback ready"));
     desire(&mut recorder, selection, DesiredState::Running);
     recorder.until(|s| s.phase == Phase::Paused && s.sequence > paused.sequence);
     window.show(restore);
+    thread::sleep(Duration::from_secs(1));
     assert_eq!(recorder.request(Command::Snapshot).phase, Phase::Paused);
     desire(&mut recorder, selection, DesiredState::Running);
-    let running = recorder.until(|s| s.phase == Phase::Running && s.durable.fragments > 0);
+    let running = recorder.until(|s| {
+        s.phase == Phase::Running && s.durable.fragments > 0 && s.sound_level.is_some()
+    });
+    assert!(recorder.log().contains("AAC and loopback ready"));
     assert_eq!(running.reason, None);
     window.show(SW_HIDE);
     let paused = recorder.until(|s| {
@@ -387,13 +419,15 @@ fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore:
     drop(window);
     let done = recorder.until(|s| s.phase == Phase::Finished);
     assert_eq!(done.reason, Some(Reason::TargetClosed));
-    assert_eq!(done.durable.end_100ns, paused.durable.end_100ns);
+    assert!(done.durable.end_100ns >= paused.durable.end_100ns);
     let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
     let movie = read_index(&mut File::open(clip).unwrap()).unwrap();
     assert_eq!(
         movie.video().unwrap().end_100ns() as u64,
-        paused.durable.end_100ns
+        done.durable.end_100ns
     );
+    let sound = movie.tracks.iter().find(|track| track.kind == mdcap_mux::movie::Kind::Audio).unwrap();
+    assert_eq!(sound.end_100ns() as u64, done.durable.end_100ns);
     recorder.disconnect_and_wait();
 }
 
@@ -411,4 +445,45 @@ fn live_window_closed_before_retarget_reports_closed() {
     assert_eq!(failed.reason, Some(Reason::TargetClosed));
     assert_eq!(failed.capture_id, None);
     recorder.disconnect_and_wait();
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_window_dwm_cloak_auto_pauses_and_waits_for_resume() {
+    let window = TestWindow::spawn();
+    let mut recorder = Recorder::spawn();
+    let selection = window.arm(&mut recorder);
+    recorder.accept(selection);
+    let before = recorder.until(|s| s.phase == Phase::Running && s.durable.fragments > 0);
+    let cloak = |value: u32| {
+        // SAFETY: DWM reads one BOOL and the test owns this live window.
+        unsafe {
+            DwmSetWindowAttribute(window.hwnd(), DWMWA_CLOAK, (&value as *const u32).cast(), 4)
+        }.unwrap();
+    };
+    cloak(1);
+    let paused = recorder.until(|s| {
+        s.phase == Phase::Paused && s.durable.end_100ns > before.durable.end_100ns
+    });
+    assert_eq!(paused.reason, Some(Reason::TargetMinimized));
+    cloak(0);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(recorder.request(Command::Snapshot).phase, Phase::Paused);
+    desire(&mut recorder, selection, DesiredState::Running);
+    recorder.until(|s| s.phase == Phase::Running && s.durable.end_100ns > paused.durable.end_100ns);
+    desire(&mut recorder, selection, DesiredState::Stopped);
+    recorder.until(|s| s.phase == Phase::Finished);
+    recorder.disconnect_and_wait();
+}
+
+#[test]
+#[ignore = "requires Windows Graphics Capture and a Windows desktop"]
+fn live_window_bound_item_closes_without_capture_admission() {
+    let window = TestWindow::spawn();
+    let item = mdcap_media::WindowItem::bind(window.hwnd(), std::process::id()).unwrap();
+    let (wake, closed) = mpsc::channel();
+    item.wake_on_close(move || { let _ = wake.send(()); });
+    drop(window);
+    closed.recv_timeout(TIMEOUT).expect("WGC item closed callback");
+    assert!(matches!(item.check_available(), Err(mdcap_media::SourceError::ItemClosed)));
 }

@@ -1410,6 +1410,34 @@ fn minimizing_the_target_pauses_until_an_explicit_resume() {
 }
 
 #[test]
+fn r16b_late_diagnostic_preserves_the_pause_reason() {
+    let mut take = Fixture::new();
+    take.running();
+    take.worker(WorkerEvent::TargetMinimized).unwrap();
+    take.worker(WorkerEvent::Warning(Some(Reason::Diagnostic {
+        operation: "capture border".into(),
+        detail: "border remains visible".into(),
+        code: None,
+    }))).unwrap();
+    assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
+}
+
+#[test]
+fn r16b_discard_retires_the_pause_reason() {
+    let mut take = Fixture::new();
+    take.running();
+    take.worker(WorkerEvent::TargetMinimized).unwrap();
+    take.send(Command::RequestDiscard { selection: INITIAL }).unwrap();
+    take.send(Command::AnswerDiscard {
+        selection: INITIAL,
+        confirmation: take.status().discard_confirmation.unwrap(),
+        confirm: true,
+    }).unwrap();
+    assert_eq!(take.status().phase, Phase::Discarding);
+    assert_eq!(take.status().reason, None);
+}
+
+#[test]
 fn controls_failure_preserves_auto_pause_reason_until_the_fail_safe_stops() {
     let mut take = Fixture::new();
     take.running();

@@ -32,6 +32,8 @@ mod window;
 pub(super) use fail::InjectedFault;
 use output::Output;
 use pipeline::Pipeline;
+use std::sync::atomic::{AtomicBool, Ordering};
+pub(super) use window::ticks as availability_ticks;
 
 const WORKER_EXIT_WAIT: Duration = Duration::from_millis(250);
 
@@ -68,9 +70,40 @@ pub(super) struct Worker {
 
 enum Input {
     Effect(Selection, Effect),
-    Window(Selection, WorkerEvent),
-    PipelineWake(Selection),
+    Window(Selection, window::Notification),
+    #[cfg(test)]
+    FixtureWindow(Selection, Result<(), Reason>, bool),
+    PipelineWake(Selection, Arc<AtomicBool>),
     Shutdown,
+}
+
+fn pipeline_waker(wake: mpsc::Sender<Input>, selection: Selection) -> impl Fn() + Clone + Send {
+    let pending = Arc::new(AtomicBool::new(false));
+    move || {
+        if !pending.swap(true, Ordering::AcqRel) {
+            let _ = wake.send(Input::PipelineWake(selection, Arc::clone(&pending)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn r16b_pipeline_wakes_coalesce_until_consumed() {
+    use mdcap_model::recording::AttemptId;
+    let selection = Selection { attempt: AttemptId(1), generation: 2 };
+    let (send, recv) = mpsc::channel();
+    let wake = pipeline_waker(send, selection);
+    for _ in 0..500 {
+        wake();
+    }
+    let Input::PipelineWake(queued, pending) = recv.try_recv().unwrap() else {
+        panic!("expected a pipeline wake");
+    };
+    assert_eq!(queued, selection);
+    assert!(recv.try_recv().is_err());
+    pending.store(false, Ordering::Release);
+    wake();
+    assert!(matches!(recv.try_recv(), Ok(Input::PipelineWake(..))));
 }
 
 impl Worker {
@@ -113,6 +146,9 @@ impl Worker {
                     pipeline: None,
                     prepared_window: None,
                     window_watch: None,
+                    window_selection: None,
+                    #[cfg(test)]
+                    fixture_window: Ok(()),
                     window_canvas: None,
                     options: None,
                     admitted: false,
@@ -130,6 +166,11 @@ impl Worker {
             thread: Some(thread),
             done,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_window(&self, selection: Selection, state: Result<(), Reason>, notify: bool) {
+        self.inputs.send(Input::FixtureWindow(selection, state, notify)).ok().unwrap();
     }
 }
 
@@ -219,6 +260,9 @@ struct Session {
     pipeline: Option<Box<dyn CapturePipeline>>,
     prepared_window: Option<Result<WindowSource, Reason>>,
     window_watch: Option<window::WindowWatch>,
+    window_selection: Option<Selection>,
+    #[cfg(test)]
+    fixture_window: Result<(), Reason>,
     window_canvas: Option<(u32, u32)>,
     options: Option<Options>,
     admitted: bool,
@@ -272,18 +316,32 @@ impl Session {
                     };
                     send(&updates, selection, event, true);
                 }
-                Ok(Input::Window(selection, event)) => {
-                    if self.window_watch.is_some() {
-                        if event == WorkerEvent::TargetClosed {
-                            self.running = None;
+                Ok(Input::Window(selection, event)) if self.window_selection == Some(selection) => {
+                    self.window_event(&updates, selection, event);
+                }
+                Ok(Input::Window(..)) => {}
+                #[cfg(test)]
+                Ok(Input::FixtureWindow(selection, state, notify)) => {
+                    self.fixture_window = state;
+                    if notify && self.window_selection == Some(selection) {
+                        let event = match self.fixture_window {
+                            Err(Reason::TargetMinimized) => Some(window::Notification::MinimizedAt(availability_ticks())),
+                            Err(Reason::TargetClosed) => Some(window::Notification::Closed),
+                            _ => None,
+                        };
+                        if let Some(event) = event {
+                            self.window_event(&updates, selection, event);
                         }
-                        send(&updates, selection, Some(event), false);
                     }
                 }
-                Ok(Input::PipelineWake(selection)) if self.running == Some(selection) => {
-                    self.step(&updates);
+                Ok(Input::PipelineWake(selection, pending)) => {
+                    pending.store(false, Ordering::Release);
+                    if self.running == Some(selection)
+                        && self.pipeline.as_ref().is_some_and(|video| !video.admitting())
+                    {
+                        self.step(&updates);
+                    }
                 }
-                Ok(Input::PipelineWake(_)) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => self.step(&updates),
                 Ok(Input::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -296,9 +354,34 @@ impl Session {
         }
     }
 
+    fn window_event(&mut self, updates: &WorkerUpdates, selection: Selection, event: window::Notification) {
+        use window::Notification::*;
+        match event {
+            MinimizedAt(tick) if self.check_window() != Err(Reason::TargetClosed) => {
+                send_minimized(updates, selection, tick);
+            }
+            Closed | MinimizedAt(_) => {
+                self.running = None;
+                self.window_selection = None;
+                send(updates, selection, Some(WorkerEvent::TargetClosed), false);
+            }
+            MonitorFailed(reason) => {
+                eprintln!("record: {reason:?}");
+                send(updates, selection, Some(WorkerEvent::Warning(Some(reason))), false);
+            }
+        }
+    }
+
     fn step(&mut self, updates: &WorkerUpdates) {
         if let (Some(selection), Some(video)) = (self.running, &mut self.pipeline) {
-            let mut notify = |event| send(updates, selection, Some(event), false);
+            let observing = video.admitting().then(availability_ticks);
+            let mut notify = |event| {
+                if event == WorkerEvent::TargetMinimized && let Some(tick) = observing {
+                    send_minimized(updates, selection, tick);
+                } else {
+                    send(updates, selection, Some(event), false);
+                }
+            };
             match guard(|| video.step(&mut notify)) {
                 Ok(true) => {}
                 Ok(false) => self.running = None,
@@ -339,6 +422,10 @@ impl Session {
             }
             Effect::Reserve { target, options } => {
                 self.hooks.require_media_foundation()?;
+                #[cfg(test)]
+                if self.hooks.is_fixture() && matches!(target, Target::Window { .. }) {
+                    self.window_selection = Some(selection);
+                }
                 let target = self
                     .target
                     .as_ref()
@@ -347,10 +434,18 @@ impl Session {
                 let mut bounds = target.bounds;
                 let prepared_window = match &target.source {
                     PreparedSource::Window(window) => {
+                        self.window_selection = Some(selection);
+                        let closed = wake.clone();
+                        window.wake_on_close(move || {
+                            let _ = closed.send(Input::Window(selection, window::Notification::Closed));
+                        });
                         let events = wake.clone();
-                        self.window_watch = Some(window.watch(move |event| {
+                        match window.watch(move |event| {
                             let _ = events.send(Input::Window(selection, event));
-                        })?);
+                        }) {
+                            Ok(watch) => self.window_watch = Some(watch),
+                            Err(reason) => eprintln!("record: {reason:?}"),
+                        }
                         let source = window
                             .check_available()
                             .and_then(|()| window.prepare(options.cursor, None));
@@ -375,7 +470,7 @@ impl Session {
             Effect::PrepareMedia(options) => {
                 self.running = Some(selection);
                 self.options = Some(options);
-                match self.prepare_pipeline(selection, wake) {
+                match self.prepare_pipeline(selection, wake, notify) {
                     Ok(()) => {}
                     Err(Reason::TargetMinimized) => notify(TargetMinimized),
                     Err(reason) => return Err(reason),
@@ -386,7 +481,7 @@ impl Session {
             Effect::StartAdmission | Effect::ResumeAdmission => {
                 self.check_window()?;
                 if self.pipeline.is_none() {
-                    self.prepare_pipeline(selection, wake)?;
+                    self.prepare_pipeline(selection, wake, notify)?;
                     self.check_window()?;
                 }
                 let pipeline = self.pipeline.as_mut().expect("prepared pipeline");
@@ -401,6 +496,7 @@ impl Session {
             }
             Effect::Stop => {
                 self.running = None;
+                self.window_selection = None;
                 self.window_watch = None;
                 if let Some(pipeline) = &mut self.pipeline {
                     pipeline.stop(notify)?;
@@ -431,6 +527,7 @@ impl Session {
             }
             Effect::Discard | Effect::DiscardEmpty => {
                 self.running = None;
+                self.window_selection = None;
                 self.window_watch = None;
                 self.prepared_window = None;
                 if effect == Effect::Discard
@@ -459,6 +556,7 @@ impl Session {
             }
             Effect::Quiesce => {
                 self.running = None;
+                self.window_selection = None;
                 self.window_watch = None;
                 self.prepared_window = None;
                 if self.closed.as_ref().is_some_and(|close| !close.finished) {
@@ -510,6 +608,10 @@ impl Session {
     }
 
     fn check_window(&self) -> Result<(), Reason> {
+        #[cfg(test)]
+        if self.hooks.is_fixture() && self.window_selection.is_some() {
+            return self.fixture_window.clone();
+        }
         if self
             .window_watch
             .as_ref()
@@ -527,6 +629,7 @@ impl Session {
         &mut self,
         selection: Selection,
         wake: &mpsc::Sender<Input>,
+        notify: &mut impl FnMut(WorkerEvent),
     ) -> Result<(), Reason> {
         let target = self
             .target
@@ -538,7 +641,12 @@ impl Session {
             .ok_or_else(|| diagnostic("prepare media", "The reservation is missing"))?;
         #[cfg(test)]
         if self.hooks.is_fixture() {
-            self.pipeline = Some(Box::new(fixture::Fixture::prepare(recording, &self.hooks)?));
+            self.check_window()?;
+            let mut fixture = fixture::Fixture::prepare(recording, &self.hooks)?;
+            if matches!(target.request, Target::Window { .. }) {
+                fixture.watch_file(pipeline_waker(wake.clone(), selection));
+            }
+            self.pipeline = Some(Box::new(fixture));
             return Ok(());
         }
         let options = self.options.expect("accepted options");
@@ -552,11 +660,9 @@ impl Session {
         };
         let mut pipeline =
             Pipeline::prepare(target, options, recording, &self.hooks, prepared_window)?;
-        if self.window_watch.is_some() {
-            let wake = wake.clone();
-            pipeline.set_paused_waker(move || {
-                let _ = wake.send(Input::PipelineWake(selection));
-            });
+        if matches!(target.source, PreparedSource::Window(_)) {
+            pipeline.set_paused_waker(pipeline_waker(wake.clone(), selection));
+            pipeline.report_audio_warning(notify);
         }
         self.pipeline = Some(Box::new(pipeline));
         Ok(())
@@ -596,6 +702,16 @@ fn send(updates: &WorkerUpdates, selection: Selection, event: Option<WorkerEvent
         selection,
         event,
         settled,
+        minimized_at: None,
+    });
+}
+
+fn send_minimized(updates: &WorkerUpdates, selection: Selection, tick: u64) {
+    updates.send(WorkerUpdate {
+        selection,
+        event: Some(WorkerEvent::TargetMinimized),
+        settled: false,
+        minimized_at: Some(tick),
     });
 }
 

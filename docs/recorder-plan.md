@@ -118,15 +118,20 @@ The recorder drops the negative-start priming packet and leaves the first AAC bl
 
 R16 stop alignment also applies to uninterrupted takes. The end is rounded up to a whole AAC block at or after both the requested video end and the samples already fed. The last picture holds to that shared endpoint.
 
-R16b installs process-filtered, out-of-context WinEvent hooks on a message-loop thread at Accept and
-filters events to the selected HWND and its window object. Minimize, hide and cloak requests use the
-R16 checkpoint path. Restore, show and uncloak leave the take paused. The worker checks
+R16b installs out-of-context WinEvent hooks at Accept and filters events to the selected HWND and
+its window object. Minimize and cloak hooks listen across processes so shell actions can reach the
+recorder. Hide and destroy hooks are process-filtered. The running WGC source can also request the
+R16 pause when capture observes unavailability. Restore, show and uncloak leave the take paused,
+including after brief hide/re-show transitions. An explicit Resume supersedes older pause edges.
+The worker checks
 `IsIconic`, `IsWindowVisible` and `DWMWA_CLOAKED` at Accept and before starting or resuming media.
 An unavailable window at Accept reserves the selected canvas and defers media setup until an explicit
 Resume after restore. A Resume while unavailable sends a new Paused status with `TargetMinimized`
-before media admission opens. Destroy uses R14d's Stop path, even if capture never started. A sealed
-window pause waits for window, file, sound-loss and control events, with a one-shot stall deadline only while
-disk writes are outstanding. The hooks are released when the take terminates.
+before media admission opens. Both WinEvent destruction and WGC item closure use R14d's Stop path,
+even if capture never started. A sealed window pause waits for window, file, sound-loss and control
+events, with a one-shot stall deadline while disk writes are outstanding. Pause checkpoint work
+still uses bounded timed waits, and display/region pauses retain the 200 ms worker cadence. The
+monitor is signaled separately from its message queue and releases its hooks on exit.
 
 R15 sync measurement (10 December 2026, reference desktop, 143.975 Hz, Sound BlasterX G6). An earlier test measured the clip's click minus flash and saw the sound 20 to 110 ms early. Traces of both tracks against absolute QPC showed the recorder placed every AAC sample within 1 ms of its loopback stamp and every picture at its WGC `SystemRelativeTime`. The test's reference was wrong: it took the paint call as the flash time, but the compositor shows a GDI paint 10 to 35 ms later. The trace also found a recorder fault: WGC without `MinUpdateInterval` delivers at most about 60 pictures a second, every third composition at 144 Hz. Each session has its own phase, so a change could be stamped up to two refreshes late, and the 120 fps and display-rate options could not be reached. The sources now ask for every composition, as the S4 and S6 spikes did; the pacer applies the ceiling. The live test now takes the flash time from its own WGC session and the click time from a line fitted to the render clock's position reports. Its error is the clip's offset minus that reference offset. Across twelve display and region takes the error was +9.4 to +9.9 ms when the click stream was already playing at the gate. It was -0.5 to +1.0 ms (once -5.9 ms) when the stream started after the gate. Each take was checked live and again finished or recovered, with the same result. One earlier run with a single render-clock reading as the reference gave +17.1 ms. The +9 ms is the loopback stamps' offset from the render clock (S5: 5 to 13 ms). A new render stream's first two or three loopback packets carry stamps about 8 ms earlier than the steady ones. That step is under the ring's one-second threshold, so R11 slews it out at 500 ppm or less over about 20 s instead of splicing.
 

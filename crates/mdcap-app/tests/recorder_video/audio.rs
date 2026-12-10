@@ -40,6 +40,12 @@ impl Click {
         }
     }
 
+    fn play(self) {
+        self.trigger.send(()).unwrap();
+        self.due.recv_timeout(TIMEOUT).unwrap();
+        self.render.join().unwrap().expect("render clock fit");
+    }
+
     /// Flashes the window when the click reaches the render clock's play position, and
     /// returns the reference A/V offset in 100 ns units: when the click was due on the render
     /// clock minus when the compositor first showed the flash (`probe`).
@@ -811,7 +817,7 @@ fn live_r16b_window_minimize_restore_resume() {
     accept_sound(&mut recorder, selection, Sound::System);
     let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level.is_some());
 
-    window.minimize();
+    window.minimize_from_another_process();
     let paused = recorder.until(|s| {
         s.phase == Phase::Paused
             && s.durable.end_100ns > before.durable.end_100ns
@@ -828,7 +834,8 @@ fn live_r16b_window_minimize_restore_resume() {
     let paused_wall = Instant::now();
     window.restore();
     window.flash(true);
-    thread::sleep(Duration::from_secs(3));
+    Click::start(false).play();
+    thread::sleep(Duration::from_secs(3).saturating_sub(paused_wall.elapsed()));
     let restored = recorder.request(Command::Snapshot);
     assert_eq!(restored.phase, Phase::Paused);
     assert_eq!(restored.reason, Some(Reason::TargetMinimized));
@@ -868,7 +875,9 @@ fn live_r16b_window_minimize_restore_resume() {
     );
     assert!(luma[resumed_index - 1].1 < 235.0);
     assert!(luma[resumed_index].1 > 235.0, "first resumed picture was stale");
-    assert_eq!(decoded_sound(&clip).len() as u64, audio.end());
+    let decoded = decoded_sound(&clip);
+    assert_eq!(decoded.len() as u64, audio.end());
+    assert_eq!(click_onset(&decoded), None, "the pause-only signal leaked into the clip");
     assert!(audio.samples.windows(2).all(|pair| {
         pair[0].time + u64::from(pair[0].duration) == pair[1].time
     }));

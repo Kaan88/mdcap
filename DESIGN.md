@@ -483,11 +483,15 @@ keeping a reference in view.
 - **Target:** a region of a display, a window (followed), or a whole display.
 - **Window availability:** minimizing, hiding or cloaking the target closes admission through the
   same checkpoint path as Pause. This includes windows that hide to the tray. Status reports
-  `TargetMinimized` for an automatic pause and preserves an existing manual pause. Restoring makes
+  `TargetMinimized` for an automatic pause. The tray and visible bar show the reason, and an
+  existing manual pause keeps its reason. Apps that briefly hide and re-show, for instance during
+  a fullscreen transition, also need an explicit Resume. Restoring makes
   Resume possible. A Resume while the target is still unavailable returns to Paused with
   `TargetMinimized` before admitting media. A window already unavailable at Accept starts paused
   with media setup deferred until Resume. Destroying the window stops the take and saves its
-  playable prefix, including during a pause. This policy applies only to window targets.
+  playable prefix, including during a pause. Sealed window pauses wait on events and the disk
+  stall deadline for outstanding writes. Checkpoint preparation uses bounded timed waits.
+  Display and region pauses retain their 200 ms capture-worker maintenance check.
 - **Frames** come from the compositor on the GPU and stay there: capture texture, colour
   conversion and scaling by the video processor, hardware encoder. No frame crosses to main
   memory. Frames are stamped with the time the compositor made them, so the file plays back at

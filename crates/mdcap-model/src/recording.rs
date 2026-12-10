@@ -223,9 +223,6 @@ impl Reason {
     pub fn window_start_notice(&self) -> Option<&'static str> {
         match self {
             Self::TargetClosed => Some("The window closed before recording started."),
-            Self::TargetMinimized => {
-                Some("The window is minimized or hidden. Restore it to start recording.")
-            }
             _ => None,
         }
     }
@@ -379,8 +376,7 @@ pub enum WorkerEvent {
     },
     /// The capture target changed or closed. Stops the recording and keeps the prefix.
     TargetClosed,
-    /// The window became unavailable before admission opened.
-    /// The recorded window was minimized. Pauses until the user resumes explicitly.
+    /// The window became minimized, hidden or cloaked. Requires an explicit Resume.
     TargetMinimized,
     /// Stop and keep the take after the controls grace period expires.
     ControlsUnavailableStop,
@@ -770,6 +766,9 @@ impl Recorder {
     }
 
     fn begin_discard(&mut self, effect: Effect) -> Effect {
+        if self.status.reason == Some(Reason::TargetMinimized) {
+            self.status.reason = None;
+        }
         self.pending_completion = None;
         self.status.discard_confirmation = None;
         self.status.phase = Phase::Discarding;
@@ -971,12 +970,7 @@ impl Recorder {
                 }
                 // A warning update never erases a typed notice the user has yet to see.
                 let current = self.status.reason.as_ref();
-                let keep = (controls_failure && current == Some(&Reason::TargetMinimized)) || if reason.is_some() {
-                    current.is_some_and(Reason::is_stop_notice)
-                } else {
-                    current.is_some_and(Reason::is_notice)
-                };
-                if !keep {
+                if !current.is_some_and(Reason::is_notice) {
                     self.status.reason = reason;
                 }
                 Ok(None)

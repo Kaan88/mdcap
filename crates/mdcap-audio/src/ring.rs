@@ -193,9 +193,14 @@ mod tests {
                 ring.close();
             }
             ring.wake_on_close(move || wake.send(()).unwrap());
+            if already_closed {
+                assert_eq!(observed.try_recv(), Ok(()));
+            } else {
+                assert!(observed.try_recv().is_err());
+            }
             ring.close();
             ring.close();
-            assert_eq!(observed.try_iter().count(), 1);
+            assert_eq!(observed.try_iter().count(), usize::from(!already_closed));
         }
     }
 
