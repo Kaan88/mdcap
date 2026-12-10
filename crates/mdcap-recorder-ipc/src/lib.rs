@@ -607,6 +607,16 @@ impl PipeConn {
         self.io(Some(buffer), None, INFINITE, Some(signal))
     }
 
+    /// Block on a pipe read, a command event, or a deadline.
+    pub fn read_or_signal_timeout(
+        &self,
+        buffer: &mut [u8],
+        signal: &Signal,
+        timeout_ms: u32,
+    ) -> io::Result<usize> {
+        self.io(Some(buffer), None, timeout_ms, Some(signal))
+    }
+
     /// Read with a bounded wait, cancelling and settling on timeout.
     pub fn read_timeout(&self, buffer: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
         self.io(Some(buffer), None, timeout_ms, None)
@@ -918,6 +928,29 @@ mod tests {
     use std::{sync::mpsc, thread};
 
     #[test]
+    fn pipe_name_rebinds_with_old_client_handle_open() {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let (_, name) = recorder_names(Some(&format!(
+            "old-client-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+        .unwrap();
+        let mut server = PipeServer::bind(&name).unwrap();
+        let client = connect_recorder(&name, 0).unwrap();
+        let server_conn = server.accept().unwrap();
+        server_conn.shutdown();
+        drop(server_conn);
+        drop(server);
+        let new_server = PipeServer::bind(&name);
+        drop(client);
+        assert!(
+            new_server.is_ok(),
+            "old client handle prevented pipe rebind"
+        );
+    }
+
+    #[test]
     fn fallback_only_for_denied_breakaway_outside_kill_on_close_job() {
         assert!(may_retry_without_breakaway(false, true));
         assert!(!may_retry_without_breakaway(true, true));
@@ -951,11 +984,7 @@ mod tests {
         }
         .unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::launcher_probe_parent",
-            ])
+            .args(["--ignored", "--exact", "tests::launcher_probe_parent"])
             .env("MDCAP_LAUNCH_PREFIX", &prefix)
             .env("MDCAP_LAUNCH_JOB", &job_name)
             .creation_flags(CREATE_NO_WINDOW.0)
@@ -981,6 +1010,99 @@ mod tests {
     }
 
     #[test]
+    fn recorder_survives_closing_the_kill_on_close_picker_job() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            SetInformationJobObject,
+        };
+        let prefix = std::env::temp_dir().join(format!("mdcap-survival-{}", std::process::id()));
+        let gate = prefix.with_extension("gate");
+        let ready = prefix.with_extension("ready");
+        let release = prefix.with_extension("release");
+        let result = prefix.with_extension("result");
+        for path in [&gate, &ready, &release, &result] {
+            let _ = std::fs::remove_file(path);
+        }
+        let name = wide(&format!("Local\\mdcap-survival-{}", std::process::id()));
+        let job = Handle(unsafe { CreateJobObjectW(None, PCWSTR(name.as_ptr())) }.unwrap());
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .unwrap();
+        let mut picker = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::survival_probe_picker"])
+            .env("MDCAP_LAUNCH_PREFIX", &prefix)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        unsafe { AssignProcessToJobObject(job.0, HANDLE(picker.as_raw_handle())) }.unwrap();
+        std::fs::write(&gate, b"go").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let started = ready.exists();
+        drop(job);
+        let _ = picker.wait();
+        std::fs::write(&release, b"go").unwrap();
+        while !result.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let survived = result.exists();
+        for path in [&gate, &ready, &release, &result] {
+            let _ = std::fs::remove_file(path);
+        }
+        assert!(
+            started && survived,
+            "recorder did not survive the picker job closing"
+        );
+    }
+
+    #[test]
+    #[ignore = "launched by process survival test"]
+    fn survival_probe_picker() {
+        let prefix = std::path::PathBuf::from(std::env::var_os("MDCAP_LAUNCH_PREFIX").unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !prefix.with_extension("gate").exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let args = [
+            "--ignored".into(),
+            "--exact".into(),
+            "tests::survival_probe_recorder".into(),
+        ];
+        let _recorder = start_recorder_process(&std::env::current_exe().unwrap(), &args).unwrap();
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "launched by process survival test"]
+    fn survival_probe_recorder() {
+        let prefix = std::path::PathBuf::from(std::env::var_os("MDCAP_LAUNCH_PREFIX").unwrap());
+        std::fs::write(prefix.with_extension("ready"), b"ready").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !prefix.with_extension("release").exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if prefix.with_extension("release").exists() {
+            std::fs::write(prefix.with_extension("result"), b"alive").unwrap();
+        }
+    }
+
+    #[test]
     fn recorder_falls_back_in_an_external_non_killing_job() {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
         use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
@@ -993,11 +1115,7 @@ mod tests {
         // SAFETY: the named test job's handle is owned and closed locally.
         let job = Handle(unsafe { CreateJobObjectW(None, PCWSTR(wide_name.as_ptr())) }.unwrap());
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::launcher_probe_parent",
-            ])
+            .args(["--ignored", "--exact", "tests::launcher_probe_parent"])
             .env("MDCAP_LAUNCH_PREFIX", &prefix)
             .env("MDCAP_LAUNCH_JOB", &name)
             .env("MDCAP_LAUNCH_FALLBACK", "yes")
@@ -1049,11 +1167,7 @@ mod tests {
         }
         .unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::launcher_probe_parent",
-            ])
+            .args(["--ignored", "--exact", "tests::launcher_probe_parent"])
             .env("MDCAP_LAUNCH_PREFIX", &prefix)
             .env("MDCAP_LAUNCH_JOB", &name)
             .env("MDCAP_LAUNCH_DENIED", "yes")
@@ -1402,4 +1516,3 @@ mod tests {
         assert!(!process_identity_is_alive(identity));
     }
 }
-

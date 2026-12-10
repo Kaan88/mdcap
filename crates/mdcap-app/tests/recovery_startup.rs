@@ -28,6 +28,56 @@ const FIXTURE: &[u8] =
 const TIMEOUT: Duration = Duration::from_secs(10);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[test]
+fn controls_stop_notice_survives_until_tray_acknowledges() {
+    let root = Library::new();
+    let marker = root.path.join("controls-failsafe-notice");
+    fs::write(&marker, b"controls-unavailable-stop\n").unwrap();
+    assert!(root.run_startup(false).contains(&Event::ControlsUnavailableStop));
+    assert!(marker.exists());
+    assert!(root.startup().contains(&Event::ControlsUnavailableStop));
+    assert!(!marker.exists());
+    assert!(!root.startup().contains(&Event::ControlsUnavailableStop));
+}
+
+#[test]
+fn unrelated_controls_marker_is_not_removed_or_reported_and_offers_are_acknowledged() {
+    for directory in [false, true] {
+        let root = Library::new();
+        let marker = root.path.join("controls-failsafe-notice");
+        if directory { fs::create_dir(&marker).unwrap(); } else { fs::write(&marker, b"controls-unavailable-stop?").unwrap(); }
+        let recording = take(&root.path, FIXTURE);
+        let id = recording.id;
+        recording.release();
+        let events = root.startup();
+        assert!(events.iter().any(|event| matches!(event, Event::Recovered(found, _) if *found == id)));
+        assert!(!events.contains(&Event::ControlsUnavailableStop));
+        assert!(marker.exists());
+        assert!(root.startup().is_empty());
+    }
+}
+
+#[test]
+fn locked_controls_notice_does_not_prevent_offer_acknowledgement() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = Library::new();
+    let marker = root.path.join("controls-failsafe-notice");
+    fs::write(&marker, b"controls-unavailable-stop\n").unwrap();
+    let locked = fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&marker).unwrap();
+    let recording = take(&root.path, FIXTURE);
+    let id = recording.id;
+    recording.release();
+    let first = root.startup();
+    assert!(first.iter().any(|event| matches!(event, Event::Recovered(found, _) if *found == id)));
+    assert!(first.contains(&Event::ControlsUnavailableStop));
+    assert!(first.iter().any(|event| matches!(event, Event::Diagnostic(detail) if detail.contains("could not remove controls notice"))));
+    assert!(marker.exists());
+    drop(locked);
+    let second = root.startup();
+    assert_eq!(second, vec![Event::ControlsUnavailableStop]);
+    assert!(!marker.exists());
+}
+
 struct Library {
     path: PathBuf,
     instance: String,
@@ -324,6 +374,81 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
 }
 
 #[test]
+fn replayed_recovery_spawns_a_detached_completion_that_exports() {
+    let root = Library::new();
+    let take = take(&root.path, FIXTURE);
+    let id = take.id;
+    take.release();
+    // Simulate a startup that recovered the clip and exited before handing it off.
+    mdcap_library::recover_startup_recordings(&root.path, &mdcap_library::SystemFreeSpace, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        mdcap_library::pending_recovery_offers(&root.path).unwrap()[0].0,
+        id
+    );
+    assert!(!root.path.join("exports").exists());
+
+    // The real helper calls completion::spawn and immediately drops the process handle.
+    assert_recovered(&root.startup(), id);
+    assert_detached_export(&root, id);
+}
+
+#[test]
+fn startup_retries_a_finished_recording_with_only_a_journal_obligation() {
+    let root = Library::new();
+    let take = take(&root.path, FIXTURE);
+    let id = take.id;
+    let close = mdcap_library::CloseReport {
+        status: mdcap_library::RecFileStatus::default(),
+        finished: true,
+    };
+    let finished =
+        mdcap_library::finish_recording(&root.path, take, &close, &mdcap_library::SystemFreeSpace)
+            .unwrap()
+            .unwrap();
+    // No mutable copy receipt exists until completion starts.
+    assert!(
+        !finished
+            .path
+            .with_file_name(mdcap_library::PENDING)
+            .exists()
+    );
+    assert!(
+        mdcap_library::pending_recovery_offers(&root.path)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(root.startup().is_empty());
+    assert_detached_export(&root, id);
+}
+
+fn assert_detached_export(root: &Library, id: CaptureId) {
+    let deadline = Instant::now() + TIMEOUT;
+    let destination = root.path.join("exports");
+    loop {
+        let log = fs::read_to_string(root.path.join("journal.txt")).unwrap();
+        if let Some(copy) =
+            log.lines()
+                .find_map(|line| match mdcap_model::journal::decode_line(line) {
+                    Ok(mdcap_model::journal::Record::Exported {
+                        id: found, path, ..
+                    }) if found == id => Some(PathBuf::from(path)),
+                    _ => None,
+                })
+        {
+            assert_eq!(copy.parent(), Some(destination.as_path()));
+            let clip = mdcap_library::recording_clip(&root.path, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(fs::read(copy).unwrap(), fs::read(clip).unwrap());
+            break;
+        }
+        assert!(Instant::now() < deadline, "completion never exported {id}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn startup_replays_offers_and_warnings_until_they_are_acknowledged() {
     let root = Library::new();
     let first = take(&root.path, FIXTURE);
@@ -362,7 +487,9 @@ fn startup_labels_use_journal_time_when_the_clock_moves_back() {
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         time.year, time.month, time.day, time.hour, time.minute, time.second
     );
-    assert!(matches!(&events[0], Event::Recovered(found, label) if *found == id && *label == expected));
+    assert!(
+        matches!(&events[0], Event::Recovered(found, label) if *found == id && *label == expected)
+    );
 }
 
 #[test]

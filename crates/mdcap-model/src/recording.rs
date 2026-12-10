@@ -65,6 +65,9 @@ pub enum Sound {
     Application(ProcessIdentity),
 }
 
+/// Shared by recorder and tray so a recoverable device warning keeps its meaning on the wire.
+pub const DEVICE_SOUND_WARNING: &str = "The system sound device changed. Some audio may be missing.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub codec: Codec,
@@ -119,6 +122,10 @@ pub enum Command {
     Snapshot,
     /// Discover and subscribe as a passive watcher.
     Watch,
+    /// Verify the picker and recorder use the same canonical library.
+    CheckLibrary {
+        identity: String,
+    },
     Arm {
         attempt: AttemptId,
         monitor: u64,
@@ -200,12 +207,20 @@ pub enum Reason {
         detail: String,
         code: Option<i32>,
     },
+    /// The confirmed discard is durable and startup recovery can finish it.
+    DiscardPending {
+        operation: String,
+        detail: String,
+        code: Option<i32>,
+    },
     /// Free space fell below the recorder's floor. The recording ended normally and was kept.
     DiskLow { free_bytes: u64 },
     /// The capture target changed or closed.
     TargetClosed,
     /// The recorded window was minimized. The recording is paused until an explicit resume.
     TargetMinimized,
+    /// The controls failed and no tray reattached before the grace period elapsed.
+    ControlsUnavailable,
     /// The reason kind and raw payload fields reported by a newer recorder.
     Unknown { kind: String, fields: Vec<String> },
 }
@@ -217,22 +232,19 @@ impl Reason {
     pub fn window_start_notice(&self) -> Option<&'static str> {
         match self {
             Self::TargetClosed => Some("The window closed before recording started."),
-            Self::TargetMinimized => {
-                Some("The window is minimized or hidden. Restore it to start recording.")
-            }
             _ => None,
         }
     }
 
     /// A typed notice from the worker rather than a diagnostic or an unreadable newer reason.
     pub fn is_stop_notice(&self) -> bool {
-        matches!(self, Self::DiskLow { .. } | Self::TargetClosed)
+        matches!(self, Self::DiskLow { .. } | Self::TargetClosed | Self::ControlsUnavailable)
     }
 
     pub fn is_notice(&self) -> bool {
         matches!(
             self,
-            Self::DiskLow { .. } | Self::TargetClosed | Self::TargetMinimized
+            Self::DiskLow { .. } | Self::TargetClosed | Self::TargetMinimized | Self::ControlsUnavailable
         )
     }
 }
@@ -263,8 +275,11 @@ pub struct Status {
     pub kept_100ns: Option<u64>,
     /// Recent sound level in percent (0 to 100), when the recording has sound.
     pub sound_level: Option<u8>,
+    /// The recorder could not provide usable on-screen controls during this take.
+    pub controls_unavailable: bool,
     /// Why requested system sound is missing or incomplete.
     pub sound_warning: Option<String>,
+
 }
 
 impl Status {
@@ -370,13 +385,13 @@ pub enum WorkerEvent {
     },
     /// The capture target changed or closed. Stops the recording and keeps the prefix.
     TargetClosed,
-    /// The window became unavailable before admission opened.
-    StartWindowUnavailable,
-    /// The recorded window was minimized. Pauses until the user resumes explicitly.
+    /// The window became minimized, hidden or cloaked. Requires an explicit Resume.
     TargetMinimized,
+    /// Stop and keep the take after the controls grace period expires.
+    ControlsUnavailableStop,
     /// Recent sound level in percent. Values above 100 are clamped. The worker rate-limits to a
     /// few updates per second and the owner coalesces pushes to clients.
-    SoundLevel(u8),
+    SoundLevel(Option<u8>),
     /// System sound is unavailable or incomplete. Video can still be kept.
     SoundWarning(String),
 }
@@ -426,7 +441,9 @@ impl Recorder {
                 reason: None,
                 kept_100ns: None,
                 sound_level: None,
+                controls_unavailable: false,
                 sound_warning: None,
+
             },
             initial_monitor: None,
             target: None,
@@ -442,6 +459,11 @@ impl Recorder {
 
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    /// The accepted recording options, if a take has been accepted.
+    pub fn options(&self) -> Option<Options> {
+        self.options
     }
 
     /// The current target, including retargets accepted by the state machine.
@@ -586,7 +608,7 @@ impl Recorder {
         match command {
             Unsupported => Err(ControlError::Unsupported),
             Malformed => Err(ControlError::MalformedRequest),
-            Snapshot | Watch => Ok(None),
+            Snapshot | Watch | CheckLibrary { .. } => Ok(None),
             Arm { attempt, monitor } => {
                 if self
                     .status
@@ -753,6 +775,9 @@ impl Recorder {
     }
 
     fn begin_discard(&mut self, effect: Effect) -> Effect {
+        if self.status.reason == Some(Reason::TargetMinimized) {
+            self.status.reason = None;
+        }
         self.pending_completion = None;
         self.status.discard_confirmation = None;
         self.status.phase = Phase::Discarding;
@@ -893,10 +918,13 @@ impl Recorder {
                 Ok(Some(self.stop_with(Reason::DiskLow { free_bytes })))
             }
             TargetClosed if is_active(phase) => Ok(Some(self.stop_with(Reason::TargetClosed))),
-            StartWindowUnavailable if matches!(phase, Phase::Starting | Phase::Running) => {
-                Ok(Some(self.stop_with(Reason::TargetMinimized)))
+            ControlsUnavailableStop if is_active(phase) => {
+                Ok(Some(self.stop_with(Reason::ControlsUnavailable)))
             }
             TargetMinimized if matches!(phase, Phase::Starting | Phase::Running) => {
+                if phase == Phase::Starting && self.status.desired == Some(DesiredState::Paused) {
+                    return Ok(None);
+                }
                 self.status.desired = Some(DesiredState::Paused);
                 // Replaces a diagnostic warning, but never a stop notice.
                 if !self
@@ -920,15 +948,14 @@ impl Recorder {
             }
             SoundLevel(level)
                 if matches!(phase, Phase::Starting | Phase::Running | Phase::Paused)
-                    && self.status.sound_warning.is_none()
                     && self
                         .options
                         .is_some_and(|options| options.sound != Sound::Off) =>
             {
-                self.status.sound_level = Some(level.min(100));
+                self.status.sound_level = level.map(|level| level.min(100));
                 Ok(None)
             }
-            DiskLow { .. } | TargetClosed | TargetMinimized | SoundLevel(_)
+            DiskLow { .. } | TargetClosed | TargetMinimized | ControlsUnavailableStop | SoundLevel(_)
                 if self.options.is_some() =>
             {
                 // Late events racing a stop, a discard, a failure or an earlier pause, and levels
@@ -945,14 +972,13 @@ impl Recorder {
                         | Phase::Finalizing
                 ) =>
             {
+                let controls_failure = matches!(&reason, Some(Reason::Diagnostic { operation, .. }) if operation == "recording controls");
+                if controls_failure {
+                    self.status.controls_unavailable = true;
+                }
                 // A warning update never erases a typed notice the user has yet to see.
                 let current = self.status.reason.as_ref();
-                let keep = if reason.is_some() {
-                    current.is_some_and(Reason::is_stop_notice)
-                } else {
-                    current.is_some_and(Reason::is_notice)
-                };
-                if !keep {
+                if !current.is_some_and(Reason::is_notice) {
                     self.status.reason = reason;
                 }
                 Ok(None)

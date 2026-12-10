@@ -34,6 +34,7 @@ pub(super) struct Fixture {
     close_before_start: bool,
     slow_pause_seal: bool,
     seal_at: Option<Instant>,
+    event_driven: bool,
 }
 
 impl Fixture {
@@ -67,7 +68,13 @@ impl Fixture {
             close_before_start: hooks.close_before_start(),
             slow_pause_seal: hooks.has_fault(fail::InjectedFault::SlowPauseSeal),
             seal_at: None,
+            event_driven: false,
         })
+    }
+
+    pub(super) fn watch_file(&mut self, wake: impl Fn() + Send + 'static) {
+        self.event_driven = true;
+        self.output.set_file_waker(wake);
     }
 
     fn picture(&mut self) -> Result<(), Reason> {
@@ -104,6 +111,14 @@ impl CapturePipeline for Fixture {
         self.started && !self.paused
     }
 
+    fn step_wait(&self) -> Option<Duration> {
+        if self.event_driven && !self.admitting() && self.seal_at.is_none() {
+            self.output.stall_wait()
+        } else {
+            Some(admission_wait(self.admitting()))
+        }
+    }
+
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
         if !self.admitting() {
             if self.seal_at.is_some_and(|at| Instant::now() >= at) {
@@ -131,6 +146,9 @@ impl CapturePipeline for Fixture {
     }
 
     fn pause(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        if !self.started || self.paused {
+            return Ok(());
+        }
         self.paused = true;
         if self.slow_pause_seal {
             self.seal_at = Some(Instant::now() + Duration::from_secs(5));

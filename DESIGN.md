@@ -474,9 +474,8 @@ keeping a reference in view.
    keeps running across it), only at stop, including stop while paused. The Paused reply accepts
    the command. The last-saved time shows when the checkpoint is recoverable. A crash can lose
    the AAC still buffered in the encoder (two blocks, or 42.7 ms, in the S4 measurement).
-   Stop and Discard can interrupt checkpoint preparation. Once the checkpoint is sealed,
-   the paused worker checks target liveness and file progress at 5 Hz. WGC holds its frame
-   pool (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
+   Stop and Discard can interrupt checkpoint preparation. WGC holds its frame pool
+   (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
    **Discard** asks once.
 5. The tray icon is red with the time while recording.
    If system sound is lost, the capture-excluded bar shows the warning. The tray reports it
@@ -485,6 +484,17 @@ keeping a reference in view.
 ### What is recorded
 
 - **Target:** a region of a display, a window (followed), or a whole display.
+- **Window availability:** minimizing, hiding or cloaking the target closes admission through the
+  same checkpoint path as Pause. This includes windows that hide to the tray. Status reports
+  `TargetMinimized` for an automatic pause. The tray and visible bar show the reason, and an
+  existing manual pause keeps its reason. Apps that briefly hide and re-show, for instance during
+  a fullscreen transition, also need an explicit Resume. Restoring makes
+  Resume possible. A Resume while the target is still unavailable returns to Paused with
+  `TargetMinimized` before admitting media. A window already unavailable at Accept starts paused
+  with media setup deferred until Resume. Destroying the window stops the take and saves its
+  playable prefix, including during a pause. Sealed window pauses wait on events and the disk
+  stall deadline for outstanding writes. Checkpoint preparation uses bounded timed waits.
+  Display and region pauses retain their 200 ms capture-worker maintenance check.
 - **Frames** come from the compositor on the GPU and stay there: capture texture, colour
   conversion and scaling by the video processor, hardware encoder. No frame crosses to main
   memory. Frames are stamped with the time the compositor made them, so the file plays back at
@@ -552,10 +562,25 @@ keeping a reference in view.
   five-minute run on this PC's device (Sound BlasterX G6) drifted +0.016 ppm against QPC. Still
   unexplained: a 384-frame hole in the device position when a tone starts, and one step in the
   clock offset.
-- **What the recorder must still do** (the spike does not): correct the rate smoothly, by
-  resampling slowly towards QPC, since the spike's 2 ms jumps would be heard as clicks; restart
-  the stream after a device or format change (the spike only keeps what it had); use a container
-  that can grow past 4 GB; and write the sound as it records, as the spike's file already does.
+- **Audio endpoint changes:** the recorder follows the Windows default render endpoint for
+  the Console role, the same role used for initial capture. A dedicated MTA thread owns
+  the loopback stream and its MMDevice and WASAPI session notification registrations.
+  Default changes, session disconnects and invalidated streams reopen on the current default.
+  If no default exists, device notifications wake the thread for another attempt. A failed
+  open with a transient error retries with a 250 ms to 5 s backoff, including while paused.
+  An unsupported mix format waits for a device notification. Setup waits up to 500 ms for
+  the first open. The video gate decides whether unavailable capture needs a warning and silence.
+  The audio worker keeps one 48 kHz stereo AAC encoder. It remixes by the endpoint's channel
+  layout and starts a fresh resampler and clock fit at the replacement rate. The old packet
+  end and the first usable replacement stamp measure the dropout on the common QPC timeline.
+  Silence already fed during the outage covers part of that same interval and advances the
+  same sample cursor. The tray shows one sound notice per take and reports missing system sound
+  when no endpoint opened. The meter returns when capture recovers.
+  Pausing keeps the AAC block and video IDR boundary. The endpoint may reopen in the background
+  and the audio worker uses the new format at resume, with paused time excluded.
+  A terminal close while running drains buffered AAC before reporting failure. Stop allows up to
+  500 ms for the final capture drain and close. A timeout produces a warning if the tail needed
+  silence padding. A recoverable WASAPI failure at the final drain uses the device-change warning.
 - **HDR:** on an HDR display the recording is SDR by default (converted as in
   [Colour and HDR](#colour-and-hdr)); "keep HDR" records HDR10 (10 bits, PQ, BT.2020).
   Followed windows currently use WGC's BGRA8 output. Measure HDR test cards and moves
@@ -650,6 +675,11 @@ Each finished screenshot is also written flat (annotations and redactions burned
 (default `{yyyy}-{MM}-{dd} {HH}.{mm}.{ss} {program}`; fields for the window title, the size and a
 counter). Deleting or moving these files does nothing to the library. The copy can be turned off,
 or limited to captures that were explicitly saved.
+
+An interrupted export can find a moved or deleted copy by file ID on its original NTFS or
+ReFS volume. If the original volume is unavailable or the copy cannot be verified, the export
+stays pending quietly. A per-recording **Copy to Videos again** editor action is a follow-up.
+It will create a new export only when requested for that take.
 
 ### Leaving the tool
 
@@ -1007,6 +1037,12 @@ and presented as layered windows with per-pixel alpha.
 The recording bar does not take focus, so its controls cannot currently be reached by keyboard;
 the recording hotkey and tray remain the keyboard-accessible stop routes.
 
+Owner decision: if the bar has a real presentation failure and no tray
+attaches or reattaches within approximately ten seconds, stop the recording normally and keep the
+file, never discard it. Preserve the reason so the tray can report it when it next attaches.
+Temporary hiding, including a minimized target or unavailable display geometry, does not trigger
+this fail-safe.
+
 What is not yet checked by a human (S1's manual checks): that an application's acrylic stays
 drawn and its menu stays open through hotkey, selection and close, and that the overlay's keys
 work over a normal and an elevated window. S1 measured that the foreground window did not change
@@ -1047,7 +1083,8 @@ mdcap exits.
 
 | Thread | Work |
 |---|---|
-| Resident (`mdcap.exe`, its only thread) | The message loop: hotkeys, tray, notifications, starting and waking children. Never blocks |
+| Resident (`mdcap.exe`, main thread) | The message loop: hotkeys, tray, notifications, starting and waking children. Never blocks |
+| Resident recorder watcher | Waits for recorder startup, control commands and pipe events. Request deadlines and bounded reconnects apply only while work is outstanding; otherwise its waits are indefinite. Shutdown signals the watcher and interrupts its pipe wait. |
 | Interface (each `mdcap-app` role) | The window loop and drawing; in `shot`, the GDI copy on the key, before any window. Never blocks: no file, no clipboard wait, no call into another program |
 | Capture (`shot`, `record`) | The GPU device, duplication and Windows.Graphics.Capture, created behind the overlay; in `shot`, one GPU step per display after the original is durable, and the rebuild with its 150 ms limit |
 | Library | The journal and files; one writer, so order is certain |

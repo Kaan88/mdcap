@@ -18,3 +18,4 @@ mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "dc
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "dc78d37ae378ccb4079315b2b2731093a3ace912" }
 # System interfaces only, at the version the toolkit locks. Features are named by each crate.
 windows = "=0.62.2"
+windows-core = "=0.62.2"

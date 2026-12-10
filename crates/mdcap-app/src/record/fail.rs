@@ -10,8 +10,8 @@ pub(super) fn effect_failure(effect: Effect, reason: Reason) -> WorkerEvent {
         {
             WorkerEvent::TargetClosed
         }
-        Effect::PrepareMedia(_) | Effect::StartAdmission if reason == Reason::TargetMinimized => {
-            WorkerEvent::StartWindowUnavailable
+        Effect::StartAdmission | Effect::ResumeAdmission if reason == Reason::TargetMinimized => {
+            WorkerEvent::TargetMinimized
         }
         Effect::Reserve { .. } => WorkerEvent::ReservationFailed(reason),
         Effect::Discard | Effect::DiscardEmpty => WorkerEvent::DiscardFailed(reason),

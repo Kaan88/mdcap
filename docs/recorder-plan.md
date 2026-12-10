@@ -86,7 +86,7 @@ R14d uses R6's BGRA8 window source and fixes the visible size at WGC session set
 | R15 (1.5 h) | Sound in the recorder: loopback to resampler and clock to AAC to mux, one common QPC start gate, early-audio staging, bounded reorder, both tracks reconciled at stop. Require at least 200 ms without loopback packets before filling live idle silence and keep the fill target at least the delivery latency behind now. Drain captured packets before filling the tail at stop. Feed silence in chunks of at most 100 ms, draining output between chunks. | `mdcap-app` (`record/audio.rs`) | R14d, R11, R12 | Flash and click clip, display target and a region target: at most 20 ms error live, finished and recovered; sound before or after the first frame; video never blocks on audio. | O |
 | R16 (1.5 h) | Pause and resume, full NOTES contract: pause at the end `B` of a whole 1,024-sample block; that block end is the video checkpoint AND the first resumed key's timestamp; resume both clocks at `max(now, due_qpc(B))` and stamp PCM continuously from the block end; late pre-pause AAC packets are still submitted; AAC encoder left running; drain only at stop (also stop while paused) with drained packets submitted before `finish`; no wall time in either clock. | `mdcap-app` (record) | R15 | Pause mid-GOP and mid-AAC unit, 10 s pause, static screen, silent; decoded end equals active duration; `late_resumes()==0` and `dropped_audio()==0`; kill while paused recovers the prefix. | O |
 | R16b (1 h) | Minimize auto-pause: a minimized window target auto-pauses and waits for explicit resume (R13b event), through R16's pause path. Hidden or cloaked windows count as minimized, including when apps such as Teams, Slack, Discord or Steam hide to the tray on close. | `mdcap-app` (`record/window.rs`) | R16, R14d | Minimize and restore a recorded window: gapless pause, resume on user action, clip valid. | O |
-| R17 (1 h) | Audio device change: invalidation or default-device change reopens, new clock segment, measured silence, warning; video continues. | `mdcap-audio`, `mdcap-app` | R15 | Inject unplug and a 44.1 kHz endpoint: one stereo track continues, gap counted once. | O |
+| R17 (1 h) | Audio device change: invalidation or default render change for the Console role reopens on the WASAPI thread. Start a fresh clock fit, cover the QPC gap with silence and warn once per take. Video and the 48 kHz stereo AAC track continue through outages. | `mdcap-audio`, `mdcap-app` | R15, R16 | Inject invalidation, default changes and an unavailable endpoint followed by 44.1 kHz mono. Check the active QPC gap, AAC continuity and pause boundary. | O |
 
 R14e starts the `recover-recordings` child at below-normal priority inside the resident's kill-on-close job when standby first reports ready. The child probes the recorder singleton and control pipe, then uses the marker lease for each take. The ordinary pass has a five-minute deadline. Comparing payloads against an existing published clip can run past the deadline in the child while it holds no journal lock. The final journal transaction has a bounded lock wait. Scanning and rewriting use background I/O priority. Journal-locked work uses ordinary I/O priority. A live recorder can defer the pass until the next resident startup. Named resident test instances can pass `--instance` and `--library` together to use their own namespace and temporary library.
 
@@ -110,13 +110,64 @@ journal lock times out, recovery completes the library entry.
 
 Clicking the active recovery notice opens its most recent recovered clip. The tray menu lists up to ten clips from the pass, newest first, using the journaled capture time in local time. If the notice has timed out or been dismissed, use the tray menu to open a clip from an old Action Center notification. A resident that supports offer acknowledgement passes `--ack-offer`. Its child waits for acknowledgement for up to 30 seconds. Unacknowledged offers stay pending for a compatible resident. The library remembers acknowledged warnings for unrecoverable takes until their markers are removed. Unrecoverable takes, retryable errors, and deferred passes are logged in `%LOCALAPPDATA%\mdcap\log\resident.log` by default, or at the path supplied with `--log`.
 
-R15 runs loopback, clock fit, resampling and AAC on an audio worker thread. The loopback opens at Accept so sound playing before the gate is staged in its ring. The common QPC gate trims it. Audio setup gets up to one additional second once video is ready. The media worker takes AAC packets without blocking and holds encoded pictures in a reorder queue until sound reaches their time, at most 400 ms or 32 MB. At stop the video end is rounded up to a whole AAC block, the worker drains late packets for the endpoint delivery window, pads the tail with silence and drains the encoder. Both tracks end at the same instant. A sound setup failure records video only. The capture-excluded bar shows sound loss during the take and the tray reports it after admission closes.
+R15 starts sound at Accept so playback before the gate is staged in the ring. The common QPC gate trims it. Audio setup gets up to one additional second once video is ready. The media worker takes AAC packets without blocking and holds encoded pictures in a reorder queue until sound reaches their time, at most 400 ms or 32 MB. At stop the video end is rounded up to a whole AAC block, the worker drains late packets for the endpoint delivery window, pads the tail with silence and drains the encoder. Both tracks end at the same instant. AAC encoder setup failure records video only. An unavailable endpoint preserves the AAC track with silence and background recovery. The capture-excluded bar shows sound warnings during the take and the tray reports them after admission closes.
 
 The owner accepted the current AAC priming behavior (18.5) based on R15's measurements.
 The recorder drops the negative-start priming packet and leaves the first AAC block
 (1,024 samples, about 21 ms) silent.
 
 R16 stop alignment also applies to uninterrupted takes. The end is rounded up to a whole AAC block at or after both the requested video end and the samples already fed. The last picture holds to that shared endpoint.
+
+R16b installs out-of-context WinEvent hooks at Accept and filters events to the selected HWND and
+its window object. Minimize and cloak hooks listen across processes so shell actions can reach
+the recorder. Hide and destroy are process-filtered. The running WGC source can also request the
+R16 pause when capture observes unavailability. Restore, show and uncloak leave the take paused,
+including after brief hide/re-show transitions. An explicit Resume supersedes older pause edges.
+The tray raises one notice per take. The tooltip and visible bar show the reason on later
+auto-pauses. Diagnostic warnings that arrive during an auto-pause are logged.
+The worker checks
+`IsIconic`, `IsWindowVisible` and `DWMWA_CLOAKED` at Accept and before starting or resuming media.
+An unavailable window at Accept reserves the selected canvas and defers media setup until an explicit
+Resume after restore. A Resume while unavailable sends a new Paused status with `TargetMinimized`
+before media admission opens. WinEvent destruction, WGC item closure and a signaled target-process
+handle use R14d's Stop path. The worker verifies the creation time on that same handle before
+using it. The process wait also covers target exits when WGC does not emit
+Closed, including deferred takes. A sealed window pause waits for window, file, sound-loss and control
+events, with a one-shot stall deadline while disk writes are outstanding. Pause checkpoint work
+still uses bounded timed waits, and display/region pauses retain the 200 ms worker cadence. The
+monitor is signaled separately from its message queue and releases its hooks on exit.
+
+R17 keeps the MMDevice subscription across reopens and registers a session disconnect callback
+for each stream. The callbacks signal events and the MTA thread performs the COM work. When
+invalidation and a default change arrive together, the selected endpoint ID filters a delayed
+notification for the endpoint already opened. During an outage the PCM worker wakes on QPC
+delivery deadlines to feed silence. Endpoint retries wake on device notifications. A QPC stamp
+on the replacement's first usable packet positions it on the same active sample timeline and
+closes the measured gap once. Already emitted idle PCM and the last packet end set the opening
+sample of that gap. Paused wall time is excluded by the R16 timeline. Pause, resume and stop
+can complete while a device COM call is pending.
+
+R17 waits up to 500 ms for the first open before releasing audio setup. The remaining take
+can use silence if the endpoint is unavailable or still opening. A failed open retries after
+250 ms, doubling to 5 s, while the system still offers a default or the default lookup itself
+fails transiently. A successful open or a definitive absence disarms the timer. A replacement
+uses the first valid stamp exactly, including gaps and overlaps inside the normal R11 deadband.
+The bar keeps the warning history while the meter follows current availability.
+
+On Stop, the PCM worker gives the supervisor 20 ms for its final packet drain and native Stop
+after the delivery window. A timeout uses the packets already in the ring and reports the
+fallback. Native calls run on the supervisor, which releases its resources when any pending
+call returns. If capture ends terminally during pause, the existing AAC encoder drains at the
+sealed cut. R16b's `set_paused_waker` registers `Audio::wake_on_capture_event` to receive the
+first warning and a terminal close.
+
+R17 live check on the reference desktop. Three takes switched between two 48 kHz stereo
+Console endpoints with `IPolicyConfig` while both played, and restored the original after
+each take. With mandatory FFmpeg decoding, the A/V errors against the WGC and render-clock
+reference were +1.308, +1.285 and +1.287 ms. Each clip had one continuous 48 kHz stereo
+track, two clock segments, zero late resumes and zero dropped AAC packets. Injected tests
+cover invalidation, the period with no endpoint, a 44.1 kHz mono replacement, and endpoint
+loss while paused.
 
 R15 sync measurement (10 December 2026, reference desktop, 143.975 Hz, Sound BlasterX G6). An earlier test measured the clip's click minus flash and saw the sound 20 to 110 ms early. Traces of both tracks against absolute QPC showed the recorder placed every AAC sample within 1 ms of its loopback stamp and every picture at its WGC `SystemRelativeTime`. The test's reference was wrong: it took the paint call as the flash time, but the compositor shows a GDI paint 10 to 35 ms later. The trace also found a recorder fault: WGC without `MinUpdateInterval` delivers at most about 60 pictures a second, every third composition at 144 Hz. Each session has its own phase, so a change could be stamped up to two refreshes late, and the 120 fps and display-rate options could not be reached. The sources now ask for every composition, as the S4 and S6 spikes did; the pacer applies the ceiling. The live test now takes the flash time from its own WGC session and the click time from a line fitted to the render clock's position reports. Its error is the clip's offset minus that reference offset. Across twelve display and region takes the error was +9.4 to +9.9 ms when the click stream was already playing at the gate. It was -0.5 to +1.0 ms (once -5.9 ms) when the stream started after the gate. Each take was checked live and again finished or recovered, with the same result. One earlier run with a single render-clock reading as the reference gave +17.1 ms. The +9 ms is the loopback stamps' offset from the render clock (S5: 5 to 13 ms). A new render stream's first two or three loopback packets carry stamps about 8 ms earlier than the steady ones. That step is under the ring's one-second threshold, so R11 slews it out at 500 ppm or less over about 20 s instead of splicing.
 

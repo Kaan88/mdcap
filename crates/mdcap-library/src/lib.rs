@@ -2275,6 +2275,13 @@ pub use recovery::{
     RecordingRecovery, RecoveredRecording, acknowledge_recovery_offers, pending_recovery_offers,
     recover_recordings, recover_startup_recordings,
 };
+mod completion;
+pub use completion::{
+    ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,
+    THUMBNAIL_ATTEMPTS, THUMBNAIL_FAILURES, claim_thumbnail, completion_log, export_recording,
+    has_export_receipts, mark_export_pending, note_thumbnail_failure, note_thumbnail_timeout,
+    pending_completions, recording_in_progress, sweep_export_stages, thumbnail_needed,
+};
 mod recording;
 mod verified_rewrite;
 pub use recording::{
@@ -2288,7 +2295,11 @@ mod disk;
 #[cfg(windows)]
 mod paths;
 #[cfg(windows)]
-use disk::{create_temp, reveal, same_volume, sync_dir};
+mod thumbnail;
+#[cfg(windows)]
+use disk::{create_temp, reveal, same_volume, sync_dir, volumes_share};
+#[cfg(windows)]
+pub use thumbnail::recording_thumbnail;
 #[cfg(not(windows))]
 mod disk {
     use super::*;
@@ -2305,14 +2316,18 @@ mod disk {
             .zip(fs::metadata(b).ok())
             .is_some_and(|(a, b)| a.dev() == b.dev())
     }
+    pub(super) fn volumes_share(a: &Path, b: &Path) -> Option<bool> {
+        use std::os::unix::fs::MetadataExt;
+        Some(fs::metadata(a).ok()?.dev() == fs::metadata(b).ok()?.dev())
+    }
     pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
         File::open(path)?.sync_all()
     }
 }
 #[cfg(not(windows))]
-use disk::{create_temp, reveal, same_volume, sync_dir};
+use disk::{create_temp, reveal, same_volume, sync_dir, volumes_share};
 #[cfg(windows)]
-pub use paths::{default_folder, local_fields, recordings_folder};
+pub use paths::{default_folder, local_fields, recording_export_stem, recordings_folder};
 
 /// Looks up a live capture and its kind in the journal. Deleted IDs are absent.
 pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::Capture>> {

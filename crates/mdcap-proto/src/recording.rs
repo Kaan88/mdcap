@@ -157,6 +157,10 @@ pub fn encode_request(request: &Request) -> Result<String, FrameError> {
         Command::Malformed => {}
         Command::Snapshot => line.field("snapshot"),
         Command::Watch => line.field("watch"),
+        Command::CheckLibrary { ref identity } => {
+            line.field("check-library");
+            line.token("library_identity", identity)?;
+        }
         Command::Arm { attempt, monitor } => {
             line.field("arm");
             line.field(attempt.0);
@@ -442,6 +446,12 @@ impl Line {
             let (warning, _) = escaped_prefix(warning, 512);
             let _ = write!(tail, "\tsound-warning\t{}", escape(warning));
         }
+        if status.controls_unavailable {
+            if tail.is_empty() {
+                tail.push_str("\t-");
+            }
+            tail.push_str("\tcontrols-unavailable");
+        }
         self.field(status.session.0);
         self.field(status.sequence);
         match status.selection {
@@ -471,15 +481,18 @@ impl Line {
                     operation,
                     detail,
                     code,
+                }
+                | Reason::DiscardPending {
+                    operation,
+                    detail,
+                    code,
                 },
             ) => {
-                self.field(
-                    if matches!(&status.reason, Some(Reason::DiscardFailed { .. })) {
-                        "discard-failed"
-                    } else {
-                        "reason"
-                    },
-                );
+                self.field(match &status.reason {
+                    Some(Reason::DiscardFailed { .. }) => "discard-failed",
+                    Some(Reason::DiscardPending { .. }) => "discard-pending",
+                    _ => "reason",
+                });
                 let code = code.map_or_else(|| "-".to_owned(), |code| code.to_string());
                 // Reserve the separators, code, optional tail and newline before adding text.
                 let budget = MAX_FRAME_BYTES
@@ -497,6 +510,7 @@ impl Line {
             }
             Some(Reason::TargetClosed) => self.field("target-closed"),
             Some(Reason::TargetMinimized) => self.field("target-minimized"),
+            Some(Reason::ControlsUnavailable) => self.field("controls-unavailable-stop"),
             Some(Reason::Unknown { kind, fields }) => {
                 self.unknown_token("reason_kind", kind, is_known_reason_kind(kind))?;
                 for field in fields {
@@ -620,6 +634,9 @@ impl<'line> Fields<'_, 'line> {
         Ok(match self.required_word("command")? {
             "snapshot" => Command::Snapshot,
             "watch" => Command::Watch,
+            "check-library" => Command::CheckLibrary {
+                identity: self.required_word("library_identity")?.to_owned(),
+            },
             "arm" => Command::Arm {
                 attempt: AttemptId(self.number("attempt")?),
                 monitor: self.number("monitor")?,
@@ -743,26 +760,31 @@ impl<'line> Fields<'_, 'line> {
             discard_confirmation: self.optional("confirmation", str::parse)?,
             reason: match self.optional_word("reason_kind")? {
                 None => None,
-                Some(kind @ ("reason" | "discard-failed")) => {
+                Some(kind @ ("reason" | "discard-failed" | "discard-pending")) => {
                     let operation = self.text("operation")?;
                     let detail = self.text("reason")?;
                     let code = self.optional("error_code", str::parse)?;
-                    Some(if kind == "discard-failed" {
-                        Reason::DiscardFailed {
+                    Some(match kind {
+                        "discard-failed" => Reason::DiscardFailed {
                             operation,
                             detail,
                             code,
-                        }
-                    } else {
-                        Reason::Diagnostic {
+                        },
+                        "discard-pending" => Reason::DiscardPending {
                             operation,
                             detail,
                             code,
-                        }
+                        },
+                        _ => Reason::Diagnostic {
+                            operation,
+                            detail,
+                            code,
+                        },
                     })
                 }
                 Some("target-closed") => Some(Reason::TargetClosed),
                 Some("target-minimized") => Some(Reason::TargetMinimized),
+                Some("controls-unavailable-stop") => Some(Reason::ControlsUnavailable),
                 Some("disk-low") if self.0.first().is_some_and(|f| f.parse::<u64>().is_ok()) => {
                     Some(Reason::DiskLow {
                         free_bytes: self.number("free_bytes")?,
@@ -793,6 +815,13 @@ impl<'line> Fields<'_, 'line> {
                 [_, "kept", duration, ..] => duration.parse().ok().filter(|&end| end > 0),
                 _ => None,
             },
+            controls_unavailable: matches!(
+                self.0,
+                [_, "controls-unavailable", ..]
+                    | [_, "sound-warning", _, "controls-unavailable", ..]
+                    | [_, "kept", _, "controls-unavailable", ..]
+                    | [_, "kept", _, "sound-warning", _, "controls-unavailable", ..]
+            ),
         })
     }
 }
@@ -800,7 +829,13 @@ impl<'line> Fields<'_, 'line> {
 fn is_known_reason_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "reason" | "discard-failed" | "disk-low" | "target-closed" | "target-minimized"
+        "reason"
+            | "discard-failed"
+            | "discard-pending"
+            | "disk-low"
+            | "target-closed"
+            | "target-minimized"
+            | "controls-unavailable-stop"
     )
 }
 

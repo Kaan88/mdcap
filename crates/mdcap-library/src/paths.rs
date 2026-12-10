@@ -1,6 +1,9 @@
 //! Windows calendar and known-folder queries. They run on the library worker.
 
-use mdcap_model::names::Fields;
+use mdcap_model::{
+    journal,
+    names::{self, Fields},
+};
 use std::{io, path::PathBuf};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::{Com::CoTaskMemFree, Time::*};
@@ -30,6 +33,18 @@ pub fn default_folder() -> io::Result<PathBuf> {
         CoTaskMemFree(Some(path.0.cast()));
         Ok(PathBuf::from(value.map_err(io::Error::other)?).join("Screenshots"))
     }
+}
+
+
+/// The name of a recording's flat copy, without its extension: the default template filled
+/// from the recording's time and source, as the screenshot copy is named.
+pub fn recording_export_stem(capture: &journal::Capture) -> io::Result<String> {
+    let mut fields = local_fields(capture.time_ms)?;
+    fields.app.clone_from(&capture.app);
+    fields.title.clone_from(&capture.title);
+    fields.width = capture.width;
+    fields.height = capture.height;
+    Ok(names::render(crate::TEMPLATE, &fields))
 }
 
 /// Converts a timestamp to calendar fields in the current Windows time zone.
@@ -68,6 +83,7 @@ pub fn local_fields(unix_ms: u64) -> io::Result<Fields> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mdcap_model::{ids::CaptureId, journal::CaptureKind};
 
     #[test]
     fn calendar_conversion_checks_overflow_and_uses_the_local_date() {
@@ -78,5 +94,23 @@ mod tests {
         if let Ok(path) = default_folder() {
             assert!(path.ends_with("Screenshots"));
         }
+        if let Ok(path) = recordings_folder() {
+            assert!(path.ends_with("Screen Recordings"));
+        }
+    }
+
+    #[test]
+    fn a_recording_is_named_by_the_screenshots_template() {
+        let mut capture = journal::Capture::new(CaptureId::new(1, 0), 1_765_000_000_000, CaptureKind::Recording);
+        capture.app = String::from("Edge");
+        assert_eq!(
+            recording_export_stem(&capture).unwrap(),
+            names::render(crate::TEMPLATE, &local_fields(capture.time_ms).unwrap()) + " Edge"
+        );
+        // A recording with no known source still gets a plain, valid name.
+        capture.app.clear();
+        let stem = recording_export_stem(&capture).unwrap();
+        assert_eq!(stem, names::render(crate::TEMPLATE, &local_fields(capture.time_ms).unwrap()));
+        assert!(!stem.is_empty() && !stem.contains([':', '/', '\\']), "{stem}");
     }
 }
