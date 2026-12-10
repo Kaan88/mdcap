@@ -1,0 +1,53 @@
+File,Crate,Target,Test,Repeat,Tools,Endpoints,Exclude
+crates/mdcap-app/src/record/ui.rs,mdcap-app,--bin mdcap-app,record::ui::tests::minimized_window_hides_and_restores_recording_bar,1,,0,
+crates/mdcap-app/src/record_tests.rs,mdcap-app,--bin mdcap-app,record::tests::live_slow_disk_recovers_checkpoints_and_counts_admission_drops,1,,0,
+crates/mdcap-app/src/record_tests.rs,mdcap-app,--bin mdcap-app,record::tests::live_an_encoder_without_an_initial_idr_fails_instead_of_discarding,1,,0,
+crates/mdcap-app/src/record_tests.rs,mdcap-app,--bin mdcap-app,record::tests::live_audio_setup_and_stop_failures_keep_the_video,1,,1,
+crates/mdcap-app/src/record_tests.rs,mdcap-app,--bin mdcap-app,record::tests::live_faults_keep_a_playable_prefix_and_report_the_reason,1,,0,
+crates/mdcap-app/src/ui.rs,mdcap-app,--bin mdcap-app,ui::tests::preview_pts_match_ffprobe_for_ordinary_and_fragmented_clips,1,ffmpeg ffprobe,0,
+crates/mdcap-app/src/ui.rs,mdcap-app,--bin mdcap-app,ui::tests::flash_and_click_play_in_step_and_a_seek_leaves_no_stale_sound,1,ffmpeg,1,
+crates/mdcap-app/src/ui.rs,mdcap-app,--bin mdcap-app,ui::tests::measure_3440x1440_preview_playback,1,,0,Editor timing benchmark
+crates/mdcap-app/src/ui/export.rs,mdcap-app,--bin mdcap-app,ui::export::tests::ffprobe_reads_export,1,ffprobe,0,
+crates/mdcap-app/tests/recorder_video.rs,mdcap-app,--test recorder_video,held_journal_fails_reservation_with_a_deadline,1,,0,
+crates/mdcap-app/tests/recorder_video.rs,mdcap-app,--test recorder_video,stop_while_starting_discards_the_reservation,1,,0,
+crates/mdcap-app/tests/recorder_video.rs,mdcap-app,--test recorder_video,live_display_accept_stop,1,ffprobe,0,
+crates/mdcap-app/tests/recorder_video.rs,mdcap-app,--test recorder_video,live_odd_region_kill_leaves_acked_prefix,1,ffprobe,0,
+crates/mdcap-app/tests/recorder_video.rs,mdcap-app,--test recorder_video,broken_pipe_keeps_recording_until_an_explicit_discard,1,,0,
+crates/mdcap-app/tests/recorder_video.rs,mdcap-app,--test recorder_video,live_controls_are_excluded_and_do_not_activate,3,ffmpeg,0,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r15_display_flash_and_click,3,ffmpeg,1,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r15_region_flash_and_click,3,ffmpeg,1,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r15_silent_system_and_sound_off,1,ffmpeg,1,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r16_flash_and_click_after_resume,3,ffmpeg,1,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r16_five_second_pause_with_playback_before_gate,3,ffmpeg,1,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r16_five_second_pause_with_playback_after_resume,3,ffmpeg,1,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r16b_window_minimize_restore_resume,3,ffmpeg,1,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r16_static_silent_ten_second_pause_and_stop_paused,1,,1,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r16_kill_while_paused_recovers_the_checkpoint,1,,1,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r16_sound_off_resume_and_discard_paused,1,,0,
+crates/mdcap-app/tests/recorder_video/audio.rs,mdcap-app,--test recorder_video,audio::live_r17_default_render_change_keeps_one_track,3,ffmpeg,2,
+crates/mdcap-app/tests/recorder_video/window.rs,mdcap-app,--test recorder_video,window::live_minimize_helper,1,,0,Child launched by the cross-process minimize assertion; needs an inherited HWND
+crates/mdcap-app/tests/recorder_video/window.rs,mdcap-app,--test recorder_video,window::live_window_accept_resize_and_close_keeps_the_clip,1,,0,
+crates/mdcap-app/tests/recorder_video/window.rs,mdcap-app,--test recorder_video,window::live_resize_before_accept_uses_the_same_canvas_in_media_and_journal,1,,0,
+crates/mdcap-app/tests/recorder_video/window.rs,mdcap-app,--test recorder_video,window::live_window_closed_before_accept_discards_empty,1,,0,
+crates/mdcap-app/tests/recorder_video/window.rs,mdcap-app,--test recorder_video,window::live_window_hidden_before_accept_waits_for_resume,1,,0,
+crates/mdcap-app/tests/recorder_video/window.rs,mdcap-app,--test recorder_video,window::live_window_minimized_before_accept_waits_for_resume,1,,0,
+crates/mdcap-app/tests/recorder_video/window.rs,mdcap-app,--test recorder_video,window::live_window_closed_before_retarget_reports_closed,1,,0,
+crates/mdcap-app/tests/recorder_video/window.rs,mdcap-app,--test recorder_video,window::live_window_dwm_cloak_auto_pauses_and_waits_for_resume,1,,0,
+crates/mdcap-app/tests/recorder_video/window.rs,mdcap-app,--test recorder_video,window::live_window_destroyed_while_deferred_discards_empty,1,,0,
+crates/mdcap-audio/src/aac.rs,mdcap-audio,--lib,aac::tests::ffmpeg_lag,1,,0,AAC priming diagnostic that prints lag and uses a fixed Shutter Encoder path
+crates/mdcap-draw/src/lib.rs,mdcap-draw,--lib,tests::specimen,1,,0,PNG specimens for visual inspection
+crates/mdcap-media/src/convert.rs,mdcap-media,--lib,convert::tests::time_per_frame_at_3440x1440,1,,0,Conversion timing benchmark
+crates/mdcap-media/src/encoder.rs,mdcap-media,--lib,encoder::tests::in_flight_samples_keep_distinct_copies_until_release,1,,0,
+crates/mdcap-media/src/encoder.rs,mdcap-media,--lib,encoder::tests::forced_keys_land_in_a_queued_burst,1,,0,
+crates/mdcap-media/src/encoder.rs,mdcap-media,--lib,encoder::tests::a_lost_drain_is_sticky_for_every_stream_operation,1,,0,
+crates/mdcap-media/src/encoder.rs,mdcap-media,--lib,encoder::tests::a_missing_encoder_is_a_visible_error,1,,0,
+crates/mdcap-media/src/encoder.rs,mdcap-media,--lib,encoder::tests::synthetic_720p60_encodes_muxes_and_decodes,1,ffmpeg ffprobe,0,
+crates/mdcap-media/src/window.rs,mdcap-media,--lib,window::tests::live_window_follow_fit_minimize_close,1,,0,
+crates/mdcap-mux/src/fragment_tests.rs,mdcap-mux,--lib,fragment::tests::ffprobe_confirms_pause_resume_av_alignment,1,ffprobe,0,
+crates/mdcap-mux/src/fragment_tests.rs,mdcap-mux,--lib,fragment::tests::ffprobe_reads_the_written_files,1,ffprobe,0,
+crates/mdcap-mux/src/movie_tests.rs,mdcap-mux,--lib,movie::tests::ffprobe_preserves_legacy_h264_composition_delay_when_rewriting,1,ffprobe,0,
+crates/mdcap-mux/src/sink_tests.rs,mdcap-mux,--lib,sink::tests::ffprobe_reads_a_paused_finish_with_a_video_timing_boundary,1,ffprobe,0,
+crates/mdcap-recorder-ipc/src/lib.rs,mdcap-recorder-ipc,--lib,tests::survival_probe_picker,1,,0,Picker child of the existing process survival assertion
+crates/mdcap-recorder-ipc/src/lib.rs,mdcap-recorder-ipc,--lib,tests::survival_probe_recorder,1,,0,Recorder child of the existing process survival assertion
+crates/mdcap-recorder-ipc/src/lib.rs,mdcap-recorder-ipc,--lib,tests::launcher_probe_parent,1,,0,Parent fixture of the recorder process isolation assertion
+crates/mdcap-recorder-ipc/src/lib.rs,mdcap-recorder-ipc,--lib,tests::launcher_probe_child,1,,0,Child fixture of the recorder process isolation assertion

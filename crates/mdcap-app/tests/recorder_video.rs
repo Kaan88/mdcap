@@ -73,6 +73,8 @@ fn the_shared_screenshot_executable_delay_loads_media_foundation() {
 mod audio;
 #[path = "recorder_video/window.rs"]
 mod window;
+#[path = "recorder_video/r26.rs"]
+mod r26;
 
 struct Reader(PipeConn);
 
@@ -90,6 +92,7 @@ struct Recorder {
     incoming: mpsc::Receiver<FromRecorder>,
     session: SessionToken,
     sequence: u64,
+    retain_library: bool,
 }
 
 impl Recorder {
@@ -102,12 +105,17 @@ impl Recorder {
     }
 
     fn spawn_with_log(log: bool) -> Self {
+        Self::spawn_in(None, log)
+    }
+
+    fn spawn_in(library: Option<PathBuf>, log: bool) -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let instance = format!("r14c-{}-{nonce}", std::process::id());
-        let root = std::env::temp_dir().join(&instance);
+        let retain_library = library.is_some();
+        let root = library.unwrap_or_else(|| std::env::temp_dir().join(&instance));
         let (_, pipe) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
         let mut command = Process::new(env!("CARGO_BIN_EXE_mdcap-app"));
         if log {
@@ -130,6 +138,7 @@ impl Recorder {
             incoming: mpsc::channel().1,
             session: SessionToken(0),
             sequence: 0,
+            retain_library,
         };
         recorder.connect();
         recorder
@@ -341,7 +350,9 @@ impl Drop for Recorder {
         self.disconnect();
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.root);
+        if !self.retain_library {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 

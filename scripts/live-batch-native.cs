@@ -1,0 +1,227 @@
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public sealed class LiveBatchJob : IDisposable {
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicLimits {
+        public long PerProcessTime, PerJobTime;
+        public uint Flags;
+        public UIntPtr MinWorkingSet, MaxWorkingSet;
+        public uint ActiveProcesses;
+        public UIntPtr Affinity;
+        public uint Priority, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Limits {
+        public BasicLimits Basic;
+        public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+        public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Limits limits, int length);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+    IntPtr handle;
+
+    public LiveBatchJob() {
+        handle = CreateJobObject(IntPtr.Zero, null);
+        if (handle == IntPtr.Zero) throw new Win32Exception();
+        var limits = new Limits();
+        limits.Basic.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if (!SetInformationJobObject(handle, 9, ref limits, Marshal.SizeOf(typeof(Limits)))) {
+            var error = new Win32Exception();
+            Dispose();
+            throw error;
+        }
+    }
+    public void Add(IntPtr process) {
+        if (!AssignProcessToJobObject(handle, process)) throw new Win32Exception();
+    }
+    public void Dispose() {
+        if (handle == IntPtr.Zero) return;
+        CloseHandle(handle);
+        handle = IntPtr.Zero;
+    }
+}
+
+public static class LiveBatchDesktop {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Point { public int X, Y; }
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetPhysicalCursorPos(out Point point);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool SetPhysicalCursorPos(int x, int y);
+    [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool GetUserObjectInformation(IntPtr desktop, int index, StringBuilder name, int size, out int needed);
+    [DllImport("wtsapi32.dll", CharSet=CharSet.Unicode)]
+    static extern bool WTSQuerySessionInformation(IntPtr server, int session, int kind, out IntPtr data, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr data);
+
+    public static bool InteractiveSession(int session) {
+        IntPtr data; int bytes;
+        if (session == 0 || !WTSQuerySessionInformation(IntPtr.Zero, session, 8, out data, out bytes)) return false;
+        try { return bytes >= 4 && Marshal.ReadInt32(data) == 0; } // WTSActive
+        finally { WTSFreeMemory(data); }
+    }
+    public static string InputDesktop() {
+        IntPtr desktop = OpenInputDesktop(0, false, 1);
+        if (desktop == IntPtr.Zero) return "unavailable";
+        try {
+            var name = new StringBuilder(128);
+            int needed;
+            return GetUserObjectInformation(desktop, 2, name, name.Capacity * 2, out needed)
+                ? name.ToString() : "unavailable";
+        } finally { CloseDesktop(desktop); }
+    }
+    public static Point Cursor() {
+        Point point;
+        if (!GetPhysicalCursorPos(out point)) throw new Win32Exception();
+        return point;
+    }
+    public static void RestoreCursor(Point point) {
+        var current = Cursor();
+        if ((current.X != point.X || current.Y != point.Y) &&
+            !SetPhysicalCursorPos(point.X, point.Y)) throw new Win32Exception();
+    }
+
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint paths, [Out] byte[] pathData,
+        ref uint modes, [Out] byte[] modeData, IntPtr topology);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo([In, Out] byte[] packet);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern bool EnumDisplaySettings(string device, int mode, [In, Out] byte[] settings);
+
+    public sealed class Display {
+        public string Device { get; set; }
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public int Hertz { get; set; }
+        public string Hdr { get; set; }
+    }
+    static byte[] Packet(int kind, int size, byte[] path, int offset) {
+        var packet = new byte[size];
+        BitConverter.GetBytes(kind).CopyTo(packet, 0);
+        BitConverter.GetBytes(size).CopyTo(packet, 4);
+        Array.Copy(path, offset, packet, 8, 12); // LUID and source or target ID
+        return packet;
+    }
+    public static Display[] Displays() {
+        const int OnlyActive = 2, PathSize = 72, ModeSize = 64;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            uint paths, modes;
+            int error = GetDisplayConfigBufferSizes(OnlyActive, out paths, out modes);
+            if (error != 0) throw new Win32Exception(error);
+            var path = new byte[paths * PathSize];
+            var mode = new byte[modes * ModeSize];
+            error = QueryDisplayConfig(OnlyActive, ref paths, path, ref modes, mode, IntPtr.Zero);
+            if (error == 122) continue; // topology changed between the calls
+            if (error != 0) throw new Win32Exception(error);
+            var output = new Display[paths];
+            for (int i = 0; i < paths; i++) {
+                var source = Packet(1, 84, path, i * PathSize);
+                error = DisplayConfigGetDeviceInfo(source);
+                if (error != 0) throw new Win32Exception(error);
+                string name = Encoding.Unicode.GetString(source, 20, 64).TrimEnd('\0');
+                var advanced = Packet(15, 36, path, i * PathSize + 20);
+                var color = Packet(9, 32, path, i * PathSize + 20);
+                string hdr = "unknown";
+                // GET_ADVANCED_COLOR_INFO_2 identifies actual HDR, separately from WCG.
+                if (DisplayConfigGetDeviceInfo(advanced) == 0)
+                    hdr = BitConverter.ToInt32(advanced, 32) == 2 ? "on" :
+                        (BitConverter.ToUInt32(advanced, 20) & 16) != 0 ? "off (supported)" : "unsupported";
+                else if (DisplayConfigGetDeviceInfo(color) == 0) {
+                    uint flags = BitConverter.ToUInt32(color, 20);
+                    hdr = (flags & 2) != 0 ? "advanced color on (HDR unconfirmed)" :
+                        (flags & 1) != 0 ? "advanced color off" : "unsupported";
+                }
+                var settings = new byte[220]; // DEVMODEW
+                BitConverter.GetBytes((short)settings.Length).CopyTo(settings, 68);
+                if (!EnumDisplaySettings(name, -1, settings)) throw new Win32Exception();
+                output[i] = new Display { Device = name, Width = BitConverter.ToInt32(settings, 172),
+                    Height = BitConverter.ToInt32(settings, 176), Hertz = BitConverter.ToInt32(settings, 184), Hdr = hdr };
+            }
+            return output;
+        }
+        throw new InvalidOperationException("Display topology keeps changing");
+    }
+}
+
+public static class LiveBatchAudio {
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Enumerator {
+        void EnumAudioEndpoints(int flow, int stateMask, out Collection devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out Device device);
+    }
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-C0A7BBF95622"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Collection { void GetCount(out int count); void Item(int index, out Device device); }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Device {
+        void Activate();
+        void OpenPropertyStore();
+        void GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    }
+    [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Policy {
+        void Unused0(); void Unused1(); void Unused2(); void Unused3(); void Unused4();
+        void Unused5(); void Unused6(); void Unused7(); void Unused8(); void Unused9();
+        void SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+    }
+    static Enumerator Open() {
+        return (Enumerator)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")));
+    }
+    static string Id(Device device) {
+        try { string id; device.GetId(out id); return id; }
+        finally { Marshal.ReleaseComObject(device); }
+    }
+    public static string[] Endpoints() {
+        var enumerator = Open();
+        try {
+            Collection devices;
+            enumerator.EnumAudioEndpoints(0, 1, out devices);
+            try {
+                int count;
+                devices.GetCount(out count);
+                var ids = new string[count];
+                for (int i = 0; i < count; i++) {
+                    Device device;
+                    devices.Item(i, out device);
+                    ids[i] = Id(device);
+                }
+                return ids;
+            } finally { Marshal.ReleaseComObject(devices); }
+        } finally { Marshal.ReleaseComObject(enumerator); }
+    }
+    public static string[] Defaults() {
+        var enumerator = Open();
+        try {
+            var defaults = new string[3];
+            for (int role = 0; role < defaults.Length; role++) {
+                Device device;
+                int result = enumerator.GetDefaultAudioEndpoint(0, role, out device);
+                if (result == unchecked((int)0x80070490)) continue; // no endpoint
+                Marshal.ThrowExceptionForHR(result);
+                defaults[role] = Id(device);
+            }
+            return defaults;
+        } finally { Marshal.ReleaseComObject(enumerator); }
+    }
+    public static void Restore(string[] original) {
+        string[] current = Defaults();
+        Policy policy = null;
+        var errors = new System.Collections.Generic.List<Exception>();
+        try {
+            for (int role = 0; role < original.Length; role++) {
+                if (original[role] == current[role]) continue;
+                try {
+                    if (original[role] == null) throw new InvalidOperationException("Audio role originally had no endpoint: " + role);
+                    if (policy == null)
+                        policy = (Policy)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")));
+                    policy.SetDefaultEndpoint(original[role], role);
+                } catch (Exception error) { errors.Add(error); }
+            }
+        } finally { if (policy != null) Marshal.ReleaseComObject(policy); }
+        if (errors.Count != 0) throw new AggregateException(errors);
+    }
+}

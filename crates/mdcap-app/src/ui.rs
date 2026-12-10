@@ -3610,17 +3610,14 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "opens the real editor and captures default-endpoint audio; needs a desktop and ffmpeg"]
     fn flash_and_click_play_in_step_and_a_seek_leaves_no_stale_sound() {
-        let status = std::process::Command::new(env!("CARGO"))
-            .args([
-                "test",
-                "--locked",
-                "--test",
-                "preview_sound_live",
-                "--",
-                "--run-live-r24",
-            ])
-            .status()
-            .unwrap();
+        let mut cargo = std::process::Command::new(env!("CARGO"));
+        cargo.args(["test", "--locked"]);
+        if !cfg!(debug_assertions) {
+            cargo.arg("--release");
+        }
+        let status = cargo
+            .args(["--test", "preview_sound_live", "--", "--run-live-r24"])
+            .status().unwrap();
         assert!(status.success(), "live preview test exited with {status}");
     }
 

@@ -1223,11 +1223,14 @@ fn live_r17_switch(take: u32) {
         let endpoints = enumerator
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .unwrap();
+        let requested = std::env::var("MDCAP_R17_RENDER_ID").ok();
         let (other, new_mix) = (0..endpoints.GetCount().unwrap())
             .filter_map(|i| {
                 let device = endpoints.Item(i).unwrap();
                 let id = endpoint_id(&device);
-                (id != original)
+                (id != original && requested.as_ref().is_none_or(|wanted| {
+                    String::from_utf16_lossy(&id[..id.len() - 1]).eq_ignore_ascii_case(wanted)
+                }))
                     .then(|| endpoint_mix(&device).ok().map(|mix| (id, mix)))
                     .flatten()
             })
