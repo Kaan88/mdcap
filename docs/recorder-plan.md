@@ -14,7 +14,7 @@ Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(
 
 ## Slim first version
 
-Record H.264 only. Export H.264 MP4 with a keyframe cut at the start and end. AV1, HEVC, middle cuts, other export formats and per-app sound are deferred until after v1.
+Record H.264 only. Export H.264 MP4 with a preceding-keyframe start and a decode-safe frame-boundary end. AV1, HEVC, middle cuts, other export formats and per-app sound are deferred until after v1.
 
 ## Steps
 
