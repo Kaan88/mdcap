@@ -1,7 +1,7 @@
 //! Capture, pacing, encoding and durable fragment submission on the media worker.
 
 use super::*;
-use audio::{Audio, AudioSetup, Message, Reorder, SoundLoss};
+use audio::{Audio, AudioSetup, Reorder, SoundLoss};
 use display::{Change, DisplayWatch};
 use mdcap_capture::Clock;
 use mdcap_media::{
@@ -16,7 +16,7 @@ use mdcap_model::{
 use mdcap_mux::{
     entry::{Colour, ColourBoxes},
     fragment::{Codec, Cutting, FragmentWriter, VIDEO_TIMESCALE, VideoFormat},
-    movie::to_100ns,
+    movie::{from_100ns, to_100ns},
 };
 
 const CAPTURE_WAIT: Duration = Duration::from_millis(5);
@@ -26,8 +26,57 @@ const ENCODER_DRAIN: Duration = Duration::from_secs(2);
 const CHECKPOINT_KEY_WAIT: Duration = Duration::from_millis(50);
 const KEY_WAIT_FALLBACK_LIMIT: u8 = 2;
 const KEY_DEADLINE: Duration = Duration::from_secs(10);
-const AUDIO_PROGRESS_LIMIT: Duration = Duration::from_secs(2);
 const REPORT_EVERY: u64 = HNS_PER_SEC / 4;
+const FRESH_FRAME_WAIT: i64 = HNS_PER_SEC as i64;
+
+#[derive(Clone, Copy)]
+struct Segment {
+    wall: i64,
+    active: i64,
+}
+
+struct PauseSeal {
+    end: i64,
+    audio_deadline: Option<Instant>,
+    video_deadline: Instant,
+    resume_requested: bool,
+}
+
+impl PauseSeal {
+    fn reset_watchdogs(
+        &self,
+        audio_progress: &mut Instant,
+        checkpoint: &mut Option<PendingKey>,
+        now: Instant,
+    ) {
+        *audio_progress = now;
+        *checkpoint = None;
+    }
+}
+
+fn resume_segment(
+    segment: Segment,
+    end: i64,
+    wall: i64,
+    audio_progress: &mut Instant,
+    now: Instant,
+) -> Segment {
+    *audio_progress = now;
+    segment.resume(end, wall)
+}
+
+impl Segment {
+    fn at(self, wall: i64) -> i64 {
+        self.active + (wall - self.wall).max(0)
+    }
+
+    fn resume(self, end: i64, now: i64) -> Self {
+        Self {
+            wall: now.max(self.wall + (end - self.active)),
+            active: end,
+        }
+    }
+}
 
 pub(super) struct Pipeline {
     // Release converter and encoder before leaving the source thread's COM apartment.
@@ -45,7 +94,11 @@ pub(super) struct Pipeline {
     sound_lost: SoundLoss,
     reorder: Reorder,
     clock: Clock,
-    gate: Option<u64>,
+    segment: Option<Segment>,
+    paused_end: Option<i64>,
+    pause_seal: Option<PauseSeal>,
+    resume_key: Option<i64>,
+    resume_key_in_flight: Option<i64>,
     encoder_pending: bool,
     outputs: Vec<EncodedFrame>,
     reported_at: u64,
@@ -209,7 +262,11 @@ impl Pipeline {
             sound_lost: SoundLoss::new(sound_lost),
             reorder: Reorder::default(),
             clock,
-            gate: None,
+            segment: None,
+            paused_end: None,
+            pause_seal: None,
+            resume_key: None,
+            resume_key_in_flight: None,
             encoder_pending: false,
             latest: None,
             outputs: Vec::new(),
@@ -237,7 +294,7 @@ impl Pipeline {
 impl CapturePipeline for Pipeline {
     fn start(&mut self) -> Result<(), Reason> {
         // Both clocks start here, even if the first picture is delivered later.
-        let gate = self.clock.now();
+        let gate = audio::qpc(self.clock);
         self.source.start().map_err(|error| {
             if capture_closed(&error, self.display_capture) {
                 Reason::TargetClosed
@@ -248,21 +305,40 @@ impl CapturePipeline for Pipeline {
         })?;
         // A sound worker that died before the gate costs the sound, not the take.
         if let Some(audio) = &mut self.audio
-            && let Err(reason) = audio.start(self.clock, gate)
+            && let Err(reason) = audio.start(gate)
         {
             self.lose_sound(reason);
         }
-        self.gate = Some(gate);
+        self.segment = Some(Segment {
+            wall: gate,
+            active: 0,
+        });
         self.audio_progress = Instant::now();
         self.encoder_pending = true;
         Ok(())
     }
 
     /// False once work needs a Stop effect. Faults instead go through Quiesce.
+    fn admitting(&self) -> bool {
+        self.segment.is_some() && self.paused_end.is_none() && self.pause_seal.is_none()
+    }
+
+    fn step_wait(&self) -> Duration {
+        if self.pause_seal.is_some() {
+            CAPTURE_WAIT
+        } else {
+            admission_wait(self.admitting())
+        }
+    }
+
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
-        let Some(gate) = self.gate else {
-            return Ok(false);
-        };
+        if !self.admitting() {
+            if self.pause_seal.is_some() {
+                self.advance_pause(notify)?;
+            }
+            return self.check_paused(notify);
+        }
+        let segment = self.segment.expect("admission is open");
         let previous = self.output.durable().end_100ns;
         let events = self.output.poll(notify);
         let durable = self.output.durable();
@@ -283,25 +359,19 @@ impl CapturePipeline for Pipeline {
         if self
             .checkpoint
             .as_ref()
-            .and_then(|key| key.accepted_at)
-            .is_some_and(|accepted| accepted.elapsed() >= KEY_DEADLINE)
+            .is_some_and(|key| key.expired(Instant::now()))
         {
             return Err(diagnostic(
                 "encode video",
                 "The encoder did not produce a checkpoint key frame",
             ));
         }
-        let now = self.clock.hundred_ns(gate, self.clock.now());
-        match self.display.as_ref().and_then(DisplayWatch::change) {
-            Some(Change::White(white)) => self.white = white,
-            Some(Change::Closed) => {
-                notify(WorkerEvent::TargetClosed);
-                return Ok(false);
-            }
-            None => {}
+        let now = segment.at(audio::qpc(self.clock)) as u64;
+        if !self.check_display(notify) {
+            return Ok(false);
         }
         if let Some(retry) = self.pacer.retry_key(now) {
-            self.submit(retry, INPUT_CREDIT_WAIT)?;
+            self.submit(retry, None, INPUT_CREDIT_WAIT)?;
         }
         // Window availability events are handled in R16b. Until then a missing picture
         // follows the normal pacer tick path.
@@ -314,71 +384,163 @@ impl CapturePipeline for Pipeline {
             // DeviceLost and other faults leave the encoder potentially unusable.
             Err(error) => return Err(diagnostic("capture", error)),
         };
-        let first = self.latest.is_none();
+        let first = self.latest.is_none() && segment.active == 0;
         let before_offer = self.pacer.clone();
+        let resume_pacer = self.resume_key.map(|_| before_offer.clone());
         let emit = if let Some(frame) = frame {
             if let Some(discarded) = frame.discarded_qpc
-                && let Some(time) = capture_time(self.clock, gate, discarded, first)
+                && let Some(time) = capture_time(self.clock, segment, discarded, false)
                 && self.pacer.counts_coalesced_picture(time)
             {
                 self.drops.capture += 1;
             }
-            let Some(time) = capture_time(self.clock, gate, frame.qpc, first) else {
-                return Ok(true);
-            };
-            if self
-                .latest
-                .as_ref()
-                .is_some_and(|latest| frame.qpc <= latest.qpc)
+            if let Some(time) = capture_time(self.clock, segment, frame.qpc, first)
+                && self
+                    .latest
+                    .as_ref()
+                    .is_none_or(|latest| frame.qpc > latest.qpc)
             {
-                return Ok(true);
-            }
-            let decision = self.pacer.offer(time);
-            // Tick may encode the last ceiling-skipped picture if the screen holds, so every
-            // newer picture is converted, also the ones the ceiling skips. Converting is the
-            // cheapest way to keep it: one FP16 to NV12 pass costs less GPU time than a raw
-            // copy of the FP16 picture (R15 review measurement in docs/recorder-plan.md).
-            self.converted += 1;
-            self.latest = Some(
-                self.converter
-                    .convert(&frame, self.white)
-                    .map_err(|e| diagnostic("convert video", e))?,
-            );
-            match decision {
-                Decision::Encode { pts, key } => Some(Emit { pts, key }),
-                Decision::Skip => None,
+                let decision = self.pacer.offer(time);
+                // Tick may encode the last ceiling-skipped picture if the screen holds, so every
+                // newer picture is converted, also the ones the ceiling skips. Converting is the
+                // cheapest way to keep it: one FP16 to NV12 pass costs less GPU time than a raw
+                // copy of the FP16 picture (R15 review measurement in docs/recorder-plan.md).
+                self.converted += 1;
+                self.latest = Some(
+                    self.converter
+                        .convert(&frame, self.white)
+                        .map_err(|e| diagnostic("convert video", e))?,
+                );
+                match decision {
+                    Decision::Encode { pts, key } => Some(Emit { pts, key }),
+                    Decision::Skip => None,
+                }
+            } else {
+                let now = segment.at(audio::qpc(self.clock));
+                tick_while_waiting_for_capture(&mut self.pacer, self.resume_key, now)
             }
         } else {
-            self.pacer
-                .tick(self.clock.hundred_ns(gate, self.clock.now()))
+            let now = segment.at(audio::qpc(self.clock));
+            tick_while_waiting_for_capture(&mut self.pacer, self.resume_key, now)
         };
         self.drops.capture += capture_losses(
             self.source.take_lost_frames(),
             &before_offer,
             self.clock,
-            gate,
-            first,
+            segment,
+            false,
         );
         if !self.border_reported
             && let Some(warning) = border_warning(self.source.border())
         {
             self.border_reported = true;
             notify(WorkerEvent::Warning(Some(warning)));
-            self.sound_lost.overwritten();
-            self.report_audio_warning(notify);
         }
         if let Some(emit) = emit {
-            self.submit(emit, INPUT_CREDIT_WAIT)?;
+            let before_drops = self.drops.total();
+            if self.submit(emit, self.resume_key, INPUT_CREDIT_WAIT)? {
+                self.resume_key_in_flight = self.resume_key.take().or(self.resume_key_in_flight);
+            } else if let Some(pacer) = resume_pacer {
+                self.pacer = pacer;
+                self.pacer
+                    .note_queue_drops(u64::from(self.drops.total() > before_drops));
+            }
         }
-        let now = self.clock.hundred_ns(gate, self.clock.now());
+        let now = segment.at(audio::qpc(self.clock)) as u64;
         if now.saturating_sub(self.reported_at) >= REPORT_EVERY {
             self.report(now, notify);
         }
         Ok(true)
     }
 
+    fn pause(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        if let Some(seal) = &mut self.pause_seal {
+            seal.resume_requested = false;
+            return Ok(());
+        }
+        let Some(segment) = self.segment else {
+            return Ok(());
+        };
+        let now = segment.at(audio::qpc(self.clock));
+        if let Some(trailing) = self.pacer.finish_trailing() {
+            self.submit(trailing, None, FINAL_INPUT_WAIT)?;
+        }
+        self.resume_key = None;
+        let video_end = pause_video_end(now, &self.pacer);
+        let ticks = from_100ns(video_end, VIDEO_TIMESCALE).max(1);
+        let ticks = ticks + u64::from(to_100ns(ticks, VIDEO_TIMESCALE) < video_end);
+        let mut end = to_100ns(ticks, VIDEO_TIMESCALE);
+        let mut audio_deadline = None;
+        if let Some(audio) = &self.audio {
+            let (requested, aligned) = audio::stop_boundary(video_end);
+            end = aligned;
+            match audio.begin_pause(requested) {
+                Ok(()) => audio_deadline = Some(Instant::now() + audio::BOUNDARY_TIMEOUT),
+                Err(reason) => self.lose_sound(reason),
+            }
+        }
+        // Acknowledge admission closure now. The session checks for Stop and Discard
+        // between polls while AAC and H.264 reach the checkpoint concurrently.
+        self.pause_seal = Some(PauseSeal {
+            end,
+            audio_deadline,
+            video_deadline: Instant::now() + ENCODER_DRAIN,
+            resume_requested: false,
+        });
+        Ok(())
+    }
+
+    fn resume(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        if let Some(seal) = &mut self.pause_seal {
+            seal.resume_requested = true;
+            return Ok(());
+        }
+        let Some(end) = self.paused_end else {
+            return Ok(());
+        };
+        let resume_wall = audio::qpc(self.clock);
+        eprintln!(
+            "record: resume source frames {}",
+            self.source.stats().frames
+        );
+        if let Err(error) = self.source.refresh() {
+            if capture_closed(&error, self.display_capture) {
+                return Err(Reason::TargetClosed);
+            }
+            if matches!(error, SourceError::DeviceLost) {
+                return Err(diagnostic("resume capture", error));
+            }
+            // A replacement pool is installed only after it starts. The old session
+            // can still deliver fresh frames after a transient replacement error.
+            notify(WorkerEvent::Warning(Some(diagnostic(
+                "refresh capture",
+                error,
+            ))));
+        }
+        let segment = resume_segment(
+            self.segment.expect("started before pause"),
+            end,
+            resume_wall,
+            &mut self.audio_progress,
+            Instant::now(),
+        );
+        audio::resume_after_pause(
+            &mut self.audio,
+            &mut self.sound_lost,
+            segment.wall,
+            audio::stop_boundary(end).0,
+            |packet| self.output.push_audio(packet).map(|_| ()),
+        );
+        self.report_audio_warning(notify);
+        self.segment = Some(segment);
+        self.paused_end = None;
+        self.pacer.resume(end as u64);
+        self.resume_key = Some(end);
+        Ok(())
+    }
+
     fn stop(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
-        let Some(gate) = self.gate.take() else {
+        let Some(segment) = self.segment.take() else {
             return Ok(());
         };
         #[cfg(test)]
@@ -388,14 +550,18 @@ impl CapturePipeline for Pipeline {
                 "injected fault before encoder drain",
             ));
         }
-        let elapsed = self.clock.hundred_ns(gate, self.clock.now());
-        if let Some(trailing) = self.pacer.finish_trailing() {
-            self.submit(trailing, FINAL_INPUT_WAIT)?;
+        // Stop supersedes an unsealed pause and drains directly to the same cut.
+        let paused_end = self
+            .paused_end
+            .or_else(|| self.pause_seal.take().map(|seal| seal.end));
+        let elapsed = paused_end.unwrap_or_else(|| segment.at(audio::qpc(self.clock)));
+        if paused_end.is_none()
+            && let Some(trailing) = self.pacer.finish_trailing()
+        {
+            self.submit(trailing, None, FINAL_INPUT_WAIT)?;
         }
-        let video_end = self.last_input_pts.map_or(elapsed as i64, |pts| {
-            (elapsed as i64).max(to_100ns(pts + 1, VIDEO_TIMESCALE))
-        });
-        let end = if let Some(audio) = &self.audio {
+        let video_end = paused_end.unwrap_or_else(|| self.video_end(elapsed));
+        let mut end = if let Some(audio) = &self.audio {
             let (frames, end) = audio::stop_boundary(video_end);
             audio.begin_stop(frames);
             end
@@ -405,11 +571,18 @@ impl CapturePipeline for Pipeline {
         self.drain_encoder()?;
         if let Some(audio) = self.audio.take()
             && self.output.has_video()
-            && let Err(reason) = audio.drain(|packet| {
-                self.output.push_audio(&packet);
-            })
         {
-            self.lose_sound(reason);
+            match audio.drain(|packet| self.output.push_audio(packet).map(|_| ())) {
+                Ok((block, warning)) => {
+                    // A loopback that ended at the pause cut can report an earlier end
+                    // when Stop arrives before the resume step consumes its final packets.
+                    end = video_end.max(audio::block_time(block));
+                    if let Some(reason) = warning {
+                        self.sound_lost.lose(reason);
+                    }
+                }
+                Err(reason) => self.lose_sound(reason),
+            }
         }
         self.report_audio_warning(notify);
         self.flush_reorder()?;
@@ -420,7 +593,8 @@ impl CapturePipeline for Pipeline {
             ));
         }
         self.output.finish(Some(end))?;
-        self.report(elapsed, notify);
+        self.report(elapsed as u64, notify);
+        self.log_pause_counters("finish");
         eprintln!(
             "record: {} source frames, {} converted, {} submitted, {} checkpoint key misses, pacing {:?}, drops {:?}, {} WGC coalesces, {} recovered credits over {:.3} s",
             self.source.stats().frames,
@@ -477,11 +651,121 @@ impl CapturePipeline for Pipeline {
 }
 
 impl Pipeline {
-    fn submit(&mut self, emit: Emit, wait: Duration) -> Result<(), Reason> {
-        let Some(qpc) = self.latest.as_ref().map(|frame| frame.qpc) else {
+    fn advance_pause(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+        let seal = self.pause_seal.as_mut().expect("pause in progress");
+        if let Some(deadline) = seal.audio_deadline {
+            let audio = self.audio.as_ref().expect("pending audio boundary");
+            let boundary = audio.poll_pause(|packet| self.output.push_audio(packet).map(|_| ()));
+            let result = match boundary {
+                Ok(None) if Instant::now() < deadline => None,
+                Ok(None) => Some(Err(diagnostic(
+                    "pause sound",
+                    "Timed out waiting for the audio boundary",
+                ))),
+                other => Some(other),
+            };
+            if let Some(result) = result {
+                seal.audio_deadline = None;
+                match result {
+                    Ok(Some(block)) => seal.end = audio::block_time(block),
+                    Err(reason) => self.lose_sound(reason),
+                    Ok(None) => unreachable!(),
+                }
+            }
+        }
+        if self.encoder.in_flight() > 0 {
+            let result = self.encoder.poll(&mut self.outputs);
+            self.mux_outputs()?;
+            result.map_err(|e| diagnostic("pause H.264", e))?;
+        }
+        let seal = self.pause_seal.as_ref().expect("pause in progress");
+        if self.encoder.in_flight() > 0 {
+            if Instant::now() >= seal.video_deadline {
+                return Err(diagnostic("pause H.264", "Pictures are still in flight"));
+            }
             return Ok(());
+        }
+        if seal.audio_deadline.is_some() {
+            return Ok(());
+        }
+        self.flush_reorder()?;
+        let seal = self.pause_seal.take().expect("pause in progress");
+        self.output.checkpoint(seal.end)?;
+        seal.reset_watchdogs(
+            &mut self.audio_progress,
+            &mut self.checkpoint,
+            Instant::now(),
+        );
+        self.paused_end = Some(seal.end);
+        self.log_pause_counters("checkpoint");
+        eprintln!("record: pause source frames {}", self.source.stats().frames);
+        self.report_audio_warning(notify);
+        self.report(seal.end as u64, notify);
+        if self.audio.is_some() {
+            notify(WorkerEvent::SoundLevel(0));
+        }
+        if seal.resume_requested {
+            self.resume(notify)?;
+        }
+        Ok(())
+    }
+
+    fn check_display(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> bool {
+        match self.display.as_ref().and_then(DisplayWatch::change) {
+            Some(Change::White(white)) => self.white = white,
+            Some(Change::Closed) => {
+                notify(WorkerEvent::TargetClosed);
+                return false;
+            }
+            None => {}
+        }
+        true
+    }
+
+    fn check_paused(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
+        if self.output.poll_paused(notify)? || !self.check_display(notify) {
+            return Ok(false);
+        }
+        if self.pause_seal.is_none()
+            && let Some(audio) = &self.audio
+            && audio.capture_ended()
+        {
+            self.sound_lost.lose(audio::paused_endpoint_loss());
+        }
+        self.report_audio_warning(notify);
+        match self.source.check_target() {
+            Ok(()) => Ok(true),
+            Err(error) if capture_closed(&error, self.display_capture) => {
+                notify(WorkerEvent::TargetClosed);
+                Ok(false)
+            }
+            Err(error) => Err(diagnostic("check capture target", error)),
+        }
+    }
+
+    fn log_pause_counters(&self, point: &str) {
+        let (late_resumes, dropped_audio) = self.output.pause_counters();
+        eprintln!(
+            "record: {point} mux counters {late_resumes} late resumes, {dropped_audio} dropped AAC packets"
+        );
+    }
+
+    fn video_end(&self, elapsed: i64) -> i64 {
+        self.last_input_pts.map_or(elapsed, |pts| {
+            elapsed.max(to_100ns(pts + 1, VIDEO_TIMESCALE))
+        })
+    }
+
+    fn submit(
+        &mut self,
+        emit: Emit,
+        resume_time: Option<i64>,
+        wait: Duration,
+    ) -> Result<bool, Reason> {
+        let Some(qpc) = self.latest.as_ref().map(|frame| frame.qpc) else {
+            return Ok(false);
         };
-        let time = to_100ns(emit.pts, VIDEO_TIMESCALE);
+        let time = resume_time.unwrap_or_else(|| to_100ns(emit.pts, VIDEO_TIMESCALE));
         if emit.key {
             self.checkpoint.get_or_insert(PendingKey::new(time));
         }
@@ -490,7 +774,7 @@ impl Pipeline {
         if !self.output.admit_frame() {
             self.drops.disk += u64::from(count_drop);
             self.drop_picture(emit.key, count_drop);
-            return Ok(());
+            return Ok(false);
         }
         let missing_credit = self.encoder.credits() == 0;
         if missing_credit || wait == FINAL_INPUT_WAIT {
@@ -502,10 +786,12 @@ impl Pipeline {
         }
         // The lease stays live through submit. R8 copies into its own MFT sample pool.
         let texture = self.latest.as_ref().unwrap().texture();
-        let (result, forced) = self.key_wait.submit(emit.key, |key, wait| {
-            self.encoder
-                .submit_with_key_wait(texture, time, key, wait, &mut self.outputs)
-        });
+        let (result, forced) =
+            self.key_wait
+                .submit(emit.key, resume_time.is_some(), |key, wait| {
+                    self.encoder
+                        .submit_with_key_wait(texture, time, key, wait, &mut self.outputs)
+                });
         if emit.key && !forced && self.key_wait.can_retry() {
             self.pacer.force_key();
         }
@@ -522,14 +808,14 @@ impl Pipeline {
                 self.accepted += 1;
                 self.last_input_pts = Some(emit.pts);
                 self.recovered_credits += u64::from(missing_credit);
-                return Ok(());
+                return Ok(true);
             }
             Submit::NoCredit => self.drops.encoder_credit += u64::from(count_drop),
             Submit::NoSurface => self.drops.encoder_surface += u64::from(count_drop),
             Submit::KeyWait => self.drops.encoder_key_wait += u64::from(count_drop),
         }
         self.drop_picture(emit.key, count_drop);
-        Ok(())
+        Ok(false)
     }
 
     fn drop_picture(&mut self, key: bool, count_drop: bool) {
@@ -545,15 +831,26 @@ impl Pipeline {
             self.missed_keys = missed;
             self.pacer.force_key();
         }
-        if self.gate.is_some() && self.output.has_video() {
-            self.poll_audio();
+        if self.segment.is_some() && self.pause_seal.is_none() && self.paused_end.is_none() {
+            audio::poll(
+                &mut self.audio,
+                &mut self.sound_lost,
+                &mut self.audio_progress,
+                Instant::now(),
+                |packet| self.output.push_audio(packet).map(|_| ()),
+            );
         }
         if self.audio.is_none() {
             self.flush_reorder()?;
         }
-        let now = self.gate.map_or(0, |gate| {
-            self.clock.hundred_ns(gate, self.clock.now()) as i64
-        });
+        let now = self
+            .paused_end
+            .or_else(|| self.pause_seal.as_ref().map(|seal| seal.end))
+            .or_else(|| {
+                self.segment
+                    .map(|segment| segment.at(audio::qpc(self.clock)))
+            })
+            .unwrap_or(0);
         #[cfg(test)]
         if self.no_initial_idr {
             for frame in &mut self.outputs {
@@ -561,56 +858,39 @@ impl Pipeline {
             }
         }
         for frame in self.outputs.drain(..) {
+            if self.resume_key_in_flight == Some(frame.time) {
+                self.resume_key_in_flight = None;
+                if !frame.key {
+                    return Err(diagnostic(
+                        "resume H.264",
+                        "The encoder missed the resume key",
+                    ));
+                }
+            }
             if self.audio.is_none() || !self.output.has_video() {
                 push_video(&mut self.output, &mut self.checkpoint, &frame)?;
             } else {
                 self.reorder.push(frame);
             }
-            while let Some(ready) = self.reorder.pop(now, self.audio.is_none()) {
+            while let Some(ready) =
+                self.reorder
+                    .pop(now, self.audio.is_none(), self.output.audio_through())
+            {
                 push_video(&mut self.output, &mut self.checkpoint, &ready)?;
             }
         }
         // Expire the bound even while video has produced no new output.
-        while let Some(ready) = self.reorder.pop(now, self.audio.is_none()) {
+        while let Some(ready) =
+            self.reorder
+                .pop(now, self.audio.is_none(), self.output.audio_through())
+        {
             push_video(&mut self.output, &mut self.checkpoint, &ready)?;
         }
         Ok(())
     }
 
-    fn poll_audio(&mut self) {
-        let Some(audio) = &self.audio else {
-            return;
-        };
-        // Fixed work per step even when the audio worker is catching up.
-        for _ in 0..32 {
-            let reason = match audio.packets.try_recv() {
-                Ok(Message::Packet(packet)) => {
-                    self.audio_progress = Instant::now();
-                    if self.output.push_audio(&packet) {
-                        self.reorder.audio_packet(&packet);
-                    }
-                    continue;
-                }
-                Ok(Message::Failed(reason)) => reason,
-                Ok(Message::Done) => diagnostic("audio worker", "Sound ended before Stop"),
-                Err(mpsc::TryRecvError::Empty) => {
-                    if self.audio_progress.elapsed() < AUDIO_PROGRESS_LIMIT {
-                        return;
-                    }
-                    diagnostic(
-                        "audio worker",
-                        "No system sound packets reached the recorder",
-                    )
-                }
-                Err(error) => diagnostic("audio worker", error),
-            };
-            self.lose_sound(reason);
-            return;
-        }
-    }
-
     fn flush_reorder(&mut self) -> Result<(), Reason> {
-        while let Some(frame) = self.reorder.pop(0, true) {
+        while let Some(frame) = self.reorder.pop(0, true, None) {
             push_video(&mut self.output, &mut self.checkpoint, &frame)?;
         }
         Ok(())
@@ -640,12 +920,33 @@ impl Pipeline {
             elapsed_100ns: elapsed,
             dropped_frames: self.drops().total(),
         });
-        if let Some(audio) = &self.audio {
+        if self.paused_end.is_none()
+            && let Some(audio) = &self.audio
+        {
             notify(WorkerEvent::SoundLevel(
                 (audio.level.take().clamp(0.0, 1.0) * 100.0).round() as u8,
             ));
         }
     }
+}
+
+fn pause_video_end(now: i64, pacer: &Pacer) -> i64 {
+    // The pacer allocates a tick before admission. A rejected picture still owns that
+    // tick, so pinning resume to it would make both offer and tick reject every retry.
+    pacer
+        .last_emitted_pts()
+        .map_or(now, |pts| now.max(to_100ns(pts + 1, VIDEO_TIMESCALE)))
+}
+
+fn tick_while_waiting_for_capture(
+    pacer: &mut Pacer,
+    resume: Option<i64>,
+    now: i64,
+) -> Option<Emit> {
+    if resume.is_some_and(|start| now - start < FRESH_FRAME_WAIT) {
+        return None;
+    }
+    pacer.tick(now as u64)
 }
 
 #[derive(Default)]
@@ -661,9 +962,11 @@ impl KeyWait {
     fn submit(
         &mut self,
         key: bool,
+        resume: bool,
         mut submit: impl FnMut(bool, Duration) -> Result<Submit, EncoderError>,
     ) -> (Result<Submit, EncoderError>, bool) {
-        let wait = if key && self.can_retry() {
+        let key = key || resume;
+        let wait = if resume || (key && self.can_retry()) {
             CHECKPOINT_KEY_WAIT
         } else {
             Duration::ZERO
@@ -672,7 +975,7 @@ impl KeyWait {
             // A transform that continually needs another input cannot benefit from
             // repeated waits. After two fallbacks, let regular IDRs cut checkpoints
             // and only force a scheduled key if the encoder has drained on its own.
-            Ok(Submit::KeyWait) if key => {
+            Ok(Submit::KeyWait) if key && !resume => {
                 self.fallbacks = self.fallbacks.saturating_add(1);
                 (submit(false, Duration::ZERO), false)
             }
@@ -716,6 +1019,11 @@ impl PendingKey {
     fn matches(&self, frame: &EncodedFrame) -> bool {
         frame.key && frame.time >= self.time
     }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.accepted_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= KEY_DEADLINE)
+    }
 }
 
 fn push_video(
@@ -752,14 +1060,21 @@ fn capture_rate(rate: FrameRate, refresh: u32, window: bool) -> Result<(Ceiling,
     })
 }
 
-fn capture_time(clock: Clock, gate: u64, qpc: i64, first: bool) -> Option<u64> {
+fn capture_time(clock: Clock, segment: Segment, qpc: i64, first: bool) -> Option<u64> {
     let qpc = u64::try_from(qpc).unwrap_or(0);
-    (first || qpc >= gate).then(|| clock.hundred_ns(gate, qpc))
+    let wall = clock.hundred_ns(0, qpc) as i64;
+    (first || wall >= segment.wall).then(|| segment.at(wall) as u64)
 }
 
-fn capture_losses(lost: Vec<i64>, pacer: &Pacer, clock: Clock, gate: u64, first: bool) -> u64 {
+fn capture_losses(
+    lost: Vec<i64>,
+    pacer: &Pacer,
+    clock: Clock,
+    segment: Segment,
+    first: bool,
+) -> u64 {
     lost.into_iter()
-        .filter_map(|qpc| capture_time(clock, gate, qpc, first))
+        .filter_map(|qpc| capture_time(clock, segment, qpc, first))
         .filter(|&time| pacer.counts_coalesced_picture(time))
         .count() as u64
 }
@@ -785,8 +1100,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resume_restarts_audio_progress_timeout_after_a_long_pause() {
+        let (worker, _keep_open, _) = audio::fake_audio();
+        let mut audio = Some(worker);
+        let mut loss = SoundLoss::default();
+        let mut progress = Instant::now();
+        let after_pause = progress + Duration::from_secs(12);
+        let segment = resume_segment(
+            Segment { wall: 0, active: 0 },
+            100,
+            1_000,
+            &mut progress,
+            after_pause,
+        );
+        assert_eq!(segment.at(1_000), 100);
+        audio::poll(
+            &mut audio,
+            &mut loss,
+            &mut progress,
+            after_pause,
+            |_| Ok(()),
+        );
+        assert!(audio.is_some());
+        assert!(loss.report().is_none());
+        audio::poll(
+            &mut audio,
+            &mut loss,
+            &mut progress,
+            after_pause + Duration::from_secs(2),
+            |_| Ok(()),
+        );
+        assert!(audio.is_none());
+        assert!(loss.report().is_some());
+    }
+
+    #[test]
+    fn sealing_pause_retires_the_pre_pause_checkpoint_deadline() {
+        let accepted = Instant::now();
+        let mut checkpoint = Some(PendingKey {
+            time: 0,
+            accepted_at: Some(accepted),
+        });
+        let mut progress = accepted;
+        let seal = PauseSeal {
+            end: 100,
+            audio_deadline: None,
+            video_deadline: accepted,
+            resume_requested: false,
+        };
+        let sealed_at = accepted + Duration::from_millis(15);
+        seal.reset_watchdogs(&mut progress, &mut checkpoint, sealed_at);
+        assert_eq!(progress, sealed_at);
+        assert!(
+            !checkpoint
+                .as_ref()
+                .is_some_and(|key| key.expired(accepted + KEY_DEADLINE))
+        );
+        assert!(checkpoint.is_none());
+    }
+
+    #[test]
+    fn a_refused_resume_key_never_falls_back_to_a_normal_picture() {
+        let mut key_wait = KeyWait {
+            fallbacks: KEY_WAIT_FALLBACK_LIMIT,
+        };
+        let mut calls = Vec::new();
+        let (outcome, forced) = key_wait.submit(true, true, |key, wait| {
+            calls.push((key, wait));
+            Ok(if key {
+                Submit::KeyWait
+            } else {
+                Submit::Accepted
+            })
+        });
+        assert!(matches!(outcome, Ok(Submit::KeyWait)));
+        assert!(forced);
+        assert_eq!(calls, [(true, CHECKPOINT_KEY_WAIT)]);
+        let (outcome, forced) = key_wait.submit(true, true, |key, _| {
+            assert!(key);
+            Ok(Submit::Accepted)
+        });
+        assert!(matches!(outcome, Ok(Submit::Accepted)) && forced);
+    }
+
+    #[test]
     fn a_picture_held_longer_than_the_credit_wait_does_not_starve_checkpoints() {
-        let (result, forced) = KeyWait::default().submit(true, |key, wait| {
+        let (result, forced) = KeyWait::default().submit(true, false, |key, wait| {
             Ok(if key && wait < Duration::from_millis(30) {
                 Submit::KeyWait
             } else {
@@ -808,10 +1207,10 @@ mod tests {
             Ok(Submit::Accepted)
         };
         let mut key_wait = KeyWait::default();
-        let (result, forced) = key_wait.submit(true, &mut submit);
+        let (result, forced) = key_wait.submit(true, false, &mut submit);
         assert!(matches!(result, Ok(Submit::Accepted)));
         assert!(!forced);
-        let (result, forced) = key_wait.submit(true, submit);
+        let (result, forced) = key_wait.submit(true, false, submit);
         assert!(matches!(result, Ok(Submit::Accepted)));
         assert!(forced);
     }
@@ -834,7 +1233,7 @@ mod tests {
         };
         for _ in 0..120 {
             // Ask on every picture to bound the cost even under continuous key pressure.
-            let (result, _) = key_wait.submit(true, &mut submit);
+            let (result, _) = key_wait.submit(true, false, &mut submit);
             assert!(matches!(result, Ok(Submit::Accepted)));
         }
         assert_eq!(output, 119);
@@ -915,8 +1314,63 @@ mod tests {
     #[test]
     fn the_first_capture_is_clamped_to_the_gate() {
         let clock = Clock::new().unwrap();
-        assert_eq!(capture_time(clock, 101, 100, true), Some(0));
-        assert_eq!(capture_time(clock, 101, 100, false), None);
+        let segment = Segment {
+            wall: clock.hundred_ns(0, 1000) as i64,
+            active: 0,
+        };
+        assert_eq!(capture_time(clock, segment, 0, true), Some(0));
+        assert_eq!(capture_time(clock, segment, 0, false), None);
+    }
+
+    #[test]
+    fn video_resume_rebases_at_the_later_of_now_and_the_boundary() {
+        let initial = Segment {
+            wall: 1_000_000,
+            active: 0,
+        };
+        let end = audio::block_time(3 * 1024);
+        let early = initial.resume(end, initial.wall + end - 1);
+        assert_eq!(early.wall, initial.wall + end);
+        let late = initial.resume(end, early.wall + 10 * HNS_PER_SEC as i64);
+        assert_eq!(late.at(late.wall), end);
+        assert_eq!(late.at(late.wall + 100_000), end + 100_000);
+        let again = late.resume(end + 100_000, late.wall + 200_000);
+        assert_eq!(again.at(again.wall + 50_000), end + 150_000);
+    }
+
+    #[test]
+    fn rejected_maintenance_picture_cannot_occupy_the_resume_tick() {
+        let mut pacer = Pacer::new(Ceiling::Display).unwrap();
+        pacer.offer(0);
+        let rejected = pacer.tick(60_000_060).unwrap();
+        pacer.note_queue_drops(1);
+        let end = pause_video_end(60_000_090, &pacer);
+        let pts = from_100ns(end, VIDEO_TIMESCALE);
+        pacer.resume(end as u64);
+        assert_eq!(
+            pacer.offer(end as u64 + 1_000),
+            Decision::Encode { pts, key: true }
+        );
+        assert_eq!(pts, rejected.pts + 1);
+    }
+
+    #[test]
+    fn resume_waits_for_a_fresh_picture_before_the_bounded_fallback() {
+        let mut pacer = Pacer::new(Ceiling::Display).unwrap();
+        pacer.offer(0);
+        let end = 2_000_000;
+        pacer.resume(end as u64);
+        assert_eq!(
+            tick_while_waiting_for_capture(&mut pacer, Some(end), end + FRESH_FRAME_WAIT - 1),
+            None
+        );
+        assert_eq!(
+            tick_while_waiting_for_capture(&mut pacer, Some(end), end + FRESH_FRAME_WAIT),
+            Some(Emit {
+                pts: from_100ns(end, VIDEO_TIMESCALE),
+                key: true,
+            })
+        );
     }
 
     #[test]
@@ -924,7 +1378,16 @@ mod tests {
         let clock = Clock::new().unwrap();
         let pacer = Pacer::new(Ceiling::Display).unwrap();
         assert_eq!(
-            capture_losses(vec![99, 101, 102], &pacer, clock, 100, false),
+            capture_losses(
+                vec![99, 101, 102],
+                &pacer,
+                clock,
+                Segment {
+                    wall: clock.hundred_ns(0, 100) as i64,
+                    active: 0
+                },
+                false
+            ),
             2
         );
     }

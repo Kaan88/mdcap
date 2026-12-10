@@ -364,8 +364,13 @@ impl RecordingView {
         };
         let seconds = (s.elapsed_100ns / 10_000).saturating_add(extra_ms) / 1000;
         self.last_draw_ms = Some(now_ms);
+        let activity = if s.phase == Phase::Paused {
+            "Paused"
+        } else {
+            "recording"
+        };
         let tip = format!(
-            "mdcap: recording {:02}:{:02}:{:02}",
+            "mdcap: {activity} {:02}:{:02}:{:02}",
             seconds / 3600,
             seconds / 60 % 60,
             seconds % 60
@@ -636,6 +641,21 @@ mod tests {
         s.sequence += 1;
         view.update(s, 20);
         assert_eq!(view.tip(), None);
+    }
+
+    #[test]
+    fn paused_tooltip_freezes_elapsed_time() {
+        let mut view = RecordingView::default();
+        let mut s = status(Phase::Running);
+        view.update(s.clone(), 0);
+        s.phase = Phase::Paused;
+        s.sequence += 1;
+        s.elapsed_100ns = 12_345_678;
+        view.update(s, 1234);
+        assert!(view.refresh_tip(1234));
+        assert_eq!(view.tip(), Some("mdcap: Paused 00:00:01"));
+        assert!(!view.refresh_tip(11_234));
+        assert_eq!(view.tip(), Some("mdcap: Paused 00:00:01"));
     }
 
     #[test]

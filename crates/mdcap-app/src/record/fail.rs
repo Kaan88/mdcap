@@ -5,7 +5,9 @@ use mdcap_library::{QueueLimits, RecEvent, RecFileWorker};
 
 pub(super) fn effect_failure(effect: Effect, reason: Reason) -> WorkerEvent {
     match effect {
-        Effect::PrepareMedia(_) | Effect::StartAdmission if reason == Reason::TargetClosed => {
+        Effect::PrepareMedia(_) | Effect::StartAdmission | Effect::ResumeAdmission
+            if reason == Reason::TargetClosed =>
+        {
             WorkerEvent::TargetClosed
         }
         Effect::PrepareMedia(_) | Effect::StartAdmission if reason == Reason::TargetMinimized => {
@@ -79,7 +81,8 @@ impl Hooks {
                 fault @ (InjectedFault::DiskFull
                 | InjectedFault::SlowLiveDisk
                 | InjectedFault::SlowStop
-                | InjectedFault::StalledStop),
+                | InjectedFault::StalledStop
+                | InjectedFault::StalledCheckpoint),
             ) => {
                 let mut limits = QueueLimits::default();
                 if matches!(fault, InjectedFault::SlowLiveDisk) {
@@ -87,6 +90,9 @@ impl Hooks {
                     limits.max_bytes = 1;
                 } else if matches!(fault, InjectedFault::StalledStop) {
                     limits.max_age = Duration::from_millis(600);
+                }
+                if matches!(fault, InjectedFault::StalledCheckpoint) {
+                    limits.max_age = Duration::from_millis(100);
                 }
                 return RecFileWorker::start_with_sink(
                     recording,
@@ -151,6 +157,11 @@ impl Hooks {
     }
 
     #[cfg(test)]
+    pub(super) fn close_before_start(&self) -> bool {
+        matches!(self.fault, Some(InjectedFault::PreparedTargetClosed))
+    }
+
+    #[cfg(test)]
     pub(super) fn has_fault(&self, fault: InjectedFault) -> bool {
         self.fault == Some(fault)
     }
@@ -164,7 +175,10 @@ pub(in crate::record) enum InjectedFault {
     DiskFull,
     SlowStop,
     StalledStop,
+    StalledCheckpoint,
+    SlowPauseSeal,
     StopBeforeDrain,
+    PreparedTargetClosed,
     SlowLiveDisk,
     NoInitialIdr,
     InvalidAudioConfig,
@@ -224,6 +238,7 @@ impl mdcap_library::BatchSink for TestSink {
                 (InjectedFault::StalledStop, 2) => loop {
                     thread::park();
                 },
+                (InjectedFault::StalledCheckpoint, 2) => thread::sleep(Duration::from_millis(1400)),
                 (InjectedFault::DiskFull, 2) => {
                     // Init and the first media fragment succeeded. Simulate an append failing
                     // partway through the next moof after a successful free-space check.

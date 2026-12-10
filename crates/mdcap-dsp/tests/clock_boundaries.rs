@@ -117,6 +117,34 @@ fn resume_clamps_a_tick_before_the_block_boundary() {
 }
 
 #[test]
+fn queued_packet_obeys_both_cutoffs_during_rapid_repause() {
+    let mut ctl = DriftController::new(RATE, RATE, TICKS, TICKS);
+    let mut r = Resampler::new(1, 1.0);
+    let mut out = Vec::new();
+    ctl.pause_at_output(BLOCK, &mut r, 0);
+    pad_to_block(&mut ctl, &mut r, &mut out, BLOCK);
+    let resume = 2 * TICKS;
+    ctl.resume(resume, &mut r);
+    ctl.pause_at_output(2 * BLOCK, &mut r, BLOCK);
+    assert_eq!(
+        ctl.push(stamp(100, resume - 100_000, 48), r.position(), BLOCK),
+        Feed::Drop
+    );
+    let plan = ctl.push(stamp(1000, resume - 4_900, 1080), r.position(), BLOCK);
+    assert!(
+        matches!(
+            plan,
+            Feed::Frames {
+                skip: 24,
+                trim: 32,
+                ..
+            }
+        ),
+        "{plan:?}"
+    );
+}
+
+#[test]
 fn real_resampler_caps_the_block_with_either_phase_error_and_an_active_ramp() {
     let in_rate = 44_100.0;
     for phase_sign in [-1.0, 1.0] {

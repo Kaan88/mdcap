@@ -103,7 +103,7 @@ impl TestWindow {
         }
     }
 
-    fn arm(&self, recorder: &mut Recorder) -> Selection {
+    pub(super) fn arm(&self, recorder: &mut Recorder) -> Selection {
         let mut selection = recorder.arm(display_id(), None);
         selection.generation += 1;
         let status = recorder.request(Command::Retarget {

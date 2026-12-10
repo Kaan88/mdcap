@@ -213,6 +213,7 @@ fn format_size(bytes: u64) -> String {
     }
 }
 fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
+    let paused = if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" };
     let warning = if status.sound_warning.is_some() { "Sound lost  " } else { "" };
     let sound = if !sound_enabled {
         "off".into()
@@ -222,10 +223,10 @@ fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
             .map_or_else(|| "--".into(), |level| format!("{level}%"))
     };
     if compact {
-        return format!("{warning}{} Sound {sound}", format_time(status.elapsed_100ns));
+        return format!("{paused}{warning}{} Sound {sound}", format_time(status.elapsed_100ns));
     }
     format!(
-        "{warning}{}  {}  Drops {}  Safe up to {}  Sound {}",
+        "{paused}{warning}{}  {}  Drops {}  Safe up to {}  Sound {}",
         format_time(status.elapsed_100ns),
         format_size(status.durable.bytes),
         status.dropped_frames,
@@ -872,6 +873,7 @@ unsafe fn paint(hwnd: HWND) {
                 } else {
                     status_text(&status, s.sound_enabled, s.bar_rect.w * 96 / s.scale.max(1) < 360)
 
+
                 };
                 let index = |action| match action {
                     Some(Action::Stop | Action::Answer(true, _)) => Some(0),
@@ -1077,6 +1079,13 @@ mod tests {
         status.sound_level = Some(74);
         assert!(status_text(&status, true, false).contains("Sound 74%"));
         assert_eq!(status_text(&status, true, true), "0:00 Sound 74%");
+        status.phase = mdcap_model::recording::Phase::Paused;
+        status.elapsed_100ns = 120_000_000;
+        status.sound_warning = Some("lost".into());
+        for compact in [false, true] {
+            let text = status_text(&status, true, compact);
+            assert!(text.contains("Paused") && text.contains("Sound lost") && text.contains("0:12"));
+        }
     }
     #[test]
     fn excludes_only_on_supported_windows_builds() {

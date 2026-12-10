@@ -965,13 +965,13 @@ impl Recorder {
                         | Phase::Finalizing
                 ) =>
             {
-                if matches!(&reason, Some(Reason::Diagnostic { operation, .. }) if operation == "recording controls")
-                {
+                let controls_failure = matches!(&reason, Some(Reason::Diagnostic { operation, .. }) if operation == "recording controls");
+                if controls_failure {
                     self.status.controls_unavailable = true;
                 }
                 // A warning update never erases a typed notice the user has yet to see.
                 let current = self.status.reason.as_ref();
-                let keep = if reason.is_some() {
+                let keep = (controls_failure && current == Some(&Reason::TargetMinimized)) || if reason.is_some() {
                     current.is_some_and(Reason::is_stop_notice)
                 } else {
                     current.is_some_and(Reason::is_notice)
