@@ -4,25 +4,42 @@
 #   A  still screen
 #   B  the pointer moves between Ready and the key (it stops 600 ms before the key)
 #   C  run beside an animation that repaints at display rate (start it with -Animate)
+#   D  one change after the standby start's copy: 1 s after Ready the -Marker window changes
+#      colour once, then the key follows after the next of -Gaps seconds (default 2, 60, 600,
+#      cycled over the shots). With -DisplayOff the display is turned off first (monitor power
+#      message), the change happens while it is off, and the key follows a pointer nudge that
+#      wakes it, as a key press would. Watch that the display really goes dark; if it does not,
+#      turn it off by hand and note it. Pass mark: no D row has held=used with a `:copy` source.
 # -Cover (run in its own hidden PowerShell) shows a still topmost window over the whole display
 # until <Work>\cover.stop exists, so other programs' redraws do not reach the screen.
-# Writes one CSV row per shot, starting with -Desktop (which screen, e.g. covered-still or live)
-# and -Build (which code, e.g. before or after). $Exe must be a release build (a `release` folder).
-# Example:
-#   powershell -NoProfile -File gpu-standby-held-measure.ps1 -Exe <target\release\mdcap-app.exe> -Desktop live -Build after -Arm A -Count 30 -Work <dir> -Csv <file>
+# -Marker (run in its own hidden PowerShell, needed for arm D) shows a small topmost window at
+# 200,200 that changes colour each time <Work>\recolour appears, until <Work>\marker.stop exists.
+# -AcquireOnly sets MDCAP_PRIME_ACQUIRE_ONLY for the child: the prime acquires and releases with
+# no texture and no GDI copies (prime_mode=acquire-only), to compare fresh rate and memory.
+# Writes one CSV row per shot, starting with -Desktop (a run label) and -Build (which code), with
+# -Screen saying what was on the display (covered or desktop) and `original_uniform` checking it
+# (a sampled original.png of one colour means a covered screen). Use a new CSV: the columns
+# after gpu_frame_ms are new since docs/gpu-standby-held-measurement.csv.
+# $Exe must be a release build (a `release` folder). Example:
+#   powershell -NoProfile -File gpu-standby-held-measure.ps1 -Exe <target\release\mdcap-app.exe> -Desktop batch1 -Build after -Screen desktop -Arm B -Count 30 -Work <dir> -Csv <file>
 param(
     [Parameter(Mandatory)] [string] $Exe,
     [string] $Desktop,
     [string] $Build,
-    [Parameter(Mandatory)] [ValidateSet("A", "B", "C")] [string] $Arm,
+    [ValidateSet("", "covered", "desktop")] [string] $Screen = "",
+    [Parameter(Mandatory)] [ValidateSet("A", "B", "C", "D")] [string] $Arm,
     [int] $Count = 30,
+    [int[]] $Gaps = @(2, 60, 600),
     [Parameter(Mandatory)] [string] $Work,
     [Parameter(Mandatory)] [string] $Csv,
+    [switch] $DisplayOff,
+    [switch] $AcquireOnly,
     [switch] $Animate,
-    [switch] $Cover
+    [switch] $Cover,
+    [switch] $Marker
 )
 $ErrorActionPreference = "Stop"
-if (-not $Cover -and -not $Animate) {
+if (-not $Cover -and -not $Animate -and -not $Marker) {
     # Debug builds are several times slower and say nothing about the product's timings.
     $folder = Split-Path -Leaf (Split-Path -Parent ([IO.Path]::GetFullPath($Exe)))
     if ($folder -ne "release") { throw "-Exe must be a release build (in a 'release' folder): $Exe" }
@@ -30,6 +47,8 @@ if (-not $Cover -and -not $Animate) {
     foreach ($value in @($Desktop, $Build)) {
         if (-not $value -or $value -match '[,"\s]') { throw "-Desktop and -Build are required single words (got '$Desktop', '$Build')" }
     }
+    if (-not $Screen) { throw "-Screen covered|desktop is required" }
+    if ($DisplayOff -and $Arm -ne "D") { throw "-DisplayOff is a variant of arm D" }
 }
 Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms @"
 using System;
@@ -43,6 +62,38 @@ public static class Held {
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    // Turns the displays off: WM_SYSCOMMAND, SC_MONITORPOWER, 2 posted to all top-level windows.
+    public static void DisplayOff() {
+        PostMessage(new IntPtr(0xffff), 0x0112, new IntPtr(0xF170), new IntPtr(2));
+    }
+    // Whether an image is one colour, sampled on a 64 x 32 grid.
+    public static bool Uniform(string path) {
+        using (var b = new Bitmap(path)) {
+            Color first = b.GetPixel(0, 0);
+            for (int j = 0; j < 32; j++)
+                for (int i = 0; i < 64; i++)
+                    if (b.GetPixel(i * (b.Width - 1) / 63, j * (b.Height - 1) / 31).ToArgb() != first.ToArgb()) return false;
+            return true;
+        }
+    }
+    // A small window that changes colour each time `trigger` appears, until `stop` exists.
+    public static void Marker(Rectangle where, string trigger, string stop) {
+        var f = new Anim { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual,
+            Bounds = where, TopMost = true, ShowInTaskbar = false, BackColor = Color.FromArgb(255, 200, 60, 40) };
+        f.Show();
+        int n = 0;
+        while (!System.IO.File.Exists(stop)) {
+            if (System.IO.File.Exists(trigger)) {
+                System.IO.File.Delete(trigger);
+                n++;
+                f.BackColor = (n % 2 == 1) ? Color.FromArgb(255, 40, 160, 220) : Color.FromArgb(255, 200, 60, 40);
+                f.Refresh(); DwmFlush();
+            }
+            Application.DoEvents(); Thread.Sleep(20);
+        }
+        f.Close();
+    }
     public static void KeepDisplayOn() {
         SetThreadExecutionState(0x80000000u | 0x00000002u | 0x00000001u);
         mouse_event(1, 1, 0, 0, UIntPtr.Zero);
@@ -107,6 +158,12 @@ if ($Cover) {
     [Held]::Still([System.Drawing.Rectangle]::new(0, 0, 3440, 1440), $stop)
     return
 }
+if ($Marker) {
+    $stop = Join-Path $Work "marker.stop"; $trigger = Join-Path $Work "recolour"
+    Remove-Item $stop, $trigger -ErrorAction SilentlyContinue
+    [Held]::Marker([System.Drawing.Rectangle]::new(200, 200, 200, 200), $trigger, $stop)
+    return
+}
 if ($Animate) {
     # Runs in its own hidden PowerShell: Held::Animate stops when the stop file appears.
     $stop = Join-Path $Work "animate.stop"; $log = Join-Path $Work "animate.log"
@@ -126,7 +183,7 @@ $events = Join-Path $Work "events.txt"
     Set-Content -NoNewline -Encoding ascii $events
 $freq = [Diagnostics.Stopwatch]::Frequency
 if (-not (Test-Path $Csv)) {
-    "desktop,build,arm,shot,held,held_source,visible_ms,key_to_visible_us,prime_us,prime_copy_us,primed,prime_private_bytes,prime_gpu_local_bytes,prime_gpu_nonlocal_bytes,prime_copy_private_bytes,prime_copy_gpu_local_bytes,prime_copy_gpu_nonlocal_bytes,standby_private_bytes,exact_vs_gdi,gpu_frame_ms" |
+    "desktop,build,arm,shot,held,held_source,visible_ms,key_to_visible_us,prime_us,prime_copy_us,primed,prime_private_bytes,prime_gpu_local_bytes,prime_gpu_nonlocal_bytes,prime_copy_private_bytes,prime_copy_gpu_local_bytes,prime_copy_gpu_nonlocal_bytes,standby_private_bytes,exact_vs_gdi,gpu_frame_ms,screen,original_uniform,prime_mode,prime_gdi_us,prime_unsettled,gap_s,changed,display_off,held_reason" |
         Set-Content -Encoding ascii $Csv
 }
 function Word($line, $key) {
@@ -146,6 +203,8 @@ for ($n = 1; $n -le $Count; $n++) {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables["MDCAP_PROFILE"] = "1"
+    if ($AcquireOnly) { $psi.EnvironmentVariables["MDCAP_PRIME_ACQUIRE_ONLY"] = "1" }
+    $gap = 2; $changed = 0
     $p = [Diagnostics.Process]::Start($psi)
     $err = $p.StandardError.ReadToEndAsync()
     $ready = $p.StandardOutput.ReadLine()
@@ -154,6 +213,18 @@ for ($n = 1; $n -le $Count; $n++) {
         Start-Sleep -Milliseconds 700
         [Held]::Wiggle(1720, 600, 700)
         Start-Sleep -Milliseconds 600
+    } elseif ($Arm -eq "D") {
+        $gap = $Gaps[($n - 1) % $Gaps.Count]
+        # Let the standby start finish its copy, then change the screen once.
+        Start-Sleep -Milliseconds 1000
+        if ($DisplayOff) { [Held]::DisplayOff(); Start-Sleep -Milliseconds 2000 }
+        New-Item -ItemType File -Force (Join-Path $Work "recolour") | Out-Null
+        $changed = 1
+        $wait = $gap * 1000
+        if ($DisplayOff) { $wait = [Math]::Max(0, $wait - 2000) }
+        Start-Sleep -Milliseconds $wait
+        # A key press would wake the display; a pointer nudge stands in for it.
+        if ($DisplayOff) { [Held]::KeepDisplayOn() }
     } else {
         Start-Sleep -Milliseconds 2000
     }
@@ -172,6 +243,11 @@ for ($n = 1; $n -le $Count; $n++) {
     $visibleMs = ($visible -split "`t")[3]
     $keyToVisible = ""
     if ($profile -and $first) { $keyToVisible = [int64](Word $profile "pipe_us") + [int64](Word $first "line_total") }
+    $reason = ""
+    if ($picture -match 'Held GPU unavailable \((.*?)\); ') { $reason = '"' + ($matches[1] -replace '"', "'") + '"' }
+    $uniform = ""
+    $originalPng = Get-ChildItem -Recurse -Filter original.png "$dir\library" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($originalPng) { $uniform = [int][Held]::Uniform($originalPng.FullName) }
     $compare = ""
     $exact = Get-ChildItem -Recurse -Filter exact.png "$dir\library" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($exact) {
@@ -183,7 +259,12 @@ for ($n = 1; $n -le $Count; $n++) {
         (Word $picture "prime_private_bytes"), (Word $picture "prime_gpu_local_bytes"),
         (Word $picture "prime_gpu_nonlocal_bytes"), (Word $picture "prime_copy_private_bytes"),
         (Word $picture "prime_copy_gpu_local_bytes"), (Word $picture "prime_copy_gpu_nonlocal_bytes"),
-        $private, $compare, (Word $picture "gpu_frame_ms")) -join ","
+        $private, $compare, (Word $picture "gpu_frame_ms"), $Screen, $uniform, (Word $picture "prime_mode"),
+        (Word $picture "prime_gdi_us"), (Word $picture "prime_unsettled"), $gap, $changed, [int][bool]$DisplayOff,
+        $reason) -join ","
     Add-Content -Encoding ascii $Csv $row
+    if ($Arm -eq "D" -and (Word $picture "held") -eq "used" -and (Word $picture "held_source") -match ':copy(;|$)') {
+        Write-Warning "FAIL: shot $n used the startup copy after the screen changed"
+    }
     Start-Sleep -Milliseconds 500
 }

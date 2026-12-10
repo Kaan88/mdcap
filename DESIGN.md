@@ -1275,19 +1275,26 @@ is hashed (64-bit SipHash, the unused top byte ignored); the copy is kept only i
 unchanged, and only the hashes are kept (about 10 KB per 3440 x 1440 output). At the key, every
 HDR output whose image is not a frame acquired at the key is checked: on the library worker,
 once the original is durable and before any GPU read, the GDI original's tiles over the whole
-output (the selection is not known yet) must hash exactly the same. A mismatch, a missing record
+output must hash exactly the same. A mismatch, a missing record
 or an unchecked copy is `held=copy-mismatch`, decided before the read, so the rebuild starts at
 once as it did for `no-frame` before the copy. This is the rebuild's own test for an unchanged
 tile (GDI against GDI, exact). What it cannot see:
 - A change that GDI does not show either: a change only in HDR highlights above SDR white
   (GDI clips them, and so the copy's HDR result could carry an old intensity). The GDI original
   has the same blind spot.
-- A change that comes and goes between the two GDI copies at standby start (a caret blink in
-  the about 30 to 60 ms between them): the copy may show the other state.
+- A change that comes and goes around the acquisition (to another state before it and back
+  after it, within the up to about 100 to 150 ms between the two GDI copies: the prime's wait,
+  the copy and the second BitBlt), and only if the duplication also missed the second present,
+  which the key's acquisition would otherwise report.
 - A 64-bit hash collision (negligible).
-The whole-output scope means a change anywhere on the output rejects the copy: a taskbar clock
-on that output changes every minute, so after a minute the copy is used only on an output
-without a visible clock, unless the check is narrowed to the selection later. No display-state
+Each of these also needs the duplication to have missed a present: the GDI check is a second,
+independent tripwire on top of "nothing new at the key". A change anywhere on the output is
+normally also a present the duplication reports, so the key takes that newer frame and the copy
+is neither used nor checked (a taskbar clock ticking costs nothing). `copy-mismatch` means GDI
+changed while the duplication reported nothing new. **Owner's decision (10 December 2026):** the
+check covers the whole output and is not narrowed to the selection, because the held preview
+shows whole outputs, and because a mismatch is evidence that the duplication missed a present on
+that output, which is exactly when the copy should not be trusted anywhere on it. No display-state
 notification is used: a copy made stale while the display was off differs from the GDI original
 unless the GDI original shows the same picture, and then the saved picture is no staler than
 the original. The two GDI copies add one-off work at standby start (two BitBlts per HDR output,
@@ -1297,13 +1304,22 @@ and not on the key path, but they lengthen the "standby still starting" window.
 Not yet measured, so using the copy is unproven for these: a still real desktop, long gaps
 between standby start and key (minutes to hours), the display off or waking at the key,
 borderless flip-model games, and HDR video on an overlay plane. Live batch, not yet run (it
-takes over the PC): (1) copy / `copy-mismatch` / fresh rates on the uncovered real desktop at
-the key 2 s after Ready; (2) whether two BitBlts of an unchanged desktop are bit-identical (HDR
-on, Night light and colour management as the owner uses them) and what the two GDI copies cost
-at standby start (`prime_gdi_us`, `prime_unsettled`); (3) arm D: one change after the copy, then
-the key at 2 s, 60 s and 10 min, and the display off then woken by the key, where `copy` must
-never appear after a change; (4) an acquire-only prime (no texture, no GDI copies) for its fresh
-rate and memory, so the owner can weigh the copy's memory against its gain.
+takes over the PC; `docs/gpu-standby-held-measure.ps1` records `screen`, `original_uniform`,
+`prime_mode`, `prime_gdi_us`, `prime_unsettled`, the gap, the change and the `held_reason` of a
+miss for each shot):
+1. Arms A and B with `-Screen desktop` (the uncovered real desktop, pointer moved before the key
+   in B): copy / `copy-mismatch` / fresh rates. A high `copy-mismatch` rate with `:copy` sources
+   is a reason to find the cause (BitBlt determinism, the cursor), not to relax the check.
+2. Whether two BitBlts of an unchanged desktop are bit-identical (HDR on, Night light and colour
+   management as the owner uses them), including the pair actually compared: a per-output BitBlt
+   at standby start against the same output's region of the key's whole-desktop BitBlt (they
+   are different calls with several, mixed HDR and SDR, or mixed-DPI outputs); and what the two
+   GDI copies cost at standby start (`prime_gdi_us`, `prime_unsettled`).
+3. Arm D (`-Marker` window, `-Gaps 2,60,600`): one change after the copy, then the key at 2 s,
+   60 s and 10 min; and `-DisplayOff`, the change made while the display is off and the key
+   after a wake. Pass mark: `copy` never appears after the change.
+4. `-AcquireOnly` (no texture, no GDI copies) on the same screens, for its fresh rate and
+   memory, so the owner can weigh the copy's memory against its gain.
 
 Cost of the copy, measured inside the child for every shot: the whole standby-start step took
 2.9/10.3/28.5 ms (min/median/max of 170 standbys, waits included), the `CopyResource` itself
