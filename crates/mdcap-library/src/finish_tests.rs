@@ -58,6 +58,31 @@ fn a_rewrite_that_cannot_fit_the_budget_skips_scratch_work() {
 
 struct Root(PathBuf);
 
+#[test]
+fn a_live_rewrite_over_budget_publishes_the_original_fragments() {
+    struct NoScratch;
+    impl FreeSpace for NoScratch {
+        fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+            panic!("a rewrite over the live deadline must skip scratch work");
+        }
+    }
+
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let part = started.part_path();
+    let bytes = fs::read(&part).unwrap();
+    let mut scanned = read_fragmented_index(&mut File::open(&part).unwrap()).unwrap();
+    // Model a large copy while keeping the fixture's actual bytes small.
+    scanned.movie.tracks.truncate(1);
+    scanned.movie.tracks[0].samples.truncate(1);
+    scanned.movie.tracks[0].samples[0].size = 512 << 20;
+    let finish =
+        finish_scanned(&root.0, &started, &scanned, &NoScratch, vec![], |_| Ok(())).unwrap();
+    assert_eq!(finish.published, Published::Fragmented);
+    assert!(finish.fallback.unwrap().contains("insufficient time"));
+    assert_eq!(fs::read(finish.path).unwrap(), bytes);
+}
+
 impl Root {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -86,23 +111,22 @@ impl FreeSpace for Space {
 const PLENTY: Space = Space(u64::MAX);
 
 #[test]
-fn pending_write_failure_does_not_prevent_finished_journal() {
+fn finished_journal_discovers_an_export_without_a_sidecar() {
     let root = Root::new();
     let take = start_fixture(&root.0);
-    let bad_parent = root.0.join("not-a-directory");
-    fs::write(&bad_parent, b"file").unwrap();
     let finish = Finish {
-        path: bad_parent.join(CLIP_FILE),
+        path: take.directory.join(CLIP_FILE),
         published: Published::Fragmented,
         duration_ms: 10,
         duration_100ns: 100_000,
         bytes: 5,
+        journal_pending: false,
         fallback: None,
     };
     fs::write(take.directory.join(CLIP_FILE), b"video").unwrap();
     let id = take.id;
     {
-        let _lock = lock_journal(&root.0).unwrap();
+        let _lock = crate::recording::lock_journal(&root.0).unwrap();
         append_finished(&root.0, id, &finish, Vec::new()).unwrap();
     }
     take.retire(&root.0).unwrap();
@@ -161,6 +185,11 @@ fn recording_worker(root: &Path, space: Arc<dyn FreeSpace>) -> (StartedRecording
     (started, w)
 }
 
+fn own_test_part(started: &StartedRecording) {
+    let file = File::open(started.part_path()).unwrap();
+    started.register(crate::PART_FILE, OwnedFile::of(&file).unwrap());
+}
+
 fn start_fixture(root: &Path) -> StartedRecording {
     start_recording(
         root,
@@ -212,6 +241,7 @@ fn discard_empty_removes_the_reservation_and_tombstones_it() {
         let marker = started.marker.clone();
         if let Some(bytes) = bytes {
             fs::write(started.part_path(), bytes).unwrap();
+            own_test_part(&started);
         }
         crate::discard_empty_recording(&root.0, &started).unwrap();
         assert!(!directory.exists());
@@ -244,6 +274,41 @@ fn discard_empty_preserves_video_or_a_damaged_part() {
                 .any(|line| matches!(journal::decode_line(line), Ok(Record::Deleted { .. })))
         );
     }
+}
+
+#[test]
+fn missing_file_identity_keeps_the_recording_publishable_and_refuses_discard() {
+    let root = Root::new();
+    let started = start_fixture(&root.0);
+    let bytes =
+        include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-phase-521-56930bc.fragmented.mp4");
+    fs::write(started.part_path(), bytes).unwrap();
+    started.register_media(crate::PART_FILE, None);
+    assert!(crate::request_recording_discard(&root.0, &started).is_err());
+    assert!(!started.discard_requested(&root.0).unwrap());
+    let saved = finish_active_recording(
+        &root.0,
+        &started,
+        &done(),
+        &PLENTY,
+        RecordingDrops::default(),
+    )
+    .unwrap();
+    assert_eq!(saved.published, Published::Fragmented);
+    assert_eq!(fs::read(&saved.path).unwrap(), bytes);
+    assert!(crate::discard_recording(&root.0, &started).is_err());
+    started.retire_published(&root.0).unwrap();
+}
+
+#[test]
+fn the_public_finish_preserves_an_empty_part_created_outside_the_worker() {
+    let root = Root::new();
+    let started = start_fixture(&root.0);
+    let part = started.part_path();
+    let marker = started.marker.clone();
+    File::create(&part).unwrap();
+    assert!(finish_recording(&root.0, started, &done(), &PLENTY).is_err());
+    assert!(part.exists() && marker.exists());
 }
 
 #[test]
@@ -362,6 +427,7 @@ fn finish_publishes_a_verified_progressive_clip_and_retires_part_and_marker() {
         &PLENTY,
         RecordingDrops {
             disk: 9,
+            capture: 2,
             ..RecordingDrops::default()
         },
     )
@@ -380,6 +446,12 @@ fn finish_publishes_a_verified_progressive_clip_and_retires_part_and_marker() {
     let c = state.get(id).unwrap();
     assert_eq!(c.finished, Some(journal::Finished::new(4000, f.bytes)));
     assert!(c.extras.finished.iter().any(|extra| extra == "drop_disk=9"));
+    assert!(
+        c.extras
+            .finished
+            .iter()
+            .any(|extra| extra == "drop_capture=2")
+    );
     assert_eq!(finished_lines(&root.0), 1);
     assert!(crate::unfinished_recordings(&root.0).unwrap().is_empty());
 }
@@ -392,6 +464,7 @@ fn finish_retires_a_zero_byte_part_without_publishing_a_clip() {
     let directory = started.directory.clone();
     let marker = started.marker.clone();
     fs::write(started.part_path(), b"").unwrap();
+    own_test_part(&started);
 
     assert!(
         finish_recording(&root.0, started, &done(), &PLENTY)
@@ -655,7 +728,7 @@ fn finish_waits_for_the_recording_journal_lock() {
     let root = Root::new();
     let started = recorded(&root.0);
     let root = &root.0;
-    let journal = lock_journal(root).unwrap();
+    let journal = crate::recording::lock_journal(root).unwrap();
     let (published, after_publish) = mpsc::channel();
     let (finished, after_finish) = mpsc::channel();
 
@@ -682,6 +755,31 @@ fn finish_waits_for_the_recording_journal_lock() {
             .unwrap();
     });
     assert_eq!(finished_lines(root), 1);
+}
+
+#[test]
+fn finish_leaves_a_published_clip_for_recovery_on_lock_timeout() {
+    use crate::recording::lock_journal;
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let marker = started.marker.clone();
+    let clip = started.directory.join(CLIP_FILE);
+    let journal = lock_journal(&root.0).unwrap();
+    let (send, result) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            send.send(finish_with(&root.0, started, &done(), &PLENTY, |_| Ok(())))
+                .unwrap();
+        });
+        let before_unlock = result.recv_timeout(Duration::from_secs(8));
+        drop(journal);
+        let saved = before_unlock.unwrap().unwrap().unwrap();
+        assert!(saved.journal_pending);
+        assert!(saved.duration_100ns > 0);
+    });
+    assert!(clip.is_file());
+    assert!(marker.is_file());
+    assert_eq!(finished_lines(&root.0), 0);
 }
 
 #[test]
@@ -763,6 +861,51 @@ fn interrupt_at_each_point_never_loses_the_recording() {
 }
 
 #[test]
+fn confirmed_discard_preserves_a_foreign_clip_with_the_reserved_name() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let foreign = started.directory.join(CLIP_FILE);
+    fs::write(&foreign, b"foreign clip").unwrap();
+    assert!(
+        finish_active_recording(
+            &root.0,
+            &started,
+            &done(),
+            &PLENTY,
+            RecordingDrops::default()
+        )
+        .is_err()
+    );
+    crate::discard_recording(&root.0, &started).unwrap();
+    assert!(!started.part_path().exists());
+    assert_eq!(fs::read(foreign).unwrap(), b"foreign clip");
+}
+
+#[test]
+fn failed_write_never_truncates_a_replaced_part() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let part = started.part_path();
+    fs::rename(&part, started.directory.join("saved-original")).unwrap();
+    let foreign = b"foreign contents must remain whole";
+    fs::write(&part, foreign).unwrap();
+    let mut close = done();
+    close.status.failed = Some("failed write".into());
+    close.status.durable_end = 1;
+    close.status.durable_bytes = 16;
+    let error = finish_active_recording(
+        &root.0,
+        &started,
+        &close,
+        &PLENTY,
+        RecordingDrops::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("replaced"));
+    assert_eq!(fs::read(part).unwrap(), foreign);
+}
+
+#[test]
 fn interrupted_fragmented_publish_leaves_media_for_recovery() {
     for stop in [Step::Published, Step::Journaled, Step::PartRetired] {
         let root = Root::new();
@@ -826,6 +969,7 @@ fn a_part_with_fragments_past_4_gib_finishes() {
     f.write_all(&small[head..]).unwrap();
     f.sync_all().unwrap();
     drop(f);
+    own_test_part(&started);
     let movie = read_fragmented_index(&mut File::open(&part).unwrap())
         .unwrap()
         .movie;

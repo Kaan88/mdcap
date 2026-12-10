@@ -6,6 +6,7 @@ use mdcap_library::{
     discard_empty_recording, discard_recording, ensure_free_space, finish_active_recording,
     request_recording_discard, start_recording,
 };
+use mdcap_media::{CaptureSource, WindowSource};
 use mdcap_model::{
     geom::Rect,
     recording::{DesiredState, Options, Reason, Target},
@@ -31,6 +32,8 @@ pub(super) use fail::InjectedFault;
 use output::Output;
 use pipeline::Pipeline;
 
+const WORKER_EXIT_WAIT: Duration = Duration::from_millis(250);
+
 trait CapturePipeline {
     fn start(&mut self) -> Result<(), Reason>;
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason>;
@@ -53,10 +56,11 @@ trait CapturePipeline {
 pub(super) struct Worker {
     effects: Option<mpsc::Sender<(Selection, Effect)>>,
     thread: Option<thread::JoinHandle<()>>,
+    done: mpsc::Receiver<()>,
 }
 
 impl Worker {
-    pub(super) fn spawn(root: &Path, updates: mpsc::SyncSender<Input>) -> io::Result<Self> {
+    pub(super) fn spawn(root: &Path, updates: WorkerUpdates) -> io::Result<Self> {
         Self::spawn_with(root, updates, fail::Hooks::default())
     }
 
@@ -64,7 +68,7 @@ impl Worker {
     #[cfg(test)]
     pub(super) fn spawn_fault(
         root: &Path,
-        updates: mpsc::SyncSender<Input>,
+        updates: WorkerUpdates,
         fault: InjectedFault,
     ) -> io::Result<Self> {
         Self::spawn_with(root, updates, fail::Hooks::inject(fault))
@@ -74,18 +78,15 @@ impl Worker {
     #[cfg(test)]
     pub(super) fn spawn_fixture(
         root: &Path,
-        updates: mpsc::SyncSender<Input>,
+        updates: WorkerUpdates,
         fault: Option<InjectedFault>,
     ) -> io::Result<Self> {
         Self::spawn_with(root, updates, fail::Hooks::fixture(fault))
     }
 
-    fn spawn_with(
-        root: &Path,
-        updates: mpsc::SyncSender<Input>,
-        hooks: fail::Hooks,
-    ) -> io::Result<Self> {
+    fn spawn_with(root: &Path, updates: WorkerUpdates, hooks: fail::Hooks) -> io::Result<Self> {
         let (send, effects) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
         let root = root.to_owned();
         let thread = thread::Builder::new()
             .name("record-video".into())
@@ -97,6 +98,7 @@ impl Worker {
                     recording: None,
                     reservation_made: false,
                     pipeline: None,
+                    prepared_window: None,
                     closed: None,
                     drops: RecordingDrops::default(),
                     running: None,
@@ -105,10 +107,12 @@ impl Worker {
                     hooks,
                 }
                 .run(effects, updates);
+                let _ = finished.send(());
             })?;
         Ok(Self {
             effects: Some(send),
             thread: Some(thread),
+            done,
         })
     }
 }
@@ -116,10 +120,58 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.effects.take();
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = self.thread.take()
+            && self.done.recv_timeout(WORKER_EXIT_WAIT) != Err(mpsc::RecvTimeoutError::Timeout)
+        {
             let _ = thread.join();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recorder_exit_releases_a_worker_stuck_in_native_io() {
+    let (effects, _receive_effects) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let worker = Worker {
+        effects: Some(effects),
+        thread: Some(thread::spawn(move || {
+            let _ = blocked.recv();
+            let _ = finished.send(());
+        })),
+        done,
+    };
+    let (dropped, observed) = mpsc::channel();
+    let dropper = thread::spawn(move || {
+        drop(worker);
+        dropped.send(()).unwrap();
+    });
+    let result = observed.recv_timeout(Duration::from_secs(2));
+    release.send(()).unwrap();
+    dropper.join().unwrap();
+    assert!(result.is_ok(), "worker drop waited for blocked native I/O");
+}
+
+#[cfg(test)]
+#[test]
+fn fingerprintless_display_requires_unambiguous_bounds() {
+    let first = mdcap_capture::Display {
+        id: 0,
+        rect: Rect::new(0, 0, 640, 480),
+        dpi: 96,
+    };
+    let mut second = mdcap_capture::Display {
+        id: 1,
+        rect: first.rect,
+        dpi: 96,
+    };
+    assert_eq!(target_display(&[first], 0), Some(first.rect));
+    assert_eq!(target_display(&[first, second], 0), None);
+    second.rect.x += 640;
+    assert_eq!(target_display(&[first, second], 0), Some(first.rect));
+    second.id = 0;
+    assert_eq!(target_display(&[first, second], 0), None);
 }
 
 impl Effects for Worker {
@@ -159,6 +211,7 @@ struct Session {
     recording: Option<StartedRecording>,
     reservation_made: bool,
     pipeline: Option<Box<dyn CapturePipeline>>,
+    prepared_window: Option<Result<WindowSource, Reason>>,
     closed: Option<CloseReport>,
     drops: RecordingDrops,
     running: Option<Selection>,
@@ -168,11 +221,7 @@ struct Session {
 }
 
 impl Session {
-    fn run(
-        &mut self,
-        effects: mpsc::Receiver<(Selection, Effect)>,
-        updates: mpsc::SyncSender<Input>,
-    ) {
+    fn run(&mut self, effects: mpsc::Receiver<(Selection, Effect)>, updates: WorkerUpdates) {
         loop {
             let work = if self.running.is_some() {
                 match effects.try_recv() {
@@ -247,18 +296,34 @@ impl Session {
                 None
             }
             Effect::Reserve { target, options } => {
+                self.hooks.require_media_foundation()?;
                 let target = self
                     .target
                     .as_ref()
                     .filter(|prepared| prepared.request == target)
                     .ok_or_else(|| diagnostic("reserve", "The target is unavailable"))?;
+                let mut bounds = target.bounds;
+                let prepared_window = match &target.source {
+                    PreparedSource::Window(window) => {
+                        let source = window.prepare(options.cursor);
+                        if let Ok(source) = &source {
+                            bounds = window.bounds().unwrap_or(bounds);
+                            let (width, height) = source.visible_size();
+                            bounds.w = width as i32;
+                            bounds.h = height as i32;
+                        }
+                        Some(source)
+                    }
+                    PreparedSource::Display { .. } => None,
+                };
                 let started = reserve(
                     &self.root,
                     self.identity,
-                    target.bounds,
+                    bounds,
                     options,
                     target.source_metadata(),
                 )?;
+                self.prepared_window = prepared_window;
                 let id = started.id;
                 self.recording = Some(started);
                 self.reservation_made = true;
@@ -284,6 +349,7 @@ impl Session {
                     options,
                     recording,
                     &self.hooks,
+                    self.prepared_window.take(),
                 )?));
                 // The picker completes its countdown before sending Accept.
                 Some(StartReady)
@@ -318,12 +384,17 @@ impl Session {
                 )
             }
             Effect::Finalize => {
-                self.publish()?;
-                Some(Published)
+                let (end_100ns, pending) = self.publish()?;
+                Some(if pending {
+                    PublishedPending { end_100ns }
+                } else {
+                    Published
+                })
             }
             Effect::Discard | Effect::DiscardEmpty => {
                 self.running = None;
                 self.discard_confirmed |= effect == Effect::Discard;
+                self.prepared_window = None;
                 if effect == Effect::Discard
                     && let Some(recording) = &self.recording
                 {
@@ -350,6 +421,11 @@ impl Session {
             }
             Effect::Quiesce => {
                 self.running = None;
+                self.prepared_window = None;
+                if self.closed.as_ref().is_some_and(|close| !close.finished) {
+                    // The volume may still be stuck in the writer. Leave its lease and files alone.
+                    return Ok(None);
+                }
                 // Salvage is available when there is no durable discard intent.
                 if self.recording.as_ref().is_some_and(|recording| {
                     recording.discard_requested(&self.root).unwrap_or(true)
@@ -363,13 +439,16 @@ impl Session {
                     eprintln!("record: mux tail during quiesce: {reason:?}");
                 }
                 self.close_pipeline(notify, false);
+                if let Some(reason) = self.closed.as_ref().and_then(fail::file_failure) {
+                    notify(Failed(reason));
+                }
                 if self
                     .closed
                     .as_ref()
                     .is_some_and(|close| close.finished && close.status.durable_end > 0)
                 {
                     match self.publish() {
-                        Ok(end_100ns) => return Ok(Some(PrefixKept { end_100ns })),
+                        Ok((end_100ns, _)) => return Ok(Some(PrefixKept { end_100ns })),
                         Err(reason) => eprintln!("record: prefix left for recovery: {reason:?}"),
                     }
                 }
@@ -392,7 +471,7 @@ impl Session {
         }
     }
 
-    fn publish(&mut self) -> Result<u64, Reason> {
+    fn publish(&mut self) -> Result<(u64, bool), Reason> {
         let close = self
             .closed
             .take()
@@ -405,26 +484,21 @@ impl Session {
         let finished =
             finish_active_recording(&self.root, recording, &close, &SystemFreeSpace, self.drops)
                 .map_err(|e| io_diagnostic("finish", e))?;
-        self.published = true;
+        self.published = !finished.journal_pending;
         eprintln!(
             "record: published {} bytes ({} ms)",
             finished.bytes, finished.duration_ms
         );
-        Ok(finished.duration_100ns)
+        Ok((finished.duration_100ns, finished.journal_pending))
     }
 }
 
-fn send(
-    updates: &mpsc::SyncSender<Input>,
-    selection: Selection,
-    event: Option<WorkerEvent>,
-    settled: bool,
-) {
-    let _ = updates.send(Input::Worker(WorkerUpdate {
+fn send(updates: &WorkerUpdates, selection: Selection, event: Option<WorkerEvent>, settled: bool) {
+    updates.send(WorkerUpdate {
         selection,
         event,
         settled,
-    }));
+    });
 }
 
 fn guard<T>(work: impl FnOnce() -> Result<T, Reason>) -> Result<T, Reason> {
@@ -456,6 +530,7 @@ struct PreparedTarget {
 
 enum PreparedSource {
     Display {
+        id: u64,
         display: Rect,
         capture: mdcap_media::Target,
     },
@@ -492,12 +567,9 @@ impl PreparedTarget {
                 });
             }
         };
-        let display = mdcap_capture::displays()
-            .map_err(|e| diagnostic("enumerate displays", e))?
-            .into_iter()
-            .find(|display| display.id == id)
-            .ok_or_else(|| diagnostic("target", "The selected display is unavailable"))?
-            .rect;
+        let displays =
+            mdcap_capture::displays().map_err(|e| diagnostic("enumerate displays", e))?;
+        let display = target_display(&displays, id).ok_or(Reason::TargetClosed)?;
         let local = Rect::new(0, 0, display.w, display.h);
         let local_region = region.and_then(|region| local.intersect(region));
         if region.is_some() && local_region.is_none() {
@@ -517,10 +589,30 @@ impl PreparedTarget {
         };
         Ok(Self {
             request,
-            source: PreparedSource::Display { display, capture },
+            source: PreparedSource::Display {
+                id,
+                display,
+                capture,
+            },
             bounds,
         })
     }
+}
+
+pub(super) fn target_display(displays: &[mdcap_capture::Display], id: u64) -> Option<Rect> {
+    let mut candidates = displays.iter().filter(|display| display.id == id);
+    let bounds = candidates.next()?.rect;
+    if candidates.next().is_some()
+        || (id == 0
+            && displays
+                .iter()
+                .filter(|display| display.rect == bounds)
+                .count()
+                != 1)
+    {
+        return None;
+    }
+    Some(bounds)
 }
 
 pub(super) fn reserve(

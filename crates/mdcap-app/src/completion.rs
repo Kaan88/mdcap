@@ -1,6 +1,6 @@
 //! `mdcap-app complete`: the work after a recording is durable, in a process of its own.
 //!
-//! The recorder journals `Finished` with the intent `export.pending`, reports the recording as
+//! The recorder journals `Finished` with the export obligation, reports the recording as
 //! published and exits. On the way it starts this process detached and never waits for it, so
 //! the next recording can start at once. The process makes the clip's thumbnail, opens the
 //! editor and then copies the clip to the user's Videos folder, so the editor never waits for

@@ -275,6 +275,29 @@ pub(super) fn keeps_file_ids(file_system: &str) -> bool {
         .any(|s| s.eq_ignore_ascii_case(file_system))
 }
 
+pub(super) fn open_for_removal(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
+pub(super) fn remove_by_handle(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: The handle was opened with DELETE. The initialized disposition has the required size.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(os_error)
+}
+
 fn volume(path: &Path) -> io::Result<Vec<u16>> {
     let path = wide(&path.canonicalize()?)?;
     let mut mount = vec![0; 32_768];

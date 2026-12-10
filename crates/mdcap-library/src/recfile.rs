@@ -208,11 +208,20 @@ pub struct RecFileStatus {
 
 /// The write side of a [`FragmentFile`]; tests replace it with a slow or full disk.
 pub trait BatchSink: Send {
+    /// The actual file created for this sink, if it is available.
+    fn recording_file(&self) -> Option<&std::fs::File> {
+        None
+    }
+
     /// Success acknowledges that the complete append and its timing boundary are durable.
     fn write(&mut self, batch: FragmentBatch) -> io::Result<WriteReport>;
 }
 
 impl BatchSink for FragmentFile {
+    fn recording_file(&self) -> Option<&std::fs::File> {
+        Some(self.file())
+    }
+
     fn write(&mut self, batch: FragmentBatch) -> io::Result<WriteReport> {
         self.write_batch(batch)
     }
@@ -295,6 +304,9 @@ impl RecFileWorker {
     ) -> io::Result<(Self, Receiver<RecEvent>)> {
         let part = recording.part_path();
         let sink = open(&part)?;
+        if let Some(file) = sink.recording_file() {
+            recording.register_media(crate::PART_FILE, crate::recording::OwnedFile::of(file).ok());
+        }
         Ok(Self::start_with(
             sink,
             recording.directory.clone(),
@@ -464,7 +476,9 @@ impl RecFileWorker {
     }
 
     /// Drains queued writes while the disk makes progress. Polls the caller's event pump
-    /// while waiting and abandons a stalled worker. Call on a worker thread.
+    /// while waiting and abandons a stalled worker. Progress is visible at batch boundaries;
+    /// a single write or sync that exceeds the stall window can leave later batches unwritten.
+    /// Call on a worker thread.
     pub fn drain(mut self, mut poll_events: impl FnMut()) -> CloseReport {
         self.tx = None;
         if let Some(thread) = self.thread.take() {

@@ -59,6 +59,11 @@ impl FragmentFile {
         })
     }
 
+    /// The file handle originally created for this sink.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
     /// Writes and syncs the new boxes before applying their duration edits. A patch-only
     /// batch waits for the next append, which carries its replacement timing boundary.
     /// After an append or append-sync failure, the file can be recovered and the sink must

@@ -50,6 +50,7 @@ pub(crate) const EXPORT_OWED: &str = "export=pending";
 /// The frame the shell gives for a finished clip.
 pub const THUMBNAIL: &str = "thumb.png";
 /// The thumbnail's temporary while it is written.
+#[cfg(all(test, windows))]
 pub const THUMBNAIL_TEMP: &str = "thumb.pending.png";
 /// How many times getting a clip's thumbnail has failed; after [`THUMBNAIL_ATTEMPTS`] no pass
 /// asks again.
@@ -149,8 +150,7 @@ pub fn completion_log(root: &Path, line: &str) {
     let _ = write();
 }
 
-/// Writes the intent to copy a finished recording to the folder. Called while `Finished` is
-/// journaled; when it fails that must not fail the recording (see [`completion_log`]).
+/// Writes a legacy marker for a finished recording that predates journal obligations.
 pub fn mark_export_pending(directory: &Path) -> io::Result<()> {
     let pending = directory.join(PENDING);
     if !pending.exists() {
@@ -341,8 +341,8 @@ fn collect_pending(
 
 /// Copy a finished recording to `destination`. Call on a worker; nothing here waits on the
 /// recorder. `stem` is the file name without `.mp4`, and nothing in the folder is replaced.
-/// A copy is attempted only while `export.pending` is in the recording's folder, and only by
-/// the holder of the library's [`ExportLock`].
+/// Only the holder of the library's [`ExportLock`] can carry out a journal obligation or
+/// legacy `export.pending` marker.
 pub fn export_recording(
     lock: &ExportLock,
     root: &Path,
@@ -1004,18 +1004,32 @@ pub(crate) fn publication_lock_until(
             // A waiter never keeps an open handle after a failed try, so dropping the owner
             // under the same journal lock cannot split waiters across two lock files.
             let _journal = lock(root, deadline.saturating_duration_since(Instant::now()))?;
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)?;
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true);
+            let (file, owned) = match options.clone().create_new(true).open(&path) {
+                Ok(file) => {
+                    let identity = named_identity(&file).ok();
+                    (file, identity)
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&path)?;
+                    if !metadata.is_file() || crate::is_reparse_point(&metadata) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Invalid publication lock file",
+                        ));
+                    }
+                    (options.open(&path)?, None)
+                }
+                Err(error) => return Err(error),
+            };
             match file.try_lock() {
                 Ok(()) => {
                     return Ok(PublicationLock {
                         file: Some(file),
                         root: root.into(),
                         path,
+                        owned,
                     });
                 }
                 Err(fs::TryLockError::WouldBlock) => {}
@@ -1037,13 +1051,16 @@ pub(crate) struct PublicationLock {
     file: Option<File>,
     root: PathBuf,
     path: PathBuf,
+    owned: Option<Identity>,
 }
 
 impl Drop for PublicationLock {
     fn drop(&mut self) {
         if let Ok(_journal) = lock(&self.root, LOCK_WAIT) {
+            if let Some(identity) = self.owned {
+                let _ = remove_identified(&self.path, identity);
+            }
             drop(self.file.take());
-            let _ = crate::remove(&self.path);
         }
     }
 }

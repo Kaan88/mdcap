@@ -18,9 +18,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -33,7 +36,7 @@ use mdcap_model::{
 
 use crate::{
     Reservation, append, journal as read_journal, journal_tail, open_journal_lock, provenance,
-    rect_text, reserve, reserved_path, sync_capture_dirs, write_new,
+    rect_text, reserve, reserved_path, sync_capture_dirs,
 };
 
 #[path = "record_discard.rs"]
@@ -48,21 +51,17 @@ pub(crate) fn discard_pending(root: &Path, id: CaptureId) -> io::Result<bool> {
 pub(crate) fn discard_export_revocation(root: &Path, id: CaptureId) -> PathBuf {
     root.join("tmp").join(format!("{id}.recording-no-export"))
 }
-/// Where a recording's discard intent lies, for tests that stage a discard.
-#[cfg(test)]
-pub(crate) fn discard_intent_path(root: &Path, id: CaptureId) -> PathBuf {
-    discard::intent_path(root, id)
-}
 pub use discard::{
     discard_empty_recording, discard_recording, request_recording_discard, resume_recording_discard,
 };
+pub(crate) use discard::{intent_path as discard_intent_path, remove_owned};
 
 /// The extension of a recording's marker in `tmp`.
 pub(crate) const MARKER_EXTENSION: &str = "recording";
 
 /// The name of the fragmented file while it is being written (created by R2, not here).
 pub const PART_FILE: &str = "clip.part.mp4";
-const RESERVATION_LOCK_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const RESERVATION_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// What the recorder knows when a start is accepted.
 pub struct RecordingStart<'a> {
@@ -94,9 +93,73 @@ pub struct StartedRecording {
     /// `tmp/<id>.recording`.
     pub marker: PathBuf,
     lease: Arc<File>,
+    owned: Mutex<BTreeMap<&'static str, OwnedFile>>,
+    unverified_media: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedFile(pub u64, pub u128, pub u128);
+
+impl OwnedFile {
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        let (volume, id) = crate::verified_rewrite::file_identity(file)?;
+        let created = file
+            .metadata()?
+            .created()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        Ok(Self(volume, id, created.as_nanos()))
+    }
+}
+
+pub(crate) fn write_owned(path: &Path, bytes: &[u8]) -> io::Result<Option<OwnedFile>> {
+    let directory = path.parent().expect("recording file has a parent");
+    let (temp, mut file) = crate::create_sibling_temp(directory, false, &crate::NEXT_TEMP)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        crate::publish(&temp, path, false)?;
+        // The open handle still names this file after publishing, even on volumes
+        // that assign a different ID at its new name.
+        let owned = OwnedFile::of(&file).ok();
+        #[cfg(not(windows))]
+        crate::remove(&temp)?;
+        Ok(owned)
+    })();
+    if result.is_err() {
+        let _ = crate::remove(&temp);
+    }
+    result
 }
 
 impl StartedRecording {
+    pub(crate) fn has_unverified_media(&self) -> bool {
+        self.unverified_media.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn register_media(&self, name: &'static str, identity: Option<OwnedFile>) {
+        if let Some(identity) = identity {
+            self.register(name, identity);
+        } else {
+            self.unverified_media.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn register(&self, name: &'static str, file: OwnedFile) {
+        self.owned
+            .lock()
+            .expect("recording inventory lock")
+            .insert(name, file);
+    }
+
+    pub(crate) fn identity(&self, name: &str) -> Option<OwnedFile> {
+        self.owned
+            .lock()
+            .expect("recording inventory lock")
+            .get(name)
+            .copied()
+    }
+
     /// Where the fragment writer creates the part file.
     pub fn part_path(&self) -> PathBuf {
         self.directory.join(PART_FILE)
@@ -148,7 +211,7 @@ impl StartedRecording {
         root: &Path,
         sync_dir: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        let _journal = lock_journal(root)?;
+        let _journal = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
         retire_marker(&self.marker, sync_dir)?;
         drop(self.lease);
         Ok(())
@@ -287,7 +350,7 @@ pub(crate) fn start_with(
         provenance(&f.app, &f.title, None),
         start.extra_meta
     );
-    write_new(&directory.join("meta.txt"), meta.as_bytes())?;
+    let meta = write_owned(&directory.join("meta.txt"), meta.as_bytes())?;
     checkpoint(Step::Metadata)?;
     sync_capture_dirs(root, &directory)?;
     checkpoint(Step::Flushed)?;
@@ -316,10 +379,12 @@ pub(crate) fn start_with(
         directory,
         marker,
         lease: Arc::new(lease),
+        owned: Mutex::new(meta.map(|file| ("meta.txt", file)).into_iter().collect()),
+        unverified_media: AtomicBool::new(false),
     })
 }
 
-fn lock_reservation(root: &Path, deadline: Instant) -> io::Result<File> {
+pub(crate) fn lock_reservation(root: &Path, deadline: Instant) -> io::Result<File> {
     crate::lock_until(root, deadline).map_err(|error| {
         if error.kind() == io::ErrorKind::WouldBlock {
             io::Error::new(
@@ -425,6 +490,7 @@ fn marker_directory(
 
 struct JournalIds {
     created: BTreeMap<CaptureId, CaptureKind>,
+    conflicting: BTreeSet<CaptureId>,
     deleted: BTreeSet<CaptureId>,
     recordings: BTreeMap<CaptureId, Option<u64>>,
 }
@@ -439,9 +505,16 @@ pub(crate) enum RecordingState {
 }
 
 impl JournalIds {
+    fn owns_recording(&self, id: CaptureId) -> bool {
+        self.created.get(&id) == Some(&CaptureKind::Recording) && !self.conflicting.contains(&id)
+    }
+
     fn state(&self, id: CaptureId) -> RecordingState {
         if self.deleted.contains(&id) {
             return RecordingState::Deleted;
+        }
+        if self.conflicting.contains(&id) {
+            return RecordingState::OtherCapture;
         }
         match self.recordings.get(&id) {
             Some(None) => RecordingState::Unfinished,
@@ -457,8 +530,7 @@ impl JournalIds {
 /// an existing marker, so those probes must use nonblocking `try_lock*` calls.
 pub(crate) fn lock_journal(root: &Path) -> io::Result<File> {
     let file = open_journal_lock(root)?;
-    // Finish and recovery queue behind the current holder. A reservation uses the bounded
-    // lock above so the recorder can report a failed start.
+    // Reads without a recovery deadline queue behind the current holder.
     file.lock()?;
     Ok(file)
 }
@@ -488,7 +560,7 @@ pub(crate) fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
     }
 }
 
-/// The deadline variant is for recovery. Normal recording operations queue with `lock_journal`.
+/// Acquires the journal lock within the recovery deadline.
 pub(crate) fn lock_journal_until(root: &Path, deadline: Instant) -> io::Result<File> {
     check_deadline(Some(deadline))?;
     let file = open_journal_lock(root)?;
@@ -526,6 +598,7 @@ fn parse_ids(bytes: &[u8], deadline: Option<Instant>) -> io::Result<JournalIds> 
     }
     let mut ids = JournalIds {
         created: BTreeMap::new(),
+        conflicting: BTreeSet::new(),
         deleted: BTreeSet::new(),
         recordings: BTreeMap::new(),
     };
@@ -535,14 +608,18 @@ fn parse_ids(bytes: &[u8], deadline: Option<Instant>) -> io::Result<JournalIds> 
             Ok(Record::Deleted { id, .. }) => {
                 ids.deleted.insert(id);
             }
-            Ok(Record::Created { id, kind, .. }) => {
-                if let std::collections::btree_map::Entry::Vacant(entry) = ids.created.entry(id) {
+            Ok(Record::Created { id, kind, .. }) => match ids.created.entry(id) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
                     if kind == CaptureKind::Recording {
                         ids.recordings.insert(id, None);
                     }
                     entry.insert(kind);
                 }
-            }
+                std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != kind => {
+                    ids.conflicting.insert(id);
+                }
+                _ => {}
+            },
             Ok(Record::Finished { id, bytes, .. }) => {
                 if let Some(finished) = ids.recordings.get_mut(&id) {
                     *finished = Some(bytes);

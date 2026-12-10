@@ -356,8 +356,13 @@ fn startup_retries_a_finished_recording_with_only_a_journal_obligation() {
         mdcap_library::finish_recording(&root.path, take, &close, &mdcap_library::SystemFreeSpace)
             .unwrap()
             .unwrap();
-    // Reproduce the state after both writing the legacy marker and starting completion failed.
-    fs::remove_file(finished.path.with_file_name(mdcap_library::PENDING)).unwrap();
+    // No mutable copy receipt exists until completion starts.
+    assert!(
+        !finished
+            .path
+            .with_file_name(mdcap_library::PENDING)
+            .exists()
+    );
     assert!(
         mdcap_library::pending_recovery_offers(&root.path)
             .unwrap()

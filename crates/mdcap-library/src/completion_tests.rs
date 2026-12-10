@@ -546,6 +546,7 @@ struct Blocking {
     release: Arc<Barrier>,
     asked: AtomicU32,
     block_on: u32,
+    shared: bool,
 }
 
 impl FreeSpace for Blocking {
@@ -555,6 +556,10 @@ impl FreeSpace for Blocking {
             self.release.wait();
         }
         Ok(PLENTY)
+    }
+
+    fn same_volume(&self, _: &Path, _: &Path) -> bool {
+        self.shared
     }
 }
 
@@ -567,6 +572,7 @@ fn blocking() -> (Blocking, Arc<Barrier>, Arc<Barrier>) {
             release: release.clone(),
             asked: AtomicU32::new(0),
             block_on: 0,
+            shared: true,
         },
         entered,
         release,
@@ -864,6 +870,7 @@ fn a_recording_that_starts_during_the_copy_reclaims_the_stage_space() {
     let (mut space, entered, release) = blocking();
     // The first query is before the copy. The second must be exactly 64 MiB into it.
     space.block_on = 1;
+    space.shared = false;
     std::thread::scope(|scope| {
         let f = &f;
         let copy = scope.spawn(move || f.export(&space, stable_identity, |_| Ok(())));
@@ -1006,6 +1013,12 @@ fn discard_cannot_delete_a_path_claimed_by_an_invalid_legacy_intent() {
     fs::write(take.directory.join(PENDING), invalid.encode()).unwrap();
 
     crate::discard_recording(&f.root, &take).unwrap();
+    assert!(
+        !f.root
+            .join("tmp")
+            .join(format!("{}.export-publish.lock", take.id))
+            .exists()
+    );
     let lock = ExportLock::acquire(&f.root).unwrap();
     assert_eq!(sweep_export_stages(&lock, &f.root).unwrap(), 0);
     assert_eq!(fs::read(unrelated).unwrap(), b"user file");

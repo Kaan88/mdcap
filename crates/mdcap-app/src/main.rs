@@ -7,6 +7,8 @@ mod completion;
 #[cfg(windows)]
 mod experiments;
 #[cfg(windows)]
+mod mf;
+#[cfg(windows)]
 mod record;
 #[cfg(windows)]
 mod recovery;

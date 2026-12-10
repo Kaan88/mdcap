@@ -2361,7 +2361,11 @@ pub fn recording_clip_path(
     capture: &journal::Capture,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<Option<PathBuf>> {
+    let id = capture.id;
     if capture.kind != CaptureKind::Recording {
+        return Ok(None);
+    }
+    if recording::discard_intent_path(root, id).try_exists()? {
         return Ok(None);
     }
     fn find(
@@ -2410,7 +2414,10 @@ pub fn recording_clip_path(
         Ok(())
     }
     let mut found = None;
-    find(root, 0, capture.id, &mut found, &check)?;
+    find(root, 0, id, &mut found, &check)?;
+    if recording::discard_intent_path(root, id).try_exists()? {
+        return Ok(None);
+    }
     Ok(found)
 }
 

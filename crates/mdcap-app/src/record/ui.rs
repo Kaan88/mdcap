@@ -712,7 +712,12 @@ unsafe fn paint(hwnd: HWND) {
                     "Discard recording?".to_string()
                 } else {
                     format!(
-                        "{}  {}  Drops {}  Safe up to {}",
+                        "{}{}  {}  Drops {}  Safe up to {}",
+                        if status.sound_warning.is_some() {
+                            "Sound lost  "
+                        } else {
+                            ""
+                        },
                         format_time(status.elapsed_100ns),
                         format_size(status.durable.bytes),
                         status.dropped_frames,
@@ -726,6 +731,7 @@ unsafe fn paint(hwnd: HWND) {
                 };
                 let view = mdcap_draw::RecordingControls {
                     text: &text,
+                    sound_level: status.sound_level,
                     confirm: s.confirm_visible,
                     hover: index(s.hover),
                     pressed: index(s.pressed),
