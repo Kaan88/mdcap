@@ -82,6 +82,8 @@ pub enum Request {
     Foreground(u32),
     /// Ask whether an automatic editor may open without interrupting capture.
     EditorReady(u32),
+    /// Check capture admission immediately before a UI window is shown or activated.
+    EditorAdmission,
 }
 
 impl Request {
@@ -97,6 +99,7 @@ impl Request {
             Request::CompletionFailed => String::from("completion-failed"),
             Request::Foreground(pid) => format!("foreground\t{pid}"),
             Request::EditorReady(pid) => format!("editor-ready\t{pid}"),
+            Request::EditorAdmission => String::from("editor-admission"),
         }
     }
 
@@ -114,7 +117,12 @@ impl Request {
             ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
             ("completion-low-space", None) => Some(Request::CompletionLowSpace),
             ("completion-failed", None) => Some(Request::CompletionFailed),
-            ("editor-ready", Some(pid)) => pid.parse().ok().filter(|&pid| pid != 0).map(Request::EditorReady),
+            ("editor-admission", None) => Some(Request::EditorAdmission),
+            ("editor-ready", Some(pid)) => pid
+                .parse()
+                .ok()
+                .filter(|&pid| pid != 0)
+                .map(Request::EditorReady),
             ("foreground", Some(pid)) => pid
                 .parse()
                 .ok()
@@ -344,6 +352,7 @@ mod tests {
             Request::CompletionFailed,
             Request::Foreground(4242),
             Request::EditorReady(4242),
+            Request::EditorAdmission,
         ] {
             assert_eq!(Request::decode(&r.encode()), Some(r));
         }

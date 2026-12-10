@@ -2355,7 +2355,10 @@ fn read_captures(root: &Path) -> io::Result<journal::Replayed> {
 }
 
 mod history;
-pub use history::{HistoryEntry, history, screenshot_by_capture, screenshot_picture};
+pub use history::{
+    History, HistoryEntry, ScreenshotSource, history, history_entry, load_screenshot,
+    screenshot_picture, thumbnail_picture, verify_screenshot_output,
+};
 
 /// Finds the candidate clip path for a live recording in the local-date tree.
 /// The file may not have been published yet.
@@ -2364,6 +2367,17 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
         return Ok(None);
     };
     recording_clip_path(root, &capture, || Ok(()))
+}
+
+/// Uses a recording directory already resolved by the history snapshot.
+pub fn recording_clip_for_entry(root: &Path, entry: &HistoryEntry) -> io::Result<Option<PathBuf>> {
+    if recording::discard_intent_path(root, entry.capture.id).try_exists()? {
+        return Ok(None);
+    }
+    let Some(dir) = &entry.directory else {
+        return Ok(None);
+    };
+    Ok(safe_capture_directory(root, dir)?.then(|| dir.join(CLIP_FILE)))
 }
 
 /// Finds the candidate path using a capture from the caller's journal snapshot.

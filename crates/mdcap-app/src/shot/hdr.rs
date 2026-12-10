@@ -533,12 +533,17 @@ pub(super) fn protected<T>(work: impl FnOnce() -> T) -> Result<T, &'static str> 
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| "rebuild panicked")
 }
 
+pub(super) struct Publication {
+    pub exact: bool,
+    pub detail: String,
+}
+
 pub(super) fn publish(
     stored: &Stored,
     png: &[u8],
     picture: &ExactPicture,
     already_committed: bool,
-) -> String {
+) -> Publication {
     let stored_png = if already_committed {
         "exact.png".into()
     } else {
@@ -557,7 +562,10 @@ pub(super) fn publish(
             Err(e) => format!("JPEG XR failed ({e})"),
         },
     };
-    format!("enhancement={stored_png} hdr={hdr}")
+    Publication {
+        exact: stored_png == "exact.png",
+        detail: format!("enhancement={stored_png} hdr={hdr}"),
+    }
 }
 
 #[cfg(test)]

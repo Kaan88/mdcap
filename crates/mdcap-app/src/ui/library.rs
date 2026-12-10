@@ -1,10 +1,7 @@
 use super::{CaptureId, Face, Painter, Palette, Rect, chrome};
 use mdcap_library::HistoryEntry;
 use mdcap_model::journal::CaptureKind;
-use mdshared_text::{
-    bitmap::Bitmap,
-    image::{self, Image},
-};
+use mdshared_text::{bitmap::Bitmap, image::Image};
 use mdshared_ui::overlay::draw_dialog_button;
 use std::{
     collections::HashMap,
@@ -28,6 +25,7 @@ const FOOT: f32 = 29.;
 pub(super) struct History {
     pub entries: Vec<HistoryEntry>,
     pub error: Option<String>,
+    pub has_snapshot: bool,
     pub revision: u64,
     pub reading: bool,
     pub refresh_requested: bool,
@@ -154,8 +152,7 @@ impl History {
 
 pub(super) fn thumbnail(entry: &HistoryEntry) -> Option<Image> {
     let picture = if entry.capture.kind == CaptureKind::Recording {
-        let bytes = std::fs::read(entry.directory.as_ref()?.join(mdcap_library::THUMBNAIL)).ok()?;
-        image::decode(&bytes, image::Limits::default()).ok()?
+        mdcap_library::thumbnail_picture(entry).ok()?
     } else {
         mdcap_library::screenshot_picture(entry).ok()?
     };
@@ -226,15 +223,17 @@ pub(super) enum Tool {
 }
 
 pub(super) struct Viewer {
+    pub source: mdcap_library::ScreenshotSource,
     pub image: std::sync::Arc<Image>,
     viewport: Viewport,
     pub note: String,
 }
 
 impl Viewer {
-    pub fn new(image: Image) -> Self {
+    pub fn new(image: Image, source: mdcap_library::ScreenshotSource) -> Self {
         Self {
             image: std::sync::Arc::new(image),
+            source,
             viewport: Viewport::default(),
             note: String::new(),
         }

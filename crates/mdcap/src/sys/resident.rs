@@ -631,21 +631,25 @@ impl App {
         }
     }
 
+    fn editor_admitted(&self, queued: bool) -> bool {
+        !QUITTING.get()
+            && editor_ready(
+                queued,
+                self.recording.active(),
+                self.standby.capture_pending(),
+                self.watcher
+                    .as_ref()
+                    .is_some_and(|watcher| watcher.connecting()),
+            )
+    }
+
     fn open_pending_editor(&mut self) {
         if self.pending_editor.is_none() || QUITTING.get() {
             return;
         }
         let queued = REQUESTS.with_borrow(|requests| !requests.is_empty());
-        let connecting = self
-            .watcher
-            .as_ref()
-            .is_some_and(|watcher| watcher.connecting());
-        if editor_ready(
-            queued,
-            self.recording.active(),
-            self.standby.capture_pending(),
-            connecting,
-        ) && let Some(role) = self.pending_editor.take()
+        if self.editor_admitted(queued)
+            && let Some(role) = self.pending_editor.take()
         {
             self.launch_role(role);
         }
@@ -1223,7 +1227,7 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
-        Request::Foreground(_) | Request::EditorReady(_) => false, // Handled synchronously in WM_COPYDATA.
+        Request::Foreground(_) | Request::EditorReady(_) | Request::EditorAdmission => false, // Handled synchronously in WM_COPYDATA.
         Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
             if let Some(text) = crate::recording::completion_text(&request) {
                 app.completion_notice(text);
@@ -1665,11 +1669,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         .as_deref()
                         .is_some_and(|expected| super::single::allow_app_foreground(pid, expected))
                 })),
+                Some(Request::EditorAdmission) => {
+                    let queued = REQUESTS.with_borrow(|q| !q.is_empty());
+                    usize::from(with_app(|a| a.editor_admitted(queued)).unwrap_or(false))
+                }
                 Some(Request::EditorReady(pid)) => {
                     let queued = REQUESTS.with(|q| !q.borrow().is_empty());
-                    let ready = with_app(|a| {
-                        editor_ready(queued, a.recording.active(), a.standby.capture_pending(), a.watcher.as_ref().is_some_and(|watcher| watcher.connecting()))
-                    });
+                    let ready = with_app(|a| a.editor_admitted(queued));
                     editor_reply(ready, || {
                         if let Ok(signal) = mdcap_recorder_ipc::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}")) {
                             EDITOR_WAITERS.with(|waiters| waiters.borrow_mut().push(signal));

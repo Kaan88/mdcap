@@ -144,11 +144,14 @@ impl State {
     }
 }
 enum Msg {
-    Open(Option<CaptureId>),
-    History(io::Result<Vec<mdcap_library::HistoryEntry>>),
+    Open(reuse::ForwardOpen),
+    History(io::Result<mdcap_library::History>),
     Thumbnails(u64, Vec<(CaptureId, Option<mdshared_text::image::Image>)>),
     Item(u64, Box<Msg>),
-    ScreenshotOutput(Result<String, String>),
+    ScreenshotOutput {
+        result: Result<String, String>,
+        stale: bool,
+    },
     Loaded(Box<State>),
     Preview(Reply),
     Thumb(Reply),
@@ -233,7 +236,10 @@ struct Shell {
     pointer: (f32, f32),
     endpoint_name: Option<String>,
     endpoint: Option<reuse::Endpoint>,
+    instance: Option<String>,
+    selection_status: Option<reuse::SelectionStatus>,
     screenshot_output: bool,
+    output_error: Option<String>,
     root: io::Result<PathBuf>,
     state: State,
     pal: Palette,
@@ -309,20 +315,35 @@ fn read_movie<R: Read + Seek>(file: &mut R) -> io::Result<(Movie, Option<Fragmen
         Err(e) => Err(e),
     }
 }
+#[cfg(test)]
 fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
+    load_entry(root, id, None, cancel)
+}
+
+fn load_entry(
+    root: &Path,
+    id: CaptureId,
+    entry: Option<mdcap_library::HistoryEntry>,
+    cancel: Arc<AtomicBool>,
+) -> State {
     let result = (|| -> io::Result<State> {
         check_load(&cancel)?;
-        let Some(capture) = mdcap_library::capture_by_id(root, id)? else {
+        let entry = match entry {
+            Some(entry) => Some(entry),
+            None => mdcap_library::history_entry(root, id, || check_load(&cancel))?,
+        };
+        let Some(entry) = entry else {
             return Ok(State::Error("Capture not found in the library.".into()));
         };
         check_load(&cancel)?;
+        let capture = &entry.capture;
         if capture.kind == CaptureKind::Screenshot {
-            return Ok(
-                match mdcap_library::screenshot_by_capture(root, capture, || check_load(&cancel)) {
-                    Ok(image) => State::Screenshot(Box::new(library::Viewer::new(image))),
-                    Err(error) => State::Error(format!("Screenshot unavailable: {error}")),
-                },
-            );
+            return Ok(match mdcap_library::load_screenshot(&entry) {
+                Ok((image, source)) => {
+                    State::Screenshot(Box::new(library::Viewer::new(image, source)))
+                }
+                Err(error) => State::Error(format!("Screenshot unavailable: {error}")),
+            });
         }
         if capture.kind != CaptureKind::Recording {
             return Ok(State::Error("This capture is not a recording.".into()));
@@ -336,9 +357,7 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
             };
             Ok(state)
         };
-        let Some(path) =
-            mdcap_library::recording_clip_path(root, &capture, || check_load(&cancel))?
-        else {
+        let Some(path) = mdcap_library::recording_clip_for_entry(root, &entry)? else {
             return missing();
         };
         let file = match File::open(&path) {
@@ -425,6 +444,7 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
 
 const TICKS_PER_SECOND: f64 = 10_000_000.;
 const PRESENT: &str = "present video";
+const SHOW_WHEN_ADMITTED: &str = "show when capture is idle";
 const OPEN_DEADLINE: &str = "open recording deadline";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const SAVE_DEADLINE: &str = "close after saving trim";
@@ -1134,7 +1154,10 @@ impl Shell {
             pointer: (0., 0.),
             endpoint_name: None,
             endpoint: None,
+            instance: None,
+            selection_status: None,
             screenshot_output: false,
+            output_error: None,
             root,
             state: if id.is_some() {
                 State::Loading { slow: false }
@@ -1786,7 +1809,7 @@ impl Shell {
                 } else if ready && self.transport.duration > 0 && timeline.contains(x, y) {
                     self.transport.slider.press(timeline, x, y);
                     self.transport.seek_thumb(cx);
-                } else if ready && self.transport.duration > 0 {
+                } else if ready && self.transport.duration > 0 && self.trim_gestures_allowed() {
                     self.press_strip(cx, strip_rect(w, h), timeline, x, y);
                 }
             }
@@ -1814,6 +1837,7 @@ impl Shell {
                     cx.request_redraw_all();
                 } else if self.grab.is_some() {
                     self.release_handle(cx);
+                    self.switch_if_saved(cx);
                 } else if self.transport.slider.release() {
                     if let Some(target) = self.transport.pending_seek.take() {
                         self.transport.seek(cx, target);
@@ -1901,7 +1925,12 @@ impl Shell {
             {
                 self.transport.toggle(cx)
             }
-            Event::Key(k) if ready && !self.closing.requested && !k.mods.alt => {
+            Event::Key(k)
+                if ready
+                    && !self.closing.requested
+                    && !k.mods.alt
+                    && self.trim_gestures_allowed() =>
+            {
                 let plain = !k.mods.ctrl && !k.mods.shift;
                 // A handle in hand is not disturbed by the keyboard.
                 let free = self.grab.is_none();
@@ -1928,6 +1957,7 @@ impl Shell {
                     viewer.drag(None);
                 }
                 self.release_handle(cx);
+                self.switch_if_saved(cx);
                 self.transport.play_pressed = false;
                 if self.transport.slider.release() {
                     self.transport.start_clock(cx);
@@ -1999,26 +2029,30 @@ impl Shell {
         }));
     }
 
-    fn select(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+    fn trim_gestures_allowed(&self) -> bool {
+        self.next_item.is_none()
+    }
+
+    fn queue_selection(&mut self, id: CaptureId) -> bool {
         if self.closing.requested {
-            return;
+            return false;
         }
         if self.id == Some(id) && !matches!(self.state, State::Error(_) | State::Unfinished) {
             self.next_item = None;
-            return;
+            return false;
         }
-        if self.screenshot_output {
-            self.next_item = Some(id);
-            return;
-        }
-        if self.exporting.is_some() {
-            self.export_note =
-                Some("Export in progress. Finish or cancel it before switching.".into());
-            cx.request_redraw_all();
+        self.next_item = Some(id);
+        true
+    }
+
+    fn select(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        if !self.queue_selection(id) {
             return;
         }
         self.release_handle(cx);
-        self.next_item = Some(id);
+        if self.exporting.is_some() {
+            self.export_note = Some("Switching captures after export finishes.".into());
+        }
         if self.save.status == SaveStatus::Failed {
             self.save_trim(cx);
         }
@@ -2026,20 +2060,24 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn switch_if_saved(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.save.status != SaveStatus::Saved
+    fn take_ready_selection(&mut self) -> Option<CaptureId> {
+        if self.grab.is_some()
+            || self.save.status != SaveStatus::Saved
             || self.screenshot_output
             || self.closing.requested
             || self.exporting.is_some()
         {
-            return;
+            return None;
         }
-        let Some(id) = self.next_item.take() else {
+        self.next_item.take()
+    }
+
+    fn switch_if_saved(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(id) = self.take_ready_selection() else {
             return;
         };
         self.retire_sound();
         self.thumbs.cancel();
-        self.cancel.store(true, Ordering::Relaxed);
         for timer in [PRESENT, OPEN_DEADLINE, SAVE_DEADLINE] {
             cx.cancel_timer(timer);
         }
@@ -2050,17 +2088,87 @@ impl Shell {
         self.save_error = None;
         self.note = None;
         self.clear_export_result();
-        self.generation += 1;
-        self.cancel = Arc::new(AtomicBool::new(false));
         self.id = Some(id);
-        self.state = State::Loading { slow: false };
         cx.set_title("mdcap");
         self.history.reveal(cx.size().1, id);
         self.visible_thumbnails(cx);
+        self.reload(cx, id);
+    }
+
+    fn reload(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        self.publish_selection(None);
+        self.cancel.store(true, Ordering::Relaxed);
+        self.generation += 1;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.state = State::Loading { slow: false };
         self.start_load(cx, id);
     }
 
+    fn publish_selection(&self, id: Option<CaptureId>) {
+        if let Some(status) = &self.selection_status
+            && let Err(error) = status.publish(id)
+        {
+            eprintln!("Cannot publish the main window selection: {error}");
+        }
+    }
+
+    fn show_when_admitted(&self, cx: &mut Cx<'_, Msg>) {
+        if self.closing.requested {
+            return;
+        }
+        match reuse::show_decision(
+            reuse::admitted(self.instance.as_deref()),
+            cx.hidden(),
+            cx.background(),
+        ) {
+            reuse::Show::Defer => {
+                cx.timer_at(SHOW_WHEN_ADMITTED, cx.now() + Duration::from_millis(125))
+            }
+            reuse::Show::Reveal => cx.show_window(),
+            reuse::Show::Activate => reuse::activate(cx.window()),
+            reuse::Show::Stay => {}
+        }
+    }
+
+    fn reconcile_screenshot(&mut self, cx: &mut Cx<'_, Msg>, retry: bool) {
+        if self.screenshot_output || !self.history.has_snapshot {
+            return;
+        }
+        let Some(id) = self.id else { return };
+        let current = self
+            .history
+            .entries
+            .iter()
+            .find(|entry| entry.capture.id == id);
+        match (&self.state, current) {
+            (State::Screenshot(_), None) => {
+                self.publish_selection(None);
+                self.state = State::Error("The screenshot was removed from the library.".into());
+            }
+            (State::Screenshot(viewer), Some(entry)) if !viewer.source.matches(entry) => {
+                if entry.journal_damaged {
+                    self.publish_selection(None);
+                    self.state = State::Error("Screenshot provenance is uncertain because the capture journal is damaged.".into());
+                } else {
+                    self.reload(cx, id);
+                }
+            }
+            (State::Error(_), Some(entry))
+                if retry && entry.capture.kind == CaptureKind::Screenshot =>
+            {
+                self.reload(cx, id);
+            }
+            _ => {}
+        }
+    }
+
     fn start_load(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        let entry = self
+            .history
+            .entries
+            .iter()
+            .find(|entry| entry.capture.id == id)
+            .cloned();
         let proxy = self.item_sender(cx);
         let root = self
             .root
@@ -2074,7 +2182,7 @@ impl Shell {
             .name("capture open".into())
             .spawn(move || {
                 let state = guarded_load(|| match root {
-                    Ok(root) => load(&root, id, cancel),
+                    Ok(root) => load_entry(&root, id, entry, cancel),
                     Err(e) => State::Error(format!("Cannot open the library: {e}")),
                 });
                 proxy(Msg::Loaded(Box::new(state)));
@@ -2087,6 +2195,11 @@ impl Shell {
             Err(e) => self.state = State::Error(format!("Cannot start opening capture: {e}")),
         }
     }
+    fn record_screenshot_output(&mut self, result: &Result<String, String>) {
+        self.screenshot_output = false;
+        self.output_error = result.as_ref().err().cloned();
+    }
+
     fn screenshot_tool(&mut self, cx: &mut Cx<'_, Msg>, tool: library::Tool, at: (f32, f32)) {
         use library::Tool;
         let State::Screenshot(viewer) = &mut self.state else {
@@ -2111,13 +2224,16 @@ impl Shell {
                     return;
                 }
                 let image = Arc::clone(&viewer.image);
+                let source = viewer.source.clone();
+                let Ok(root) = self.root.as_ref().cloned() else {
+                    return;
+                };
                 let job = if matches!(tool, Tool::Save) {
                     let Some((parent, id)) = reuse::hwnd(cx.window()).zip(self.id) else {
                         return;
                     };
-                    let Ok(root) = self.root.as_ref() else { return };
                     match library::choose_path(parent, id) {
-                        Ok(Some(path)) => Some((path, root.clone())),
+                        Ok(Some(path)) => Some(path),
                         Ok(None) => return,
                         Err(error) => {
                             viewer.note = error.to_string();
@@ -2135,22 +2251,32 @@ impl Shell {
                 }
                 .into();
                 self.screenshot_output = true;
+                self.output_error = None;
                 let proxy = self.item_sender(cx);
                 track_worker(std::thread::spawn(move || {
-                    let result = match job {
-                        Some((path, root)) => library::save(&image, &path, &root)
-                            .map(|()| {
-                                format!(
-                                    "Saved {}",
-                                    path.file_name().unwrap_or_default().to_string_lossy()
-                                )
-                            })
-                            .map_err(|error| format!("Save failed: {error}")),
-                        None => library::copy(&image)
-                            .map(|()| "Copied".into())
-                            .map_err(|error| format!("Copy failed: {error}")),
-                    };
-                    proxy(Msg::ScreenshotOutput(result));
+                    let verified = mdcap_library::verify_screenshot_output(&root, &source);
+                    let stale = verified.is_err();
+                    let result = verified
+                        .map_err(|error| match &job {
+                            Some(path) => format!("Save failed for {}: {error}", path.display()),
+                            None => format!("Copy failed: {error}"),
+                        })
+                        .and_then(|()| match job {
+                            Some(path) => library::save(&image, &path, &root)
+                                .map(|()| {
+                                    format!(
+                                        "Saved {}",
+                                        path.file_name().unwrap_or_default().to_string_lossy()
+                                    )
+                                })
+                                .map_err(|error| {
+                                    format!("Save failed for {}: {error}", path.display())
+                                }),
+                            None => library::copy(&image)
+                                .map(|()| "Copied".into())
+                                .map_err(|error| format!("Copy failed: {error}")),
+                        });
+                    proxy(Msg::ScreenshotOutput { result, stale });
                 }));
             }
         }
@@ -2172,11 +2298,18 @@ impl App for Shell {
                 }
             }
         }
+        self.publish_selection(None);
         self.refresh_history(cx);
         if let Some(id) = self.id {
             self.start_load(cx, id);
         } else {
             self.state = State::Loading { slow: false };
+        }
+        // App::start returns directly to the host's first reveal. Check after
+        // preparing the window and starting the load workers.
+        if self.endpoint.is_some() && !reuse::admitted(self.instance.as_deref()) {
+            cx.hide_window();
+            cx.timer_at(SHOW_WHEN_ADMITTED, cx.now() + Duration::from_millis(125));
         }
     }
 
@@ -2187,16 +2320,18 @@ impl App for Shell {
             msg => msg,
         };
         let state = match msg {
-            Msg::Open(id) => {
-                if !cx.background() {
-                    reuse::activate(cx.window());
+            Msg::Open(request) => {
+                if self.endpoint.is_none() {
+                    return;
                 }
                 self.closing = CloseProgress::default();
                 cx.cancel_timer(SAVE_DEADLINE);
                 self.refresh_history(cx);
-                if let Some(id) = id {
+                if let Some(id) = request.id {
                     self.select(cx, id);
                 }
+                request.acknowledge();
+                self.show_when_admitted(cx);
                 return;
             }
             Msg::History(result) => {
@@ -2207,14 +2342,23 @@ impl App for Shell {
                     self.refresh_history(cx);
                 }
                 match result {
-                    Ok(entries) => {
-                        self.history.entries = entries;
+                    Ok(history) => {
+                        self.history.has_snapshot = true;
+                        self.history.entries = history.entries;
                         self.history.thumbnails.clear();
-                        self.history.error = None;
+                        self.history.error = (history.damaged != 0).then(|| {
+                            format!(
+                                "Library partially read. {} damaged journal records.",
+                                history.damaged
+                            )
+                        });
                         if let Some(id) = self.id {
                             self.history.reveal(cx.size().1, id);
+                            self.reconcile_screenshot(cx, true);
                         } else if let Some(first) = self.history.entries.first() {
                             self.select(cx, first.capture.id);
+                        } else if let Some(error) = &self.history.error {
+                            self.state = State::Error(error.clone());
                         } else {
                             self.state = State::Empty;
                         }
@@ -2235,13 +2379,18 @@ impl App for Shell {
                 cx.request_redraw_all();
                 return;
             }
-            Msg::ScreenshotOutput(result) => {
-                self.screenshot_output = false;
-                if let State::Screenshot(viewer) = &mut self.state {
+            Msg::ScreenshotOutput { result, stale } => {
+                self.record_screenshot_output(&result);
+                if stale {
+                    self.publish_selection(None);
+                    self.state = State::Error(result.unwrap_err());
+                    self.refresh_history(cx);
+                } else if let State::Screenshot(viewer) = &mut self.state {
                     viewer.note = result.unwrap_or_else(|error| error);
-                    cx.request_redraw_all();
                 }
+                cx.request_redraw_all();
                 self.switch_if_saved(cx);
+                self.reconcile_screenshot(cx, false);
                 return;
             }
             Msg::Thumbnails(..) | Msg::Item(..) => return,
@@ -2308,6 +2457,7 @@ impl App for Shell {
                     .take()
                     .is_some_and(|c| c.load(Ordering::Relaxed));
                 if self.export_range.take().is_none() {
+                    self.switch_if_saved(cx);
                     cx.request_redraw_all();
                     return;
                 }
@@ -2322,11 +2472,19 @@ impl App for Shell {
                     Err(_) if cancelled => self.export_note = Some("Export cancelled.".into()),
                     Err(e) => self.export_note = Some(format!("Export failed: {e}")),
                 }
+                self.switch_if_saved(cx);
                 cx.request_redraw_all();
                 return;
             }
         };
         self.state = state;
+        self.reconcile_screenshot(cx, false);
+        if matches!(
+            self.state,
+            State::Ready(_) | State::Screenshot(_) | State::DecoderMissing(..)
+        ) {
+            self.publish_selection(self.id);
+        }
         if matches!(self.state, State::Screenshot(_)) {
             cx.set_title("Screenshot - mdcap");
         }
@@ -2398,6 +2556,9 @@ impl App for Shell {
             self.transport.refresh(cx);
             self.kick_thumbs(cx);
         }
+        if name == SHOW_WHEN_ADMITTED {
+            self.show_when_admitted(cx);
+        }
         if name == OPEN_DEADLINE && self.state.note_slow_open() {
             cx.request_redraw_all();
         }
@@ -2424,6 +2585,17 @@ impl App for Shell {
         let title = Rect::new(0., 0., w, chrome::TITLE_H);
         p.fill(title, pal.title);
         cx.frost(p, title);
+        if let Some(status) = self.output_error.as_ref().or(self.history.error.as_ref()) {
+            p.text(
+                Face::Ui,
+                12.,
+                100.,
+                title.cy(),
+                status,
+                pal.warn,
+                (w - 250.).max(0.),
+            );
+        }
         p.text(
             Face::Semibold,
             13.,
@@ -2461,7 +2633,7 @@ impl App for Shell {
                 11.,
                 16.,
                 row.bottom() - 8.,
-                "Refresh failed",
+                "Library warning",
                 pal.warn,
                 library::WIDTH - 24.,
             );
@@ -2892,8 +3064,14 @@ pub fn run(args: Vec<OsString>) -> i32 {
     };
     let dark = platform::system_is_dark();
     let mut shell = Shell::new(open.id, root, if dark { DARK } else { LIGHT });
+    shell.instance = open.instance.map(str::to_owned);
     if let Some(reuse::Launch::Host { name, .. }) = &launch {
         shell.endpoint_name = Some(name.clone());
+        shell.selection_status = shell
+            .root
+            .as_ref()
+            .ok()
+            .map(|root| reuse::SelectionStatus::new(root));
     }
     let title = open
         .instance
@@ -2917,6 +3095,62 @@ pub fn run(args: Vec<OsString>) -> i32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_switch_blocks_new_trim_gestures_and_waits_for_the_active_drag_save() {
+        let current = CaptureId::new(2, 0);
+        let next = CaptureId::new(3, 0);
+        let mut shell = Shell::new(current, Ok(PathBuf::new()), LIGHT);
+        shell.save.status = SaveStatus::Saving;
+        shell.save.edit = 1;
+        assert!(shell.queue_selection(next));
+        assert!(!shell.trim_gestures_allowed());
+        shell.grab = Some(HandleGrab {
+            handle: Handle::Start,
+            pointer: 0.,
+            edge: 0,
+        });
+        assert!(shell.save.acknowledge(1, &Ok(())));
+        assert_eq!(shell.take_ready_selection(), None);
+        shell.grab = None;
+        shell.save.status = SaveStatus::Saving;
+        shell.save.edit = 2;
+        assert_eq!(shell.take_ready_selection(), None);
+        assert!(!shell.save.acknowledge(1, &Ok(())));
+        assert!(shell.save.acknowledge(2, &Ok(())));
+        assert_eq!(shell.take_ready_selection(), Some(next));
+    }
+
+    #[test]
+    fn a_later_open_replaces_the_pending_id_while_export_and_trim_are_busy() {
+        let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+        let first = CaptureId::new(3, 0);
+        let latest = CaptureId::new(4, 0);
+        shell.exporting = Some(Arc::new(AtomicBool::new(false)));
+        assert!(shell.queue_selection(first));
+        assert!(shell.queue_selection(latest));
+        assert_eq!(shell.take_ready_selection(), None);
+        shell.exporting = None;
+        shell.save.status = SaveStatus::Saving;
+        assert_eq!(shell.take_ready_selection(), None);
+        shell.save.status = SaveStatus::Saved;
+        assert_eq!(shell.take_ready_selection(), Some(latest));
+    }
+
+    #[test]
+    fn screenshot_save_failure_survives_a_queued_switch() {
+        let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+        shell.screenshot_output = true;
+        let next = CaptureId::new(4, 0);
+        shell.queue_selection(next);
+        assert_eq!(shell.take_ready_selection(), None);
+        let error = "Save failed for existing.png: file exists";
+        shell.record_screenshot_output(&Err(error.into()));
+        assert_eq!(shell.take_ready_selection(), Some(next));
+        shell.clear_export_result();
+        assert_eq!(shell.output_error.as_deref(), Some(error));
+    }
+
     fn editor_playing_sound(now: Instant) -> Shell {
         let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), LIGHT);
         let transport = &mut shell.transport;
@@ -4599,6 +4833,34 @@ pub(crate) mod tests {
             ));
         }
     }
+    #[test]
+    fn a_selection_uses_its_resolved_recording_entry_without_replaying_the_journal() {
+        let fixture = Fixture::new();
+        let id = CaptureId::new(12, 0);
+        fixture.add(
+            id,
+            include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"),
+        );
+        let entry = mdcap_library::history(&fixture.0)
+            .unwrap()
+            .entries
+            .remove(0);
+        std::fs::remove_file(fixture.0.join("journal.txt")).unwrap();
+        assert!(matches!(
+            load_entry(
+                &fixture.0,
+                id,
+                Some(entry),
+                Arc::new(AtomicBool::new(false))
+            ),
+            State::Ready(_)
+        ));
+        assert!(matches!(
+            load(&fixture.0, id, Arc::new(AtomicBool::new(false))),
+            State::Error(_)
+        ));
+    }
+
     fn ready(f: &Fixture, id: CaptureId) -> Clip {
         match load(&f.0, id, Arc::new(AtomicBool::new(false))) {
             State::Ready(clip) => clip,

@@ -15,8 +15,8 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, WM_COPYDATA,
+    AllowSetForegroundWindow, FindWindowExW, GetWindowTextW, GetWindowThreadProcessId,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -57,10 +57,24 @@ pub fn find(title: &str, ms: u64) -> Option<HWND> {
     let class = wide(CLASS);
     let title = wide(title);
     let until = super::now_ms() + ms;
+    let mut text = vec![0; title.len()];
     loop {
-        // SAFETY: two strings that outlive the call.
-        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr())) } {
-            return Some(hwnd);
+        let mut previous = None;
+        // SAFETY: both strings are terminated. FindWindowEx filters titles without case;
+        // the kernel mutex keeps case, so confirm the exact title before using a window.
+        while let Ok(hwnd) = unsafe {
+            FindWindowExW(
+                None,
+                previous,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+            )
+        } {
+            let length = unsafe { GetWindowTextW(hwnd, &mut text) };
+            if length as usize == title.len() - 1 && text == title {
+                return Some(hwnd);
+            }
+            previous = Some(hwnd);
         }
         if super::now_ms() >= until {
             return None;
@@ -82,6 +96,11 @@ pub fn window_pid(hwnd: HWND) -> u32 {
 
 /// Raw answer, for requests that distinguish a busy resident from an old or absent one.
 pub fn send_result(hwnd: HWND, request: &Request) -> Option<usize> {
+    send_result_with_timeout(hwnd, request, 5_000)
+}
+
+/// Sends a bounded query to the resident.
+pub fn send_result_with_timeout(hwnd: HWND, request: &Request, timeout: u32) -> Option<usize> {
     let text = request.encode();
     let data = COPYDATASTRUCT {
         dwData: MAGIC,
@@ -103,7 +122,7 @@ pub fn send_result(hwnd: HWND, request: &Request) -> Option<usize> {
             WPARAM(0),
             LPARAM(&data as *const COPYDATASTRUCT as isize),
             SMTO_ABORTIFHUNG,
-            5_000,
+            timeout,
             Some(&mut result),
         );
         (sent.0 != 0).then_some(result)

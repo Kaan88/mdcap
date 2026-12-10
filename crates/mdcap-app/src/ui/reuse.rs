@@ -1,15 +1,23 @@
 use super::{CaptureId, Msg};
+use mdcap_capture::Signal;
 use mdshared_ui::host::Proxy;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     ffi::OsString,
+    fs::OpenOptions,
     hash::{DefaultHasher, Hash, Hasher},
+    io,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM},
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo,
+            GetFileInformationByHandleEx,
+        },
         System::DataExchange::COPYDATASTRUCT,
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -60,11 +68,111 @@ impl<'a> Open<'a> {
     }
 }
 
-fn endpoint_name(root: &Path, instance: Option<&str>) -> String {
+fn endpoint_name(root: &Path, instance: Option<&str>) -> io::Result<String> {
+    let directory = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(root)?;
+    let mut identity = FILE_ID_INFO::default();
+    // SAFETY: the directory handle and correctly sized output buffer outlive the query.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(directory.as_raw_handle()),
+            FileIdInfo,
+            (&mut identity as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(io::Error::other)?;
+    Ok(scope_name(
+        identity.VolumeSerialNumber,
+        identity.FileId.Identifier,
+        instance,
+    ))
+}
+
+fn scope_name(volume: u64, file_id: [u8; 16], instance: Option<&str>) -> String {
     let mut hash = DefaultHasher::new();
-    root.to_string_lossy().to_lowercase().hash(&mut hash);
-    instance.map(str::to_ascii_lowercase).hash(&mut hash);
+    volume.hash(&mut hash);
+    file_id.hash(&mut hash);
+    mdcap::args::names(instance).0.hash(&mut hash);
     format!("mdcap-main-{:016x}", hash.finish())
+}
+
+pub(super) fn admitted(instance: Option<&str>) -> bool {
+    use mdcap::{args::Request, sys::single};
+    let (mutex, title) = mdcap::args::names(instance);
+    match single::find(&title, 0) {
+        Some(window) => {
+            single::send_result_with_timeout(window, &Request::EditorAdmission, 75) == Some(1)
+        }
+        None => !single::running(&mutex),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Show {
+    Defer,
+    Reveal,
+    Activate,
+    Stay,
+}
+
+pub(super) fn show_decision(admitted: bool, hidden: bool, background: bool) -> Show {
+    match (admitted, hidden, background) {
+        (false, _, _) => Show::Defer,
+        (true, true, _) => Show::Reveal,
+        (true, false, false) => Show::Activate,
+        (true, false, true) => Show::Stay,
+    }
+}
+
+pub(super) struct SelectionStatus(PathBuf);
+
+impl SelectionStatus {
+    pub fn new(root: &Path) -> Self {
+        Self(
+            root.join("log")
+                .join(format!("main-window-{}.txt", std::process::id())),
+        )
+    }
+
+    pub fn publish(&self, id: Option<CaptureId>) -> io::Result<()> {
+        let path = &self.0;
+        let temporary = path.with_extension("tmp");
+        let result = (|| {
+            std::fs::create_dir_all(path.parent().expect("status has a log directory"))?;
+            let id = id.map_or_else(|| "-".into(), CaptureId::to_text);
+            std::fs::write(&temporary, format!("selected={id}\n"))?;
+            mdcap_library::replace_file(&temporary, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+}
+
+impl Drop for SelectionStatus {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub(super) struct ForwardOpen {
+    pub id: Option<CaptureId>,
+    ack: Signal,
+}
+
+impl ForwardOpen {
+    pub fn acknowledge(self) {
+        let _ = self.ack.set();
+    }
+}
+
+fn ack_name(pid: u32) -> String {
+    format!("Local\\mdcap-ui-open-{pid}")
 }
 
 pub(super) enum Launch {
@@ -82,12 +190,15 @@ pub(super) fn rendezvous(
     instance: Option<&str>,
     id: Option<CaptureId>,
 ) -> Result<Launch, String> {
-    let name = endpoint_name(root, instance);
+    let name = endpoint_name(root, instance)
+        .map_err(|e| format!("Cannot identify the library directory: {e}"))?;
     let mutex = format!("Local\\{name}");
     let until = Instant::now() + Duration::from_secs(5);
+    let pid = std::process::id();
+    let ack = Signal::named(&ack_name(pid)).map_err(|e| e.to_string())?;
     let claim = claim_or_forward(
         || mdcap::sys::single::claim(&mutex),
-        || forward(&name, id, until),
+        || forward(&name, id, pid, &ack, until),
         || Instant::now() >= until,
         || std::thread::sleep(Duration::from_millis(40)),
     )?;
@@ -120,7 +231,7 @@ fn claim_or_forward<T>(
     }
 }
 
-fn forward(name: &str, id: Option<CaptureId>, until: Instant) -> bool {
+fn forward(name: &str, id: Option<CaptureId>, sender: u32, ack: &Signal, until: Instant) -> bool {
     let title = mdcap::sys::wide(name);
     // SAFETY: searches the message-only window namespace using a live UTF-16 string.
     let Ok(target) = (unsafe {
@@ -135,7 +246,10 @@ fn forward(name: &str, id: Option<CaptureId>, until: Instant) -> bool {
     };
     let pid = mdcap::sys::single::window_pid(target);
     mdcap::sys::single::allow_foreground(pid);
-    let bytes = id.map_or_else(String::new, CaptureId::to_text);
+    let bytes = format!(
+        "{sender}:{}",
+        id.map_or_else(String::new, CaptureId::to_text)
+    );
     let data = COPYDATASTRUCT {
         dwData: MAGIC,
         cbData: bytes.len() as u32,
@@ -158,7 +272,17 @@ fn forward(name: &str, id: Option<CaptureId>, until: Instant) -> bool {
             Some(&mut response),
         )
     };
-    sent.0 != 0 && response == 1
+    if sent.0 != 0 && response == 1 {
+        let remaining = until.saturating_duration_since(Instant::now()).as_millis() as u32;
+        if ack.take() {
+            return true;
+        }
+        return matches!(
+            ack.wait_timeout_or_process_exit(pid, remaining),
+            Ok(Some(true))
+        ) || ack.take();
+    }
+    ack.take()
 }
 
 pub(super) struct Endpoint {
@@ -216,12 +340,15 @@ impl Drop for Endpoint {
     }
 }
 
-fn decode(bytes: &[u8]) -> Option<Option<CaptureId>> {
-    if bytes.is_empty() {
-        Some(None)
+fn decode(bytes: &[u8]) -> Option<(u32, Option<CaptureId>)> {
+    let (pid, id) = std::str::from_utf8(bytes).ok()?.split_once(':')?;
+    let pid = pid.parse().ok().filter(|&pid| pid != 0)?;
+    let id = if id.is_empty() {
+        None
     } else {
-        CaptureId::parse(std::str::from_utf8(bytes).ok()?).map(Some)
-    }
+        Some(CaptureId::parse(id)?)
+    };
+    Some((pid, id))
 }
 
 unsafe extern "system" fn receive(
@@ -242,9 +369,11 @@ unsafe extern "system" fn receive(
                 _ if data.lpData.is_null() => return LRESULT(0),
                 n => unsafe { std::slice::from_raw_parts(data.lpData.cast(), n as usize) },
             };
-            if let Some(id) = decode(bytes) {
+            if let Some((pid, id)) = decode(bytes)
+                && let Ok(ack) = Signal::named(&ack_name(pid))
+            {
                 let proxy = unsafe { &*(proxy as *const Proxy<Msg>) };
-                return LRESULT(isize::from(proxy.send(Msg::Open(id))));
+                return LRESULT(isize::from(proxy.send(Msg::Open(ForwardOpen { id, ack }))));
             }
         }
         return LRESULT(0);
@@ -296,8 +425,12 @@ mod tests {
     #[test]
     fn reuse_protocol_keeps_selection_for_plain_open_and_validates_capture_ids() {
         let id = CaptureId::new(1, 2);
-        assert_eq!(decode(b""), Some(None));
-        assert_eq!(decode(id.to_text().as_bytes()), Some(Some(id)));
+        assert_eq!(decode(b"9:"), Some((9, None)));
+        assert_eq!(
+            decode(format!("9:{}", id.to_text()).as_bytes()),
+            Some((9, Some(id)))
+        );
+        assert_eq!(decode(b"0:"), None);
         assert_eq!(decode(b"invalid"), None);
     }
 
@@ -323,11 +456,63 @@ mod tests {
     }
 
     #[test]
+    fn capture_admission_is_required_to_reveal_or_activate() {
+        assert_eq!(show_decision(false, true, false), Show::Defer);
+        assert_eq!(show_decision(false, false, false), Show::Defer);
+        assert_eq!(show_decision(true, true, false), Show::Reveal);
+        assert_eq!(show_decision(true, false, false), Show::Activate);
+        assert_eq!(show_decision(true, false, true), Show::Stay);
+    }
+
+    #[test]
+    fn host_acceptance_is_a_separate_signal_from_message_delivery() {
+        let ack = Signal::new().unwrap();
+        let request = ForwardOpen {
+            id: None,
+            ack: ack.clone(),
+        };
+        assert!(!ack.take());
+        request.acknowledge();
+        assert!(ack.take());
+        let lost = ForwardOpen {
+            id: None,
+            ack: ack.clone(),
+        };
+        drop(lost);
+        assert!(!ack.take());
+    }
+
+    #[test]
+    fn selection_status_tracks_the_owner_after_multiple_loads() {
+        let root =
+            std::env::temp_dir().join(format!("mdcap-selection-status-{}", std::process::id()));
+        let status = SelectionStatus::new(&root);
+        let path = status.0.clone();
+        let old = CaptureId::new(1, 0);
+        let new = CaptureId::new(2, 0);
+        status.publish(Some(old)).unwrap();
+        status.publish(None).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "selected=-\n");
+        status.publish(Some(new)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("selected={new}\n")
+        );
+        drop(status);
+        assert!(!path.exists());
+        std::fs::remove_dir(root.join("log")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn reuse_scope_includes_library_and_instance() {
-        let root = Path::new(r"C:\Library");
-        let main = endpoint_name(root, None);
-        assert_eq!(main, endpoint_name(Path::new(r"c:\library"), None));
-        assert_ne!(main, endpoint_name(root, Some("isolated")));
-        assert_ne!(main, endpoint_name(Path::new(r"C:\Other"), None));
+        let main = scope_name(1, [2; 16], None);
+        assert_ne!(main, scope_name(2, [2; 16], None));
+        assert_ne!(main, scope_name(1, [3; 16], None));
+        assert_ne!(main, scope_name(1, [2; 16], Some("isolated")));
+        assert_ne!(
+            scope_name(1, [2; 16], Some("A")),
+            scope_name(1, [2; 16], Some("a"))
+        );
     }
 }
