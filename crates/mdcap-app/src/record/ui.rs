@@ -50,6 +50,7 @@ const CLOSE_CONTROLS: u32 = WM_APP + 2;
 const POSITION_CHANGED: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const FLIP_GUARD: Duration = Duration::from_millis(300);
+const PRESENTATION_RETRY: Duration = Duration::from_secs(2);
 #[repr(C)]
 struct OsVersion {
     size: u32,
@@ -94,9 +95,12 @@ struct State {
     shown: bool,
     closing: Arc<AtomicBool>,
     failed: bool,
+    presentation_failure_since: Option<Instant>,
     sound_enabled: bool,
 }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+#[cfg(test)]
+thread_local! { static TEST_PRESENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 
 pub(super) struct Controls {
     status: Arc<Mutex<Status>>,
@@ -466,6 +470,7 @@ unsafe fn run(
             shown: false,
             closing,
             failed: false,
+            presentation_failure_since: None,
             sound_enabled,
         }));
         let hook = if let Target::Window { process, .. } = target {
@@ -588,6 +593,18 @@ unsafe fn hide_temporarily(s: &mut State) {
     s.shown = false;
 }
 
+unsafe fn presentation_failed_at(s: &mut State, now: Instant) {
+    let first = *s.presentation_failure_since.get_or_insert(now);
+    if now.saturating_duration_since(first) >= PRESENTATION_RETRY {
+        unsafe { controls_failed(s); }
+    } else {
+        // Force placement and edge presentation to be retried on the next timer tick.
+        s.bar_rect = Rect::new(0, 0, 1, 1);
+        s.edge_rects.clear();
+        unsafe { hide_temporarily(s); }
+    }
+}
+
 unsafe fn place() {
     unsafe {
         STATE.with_borrow_mut(|slot| {
@@ -596,6 +613,7 @@ unsafe fn place() {
                 return;
             }
             let Some((r, display)) = bounds(s.target) else {
+                s.presentation_failure_since = None;
                 hide_temporarily(s);
                 return;
             };
@@ -622,6 +640,7 @@ unsafe fn place() {
             };
             let dpi = display.dpi.max(96) as i32;
             if !usable_bar(work, dpi) {
+                s.presentation_failure_since = None;
                 hide_temporarily(s);
                 return;
             }
@@ -648,7 +667,7 @@ unsafe fn place() {
                 )
                 .is_err()
                 {
-                    controls_failed(s);
+                    presentation_failed_at(s, Instant::now());
                     return;
                 }
                 let _ = InvalidateRect(Some(s.bar), None, false);
@@ -687,7 +706,7 @@ unsafe fn place() {
                 }
             }
             if edge_failed {
-                controls_failed(s);
+                presentation_failed_at(s, Instant::now());
                 return;
             }
             s.edge_rects = new_edges.into_iter().collect();
@@ -891,8 +910,9 @@ unsafe fn paint(hwnd: HWND) {
                 let presented = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view)
                     .is_some_and(|sprite| present(hwnd, &sprite).is_ok());
                 let flipped = accept_presented_confirmation(&mut s.confirm_visible, confirm, presented);
-                if !presented { controls_failed(s); }
-                else if flipped {
+                if !presented { presentation_failed_at(s, Instant::now()); }
+                else { s.presentation_failure_since = None; }
+                if presented && flipped {
                     s.flipped = Instant::now();
                     s.pressed = None;
                     let _ = SetWindowTextW(hwnd, if confirm.is_some() { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else { w!("mdcap recording controls: Stop, Discard") });
@@ -902,6 +922,10 @@ unsafe fn paint(hwnd: HWND) {
     }
 }
 unsafe fn present(hwnd: HWND, sprite: &mdcap_draw::Sprite) -> windows::core::Result<()> {
+    #[cfg(test)]
+    if let Some(ok) = TEST_PRESENT.get() {
+        return if ok { Ok(()) } else { Err(windows::core::Error::from_hresult(windows::core::HRESULT(-1))) };
+    }
     unsafe {
         let rect = sprite.rect;
         let info = BITMAPINFO {
@@ -960,6 +984,30 @@ unsafe fn present(hwnd: HWND, sprite: &mdcap_draw::Sprite) -> windows::core::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_state() -> (State, mpsc::Receiver<Action>) {
+        let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3)).status().clone();
+        let (tx, rx) = mpsc::channel();
+        let state = State {
+            target: Target::Display(1), status: Arc::new(Mutex::new(status)), callback: Box::new(move |action| { let _ = tx.send(action); }),
+            bar: HWND::default(), edges: vec![], scale: 96, confirm_visible: None,
+            flipped: Instant::now(), pressed: None, hover: None, draw: mdcap_draw::Draw::recording(true),
+            bar_rect: Rect::new(0, 0, 650, 44), edge_rects: vec![], shown: true,
+            closing: Arc::new(AtomicBool::new(false)), failed: false, presentation_failure_since: None, sound_enabled: false,
+        };
+        (state, rx)
+    }
+    #[test]
+    fn transient_presentation_failure_retries_before_reporting_unavailable() {
+        let (mut state, rx) = test_state();
+        let now = Instant::now();
+        unsafe { presentation_failed_at(&mut state, now); }
+        assert!(!state.failed && !state.shown && rx.try_recv().is_err());
+        unsafe { presentation_failed_at(&mut state, now + Duration::from_secs(1)); }
+        assert!(!state.failed && rx.try_recv().is_err());
+        unsafe { presentation_failed_at(&mut state, now + PRESENTATION_RETRY); }
+        assert!(state.failed);
+        assert_eq!(rx.try_recv().unwrap(), Action::Unavailable);
+    }
     #[test]
     fn closing_controls_does_not_join_a_stuck_ui_thread() {
         let (release, blocked) = mpsc::channel::<()>();
@@ -975,18 +1023,37 @@ mod tests {
     }
     #[test]
     fn failed_presentation_does_not_change_the_hit_map() {
-        let mut displayed = None;
-        assert!(!accept_presented_confirmation(&mut displayed, Some(7), false));
-        assert_eq!(action_at(460, 20, 96, 650, 44, displayed), Some(Action::Stop));
-        assert!(accept_presented_confirmation(&mut displayed, Some(7), true));
-        assert_eq!(action_at(460, 20, 96, 650, 44, displayed), Some(Action::Answer(true, 7)));
+        let (state, _) = test_state();
+        state.status.lock().unwrap().discard_confirmation = Some(7);
+        STATE.replace(Some(state));
+        TEST_PRESENT.set(Some(false));
+        unsafe { paint(HWND::default()); }
+        STATE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().confirm_visible, None));
+        TEST_PRESENT.set(Some(true));
+        unsafe { paint(HWND::default()); }
+        STATE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().confirm_visible, Some(7)));
+        TEST_PRESENT.set(None);
+        STATE.replace(None);
     }
 
     #[test]
     fn stale_displayed_confirmation_cannot_answer_new_prompt() {
-        let old = Some(Action::Answer(true, 7));
-        assert_eq!(checked_click(old, old, Some(7), Some(8), false), None);
-        assert_eq!(checked_click(old, old, Some(7), Some(7), false), old);
+        let (mut state, rx) = test_state();
+        state.confirm_visible = Some(7);
+        state.pressed = Some(Action::Answer(true, 7));
+        state.status.lock().unwrap().discard_confirmation = Some(8);
+        STATE.replace(Some(state));
+        let point = LPARAM((20 << 16) | 460);
+        unsafe { bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point); }
+        assert!(rx.try_recv().is_err());
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.pressed = Some(Action::Answer(true, 7));
+            state.status.lock().unwrap().discard_confirmation = Some(7);
+        });
+        unsafe { bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point); }
+        assert_eq!(rx.try_recv().unwrap(), Action::Answer(true, 7));
+        STATE.replace(None);
     }
     #[test]
     #[ignore = "requires an interactive Windows desktop"]

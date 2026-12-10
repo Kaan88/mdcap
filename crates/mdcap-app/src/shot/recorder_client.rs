@@ -609,11 +609,9 @@ impl<T: Transport> Protocol<T> {
             }
             match self.transport.receive(remaining)? {
                 Some(FromRecorder::Reply(reply)) if reply.request == id => {
-                    reply
-                        .result
-                        .map_err(|error| format!("Recorder refused the request: {error:?}"))?;
                     let status = reply.status;
                     self.remember(status.clone())?;
+                    reply.result.map_err(|error| format!("Recorder refused the request: {error:?}"))?;
                     return Ok(status);
                 }
                 Some(FromRecorder::Status(status)) => self.remember(status)?,
@@ -781,7 +779,7 @@ impl<T: Transport> Protocol<T> {
         selection: Selection,
         options: mdcap_proto::recording::Options,
         deadline: Instant,
-    ) -> Result<CaptureId, String> {
+    ) -> Result<CaptureId, AcceptFailure> {
         let result: Result<CaptureId, String> = (|| {
             if self.accept_and_wait(selection, options, deadline)?
                 && let Some(id) = self.wait_reservation(selection, deadline)?
@@ -793,8 +791,8 @@ impl<T: Transport> Protocol<T> {
         })();
         match result {
             Ok(id) => Ok(id),
-            Err(error) if error.contains("recording was stopped") => Err(error),
-            Err(_) if self.status.as_ref().is_some_and(|status| status.selection == Some(selection) && status.phase == Phase::Cancelled) => Err("Picker cancelled".into()),
+            Err(error) if error.contains("recording was stopped") => Err(AcceptFailure::Failed(error)),
+            Err(_) if self.status.as_ref().is_some_and(|status| status.selection == Some(selection) && status.phase == Phase::Cancelled) => Err(AcceptFailure::Cancelled),
             Err(error)
                 if self.status.as_ref().is_some_and(|status| {
                     status.selection == Some(selection)
@@ -804,7 +802,7 @@ impl<T: Transport> Protocol<T> {
                         )
                 }) =>
             {
-                Err(error)
+                Err(AcceptFailure::Failed(error))
             }
             Err(error) => {
                 let reconciled = self
@@ -818,16 +816,25 @@ impl<T: Transport> Protocol<T> {
                         )
                     });
                 match reconciled {
-                    Ok(true) => Err("Picker cancelled".into()),
-                    Ok(false) => Err(format!(
+                    Ok(true) => Err(AcceptFailure::Cancelled),
+                    Ok(false) => Err(AcceptFailure::Failed(format!(
                         "Recorder communication failed; the take was stopped: {error}"
-                    )),
-                    Err(reason) => Err(format!(
+                    ))),
+                    Err(reason) => Err(AcceptFailure::Failed(format!(
                         "Recorder communication failed; recording may still be active ({reason})"
-                    )),
+                    ))),
                 }
             }
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptFailure { Cancelled, Failed(String) }
+#[cfg(test)]
+impl AcceptFailure {
+    fn contains(&self, text: &str) -> bool {
+        matches!(self, Self::Failed(message) if message.contains(text))
     }
 }
 
@@ -905,10 +912,13 @@ fn drive_with_heartbeat<T: Transport>(
                         .generation
                         .checked_add(1)
                         .ok_or("Too many target changes")?;
-                    protocol.command(Command::Retarget {
+                    if let Err(error) = protocol.command(Command::Retarget {
                         selection,
                         target: decision.target,
-                    })?;
+                    }) {
+                        if protocol.externally_cancelled(attempt) { return Ok(LinkEvent::Cancelled); }
+                        return Err(error);
+                    }
                 }
                 if Instant::now() >= deadline
                     || accept_gate
@@ -921,8 +931,8 @@ fn drive_with_heartbeat<T: Transport>(
                 options.countdown = false;
                 return match protocol.finish_accept(selection, options, deadline) {
                     Ok(id) => Ok(LinkEvent::Accepted(id)),
-                    Err(error) if error == "Picker cancelled" => Ok(LinkEvent::Cancelled),
-                    Err(error) => Err(error),
+                    Err(AcceptFailure::Cancelled) => Ok(LinkEvent::Cancelled),
+                    Err(AcceptFailure::Failed(error)) => Err(error),
                 };
             }
             Ok(Input::Cancel) => {
@@ -1016,7 +1026,7 @@ mod tests {
         let selection = Selection { attempt: AttemptId(31), generation: 1 };
         protocol.command(Command::Arm { attempt: selection.attempt, monitor: 8 }).unwrap();
         protocol.command(Command::Cancel { attempt: selection.attempt }).unwrap();
-        assert_eq!(protocol.finish_accept(selection, Options::default(), Instant::now() + Duration::from_secs(1)).unwrap_err(), "Picker cancelled");
+        assert_eq!(protocol.finish_accept(selection, Options::default(), Instant::now() + Duration::from_secs(1)).unwrap_err(), AcceptFailure::Cancelled);
     }
     #[test]
     fn cancelled_reconciliation_reports_cancelled() {
@@ -1029,7 +1039,7 @@ mod tests {
         let mut protocol = Protocol::new(CancelledRecovery);
         protocol.session = Some(SessionToken(42));
         let selection = Selection { attempt: AttemptId(31), generation: 1 };
-        assert_eq!(protocol.finish_accept(selection, Options::default(), Instant::now() + Duration::from_secs(1)).unwrap_err(), "Picker cancelled");
+        assert_eq!(protocol.finish_accept(selection, Options::default(), Instant::now() + Duration::from_secs(1)).unwrap_err(), AcceptFailure::Cancelled);
     }
     use crate::{
         record::{Dispatch, Effects, Host, Out},
@@ -1605,6 +1615,30 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(event, LinkEvent::Cancelled));
+    }
+
+    #[test]
+    fn external_cancel_winning_over_accept_retarget_is_cancelled() {
+        struct CancelOnRetarget(FakeTransport);
+        impl Transport for CancelOnRetarget {
+            fn send(&mut self, request: &Request) -> Result<(), String> {
+                if matches!(request.command, Command::Retarget { .. }) {
+                    let mut status = self.0.host.recorder().status().clone();
+                    status.phase = Phase::Cancelled;
+                    status.sequence += 1;
+                    self.0.outgoing.push_back(FromRecorder::Reply(mdcap_model::recording::Reply {
+                        request: request.id, result: Err(mdcap_model::recording::ControlError::IllegalTransition), status,
+                    }));
+                    Ok(())
+                } else { self.0.send(request) }
+            }
+            fn receive(&mut self, timeout: Duration) -> Result<Option<FromRecorder>, String> { self.0.receive(timeout) }
+        }
+        let (sender, inputs) = mpsc::channel();
+        sender.send(Input::Arm(8)).unwrap();
+        sender.send(Input::Accept(Decision { target: Target::Display(9), options: Options::default() }, Instant::now() + Duration::from_secs(2))).unwrap();
+        let result = drive(CancelOnRetarget(FakeTransport::new(Shared::default())), inputs);
+        assert!(matches!(result, Ok(LinkEvent::Cancelled)));
     }
 
     #[test]

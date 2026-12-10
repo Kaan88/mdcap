@@ -238,15 +238,23 @@ fn failed_controls_stop_after_grace_unless_a_tray_attaches() {
 }
 
 #[test]
-fn next_recorder_watch_reports_persisted_controls_stop() {
+fn watch_never_injects_a_previous_recorders_stop_reason() {
     let root = scratch();
     let mut host = host(&root);
-    host.prior_controls_notice = true;
     host.connected(2);
     let mut tray = TestClient::new(2);
     let (result, status, _) = send(&mut host, &mut tray, Command::Watch);
     assert_eq!(result, Ok(()));
-    assert_eq!(status.reason, Some(Reason::ControlsUnavailable));
+    assert_eq!(status.reason, None);
+    assert_eq!(send(&mut host, &mut tray, Command::Watch).1.reason, None);
+    let mut picker = TestClient::new(1);
+    host.connected(1);
+    arm(&mut host, &mut picker);
+    accept(&mut host, &mut picker);
+    host.recorder.worker(SELECTION, WorkerEvent::DiskLow { free_bytes: 1 }).unwrap();
+    assert_eq!(send(&mut host, &mut tray, Command::Watch).1.reason, Some(Reason::DiskLow { free_bytes: 1 }));
+    drop(host);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// The phase in a status push.
@@ -1115,6 +1123,7 @@ fn long_library_identity_is_fixed_size_and_distinct() {
     assert_eq!(id.len(), 32);
     assert_eq!(id, library_key(&path));
     assert_ne!(id, library_key(&other));
+    assert_eq!(library_key(std::ffi::OsStr::new("abc")), "d6016002763c64bf6f105ccc14f3dc15");
 }
 
 #[test]
@@ -1139,6 +1148,47 @@ fn stuck_controls_startup_is_async_and_has_a_deadline() {
     releaser.join().unwrap();
     assert!(returned, "controls startup blocked the recorder");
     assert!(still_waiting && timed_out, "controls startup had no deadline");
+}
+
+#[test]
+fn serve_loop_continues_and_reports_a_stuck_controls_startup() {
+    let root = scratch();
+    let instance = format!("stuck-ui-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+    let pipe = mdcap_capture::recorder_names(Some(&instance)).unwrap().1;
+    let (release, blocked) = mpsc::channel::<()>();
+    let blocked = Arc::new(Mutex::new(blocked));
+    let server = {
+        let root = root.clone();
+        let instance = instance.clone();
+        let factory: ControlsFactory = Arc::new(move |_, _, _, _| {
+            let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            Err(io::Error::other("test startup released"))
+        });
+        thread::spawn(move || serve_inner(&root, Some(&instance), false,
+            |root, _| Ok(FakeWorker { root: root.to_owned(), lease: None }), factory, Duration::from_millis(200)))
+    };
+    let (reported, result) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = connect_pipe(&pipe);
+        let mut reader = BufReader::new(PipeReader(conn.clone()));
+        let mut picker = TestClient::new(1);
+        pipe_exchange(&conn, &mut reader, &mut picker, Command::Snapshot);
+        pipe_exchange(&conn, &mut reader, &mut picker, Command::Arm { attempt: ATTEMPT, monitor: 1 });
+        pipe_exchange(&conn, &mut reader, &mut picker, Command::Accept { selection: SELECTION, options: Options::default() });
+        loop {
+            let status = pipe_exchange(&conn, &mut reader, &mut picker, Command::Snapshot).status;
+            if status.controls_unavailable { break; }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = reported.send(());
+        pipe_exchange(&conn, &mut reader, &mut picker, Command::SetDesired { selection: SELECTION, desired: DesiredState::Stopped });
+    });
+    let deadline_observed = result.recv_timeout(Duration::from_secs(2)).is_ok();
+    let _ = release.send(());
+    client.join().unwrap();
+    assert_eq!(server.join().unwrap(), exit::OK);
+    let _ = std::fs::remove_dir_all(root);
+    assert!(deadline_observed, "the recorder stalled or failed to report the controls deadline");
 }
 
 #[test]
@@ -1234,6 +1284,32 @@ fn connect_pipe(pipe: &str) -> mdcap_capture::PipeConn {
         thread::sleep(Duration::from_millis(20));
     }
     panic!("no recorder pipe")
+}
+
+#[test]
+fn old_controls_marker_never_overwrites_watch_or_take_status() {
+    let root = scratch();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("controls-failsafe-notice"), b"controls-unavailable-stop\n").unwrap();
+    let instance = format!("old-controls-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+    let pipe = mdcap_capture::recorder_names(Some(&instance)).unwrap().1;
+    let server = {
+        let root = root.clone(); let instance = instance.clone();
+        thread::spawn(move || serve_with(&root, Some(&instance), |root, _| Ok(FakeWorker { root: root.to_owned(), lease: None })))
+    };
+    let conn = connect_pipe(&pipe);
+    let mut reader = BufReader::new(PipeReader(conn.clone()));
+    let mut client = TestClient::new(1);
+    assert_eq!(pipe_exchange(&conn, &mut reader, &mut client, Command::Watch).status.reason, None);
+    assert_eq!(pipe_exchange(&conn, &mut reader, &mut client, Command::Watch).status.reason, None);
+    pipe_exchange(&conn, &mut reader, &mut client, Command::Arm { attempt: ATTEMPT, monitor: 1 });
+    let cancelled = pipe_exchange(&conn, &mut reader, &mut client, Command::Cancel { attempt: ATTEMPT });
+    assert_eq!(cancelled.status.phase, Phase::Cancelled);
+    assert_eq!(cancelled.status.reason, None);
+    drop(reader); drop(conn);
+    assert_eq!(server.join().unwrap(), exit::OK);
+    assert!(root.join("controls-failsafe-notice").exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn read_pipe(reader: &mut BufReader<PipeReader>) -> FromRecorder {

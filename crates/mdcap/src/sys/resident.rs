@@ -780,6 +780,7 @@ impl App {
         for event in events {
             let was_active = self.recording.active();
             let timer_was_needed = self.recording.timer_needed();
+            let tip_before = self.recording.tip().map(str::to_owned);
             match event {
                 super::recording::Event::Status(status) => {
                     if let Some(notice) = self.recording.update(*status, now_ms()) {
@@ -816,7 +817,8 @@ impl App {
                     }
                 }
             }
-            if active != was_active
+            if active != was_active || timer_needed != timer_was_needed
+                || (!timer_needed && tip_before.as_deref() != self.recording.tip())
                 || matches!(
                     self.recording.tip(),
                     Some("mdcap: recording status unknown")

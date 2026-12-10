@@ -23,7 +23,6 @@
 //! `--library` is required.
 
 use std::os::windows::ffi::OsStrExt;
-use std::hash::{Hash, Hasher};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
@@ -195,7 +194,6 @@ pub(crate) struct Host<W: Effects> {
     accepted_picker: Option<ClientId>,
     controls_lost_since: Option<Instant>,
     failsafe_triggered: bool,
-    prior_controls_notice: bool,
 }
 
 impl<W: Effects> Host<W> {
@@ -218,7 +216,6 @@ impl<W: Effects> Host<W> {
             accepted_picker: None,
             controls_lost_since: None,
             failsafe_triggered: false,
-            prior_controls_notice: false,
         }
     }
 
@@ -268,7 +265,7 @@ impl<W: Effects> Host<W> {
         let request = std::str::from_utf8(frame)
             .ok()
             .and_then(|line| decode_request(line).ok());
-        let (mut response, effect) =
+        let (response, effect) =
             handle_request_with(&mut self.recorder, frame, |command, status| {
                 if let Command::CheckLibrary { identity } = command {
                     return if self.library_identity.as_ref() == Some(identity) {
@@ -282,11 +279,6 @@ impl<W: Effects> Host<W> {
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
-            if request.command == Command::Watch && self.prior_controls_notice
-                && let FromRecorder::Reply(reply) = &mut response
-            {
-                reply.status.reason = Some(mdcap_model::recording::Reason::ControlsUnavailable);
-            }
             if self.stop_on_picker_loss
                 && matches!(request.command, Command::Accept { .. })
                 && self
@@ -836,14 +828,12 @@ pub(crate) fn canonical_library(root: &Path) -> io::Result<(PathBuf, String)> {
     Ok((path, identity))
 }
 fn library_key(path: &std::ffi::OsStr) -> String {
-    let units: Vec<u16> = path.encode_wide().collect();
-    let hash = |tag: u8| {
-        let mut state = std::collections::hash_map::DefaultHasher::new();
-        tag.hash(&mut state);
-        units.hash(&mut state);
-        state.finish()
-    };
-    format!("{:016x}{:016x}", hash(0), hash(1))
+    let mut hash = 0x6c62272e07bb014262b821756295c58du128;
+    for byte in path.encode_wide().flat_map(u16::to_le_bytes) {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(0x0000000001000000000000000000013b);
+    }
+    format!("{hash:032x}")
 }
 
 fn serve_with<W: Effects>(
@@ -859,6 +849,20 @@ fn serve_with_options<W: Effects>(
     instance: Option<&str>,
     stop_on_picker_loss: bool,
     make_worker: impl FnOnce(&Path, WorkerUpdates) -> io::Result<W>,
+) -> i32 {
+    serve_inner(library, instance, stop_on_picker_loss, make_worker,
+        Arc::new(ui::Controls::start),
+        Duration::from_secs(5))
+}
+
+type ControlsFactory = Arc<dyn Fn(mdcap_model::recording::Target, Status, bool, Box<dyn Fn(ui::Action) + Send>) -> io::Result<ui::Controls> + Send + Sync>;
+fn serve_inner<W: Effects>(
+    library: &Path,
+    instance: Option<&str>,
+    stop_on_picker_loss: bool,
+    make_worker: impl FnOnce(&Path, WorkerUpdates) -> io::Result<W>,
+    controls_factory: ControlsFactory,
+    controls_timeout: Duration,
 ) -> i32 {
     let (library, library_identity) = match canonical_library(library) {
         Ok(value) => value,
@@ -941,7 +945,6 @@ fn serve_with_options<W: Effects>(
 
     let mut host = Host::new(new_session(), worker, Instant::now());
     host.library_identity = Some(library_identity);
-    host.prior_controls_notice = library.join("controls-failsafe-notice").is_file();
     host.stop_on_picker_loss = stop_on_picker_loss;
     let mut clients: BTreeMap<ClientId, (Arc<Outbox>, mdcap_capture::PipeConn)> = BTreeMap::new();
     let drop_client = |clients: &mut BTreeMap<_, (Arc<Outbox>, mdcap_capture::PipeConn)>,
@@ -1057,18 +1060,19 @@ fn serve_with_options<W: Effects>(
                 let sender = inputs.clone();
                 let ready_wake = inputs.clone();
                 let actions = ui_actions.clone();
+                let factory = controls_factory.clone();
                 let initial_status = status.clone();
                 let sound_enabled = host
                     .recorder
                     .options()
                     .is_some_and(|options| options.sound != mdcap_model::recording::Sound::Off);
                 controls_starting = Some(start_controls_async(move || {
-                        ui::Controls::start(target, initial_status, sound_enabled, move |action| {
+                        factory(target, initial_status, sound_enabled, Box::new(move |action| {
                             if actions.send(action).is_ok() {
                                 let _ = sender.try_send(Input::Ui);
                             }
-                        })
-                }, ready_wake, Duration::from_secs(5)));
+                        }))
+                }, ready_wake, controls_timeout));
             }
             if let Some((rx, deadline)) = &controls_starting {
                 let result = poll_controls_start(rx, *deadline, Instant::now());

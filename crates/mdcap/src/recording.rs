@@ -40,11 +40,13 @@ impl RecordingView {
         {
             return None;
         }
-        if self.status.as_ref().is_none_or(|old| {
+        let changed = self.status.as_ref().is_none_or(|old| {
             old.session != status.session
                 || old.elapsed_100ns != status.elapsed_100ns
                 || old.phase != status.phase
-        }) {
+        });
+        let refresh_paused = status.phase == Phase::Paused && changed;
+        if changed {
             self.elapsed_at = now_ms;
         }
         let diagnostic = |operation: &str, detail: &str, code: Option<i32>| {
@@ -265,7 +267,7 @@ impl RecordingView {
         if !self.active() {
             self.tip = None;
             self.last_draw_ms = None;
-        } else if !was_active || was_unknown {
+        } else if !was_active || was_unknown || refresh_paused {
             self.last_draw_ms = None;
             self.refresh_tip(now_ms);
         }
@@ -289,7 +291,7 @@ impl RecordingView {
         self.last_draw_ms = None;
     }
     pub fn timer_needed(&self) -> bool {
-        self.active() && !self.contact_unknown
+        self.active() && !self.contact_unknown && self.status.as_ref().is_none_or(|s| s.phase != Phase::Paused)
     }
     pub fn active(&self) -> bool {
         self.status.as_ref().is_some_and(|s| {
@@ -652,10 +654,15 @@ mod tests {
         s.sequence += 1;
         s.elapsed_100ns = 12_345_678;
         view.update(s, 1234);
-        assert!(view.refresh_tip(1234));
+        assert!(!view.timer_needed());
         assert_eq!(view.tip(), Some("mdcap: Paused 00:00:01"));
         assert!(!view.refresh_tip(11_234));
         assert_eq!(view.tip(), Some("mdcap: Paused 00:00:01"));
+        let mut updated = status(Phase::Paused);
+        updated.sequence = 3;
+        updated.elapsed_100ns = 30_000_000;
+        view.update(updated, 12_000);
+        assert_eq!(view.tip(), Some("mdcap: Paused 00:00:03"));
     }
 
     #[test]
