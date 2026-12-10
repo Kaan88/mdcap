@@ -10,13 +10,19 @@ function Get-BatchTestStageName($Test, [int]$Repeat) {
     $Test.Crate + '-' + ($Test.Test -replace '::', '-') + "-$Repeat"
 }
 
+function Test-BatchLongTakeRequested([string[]]$Patterns) {
+    return 'long-take' -in $Patterns -or 'r26/long-take' -in $Patterns
+}
+
 function Get-BatchStagePlan([string[]]$Phases, [object[]]$Inventory, [string[]]$Patterns) {
     foreach ($name in $Phases) {
         $items = @(switch ($name) {
             regression { 'ordinary-workspace' }
             r26 {
-                'native-10min', 'first-flush', 'second-flush', 'steady', 'paused',
-                'recovered-editor', 'hdr-display', 'low-disk', 'short-scratch', 'enospc',
+                'native-10min'
+                if (Test-BatchLongTakeRequested $Patterns) { 'long-take' }
+                'first-flush', 'second-flush', 'steady', 'paused',
+                'recovered-editor', 'hdr-display', 'disk-start-refused', 'low-disk', 'short-scratch', 'enospc',
                 'idle-5min', 'media-probe', 'manual-playback'
             }
             'gpu-held' {

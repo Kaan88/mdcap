@@ -18,7 +18,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$estimates = [ordered]@{ regression = 28; r26 = 23; 'gpu-held' = 37; r19c = 5 }
+$estimates = [ordered]@{ regression = 28; r26 = 27; 'gpu-held' = 37; r19c = 5 }
 $selected = @($estimates.Keys | Where-Object {
     (!$Phase -or $_ -in $Phase) -and $_ -notin $Skip
 })
@@ -49,7 +49,7 @@ if ($DryRun) {
     foreach ($name in $selected) {
         $note = switch ($name) {
             regression { 'ordinary workspace suite, then exact ignored assertions' }
-            r26 { 'native 10 min, four kill/recovery cases, editor, window, disk, idle, ffprobe; HDR this PC only' }
+            r26 { 'native 10 min, four kill/recovery cases, editor, window, disk, idle, full decode; HDR this PC only' }
             'gpu-held' { 'THIS PC ONLY: A/B, BitBlt, D 2/60/600 s and display-off, AcquireOnly, warm tests' }
             r19c { 'controls x3, minimize, bar/pill screenshots at current scale, deferred editors' }
         }
@@ -60,6 +60,9 @@ if ($DryRun) {
     if ($Only) {
         'Selected stages (release build and required hardware gates still run):'
         foreach ($stage in $stagePlan) { "  $($stage.Phase)/$($stage.Item)" }
+        if (@($stagePlan | Where-Object Item -eq 'long-take').Count) {
+            'Optional long-take adds 30 minutes of recording, plus publishing and any selected full decode.'
+        }
         "Full-phase estimate before filtering: ~$total min"
     } else {
         "Estimated total: ~$total min (plus human checks)"

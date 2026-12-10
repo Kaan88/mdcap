@@ -38,8 +38,9 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   output drive before starting. The batch prints Cargo's target and
   intermediate paths and refuses a missing or full drive. The laptop
   uses the repository's default target directory on C:.
-  The three disk-pressure cases create and detach separate 1.5 GiB VHDs
-  in sequence. Run with an already elevated token to include these cases.
+  The disk cases create and detach VHDs in sequence and require 5 GiB free on
+  the VHD host volume. The start-refusal case uses a 1.5 GiB VHD. The three
+  mid-take cases use 2.5 GiB each. Run with an already elevated token.
   A non-elevated run logs a skip. No elevation prompt is issued by the batch.
 - [ ] Check that Edge and Windows Media Player are available for playback.
   WMP may require an initial setup or an installed media feature. Its
@@ -54,9 +55,13 @@ Use `-Only` with an item name or wildcard from the summary, optionally
 qualified by phase, to rerun individual stages. The build and required
 hardware gates still run. Select the stages that produce inputs when
 rerunning a dependent check, for example `steady,recovered-editor`.
+The 30-minute take is opt-in. Select `long-take` explicitly, and include
+`media-probe` if this run should decode that clip. Wildcard selection alone
+leaves the 30-minute take off.
 
 ```powershell
 .\scripts\live-batch.ps1 -Phase r26 -Only low-disk -DryRun
+.\scripts\live-batch.ps1 -Phase r26 -Only long-take,media-probe -DryRun
 .\scripts\live-batch-remote.ps1 -Phase regression -Only '*encoder-hardware_tests*' -DryRun
 ```
 
@@ -64,7 +69,8 @@ rerunning a dependent check, for example `steady,recovered-editor`.
 |---|---:|---|
 | release build | 20 min local cold, 15 min laptop cold | One locked workspace release build before live stages, with a 90-minute limit. Individual Cargo test targets may still need their release harness compiled. |
 | regression | 28 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 44 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change and live controls repeat three times. Some tests also repeat takes internally. |
-| r26 | 23 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, three disk-pressure cases, five-minute idle and ffprobe decode. |
+| r26 | 27 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, start-gate refusal and three mid-take disk-pressure cases, five-minute idle and full media verification. |
+| r26 / long-take | Optional, 30 min plus publish and decode | Thirty-minute display take with private-byte and handle-count trends. |
 | gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |
 | r19c | 5 min | Three live controls runs, minimize/restore, four PNGs from the live layered-window painter at current DPI, and two deferred-editor scenarios. The first waits while a second display take runs and opens after that take is discarded. In the second case the newer take finishes and only its editor opens. |
 
@@ -117,10 +123,10 @@ New-Item -ItemType Directory -Force logs | Out-Null
 ```
 
 The laptop's verified mode is 1920 × 1080 at 100 Hz without HDR. The laptop
-plan takes **about 71 minutes**. R26 HDR, the real WGC HDR conversion check,
+plan takes **about 75 minutes**. R26 HDR, the real WGC HDR conversion check,
 and GPU-held work run on **this PC only**. Run the separate reference-PC
 invocation from its interactive desktop when authorized. Its plan takes
-**about 80 minutes**, including the local cold build estimate.
+**about 84 minutes**, including the local cold build estimate.
 
 ```powershell
 .\scripts\live-batch.ps1 -Phase r26,gpu-held -DesignHardware
@@ -186,23 +192,36 @@ on the machine.
   or recorded frame rate has not sustained the reference workload. Other
   machines report measured values without applying the reference
   3440 × 1440 / 143 Hz budgets.
+- The optional `long-take` runs the same native display workload for 30
+  minutes. `recording-samples.csv` includes private bytes and process handles
+  every ten seconds. `memory-trend.txt` reports least-squares slopes per
+  minute for the full take and its last ten minutes.
 - Crash rows kill after acknowledged video flushes 1, 2 and 8, and after
-  a sealed pause. The startup recovery command runs twice in each isolated
+  a sealed pause. The paused take enables system sound to supply audio/video
+  evidence for the probe. The startup recovery command runs twice in each isolated
   library, verifying the acknowledged prefix, a single Finished row and
   an idempotent replay. The trim editor smoke checks the loaded clip title
   and clean close by window message.
-- The VHD cases independently cross the 1 GiB automatic-stop threshold,
-  constrain scratch to force fragmented publication, and seek a real
-  disk-full write error after a durable pause boundary. Logs differentiate
-  auto-stop, publish, write failure and recovery. HDR smoke checks the
-  v1 SDR/BT.709 recording from an actual HDR output.
+- The start-refusal VHD checks that Accept fails below 1.5 GiB free and creates
+  no recording. Each 2.5 GiB VHD first passes that gate and reaches a durable
+  checkpoint. The batch then fills the volume below 1 GiB for automatic stop,
+  down to 32 MiB to force fragmented publication, or to exhaustion while paused
+  to test an ENOSPC write on resume. HDR smoke checks the v1 SDR/BT.709
+  recording from an actual HDR output.
 - Five-minute idle evidence contains resident/standby CPU, private bytes,
   working set and Windows raw thread context-switch deltas as a wakeup
-  proxy. A zero-CPU sample covers half the ten-minute DESIGN target.
-  Thread churn may leave wakeup counts incomplete. Allocation ownership
-  for GPU devices, window bitmaps and fonts needs separate inspection.
-- ffprobe checks that the kept clip decodes. A review row identifies the
-  source clip for manual playback in Edge and Windows Media Player.
+  proxy. `idle-threads.csv` accounts for each thread observed at either
+  boundary, identifies new and exited threads, and logs missing counters.
+  It cannot count short-lived threads absent from both snapshots or recover
+  final counters for exited threads. A zero-CPU sample covers half the
+  ten-minute DESIGN target. Allocation ownership for GPU devices, window
+  bitmaps and fonts needs separate inspection.
+- FFmpeg decodes every frame of the selected published clips. FFprobe
+  independently counts stream packets and reads duration and A/V duration
+  differences. The probe checks these against the Finished journal entry
+  and the recorder's media index in `media-expectation.csv`. See
+  `media-probe.txt` and the per-command logs for decode and metadata errors.
+  A review row identifies the source clip for manual playback.
 - A/B and AcquireOnly report used, startup copy, fresh and copy-mismatch
   counts. BitBlt compares the RGB bytes of each per-output capture with its
   crop from a virtual-desktop capture. If successive per-output captures
@@ -229,8 +248,10 @@ on the machine.
   `-Phase r19c` when the desktop is free. Check the bar pause button in use.
 - [ ] Open the acrylic trim editor. Inspect the R21 shell, R22 playback and
   seeks, R23 trim range and persistence, R24 preview sound and seek behavior,
-  and R25 export. Check WMP picture and sound and review the Edge output as
-  needed.
+  and R25 export. Keep playback manual. The coordinator verified Windows
+  Media Player on the first laptop run. If an Edge launch helper is added
+  later, require `--no-first-run --disable-sync --disable-features=msImplicitSignin,EdgeSignin`
+  to disable first-run setup, sync and implicit sign-in.
 - [ ] For R20, confirm the copy lands in Videos and exercise its notices
   for low space and a failed destination.
 - [ ] Record while switching virtual desktops. Check an elevated window

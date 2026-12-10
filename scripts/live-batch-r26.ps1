@@ -1,5 +1,8 @@
 function Invoke-R26 {
     [void](Invoke-BatchStage 'r26' 'native-10min' 10.5 { Invoke-Evidence 'native' 1200 } -Timing)
+    if (Test-BatchLongTakeRequested $Only) {
+        [void](Invoke-BatchStage 'r26' 'long-take' 31 { Invoke-Evidence 'long-take' 2220 } -Timing)
+    }
     foreach ($point in @('first-flush', 'second-flush', 'steady', 'paused')) {
         [void](Invoke-BatchStage 'r26' $point 0.5 { Invoke-Evidence $point 100 } -Timing)
     }
@@ -13,7 +16,7 @@ function Invoke-R26 {
     }
     $hdrTest = $regression | Where-Object Scope -eq 'hdr'
     Invoke-BatchTest $hdrTest 'r26'
-    foreach ($diskMode in @('low-disk', 'short-scratch', 'enospc')) {
+    foreach ($diskMode in @('disk-start-refused', 'low-disk', 'short-scratch', 'enospc')) {
         if (!(Test-BatchStageSelected 'r26' $diskMode $Only)) { continue }
         if ($baseline.Administrator) {
             [void](Invoke-BatchStage 'r26' $diskMode 1 { Invoke-LimitedDisk $diskMode } -Timing)
@@ -22,7 +25,7 @@ function Invoke-R26 {
         }
     }
     [void](Invoke-BatchStage 'r26' 'idle-5min' 5.5 { Measure-ResidentIdle } -Timing)
-    [void](Invoke-BatchStage 'r26' 'media-probe' 0.5 { Test-PublishedMedia } -Timing)
+    [void](Invoke-BatchStage 'r26' 'media-probe' 4 { Test-PublishedMedia } -Timing)
     if (Test-BatchStageSelected 'r26' 'manual-playback' $Only) {
         $playbackClip = Find-EvidenceClip
         if ($playbackClip) {
@@ -40,8 +43,11 @@ function Invoke-LimitedDisk([string]$Mode) {
     $diskpart = Join-Path $env:SystemRoot 'System32\diskpart.exe'
     $token = [guid]::NewGuid().ToString('N')
     $label = 'MD' + $token.Substring(0, 8)
-    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($vhd)).AvailableFreeSpace -lt 4GB) {
-        Set-StageOutcome SKIPPED 'Less than 4 GiB free on the VHD host volume'
+    # Keep the refusal fixture below the 1.5 GiB gate after formatting. Give
+    # mid-take cases 1 GiB of headroom over the gate, before the filler is created.
+    $capacityMiB = if ($Mode -eq 'disk-start-refused') { 1536 } else { 2560 }
+    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($vhd)).AvailableFreeSpace -lt 5GB) {
+        Set-StageOutcome SKIPPED 'Less than 5 GiB free on the VHD host volume'
         return
     }
     if (($vhd + $mount) -match '["\r\n]') { throw 'VHD paths contain an unsupported character' }
@@ -53,7 +59,7 @@ function Invoke-LimitedDisk([string]$Mode) {
         [IO.Directory]::CreateDirectory($mount) | Out-Null
         $create = Join-Path $itemPath 'diskpart-create.txt'
         [IO.File]::WriteAllLines($create, @(
-            ('create vdisk file="{0}" maximum=1536 type=fixed' -f $vhd),
+            ('create vdisk file="{0}" maximum={1} type=fixed' -f $vhd, $capacityMiB),
             ('select vdisk file="{0}"' -f $vhd),
             'attach vdisk', 'convert gpt', 'create partition primary',
             'gpt attributes=0x8000000000000000', "format fs=ntfs quick label=$label",
@@ -80,13 +86,21 @@ function Invoke-LimitedDisk([string]$Mode) {
     }
 }
 
-function Find-EvidenceClip {
-    foreach ($stage in @('native-10min', 'steady', 'paused', 'first-flush')) {
-        $manifest = Join-Path $run "r26\$stage\clip-path.txt"
-        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
-            $clip = [IO.File]::ReadAllText($manifest).Trim()
-            if (Test-Path -LiteralPath $clip -PathType Leaf) { return $clip }
+function Get-PublishedTake([string]$Stage) {
+    $directory = Join-Path $run "r26\$Stage"
+    $manifest = Join-Path $directory 'clip-path.txt'
+    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+        $clip = [IO.File]::ReadAllText($manifest).Trim()
+        if (Test-Path -LiteralPath $clip -PathType Leaf) {
+            [pscustomobject]@{ Stage = $Stage; Clip = $clip; Expected = Join-Path $directory 'media-expectation.csv' }
         }
+    }
+}
+
+function Find-EvidenceClip {
+    foreach ($stage in @('native-10min', 'long-take', 'steady', 'paused', 'first-flush', 'second-flush')) {
+        $take = Get-PublishedTake $stage
+        if ($take) { return $take.Clip }
     }
 }
 
@@ -133,6 +147,63 @@ function Open-RecoveredEditor {
     } finally { Stop-BatchCommand $command }
 }
 
+function Get-IdleThreadSample([Diagnostics.Process[]]$Processes) {
+    $now = [DateTime]::UtcNow
+    $threads = @{}
+    foreach ($process in $Processes) {
+        $process.Refresh()
+        foreach ($thread in $process.Threads) {
+            # A thread can exit between enumeration and reading StartTime.
+            $born = try { $thread.StartTime.ToUniversalTime() } catch { $null }
+            $threads["$($process.Id)/$($thread.Id)"] = [pscustomobject]@{
+                ProcessId = $process.Id; ThreadId = $thread.Id; Born = $born; Switches = $null
+            }
+        }
+    }
+    $filter = ($Processes | ForEach-Object { "IDProcess=$($_.Id)" }) -join ' OR '
+    $counterError = $null
+    try {
+        foreach ($row in Get-CimInstance Win32_PerfRawData_PerfProc_Thread -OperationTimeoutSec 5 -Filter $filter) {
+            $key = "$($row.IDProcess)/$($row.IDThread)"
+            if ($threads.ContainsKey($key) -and $null -ne $row.ContextSwitchesPersec) {
+                $threads[$key].Switches = [long]$row.ContextSwitchesPersec
+            }
+        }
+    } catch { $counterError = $_.Exception.Message }
+    [pscustomobject]@{ Threads = $threads; Time = $now; CounterError = $counterError }
+}
+
+function Compare-IdleThreadSamples($Start, $End) {
+    $keys = (@($Start.Threads.Keys) + @($End.Threads.Keys)) | Sort-Object -Unique
+    foreach ($key in $keys) {
+        $before = $Start.Threads[$key]
+        $after = $End.Threads[$key]
+        $delta = $null
+        $ended = !$after -or ($before -and $before.Born -and $after.Born -and $before.Born -ne $after.Born)
+        $new = $after -and $after.Born -and $after.Born -ge $Start.Time -and (!$before -or $ended)
+        $coverage = if ($new) {
+            $delta = $after.Switches
+            if ($null -eq $delta) { 'new thread, end counter unavailable' } else { 'new thread, counted since creation' }
+        } elseif (!$after) { 'start-only thread, final counter unavailable' }
+        elseif (!$before -or $ended -or !$before.Born -or !$after.Born) { 'thread identity or baseline unavailable' }
+        elseif ($null -eq $before.Switches -or $null -eq $after.Switches) { 'counter missing at a boundary' }
+        elseif ($after.Switches -lt $before.Switches) { 'counter decreased or wrapped' }
+        else {
+            $delta = $after.Switches - $before.Switches
+            'counted between boundaries'
+        }
+        $identity = if ($after) { $after } else { $before }
+        [pscustomobject]@{
+            PID = $identity.ProcessId; TID = $identity.ThreadId
+            PresentAtStart = [bool]$before; PresentAtEnd = [bool]$after
+            NewThread = [bool]$new; EndedThread = [bool]$ended
+            StartSwitches = $(if ($before) { $before.Switches })
+            EndSwitches = $(if ($after) { $after.Switches })
+            CountedSwitches = $delta; Coverage = $coverage
+        }
+    }
+}
+
 function Measure-ResidentIdle {
     $instance = 'r26-idle-' + $PID
     $keys = Join-Path $itemPath 'empty-keys.txt'
@@ -174,14 +245,12 @@ function Measure-ResidentIdle {
                 })
             }
             if ($i -in 0, 60) {
-                try {
-                    $threads[$i] = @(Get-CimInstance Win32_PerfRawData_PerfProc_Thread -OperationTimeoutSec 5 -Filter (
-                        "IDProcess=$($process.Id) OR IDProcess=$($standby.Id)"
-                    ) | Select-Object IDProcess, IDThread, ContextSwitchesPersec)
-                } catch { $threads[$i] = @() }
+                $threads[$i] = Get-IdleThreadSample $processes
             }
         }
         $samples | Export-Csv -LiteralPath (Join-Path $itemPath 'idle-samples.csv') -NoTypeInformation
+        $threadRows = @(Compare-IdleThreadSamples $threads[0] $threads[60])
+        $threadRows | Export-Csv -LiteralPath (Join-Path $itemPath 'idle-threads.csv') -NoTypeInformation
         $summary = [System.Collections.Generic.List[string]]::new()
         $miss = [System.Collections.Generic.List[string]]::new()
         $review = [System.Collections.Generic.List[string]]::new()
@@ -190,28 +259,30 @@ function Measure-ResidentIdle {
             $last = $series.Group[-1]
             $cpu = $last.CpuMs - $first.CpuMs
             $peak = ($series.Group | Measure-Object PrivateBytes -Maximum).Maximum
-            $startThreads = @($threads[0] | Where-Object IDProcess -eq $first.PID)
-            $endThreads = @($threads[60] | Where-Object IDProcess -eq $first.PID)
+            $processThreads = @($threadRows | Where-Object PID -eq $first.PID)
+            $startCount = @($processThreads | Where-Object PresentAtStart).Count
+            $endCount = @($processThreads | Where-Object PresentAtEnd).Count
+            $newCount = @($processThreads | Where-Object NewThread).Count
+            $endedCount = @($processThreads | Where-Object EndedThread).Count
+            $counted = @($processThreads | Where-Object { $null -ne $_.CountedSwitches })
             $switches = 0L
-            $matched = 0
-            foreach ($before in $startThreads) {
-                $after = $endThreads | Where-Object IDThread -eq $before.IDThread | Select-Object -First 1
-                if ($after -and $after.ContextSwitchesPersec -ge $before.ContextSwitchesPersec) {
-                    $switches += [long]$after.ContextSwitchesPersec - [long]$before.ContextSwitchesPersec
-                    $matched++
-                }
-            }
-            $summary.Add(('{0}: {1:F3} ms CPU, {2} peak private bytes, {3} context switches on {4}/{5}/{6} matched/start/end threads' -f
-                $series.Name, $cpu, $peak, $switches, $matched, $startThreads.Count, $endThreads.Count))
+            foreach ($threadRow in $counted) { $switches += [long]$threadRow.CountedSwitches }
+            $summary.Add(('{0}: {1:F3} ms CPU, {2} peak private bytes, {3} observed context switches on {4}/{5} thread IDs; {6} at start, {7} at end, {8} new, {9} exited or replaced' -f
+                $series.Name, $cpu, $peak, $switches, $counted.Count, $processThreads.Count, $startCount, $endCount, $newCount, $endedCount))
             if ($DesignHardware) {
                 if ($cpu -gt 0) { $miss.Add("$($series.Name) used CPU during the 5 min idle sample") }
                 if ($peak -ge 10000000) { $miss.Add("$($series.Name) reached 10 MB private memory") }
             }
-            if (!$matched -or $matched -ne $startThreads.Count -or $matched -ne $endThreads.Count) {
-                $review.Add("$($series.Name) wakeup proxy cannot cover every thread")
+            if (!$counted.Count -or $counted.Count -ne $processThreads.Count -or $endedCount) {
+                $review.Add("$($series.Name) wakeup proxy is incomplete; see idle-threads.csv")
             }
         }
-        $summary.Add('Context switches are a wakeup proxy. The five-minute sample can detect a CPU regression but covers half the ten-minute DESIGN interval. GPU allocation, bitmaps, and font ownership need separate evidence.')
+        foreach ($boundary in 0, 60) {
+            if ($threads[$boundary].CounterError) {
+                $summary.Add("Boundary $boundary counter query failed: $($threads[$boundary].CounterError)")
+            }
+        }
+        $summary.Add('Context switches are a wakeup proxy. The observed total excludes threads born and gone entirely between the snapshots, exited threads without final counters, and threads with unavailable, reset or unverifiable counters. Zero observed switches does not imply zero wakeups. The five-minute sample covers half the ten-minute DESIGN interval.')
         [IO.File]::WriteAllLines((Join-Path $itemPath 'idle.txt'), $summary)
         Invoke-BatchCommand $resident ($argsBase + '--quit') -TimeoutSeconds 10
         if (!$command.Process.WaitForExit(10000) -or $command.Process.ExitCode -ne 0) { throw 'Resident did not exit cleanly.' }
@@ -220,19 +291,111 @@ function Measure-ResidentIdle {
     } finally { Stop-BatchCommand $command }
 }
 
-function Test-PublishedMedia {
-    $ffprobe = Get-BatchTool 'ffprobe'
-    if (!$ffprobe) { Set-StageOutcome SKIPPED 'ffprobe unavailable'; return }
-    $clip = Find-EvidenceClip
-    if (!$clip) { Set-StageOutcome SKIPPED 'No published clip'; return }
-    Invoke-BatchCommand $ffprobe @('-v', 'error', '-select_streams', 'v:0', '-read_intervals', '%+3',
-        '-count_frames', '-show_entries', 'stream=codec_name,width,height,nb_read_frames:format=duration',
-        '-of', 'json', $clip)
-    $data = Get-Content -LiteralPath $script:lastCommandStdout -Raw | ConvertFrom-Json
-    if (!(Test-Path -LiteralPath $script:lastCommandStderr) -or
-        (Get-Item -LiteralPath $script:lastCommandStderr).Length -ne 0 -or
-        @($data.streams).Count -ne 1 -or $data.streams[0].codec_name -ne 'h264' -or
-        [int]$data.streams[0].nb_read_frames -lt 1 -or [double]$data.format.duration -le 0) {
-        throw 'ffprobe found no decodable H.264 samples or reported a decode error.'
+function Compare-PublishedMedia($Take, $Probe) {
+    if (!(Test-Path -LiteralPath $Take.Expected -PathType Leaf)) {
+        throw "Missing the journal-backed packet and duration evidence for $($Take.Stage)."
     }
+    $expected = @(Import-Csv -LiteralPath $Take.Expected)
+    if (!$expected.Count -or @($Probe.streams).Count -ne $expected.Count) {
+        throw 'The published stream count differs from the recorded index.'
+    }
+    $first = $expected[0]
+    $bytes = (Get-Item -LiteralPath $Take.Clip).Length
+    if ($bytes -ne [long]$first.journal_bytes) { throw "Clip has $bytes bytes; Finished journal entry has $($first.journal_bytes)." }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $movieDuration = [decimal]::Parse([string]$Probe.format.duration, $culture)
+    $journalDuration = [decimal]$first.journal_duration_ms / 1000
+    # Allow for millisecond journal rounding and container/time-base rounding.
+    $tolerance = [decimal]0.005
+    if ([Math]::Abs($movieDuration - $journalDuration) -gt $tolerance) {
+        throw "ffprobe movie duration $movieDuration s differs from journal duration $journalDuration s."
+    }
+
+    $result = @{}
+    foreach ($entry in $expected) {
+        $kind = $entry.stream_kind
+        $streams = @($Probe.streams | Where-Object codec_type -eq $kind)
+        $codec = if ($kind -eq 'video') { 'h264' } else { 'aac' }
+        if ($streams.Count -ne 1 -or $streams[0].codec_name -ne $codec) {
+            throw "Expected exactly one $kind stream with $codec."
+        }
+        $stream = $streams[0]
+        $packets = [long]$stream.nb_read_packets
+        if ($packets -ne [long]$entry.packets) {
+            throw "$kind packet count $packets differs from the $($entry.packets) indexed packets for journal capture $($entry.capture_id)."
+        }
+        $start = [decimal]$entry.start_100ns / 10000000
+        $end = [decimal]$entry.end_100ns / 10000000
+        $indexedSpan = $end - $start
+        $observedStart = [decimal]::Parse([string]$stream.start_time, $culture)
+        $observedDuration = [decimal]::Parse([string]$stream.duration, $culture)
+        # ffprobe may include the leading empty interval in the duration
+        # (fragmented files), or begin the duration at the track start.
+        $observedEnd = $observedStart + $observedDuration
+        if ([Math]::Abs($observedEnd - $end) -gt $tolerance -and
+            [Math]::Abs($observedDuration - $end) -le $tolerance) {
+            $observedEnd = $observedDuration
+        }
+        $observedSpan = $observedEnd - $observedStart
+        if ([Math]::Abs($observedStart - $start) -gt $tolerance -or
+            [Math]::Abs($observedSpan - $indexedSpan) -gt $tolerance) {
+            throw "$kind timeline (start $observedStart s, span $observedSpan s) differs from the recorded index (start $start s, span $indexedSpan s)."
+        }
+        $result[$kind] = [pscustomobject]@{ Packets = $packets; Duration = $observedSpan; IndexedDuration = $indexedSpan }
+    }
+    $av = if ($result.ContainsKey('audio')) {
+        $difference = $result.video.Duration - $result.audio.Duration
+        $indexed = $result.video.IndexedDuration - $result.audio.IndexedDuration
+        if ([Math]::Abs($difference - $indexed) -gt $tolerance) {
+            throw "Video minus audio duration $difference s differs from indexed A/V duration difference $indexed s."
+        }
+        "audio span $($result.audio.Duration) s, $($result.audio.Packets) packets; video-minus-audio duration $difference s (index $indexed s)"
+    } else { 'A/V duration difference unavailable; the take has no audio track' }
+    "$($Take.Stage) capture $($first.capture_id): $bytes bytes, $movieDuration s (journal $journalDuration s); video span $($result.video.Duration) s, $($result.video.Packets) packets; $av."
+}
+
+function Test-PublishedMedia {
+    $ffmpeg = Get-BatchTool 'ffmpeg'
+    $ffprobe = Get-BatchTool 'ffprobe'
+    if (!$ffmpeg -or !$ffprobe) {
+        Set-StageOutcome SKIPPED 'Full media verification requires ffmpeg and ffprobe'
+        return
+    }
+    $takes = @(foreach ($stage in 'native-10min', 'long-take', 'paused') { Get-PublishedTake $stage })
+    if (!$takes.Count) {
+        foreach ($stage in 'steady', 'first-flush', 'second-flush') {
+            $take = Get-PublishedTake $stage
+            if ($take) { $takes = @($take); break }
+        }
+    }
+    if (!$takes.Count) { Set-StageOutcome SKIPPED 'No published clip in this run'; return }
+
+    $report = [System.Collections.Generic.List[string]]::new()
+    $errors = [System.Collections.Generic.List[string]]::new()
+    foreach ($take in $takes) {
+        $timeout = if ($take.Stage -eq 'long-take') { 2700 } else { 1200 }
+        $script:lastCommandStderr = $null
+        try {
+            Invoke-BatchCommand $ffmpeg @('-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode',
+                '-hwaccel', 'none', '-i', $take.Clip, '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-') -TimeoutSeconds $timeout
+            if ((Get-Item -LiteralPath $script:lastCommandStderr).Length -ne 0) { throw 'ffmpeg reported decode errors.' }
+            $report.Add("$($take.Stage): ffmpeg decoded the whole clip.")
+        } catch {
+            $errors.Add("$($take.Stage) full decode: $($_.Exception.Message)")
+            if ($script:lastCommandStderr -and (Test-Path -LiteralPath $script:lastCommandStderr)) {
+                $errors.AddRange([string[]]@(Get-Content -LiteralPath $script:lastCommandStderr -TotalCount 12))
+            }
+        }
+        try {
+            Invoke-BatchCommand $ffprobe @('-v', 'error', '-count_packets', '-show_entries',
+                'stream=codec_type,codec_name,start_time,duration,nb_read_packets:format=duration', '-of', 'json',
+                $take.Clip) -TimeoutSeconds $timeout
+            if ((Get-Item -LiteralPath $script:lastCommandStderr).Length -ne 0) { throw 'ffprobe reported media errors.' }
+            $probe = Get-Content -LiteralPath $script:lastCommandStdout -Raw | ConvertFrom-Json
+            $report.Add((Compare-PublishedMedia $take $probe))
+        } catch { $errors.Add("$($take.Stage) metadata: $($_.Exception.Message)") }
+    }
+    [IO.File]::WriteAllLines((Join-Path $itemPath 'media-probe.txt'), ($report.ToArray() + $errors.ToArray()))
+    if ($errors.Count) { throw ($errors -join ' | ') }
+    Set-StageOutcome PASS "$($takes.Count) clip(s) fully decoded and checked against journal-backed evidence."
 }

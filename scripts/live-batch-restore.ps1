@@ -65,7 +65,7 @@ function Invoke-BatchRetry([scriptblock]$Action) {
 }
 
 function Get-BatchVhdPaths([string]$RunDirectory, [string]$Mode) {
-    if ($Mode -notin @('low-disk', 'short-scratch', 'enospc')) { throw 'Unknown batch VHD mode' }
+    if ($Mode -notin @('disk-start-refused', 'low-disk', 'short-scratch', 'enospc')) { throw 'Unknown batch VHD mode' }
     [pscustomobject]@{
         Image = Join-Path $RunDirectory "r26\$Mode\scratch.vhd"
         Mount = Join-Path $RunDirectory "vhd-mounts\$Mode"
