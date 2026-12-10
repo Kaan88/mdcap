@@ -476,7 +476,7 @@ impl<'a> Index<'a> {
     }
 }
 
-fn pts(sample: &Sample, timescale: u32) -> i64 {
+pub(super) fn pts(sample: &Sample, timescale: u32) -> i64 {
     to_100ns(
         sample.time.saturating_add_signed(i64::from(sample.cto)),
         timescale,
