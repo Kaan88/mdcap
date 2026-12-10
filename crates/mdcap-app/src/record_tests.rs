@@ -237,6 +237,18 @@ fn failed_controls_stop_after_grace_unless_a_tray_attaches() {
     }
 }
 
+#[test]
+fn next_recorder_watch_reports_persisted_controls_stop() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.prior_controls_notice = true;
+    host.connected(2);
+    let mut tray = TestClient::new(2);
+    let (result, status, _) = send(&mut host, &mut tray, Command::Watch);
+    assert_eq!(result, Ok(()));
+    assert_eq!(status.reason, Some(Reason::ControlsUnavailable));
+}
+
 /// The phase in a status push.
 fn pushed_phase(line: &str) -> Phase {
     let FromRecorder::Status(status) = FromRecorder::decode(line).unwrap() else {

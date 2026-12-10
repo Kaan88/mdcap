@@ -195,6 +195,7 @@ pub(crate) struct Host<W: Effects> {
     accepted_picker: Option<ClientId>,
     controls_lost_since: Option<Instant>,
     failsafe_triggered: bool,
+    prior_controls_notice: bool,
 }
 
 impl<W: Effects> Host<W> {
@@ -217,6 +218,7 @@ impl<W: Effects> Host<W> {
             accepted_picker: None,
             controls_lost_since: None,
             failsafe_triggered: false,
+            prior_controls_notice: false,
         }
     }
 
@@ -266,7 +268,7 @@ impl<W: Effects> Host<W> {
         let request = std::str::from_utf8(frame)
             .ok()
             .and_then(|line| decode_request(line).ok());
-        let (response, effect) =
+        let (mut response, effect) =
             handle_request_with(&mut self.recorder, frame, |command, status| {
                 if let Command::CheckLibrary { identity } = command {
                     return if self.library_identity.as_ref() == Some(identity) {
@@ -280,6 +282,11 @@ impl<W: Effects> Host<W> {
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
+            if request.command == Command::Watch && self.prior_controls_notice
+                && let FromRecorder::Reply(reply) = &mut response
+            {
+                reply.status.reason = Some(mdcap_model::recording::Reason::ControlsUnavailable);
+            }
             if self.stop_on_picker_loss
                 && matches!(request.command, Command::Accept { .. })
                 && self
@@ -934,6 +941,7 @@ fn serve_with_options<W: Effects>(
 
     let mut host = Host::new(new_session(), worker, Instant::now());
     host.library_identity = Some(library_identity);
+    host.prior_controls_notice = library.join("controls-failsafe-notice").is_file();
     host.stop_on_picker_loss = stop_on_picker_loss;
     let mut clients: BTreeMap<ClientId, (Arc<Outbox>, mdcap_capture::PipeConn)> = BTreeMap::new();
     let drop_client = |clients: &mut BTreeMap<_, (Arc<Outbox>, mdcap_capture::PipeConn)>,
