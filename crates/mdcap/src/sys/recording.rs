@@ -126,9 +126,19 @@ fn may_retry_disconnect(status: Option<&Status>) -> bool {
     status.is_none_or(|s| s.phase != Phase::Idle && !terminal(s.phase))
 }
 
-fn stop_still_needed(status: &Status, stop: Stop) -> bool {
+fn stop_matches(status: &Status, stop: Stop) -> bool {
     status.session == stop.session
-        && status.selection == Some(stop.selection)
+        && if matches!(status.phase, Phase::Arming | Phase::Armed) {
+            status
+                .selection
+                .is_some_and(|selection| selection.attempt == stop.selection.attempt)
+        } else {
+            status.selection == Some(stop.selection)
+        }
+}
+
+fn stop_still_needed(status: &Status, stop: Stop) -> bool {
+    stop_matches(status, stop)
         && matches!(
             status.phase,
             Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused
@@ -272,7 +282,7 @@ fn run(
         let connected_at = Instant::now();
         let mut retry_disconnect = true;
         let mut latest: Option<Status> = None;
-        let mut in_flight: Option<(RequestId, Stop)> = None;
+        let mut in_flight: Option<(RequestId, Stop, bool)> = None;
         let mut bytes = Vec::new();
         let mut legacy = false;
         'connected: loop {
@@ -302,7 +312,7 @@ fn run(
             }
             if let (Some(stop), Some(status)) = (pending, &latest) {
                 pending = None;
-                if status.session == stop.session && status.selection == Some(stop.selection) {
+                if stop_matches(status, stop) {
                     let action = match status.phase {
                         Phase::Arming | Phase::Armed => Some(Command::Cancel {
                             attempt: stop.selection.attempt,
@@ -318,6 +328,7 @@ fn run(
                         _ => None,
                     };
                     if let Some(action) = action {
+                        let was_cancel = matches!(action, Command::Cancel { .. });
                         id.sequence += 1;
                         if send(
                             &conn,
@@ -332,7 +343,7 @@ fn run(
                             pending = Some(stop);
                             break;
                         }
-                        in_flight = Some((id, stop));
+                        in_flight = Some((id, stop, was_cancel));
                     }
                 }
             }
@@ -355,15 +366,24 @@ fn run(
                                 if reply.request == watch_id && reply.result.is_err() {
                                     legacy = true;
                                 }
-                                if let Some((request, stop)) = in_flight
+                                if let Some((request, stop, was_cancel)) = in_flight
                                     && reply.request == request
                                 {
                                     if let Err(error) = reply.result
                                         && stop_still_needed(&reply.status, stop)
                                     {
-                                        let _ =
-                                            events.send(Event::StopFailed(format!("{error:?}")));
-                                        wake();
+                                        if was_cancel
+                                            && matches!(
+                                                reply.status.phase,
+                                                Phase::Starting | Phase::Running | Phase::Paused
+                                            )
+                                        {
+                                            pending = Some(stop);
+                                        } else {
+                                            let _ = events
+                                                .send(Event::StopFailed(format!("{error:?}")));
+                                            wake();
+                                        }
                                     }
                                     in_flight = None;
                                 }
@@ -379,7 +399,7 @@ fn run(
                             Err(_) => None,
                         };
                         if let Some(status) = status {
-                            if let Some((_, stop)) = in_flight
+                            if let Some((_, stop, _)) = in_flight
                                 && !stop_still_needed(&status, stop)
                             {
                                 in_flight = None;
@@ -389,7 +409,10 @@ fn run(
                                 old.session != status.session || status.sequence > old.sequence
                             }) {
                                 latest = Some(status.clone());
-                                if events.send(Event::Status(Box::new(status.clone()))).is_err() {
+                                if events
+                                    .send(Event::Status(Box::new(status.clone())))
+                                    .is_err()
+                                {
                                     conn.shutdown();
                                     return;
                                 }
@@ -416,7 +439,7 @@ fn run(
         }
         conn.shutdown();
         connecting.store(false, Ordering::Release);
-        if retry_disconnect && let Some((_, stop)) = in_flight {
+        if retry_disconnect && let Some((_, stop, _)) = in_flight {
             pending = Some(stop);
         } else if !retry_disconnect {
             pending = None;
@@ -472,6 +495,22 @@ mod tests {
         });
         status
     }
+    #[test]
+    fn armed_stop_follows_retarget_but_active_stop_requires_exact_selection() {
+        let mut status = running();
+        let stop = Stop {
+            session: status.session,
+            selection: status.selection.unwrap(),
+        };
+        status.selection.as_mut().unwrap().generation += 1;
+        status.phase = Phase::Armed;
+        assert!(stop_still_needed(&status, stop));
+        status.phase = Phase::Running;
+        assert!(!stop_still_needed(&status, stop));
+        status.phase = Phase::Armed;
+        status.selection.as_mut().unwrap().attempt = AttemptId(18);
+        assert!(!stop_still_needed(&status, stop));
+    }
     struct Fake {
         peer: Arc<Mutex<Option<PipeConn>>>,
         status: Arc<Mutex<Status>>,
@@ -481,6 +520,7 @@ mod tests {
         finish_on_stop: Arc<AtomicBool>,
         close_on_stop: Arc<AtomicBool>,
         reject_stop: Arc<AtomicBool>,
+        accept_on_cancel: Arc<AtomicBool>,
         drop_stops: Arc<AtomicUsize>,
         accept_before_drop: Arc<AtomicBool>,
         stop: PipeStop,
@@ -499,6 +539,8 @@ mod tests {
             let finish_on_stop = Arc::new(AtomicBool::new(false));
             let close_on_stop = Arc::new(AtomicBool::new(false));
             let reject_stop = Arc::new(AtomicBool::new(false));
+            let accept_on_cancel = Arc::new(AtomicBool::new(false));
+            let accept_cancel = accept_on_cancel.clone();
             let drop_stops = Arc::new(AtomicUsize::new(0));
             let drop_remaining = drop_stops.clone();
             let accept_before_drop = Arc::new(AtomicBool::new(false));
@@ -532,6 +574,22 @@ mod tests {
                                 Command::SetDesired { .. } | Command::Cancel { .. } => {
                                     stopped.fetch_add(1, Ordering::SeqCst);
                                     observed.lock().unwrap().push(req.command.clone());
+                                    if matches!(req.command, Command::Cancel { .. })
+                                        && accept_cancel.swap(false, Ordering::SeqCst)
+                                    {
+                                        s.phase = Phase::Running;
+                                        s.sequence += 1;
+                                        let reply = FromRecorder::Reply(Reply {
+                                            request: req.id,
+                                            result: Err(ControlError::IllegalTransition),
+                                            status: s.clone(),
+                                        })
+                                        .encode()
+                                        .unwrap();
+                                        drop(s);
+                                        let _ = conn.write_all_timeout(reply.as_bytes(), 200);
+                                        continue;
+                                    }
                                     if drop_remaining
                                         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                                             n.checked_sub(1)
@@ -604,6 +662,7 @@ mod tests {
                 finish_on_stop,
                 close_on_stop,
                 reject_stop,
+                accept_on_cancel,
                 drop_stops,
                 accept_before_drop,
                 stop,
@@ -740,6 +799,35 @@ mod tests {
         );
         drop(watcher);
         drop(fake);
+    }
+    #[test]
+    fn cancel_crossing_accept_reconciles_to_stop() {
+        let (name, up) = names();
+        let mut armed = running();
+        armed.phase = Phase::Armed;
+        let fake = Fake::new(&name, armed, false);
+        fake.accept_on_cancel.store(true, Ordering::SeqCst);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        let observed = next_status(&watcher);
+        let selection = observed.selection.unwrap();
+        watcher.stop(Stop {
+            session: observed.session,
+            selection,
+        });
+        assert_eq!(next_status(&watcher).phase, Phase::Running);
+        assert_eq!(next_status(&watcher).phase, Phase::Stopping);
+        assert_eq!(
+            *fake.mutations.lock().unwrap(),
+            vec![
+                Command::Cancel {
+                    attempt: selection.attempt
+                },
+                Command::SetDesired {
+                    selection,
+                    desired: DesiredState::Stopped
+                }
+            ]
+        );
     }
     #[test]
     fn shutdown_suppresses_future_window_wakes() {
