@@ -327,8 +327,9 @@ impl Drop for Acquired {
     }
 }
 
-pub(crate) enum ImageStatus {
-    Image(Acquired, u64),
+/// One `AcquireNextFrame` result. `Image` carries the frame and its `LastPresentTime`.
+pub(crate) enum ImageStatus<F = Acquired> {
+    Image(F, u64),
     PointerOnly,
     Empty,
 }
@@ -342,17 +343,18 @@ pub(crate) fn image_once(
     dup: &IDXGIOutputDuplication,
     timeout: u32,
 ) -> windows::core::Result<ImageStatus> {
-    image_once_as(dup, timeout, false)
+    image_once_phased(dup, timeout, &mut |_| {})
 }
 
-/// Like [`image_once`], for the first acquisition after the duplication opened.
-pub(crate) fn image_once_as(
+/// Like [`image_once`], naming each native step for the standby crash marker first.
+pub(crate) fn image_once_phased(
     dup: &IDXGIOutputDuplication,
     timeout: u32,
-    _first: bool,
+    phase: &mut dyn FnMut(&str),
 ) -> windows::core::Result<ImageStatus> {
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut resource = None;
+    phase("acquire");
     // SAFETY: The caller serializes acquisition and release. The output buffers are writable.
     unsafe {
         match dup.AcquireNextFrame(timeout, &mut info, &mut resource) {
@@ -361,6 +363,7 @@ pub(crate) fn image_once_as(
             Ok(()) => {}
         }
         if !carries_image(info.LastPresentTime, info.AccumulatedFrames) {
+            phase("release");
             dup.ReleaseFrame()?;
             return Ok(ImageStatus::PointerOnly);
         }
@@ -378,6 +381,7 @@ pub(crate) fn image_once_as(
                 info.LastPresentTime as u64,
             )),
             Err(error) => {
+                phase("release");
                 let _ = dup.ReleaseFrame();
                 Err(error)
             }

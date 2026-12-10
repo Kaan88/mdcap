@@ -341,9 +341,9 @@ fn start_warm(options: &Options) -> WarmSlot {
     Ok(Some(warm_start::WarmStart::spawn_classified(
         markers.as_deref(),
         Warm::hdr_present,
-        |abandoned| {
+        |abandoned, phase| {
             // On an SDR-only system nothing is held: the GDI copy is already exact.
-            Warm::hdr_only_unless(abandoned)
+            Warm::hdr_only_unless(abandoned, phase)
         },
     )))
 }
@@ -426,6 +426,8 @@ struct HeldLease {
     acquired: u64,
     read: mpsc::Sender<ReadRequest>,
     failures: Vec<(Rect, bool, KeyFrameError)>,
+    /// Where each HDR output's key image came from and the standby start's copy cost.
+    source: String,
 }
 
 impl HeldLease {
@@ -486,6 +488,7 @@ impl HeldStart {
                                     acquired: frame.acquired,
                                     read,
                                     failures: frame.failures(),
+                                    source: frame.describe(),
                                 };
                                 let sent = send.send(Ok(lease)).is_ok();
                                 if let Some(marker) = &mut marker {
@@ -2551,6 +2554,10 @@ fn write_shot(
     if let Err(miss) = &held {
         miss.notify_late(worker.notify_requests.clone());
     }
+    let held_source = match &held {
+        Ok(Some(lease)) => lease.source.clone(),
+        _ => "held_source=-".into(),
+    };
     let mut held = HeldJob::start(held, &worker);
     let mut gpu = hdr::Jobs::new(&worker, frozen, *durable_at, *durable_at, options);
     let mut interest = worker.initial_interest.clone();
@@ -2752,7 +2759,7 @@ fn write_shot(
         let started = gpu.started_us;
         let gpu_frame_ms = gpu_frame_us.map(|us| us / 1_000);
         picture_source = format!(
-            "{information} held={held_kind} durable_ms={durable_ms} gpu_frame_ms={gpu_frame_ms:?} gpu_frame_us={gpu_frame_us:?} gpu_after_store_us={started:?} confirm_to_decision_ms={}",
+            "{information} held={held_kind} {held_source} durable_ms={durable_ms} gpu_frame_ms={gpu_frame_ms:?} gpu_frame_us={gpu_frame_us:?} gpu_after_store_us={started:?} confirm_to_decision_ms={}",
             confirmed.elapsed().as_millis()
         );
         let copying = matches!(pick.action, Action::Copy | Action::Quiet) && !options.no_clipboard;
@@ -3036,6 +3043,7 @@ mod tests {
             acquired: 0,
             read,
             failures: Vec::new(),
+            source: String::new(),
         }
     }
 
@@ -3049,6 +3057,7 @@ mod tests {
             acquired: 10,
             read,
             failures: Vec::new(),
+            source: String::new(),
         };
         let mut job = HeldJob::Idle(lease, 4);
         job.select(vec![left]);
@@ -3077,6 +3086,7 @@ mod tests {
             acquired: 10,
             read,
             failures: vec![(right, true, KeyFrameError::NoFrame)],
+            source: String::new(),
         };
         let mut job = HeldJob::Idle(lease, 4);
         job.select(vec![left]);
@@ -3092,6 +3102,38 @@ mod tests {
             requests.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn a_late_present_on_an_unselected_hdr_output_does_not_discard_the_selected_copy() {
+        // warm.rs: the selected output had nothing new since its startup copy; the other HDR
+        // output presented after the key, so it alone has no key-time image.
+        let selected = Rect::new(0, 0, 2, 1);
+        let other = Rect::new(2, 0, 2, 1);
+        let (read, requests) = mpsc::channel();
+        let lease = HeldLease {
+            bounds: vec![selected, other],
+            acquired: 10,
+            read,
+            failures: vec![(other, true, KeyFrameError::NoFrame)],
+            source: "held_source=copy,after-key".into(),
+        };
+        let mut job = HeldJob::Idle(lease, 4);
+        job.select(vec![selected]);
+        let (displays, _, reply) = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(displays, vec![selected]);
+        reply
+            .send((Instant::now(), Ok(vec![frame(selected, true)])))
+            .unwrap();
+        assert!(job.poll());
+        let held = job.picture().unwrap();
+        let (_, _, _, kind) =
+            choose_key_picture(held, selected, &[selected, other], &[selected], || {
+                panic!("an unselected output must not force the fallback")
+            });
+        assert_eq!(kind, "used");
+        job.select(vec![selected, other]);
+        assert!(matches!(job.picture(), Some(Err(miss)) if miss.kind == "no-frame"));
     }
 
     #[test]

@@ -4,8 +4,8 @@ use crate::{
     Capture, Clock, LiveFrame, desktop,
     flip::{Flip, frozen_texture, pump},
     gpu::{
-        Deadline, ImageStatus, d3d, image, image_once_as, map_staging, matches_display, readback,
-        stage, white_levels,
+        Deadline, ImageStatus, d3d, image, image_once, image_once_phased, map_staging,
+        matches_display, readback, stage, white_levels,
     },
     hdr, rebuild,
 };
@@ -33,6 +33,7 @@ struct Output {
     rotation: DXGI_MODE_ROTATION,
     duplication: Option<IDXGIOutputDuplication>,
     opened: u64,
+    primed: Option<(ID3D11Texture2D, u64)>,
     name: [u16; 32],
 }
 
@@ -53,6 +54,125 @@ impl Output {
     }
 }
 
+/// The longest the standby start may wait, over all HDR outputs, for an image to copy.
+const PRIME_LIMIT: Duration = Duration::from_millis(100);
+/// The longest single wait inside [`PRIME_LIMIT`], so an abandoned build stops soon.
+const PRIME_SLICE: u32 = 20;
+
+/// Takes one desktop image at standby start, off the hotkey path: acquire, release a
+/// pointer-only frame, acquire again with a timeout, until a real image arrives or `limit`
+/// passes. `keep` copies the image while it is acquired; it is released before this returns.
+/// Nothing runs afterwards: no timer, no thread, no idle acquisition.
+fn prime<F, C>(
+    limit: Duration,
+    elapsed: impl Fn() -> Duration,
+    abandoned: &AtomicBool,
+    phase: &mut dyn FnMut(&str),
+    mut acquire: impl FnMut(u32, &mut dyn FnMut(&str)) -> Option<ImageStatus<F>>,
+    keep: impl FnOnce(&F) -> Option<C>,
+    release: impl FnOnce(F) -> bool,
+) -> Option<(C, u64)> {
+    let mut first = true;
+    loop {
+        if abandoned.load(Ordering::Acquire) {
+            return None;
+        }
+        let left = limit.saturating_sub(elapsed());
+        // The first call takes what is already queued (on this PC a pointer-only frame).
+        let wait = if first {
+            0
+        } else {
+            left.as_millis().min(u128::from(PRIME_SLICE)) as u32
+        };
+        if left.is_zero() || (!first && wait == 0) {
+            return None;
+        }
+        first = false;
+        match acquire(wait, phase)? {
+            ImageStatus::Empty | ImageStatus::PointerOnly => {}
+            ImageStatus::Image(frame, presented) => {
+                phase("read");
+                let copy = keep(&frame);
+                phase("release");
+                let released = release(frame);
+                return copy.filter(|_| released).map(|copy| (copy, presented));
+            }
+        }
+    }
+}
+
+/// Copies an acquired FP16 desktop image into a texture of our own.
+fn copy_image(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    image: &ID3D11Texture2D,
+    rect: Rect,
+    rotation: DXGI_MODE_ROTATION,
+) -> Option<ID3D11Texture2D> {
+    matches_display(image, rect, rotation, DXGI_FORMAT_R16G16B16A16_FLOAT).ok()?;
+    // SAFETY: The image stays acquired until after Flush; both resources belong to `device`.
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        image.GetDesc(&mut desc);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut copy = None;
+        device.CreateTexture2D(&desc, None, Some(&mut copy)).ok()?;
+        let copy = copy?;
+        context.CopyResource(&copy, image);
+        context.Flush();
+        Some(copy)
+    }
+}
+
+/// Process private bytes and this process's GPU memory use, for the profile line.
+fn memory_use(adapter: &IDXGIAdapter1) -> Option<(i64, i64)> {
+    // SAFETY: The adapter is live; QueryVideoMemoryInfo writes the local structures.
+    unsafe {
+        let adapter: IDXGIAdapter3 = adapter.cast().ok()?;
+        let mut gpu = 0;
+        for group in [
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+        ] {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter.QueryVideoMemoryInfo(0, group, &mut info).ok()?;
+            gpu += info.CurrentUsage as i64;
+        }
+        let (private, _) = desktop::process_usage(std::process::id()).ok()?;
+        Some((private as i64, gpu))
+    }
+}
+
+type Memory = Option<((i64, i64), (i64, i64))>;
+
+/// Adds the change between two [`memory_use`] samples to a running total.
+fn add(total: Option<(i64, i64)>, change: Memory) -> Option<(i64, i64)> {
+    let ((p0, g0), (p1, g1)) = change?;
+    let (private, gpu) = total.unwrap_or_default();
+    Some((private + p1 - p0, gpu + g1 - g0))
+}
+
+/// What the standby start's image copy cost, reported with the key-time decision.
+#[derive(Clone, Copy, Debug, Default)]
+struct PrimeCost {
+    /// Wall time of every prime, waits included, and of the copies alone.
+    us: u64,
+    copy_us: u64,
+    /// HDR outputs with a startup copy, and HDR outputs tried.
+    copied: u32,
+    tried: u32,
+    /// Process private bytes and GPU bytes added over the whole prime and by the copies alone
+    /// (MDCAP_PROFILE only).
+    memory: Option<(i64, i64)>,
+    copy_memory: Option<(i64, i64)>,
+}
+
 struct Adapter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -64,6 +184,7 @@ pub struct Warm {
     factory: IDXGIFactory1,
     adapters: Vec<Adapter>,
     hold_duplication: bool,
+    prime: PrimeCost,
 }
 
 impl Warm {
@@ -114,18 +235,25 @@ impl Warm {
     /// Like [`Warm::new`], but stops before opening a duplication once `abandoned` is set, so a
     /// build nobody will use never holds an output another duplication in this process needs.
     pub fn new_unless(hold_duplication: bool, abandoned: &AtomicBool) -> Result<Self, String> {
-        Self::build(hold_duplication, abandoned, false)?.ok_or_else(|| "No attached output".into())
+        Self::build(hold_duplication, abandoned, false, &mut |_| {})?
+            .ok_or_else(|| "No attached output".into())
     }
 
-    /// Classifies all attached outputs before creating any device or duplication.
-    pub fn hdr_only_unless(abandoned: &AtomicBool) -> Result<Option<Self>, String> {
-        Self::build(true, abandoned, true)
+    /// The sleeping standby: classifies all attached outputs before creating any device or
+    /// duplication, then copies one current image of each HDR output (see [`Warm::freeze`]).
+    /// `phase` names each native step for the crash marker before it runs.
+    pub fn hdr_only_unless(
+        abandoned: &AtomicBool,
+        phase: &mut dyn FnMut(&str),
+    ) -> Result<Option<Self>, String> {
+        Self::build(true, abandoned, true, phase)
     }
 
     fn build(
         hold_duplication: bool,
         abandoned: &AtomicBool,
         hdr_only: bool,
+        phase: &mut dyn FnMut(&str),
     ) -> Result<Option<Self>, String> {
         // SAFETY: Per-monitor awareness applies to this thread. DXGI owns the queried interfaces.
         unsafe {
@@ -155,6 +283,7 @@ impl Warm {
                         rotation: desc.Rotation,
                         duplication: None,
                         opened: 0,
+                        primed: None,
                     });
                 }
                 if outputs.is_empty() {
@@ -174,6 +303,9 @@ impl Warm {
             }
             let mut adapters = Vec::new();
             let clock = Clock::new().map_err(|e| e.to_string())?;
+            let profile = std::env::var_os("MDCAP_PROFILE").is_some();
+            let mut cost = PrimeCost::default();
+            let mut prime_started = None;
             for (adapter, mut outputs) in topology {
                 if abandoned.load(Ordering::Acquire) {
                     return Err("Standby GPU build abandoned".into());
@@ -184,8 +316,48 @@ impl Warm {
                         if abandoned.load(Ordering::Acquire) {
                             return Err("Standby GPU build abandoned".into());
                         }
-                        output.duplication = Some(output.open(&device).map_err(|e| e.to_string())?);
+                        phase("build");
+                        let duplication = output.open(&device).map_err(|e| e.to_string())?;
                         output.opened = clock.now();
+                        if hdr_only && output.float {
+                            let started = *prime_started.get_or_insert_with(Instant::now);
+                            let begun = Instant::now();
+                            let measure = || profile.then(|| memory_use(&adapter)).flatten();
+                            let (rect, rotation) = (output.rect, output.rotation);
+                            let before = measure();
+                            let mut copy_cost = None;
+                            output.primed = prime(
+                                PRIME_LIMIT,
+                                || started.elapsed(),
+                                abandoned,
+                                phase,
+                                |wait, phase| image_once_phased(&duplication, wait, phase).ok(),
+                                |frame| {
+                                    let before = measure();
+                                    let begun = Instant::now();
+                                    let copy = copy_image(
+                                        &device,
+                                        &context,
+                                        &frame.texture,
+                                        rect,
+                                        rotation,
+                                    );
+                                    copy_cost = Some((begun.elapsed(), before.zip(measure())));
+                                    copy
+                                },
+                                |frame| frame.release().is_ok(),
+                            );
+                            phase("build");
+                            cost.us += begun.elapsed().as_micros() as u64;
+                            cost.tried += 1;
+                            cost.copied += u32::from(output.primed.is_some());
+                            if let Some((time, memory)) = copy_cost {
+                                cost.copy_us += time.as_micros() as u64;
+                                cost.copy_memory = add(cost.copy_memory, memory);
+                            }
+                            cost.memory = add(cost.memory, before.zip(measure()));
+                        }
+                        output.duplication = Some(duplication);
                     }
                 }
                 adapters.push(Adapter {
@@ -201,6 +373,7 @@ impl Warm {
                 factory,
                 adapters,
                 hold_duplication,
+                prime: cost,
             }))
         }
     }
@@ -212,7 +385,10 @@ impl Warm {
             .any(|adapter| adapter.outputs.iter().any(|output| output.float))
     }
 
-    /// Takes the desktop image already available at the key, without waiting for a new one.
+    /// Takes the desktop image at the key, without waiting for a new one. One zero-timeout
+    /// acquisition per output decides (see [`at_key`]): nothing new since the standby start's copy
+    /// means that copy is the screen at the key; a frame presented no later than the key is used
+    /// instead; a frame presented after the key leaves that output without a key-time image.
     /// Each image is copied into its own staging texture and its frame and duplication are
     /// released before this returns, so a later duplication of the same output can open while
     /// the copy is read. The one-shot standby is consumed. Set `cancel` to stop between outputs.
@@ -234,6 +410,7 @@ impl Warm {
             ));
         }
         let mut outputs = Vec::new();
+        let mut sources = Vec::new();
         for adapter in self.adapters {
             for output in adapter.outputs {
                 if cancel.load(Ordering::Acquire) {
@@ -242,6 +419,7 @@ impl Warm {
                 let rect = output.rect;
                 let rotation = output.rotation;
                 let hdr_name = output.float.then_some(output.name);
+                let mut source = "none";
                 let staged = (|| {
                     let duplication = output
                         .duplication
@@ -257,26 +435,42 @@ impl Warm {
                     {
                         return Err(KeyFrameError::LostDetail("output description changed"));
                     }
-                    let status =
-                        image_once_as(&duplication, 0, true).map_err(KeyFrameError::from_native)?;
-                    let image = match status {
+                    let status = image_once(&duplication, 0).map_err(KeyFrameError::from_native)?;
+                    let arrived = match status {
                         ImageStatus::Image(frame, presented) => Some((frame, presented)),
+                        // Nothing presented since the last acquisition, which took the copy.
                         ImageStatus::Empty | ImageStatus::PointerOnly => None,
                     };
-                    let frame = at_key(image, key, output.opened)?;
+                    let pick = at_key(arrived, output.primed, key);
+                    source = pick.label();
                     let format = if output.float {
                         DXGI_FORMAT_R16G16B16A16_FLOAT
                     } else {
                         DXGI_FORMAT_B8G8R8A8_UNORM
                     };
-                    matches_display(&frame.texture, rect, rotation, format)
-                        .map_err(KeyFrameError::Failed)?;
-                    let staging = stage(&adapter.device, &adapter.context, &frame.texture)
-                        .map_err(KeyFrameError::from_native)?;
-                    frame.release().map_err(KeyFrameError::from_native)?;
+                    let staging = match pick {
+                        KeyPick::Fresh(frame) => {
+                            matches_display(&frame.texture, rect, rotation, format)
+                                .map_err(KeyFrameError::Failed)?;
+                            let staging = stage(&adapter.device, &adapter.context, &frame.texture)
+                                .map_err(KeyFrameError::from_native)?;
+                            frame.release().map_err(KeyFrameError::from_native)?;
+                            staging
+                        }
+                        KeyPick::Copy(copy) => {
+                            matches_display(&copy, rect, rotation, format)
+                                .map_err(KeyFrameError::Failed)?;
+                            stage(&adapter.device, &adapter.context, &copy)
+                                .map_err(KeyFrameError::from_native)?
+                        }
+                        KeyPick::AfterKey | KeyPick::NoCopy => return Err(KeyFrameError::NoFrame),
+                    };
                     drop(duplication);
                     Ok(staging)
                 })();
+                if output.float {
+                    sources.push(source_label(&staged, source));
+                }
                 let (staging, error) = match staged {
                     Ok(staging) => (Some(staging), None),
                     Err(error) => (None, Some(error)),
@@ -294,6 +488,8 @@ impl Warm {
         Ok(KeyFrame {
             outputs,
             acquired: clock.now(),
+            sources,
+            prime: self.prime,
         })
     }
 
@@ -362,6 +558,9 @@ pub struct KeyFrame {
     outputs: Vec<KeyOutput>,
     /// Performance counter when the last output was acquired.
     pub acquired: u64,
+    /// Where each HDR output's key-time image came from, in output order.
+    sources: Vec<&'static str>,
+    prime: PrimeCost,
 }
 
 struct KeyOutput {
@@ -409,14 +608,82 @@ impl std::fmt::Display for KeyFrameError {
     }
 }
 
-fn at_key<T>(image: Option<(T, u64)>, key: u64, _opened: u64) -> Result<T, KeyFrameError> {
-    match image {
-        Some((frame, presented)) if presented != 0 && presented <= key => Ok(frame),
-        _ => Err(KeyFrameError::NoFrame),
+/// One output's key-time image, decided by the zero-timeout acquisition at the key.
+#[derive(Debug, PartialEq)]
+enum KeyPick<F, C> {
+    /// A frame presented after the standby start and no later than the key.
+    Fresh(F),
+    /// Nothing was presented since the standby start's copy, so the copy is the screen.
+    Copy(C),
+    /// The screen changed after the key: no key-time image for this output.
+    AfterKey,
+    /// Nothing new, but the standby start got no copy: as before the copy existed.
+    NoCopy,
+}
+
+impl<F, C> KeyPick<F, C> {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Fresh(_) => "fresh",
+            Self::Copy(_) => "copy",
+            Self::AfterKey => "after-key",
+            Self::NoCopy => "no-copy",
+        }
+    }
+}
+
+/// `arrived` is what the zero-timeout acquisition at the key returned: an image and its present
+/// time, or nothing new (a timeout or a pointer-only frame). `copy` is the image taken when the
+/// standby started, with its present time. DXGI accumulates every present since the last
+/// acquisition into the next image, so an image presented no later than the key is the screen at
+/// the key, and no image means the copy still is.
+fn at_key<F, C>(arrived: Option<(F, u64)>, copy: Option<(C, u64)>, key: u64) -> KeyPick<F, C> {
+    match (arrived, copy) {
+        (Some((frame, presented)), _) if presented != 0 && presented <= key => {
+            KeyPick::Fresh(frame)
+        }
+        (Some(_), _) => KeyPick::AfterKey,
+        (None, Some((copy, presented))) if presented != 0 && presented <= key => {
+            KeyPick::Copy(copy)
+        }
+        (None, _) => KeyPick::NoCopy,
+    }
+}
+
+/// The source label of one staged output, or why it has none.
+fn source_label<T>(staged: &Result<T, KeyFrameError>, decided: &'static str) -> &'static str {
+    match staged {
+        Ok(_) => decided,
+        Err(KeyFrameError::NoFrame) => decided,
+        Err(KeyFrameError::Lost | KeyFrameError::LostDetail(_)) => "lost",
+        Err(KeyFrameError::Failed(_)) => "failed",
     }
 }
 
 impl KeyFrame {
+    /// The held frame's sources and the standby start's copy cost, as `key=value` words.
+    pub fn describe(&self) -> String {
+        let cost = &self.prime;
+        let mut words = format!(
+            "held_source={} prime_us={} prime_copy_us={} primed={}/{}",
+            if self.sources.is_empty() {
+                "-".to_owned()
+            } else {
+                self.sources.join(",")
+            },
+            cost.us,
+            cost.copy_us,
+            cost.copied,
+            cost.tried
+        );
+        for (name, memory) in [("prime", cost.memory), ("prime_copy", cost.copy_memory)] {
+            if let Some((private, gpu)) = memory {
+                words += &format!(" {name}_private_bytes={private} {name}_gpu_bytes={gpu}");
+            }
+        }
+        words
+    }
+
     /// Display bounds represented by this staged frame.
     pub fn bounds(&self) -> Vec<Rect> {
         self.outputs.iter().map(|output| output.rect).collect()
@@ -714,10 +981,14 @@ pub fn fp16_fixture() -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// One duplication of an output per process: live tests take turns.
+    static NATIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Live: after the first held acquire, every duplication is released so the rebuild path
     /// can open the outputs again, including when the frame's timestamp is unproven.
     #[test]
     fn first_held_acquire_on_a_static_desktop_then_release_lets_the_rebuild_duplicate() {
+        let _native = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((idle, Some(limit))) = crate::gpu::display_idle_ms()
             && idle >= limit
         {
@@ -746,6 +1017,7 @@ mod tests {
                         rotation: output.rotation,
                         duplication: None,
                         opened: output.opened,
+                        primed: None,
                         name: output.name,
                     })
                     .zip(std::iter::repeat(adapter.device.clone()))
@@ -800,8 +1072,69 @@ mod tests {
         }
     }
 
+    /// Live: the standby start's copy holds the desktop, not a black or pointer-only surface.
+    #[test]
+    fn the_standby_start_copies_a_real_image_of_each_hdr_output() {
+        let _native = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((idle, Some(limit))) = crate::gpu::display_idle_ms()
+            && idle >= limit
+        {
+            eprintln!("SKIP: display idle timeout passed ({idle} ms idle, limit {limit} ms)");
+            return;
+        }
+        let mut phases = Vec::new();
+        let warm = match Warm::hdr_only_unless(&AtomicBool::new(false), &mut |phase| {
+            phases.push(phase.to_owned())
+        }) {
+            Ok(Some(warm)) => warm,
+            Ok(None) => {
+                eprintln!("SKIP: no HDR output");
+                return;
+            }
+            Err(error) => {
+                eprintln!("SKIP: no duplicable desktop output ({error})");
+                return;
+            }
+        };
+        let hdr = warm
+            .adapters
+            .iter()
+            .flat_map(|adapter| &adapter.outputs)
+            .filter(|output| output.float)
+            .count() as u32;
+        assert_eq!(warm.prime.tried, hdr);
+        assert!(warm.prime.us < 150_000, "prime took {} us", warm.prime.us);
+        assert!(phases.iter().any(|phase| phase == "acquire"), "{phases:?}");
+        assert_eq!(phases.last().map(String::as_str), Some("build"));
+        let cancel = AtomicBool::new(false);
+        let time = Deadline {
+            start: Instant::now(),
+            cancel: &cancel,
+        };
+        for adapter in &warm.adapters {
+            for output in adapter.outputs.iter().filter(|output| output.float) {
+                // S2: a composing desktop gives its first image 1.2 to 21 ms after the open.
+                let (copy, presented) = output.primed.as_ref().expect("startup copy");
+                assert!(*presented != 0 && *presented <= Clock::new().unwrap().now());
+                let staging = stage(&adapter.device, &adapter.context, copy).unwrap();
+                let pixels: Vec<u16> =
+                    map_staging(&adapter.context, &staging, output.rotation, &time).unwrap();
+                assert_eq!(pixels.len(), (output.rect.w * output.rect.h * 4) as usize);
+                assert!(
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|p| p[..3] != [0, 0, 0]),
+                    "the startup copy is black"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_cancelled_freeze_stops_and_releases_the_duplications() {
+        let _native = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(warm) = Warm::new(true) else {
             eprintln!("SKIP: no duplicable desktop output");
             return;
@@ -809,6 +1142,7 @@ mod tests {
         let adapter = &warm.adapters[0];
         let output = Output {
             duplication: None,
+            primed: None,
             output: adapter.outputs[0].output.clone(),
             ..adapter.outputs[0]
         };
@@ -819,20 +1153,196 @@ mod tests {
         assert!(output.open(&device).is_ok());
     }
 
+    const KEY: u64 = 1_000;
+    const COPY: Option<(&str, u64)> = Some(("startup copy", 400));
+
     #[test]
-    fn only_an_image_presented_at_or_before_the_key_can_be_used() {
+    fn nothing_new_at_the_key_uses_the_startup_copy() {
+        // A timeout and a pointer-only frame both arrive as `None`.
         assert_eq!(
-            at_key(Some(("already composed", 100)), 100, 90),
-            Ok("already composed")
+            at_key::<(), _>(None, COPY, KEY),
+            KeyPick::Copy("startup copy")
+        );
+        // A copy is never newer than the key; if it were, it could not be the key's screen.
+        assert_eq!(
+            at_key::<(), _>(None, Some(("copy", KEY + 1)), KEY),
+            KeyPick::NoCopy
+        );
+    }
+
+    #[test]
+    fn a_frame_presented_by_the_key_replaces_the_startup_copy() {
+        assert_eq!(at_key(Some(("new", 900)), COPY, KEY), KeyPick::Fresh("new"));
+        assert_eq!(at_key(Some(("new", KEY)), COPY, KEY), KeyPick::Fresh("new"));
+    }
+
+    #[test]
+    fn a_frame_presented_after_the_key_falls_back_even_with_a_copy() {
+        assert_eq!(
+            at_key(Some(("late", KEY + 1)), COPY, KEY),
+            KeyPick::AfterKey
+        );
+        // A pointer-only frame has no present time; it never counts as an image.
+        assert_eq!(at_key(Some(("pointer", 0)), COPY, KEY), KeyPick::AfterKey);
+        assert_eq!(KeyPick::<(), ()>::AfterKey.label(), "after-key");
+    }
+
+    #[test]
+    fn without_a_startup_copy_the_key_behaves_as_before() {
+        assert_eq!(at_key::<(), &str>(None, None, KEY), KeyPick::NoCopy);
+        assert_eq!(
+            at_key(Some(("new", 900)), None::<((), u64)>, KEY),
+            KeyPick::Fresh("new")
         );
         assert_eq!(
-            at_key(Some(((), 101)), 100, 90),
-            Err(KeyFrameError::NoFrame)
+            at_key(Some(((), KEY + 1)), None::<((), u64)>, KEY),
+            KeyPick::AfterKey
         );
-        assert_eq!(at_key(Some(((), 0)), 100, 101), Err(KeyFrameError::NoFrame));
-        assert_eq!(at_key(Some(((), 0)), 100, 100), Err(KeyFrameError::NoFrame));
-        assert_eq!(at_key(Some(((), 0)), 100, 0), Err(KeyFrameError::NoFrame));
-        assert_eq!(at_key::<()>(None, 100, 90), Err(KeyFrameError::NoFrame));
+    }
+
+    #[test]
+    fn each_output_is_decided_on_its_own() {
+        // The selected output still has its copy while an unselected one changed after the key;
+        // which outputs matter is decided later from the selection (shot.rs).
+        let outputs = [
+            (None, COPY),
+            (Some(("late", KEY + 5)), Some(("other copy", 400))),
+        ];
+        let picks: Vec<_> = outputs
+            .into_iter()
+            .map(|(arrived, copy)| at_key(arrived, copy, KEY))
+            .collect();
+        assert_eq!(picks, [KeyPick::Copy("startup copy"), KeyPick::AfterKey]);
+        assert_eq!(
+            source_label(&Err::<(), _>(KeyFrameError::NoFrame), picks[1].label()),
+            "after-key"
+        );
+        assert_eq!(source_label(&Ok(()), picks[0].label()), "copy");
+    }
+
+    /// A simulated duplication for [`prime`]: a virtual clock that each wait advances.
+    struct Fake {
+        now: std::cell::Cell<Duration>,
+        waits: std::cell::RefCell<Vec<u32>>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Self {
+                now: Default::default(),
+                waits: Default::default(),
+            }
+        }
+        fn run(
+            &self,
+            abandoned: &AtomicBool,
+            mut answer: impl FnMut(usize, u32) -> ImageStatus<&'static str>,
+        ) -> (Option<(String, u64)>, Vec<String>) {
+            let mut phases = Vec::new();
+            let result = prime(
+                PRIME_LIMIT,
+                || self.now.get(),
+                abandoned,
+                &mut |phase| phases.push(phase.to_owned()),
+                |wait, phase| {
+                    phase("acquire");
+                    // No single wait may reach past the shared bound.
+                    assert!(self.now.get() + Duration::from_millis(u64::from(wait)) <= PRIME_LIMIT);
+                    let mut waits = self.waits.borrow_mut();
+                    waits.push(wait);
+                    let status = answer(waits.len() - 1, wait);
+                    // A timeout uses the whole wait; anything else returns about a millisecond in.
+                    let spent = match status {
+                        ImageStatus::Empty => wait.max(1),
+                        _ => 1,
+                    };
+                    self.now
+                        .set(self.now.get() + Duration::from_millis(u64::from(spent)));
+                    if matches!(status, ImageStatus::PointerOnly) {
+                        phase("release");
+                    }
+                    Some(status)
+                },
+                |frame| Some(format!("copy of {frame}")),
+                |_| true,
+            );
+            (result, phases)
+        }
+    }
+
+    #[test]
+    fn startup_copy_skips_the_pointer_only_frame_and_copies_the_next_image() {
+        let fake = Fake::new();
+        let (copy, phases) = fake.run(&AtomicBool::new(false), |call, _| match call {
+            0 => ImageStatus::PointerOnly,
+            _ => ImageStatus::Image("desktop", 77),
+        });
+        assert_eq!(copy, Some(("copy of desktop".into(), 77)));
+        let waits = fake.waits.borrow();
+        assert_eq!(waits[0], 0, "the first acquisition takes what is queued");
+        assert!(waits[1] > 0 && waits[1] <= PRIME_SLICE);
+        // Every native step is named for the crash marker before it runs.
+        assert_eq!(phases, ["acquire", "release", "acquire", "read", "release"]);
+    }
+
+    #[test]
+    fn startup_copy_gives_up_within_its_bound_when_no_image_arrives() {
+        // A display composing nothing times out; a moving pointer gives pointer-only frames.
+        for pointer in [false, true] {
+            let fake = Fake::new();
+            let (copy, _) = fake.run(&AtomicBool::new(false), |_, _| {
+                if pointer {
+                    ImageStatus::PointerOnly
+                } else {
+                    ImageStatus::Empty
+                }
+            });
+            assert_eq!(copy, None);
+            let waits = fake.waits.borrow();
+            assert!(fake.now.get() <= PRIME_LIMIT, "{:?}", fake.now.get());
+            assert!(waits.iter().all(|&wait| wait <= PRIME_SLICE), "{waits:?}");
+            // It keeps trying until the bound, not just once.
+            assert!(
+                fake.now.get() >= PRIME_LIMIT - Duration::from_millis(1),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_copy_shares_one_bound_over_all_outputs_and_stops_when_abandoned() {
+        let fake = Fake::new();
+        fake.now.set(PRIME_LIMIT);
+        let (copy, phases) = fake.run(&AtomicBool::new(false), |_, _| {
+            ImageStatus::Image("too late", 1)
+        });
+        assert_eq!(copy, None);
+        assert!(
+            phases.is_empty(),
+            "no acquisition once the bound has passed"
+        );
+        let fake = Fake::new();
+        let (copy, phases) = fake.run(&AtomicBool::new(true), |_, _| {
+            ImageStatus::Image("abandoned", 1)
+        });
+        assert_eq!(copy, None);
+        assert!(phases.is_empty());
+    }
+
+    #[test]
+    fn a_startup_copy_whose_frame_cannot_be_released_is_not_kept() {
+        let mut phases = Vec::new();
+        let copy = prime(
+            PRIME_LIMIT,
+            || Duration::ZERO,
+            &AtomicBool::new(false),
+            &mut |phase| phases.push(phase.to_owned()),
+            |_, _| Some(ImageStatus::Image("desktop", 5)),
+            |_| Some("copy"),
+            |_| false,
+        );
+        assert_eq!(copy, None);
+        assert_eq!(phases, ["read", "release"]);
     }
 
     #[test]
