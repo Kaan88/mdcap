@@ -193,13 +193,14 @@ function Word($line, $key) {
     foreach ($w in ($line -split ' ')) { if ($w.StartsWith("$key=")) { return $w.Substring($key.Length + 1) } }
     return ""
 }
+$measurement = [guid]::NewGuid().ToString('N').Substring(0, 12)
 for ($n = 1; $n -le $Count; $n++) {
     [Held]::KeepDisplayOn()
     $dir = Join-Path $Work "$Arm-$n"
     New-Item -ItemType Directory -Force $dir | Out-Null
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $Exe
-    $psi.Arguments = "shot --standby --no-clipboard --hdr-copy-test --library `"$dir\library`" --folder `"$dir\export`" --script `"$events`""
+    $psi.Arguments = "shot --standby --no-clipboard --hdr-copy-test --recorder-instance held-$measurement-$n --library `"$dir\library`" --folder `"$dir\export`" --script `"$events`""
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true

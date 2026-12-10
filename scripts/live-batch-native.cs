@@ -55,6 +55,12 @@ public static class LiveBatchDesktop {
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+    [StructLayout(LayoutKind.Sequential)]
+    struct PowerStatus {
+        public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag;
+        public uint BatteryLifeTime, BatteryFullLifeTime;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetSystemPowerStatus(out PowerStatus status);
     [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool GetUserObjectInformation(IntPtr desktop, int index, StringBuilder name, int size, out int needed);
     [DllImport("wtsapi32.dll", CharSet=CharSet.Unicode)]
@@ -86,6 +92,20 @@ public static class LiveBatchDesktop {
         var current = Cursor();
         if ((current.X != point.X || current.Y != point.Y) &&
             !SetPhysicalCursorPos(point.X, point.Y)) throw new Win32Exception();
+        current = Cursor();
+        if (current.X != point.X || current.Y != point.Y)
+            throw new InvalidOperationException("The restored physical cursor position could not be verified.");
+    }
+    public static string ACLine() {
+        PowerStatus power;
+        if (!GetSystemPowerStatus(out power)) throw new Win32Exception();
+        return power.ACLineStatus == 1 ? "Online" : power.ACLineStatus == 0 ? "Offline" : "Unknown";
+    }
+    public static void KeepAwake(bool enabled) {
+        const uint Continuous = 0x80000000u;
+        const uint SystemAndDisplay = 3u;
+        if (SetThreadExecutionState(Continuous | (enabled ? SystemAndDisplay : 0u)) == 0)
+            throw new InvalidOperationException("SetThreadExecutionState failed.");
     }
     public static void WakeDisplay() {
         SetThreadExecutionState(2); // ES_DISPLAY_REQUIRED, one reset

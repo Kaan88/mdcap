@@ -1,0 +1,187 @@
+function Assert-PlainBatchPath([string]$Path) {
+    # A journal scopes cleanup by name. Reject any existing reparse point on that path.
+    $cursorPath = [IO.Path]::GetFullPath($Path)
+    while ($cursorPath) {
+        $item = Get-Item -LiteralPath $cursorPath -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Reparse point on a batch path: $cursorPath"
+        }
+        $cursorPath = [IO.Path]::GetDirectoryName($cursorPath)
+    }
+}
+
+function Lock-BatchUserSession {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $lock = [Threading.Mutex]::new($false, "Global\mdcap-live-batch-$sid")
+    try {
+        try { $held = $lock.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $held = $true }
+        if (!$held) { throw 'Another live batch owns this user session.' }
+        return $lock
+    } catch {
+        $lock.Dispose()
+        throw
+    }
+}
+
+function Write-BatchJournal([string]$RunDirectory, $State) {
+    $path = Join-Path $RunDirectory 'restore.json'
+    $pending = "$path.pending"
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($State | ConvertTo-Json -Depth 6))
+    $file = [IO.File]::Open($pending, 'Create', 'Write', 'None')
+    try {
+        $file.Write($bytes, 0, $bytes.Length)
+        $file.Flush($true)
+    } finally { $file.Dispose() }
+    if ([IO.File]::Exists($path)) { [IO.File]::Replace($pending, $path, $null) }
+    else { [IO.File]::Move($pending, $path) }
+}
+
+function New-BatchJournal([string]$RunDirectory) {
+    $process = [Diagnostics.Process]::GetCurrentProcess()
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $state = [pscustomobject]@{
+        Version = 1
+        Machine = $env:COMPUTERNAME
+        UserSid = $identity.User.Value
+        OwnerPid = $PID
+        OwnerStartUtcTicks = [string]$process.StartTime.ToUniversalTime().Ticks
+        Audio = @([LiveBatchAudio]::Defaults())
+        Cursor = [LiveBatchDesktop]::Cursor()
+        Vhds = @()
+    }
+    Write-BatchJournal $RunDirectory $state
+    return $state
+}
+
+function Invoke-BatchRetry([scriptblock]$Action) {
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try { & $Action; return }
+        catch {
+            if ($attempt -eq 5) { throw }
+            Start-Sleep -Seconds 2
+        }
+    }
+}
+
+function Get-BatchVhdPaths([string]$RunDirectory, [string]$Mode) {
+    if ($Mode -notin @('low-disk', 'short-scratch', 'enospc')) { throw 'Unknown batch VHD mode' }
+    [pscustomobject]@{
+        Image = Join-Path $RunDirectory "r26\$Mode\scratch.vhd"
+        Mount = Join-Path $RunDirectory "vhd-mounts\$Mode"
+    }
+}
+
+function Clear-BatchVhd([string]$RunDirectory, $Entry) {
+    $paths = Get-BatchVhdPaths $RunDirectory $Entry.Mode
+    $image = $paths.Image
+    $mount = $paths.Mount
+    Assert-PlainBatchPath $image
+    Assert-PlainBatchPath (Split-Path -Parent $mount)
+    if ($Entry.Image -ne $image -or $Entry.Mount -ne $mount -or $Entry.Label -notmatch '^MD[0-9a-f]{8}$') {
+        throw "Invalid $($Entry.Mode) VHD journal paths or label"
+    }
+    $issues = [System.Collections.Generic.List[string]]::new()
+    $logFile = Join-Path $RunDirectory 'vhd-cleanup.log'
+    # A failure at one step must not prevent trying the other steps.
+    try {
+        Invoke-BatchRetry {
+            $mountItem = Get-Item -LiteralPath $mount -Force -ErrorAction SilentlyContinue
+            if (!$mountItem -or !($mountItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+            $mountedLabel = try { [LiveBatchDisk]::VolumeLabel($mount + '\') } catch { $null }
+            if ($mountedLabel -and $mountedLabel -ne $Entry.Label) {
+                throw "Unexpected volume label at $mount"
+            }
+            $mountedVolume = @(& mountvol.exe "$mount\" /L)
+            if ($LASTEXITCODE -ne 0 -or ($mountedVolume -join ' ') -notmatch 'Volume\{[0-9a-f-]{36}\}') {
+                throw "Could not identify the batch volume mount at $mount"
+            }
+            [IO.File]::AppendAllLines($logFile, [string[]]@(& mountvol.exe "$mount\" /D))
+            if ($LASTEXITCODE -ne 0) { throw "mountvol could not remove $mount" }
+        }
+    } catch { $issues.Add("unmount: $($_.Exception.Message)") }
+    try {
+        Invoke-BatchRetry {
+            if (![IO.File]::Exists($image)) { return }
+            $attached = Get-DiskImage -ImagePath $image -ErrorAction Stop
+            if ($attached.Attached) {
+                Dismount-DiskImage -ImagePath $image -ErrorAction Stop | Out-Null
+            }
+            if ((Get-DiskImage -ImagePath $image -ErrorAction Stop).Attached) { throw "Still attached: $image" }
+        }
+    } catch { $issues.Add("detach: $($_.Exception.Message)") }
+    try {
+        Invoke-BatchRetry {
+            if (![IO.File]::Exists($image)) { return }
+            $exclusive = [IO.File]::Open($image, 'Open', 'ReadWrite', 'None')
+            $exclusive.Dispose()
+            [IO.File]::Delete($image)
+        }
+    } catch { $issues.Add("image removal: $($_.Exception.Message)") }
+    try {
+        Invoke-BatchRetry {
+            $mountItem = Get-Item -LiteralPath $mount -Force -ErrorAction SilentlyContinue
+            if (!$mountItem) { return }
+            if ($mountItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Still a mount point: $mount" }
+            [IO.Directory]::Delete($mount, $false)
+        }
+    } catch { $issues.Add("mount directory removal: $($_.Exception.Message)") }
+    [IO.File]::AppendAllText($logFile, "$($Entry.Mode): " + $(if ($issues.Count) { $issues -join '; ' } else { 'clean' }) + [Environment]::NewLine)
+    if ($issues.Count) { throw ($issues -join '; ') }
+}
+
+function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$OwnRun) {
+    $directory = [IO.Path]::GetFullPath($RunDirectory)
+    Assert-PlainBatchPath $directory
+    $journal = Join-Path $directory 'restore.json'
+    if (![IO.File]::Exists($journal)) { return }
+    Assert-PlainBatchPath $journal
+    $state = [IO.File]::ReadAllText($journal) | ConvertFrom-Json
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($state.Version -ne 1 -or $state.Machine -ne $env:COMPUTERNAME -or
+        (!$StorageOnly -and $state.UserSid -ne $identity.User.Value)) { throw "Journal owner or version does not match this session: $journal" }
+    $owner = Get-Process -Id ([int]$state.OwnerPid) -ErrorAction SilentlyContinue
+    if ($owner -and ([string]$owner.StartTime.ToUniversalTime().Ticks -eq $state.OwnerStartUtcTicks) -and
+        (!$OwnRun -or $owner.Id -ne $PID)) {
+        throw "The batch that wrote $journal is still running"
+    }
+    $issues = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in @($state.Vhds)) {
+        try { Clear-BatchVhd $directory $entry } catch { $issues.Add("VHD $($entry.Mode): $($_.Exception.Message)") }
+    }
+    if (!$StorageOnly) {
+        $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        if (![LiveBatchDesktop]::InteractiveSession($session) -or [LiveBatchDesktop]::InputDesktop() -ne 'Default') {
+            $issues.Add('Audio and cursor restoration require the original user on an unlocked interactive desktop')
+        } else {
+            try {
+                $defaults = [string[]]::new(3)
+                if ($state.Audio.Count -ne 3) { throw 'Expected three saved audio roles' }
+                for ($role = 0; $role -lt 3; $role++) {
+                    if ($state.Audio[$role]) { $defaults[$role] = [string]$state.Audio[$role] }
+                }
+                [LiveBatchAudio]::Restore($defaults)
+            } catch { $issues.Add("audio: $($_.Exception.Message)") }
+            try {
+                $point = New-Object 'LiveBatchDesktop+Point'
+                $point.X = [int]$state.Cursor.X
+                $point.Y = [int]$state.Cursor.Y
+                [LiveBatchDesktop]::RestoreCursor($point)
+            } catch { $issues.Add("cursor: $($_.Exception.Message)") }
+        }
+    }
+    $detail = if ($issues.Count) { $issues -join '; ' } elseif ($StorageOnly) { 'disk cleanup complete; desktop restore is pending' } else { 'disk, audio and cursor restored' }
+    [IO.File]::AppendAllText((Join-Path $directory 'restore-status.log'), ([DateTime]::UtcNow.ToString('o') + " $detail" + [Environment]::NewLine))
+    if ($issues.Count) { throw $detail }
+    if (!$StorageOnly) { [IO.File]::Move($journal, (Join-Path $directory 'restored.json')) }
+}
+
+function Restore-StaleBatchRuns([string]$OutputRoot) {
+    foreach ($previous in Get-ChildItem -LiteralPath $OutputRoot -Directory -ErrorAction Stop) {
+        if ($previous.Name -notmatch '^\d{8}-\d{6}-\d{3}-\d+$' -or
+            ($previous.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        if ([IO.File]::Exists((Join-Path $previous.FullName 'restore.json'))) {
+            Restore-BatchRun $previous.FullName
+        }
+    }
+}

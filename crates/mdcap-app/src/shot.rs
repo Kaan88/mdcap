@@ -118,7 +118,11 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
             Some("--after") => options.after = Some(After::parse(&value()?.to_string_lossy())?),
             Some("--script") => options.script = Some(value()?.into()),
             Some("--recorder-instance") => {
-                options.recorder_instance = Some(value()?.to_string_lossy().into_owned())
+                let instance = value()?.to_string_lossy().into_owned();
+                if !mdcap::args::valid_instance(&instance) {
+                    return Err("Invalid recorder instance".into());
+                }
+                options.recorder_instance = Some(instance);
             }
             Some("--inject") => {
                 options.inject = Some(match value()?.to_str() {
@@ -153,8 +157,14 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
     if options.hdr_copy_test && (options.script.is_none() || !options.no_clipboard) {
         return Err("The HDR copy test requires --script and --no-clipboard".into());
     }
-    if options.recorder_instance.is_some() && options.script.is_none() {
-        return Err("A recorder instance is only available for scripted tests".into());
+    if options.recorder_instance.is_some()
+        && options.script.is_none()
+        && !(options.standby
+            && options.no_clipboard
+            && options.library.is_some()
+            && options.folder.is_some())
+    {
+        return Err("A recorder instance requires scripted or isolated standby arguments".into());
     }
     if options.precreate_overlay
         && (!options.standby
@@ -3783,6 +3793,18 @@ mod tests {
         assert_eq!(options.library, Some(PathBuf::from("some path")));
         assert!(parse(vec!["--after".into()]).is_err());
         assert!(parse(vec!["--script".into(), "x".into()]).is_err());
+    }
+
+    #[test]
+    fn named_standby_requires_isolated_paths_and_no_clipboard() {
+        let args = [
+            "--standby", "--recorder-instance", "batch-idle", "--library", "batch library",
+            "--folder", "batch exports", "--no-clipboard",
+        ];
+        let parsed = parse(args.map(OsString::from).into()).unwrap();
+        assert_eq!(parsed.recorder_instance.as_deref(), Some("batch-idle"));
+        assert!(parse(args[..7].iter().map(OsString::from).collect()).is_err());
+        assert!(parse(vec!["--standby".into(), "--recorder-instance".into(), "batch-idle".into()]).is_err());
     }
 
     #[test]

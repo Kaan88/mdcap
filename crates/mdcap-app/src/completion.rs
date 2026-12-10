@@ -536,13 +536,16 @@ fn editor_with(
             return Ok(None);
         }
     }
-    let arguments = [
+    let mut arguments = vec![
         String::from(args::UI),
         String::from("--open"),
         id.to_text(),
         String::from("--library"),
         text(root)?,
     ];
+    if let Some(instance) = instance {
+        arguments.extend(["--instance".to_owned(), instance.to_owned()]);
+    }
     let mut child = Process::start(
         app,
         &arguments,

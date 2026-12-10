@@ -346,6 +346,7 @@ fn verify_recovery(recorder: &Recorder, saved: &Status, output: &Path) -> PathBu
             .arg("recover-recordings")
             .arg("--library")
             .arg(&recorder.root)
+            .args(["--instance", &recorder.instance, "--no-completion"])
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&result.stdout);

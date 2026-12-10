@@ -8,21 +8,29 @@ param(
     [string]$Out = (Join-Path $env:LOCALAPPDATA 'mdcap\live-batch-remote'),
     [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Phase,
     [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Skip,
-    [switch]$AllowPowerChange = $true,
     [ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Resume,
-    [ValidateRange(1, 720)][int]$TimeoutMinutes = 150,
+    [ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Restore,
+    [switch]$Clean,
+    [ValidateRange(1,365)][int]$OlderThanDays = 7,
+    [ValidateRange(1, 245)][int]$TimeoutMinutes = 240,
     [switch]$DryRun
 )
-
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 if ($RemoteRoot -match '(?:^|\\)\.\.?(?:\\|$)') { throw 'RemoteRoot must be a dedicated C: directory.' }
+if (@(@($Resume, $Restore, $Clean) | Where-Object { $_ }).Count -gt 1) {
+    throw 'Choose one of -Resume, -Restore, or -Clean.'
+}
 if ($DryRun) {
     "Remote $SshUser@$ComputerName, interactive user $RunAs, root $RemoteRoot"
-    if ($Resume) { "Resume polling run $Resume and retrieve its logs"; return }
-    "Archive $Commit, vendor locked dependencies, upload to C:, register/run a one-shot interactive task, retrieve logs, delete task."
-    $plan = @{ DryRun = $true; Offline = $true; AllowPowerChange = $AllowPowerChange }
+    if ($Resume -or $Restore -or $Clean) { & (Join-Path $PSScriptRoot 'live-batch-parse.ps1') }
+    if ($Resume) { "Resume polling request $Resume at $RemoteRoot and retrieve its logs archive."; return }
+    if ($Restore) { "Delete the request task, restore request $Restore, and retrieve recovery logs."; return }
+    if ($Clean) { "Remove expired batch runs and obsolete source deployments older than $OlderThanDays days."; return }
+    "Archive $Commit, vendor locked dependencies, reuse C:\ source and Cargo target, and launch an on-demand interactive task."
+    'Poll once per minute and retrieve a logs-only archive. Failed tasks are removed and recovered over SSH.'
+    $plan = @{ DryRun = $true; Offline = $true; OnAcOnly = $true }
     if ($Phase) { $plan.Phase = $Phase }
     if ($Skip) { $plan.Skip = $Skip }
     & (Join-Path $PSScriptRoot 'live-batch.ps1') @plan
@@ -31,57 +39,153 @@ if ($DryRun) {
 
 $ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
 $scp = (Get-Command scp.exe -ErrorAction Stop).Source
-$sshOptions = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes')
+$sshOptions = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10',
+    '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2')
 $peer = "$SshUser@$ComputerName"
-$id = if ($Resume) { $Resume } else { '{0:yyyyMMdd-HHmmss}-{1}' -f [DateTime]::Now, [guid]::NewGuid().ToString('N').Substring(0, 8) }
-$remoteSource = "$RemoteRoot\src\$id"
+$id = if ($Resume) { $Resume } elseif ($Restore) { $Restore } else {
+    '{0:yyyyMMdd-HHmmss}-{1}' -f [DateTime]::Now, [guid]::NewGuid().ToString('N').Substring(0, 8)
+}
 $control = "$RemoteRoot\runs\request-$id"
 $remoteTar = "$control\source.tar.gz"
-$task = "mdcap-live-batch-$id"
+$destination = Join-Path ([IO.Path]::GetFullPath($Out)) "$ComputerName-$id"
+[IO.Directory]::CreateDirectory($destination) | Out-Null
+$sshLog = Join-Path $destination 'launcher-local.log'
 $data = [ordered]@{
-    Control = $control; Source = $remoteSource; Runs = "$RemoteRoot\runs"; Tar = $remoteTar
-    Task = $task; RunAs = $RunAs; Phases = @($Phase | Where-Object { $_ }); Skipped = @($Skip | Where-Object { $_ })
-    Power = [bool]$AllowPowerChange; Commit = ''; Endpoint = 'CABLE Input'
+    Control = $control; Source = "$RemoteRoot\src"; Runs = "$RemoteRoot\runs"
+    RunAs = $RunAs; Phases = @($Phase | Where-Object { $_ }); Skipped = @($Skip | Where-Object { $_ })
+    Commit = ''; Endpoint = 'CABLE Input'; Clean = [bool]$Clean
+}
+
+function Write-ConnectionLog([string]$Message) {
+    [IO.File]::AppendAllText($sshLog, ([DateTime]::UtcNow.ToString('o') + " $Message" + [Environment]::NewLine))
+}
+
+function ConvertTo-NativeArgument([string]$Argument) {
+    # Inverse of the Windows C runtime argument splitting used by OpenSSH.
+    return '"' + ($Argument -replace '(\\+)$', '$1$1' -replace '(\\*)"', '$1$1\"') + '"'
+}
+
+function Invoke-Ssh([string]$Command) {
+    $launch = [Diagnostics.ProcessStartInfo]::new($ssh)
+    $launch.Arguments = ((@('-n') + $sshOptions + @($peer, $Command)) | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $launch.UseShellExecute = $false
+    $launch.CreateNoWindow = $true
+    $launch.RedirectStandardOutput = $true
+    $launch.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($launch)
+    try {
+        $outRead = $process.StandardOutput.ReadToEndAsync()
+        $errRead = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(1200000)) {
+            $process.Kill()
+            Write-ConnectionLog 'SSH command timed out.'
+            throw 'SSH command timed out.'
+        }
+        $output = $outRead.GetAwaiter().GetResult()
+        $detail = $errRead.GetAwaiter().GetResult().Trim()
+        if ($detail) { Write-ConnectionLog $detail }
+        if ($process.ExitCode -ne 0) {
+            Write-ConnectionLog "SSH exit $($process.ExitCode) $output"
+            throw "SSH exit $($process.ExitCode) for $id. $detail $output"
+        }
+        return $output.TrimEnd()
+    } finally {
+        if (!$process.HasExited) { $process.Kill() }
+        $process.Dispose()
+    }
 }
 
 function Invoke-Remote([string]$Body) {
-    $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($data | ConvertTo-Json -Compress)))
-    $code = @"
-`$ErrorActionPreference = 'Stop'
-`$d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payload')) | ConvertFrom-Json
-try {
-$Body
-} catch { [Console]::Error.WriteLine(`$_); exit 1 }
-"@
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
-    if ($encoded.Length -gt 7400) { throw 'SSH payload exceeds Windows cmd command length' }
-    # Laptop OpenSSH starts cmd.exe. Only a base64 PowerShell payload crosses cmd.
-    $old = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $result = @(& $ssh @sshOptions $peer "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded")
-        if ($LASTEXITCODE -ne 0) { throw "Remote command exited with code $LASTEXITCODE. Request $id." }
-        $result
-    } finally { $ErrorActionPreference = $old }
+    $remoteCode = '$ErrorActionPreference = ''Stop''; try {' +
+        [Environment]::NewLine + $Body + [Environment]::NewLine + '} catch { [Console]::Error.WriteLine($_); exit 1 }'
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($remoteCode))
+    if ($encoded.Length -gt 7400) { throw 'SSH payload exceeds the cmd command length.' }
+    Invoke-Ssh "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
 }
 
-function Get-ScpPath([string]$Path) {
-    return "${peer}:$($Path.Replace('\', '/'))"
+function Invoke-HostAction([string]$Action) {
+    Invoke-Remote "& '$control\host.ps1' -Root '$RemoteRoot' -Request '$id' -Action '$Action' -OlderThanDays $OlderThanDays"
 }
+
+function Get-ScpPath([string]$Path) { "${peer}:$($Path.Replace('\', '/'))" }
 
 function Invoke-Scp([string[]]$Arguments) {
     $old = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        & $scp @sshOptions @Arguments
-        if ($LASTEXITCODE -ne 0) { throw "scp exited with code $LASTEXITCODE. Request $id." }
+        $lines = @(& $scp @sshOptions @Arguments 2>&1)
+        $code = $LASTEXITCODE
+        if ($lines.Count) { Write-ConnectionLog ($lines -join "`n") }
+        if ($code -ne 0) { throw "scp exited with code $code. See $sshLog" }
     } finally { $ErrorActionPreference = $old }
 }
 
-if (!$Resume) {
-    if ($Commit -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_/.-]*$') { throw 'Commit must be a ref or object ID.' }
-    $data.Commit = [string](& git.exe -C $repo rev-parse --verify "$Commit^{commit}")
-    if ($LASTEXITCODE -ne 0 -or $data.Commit -notmatch '^[a-f0-9]{40}$') { throw "Cannot resolve $Commit to a commit." }
+function Invoke-RemoteCleanup([string]$Action) {
+    for ($tryNumber = 1; $tryNumber -le 3; $tryNumber++) {
+        try { Invoke-HostAction $Action | Out-Null; return }
+        catch {
+            if ($tryNumber -eq 3) { throw }
+            Start-Sleep -Seconds 2
+        }
+    }
+}
+
+function Wait-Request([string]$Kind, [int]$Minutes) {
+    $started = "$control\${Kind}started.lock"
+    $done = "$control\${Kind}complete.txt"
+    $startDeadline = [DateTime]::UtcNow.AddMinutes(2)
+    $endDeadline = [DateTime]::UtcNow.AddMinutes($Minutes)
+    $consecutive = 0
+    do {
+        try {
+            # The default SSH shell is cmd. Reading the recorded task PID also
+            # detects a killed task before its overall execution deadline.
+            $reply = Invoke-Ssh ('if exist {0} (echo DONE & type {0}) else (if exist {1} (echo STARTED & type {1} & echo. & for /f %p in ({1}) do @tasklist.exe /FI "PID eq %p" /FO CSV /NH) else (echo STARTING))' -f $done, $started)
+            $consecutive = 0
+        } catch {
+            $consecutive++
+            if ($consecutive -ge 3 -or $_.Exception.Message -match 'host key|permission denied|authentication') { throw }
+            $reply = ''
+        }
+        if ($reply -match '^DONE\s+(\d+)$') { return [int]$Matches[1] }
+        if ($reply -match '^STARTED\s+(\d+)\r?\n') {
+            $taskPid = $Matches[1]
+            if ($reply -notmatch ('(?im)^"powershell\.exe","' + [regex]::Escape($taskPid) + '",')) {
+                # Recheck the marker if the worker exited between the two checks.
+                $result = Invoke-Ssh "if exist $done (type $done) else (echo KILLED)"
+                if ($result -match '^\d+$') { return [int]$result }
+                throw "The ${Kind}task process exited without a completion marker."
+            }
+        } elseif ([DateTime]::UtcNow -ge $startDeadline) {
+            throw "The ${Kind}task did not write its start marker within two minutes."
+        }
+        $remaining = [Math]::Ceiling(($endDeadline - [DateTime]::UtcNow).TotalSeconds)
+        if ($remaining -gt 0) { Start-Sleep -Seconds ([Math]::Min(60, $remaining)) }
+    } while ([DateTime]::UtcNow -lt $endDeadline)
+    throw "The ${Kind}task did not finish within $Minutes minutes."
+}
+
+function Publish-Request {
+    $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($data | ConvertTo-Json -Compress)))
+    $body = @"
+`$ErrorActionPreference = 'Stop'
+`$d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payload')) | ConvertFrom-Json
+`$part = `$d.Control
+while (`$part) {
+    `$item = Get-Item -LiteralPath `$part -Force -ErrorAction SilentlyContinue
+    if (`$item -and (`$item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe request path: `$part" }
+    `$part = [IO.Path]::GetDirectoryName(`$part)
+}
+if ([IO.Directory]::Exists(`$d.Control)) { throw 'Request directory already exists.' }
+[void][IO.Directory]::CreateDirectory(`$d.Control)
+`$d | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path `$d.Control 'config.json') -Encoding UTF8
+if (`$d.Clean) { [IO.File]::WriteAllText((Join-Path `$d.Control 'clean.request'), '') }
+"@
+    Invoke-Remote $body | Out-Null
+    Invoke-Scp @((Join-Path $PSScriptRoot 'live-batch-remote-host.ps1'), (Get-ScpPath "$control\host.ps1"))
+}
+
+function Send-Source {
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     $stage = Join-Path $temp "mdcap-live-batch-$id"
     $source = Join-Path $stage 'src'
@@ -95,7 +199,11 @@ if (!$Resume) {
         if ($LASTEXITCODE -ne 0) { throw 'Source archive extraction failed.' }
         $config = Join-Path $source '.cargo\config.toml'
         if (Test-Path -LiteralPath (Join-Path $source '.cargo')) { throw 'Archived source has its own .cargo directory; reconcile it with the vendor configuration.' }
-        if (!(Test-Path -LiteralPath (Join-Path $source 'scripts\live-batch-task.ps1'))) { throw 'Selected commit does not contain the live batch launcher.' }
+        foreach ($required in 'live-batch-task.ps1', 'live-batch-restore.ps1', 'live-batch-parse.ps1') {
+            if (!(Test-Path -LiteralPath (Join-Path $source "scripts\$required") -PathType Leaf)) {
+                throw 'The selected commit predates the reviewed live-batch task and recovery protocol.'
+            }
+        }
         $cargoExe = (Get-Command cargo.exe -ErrorAction Stop).Source
         $vendorLog = Join-Path $stage 'vendor.stderr.log'
         $cmd = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\cmd.exe'))
@@ -124,78 +232,105 @@ if (!$Resume) {
         [IO.File]::WriteAllText($config, $replaceConfig)
         & tar.exe -czf $bundle -C $source .
         if ($LASTEXITCODE -ne 0) { throw 'Vendored archive compression failed.' }
-
-        Invoke-Remote @'
-$null = New-Item -ItemType Directory -Path $d.Control -Force
-$null = New-Item -ItemType Directory -Path $d.Source -Force
-$d | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $d.Control 'config.json') -Encoding UTF8
-'@
         Invoke-Scp @($bundle, (Get-ScpPath $remoteTar))
-        Invoke-Remote @'
-& tar.exe -xzf $d.Tar -C $d.Source
-if ($LASTEXITCODE -ne 0) { throw 'Remote archive extraction failed.' }
-Remove-Item -LiteralPath $d.Tar
-$worker = Join-Path $d.Source 'scripts\live-batch-task.ps1'
-$shim = Join-Path $d.Control 'run.ps1'
-[IO.File]::WriteAllText($shim, "& '$worker' -Control '$($d.Control)'")
-$action = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $shim"
-if ($action.Length -gt 261) { throw 'Task action path is too long.' }
-$scheduled = (Get-Date).AddHours(2).ToString('HH:mm')
-& schtasks.exe /Create /TN $d.Task /SC ONCE /ST $scheduled /IT /RU $d.RunAs /RL HIGHEST /TR $action
-if ($LASTEXITCODE -ne 0) { throw 'Interactive task registration failed.' }
-& schtasks.exe /Run /TN $d.Task
-if ($LASTEXITCODE -ne 0) {
-    & schtasks.exe /Delete /TN $d.Task /F
-    & quser.exe
-    throw 'Could not run the interactive task. Verify the requested user is signed in and unlocked.'
-}
-'@
     } finally {
         $absolute = [IO.Path]::GetFullPath($stage)
         if ((Split-Path -Parent $absolute).TrimEnd('\') -ne $temp.TrimEnd('\') -or
-            (Split-Path -Leaf $absolute) -ne "mdcap-live-batch-$id") {
+            (Split-Path -Leaf $absolute) -ne "mdcap-live-batch-$id" -or
+            ((Get-Item -LiteralPath $absolute -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'Unexpected temporary staging path; retained it.'
         }
-        if (Test-Path -LiteralPath $absolute -PathType Container) { Remove-Item -LiteralPath $absolute -Recurse -Force }
+        Remove-Item -LiteralPath $absolute -Recurse -Force
     }
 }
 
-Write-Host "Polling $peer request $id. If disconnected, rerun with -Resume $id."
-$deadline = [DateTime]::UtcNow.AddMinutes($TimeoutMinutes)
-$complete = $null
-do {
-    try {
-        $heartbeat = @(Invoke-Remote @'
-$done = Join-Path $d.Control 'complete.txt'
-if (Test-Path -LiteralPath $done -PathType Leaf) {
-    $pointer = Join-Path $d.Control 'run-path.txt'
-    $logs = if (Test-Path -LiteralPath $pointer -PathType Leaf) { [IO.File]::ReadAllText($pointer) }
-    @{ Exit = [int][IO.File]::ReadAllText($done); Logs = $logs } | ConvertTo-Json -Compress
-} else {
-    'RUNNING'
-}
-'@
-        )
-        if ($heartbeat.Count -eq 1 -and $heartbeat[0] -ne 'RUNNING') { $complete = $heartbeat[0] | ConvertFrom-Json }
-    } catch { Write-Warning "$($_.Exception.Message) Polling will retry." }
-    if ($complete) { break }
-    Start-Sleep -Seconds 10
-} while ([DateTime]::UtcNow -lt $deadline)
-
-if (!$complete) { throw "No completion marker. The task was left running to preserve its cleanup. Resume with -Resume $id." }
-$destination = Join-Path ([IO.Path]::GetFullPath($Out)) ("$ComputerName-$id")
-[IO.Directory]::CreateDirectory($destination) | Out-Null
-Invoke-Scp @((Get-ScpPath "$control\launcher.log"), $destination)
-if ($complete.Logs) {
-    $logs = [IO.Path]::GetFullPath([string]$complete.Logs)
-    if ((Split-Path -Parent $logs) -ne $data.Runs -or (Split-Path -Leaf $logs) -notmatch '^\d{8}-\d{6}-\d{3}-\d+$') {
-        throw 'The task reported a log path outside its run directory.'
+$known = $false
+$claimed = $false
+$couldHaveTask = $false
+$needRestore = $false
+$code = 1
+$failure = $null
+try {
+    if ($Resume -or $Restore) {
+        Invoke-HostAction Check | Out-Null
+        $known = $true
+        $couldHaveTask = $true
+    } else {
+        if (!$Clean) {
+            if ($Commit -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_/.-]*$') { throw 'Commit must be a ref or object ID.' }
+            $data.Commit = [string](& git.exe -C $repo rev-parse --verify "$Commit^{commit}")
+            if ($LASTEXITCODE -ne 0 -or $data.Commit -notmatch '^[a-f0-9]{40}$') { throw "Cannot resolve $Commit." }
+        }
+        Publish-Request
+        $known = $true
+        $claimed = $true
+        Invoke-HostAction Claim | Out-Null
     }
-    Invoke-Scp @('-r', (Get-ScpPath $logs), $destination)
+    if ($Clean) {
+        Invoke-HostAction Clean | Write-Host
+        $code = 0
+    } elseif ($Restore) {
+        $needRestore = $true
+    } else {
+        if (!$Resume) {
+            Send-Source
+            Invoke-HostAction Deploy | Write-Host
+            $couldHaveTask = $true
+            Invoke-HostAction Start | Write-Host
+        }
+        Write-Host "Polling $peer request $id at $RemoteRoot."
+        $code = Wait-Request '' $TimeoutMinutes
+        $needRestore = $code -ne 0
+    }
+} catch {
+    $failure = $_.Exception.Message
+    Write-ConnectionLog $failure
+    $needRestore = $couldHaveTask
+} finally {
+    if ($couldHaveTask) {
+        try {
+            Invoke-RemoteCleanup Finish
+            if ($needRestore -or $code -ne 0) {
+                $answer = Invoke-HostAction Restore
+                if ($answer -match '(?m)^RESTORING\s*$') {
+                    if ((Wait-Request 'restore-' 10) -ne 0) { throw 'Interactive restore failed; see the recovery logs.' }
+                } elseif ($answer -notmatch '(?m)^RESTORED\s*$') { throw 'No restore result was returned.' }
+                if ($Restore) { $code = 0 }
+            }
+        } catch {
+            Write-ConnectionLog $_.Exception.Message
+            $code = 1
+            Write-Warning "Remote cleanup or restore needs attention. Retry -Restore $id -RemoteRoot $RemoteRoot. $($_.Exception.Message)"
+        } finally {
+            try { Invoke-RemoteCleanup Finish }
+            catch {
+                Write-ConnectionLog $_.Exception.Message
+                $code = 1
+                Write-Warning "Task deletion could not be verified. See $sshLog."
+            }
+        }
+    }
+    if ($known) {
+        try {
+            if (!$Clean) {
+                Invoke-HostAction Retrieve | Out-Null
+                Invoke-Scp @((Get-ScpPath "$control\logs.zip"), $destination)
+            }
+        } catch {
+            Write-ConnectionLog $_.Exception.Message
+            $code = 1
+            Write-Warning "Logs could not be retrieved. Use -Resume $id -RemoteRoot $RemoteRoot. See $sshLog."
+        } finally {
+            if ($claimed -or $couldHaveTask) {
+                try { Invoke-RemoteCleanup Release }
+                catch {
+                    $code = 1
+                    Write-Warning "Deployment lease cleanup could not be verified. See $sshLog."
+                }
+            }
+        }
+    }
 }
-Invoke-Remote @'
-& schtasks.exe /Delete /TN $d.Task /F
-if ($LASTEXITCODE -ne 0) { throw 'Could not delete the completed task.' }
-'@
-Write-Host "Retrieved laptop evidence into $destination (task exit $($complete.Exit))."
-exit ([int]$complete.Exit)
+if ($failure) { Write-Warning $failure }
+Write-Host "Request $id exit $code. Local logs: $destination"
+exit $code

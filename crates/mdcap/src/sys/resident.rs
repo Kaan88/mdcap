@@ -217,6 +217,7 @@ struct App {
     menu_close_ms: Option<u32>,
     recording: crate::recording::RecordingView,
     watcher: Option<super::recording::Watcher>,
+    instance: Option<String>,
     recovery: StartupRecovery,
     recovered: Vec<(CaptureId, String)>,
     balloons: Balloons,
@@ -277,7 +278,7 @@ impl Resident {
             .and_then(|v| v.parse().ok());
         let window_id = hwnd.0 as isize;
         let recovery = StartupRecovery::new(config.instance.clone(), config.recovery_library);
-        let watcher = match super::recording::Watcher::start(config.instance, move || {
+        let watcher = match super::recording::Watcher::start(config.instance.clone(), move || {
             // SAFETY: posts a message with no borrowed data to the resident window.
             unsafe {
                 let _ = PostMessageW(
@@ -309,6 +310,7 @@ impl Resident {
             menu_close_ms,
             recording: crate::recording::RecordingView::default(),
             watcher,
+            instance: config.instance,
             recovery,
             recovered: Vec::new(),
             balloons: Balloons::default(),
@@ -569,7 +571,11 @@ impl App {
                             queue.push_back(Event::WriteFailed(id, e));
                         }
                     }
-                    Action::Start(id) => match Child::start(&self.app, &self.job) {
+                    Action::Start(id) => match Child::start(
+                        &self.app,
+                        &self.job,
+                        self.instance.as_deref().zip(self.recovery.library()),
+                    ) {
                         Ok(c) => {
                             self.log.line(&format!("child {id}: started pid {}", c.pid));
                             self.children.push((id, c));

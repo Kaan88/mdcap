@@ -93,7 +93,7 @@ function Invoke-GpuHeld {
     }
     if (!$enabled) { return }
     $measureScript = Join-Path $repo 'docs\gpu-standby-held-measure.ps1'
-    $mdcapApp = Join-Path $repo 'target\release\mdcap-app.exe'
+    $mdcapApp = Join-Path $targetDir 'release\mdcap-app.exe'
     $heldCsv = Join-Path $run 'gpu-held\held-frame-shots.csv'
     foreach ($arm in 'A', 'B') {
         [void](Invoke-BatchStage 'gpu-held' "desktop-$arm" 2.5 {

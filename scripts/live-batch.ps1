@@ -6,7 +6,9 @@ param(
     [switch]$DryRun,
     [switch]$Preflight,
     [switch]$Offline,
-    [switch]$AllowPowerChange,
+    [switch]$OnAcOnly,
+    [string]$Restore,
+    [switch]$StorageOnly,
     [switch]$DesignHardware,
     [string]$R17Endpoint,
     [string]$SourceCommit
@@ -21,18 +23,23 @@ $selected = @($estimates.Keys | Where-Object {
 })
 $hardware = if ($DesignHardware) { 'DESIGN reference hardware (owner-confirmed)' } else { 'other hardware' }
 if ($DryRun) {
+    & (Join-Path $PSScriptRoot 'live-batch-parse.ps1')
+    if ($Restore) {
+        "Recovery plan for $Restore. Validate the journal, retry disk cleanup, and restore saved desktop state in the original user's session."
+        return
+    }
     if ($Preflight) {
         'Preflight only (~1 min). No build, task registration, recordings, or settings changes.'
         return
     }
     "Hardware label: $hardware"
-    $buildEstimate = if ($Offline) { 5 } else { 12 }
-    "release build  ~$buildEstimate min (cold estimate; offline when requested)"
+    $buildEstimate = if ($Offline) { 15 } else { 20 }
+    "release build  ~$buildEstimate min (cold planning estimate; incremental builds may be shorter)"
     $total = $buildEstimate
     foreach ($name in $selected) {
         $note = switch ($name) {
             regression { 'ordinary workspace suite, then exact ignored assertions' }
-            r26 { 'native 10 min, four kill/recovery cases, editor, window, disk, idle, playback; HDR this PC only' }
+            r26 { 'native 10 min, four kill/recovery cases, editor, window, disk, idle, ffprobe; HDR this PC only' }
             'gpu-held' { 'THIS PC ONLY: A/B, BitBlt, D 2/60/600 s and display-off, AcquireOnly, warm tests' }
             r19c { 'controls x3, minimize, bar/pill screenshots at current scale, deferred editors' }
         }
@@ -41,22 +48,29 @@ if ($DryRun) {
         $total += $minutes
     }
     "Estimated total: ~$total min (plus human checks)"
-    if ($AllowPowerChange) {
-        'AC display and sleep timeouts: set to Never during live work, then restore exact values.'
-    } else {
-        'AC display and sleep timeouts would be set to Never and restored with -AllowPowerChange.'
-    }
+    'Keep-awake request lasts only for the batch process. Keep the lid open and the desktop unlocked.'
+    if ($OnAcOnly) { 'AC power and 15 GiB free on C: are required.' }
     return
 }
 
 if ($env:OS -ne 'Windows_NT') { throw 'This batch requires Windows.' }
-if (!$Preflight -and !$selected.Count) { throw 'No phase selected.' }
-if (!$Preflight -and ($env:CARGO_TARGET_DIR -or $env:CARGO_BUILD_TARGET_DIR)) {
+if (!$Restore -and !$Preflight -and !$selected.Count) { throw 'No phase selected.' }
+if ($StorageOnly -and !$Restore) { throw '-StorageOnly requires -Restore.' }
+if (!$Restore -and !$Preflight -and ($env:CARGO_TARGET_DIR -or $env:CARGO_BUILD_TARGET_DIR)) {
     throw 'Remove the Cargo target directory override before running this batch.'
 }
 
 . (Join-Path $PSScriptRoot 'live-batch-support.ps1')
 Add-Type -Path (Join-Path $PSScriptRoot 'live-batch-native.cs')
+if ($Restore) {
+    $restoreLock = Lock-BatchUserSession
+    try { Restore-BatchRun $Restore -StorageOnly:$StorageOnly }
+    finally {
+        $restoreLock.ReleaseMutex()
+        $restoreLock.Dispose()
+    }
+    exit 0
+}
 
 $bundlePaths = @(
     (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links'),
@@ -73,8 +87,12 @@ if ($Preflight) {
 }
 
 if (!$Out) { $Out = Join-Path $env:LOCALAPPDATA 'mdcap\live-batch' }
-$run = Join-Path ([IO.Path]::GetFullPath($Out)) ('{0:yyyyMMdd-HHmmss-fff}-{1}' -f [DateTime]::Now, $PID)
+$outputRoot = [IO.Path]::GetFullPath($Out)
+Assert-PlainBatchPath $outputRoot
+$run = Join-Path $outputRoot ('{0:yyyyMMdd-HHmmss-fff}-{1}' -f [DateTime]::Now, $PID)
 [IO.Directory]::CreateDirectory($run) | Out-Null
+$runTemp = Join-Path $run 'tmp'
+[IO.Directory]::CreateDirectory($runTemp) | Out-Null
 if ($env:MDCAP_BATCH_RUN_POINTER) { [IO.File]::WriteAllText($env:MDCAP_BATCH_RUN_POINTER, $run) }
 if (!$SourceCommit) {
     $git = Get-Command git.exe -ErrorAction SilentlyContinue
@@ -83,20 +101,40 @@ if (!$SourceCommit) {
 if (!$SourceCommit) { $SourceCommit = 'unknown' }
 
 $rows = [System.Collections.Generic.List[object]]::new()
-$cursor = $null
-$audio = $null
-$power = $null
+$journalState = $null
+$awake = $false
+$sessionLock = $null
 $exitCode = 0
 try {
+    $sessionLock = Lock-BatchUserSession
     $baseline = Get-LiveBatchPreflight
     $baseline | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $run 'preflight.json') -Encoding UTF8
     if (!$baseline.Interactive -or !$baseline.Unlocked) {
         throw 'Run in a signed-in, unlocked interactive Windows session. For SSH use the remote launcher.'
     }
-    $ownProcesses = @(Get-Process -Name 'mdcap', 'mdcap-app', 'mdcap-fake-app' -ErrorAction SilentlyContinue)
-    if ($ownProcesses.Count) {
-        throw ('Exit mdcap and its standby/recorder first. Found PID(s) ' + ($ownProcesses.Id -join ', '))
+    if ($OnAcOnly -and $baseline.ACLine -ne 'Online') {
+        throw "Laptop requires AC power. Windows reports $($baseline.ACLine)."
     }
+    if ($baseline.MdcapProcesses.Count) {
+        throw ('Exit mdcap and its standby/recorder first. Found PID(s) ' + ($baseline.MdcapProcesses.Id -join ', '))
+    }
+    $layout = $baseline.CargoLayout
+    if ($layout -is [string]) { throw $layout }
+    $targetDir = $layout.Target
+    Write-Host "Cargo target directory: $targetDir"
+    Write-Host "Cargo intermediate directory: $($layout.Intermediate)"
+    Assert-BatchDisk 'C:\' 'The system drive'
+    Assert-BatchDisk $outputRoot 'The output drive'
+    Assert-BatchDisk $targetDir 'The Cargo target drive'
+    Assert-BatchDisk $layout.Intermediate 'The Cargo intermediate drive'
+    if ($OnAcOnly -and ($targetDir -ne (Join-Path $repo 'target') -or
+        [IO.Path]::GetPathRoot($layout.Intermediate) -ne 'C:\')) {
+        throw 'The laptop needs the default target directory and its intermediate files on C:.'
+    }
+    Restore-StaleBatchRuns $outputRoot
+    $journalState = New-BatchJournal $run
+    [LiveBatchDesktop]::KeepAwake($true)
+    $awake = $true
     $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
     $cargoFlags = @('--release', '--locked')
     if ($Offline) {
@@ -104,20 +142,11 @@ try {
         $oldOffline = $env:CARGO_NET_OFFLINE
         $env:CARGO_NET_OFFLINE = 'true'
     }
-    $buildEstimate = if ($Offline) { 5 } else { 12 }
+    $buildEstimate = if ($Offline) { 15 } else { 20 }
     $build = Invoke-BatchStage 'build' 'release' $buildEstimate {
-        Invoke-BatchCommand $cargo (@('build', '--workspace') + $cargoFlags) -Cargo -TimeoutSeconds 3600
+        Invoke-BatchCommand $cargo (@('build', '--workspace') + $cargoFlags) -Cargo -TimeoutSeconds 5400
     }
     if (!$build) { throw 'Release build failed. See build-release logs.' }
-
-    $audio = [LiveBatchAudio]::Defaults()
-    $cursor = [LiveBatchDesktop]::Cursor()
-    if ($AllowPowerChange) {
-        $power = Get-BatchPowerState
-        Set-BatchPowerState $power -Never
-    } else {
-        Write-Host 'AC display/sleep would be set to Never and restored with -AllowPowerChange.'
-    }
 
     $regression = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
     foreach ($name in $selected) {
@@ -156,16 +185,18 @@ try {
     $exitCode = 1
     Add-BatchRow 'session' 'setup-or-interruption' 'FAIL' $_.Exception.Message 0
 } finally {
-    foreach ($resource in @('power', 'audio', 'cursor')) {
-        try {
-            switch ($resource) {
-                power { if ($null -ne $power) { Set-BatchPowerState $power } }
-                audio { if ($null -ne $audio) { [LiveBatchAudio]::Restore($audio) } }
-                cursor { if ($null -ne $cursor) { [LiveBatchDesktop]::RestoreCursor($cursor) } }
-            }
-        } catch {
-            Add-BatchRow 'session' "restore-$resource" 'FAIL' $_.Exception.Message 0
-            $exitCode = 1
+    try {
+        if ($journalState) { Restore-BatchRun $run -OwnRun }
+    } catch {
+        Add-BatchRow 'session' 'restore-state' 'FAIL' $_.Exception.Message 0
+        $exitCode = 1
+    } finally {
+        try { if ($awake) { [LiveBatchDesktop]::KeepAwake($false) } } catch {
+            Add-BatchRow 'session' 'release-keep-awake' 'FAIL' $_.Exception.Message 0
+        }
+        if ($sessionLock) {
+            $sessionLock.ReleaseMutex()
+            $sessionLock.Dispose()
         }
     }
     $env:PATH = $originalPath

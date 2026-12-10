@@ -18,6 +18,8 @@ try {
         Start-Sleep -Milliseconds 50
     }
     Set-Location -LiteralPath $request.Directory
+    $env:TEMP = $request.Temp
+    $env:TMP = $request.Temp
     $arguments = @($request.Arguments)
     if ($request.Cargo) {
         # Capture the original stderr stream at cmd, before PowerShell interprets

@@ -1,9 +1,21 @@
-param([Parameter(Mandatory)][string]$Control)
+param([Parameter(Mandatory)][string]$Control, [switch]$Recovery)
 $ErrorActionPreference = 'Stop'
-$claim = Join-Path $Control 'started.lock'
+$leaf = Split-Path -Leaf $Control
+if ($leaf -notmatch '^request-(\d{8}-\d{6}-[a-f0-9]{8})$') { throw 'Invalid request directory.' }
+$requestId = $Matches[1]
+$kind = if ($Recovery) { 'restore-' } else { '' }
+$task = "mdcap-live-batch-$kind$requestId"
+$claim = Join-Path $Control "${kind}started.lock"
+$done = Join-Path $Control "${kind}complete.txt"
+$logName = if ($Recovery) { 'restore-task.log' } else { 'launcher.log' }
+$log = Join-Path $Control $logName
 try {
-    $lock = [IO.File]::Open($claim, 'CreateNew', 'Write', 'None')
-    $lock.Dispose()
+    $lock = [IO.File]::Open($claim, 'CreateNew', 'Write', 'Read')
+    try {
+        $pidBytes = [Text.Encoding]::ASCII.GetBytes([string]$PID)
+        $lock.Write($pidBytes, 0, $pidBytes.Length)
+        $lock.Flush($true)
+    } finally { $lock.Dispose() }
 } catch [IO.IOException] {
     if (Test-Path -LiteralPath $claim -PathType Leaf) { exit 0 }
     throw
@@ -11,23 +23,38 @@ try {
 $code = 1
 try {
     $config = Get-Content -LiteralPath (Join-Path $Control 'config.json') -Raw | ConvertFrom-Json
-    $env:MDCAP_BATCH_RUN_POINTER = Join-Path $Control 'run-path.txt'
     $env:PATH += ";$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\Microsoft\WinGet\Links"
-    $arguments = @{
-        Out = $config.Runs; Offline = $true; SourceCommit = $config.Commit
-        AllowPowerChange = [bool]$config.Power; R17Endpoint = $config.Endpoint
-    }
-    if ($config.Phases) { $arguments.Phase = @($config.Phases) }
-    if ($config.Skipped) { $arguments.Skip = @($config.Skipped) }
     $jobScript = Join-Path $config.Source 'scripts\live-batch.ps1'
     $global:LASTEXITCODE = 0
-    & $jobScript @arguments *> (Join-Path $Control 'launcher.log')
+    if ($Recovery) {
+        $path = [IO.Path]::GetFullPath([IO.File]::ReadAllText((Join-Path $Control 'run-path.txt')).Trim())
+        if ((Split-Path -Parent $path) -ne $config.Runs -or (Split-Path -Leaf $path) -notmatch '^\d{8}-\d{6}-\d{3}-\d+$') {
+            throw 'Invalid restore run path.'
+        }
+        & $jobScript -Restore $path *> $log
+    } else {
+        $env:MDCAP_BATCH_RUN_POINTER = Join-Path $Control 'run-path.txt'
+        $arguments = @{
+            Out = $config.Runs; Offline = $true; OnAcOnly = $true
+            SourceCommit = $config.Commit; R17Endpoint = $config.Endpoint
+        }
+        if ($config.Phases) { $arguments.Phase = @($config.Phases) }
+        if ($config.Skipped) { $arguments.Skip = @($config.Skipped) }
+        & $jobScript @arguments *> $log
+    }
     $code = $LASTEXITCODE
 } catch {
-    [IO.File]::AppendAllText((Join-Path $Control 'launcher.log'), ($_ | Out-String))
+    [IO.File]::AppendAllText($log, ($_ | Out-String))
 } finally {
-    $pending = Join-Path $Control 'complete.tmp'
-    [IO.File]::WriteAllText($pending, [string]$code)
-    [IO.File]::Move($pending, (Join-Path $Control 'complete.txt'))
+    try {
+        $pending = "$done.tmp"
+        [IO.File]::WriteAllText($pending, [string]$code)
+        [IO.File]::Move($pending, $done)
+    } finally {
+        if ($task -match '^mdcap-live-batch-(restore-)?\d{8}-\d{6}-[a-f0-9]{8}$') {
+            try { Unregister-ScheduledTask -TaskPath '\' -TaskName $task -Confirm:$false -ErrorAction Stop }
+            catch { [IO.File]::AppendAllText($log, ($_ | Out-String)) }
+        }
+    }
 }
 exit $code

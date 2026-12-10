@@ -15,66 +15,65 @@ function Get-BatchEndpointName([string]$Id) {
     } catch { $Id }
 }
 
-function Get-BatchPowerSetting([string]$Scheme, [string]$Group, [string]$Setting) {
-    $settingIds = @{
-        VIDEOIDLE = '3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e'
-        STANDBYIDLE = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'
-        LIDACTION = '5ca83367-6e45-459f-a27b-476b1d01c936'
-    }
-    $lines = @(& powercfg.exe /qh $Scheme $Group)
-    if ($LASTEXITCODE -ne 0) { throw "powercfg query failed for $Setting" }
-    $section = [System.Collections.Generic.List[string]]::new()
-    $found = $false
-    foreach ($line in $lines) {
-        if ($line -match '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}') {
-            if ($found) { break }
-            $found = $Matches[0] -eq $settingIds[$Setting]
-        } elseif ($found) {
-            $section.Add($line)
+function Get-BatchCargoLayout {
+    $cargoExe = (Get-Command cargo.exe -ErrorAction Stop).Source
+    $command = New-Object Diagnostics.ProcessStartInfo
+    $command.FileName = $cargoExe
+    $command.Arguments = 'metadata --format-version 1 --locked --offline --no-deps'
+    $command.WorkingDirectory = $repo
+    $command.UseShellExecute = $false
+    $command.CreateNoWindow = $true
+    $command.RedirectStandardOutput = $true
+    $command.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($command)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(30000)) {
+            $process.Kill()
+            throw 'cargo metadata timed out'
         }
+        if ($process.ExitCode -ne 0) { throw ('cargo metadata failed. ' + $errors.GetAwaiter().GetResult()) }
+        $metadata = $output.GetAwaiter().GetResult() | ConvertFrom-Json
+        $target = [IO.Path]::GetFullPath($metadata.target_directory)
+        $intermediate = if ($metadata.PSObject.Properties['build_directory'] -and $metadata.build_directory) {
+            [IO.Path]::GetFullPath($metadata.build_directory)
+        } else { $target }
+        [pscustomobject]@{ Target = $target; Intermediate = $intermediate }
+    } finally { $process.Dispose() }
+}
+
+function Assert-BatchDisk([string]$Path, [string]$Purpose) {
+    $root = [IO.Path]::GetPathRoot($Path)
+    if ($root -notmatch '^[a-zA-Z]:\\$' -or ($OnAcOnly -and $root -eq 'E:\')) {
+        throw "$Purpose must be on an available, permitted local drive. Found $Path"
     }
-    # The two final hexadecimal indices are AC and DC in that order, including
-    # when the preceding English labels are localized.
-    $indices = [regex]::Matches(($section -join "`n"), '0x([0-9a-f]{8})\s*$', 'IgnoreCase, Multiline')
-    if ($indices.Count -lt 2) { throw "Could not read AC/DC indices for $Setting" }
-    [pscustomobject]@{
-        AC = [Convert]::ToUInt32($indices[$indices.Count - 2].Groups[1].Value, 16)
-        DC = [Convert]::ToUInt32($indices[$indices.Count - 1].Groups[1].Value, 16)
+    $drive = [IO.DriveInfo]::new($root)
+    if (!$drive.IsReady -or $drive.AvailableFreeSpace -lt 15GB) {
+        throw "$Purpose requires 15 GiB free on $root"
     }
 }
 
-function Get-BatchPowerState {
-    $active = @(& powercfg.exe /getactivescheme)
-    $id = [regex]::Match(($active -join ' '), '[0-9a-fA-F-]{36}').Value
-    if ($LASTEXITCODE -ne 0 -or !$id) { throw 'Cannot read active power scheme' }
-    [pscustomobject]@{
-        Scheme = $id
-        Name = $active -join ' '
-        Display = Get-BatchPowerSetting $id SUB_VIDEO VIDEOIDLE
-        Sleep = Get-BatchPowerSetting $id SUB_SLEEP STANDBYIDLE
-        Lid = $(try { Get-BatchPowerSetting $id SUB_BUTTONS LIDACTION } catch { $_.Exception.Message })
-    }
+function Get-BatchMdcapProcesses {
+    Get-Process -Name 'mdcap', 'mdcap-app', 'mdcap-fake-app' -ErrorAction SilentlyContinue |
+        Select-Object ProcessName, Id, SessionId
 }
 
-function Set-BatchPowerState($State, [switch]$Never) {
-    $display = if ($Never) { 0 } else { $State.Display.AC }
-    $sleep = if ($Never) { 0 } else { $State.Sleep.AC }
-    $errors = [System.Collections.Generic.List[string]]::new()
-    foreach ($setting in @(
-        @('SUB_VIDEO', 'VIDEOIDLE', $display),
-        @('SUB_SLEEP', 'STANDBYIDLE', $sleep)
-    )) {
-        & powercfg.exe /setacvalueindex $State.Scheme @setting | Out-Null
-        if ($LASTEXITCODE -ne 0) { $errors.Add("powercfg failed for $($setting[1])") }
+function Get-BatchLockSettings {
+    $policy = 'HKCU:\Software\Policies\Microsoft\Windows\Control Panel\Desktop'
+    $desktop = 'HKCU:\Control Panel\Desktop'
+    $result = [ordered]@{}
+    foreach ($name in 'ScreenSaveActive', 'ScreenSaverIsSecure', 'ScreenSaveTimeOut') {
+        $value = Get-ItemPropertyValue -LiteralPath $policy -Name $name -ErrorAction SilentlyContinue
+        if ($null -eq $value) {
+            $value = Get-ItemPropertyValue -LiteralPath $desktop -Name $name -ErrorAction SilentlyContinue
+        }
+        $result[$name] = $value
     }
-    # Reapply the original plan to make the revised indices effective on the active plan.
-    & powercfg.exe /setactive $State.Scheme | Out-Null
-    if ($LASTEXITCODE -ne 0) { $errors.Add('powercfg failed to apply the original scheme') }
-    $actual = Get-BatchPowerState
-    if ($actual.Scheme -ne $State.Scheme -or $actual.Display.AC -ne $display -or $actual.Sleep.AC -ne $sleep) {
-        $errors.Add('The read-back scheme or AC settings differ from the requested values')
-    }
-    if ($errors.Count) { throw ($errors -join '; ') }
+    $result.InactivityTimeoutSecs = Get-ItemPropertyValue -LiteralPath (
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    ) -Name 'InactivityTimeoutSecs' -ErrorAction SilentlyContinue
+    [pscustomobject]$result
 }
 
 function Get-LiveBatchPreflight {
@@ -94,24 +93,26 @@ function Get-LiveBatchPreflight {
         InputDesktop = $inputDesktop
         Unlocked = $interactive -and ($inputDesktop -eq 'Default')
         Administrator = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        Power = $(try { Get-BatchPowerState } catch { $_.Exception.Message })
+        ACLine = [LiveBatchDesktop]::ACLine()
+        LockSettings = Get-BatchLockSettings
+        MdcapProcesses = @(Get-BatchMdcapProcesses)
+        CargoLayout = $(try { Get-BatchCargoLayout } catch { $_.Exception.Message })
         Displays = $(try { @([LiveBatchDesktop]::Displays()) } catch { $_.Exception.Message })
         GPU = $(try {
             @(Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object Name, DriverVersion)
         } catch { $_.Exception.Message })
-        RenderEndpoints = @([LiveBatchAudio]::Endpoints() | ForEach-Object {
+        RenderEndpoints = $(try { @([LiveBatchAudio]::Endpoints() | ForEach-Object {
             [pscustomobject]@{ Id = $_; Name = Get-BatchEndpointName $_ }
-        })
-        DefaultRender = @([LiveBatchAudio]::Defaults())
+        }) } catch { $_.Exception.Message })
+        DefaultRender = $(try { @([LiveBatchAudio]::Defaults()) } catch { $_.Exception.Message })
         FFmpeg = Get-BatchTool 'ffmpeg'
         FFprobe = Get-BatchTool 'ffprobe'
-        Rust = if (Get-Command rustc.exe -ErrorAction SilentlyContinue) { @(& rustc.exe --version --verbose) }
-        Cargo = if (Get-Command cargo.exe -ErrorAction SilentlyContinue) { @(& cargo.exe --version) }
+        Rust = $(if (Get-Command rustc.exe -ErrorAction SilentlyContinue) { @(& rustc.exe --version --verbose) })
+        Cargo = $(if (Get-Command cargo.exe -ErrorAction SilentlyContinue) { @(& cargo.exe --version) })
         BuildDrive = [IO.Path]::GetPathRoot($repo)
         BuildFreeBytes = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($repo)).AvailableFreeSpace
         OutputDrive = $drive.Name
         OutputFreeBytes = $drive.AvailableFreeSpace
-        AllowPowerChange = [bool]$AllowPowerChange
     }
 }
 
@@ -144,6 +145,9 @@ function Invoke-BatchStage($Stage, $Item, [double]$Estimated, [scriptblock]$Acti
     $script:commandIndex = 0
     Write-Host "[$Stage] $Item"
     try {
+        if ($Stage -ne 'build' -and [LiveBatchDesktop]::InputDesktop() -ne 'Default') {
+            throw 'The interactive desktop is locked or inaccessible.'
+        }
         & $Action
     } catch {
         Set-StageOutcome FAIL $_.Exception.Message
@@ -167,6 +171,7 @@ function Start-BatchCommand {
     [pscustomobject]@{
         Executable = $Exe; Arguments = $Arguments; Directory = $repo; Cargo = [bool]$Cargo; Gui = [bool]$Gui
         CargoStderr = "$prefix.stderr.log"
+        Temp = $runTemp
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $spec -Encoding UTF8
     $job = [LiveBatchJob]::new()
     $process = $null
@@ -210,20 +215,29 @@ function Invoke-BatchCommand {
 }
 
 function Invoke-BatchTest($Test, [string]$Stage) {
-    $tools = @($Test.Tools -split ' ' | Where-Object { $_ -and !(Get-BatchTool $_) })
-    $endpoints = if ([int]$Test.Endpoints -gt 0) { @([LiveBatchAudio]::Endpoints()).Count } else { 0 }
-    $reason = if ($tools.Count) { 'Missing ' + ($tools -join ', ') }
-    elseif ($endpoints -lt [int]$Test.Endpoints) { "$($Test.Endpoints) active render endpoint(s) required; found $endpoints" }
-    if ($Test.Scope -eq 'hdr' -and !$DesignHardware) { $reason = 'this PC only (requires the reference HDR desktop)' }
-    $r17 = $Test.Test -match '::live_r17_'
-    $endpoint = $null
-    if (!$reason -and $r17 -and $R17Endpoint) {
-        $default = [LiveBatchAudio]::Defaults()[0]
-        $endpoint = [LiveBatchAudio]::Endpoints() | Where-Object {
-            $_ -ne $default -and (Get-BatchEndpointName $_) -eq $R17Endpoint
-        } | Select-Object -First 1
-        if (!$endpoint) { $reason = "Requested alternate render endpoint '$R17Endpoint' is unavailable or already the console default." }
-        elseif (!$default -or (Get-BatchEndpointName $default) -ne 'Speakers') { $reason = "R17 laptop pair requires Speakers as the console default." }
+    if ($null -eq $Test) {
+        Add-BatchRow $Stage 'missing-test-entry' FAIL 'The expected test was not found in the inventory.' 0
+        return
+    }
+    try {
+        $tools = @($Test.Tools -split ' ' | Where-Object { $_ -and !(Get-BatchTool $_) })
+        $endpoints = if ([int]$Test.Endpoints -gt 0) { @([LiveBatchAudio]::Endpoints()).Count } else { 0 }
+        $reason = if ($tools.Count) { 'Missing ' + ($tools -join ', ') }
+        elseif ($endpoints -lt [int]$Test.Endpoints) { "$($Test.Endpoints) active render endpoint(s) required; found $endpoints" }
+        if ($Test.Scope -eq 'hdr' -and !$DesignHardware) { $reason = 'this PC only (requires the reference HDR desktop)' }
+        $r17 = $Test.Test -match '::live_r17_'
+        $endpoint = $null
+        if (!$reason -and $r17 -and $R17Endpoint) {
+            $default = [LiveBatchAudio]::Defaults()[0]
+            $endpoint = [LiveBatchAudio]::Endpoints() | Where-Object {
+                $_ -ne $default -and (Get-BatchEndpointName $_) -eq $R17Endpoint
+            } | Select-Object -First 1
+            if (!$endpoint) { $reason = "Requested alternate render endpoint '$R17Endpoint' is unavailable or already the console default." }
+            elseif (!$default -or (Get-BatchEndpointName $default) -ne 'Speakers') { $reason = "R17 laptop pair requires Speakers as the console default." }
+        }
+    } catch {
+        Add-BatchRow $Stage "$($Test.Crate)-$($Test.Test)-setup" FAIL $_.Exception.Message 0
+        return
     }
     for ($repeat = 1; $repeat -le [int]$Test.Repeat; $repeat++) {
         $item = $Test.Crate + '-' + ($Test.Test -replace '::', '-') + "-$repeat"
@@ -316,3 +330,4 @@ function Write-BatchSummary {
 
 . (Join-Path $PSScriptRoot 'live-batch-r26.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-gpu-held.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-restore.ps1')

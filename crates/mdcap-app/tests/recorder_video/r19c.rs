@@ -190,7 +190,8 @@ fn exercise(output: &Path, finish_newer: bool) {
     second.disconnect_and_wait();
     assert!(
         Process::new(&resident_exe)
-            .args(["--instance", &watch, "--quit"])
+            .args(["--instance", &watch, "--quit", "--library"])
+            .arg(&root)
             .status()
             .unwrap()
             .success()

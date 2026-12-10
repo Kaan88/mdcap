@@ -8,13 +8,18 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
 ## Checklist
 
 - [ ] Connect AC power, leave the lid open, and keep the desktop unlocked.
+  The laptop refuses to start on battery or when AC status is unknown.
+  The keep-awake request covers display idle and system sleep while the batch
+  process is alive. The operator is responsible for the lid and any screen
+  saver or automatic lock policy.
   Leave the audio mix quiet except for the test tones. Close or cover any
   private windows before collecting screen recordings.
 - [ ] Check the interactive desktop with
   `powershell -NoProfile -File .\scripts\live-batch.ps1 -Preflight`.
   It reports the session and input desktop, display modes and HDR, GPU,
-  active/default render endpoints, media tools, Rust, disk space, elevation,
-  and the active power plan with AC/DC display, sleep and lid settings. It
+  active/default render endpoints, media tools, Rust, effective Cargo
+  target and intermediate directories, mdcap processes, disk space,
+  elevation, AC status, and screen-saver and lock settings. It
   performs no build and changes no settings. Display/HDR reporting needs the
   logged-on desktop. A plain OpenSSH shell lives in a different session.
 - [ ] Confirm `ffprobe.exe` and `ffmpeg.exe` are on PATH. WinGet Links and the
@@ -29,7 +34,10 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   GPU-held work. Confirm 3440 × 1440 at 143 Hz before interpreting the
   native recording evidence against DESIGN. On the laptop the run is
   always labelled **other hardware**, including when its results pass.
-- [ ] Leave enough free space for the release target, libraries and clips.
+- [ ] Leave at least 15 GiB free on C: and on each effective build and
+  output drive before starting. The batch prints Cargo's target and
+  intermediate paths and refuses a missing or full drive. The laptop
+  uses the repository's default target directory on C:.
   The three disk-pressure cases create and detach separate 1.5 GiB VHDs
   in sequence. Run with an already elevated token to include these cases.
   A non-elevated run logs a skip. No elevation prompt is issued by the batch.
@@ -37,15 +45,16 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   WMP may require an initial setup or an installed media feature. Its
   playback appearance and sound belong in the hand-check.
 
-Use `-DryRun` to print the plan without starting anything. Phase order follows
-the table even when `-Phase` is supplied out of order. `-Skip` takes precedence.
+Use `-DryRun` to parse the scripts and print the plan without starting a phase.
+When called from pwsh, it checks the scripts with Windows PowerShell 5.1 too.
+Phase order follows the table. `-Skip` takes precedence over `-Phase`.
 `-Out` names a parent directory. Every actual run gets a new timestamped child.
 
 | Stage | Estimate | Evidence |
 |---|---:|---|
-| release build | 12 min local cold, 5 min laptop cold | One locked workspace release build before live stages. Individual Cargo test targets may still need their release harness compiled. |
+| release build | 20 min local cold, 15 min laptop cold | One locked workspace release build before live stages, with a 90-minute limit. Individual Cargo test targets may still need their release harness compiled. |
 | regression | 28 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 44 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change and live controls repeat three times. Some tests also repeat takes internally. |
-| r26 | 23 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, three disk-pressure cases, five-minute idle and playback. |
+| r26 | 23 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, three disk-pressure cases, five-minute idle and ffprobe decode. |
 | gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |
 | r19c | 5 min | Three live controls runs, minimize/restore, four PNGs from the live layered-window painter at current DPI, and two deferred-editor scenarios. The first waits while a second display take runs and opens after that take is discarded. In the second case the newer take finishes and only its editor opens. |
 
@@ -67,27 +76,34 @@ archives the chosen commit, vendors the locked dependencies under `vendor`,
 writes Cargo's source replacements to the staged `.cargo/config.toml`, and
 uploads a tarball. The laptop builds and tests with `--offline --locked`.
 Source, target, logs and VHDs use C: under `C:\Users\kaank\mdcap-batch`.
-Each deployed source has its own directory under `src`. Request records and
-live evidence are under `runs`. Repeated deployments retain the remote
-source and logs for inspection.
+Deployments reuse `src` and `src\target`. Identical source contents keep their
+timestamps across deployments, and an unchanged lockfile reuses the complete
+vendored tree. Request records and live evidence are under `runs`.
 
-The launcher registers and runs a uniquely named one-shot task over the
-admin SSH session using `/IT` and the exact interactive account. It retrieves
-the evidence to the reference PC and deletes that task on completion. It
-leaves other tasks and processes alone. Keep the laptop awake and unlocked
-throughout. The laptop launcher opts into setting the AC display/sleep
-timeouts to Never and restoring the exact prior indices. Override with
-`-AllowPowerChange:$false`. The batch itself defaults to leaving power
-settings alone. Lid behavior is reported and is left to the current plan.
+Use `-Clean -OlderThanDays 7` to remove old runs and obsolete pre-incremental
+source deployments. A pending restore journal or live task protects the run.
+The shared source and target stay available for the next build.
+
+The launcher registers a triggerless task over admin SSH for the exact
+interactive account and starts it with `schtasks /Run`. The task has a
+four-hour execution cap. A CMD-only probe polls once a minute and treats
+two minutes without a start marker as failure. The worker deletes its
+own task on exit, and the launcher attempts deletion even after a failed
+run, timeout, or failed log transfer. Cleanup uses the batch's exact task names.
+
+The launcher retrieves one `logs.zip` with summaries, CSVs, logs and
+small permitted artefacts. The archive includes a manifest of recordings
+and other evidence left on the laptop. It excludes test temp data, VHDs,
+browser profiles and full libraries. The batch launches no playback apps.
 
 The laptop's verified mode is 1920 × 1080 at 100 Hz without HDR. The laptop
-plan takes **about 61 minutes**. R26 HDR, the real WGC HDR conversion check,
+plan takes **about 71 minutes**. R26 HDR, the real WGC HDR conversion check,
 and GPU-held work run on **this PC only**. Run the separate reference-PC
 invocation from its interactive desktop when authorized. Its plan takes
-**about 72 minutes**, including the local cold build estimate.
+**about 80 minutes**, including the local cold build estimate.
 
 ```powershell
-.\scripts\live-batch.ps1 -Phase r26,gpu-held -DesignHardware -AllowPowerChange
+.\scripts\live-batch.ps1 -Phase r26,gpu-held -DesignHardware
 ```
 
 The GPU phase requires an enabled HDR output at origin (0, 0) at
@@ -99,14 +115,27 @@ the machine, case and commit. The new CSV records startup GDI timing and
 settling, acquisition mode, memory and the D timing and display-off flags.
 The file in `docs` remains the previous baseline.
 
-If the SSH connection drops, the task continues in the interactive session.
-Use `-Resume <request-id>` to resume polling and retrieve logs. The launcher
-does not forcibly end a task after a polling timeout. Back at a local console,
-Ctrl+C lets the batch close its child process trees and restore state.
-Abnormal termination of Windows or the task host can bypass cleanup. The
-original audio default IDs and power values are recorded in `preflight.json`
-for recovery. After a disk cleanup failure, detach only the batch-owned
-`scratch.vhd` identified in that row's DiskPart logs.
+The launcher tries to stop and delete a failed or timed-out task and
+restore its journal over SSH. The restore performs VHD cleanup over SSH
+and uses a separate on-demand task in the original user's interactive
+session for audio and cursor recovery. If connectivity, sign-in or the
+lock screen prevents recovery, leave the journal and retry when the
+same user is signed in and unlocked.
+
+```powershell
+.\scripts\live-batch-remote.ps1 -Restore <request-id> -RemoteRoot C:\Users\kaank\mdcap-batch
+.\scripts\live-batch-remote.ps1 -Resume <request-id> -RemoteRoot C:\Users\kaank\mdcap-batch
+.\scripts\live-batch.ps1 -Restore <path-to-timestamped-run>
+```
+
+The launcher rejects a missing request under the supplied remote root.
+A pending `restore.json` records audio roles, the physical cursor position
+and each batch VHD and mount before use. Successful recovery renames it to
+`restored.json`. An ordinary local launch checks for stale journals in the
+same output directory. The per-thread keep-awake request expires with the
+task process, including after a forced stop. Disk cleanup retries unmount,
+detach, image removal and mount removal separately, and sweeps the run's
+VHD journal at exit and on restore.
 
 ### Read the evidence
 
@@ -148,9 +177,8 @@ on the machine.
   proxy. A zero-CPU sample covers half the ten-minute DESIGN target.
   Thread churn may leave wakeup counts incomplete. Allocation ownership
   for GPU devices, window bitmaps and fonts needs separate inspection.
-- ffprobe checks that the kept clip decodes. Edge uses its own profile and
-  reports a positive video clock in its app-window title. Legacy Windows
-  Media Player is launched via command line and remains a hand-check.
+- ffprobe checks that the kept clip decodes. A review row identifies the
+  source clip for manual playback in Edge and Windows Media Player.
 - A/B and AcquireOnly report used, startup copy, fresh and copy-mismatch
   counts. BitBlt compares the RGB bytes of each per-output capture with its
   crop from a virtual-desktop capture. If successive per-output captures

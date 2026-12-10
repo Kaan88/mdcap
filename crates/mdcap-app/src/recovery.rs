@@ -27,9 +27,14 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
     let mut library = None;
     let mut instance = None;
     let mut offer_ack = false;
+    let mut no_completion = false;
     while let Some(flag) = args.next() {
         if flag == OFFER_ACK_ARG && !offer_ack {
             offer_ack = true;
+            continue;
+        }
+        if flag == "--no-completion" && !no_completion {
+            no_completion = true;
             continue;
         }
         match (flag.to_str(), args.next()) {
@@ -44,13 +49,15 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
         }
     }
     // A named helper is for isolated tests and must be given its own library.
-    if instance.is_some() && library.is_none() {
+    if instance.is_some() && library.is_none()
+        || no_completion && (instance.is_none() || offer_ack)
+    {
         return exit::BAD_ARGUMENTS;
     }
     // Recovered clips are copied to the user's Videos folder only for the user's own library
     // (or, for a test instance, into its own library). Another library named without an
     // instance is recovered but not completed.
-    let complete = instance.is_some() || library.is_none();
+    let complete = !no_completion && (instance.is_some() || library.is_none());
     let mut out = io::stdout().lock();
     let result = library
         .map_or_else(mdcap_library::default_root, Ok)

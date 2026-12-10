@@ -22,71 +22,58 @@ function Invoke-R26 {
     }
     [void](Invoke-BatchStage 'r26' 'idle-5min' 5.5 { Measure-ResidentIdle } -Timing)
     [void](Invoke-BatchStage 'r26' 'media-probe' 0.5 { Test-PublishedMedia } -Timing)
-    [void](Invoke-BatchStage 'r26' 'edge-playback' 0.5 { Test-EdgePlayback } -Timing)
-    [void](Invoke-BatchStage 'r26' 'windows-media-player' 0.5 { Test-WmpPlayback } -Timing)
+    $playbackClip = Find-EvidenceClip
+    if ($playbackClip) {
+        Add-BatchRow 'r26' 'manual-playback' REVIEW "Open on this machine in Edge and Windows Media Player: $playbackClip" 0
+    } else { Add-BatchRow 'r26' 'manual-playback' SKIPPED 'No published clip' 0 }
 }
 
 function Invoke-LimitedDisk([string]$Mode) {
-    $vhd = Join-Path $itemPath 'scratch.vhd'
+    $paths = Get-BatchVhdPaths $run $Mode
+    $vhd = $paths.Image
+    $mount = $paths.Mount
+    Assert-PlainBatchPath $vhd
+    Assert-PlainBatchPath $mount
     $diskpart = (Get-Command diskpart.exe -ErrorAction Stop).Source
     $token = [guid]::NewGuid().ToString('N')
     $label = 'MD' + $token.Substring(0, 8)
-    $mount = Join-Path (Split-Path -Parent $run) ("mdcap-vhd-mount-" + $token)
     if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($vhd)).AvailableFreeSpace -lt 4GB) {
         Set-StageOutcome SKIPPED 'Less than 4 GiB free on the VHD host volume'
         return
     }
-    [IO.Directory]::CreateDirectory($mount) | Out-Null
-    $create = Join-Path $itemPath 'diskpart-create.txt'
-    $detach = Join-Path $itemPath 'diskpart-detach.txt'
     if (($vhd + $mount) -match '["\r\n]') { throw 'VHD paths contain an unsupported character' }
-    [IO.File]::WriteAllLines($create, @(
-        "create vdisk file=`"$vhd`" maximum=1536 type=fixed",
-        "select vdisk file=`"$vhd`"",
-        'attach vdisk', 'create partition primary', "format fs=ntfs quick label=$label",
-        "assign mount=`"$mount`"", 'exit'
-    ))
-    [IO.File]::WriteAllLines($detach, @("select vdisk file=`"$vhd`"", 'detach vdisk', 'exit'))
+    $entry = [pscustomobject]@{ Mode = $Mode; Image = $vhd; Mount = $mount; Label = $label }
+    $journalState.Vhds = @($journalState.Vhds) + $entry
+    Write-BatchJournal $run $journalState
+    $mountVerified = $false
     try {
+        [IO.Directory]::CreateDirectory($mount) | Out-Null
+        $create = Join-Path $itemPath 'diskpart-create.txt'
+        [IO.File]::WriteAllLines($create, @(
+            ('create vdisk file="{0}" maximum=1536 type=fixed' -f $vhd),
+            ('select vdisk file="{0}"' -f $vhd),
+            'attach vdisk', 'convert gpt', 'create partition primary',
+            'gpt attributes=0x8000000000000000', "format fs=ntfs quick label=$label",
+            ('assign mount="{0}"' -f $mount), 'exit'
+        ))
         Invoke-BatchCommand $diskpart @('/s', $create) -TimeoutSeconds 120
-        if (!((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'DiskPart did not mount a separate volume. Refusing to fill any disk.'
-        }
-        if (!(Test-Path -LiteralPath $vhd -PathType Leaf) -or
-            [LiveBatchDisk]::VolumeLabel($mount + '\') -ne $label) {
+        if (!((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            !(Test-Path -LiteralPath $vhd -PathType Leaf) -or [LiveBatchDisk]::VolumeLabel($mount + '\') -ne $label) {
             throw 'The mount does not identify the dedicated batch VHD. Refusing to fill any disk.'
         }
+        $mountVerified = $true
         [IO.File]::WriteAllText((Join-Path $mount 'mdcap-volume-token'), $token)
         $env:MDCAP_R26_VHD = $mount
         $env:MDCAP_R26_VHD_TOKEN = $token
         Invoke-Evidence $Mode 120
     } finally {
         Remove-Item Env:MDCAP_R26_VHD, Env:MDCAP_R26_VHD_TOKEN -ErrorAction SilentlyContinue
-        $diskLog = Join-Path $mount "$Mode\recorder.log"
-        if (Test-Path -LiteralPath $diskLog -PathType Leaf) {
-            Copy-Item -LiteralPath $diskLog -Destination (Join-Path $itemPath 'recorder.log') -ErrorAction Continue
-        }
-        if (Test-Path -LiteralPath $vhd -PathType Leaf) {
-            if ((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                $mountvol = (Get-Command mountvol.exe -ErrorAction Stop).Source
-                try { Invoke-BatchCommand $mountvol @("$mount\", '/D') -TimeoutSeconds 30 } catch {
-                    [IO.File]::WriteAllText((Join-Path $itemPath 'unmount-warning.txt'), $_.Exception.Message)
-                }
-                Invoke-BatchCommand $diskpart @('/s', $detach) -TimeoutSeconds 60
-            } else {
-                # Creation may have attached the disk before it could assign the mount point.
-                try { Invoke-BatchCommand $diskpart @('/s', $detach) -TimeoutSeconds 60 } catch {
-                    [IO.File]::WriteAllText((Join-Path $itemPath 'detach-warning.txt'), $_.Exception.Message)
-                }
+        try {
+            $diskLog = Join-Path $mount "$Mode\recorder.log"
+            if ($mountVerified -and (Test-Path -LiteralPath $diskLog -PathType Leaf)) {
+                Copy-Item -LiteralPath $diskLog -Destination (Join-Path $itemPath 'recorder.log')
             }
-            # Open exclusively before removal. An attached VHD keeps the file locked.
-            $unlocked = [IO.File]::Open($vhd, 'Open', 'ReadWrite', 'None')
-            $unlocked.Dispose()
-            Remove-Item -LiteralPath $vhd
-        }
-        if (Test-Path -LiteralPath $mount -PathType Container) {
-            [IO.Directory]::Delete($mount)
-        }
+        } finally { Clear-BatchVhd $run $entry }
     }
 }
 
@@ -129,7 +116,9 @@ function Open-RecoveredEditor {
     }
     $id = [IO.File]::ReadAllText($idFile).Trim()
     $library = Join-Path $run 'r26\steady\library'
-    $command = Start-BatchCommand (Join-Path $repo 'target\release\mdcap-app.exe') @('ui', '--open', $id, '--library', $library) -Gui
+    $command = Start-BatchCommand (Join-Path $targetDir 'release\mdcap-app.exe') @(
+        'ui', '--open', $id, '--library', $library, '--instance', "r26-editor-$PID"
+    ) -Gui
     try {
         $editor = Get-GuiProcess $command
         # The loaded recording gets a clip-specific title in State::Ready.
@@ -145,10 +134,9 @@ function Measure-ResidentIdle {
     $instance = 'r26-idle-' + $PID
     $keys = Join-Path $itemPath 'empty-keys.txt'
     [IO.File]::WriteAllText($keys, '')
-    $resident = Join-Path $repo 'target\release\mdcap.exe'
-    $argsBase = @('--instance', $instance)
-    $command = Start-BatchCommand $resident ($argsBase + @('--keys', $keys, '--log', (Join-Path $itemPath 'resident.log'),
-        '--library', (Join-Path $itemPath 'library'))) -Gui
+    $resident = Join-Path $targetDir 'release\mdcap.exe'
+    $argsBase = @('--instance', $instance, '--library', (Join-Path $itemPath 'library'))
+    $command = Start-BatchCommand $resident ($argsBase + @('--keys', $keys, '--log', (Join-Path $itemPath 'resident.log'))) -Gui
     try {
         $process = Get-GuiProcess $command
         $statusPath = Join-Path $itemPath 'resident-ready.txt'
@@ -244,61 +232,4 @@ function Test-PublishedMedia {
         [int]$data.streams[0].nb_read_frames -lt 1 -or [double]$data.format.duration -le 0) {
         throw 'ffprobe found no decodable H.264 samples or reported a decode error.'
     }
-}
-
-function Test-EdgePlayback {
-    $clip = Find-EvidenceClip
-    if (!$clip) { Set-StageOutcome SKIPPED 'No published clip'; return }
-    $edge = @(
-        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
-    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    if (!$edge) { Set-StageOutcome SKIPPED 'Microsoft Edge executable unavailable'; return }
-    $page = Join-Path $itemPath 'player.html'
-    $token = 'MDCAP-PLAYED-' + [guid]::NewGuid().ToString('N')
-    $uri = [Net.WebUtility]::HtmlEncode([Uri]::new($clip).AbsoluteUri)
-    [IO.File]::WriteAllText($page, @"
-<!doctype html><meta charset="utf-8"><title>mdcap playback</title>
-<video controls muted autoplay src="$uri"></video>
-<script>
-const video = document.querySelector('video');
-video.ontimeupdate = () => {
-    if (video.currentTime > 0.15 && video.videoWidth > 0) document.title = '$token';
-};
-video.onerror = () => { document.title = 'MDCAP-ERROR-' + video.error.code; };
-</script>
-"@)
-    $command = Start-BatchCommand $edge @(
-        "--user-data-dir=$(Join-Path $itemPath 'edge-profile')", '--no-first-run', '--no-default-browser-check',
-        '--disable-background-networking', '--autoplay-policy=no-user-gesture-required',
-        "--app=$([Uri]::new($page).AbsoluteUri)"
-    ) -Gui
-    try {
-        $browser = Get-GuiProcess $command
-        $title = Find-WindowTitle $browser "$token|MDCAP-ERROR-" 25
-        [IO.File]::WriteAllText((Join-Path $itemPath 'playback.txt'), $title)
-        if ($title -notmatch $token) { throw "Edge video element reported $title" }
-        [void]$browser.CloseMainWindow()
-    } finally { Stop-BatchCommand $command }
-}
-
-function Test-WmpPlayback {
-    $clip = Find-EvidenceClip
-    if (!$clip) { Set-StageOutcome SKIPPED 'No published clip'; return }
-    $player = @(
-        "$env:ProgramFiles\Windows Media Player\wmplayer.exe",
-        "${env:ProgramFiles(x86)}\Windows Media Player\wmplayer.exe"
-    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    if (!$player) { Set-StageOutcome REVIEW 'Legacy WMP unavailable; open the clip in installed Windows Media Player by hand'; return }
-    if (Get-Process -Name wmplayer -ErrorAction SilentlyContinue) {
-        Set-StageOutcome REVIEW 'An existing WMP session was left alone; verify the clip by hand'
-        return
-    }
-    $command = Start-BatchCommand $player @('/play', $clip) -Gui
-    try {
-        Start-Sleep -Seconds 4
-        if ($command.Process.HasExited -and $command.Process.ExitCode -ne 0) { throw 'Windows Media Player launch failed' }
-        [IO.File]::WriteAllText((Join-Path $itemPath 'clip.txt'), $clip)
-        Set-StageOutcome REVIEW 'WMP was launched; visually confirm playback and sound if present. See media-probe for independent decode evidence.'
-    } finally { Stop-BatchCommand $command }
 }

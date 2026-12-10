@@ -90,6 +90,7 @@ impl Read for Reader {
 struct Recorder {
     child: Child,
     root: PathBuf,
+    instance: String,
     pipe: String,
     conn: Option<PipeConn>,
     incoming: mpsc::Receiver<FromRecorder>,
@@ -141,6 +142,7 @@ impl Recorder {
         let mut recorder = Self {
             child,
             root,
+            instance: instance.to_owned(),
             pipe,
             conn: None,
             incoming: mpsc::channel().1,
