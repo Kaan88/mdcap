@@ -1208,6 +1208,48 @@ fn endpoint_mix(device: &IMMDevice) -> windows::core::Result<(u32, u16)> {
     }
 }
 
+fn endpoint_friendly_name(device: &IMMDevice) -> windows::core::Result<String> {
+    use windows::Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+    };
+    // SAFETY: The property and the string returned by the conversion have separate owners.
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ)?;
+        let mut value = store.GetValue(&PKEY_Device_FriendlyName)?;
+        let name = PropVariantToStringAlloc(&value);
+        let cleared = PropVariantClear(&mut value);
+        let name = name?;
+        let owned = String::from_utf16_lossy(name.as_wide());
+        CoTaskMemFree(Some(name.0.cast()));
+        cleared?;
+        Ok(owned)
+    }
+}
+
+fn check_r17_render_reference(name: &str, tap_offset: f64) -> Result<(), String> {
+    let name_upper = name.to_ascii_uppercase();
+    if ["CABLE", "VIRTUAL"].iter().any(|part| name_upper.contains(part)) {
+        println!(
+            "REVIEW: virtual endpoint, render timing unverifiable ({name}, {tap_offset:+.3} ms)"
+        );
+    } else if tap_offset.abs() > 20.0 {
+        return Err(format!(
+            "R17 endpoint {name:?}: render and loopback differ by {tap_offset:+.3} ms"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn r17_checks_render_disagreement_except_on_known_virtual_endpoints() {
+    assert!(check_r17_render_reference("Speakers (Realtek)", -20.0).is_ok());
+    assert!(check_r17_render_reference("Speakers (Realtek)", -20.01).is_err());
+    assert!(check_r17_render_reference("HDMI (NVIDIA)", 90.0).is_err());
+    assert!(check_r17_render_reference("CABLE In 16ch", 90.0).is_ok());
+    assert!(check_r17_render_reference("Example Virtual Output", 90.0).is_ok());
+}
+
 #[test]
 #[ignore = "requires two active render devices, FFmpeg and a Windows desktop with hardware H.264"]
 fn live_r17_default_render_change_keeps_one_track() {
@@ -1271,7 +1313,7 @@ fn loopback_click_uses_its_own_packet_stamp_and_mix_rate() {
 
 fn live_r17_switch(take: u32) {
     let _apartment = mdcap_media::sound::Apartment::enter().unwrap();
-    let (default, other, enumerator, old_mix, new_mix) = unsafe {
+    let (default, other, other_name, enumerator, old_mix, new_mix) = unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
         let current = enumerator
@@ -1282,26 +1324,29 @@ fn live_r17_switch(take: u32) {
         let endpoints = enumerator
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .unwrap();
-        let (other, new_mix) = (0..endpoints.GetCount().unwrap())
+        let (other, replacement, new_mix) = (0..endpoints.GetCount().unwrap())
             .filter_map(|i| {
                 let device = endpoints.Item(i).unwrap();
                 let id = endpoint_id(&device);
                 (id != original)
-                    .then(|| endpoint_mix(&device).ok().map(|mix| (id, mix)))
+                    .then(|| endpoint_mix(&device).ok().map(|mix| (id, device, mix)))
                     .flatten()
             })
-            .max_by_key(|(_, (rate, channels))| (*rate != old_mix.0, *channels != old_mix.1))
+            .max_by_key(|(_, _, (rate, channels))| (*rate != old_mix.0, *channels != old_mix.1))
             .expect("a second active render endpoint with an available mix format");
         let clsid = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
         let policy = CoCreateInstance(&clsid, None, CLSCTX_ALL).expect("IPolicyConfig");
         (
             DefaultRender { policy, original },
             other,
+            endpoint_friendly_name(&replacement)
+                .expect("replacement render endpoint friendly name"),
             enumerator,
             old_mix,
             new_mix,
         )
     };
+    println!("R17 switch {take}: replacement render endpoint {other_name:?}");
     let display = mdcap_capture::displays()
         .unwrap()
         .into_iter()
@@ -1356,9 +1401,6 @@ fn live_r17_switch(take: u32) {
         "R17 independent loopback: period {period:?}, delivery bound {allowance:?}, \
          first usable packet QPC {first:?}, click offset from render clock {tap_offset:+.3} ms"
     );
-    if tap_offset.abs() > 20.0 {
-        println!("R17 render and loopback references disagree by more than 20 ms; physical output timing is unverified");
-    }
     reference.loopback_click = Some(tap_click);
     recorder.request(Command::SetDesired {
         selection,
@@ -1420,4 +1462,5 @@ fn live_r17_switch(take: u32) {
         &reference,
         &format!("R17 switch {take}, {old_mix:?} to {new_mix:?}"),
     );
+    check_r17_render_reference(&other_name, tap_offset).unwrap_or_else(|error| panic!("{error}"));
 }

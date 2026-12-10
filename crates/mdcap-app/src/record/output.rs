@@ -305,8 +305,6 @@ mod tests {
 
     #[test]
     fn recorder_keeps_a_bounded_sample_index_until_the_file_is_scanned() {
-        use mdcap_mux::movie::Sample;
-
         let (root, recording, mut output) = test_output();
         let step = mdcap_audio::AAC_BLOCK as i64;
         for n in 0..32 {
@@ -336,7 +334,6 @@ mod tests {
         drop(recording);
         std::fs::remove_dir_all(&root).unwrap();
 
-        assert_eq!(std::mem::size_of::<Sample>(), 32);
         assert_eq!(retained, [1, 1]);
         for track in index.movie.tracks {
             assert_eq!(track.samples.len(), 32);

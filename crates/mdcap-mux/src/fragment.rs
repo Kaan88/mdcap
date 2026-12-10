@@ -526,6 +526,14 @@ impl FragmentWriter {
         if self.finished || (self.video.is_empty() && self.checkpoint.is_none()) {
             return Ok(Vec::new());
         }
+        if self.video.is_empty()
+            && self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| end_time < checkpoint.input_end)
+        {
+            return Err(Error::Malformed("video checkpoint cannot move backwards"));
+        }
         let relative_end = end_time.saturating_sub(self.origin);
         let end_ticks = movie::from_100ns(relative_end, VIDEO_TIMESCALE);
         let audio_end = movie::from_100ns(relative_end, self.audio_rate);
@@ -553,9 +561,6 @@ impl FragmentWriter {
                 .ok_or(Error::Malformed("invalid video checkpoint end"))?;
             last.duration = Some(duration);
         } else if let Some(checkpoint) = &self.checkpoint {
-            if end_time < checkpoint.input_end {
-                return Err(Error::Malformed("video checkpoint cannot move backwards"));
-            }
             if end_ticks > checkpoint.end_ticks {
                 boundary = Some(end_ticks);
             }

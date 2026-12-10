@@ -886,11 +886,9 @@ fn late_aac_straddler_drops_without_blocking_resumed_packet() {
     );
 }
 
-#[test]
-fn finish_without_resume_key_keeps_resumed_sound_and_extends_the_picture() {
+fn finish_without_resume_key(mut w: FragmentWriter) -> Vec<u8> {
     let key = h264_key();
     let aac = include_bytes!("../tests/fixtures/aac-lc.raw");
-    let mut w = h264_writer(true);
     let mut file = w.push_video(key_at(&key, 0)).unwrap();
     assert_eq!(w.push_audio(aac, 0), AudioOutcome::Accepted);
     file.extend(w.checkpoint(active_time(1)).unwrap());
@@ -915,6 +913,12 @@ fn finish_without_resume_key_keeps_resumed_sound_and_extends_the_picture() {
     );
     assert_eq!(w.dropped_audio(), 0);
     assert_eq!(w.trimmed_audio(), 1);
+    file
+}
+
+#[test]
+fn finish_without_resume_key_keeps_resumed_sound_and_extends_the_picture() {
+    compare_index_modes(finish_without_resume_key);
 }
 
 #[test]
@@ -1165,10 +1169,15 @@ fn ffprobe_confirms_pause_resume_av_alignment() {
     }
 }
 
-#[test]
-fn second_checkpoint_advances_video_and_flushes_audio_before_resume() {
+fn compare_index_modes(record: impl Fn(FragmentWriter) -> Vec<u8>) {
+    let full = record(h264_writer(true));
+    let tail = record(h264_writer(true).with_index_tail());
+    assert_eq!(full.len(), tail.len());
+    assert!(full == tail, "full and bounded sample indexes produced different bytes");
+}
+
+fn second_checkpoint_recording(mut w: FragmentWriter, resume_block: u64) -> Vec<u8> {
     let key = h264_key();
-    let mut w = h264_writer(true);
     let mut file = w.push_video(key_at(&key, 0)).unwrap();
     file.extend(w.checkpoint(active_time(2)).unwrap());
     let aac = include_bytes!("../tests/fixtures/aac-lc.raw");
@@ -1187,6 +1196,10 @@ fn second_checkpoint_advances_video_and_flushes_audio_before_resume() {
     apply_duration_patches(&mut w, &mut file);
     file.extend(audio_only);
     assert!(w.checkpoint(active_time(4)).unwrap().is_empty());
+    assert_eq!(
+        w.checkpoint(movie::to_100ns(1536, 48_000)),
+        Err(Error::Malformed("video checkpoint cannot move backwards"))
+    );
     let recovered = crate::scan::scan(&file);
     assert_eq!(recovered.fragments, 3);
     assert_eq!(recovered.duration_100ns, active_time(4));
@@ -1198,20 +1211,33 @@ fn second_checkpoint_advances_video_and_flushes_audio_before_resume() {
     assert_eq!((frags[2].trafs[0].0, frags[2].trafs[0].1), (1, 7680));
     assert!(frags[2].trafs[0].2.is_empty());
     assert_eq!((frags[2].trafs[1].0, frags[2].trafs[1].1), (2, 1024));
-    file.extend(w.push_video(key_at(&key, active_time(4))).unwrap());
-    assert_eq!(
-        w.push_audio(aac, active_time(4)),
-        crate::fragment::AudioOutcome::Accepted
-    );
-    file.extend(w.finish(Some(active_time(5))));
-    assert_eq!(w.late_resumes(), 0);
+    let resume = w.push_video(key_at(&key, active_time(resume_block))).unwrap();
+    let late = resume_block > 4;
+    assert_eq!(apply_duration_patches(&mut w, &mut file), usize::from(late));
+    file.extend(resume);
+    for i in 4..=resume_block {
+        assert_eq!(w.push_audio(aac, active_time(i)), AudioOutcome::Accepted);
+    }
+    file.extend(w.finish(Some(active_time(resume_block + 1))));
+    assert_eq!(w.late_resumes(), u64::from(late));
     assert_eq!(w.skipped(), 0);
     assert_eq!(
         crate::scan::scan(&file).movie.unwrap().tracks[1]
             .samples
             .len(),
-        5
+        resume_block as usize + 1
     );
+    file
+}
+
+#[test]
+fn second_checkpoint_advances_video_and_flushes_audio_before_resume() {
+    compare_index_modes(|writer| second_checkpoint_recording(writer, 4));
+}
+
+#[test]
+fn late_resume_after_a_boundary_only_fragment_matches_the_full_index() {
+    compare_index_modes(|writer| second_checkpoint_recording(writer, 6));
 }
 
 #[test]
@@ -1682,18 +1708,8 @@ fn ffprobe_reads_the_written_files() {
     }
 }
 
-#[test]
-fn held_samples_stay_far_below_the_scan_fragment_cap() {
+fn forced_cut_recording(mut w: FragmentWriter, held_limit: usize) -> Vec<u8> {
     let fr = frames(Codec::H264, 2, 2, 60, false);
-    let mut w = FragmentWriter::new(
-        VideoFormat {
-            codec: Codec::H264,
-            colour: Default::default(),
-        },
-        Some(&ASC[..]),
-        Cutting::Caller,
-    )
-    .unwrap();
     let push = |w: &mut FragmentWriter, i: i64, key: bool| {
         let data = if key { &fr[0].data } else { &fr[1].data };
         w.push_video(VideoSample {
@@ -1706,15 +1722,17 @@ fn held_samples_stay_far_below_the_scan_fragment_cap() {
     };
     let mut file = push(&mut w, 0, true).unwrap();
     let mut i = 1;
-    while w.video.len() < MAX_HELD_SAMPLES {
+    while w.video.len() < held_limit {
         file.extend(push(&mut w, i, false).unwrap());
         i += 1;
     }
-    assert!(push(&mut w, i, false).is_err());
-    assert_eq!(
-        w.push_audio(&[1, 2, 3], i * 1000),
-        AudioOutcome::Dropped(AudioDrop::TooManyHeld)
-    );
+    if held_limit == MAX_HELD_SAMPLES {
+        assert!(push(&mut w, i, false).is_err());
+        assert_eq!(
+            w.push_audio(&[1, 2, 3], i * 1000),
+            AudioOutcome::Dropped(AudioDrop::TooManyHeld)
+        );
+    }
     // The next key cuts even though the caller never asked to.
     i += 1;
     file.extend(push(&mut w, i, true).unwrap());
@@ -1724,6 +1742,17 @@ fn held_samples_stay_far_below_the_scan_fragment_cap() {
     assert_eq!((s.problem, s.fragments), (None, 2));
     assert_eq!(
         s.movie.unwrap().video().unwrap().samples.len(),
-        MAX_HELD_SAMPLES + 1
+        held_limit + 1
     );
+    file
+}
+
+#[test]
+fn held_samples_stay_far_below_the_scan_fragment_cap() {
+    forced_cut_recording(h264_writer(true), MAX_HELD_SAMPLES);
+}
+
+#[test]
+fn forced_half_capacity_cut_matches_the_full_index() {
+    compare_index_modes(|writer| forced_cut_recording(writer, MAX_HELD_SAMPLES / 2));
 }

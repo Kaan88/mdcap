@@ -549,8 +549,10 @@ keeping a reference in view.
   sound level mark on the bar shows that sound is arriving. Measured in S5 with two test tones:
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
   0.6 ms within a run; the fixed offset between the loopback stamps and the render clock was
-  between about 5 and 13 ms and differed from run to run. **The recorder places sound by the
-  loopback stamps and accepts that offset**: in R15's live flash-and-click tests the sound sat
+  between about 5 and 13 ms and differed from run to run. On the Windows 11 laptop's Realtek
+  Speakers endpoint, loopback click timestamps were 16.3 to 17.0 ms after the render clock in
+  the editor preview test. **The recorder places sound by the loopback stamps and accepts that
+  offset.** In R15's live flash-and-click tests the sound sat
   about +9 ms (steady stream) or about +1 ms (stream started during the take) from the render
   clock, inside the 20 ms budget, which those tests check for display and region takes, live,
   finished and recovered. The recorder cannot see another program's render clock, so it does not

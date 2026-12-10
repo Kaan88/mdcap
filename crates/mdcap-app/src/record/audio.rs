@@ -680,6 +680,7 @@ struct Pcm {
     unusable_since: Option<i64>,
     next_output: u64,
     endpoint: Option<u64>,
+    log_first_replacement_packet: bool,
     last_packet_end: u64,
     gap_start: Option<u64>,
     device_gaps: u64,
@@ -704,6 +705,7 @@ impl Pcm {
             unusable_since: None,
             next_output: 0,
             endpoint: None,
+            log_first_replacement_packet: false,
             last_packet_end: 0,
             gap_start: None,
             device_gaps: 0,
@@ -748,6 +750,7 @@ impl Pcm {
         }
         let Some(format) = format else { return Ok(()) };
         self.endpoint = Some(generation);
+        self.log_first_replacement_packet = generation > 0;
         // Emit the old filter's remaining real frames, then discard its device fit and
         // sample history. The first new stamp positions the new stream on the same timeline.
         let step = f64::from(format.rate) / f64::from(RATE);
@@ -799,9 +802,7 @@ impl Pcm {
                         let end =
                             stamp + i64::from(packet.frames) * 10_000_000 / i64::from(self.rate);
                         let delay = now - end;
-                        if self.delay.is_none()
-                            && self.endpoint.is_some_and(|generation| generation > 0)
-                        {
+                        if std::mem::take(&mut self.log_first_replacement_packet) {
                             eprintln!(
                                 "record: replacement loopback first active packet QPC {stamp}, device frame {}, \
                                  {} frames, period {:.3} ms, delivered {:+.3} ms after stamped end",
@@ -1132,6 +1133,43 @@ mod tests {
             silent: false,
             samples,
         })
+    }
+
+    #[test]
+    fn replacement_packet_diagnostic_rearms_only_for_a_new_open_endpoint() {
+        let mut pcm = Pcm::new(RATE, GATE, PERIOD, UPPER);
+        let mut sink = |_: &[f32]| Ok(());
+        pcm.captured(
+            vec![endpoint(0, RATE), packet(0, 0, 0.25)],
+            GATE,
+            u64::MAX,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!pcm.log_first_replacement_packet);
+
+        pcm.captured(
+            vec![endpoint(1, RATE), packet(0, -100_000, 0.25)],
+            GATE,
+            u64::MAX,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(pcm.log_first_replacement_packet);
+        pcm.captured(
+            vec![packet(480, 100_000, 0.25)],
+            GATE + 300_000,
+            u64::MAX,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!pcm.log_first_replacement_packet);
+        pcm.captured(vec![endpoint(1, RATE)], GATE + 300_000, u64::MAX, &mut sink)
+            .unwrap();
+        assert!(!pcm.log_first_replacement_packet);
+        pcm.captured(vec![endpoint(2, RATE)], GATE + 300_000, u64::MAX, &mut sink)
+            .unwrap();
+        assert!(pcm.log_first_replacement_packet);
     }
 
     #[test]
