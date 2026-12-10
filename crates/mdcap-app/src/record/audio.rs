@@ -44,7 +44,7 @@ enum Control {
 pub(super) struct Audio {
     gate: Option<mpsc::Sender<i64>>,
     control: mpsc::Sender<Control>,
-    pub(super) packets: mpsc::Receiver<Message>,
+    packets: mpsc::Receiver<Message>,
     pub(super) config: Vec<u8>,
     pub(super) level: Arc<Level>,
     ring: Ring,
@@ -101,6 +101,13 @@ impl Audio {
                         };
                         match command {
                             Ok(Control::Resume(resume)) => {
+                                // The endpoint may have closed after the media worker checked it.
+                                // Seal the paused stream without feeding any PCM past the cut.
+                                if let Some(end) = paused
+                                    && capture.is_finished()
+                                {
+                                    break end;
+                                }
                                 process.resume(resume);
                                 paused = None;
                                 continue;
@@ -155,6 +162,7 @@ impl Audio {
                         process.fill_idle(now, &mut encode)?;
                     };
 
+                    let ended_while_paused = paused.is_some() && capture.is_finished();
                     let stopped = capture.stop();
                     if paused.is_none() {
                         let mut encode = |pcm: &[f32]| {
@@ -170,9 +178,13 @@ impl Audio {
                         encoder.finish().map_err(|e| diagnostic("drain AAC", e))?,
                     )?;
                     eprintln!("record: {}", process.summary());
-                    let warning = stopped
-                        .err()
-                        .map(|error| diagnostic("stop loopback", error));
+                    let warning = if ended_while_paused {
+                        Some(paused_endpoint_loss())
+                    } else {
+                        stopped
+                            .err()
+                            .map(|error| diagnostic("stop loopback", error))
+                    };
                     let _ = send.send(Message::Done(end, warning));
                     Ok(())
                 })();
@@ -219,7 +231,7 @@ impl Audio {
             .map(|(end, _)| end)
     }
 
-    pub(super) fn resume(&self, at: i64) -> Result<(), Reason> {
+    fn resume(&self, at: i64) -> Result<(), Reason> {
         self.control
             .send(Control::Resume(at))
             .map_err(|e| diagnostic("resume sound", e))
@@ -254,6 +266,7 @@ impl Audio {
                 Ok(Message::Failed(reason)) => return Err(reason),
                 Ok(Message::Paused(end)) if pause => return Ok((end, None)),
                 Ok(Message::Done(end, warning)) if !pause => return Ok((end, warning)),
+                Ok(Message::Done(_, Some(reason))) => return Err(reason),
                 Ok(_) => return Err(diagnostic(operation, "Unexpected audio boundary")),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(diagnostic(
@@ -265,6 +278,73 @@ impl Audio {
             }
         }
     }
+}
+
+/// Delivers a bounded batch. A worker or audio staging failure leaves video running.
+pub(super) fn poll(
+    audio: &mut Option<Audio>,
+    loss: &mut SoundLoss,
+    mut submit: impl FnMut(AacPacket) -> Result<(), Reason>,
+) {
+    let Some(worker) = audio else { return };
+    for _ in 0..PACKET_QUEUE {
+        let reason = match worker.packets.try_recv() {
+            Ok(Message::Packet(packet)) => match submit(packet) {
+                Ok(()) => continue,
+                Err(reason) => reason,
+            },
+            Ok(Message::Failed(reason) | Message::Done(_, Some(reason))) => reason,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Ok(Message::Done(..) | Message::Paused(_)) => {
+                diagnostic("audio worker", "Unexpected audio boundary")
+            }
+            Err(error) => diagnostic("audio worker", error),
+        };
+        *audio = None;
+        loss.lose(reason);
+        break;
+    }
+}
+
+pub(super) fn resume_after_pause(
+    audio: &mut Option<Audio>,
+    loss: &mut SoundLoss,
+    resume_qpc: i64,
+    end: u64,
+    submit: impl FnMut(AacPacket) -> Result<(), Reason>,
+) {
+    let Some(worker) = audio else { return };
+    worker.level.take();
+    if worker.capture_ended() {
+        let worker = audio.take().expect("paused audio worker");
+        worker.begin_stop(end);
+        if let Err(reason) = worker.drain(submit) {
+            eprintln!("record: {reason:?}");
+        }
+        loss.lose(paused_endpoint_loss());
+    } else if let Err(reason) = worker.resume(resume_qpc) {
+        *audio = None;
+        loss.lose(reason);
+    }
+}
+
+pub(super) fn paused_endpoint_loss() -> Reason {
+    diagnostic("capture loopback", "Loopback ended while paused")
+}
+
+#[cfg(test)]
+pub(super) fn fake_audio() -> (Audio, mpsc::SyncSender<Message>, mpsc::Receiver<i64>) {
+    let (gate, gated) = mpsc::channel();
+    let (send, packets) = mpsc::sync_channel(PACKET_QUEUE);
+    let audio = Audio {
+        gate: Some(gate),
+        control: mpsc::channel().0,
+        packets,
+        config: Vec::new(),
+        level: Arc::new(Level::default()),
+        ring: Ring::new(4800),
+    };
+    (audio, send, gated)
 }
 
 fn send_paused(send: &mpsc::SyncSender<Message>, end: u64) -> Result<(), Reason> {
@@ -547,9 +627,9 @@ fn clock_break(reason: BreakReason) -> mdcap_dsp::BreakReason {
     }
 }
 
-/// Why a take has no sound, and whether the user still has to learn it. The status has one
-/// reason slot that any later warning overwrites, so the loss is reported again after each
-/// other warning: the user always sees that the take continued without sound.
+/// Tracks the sound loss and whether it still needs reporting. The status has one reason
+/// slot, so most sound warnings are restored after an unrelated warning. Closure during
+/// pause is reported once across the pause check, resume and drain.
 #[derive(Default)]
 pub(super) struct SoundLoss {
     reason: Option<Reason>,
@@ -565,13 +645,21 @@ impl SoundLoss {
     }
 
     pub(super) fn lose(&mut self, reason: Reason) {
-        self.reason = Some(reason);
-        self.unreported = true;
+        if self.reason.as_ref() != Some(&reason) {
+            self.reason = Some(reason);
+            self.unreported = true;
+        }
     }
 
     /// Another warning took the status's reason slot.
     pub(super) fn overwritten(&mut self) {
-        self.unreported = self.reason.is_some();
+        if self
+            .reason
+            .as_ref()
+            .is_some_and(|reason| *reason != paused_endpoint_loss())
+        {
+            self.unreported = true;
+        }
     }
 
     /// The warning to send now, at most once per loss or overwrite.
@@ -831,20 +919,6 @@ mod tests {
         );
     }
 
-    fn fake_audio() -> (Audio, mpsc::SyncSender<Message>, mpsc::Receiver<i64>) {
-        let (gate, gated) = mpsc::channel();
-        let (send, packets) = mpsc::sync_channel(PACKET_QUEUE);
-        let audio = Audio {
-            gate: Some(gate),
-            control: mpsc::channel().0,
-            packets,
-            config: Vec::new(),
-            level: Arc::new(Level::default()),
-            ring: Ring::new(4800),
-        };
-        (audio, send, gated)
-    }
-
     #[test]
     fn pause_rejects_a_short_or_partial_encoder_block() {
         let block = |end_sample, discarded_samples| PauseBlock {
@@ -905,6 +979,42 @@ mod tests {
         let mut fine = SoundLoss::default();
         fine.overwritten();
         assert!(fine.report().is_none());
+    }
+
+    #[test]
+    fn resume_drains_closed_loopback_to_the_cut_and_warns_once() {
+        let end = 3 * AAC_BLOCK as u64;
+        for already_warned in [false, true] {
+            let (mut worker, send, _) = fake_audio();
+            let (control, commands) = mpsc::channel();
+            worker.control = control;
+            worker.ring.close();
+            let send_tail = thread::spawn(move || {
+                assert!(matches!(commands.recv_timeout(Duration::from_secs(1)),
+                    Ok(Control::Stop(at)) if at == end));
+                for start in [1024, 2048] {
+                    send.send(Message::Packet(aac(block_time(start)))).unwrap();
+                }
+                send.send(Message::Done(end, Some(paused_endpoint_loss())))
+                    .unwrap();
+            });
+            let mut audio = Some(worker);
+            let mut loss = SoundLoss::new(already_warned.then(paused_endpoint_loss));
+            let mut warnings = Vec::new();
+            warnings.extend(loss.report());
+            loss.overwritten();
+            let mut received = Vec::new();
+            resume_after_pause(&mut audio, &mut loss, GATE, end, |packet| {
+                received.push(packet.time_100ns);
+                Ok(())
+            });
+            send_tail.join().unwrap();
+            assert!(audio.is_none());
+            assert_eq!(received, [block_time(1024), block_time(2048)]);
+            warnings.extend(loss.report());
+            assert_eq!(warnings, [paused_endpoint_loss()]);
+            assert!(loss.report().is_none());
+        }
     }
 
     #[test]

@@ -463,6 +463,8 @@ keeping a reference in view.
    keeps running across it), only at stop, including stop while paused. The Paused reply accepts
    the command. The last-saved time shows when the checkpoint is recoverable. A crash can lose
    the AAC still buffered in the encoder (two blocks, or 42.7 ms, in the S4 measurement).
+   While paused, the worker checks target liveness and file progress at 5 Hz. WGC holds its
+   frame pool (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
    **Discard** asks once.
 5. The tray icon is red with the time while recording.
 

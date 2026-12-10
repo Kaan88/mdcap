@@ -207,8 +207,7 @@ mod tests {
         reader_frag::read_fragmented_index,
     };
 
-    #[test]
-    fn pause_before_first_idr_keeps_early_aac_and_video_start_delay() {
+    fn test_output() -> (PathBuf, StartedRecording, Output) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -228,28 +227,37 @@ mod tests {
             0,
         )
         .unwrap();
-        let mut output = Output::new(mux, file, events);
-        let packet = |start| AacPacket {
+        (root, recording, Output::new(mux, file, events))
+    }
+
+    fn packet(start: i64) -> AacPacket {
+        AacPacket {
             data: include_bytes!("../../../mdcap-mux/tests/fixtures/aac-lc.raw").to_vec(),
             start_sample: start,
             time_100ns: audio::block_time(start as u64),
-        };
+        }
+    }
+
+    fn key(time: i64) -> EncodedFrame {
+        EncodedFrame {
+            data: [
+                include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720.header").as_slice(),
+                include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720-idr.annexb").as_slice(),
+            ]
+            .concat(),
+            time,
+            key: true,
+            key_requested: true,
+        }
+    }
+
+    #[test]
+    fn pause_before_first_idr_keeps_early_aac_and_video_start_delay() {
+        let (root, recording, mut output) = test_output();
         let boundary = audio::block_time(2048);
         output.push_audio(packet(0)).unwrap();
         output.checkpoint(boundary).unwrap();
-        output
-            .push(&EncodedFrame {
-                data: [
-                    include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720.header").as_slice(),
-                    include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720-idr.annexb")
-                        .as_slice(),
-                ]
-                .concat(),
-                time: boundary,
-                key: true,
-                key_requested: true,
-            })
-            .unwrap();
+        output.push(&key(boundary)).unwrap();
         output.push_audio(packet(1024)).unwrap();
         output.push_audio(packet(2048)).unwrap();
         output.finish(Some(audio::block_time(3072))).unwrap();
@@ -268,6 +276,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 1024, 2048]
         );
+        drop(recording);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn full_startup_audio_buffer_disables_sound_and_keeps_video_recording() {
+        let (root, recording, mut output) = test_output();
+        let block = mdcap_audio::AAC_BLOCK as i64;
+        for n in 0..STARTUP_AUDIO_PACKETS {
+            output.push_audio(packet(n as i64 * block)).unwrap();
+        }
+        let end_sample = STARTUP_AUDIO_PACKETS as i64 * block;
+        let (worker, send, _) = audio::fake_audio();
+        send.send(audio::Message::Packet(packet(end_sample)))
+            .unwrap();
+        let mut worker = Some(worker);
+        let mut loss = audio::SoundLoss::default();
+        audio::poll(&mut worker, &mut loss, |packet| output.push_audio(packet));
+        assert!(worker.is_none());
+        assert_eq!(output.startup_audio.len(), STARTUP_AUDIO_PACKETS);
+        assert!(
+            matches!(loss.report(), Some(Reason::Diagnostic { operation, .. }) if operation == "stage AAC")
+        );
+        assert!(loss.report().is_none());
+
+        let first_key = audio::block_time(end_sample as u64);
+        output.push(&key(first_key)).unwrap();
+        let end = first_key + 2_000_000;
+        output.finish(Some(end)).unwrap();
+        assert!(output.close(&mut |_| {}, false).finished);
+        let index = read_fragmented_index(&mut std::fs::File::open(recording.part_path()).unwrap())
+            .unwrap();
+        assert_eq!(index.movie.video().unwrap().end_100ns(), end);
+        assert_eq!(index.movie.tracks[1].end(), end_sample as u64);
         drop(recording);
         std::fs::remove_dir_all(&root).unwrap();
     }

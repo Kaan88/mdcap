@@ -1,7 +1,7 @@
 //! Capture, pacing, encoding and durable fragment submission on the media worker.
 
 use super::*;
-use audio::{Audio, Message, Reorder, SoundLoss};
+use audio::{Audio, Reorder, SoundLoss};
 use display::{Change, DisplayWatch};
 use mdcap_capture::Clock;
 use mdcap_media::{
@@ -61,7 +61,6 @@ pub(super) struct Pipeline {
     clock: Clock,
     segment: Option<Segment>,
     paused_end: Option<i64>,
-    paused_sound_warning: bool,
     resume_key: Option<i64>,
     resume_key_in_flight: Option<i64>,
     encoder_pending: bool,
@@ -181,7 +180,6 @@ impl Pipeline {
             clock,
             segment: None,
             paused_end: None,
-            paused_sound_warning: false,
             resume_key: None,
             resume_key_in_flight: None,
             encoder_pending: false,
@@ -412,12 +410,14 @@ impl CapturePipeline for Pipeline {
             ))));
             self.sound_lost.overwritten();
         }
-        if let Some(audio) = &self.audio {
-            audio.level.take();
-            if let Err(reason) = audio.resume(segment.wall) {
-                self.lose_sound(reason);
-            }
-        }
+        audio::resume_after_pause(
+            &mut self.audio,
+            &mut self.sound_lost,
+            segment.wall,
+            audio::stop_boundary(end).0,
+            |packet| self.output.push_audio(packet),
+        );
+        self.report_audio_warning(notify);
         self.segment = Some(segment);
         self.paused_end = None;
         self.pacer.resume(end as u64);
@@ -458,7 +458,9 @@ impl CapturePipeline for Pipeline {
         {
             match audio.drain(|packet| self.output.push_audio(packet)) {
                 Ok((block, warning)) => {
-                    end = audio::block_time(block);
+                    // A loopback that ended at the pause cut can report an earlier end
+                    // when Stop arrives before the resume step consumes its final packets.
+                    end = video_end.max(audio::block_time(block));
                     if let Some(reason) = warning {
                         self.sound_lost.lose(reason);
                     }
@@ -545,13 +547,8 @@ impl Pipeline {
         }
         if let Some(audio) = &self.audio
             && audio.capture_ended()
-            && !self.paused_sound_warning
         {
-            self.paused_sound_warning = true;
-            self.sound_lost.lose(diagnostic(
-                "capture loopback",
-                "Loopback ended while paused",
-            ));
+            self.sound_lost.lose(audio::paused_endpoint_loss());
         }
         self.report_audio_warning(notify);
         match self.source.check_target() {
@@ -638,7 +635,10 @@ impl Pipeline {
             self.pacer.force_key();
         }
         if self.segment.is_some() {
-            self.poll_audio()?;
+            audio::poll(&mut self.audio, &mut self.sound_lost, |packet| {
+                self.reorder.audio_packet(&packet);
+                self.output.push_audio(packet)
+            });
         }
         if self.audio.is_none() {
             self.flush_reorder()?;
@@ -672,31 +672,6 @@ impl Pipeline {
         // Expire the bound even while video has produced no new output.
         while let Some(ready) = self.reorder.pop(now, self.audio.is_none()) {
             self.output.push(&ready)?;
-        }
-        Ok(())
-    }
-
-    fn poll_audio(&mut self) -> Result<(), Reason> {
-        let Some(audio) = &self.audio else {
-            return Ok(());
-        };
-        // Fixed work per step even when the audio worker is catching up.
-        for _ in 0..32 {
-            let reason = match audio.packets.try_recv() {
-                Ok(Message::Packet(packet)) => {
-                    self.reorder.audio_packet(&packet);
-                    self.output.push_audio(packet)?;
-                    continue;
-                }
-                Ok(Message::Failed(reason)) => reason,
-                Err(mpsc::TryRecvError::Empty) => return Ok(()),
-                Ok(Message::Done(..) | Message::Paused(_)) => {
-                    diagnostic("audio worker", "Unexpected audio boundary")
-                }
-                Err(error) => diagnostic("audio worker", error),
-            };
-            self.lose_sound(reason);
-            break;
         }
         Ok(())
     }
