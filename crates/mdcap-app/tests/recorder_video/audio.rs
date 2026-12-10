@@ -19,6 +19,14 @@ use windows::Win32::{
 };
 
 const RATE: u32 = 48_000;
+const CLICK_DURATION_MS: u32 = 5;
+const CLICK_FRAMES: u64 = (RATE * CLICK_DURATION_MS / 1000) as u64;
+
+fn click_wave(seconds: f64) -> f64 {
+    let phase = std::f64::consts::TAU * seconds;
+    let envelope = (1.0 - seconds * 1000.0 / f64::from(CLICK_DURATION_MS)).max(0.0);
+    ((phase * 2000.0).sin() + (phase * 3600.0).sin()) * envelope
+}
 
 struct Click {
     trigger: mpsc::Sender<()>,
@@ -79,6 +87,7 @@ impl Click {
             click: fitted.round() as i64,
             requested,
             shown,
+            loopback_click: None,
         }
     }
 }
@@ -91,11 +100,13 @@ struct Reference {
     requested: i64,
     /// The first composed picture with the flash (WGC `SystemRelativeTime`).
     shown: i64,
+    /// An independent WASAPI loopback timestamp, when the test measures one.
+    loopback_click: Option<i64>,
 }
 
 impl Reference {
     fn offset_ms(&self) -> f64 {
-        (self.click - self.shown) as f64 / 10_000.0
+        (self.loopback_click.unwrap_or(self.click) - self.shown) as f64 / 10_000.0
     }
 }
 
@@ -257,15 +268,23 @@ fn render_click(
             let clock: IAudioClock = client.GetService().unwrap();
             let frequency = clock.GetFrequency().unwrap() as f64;
             let capacity = client.GetBufferSize().unwrap();
+            if endpoint_id.is_some() {
+                let mut period = 0;
+                client.GetDevicePeriod(Some(&mut period), None).unwrap();
+                println!(
+                    "R17 render: {capacity} buffer frames, period {:.3} ms, maximum stream latency {:?} ms",
+                    period as f64 / 10_000.0,
+                    client.GetStreamLatency().ok().map(|latency| latency as f64 / 10_000.0),
+                );
+            }
             let write = |first: u64, count: u32, click: Option<u64>| {
                 let buffer = render.GetBuffer(count).unwrap().cast::<i16>();
                 for i in 0..count as usize {
                     let frame = first + i as u64;
                     let sample = if let Some(delta) = click.and_then(|at| frame.checked_sub(at))
-                        && delta < 240
+                        && delta < CLICK_FRAMES
                     {
-                        let phase = std::f64::consts::TAU * delta as f64 / 24.0;
-                        14_000.0 * phase.sin() * (1.0 - delta as f64 / 240.0)
+                        10_000.0 * click_wave(delta as f64 / f64::from(RATE))
                     } else if early {
                         220.0 * (std::f64::consts::TAU * (frame % 192) as f64 / 192.0).sin()
                     } else {
@@ -452,37 +471,59 @@ fn frame_luma(path: &Path, x: i32, y: i32) -> Vec<(u64, f64)> {
     frames
 }
 
-/// Locate the rendered 2 kHz burst before applying the onset threshold. An unrelated
-/// transient in system loopback can cross the threshold before our test signal.
-fn click_onset(pcm: &[i16]) -> Option<usize> {
-    const PERIOD: usize = 24;
-    const WINDOW: usize = 5 * PERIOD;
-    let weights: [(f64, f64); WINDOW] = std::array::from_fn(|index| {
-        (std::f64::consts::TAU * index as f64 / PERIOD as f64).sin_cos()
-    });
-    let (index, score) = pcm
-        .windows(WINDOW)
-        .step_by(PERIOD / 2)
-        .enumerate()
-        .map(|(index, samples)| {
-            let (sin, cos) = samples.iter().zip(weights.iter()).fold(
-                (0.0, 0.0),
-                |(s, c), (&sample, &(sin, cos))| {
-                    (s + f64::from(sample) * sin, c + f64::from(sample) * cos)
-                },
-            );
-            (index, sin.hypot(cos))
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    if score < 600.0 * WINDOW as f64 {
+#[derive(Debug)]
+struct ClickMatch {
+    sample: usize,
+    peak: u16,
+    correlation: f64,
+}
+
+/// Match the full 5 ms tapered two-tone waveform. Normalize by window energy so a loud
+/// notification cannot win on level alone. The search uses no video or reference timestamp.
+fn click_onset(pcm: &[i16], rate: u32) -> Option<ClickMatch> {
+    let width = (rate * CLICK_DURATION_MS / 1000) as usize;
+    if pcm.len() < width {
         return None;
     }
-    let peak_window = index * (PERIOD / 2);
-    let begin = peak_window.saturating_sub(PERIOD);
-    pcm[begin..peak_window + WINDOW]
+    let weights: Vec<_> = (0..width)
+        .map(|index| click_wave(index as f64 / f64::from(rate)))
+        .collect();
+    let template_energy: f64 = weights.iter().map(|w| w * w).sum();
+    let score = |samples: &[i16]| {
+        let (dot, energy) = samples.iter().zip(&weights).fold(
+            (0.0, 0.0),
+            |(dot, energy), (&sample, &weight)| {
+                let sample = f64::from(sample);
+                (dot + sample * weight, energy + sample * sample)
+            },
+        );
+        // Reject quiet windows even if encoder ringing happens to correlate with the marker.
+        if energy >= 600.0_f64.powi(2) * width as f64 {
+            dot.abs() / (energy * template_energy).sqrt()
+        } else {
+            0.0
+        }
+    };
+    // At 48 kHz the nearest coarse window is at most one sample from the true onset.
+    let step = (rate / 24_000).max(1) as usize;
+    let last = pcm.len() - width;
+    let best = (0..=last)
+        .step_by(step)
+        .map(|start| (start, score(&pcm[start..start + width])))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?
+        .0;
+    let (sample, correlation) = (best.saturating_sub(step - 1)..=(best + step - 1).min(last))
+        .map(|start| (start, score(&pcm[start..start + width])))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let peak = pcm[sample..sample + width]
         .iter()
-        .position(|x| x.unsigned_abs() > 1_800)
-        .map(|offset| begin + offset)
+        .map(|sample| sample.unsigned_abs())
+        .max()?;
+    (correlation >= 0.85 && peak > 1800).then_some(ClickMatch {
+        sample,
+        peak,
+        correlation,
+    })
 }
 
 #[test]
@@ -490,16 +531,67 @@ fn click_detection_ignores_an_earlier_louder_transient() {
     let mut pcm = vec![0; 1_500];
     pcm[100] = 32_000;
     for (index, sample) in pcm[600..840].iter_mut().enumerate() {
-        let phase = std::f64::consts::TAU * index as f64 / 24.0;
-        *sample = (14_000.0 * phase.sin() * (1.0 - index as f64 / 240.0)) as i16;
+        *sample = (10_000.0 * click_wave(index as f64 / f64::from(RATE))) as i16;
     }
-    assert_eq!(click_onset(&pcm), Some(601));
+    assert_eq!(click_onset(&pcm, RATE).unwrap().sample, 600);
 }
 
-/// Checks the clip's A/V offset against the reference: the click's render-clock time minus
-/// the flash's compositor time. The difference is the recorder's error plus the loopback
-/// stamps' own offset from the render clock (DESIGN S5: about 5 to 13 ms; the R15 note in
-/// docs/recorder-plan.md has the measured values).
+#[test]
+fn click_detection_rejects_a_louder_two_khz_sound_240_ms_before_the_marker() {
+    let first = 600;
+    let actual = first + (RATE as usize * 240 / 1000);
+    let mut pcm = vec![0; actual + 480];
+    for (i, sample) in pcm[first..first + 480].iter_mut().enumerate() {
+        *sample = (22_000.0 * (std::f64::consts::TAU * i as f64 / 24.0).sin()) as i16;
+    }
+    assert!(click_onset(&pcm, RATE).is_none());
+    for (i, sample) in pcm[actual..actual + 240].iter_mut().enumerate() {
+        *sample = (5000.0 * click_wave(i as f64 / f64::from(RATE))) as i16;
+    }
+    assert_eq!(click_onset(&pcm, RATE).unwrap().sample, actual);
+}
+
+#[test]
+fn click_signature_survives_aac_at_different_block_offsets() {
+    use mdcap_audio::{AAC_BLOCK, AacEncoder};
+    use mdcap_media::sound::AacDecoder;
+
+    for start in [AAC_BLOCK * 2 + 1, AAC_BLOCK * 3 - 31, AAC_BLOCK * 3 + 511] {
+        let mut encoder = AacEncoder::new().unwrap();
+        let mut decoder = AacDecoder::new(encoder.audio_specific_config(), RATE, 2).unwrap();
+        let pcm: Vec<_> = (0..AAC_BLOCK * 6)
+            .flat_map(|sample| {
+                let value = sample
+                    .checked_sub(start)
+                    .map_or(0.0, |i| 0.25 * click_wave(i as f64 / f64::from(RATE)))
+                    as f32;
+                [value; 2]
+            })
+            .collect();
+        let mut packets = encoder.push(&pcm).unwrap();
+        packets.extend(encoder.finish().unwrap());
+        let mut decoded = Vec::new();
+        for packet in packets.into_iter().filter(|p| p.start_sample >= 0) {
+            decoded.extend(
+                decoder
+                    .decode(&packet.data, packet.time_100ns, to_100ns(AAC_BLOCK as u64, RATE))
+                    .unwrap(),
+            );
+        }
+        decoded.extend(decoder.drain().unwrap());
+        let mono: Vec<_> = decoded
+            .iter()
+            .flat_map(|block| {
+                block.samples.as_chunks::<2>().0.iter().map(|&[l, r]| ((l + r) * 16_384.0) as i16)
+            })
+            .collect();
+        let marker = click_onset(&mono, RATE).expect("AAC should preserve the click signature");
+        assert!(marker.sample.abs_diff(start) <= 4, "expected {start}, found {marker:?}");
+    }
+}
+
+/// Checks the clip against an independently captured flash and click. A render-clock
+/// reference also includes the endpoint's offset between the render and loopback stamps.
 fn check_av(
     path: &Path,
     movie: &Movie,
@@ -508,7 +600,7 @@ fn check_av(
     first_click_sample: u64,
     reference: &Reference,
     label: &str,
-) {
+) -> f64 {
     let (x, y) = (xy, xy);
     let video = movie.video().unwrap();
     let audio = audio_track(movie);
@@ -553,11 +645,17 @@ fn check_av(
         );
     }
     let start = first_click_sample as usize;
-    let click = pcm
-        .get(start..)
-        .and_then(click_onset)
-        .map(|onset| start + onset)
-        .unwrap_or_else(|| panic!("{label}: no decoded click energy at or after sample {start}"));
+    let search = pcm.get(start..).unwrap_or_default();
+    let search_peak = search.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+    let marker = click_onset(search, RATE).unwrap_or_else(|| {
+        panic!("{label}: no decoded click signature, first_click_sample={start}, search_peak={search_peak}")
+    });
+    let click = start + marker.sample;
+    println!(
+        "{label}: click onset sample={click}, first_click_sample={start}, peak={}, \
+         search_peak={search_peak}, waveform correlation={:.3}",
+        marker.peak, marker.correlation,
+    );
     let flash = to_100ns(video.samples[flash].time, video.timescale);
     let click = to_100ns(click as u64, RATE);
     let offset = (click - flash) as f64 / 10_000.0;
@@ -569,6 +667,7 @@ fn check_av(
         (reference.shown - reference.requested) as f64 / 10_000.0,
     );
     assert!(error.abs() <= 20.0, "{label}: A/V error {error:+.3} ms");
+    error
 }
 
 fn live_sound(region: bool) {
@@ -886,7 +985,10 @@ fn live_r16b_window_minimize_restore_resume() {
     assert!(luma[resumed_index].1 > 235.0, "first resumed picture was stale");
     let decoded = decoded_sound(&clip);
     assert_eq!(decoded.len() as u64, audio.end());
-    assert_eq!(click_onset(&decoded), None, "the pause-only signal leaked into the clip");
+    assert!(
+        click_onset(&decoded, RATE).is_none(),
+        "the pause-only signal leaked into the clip"
+    );
     assert!(audio.samples.windows(2).all(|pair| {
         pair[0].time + u64::from(pair[0].duration) == pair[1].time
     }));
@@ -1198,6 +1300,73 @@ fn endpoint_mix(device: &IMMDevice) -> windows::core::Result<(u32, u16)> {
     }
 }
 
+fn endpoint_friendly_name(device: &IMMDevice) -> windows::core::Result<String> {
+    use windows::Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+    };
+    // SAFETY: The property and the string returned by the conversion have separate owners.
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ)?;
+        let mut value = store.GetValue(&PKEY_Device_FriendlyName)?;
+        let name = PropVariantToStringAlloc(&value);
+        let cleared = PropVariantClear(&mut value);
+        let name = name?;
+        let owned = String::from_utf16_lossy(name.as_wide());
+        CoTaskMemFree(Some(name.0.cast()));
+        cleared?;
+        Ok(owned)
+    }
+}
+
+fn check_r17_render_reference(
+    name: &str,
+    endpoint_id: &str,
+    virtual_endpoint_id: Option<&str>,
+    tap_offset: f64,
+    clip_error_against_loopback: f64,
+) -> Result<(), String> {
+    if virtual_endpoint_id.is_some_and(|id| endpoint_id.eq_ignore_ascii_case(id)) {
+        println!(
+            "REVIEW: virtual endpoint, render timing unverifiable ({name}, {tap_offset:+.3} ms)"
+        );
+        return Ok(());
+    }
+    if tap_offset.abs() > 20.0 {
+        return Err(format!(
+            "R17 endpoint {name:?}: render and loopback differ by {tap_offset:+.3} ms"
+        ));
+    }
+    // The clip error subtracts the loopback click time relative to the flash.
+    // Adding loopback minus render changes the reference to the render clock.
+    let clip_error_against_render = clip_error_against_loopback + tap_offset;
+    if clip_error_against_render.abs() > 20.0 {
+        return Err(format!(
+            "R17 endpoint {name:?}: clip A/V error against render {clip_error_against_render:+.3} ms"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn r17_checks_signed_clip_error_against_hardware_render_clock() {
+    let check = |tap, clip| check_r17_render_reference("Speakers", "hardware-id", None, tap, clip);
+    assert!(check(16.0, 4.0).is_ok());
+    assert!(check(16.0, -10.0).is_ok());
+    assert!(check(-16.0, 10.0).is_ok());
+    assert!(check(16.0, 10.0).unwrap_err().contains("+26.000 ms"));
+    assert!(check(-16.0, -10.0).unwrap_err().contains("-26.000 ms"));
+    assert!(check(20.01, -10.0).is_err());
+}
+
+#[test]
+fn r17_exempts_only_the_explicit_endpoint_id() {
+    let check = |name, id, exempt| check_r17_render_reference(name, id, exempt, 90.0, 0.0);
+    assert!(check("USB Cable Speakers", "physical-id", None).is_err());
+    assert!(check("CABLE Input", "physical-id", Some("virtual-id")).is_err());
+    assert!(check("Renamed Speakers", "virtual-id", Some("VIRTUAL-ID")).is_ok());
+}
+
 #[test]
 #[ignore = "requires two active render devices, FFmpeg and a Windows desktop with hardware H.264"]
 fn live_r17_default_render_change_keeps_one_track() {
@@ -1210,9 +1379,59 @@ fn live_r17_default_render_change_keeps_one_track() {
     }
 }
 
+fn loopback_click_qpc(entries: Vec<mdcap_audio::Entry>, rate: u32) -> i64 {
+    let mut pcm = Vec::new();
+    let mut stamps = Vec::new();
+    for entry in entries {
+        if let mdcap_audio::Entry::Packet(packet) = entry {
+            stamps.push((pcm.len(), packet.qpc));
+            pcm.extend(packet.samples.as_chunks::<2>().0.iter().map(|&[l, r]| {
+                ((l + r) * 16_384.0) as i16
+            }));
+        }
+    }
+    let click = click_onset(&pcm, rate)
+        .expect("the replacement endpoint's loopback click")
+        .sample;
+    let &(first, stamp) = stamps
+        .iter()
+        .rev()
+        .find(|&&(first, _)| first <= click)
+        .unwrap();
+    stamp.expect("the loopback click packet needs a usable QPC stamp") as i64
+        + to_100ns((click - first) as u64, rate)
+}
+
+#[test]
+fn loopback_click_uses_its_own_packet_stamp_and_mix_rate() {
+    let rate = 44_100;
+    let packet = |qpc, samples| {
+        mdcap_audio::Entry::Packet(mdcap_audio::Packet {
+            frames: 441,
+            device_frame: 0,
+            qpc: Some(qpc),
+            discontinuity: false,
+            silent: false,
+            samples,
+        })
+    };
+    let samples = (0..441)
+        .flat_map(|i| {
+            let sample = if i >= 60 {
+                0.3 * click_wave(f64::from(i - 60) / f64::from(rate)) as f32
+            } else {
+                0.0
+            };
+            [sample; 2]
+        })
+        .collect();
+    let entries = vec![packet(1_000_000, vec![0.0; 882]), packet(2_000_000, samples)];
+    assert_eq!(loopback_click_qpc(entries, rate), 2_000_000 + to_100ns(60, rate));
+}
+
 fn live_r17_switch(take: u32) {
     let _apartment = mdcap_media::sound::Apartment::enter().unwrap();
-    let (default, other, enumerator, old_mix, new_mix) = unsafe {
+    let (default, other, other_name, enumerator, old_mix, new_mix) = unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
         let current = enumerator
@@ -1223,26 +1442,31 @@ fn live_r17_switch(take: u32) {
         let endpoints = enumerator
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .unwrap();
-        let (other, new_mix) = (0..endpoints.GetCount().unwrap())
+        let (other, replacement, new_mix) = (0..endpoints.GetCount().unwrap())
             .filter_map(|i| {
                 let device = endpoints.Item(i).unwrap();
                 let id = endpoint_id(&device);
                 (id != original)
-                    .then(|| endpoint_mix(&device).ok().map(|mix| (id, mix)))
+                    .then(|| endpoint_mix(&device).ok().map(|mix| (id, device, mix)))
                     .flatten()
             })
-            .max_by_key(|(_, (rate, channels))| (*rate != old_mix.0, *channels != old_mix.1))
+            .max_by_key(|(_, _, (rate, channels))| (*rate != old_mix.0, *channels != old_mix.1))
             .expect("a second active render endpoint with an available mix format");
         let clsid = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
         let policy = CoCreateInstance(&clsid, None, CLSCTX_ALL).expect("IPolicyConfig");
         (
             DefaultRender { policy, original },
             other,
+            endpoint_friendly_name(&replacement)
+                .expect("replacement render endpoint friendly name"),
             enumerator,
             old_mix,
             new_mix,
         )
     };
+    let other_id = String::from_utf16_lossy(&other[..other.len() - 1]);
+    let virtual_endpoint_id = std::env::var("MDCAP_R17_RENDER_ID").ok();
+    println!("R17 switch {take}: replacement render endpoint {other_name:?}, ID {other_id:?}");
     let display = mdcap_capture::displays()
         .unwrap()
         .into_iter()
@@ -1267,15 +1491,37 @@ fn live_r17_switch(take: u32) {
         )
     };
     assert_eq!(current(), other);
+    // This client follows the same endpoint, with its own packets and no recorder clock fit.
+    let tap = mdcap_audio::Loopback::start(mdcap_audio::Source::System)
+        .unwrap()
+        .expect("independent loopback on the replacement endpoint");
+    let rate = tap.sample_rate();
+    assert_eq!(rate, new_mix.0);
+    let ring = tap.ring();
     let changed = recorder.until(|s| s.sound_warning.is_some());
     assert_eq!(changed.phase, Phase::Running);
     let recovered = recorder
         .until(|s| s.sound_warning.is_some() && s.sound_level.is_some_and(|level| level > 0));
     assert_eq!(recovered.phase, Phase::Running);
     let probe = FlashProbe::start(display.rect.x + 132, display.rect.y + 132);
-    let reference = click.flash(&window, probe);
+    let mut reference = click.flash(&window, probe);
     drop(old_signal);
     recorder.until(|s| s.durable.end_100ns > changed.elapsed_100ns + 10_000_000);
+    let period = tap.device_period();
+    let allowance = tap.delivery_latency();
+    assert_eq!(tap.stop().unwrap().dropped_frames, 0);
+    let entries = ring.take();
+    let first = entries.iter().find_map(|entry| match entry {
+        mdcap_audio::Entry::Packet(packet) => packet.qpc,
+        _ => None,
+    });
+    let tap_click = loopback_click_qpc(entries, rate);
+    let tap_offset = (tap_click - reference.click) as f64 / 10_000.0;
+    println!(
+        "R17 independent loopback: period {period:?}, delivery bound {allowance:?}, \
+         first usable packet QPC {first:?}, click offset from render clock {tap_offset:+.3} ms"
+    );
+    reference.loopback_click = Some(tap_click);
     recorder.request(Command::SetDesired {
         selection,
         desired: DesiredState::Stopped,
@@ -1287,6 +1533,7 @@ fn live_r17_switch(take: u32) {
 
     recorder.assert_pause_counters(0, true);
     let log = recorder.log();
+    println!("{log}");
     assert!(
         log.contains(&format!("loopback endpoint 0 opened at {} Hz", old_mix.0)),
         "{log}"
@@ -1326,7 +1573,7 @@ fn live_r17_switch(take: u32) {
             <= 60
     );
     let since_switch = mdcap_mux::movie::from_100ns(changed.elapsed_100ns as i64, RATE);
-    check_av(
+    let clip_error_against_loopback = check_av(
         &clip,
         &movie,
         140,
@@ -1335,4 +1582,12 @@ fn live_r17_switch(take: u32) {
         &reference,
         &format!("R17 switch {take}, {old_mix:?} to {new_mix:?}"),
     );
+    check_r17_render_reference(
+        &other_name,
+        &other_id,
+        virtual_endpoint_id.as_deref(),
+        tap_offset,
+        clip_error_against_loopback,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
 }

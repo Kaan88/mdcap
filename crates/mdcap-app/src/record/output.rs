@@ -31,7 +31,8 @@ impl Output {
         events: mpsc::Receiver<RecEvent>,
     ) -> Self {
         Self {
-            mux,
+            // Finalization scans the durable file for its index.
+            mux: mux.with_index_tail(),
             file,
             events,
             durable: DurableProgress::default(),
@@ -299,6 +300,44 @@ mod tests {
             time,
             key: true,
             key_requested: true,
+        }
+    }
+
+    #[test]
+    fn recorder_keeps_a_bounded_sample_index_until_the_file_is_scanned() {
+        let (root, recording, mut output) = test_output();
+        let step = mdcap_audio::AAC_BLOCK as i64;
+        for n in 0..32 {
+            let at = n * step;
+            output
+                .push(&key(audio::block_time(at as u64)), n % 8 == 0)
+                .unwrap();
+            assert!(output.push_audio(packet(at)).unwrap());
+            if n == 15 {
+                output
+                    .checkpoint(audio::block_time((at + step) as u64))
+                    .unwrap();
+            }
+        }
+        let end = audio::block_time((32 * step) as u64);
+        output.finish(Some(end)).unwrap();
+        let retained: Vec<_> = output
+            .mux
+            .movie()
+            .tracks
+            .iter()
+            .map(|track| track.samples.len())
+            .collect();
+        assert!(output.close(&mut |_| {}, false).finished);
+        let index =
+            read_fragmented_index(&mut std::fs::File::open(recording.part_path()).unwrap()).unwrap();
+        drop(recording);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(retained, [1, 1]);
+        for track in index.movie.tracks {
+            assert_eq!(track.samples.len(), 32);
+            assert_eq!(track.end_100ns(), end);
         }
     }
 

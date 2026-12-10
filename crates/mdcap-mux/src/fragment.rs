@@ -18,8 +18,9 @@
 //! sample's own duration, the gap to the next one. A fragment is written when the key frame
 //! that starts the next one comes, or at a pause checkpoint or the end of the recording.
 //!
-//! Every sample written is also kept as a record ([`FragmentWriter::movie`]), so a normal stop
-//! can make the ordinary file ([`crate::movie::progressive`]) without reading the file back.
+//! By default every written sample is kept in [`FragmentWriter::movie`] for callers that
+//! build an ordinary file without scanning the fragments. Recorders that scan the file on
+//! stop can use [`FragmentWriter::with_index_tail`] to bound the live index.
 //!
 //! Deliberately not here: writing or flushing, clocks, encoder control, a change of parameter
 //! sets in the middle of a recording (later ones are dropped; the encoder keeps them fixed),
@@ -140,6 +141,7 @@ pub struct FragmentWriter {
     audio_frame_samples: u32,
     cutting: Cutting,
     movie: Movie,
+    keep_full_index: bool,
     started: bool,
     finished: bool,
     origin: i64,
@@ -187,6 +189,7 @@ impl FragmentWriter {
             audio_frame_samples,
             cutting,
             movie: Movie::default(),
+            keep_full_index: true,
             started: false,
             finished: false,
             origin: 0,
@@ -246,7 +249,17 @@ impl FragmentWriter {
         Ok(self)
     }
 
-    /// The records of every sample written so far, with their offsets in the file.
+    /// Keeps only the latest written sample per track and the AAC timestamps still needed
+    /// to validate a pause. Select before writing any samples. Read back the file to build
+    /// the full index for playback or progressive rewrite.
+    pub fn with_index_tail(mut self) -> Self {
+        assert!(!self.started, "choose the index mode before writing samples");
+        self.keep_full_index = false;
+        self
+    }
+
+    /// Written sample offsets and timing. In tail mode this contains only the most recent
+    /// written sample per track.
     pub fn movie(&self) -> &Movie {
         &self.movie
     }
@@ -412,6 +425,7 @@ impl FragmentWriter {
                 });
         if cut {
             out.extend_from_slice(&self.emit(None, |a, _| a.t100 < t100));
+            self.prune_audio_requests(self.audio_ticks_at_video_end(time));
         }
         if self.video.is_empty() {
             self.fragment_start_100ns = fragment_start;
@@ -501,7 +515,7 @@ impl FragmentWriter {
     }
 
     /// Seals the held video through `end_time` on the shared active clock. An invalid end
-    /// leaves the writer unchanged.
+    /// leaves the writer unchanged. Invalid video ends take precedence over AAC straddles.
     ///
     /// Pause at the end of a whole AAC input block when recording sound. A checkpoint inside
     /// a known AAC packet is rejected. A repeated checkpoint can advance the sealed end and
@@ -512,8 +526,27 @@ impl FragmentWriter {
         if self.finished || (self.video.is_empty() && self.checkpoint.is_none()) {
             return Ok(Vec::new());
         }
+        if self.video.is_empty()
+            && self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| end_time < checkpoint.input_end)
+        {
+            return Err(Error::Malformed("video checkpoint cannot move backwards"));
+        }
         let relative_end = end_time.saturating_sub(self.origin);
         let end_ticks = movie::from_100ns(relative_end, VIDEO_TIMESCALE);
+        let duration = self
+            .video
+            .last()
+            .map(|last| {
+                end_ticks
+                    .checked_sub(last.time)
+                    .and_then(|ticks| u32::try_from(ticks).ok())
+                    .filter(|&d| d > 0)
+                    .ok_or(Error::Malformed("invalid video checkpoint end"))
+            })
+            .transpose()?;
         let audio_end = movie::from_100ns(relative_end, self.audio_rate);
         let frames = u64::from(self.audio_frame_samples);
         let preceding = self.audio_start_before(audio_end.saturating_sub(AUDIO_ROUNDING_SLACK));
@@ -532,16 +565,8 @@ impl FragmentWriter {
         }
         let mut boundary = None;
         if let Some(last) = self.video.last_mut() {
-            let duration = end_ticks
-                .checked_sub(last.time)
-                .and_then(|ticks| u32::try_from(ticks).ok())
-                .filter(|&d| d > 0)
-                .ok_or(Error::Malformed("invalid video checkpoint end"))?;
-            last.duration = Some(duration);
+            last.duration = duration;
         } else if let Some(checkpoint) = &self.checkpoint {
-            if end_time < checkpoint.input_end {
-                return Err(Error::Malformed("video checkpoint cannot move backwards"));
-            }
             if end_ticks > checkpoint.end_ticks {
                 boundary = Some(end_ticks);
             }
@@ -554,7 +579,21 @@ impl FragmentWriter {
         });
         self.prepare_complete_audio(audio_end);
         self.last_audio_duration = self.audio_frame_samples;
-        Ok(self.emit(boundary, |a, _| Self::complete_audio(a, frames, audio_end)))
+        let bytes = self.emit(boundary, |a, _| Self::complete_audio(a, frames, audio_end));
+        self.prune_audio_requests(audio_end);
+        Ok(bytes)
+    }
+
+    fn prune_audio_requests(&mut self, earliest_checkpoint: u64) {
+        if !self.keep_full_index {
+            let frames = u64::from(self.audio_frame_samples);
+            // A valid checkpoint follows the latest video sample or advances the sealed end.
+            // Earlier packets can no longer straddle it, even if their MP4 duration was longer.
+            let expired = self.written_audio_requests.partition_point(|&start| {
+                start.saturating_add(frames) <= earliest_checkpoint
+            });
+            self.written_audio_requests.drain(..expired);
+        }
     }
 
     fn audio_start_before(&self, ticks: u64) -> Option<u64> {
@@ -765,11 +804,17 @@ impl FragmentWriter {
         o.bytes(b"mdat");
         let mut pos = self.written + moof_len + 8;
         for (ti, held) in [(0usize, video), (1, audio)] {
-            for h in held {
+            let count = held.len();
+            for (i, h) in held.into_iter().enumerate() {
                 if ti == 1 {
                     self.written_audio_requests.push(h.requested_time);
                 }
-                if let Some(t) = self.movie.tracks.get_mut(ti) {
+                if (self.keep_full_index || i + 1 == count)
+                    && let Some(t) = self.movie.tracks.get_mut(ti)
+                {
+                    if !self.keep_full_index {
+                        t.samples.clear();
+                    }
                     t.samples.push(Sample {
                         offset: pos,
                         size: h.data.len() as u32,

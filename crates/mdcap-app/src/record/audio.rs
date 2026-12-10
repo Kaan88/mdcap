@@ -680,6 +680,7 @@ struct Pcm {
     unusable_since: Option<i64>,
     next_output: u64,
     endpoint: Option<u64>,
+    log_first_replacement_packet: bool,
     last_packet_end: u64,
     gap_start: Option<u64>,
     device_gaps: u64,
@@ -704,6 +705,7 @@ impl Pcm {
             unusable_since: None,
             next_output: 0,
             endpoint: None,
+            log_first_replacement_packet: false,
             last_packet_end: 0,
             gap_start: None,
             device_gaps: 0,
@@ -748,6 +750,7 @@ impl Pcm {
         }
         let Some(format) = format else { return Ok(()) };
         self.endpoint = Some(generation);
+        self.log_first_replacement_packet = generation > 0;
         // Emit the old filter's remaining real frames, then discard its device fit and
         // sample history. The first new stamp positions the new stream on the same timeline.
         let step = f64::from(format.rate) / f64::from(RATE);
@@ -799,6 +802,14 @@ impl Pcm {
                         let end =
                             stamp + i64::from(packet.frames) * 10_000_000 / i64::from(self.rate);
                         let delay = now - end;
+                        if std::mem::take(&mut self.log_first_replacement_packet) {
+                            eprintln!(
+                                "record: replacement loopback first active packet QPC {stamp}, device frame {}, \
+                                 {} frames, period {:.3} ms, delivered {:+.3} ms after stamped end",
+                                packet.device_frame, packet.frames, self.period as f64 / 10_000.0,
+                                delay as f64 / 10_000.0,
+                            );
+                        }
                         self.delay = Some(
                             self.delay
                                 .map_or((delay, delay), |(lo, hi)| (lo.min(delay), hi.max(delay))),
@@ -1125,6 +1136,43 @@ mod tests {
     }
 
     #[test]
+    fn replacement_packet_diagnostic_rearms_only_for_a_new_open_endpoint() {
+        let mut pcm = Pcm::new(RATE, GATE, PERIOD, UPPER);
+        let mut sink = |_: &[f32]| Ok(());
+        pcm.captured(
+            vec![endpoint(0, RATE), packet(0, 0, 0.25)],
+            GATE,
+            u64::MAX,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!pcm.log_first_replacement_packet);
+
+        pcm.captured(
+            vec![endpoint(1, RATE), packet(0, -100_000, 0.25)],
+            GATE,
+            u64::MAX,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(pcm.log_first_replacement_packet);
+        pcm.captured(
+            vec![packet(480, 100_000, 0.25)],
+            GATE + 300_000,
+            u64::MAX,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!pcm.log_first_replacement_packet);
+        pcm.captured(vec![endpoint(1, RATE)], GATE + 300_000, u64::MAX, &mut sink)
+            .unwrap();
+        assert!(!pcm.log_first_replacement_packet);
+        pcm.captured(vec![endpoint(2, RATE)], GATE + 300_000, u64::MAX, &mut sink)
+            .unwrap();
+        assert!(pcm.log_first_replacement_packet);
+    }
+
+    #[test]
     fn an_unavailable_endpoint_fills_measured_silence_then_mono_44100_keeps_the_aac_track() {
         let mut pcm = Pcm::new(RATE, GATE, PERIOD, UPPER);
         let mut encoder = AacEncoder::new().unwrap();
@@ -1159,7 +1207,15 @@ mod tests {
             "AAC must advance while there is no endpoint"
         );
         let reopen = 7_400_000;
-        let replacement = std::iter::once(endpoint(1, 44_100))
+        let replacement_format = EndpointFormat {
+            rate: 44_100,
+            period: Duration::from_millis(20),
+            delivery_latency: Duration::from_millis(300),
+        };
+        let replacement = std::iter::once(Entry::Endpoint {
+            generation: 1,
+            format: Some(replacement_format),
+        })
             .chain((0..22).map(|i| mono(i * 441, reopen + i as i64 * 100_000)))
             .collect();
         pcm.captured(replacement, GATE + 9_700_000, u64::MAX, &mut sink)
@@ -1169,6 +1225,8 @@ mod tests {
         pcm.finish_gap(end);
         assert_eq!((pcm.device_gaps, pcm.device_gap_frames), (1, 25_920));
         assert_eq!(pcm.clock.segments(), 2);
+        assert_eq!(pcm.period, 200_000);
+        assert_eq!(pcm.delivery_window(), 3_000_000);
         let stereo = samples.as_chunks::<2>().0;
         assert!(stereo[9_680..35_440].iter().all(|s| *s == [0.0; 2]));
         let onset = stereo[30_000..].iter().position(|s| s[0] > 0.25).unwrap() + 30_000;

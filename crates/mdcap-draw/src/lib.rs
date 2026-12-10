@@ -308,10 +308,15 @@ pub fn recording_control_buttons_px(width: i32, height: i32, dpi: u32) -> [Rect;
     })
 }
 
+// The recorder's clock and durable progress produce new text layouts throughout a take.
+// Reuse layouts across nearby repaints, then release them before old status text accumulates.
+const RECORDING_CONTROL_CACHE_PAINTS: u8 = 16;
+
 /// The toolkit font and glyph caches for one capture. Create after the first frozen frame.
 pub struct Draw {
     gfx: Gfx,
     palette: Palette,
+    recording_control_paints: u8,
 }
 
 impl Draw {
@@ -322,6 +327,11 @@ impl Draw {
         dpi: u32,
         state: &RecordingControls<'_>,
     ) -> Option<Sprite> {
+        if self.recording_control_paints == RECORDING_CONTROL_CACHE_PAINTS {
+            self.gfx.release_caches();
+            self.recording_control_paints = 0;
+        }
+        self.recording_control_paints += 1;
         let mut sprites = Vec::new();
         self.piece(&mut sprites, rect, rect, dpi, Art::RecordingControls(state, dpi, rect.w, rect.h));
         sprites.pop()
@@ -344,6 +354,7 @@ impl Draw {
         Self {
             gfx: Gfx::new(),
             palette: if dark { DARK } else { LIGHT },
+            recording_control_paints: 0,
         }
     }
 

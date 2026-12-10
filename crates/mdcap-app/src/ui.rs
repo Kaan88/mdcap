@@ -3752,6 +3752,34 @@ pub(crate) mod tests {
         }
     }
 
+    fn check_loopback_offsets(offsets: &[f64]) -> Result<(), String> {
+        if offsets.iter().any(|offset| !(0.0..=25.0).contains(offset)) {
+            return Err(format!(
+                "loopback minus render click times {offsets:.2?} ms outside 0–25 ms"
+            ));
+        }
+        let min = offsets.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = offsets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if max - min > 3.0 {
+            return Err(format!(
+                "endpoint loopback timing spread {:.2} ms",
+                max - min
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_check_rejects_absolute_offsets_and_spread_across_the_seek() {
+        assert!(check_loopback_offsets(&[16.31, 16.31, 16.98, 16.98]).is_ok());
+        assert!(check_loopback_offsets(&[0.0, 3.0]).is_ok());
+        assert!(check_loopback_offsets(&[22.0, 25.0]).is_ok());
+        assert!(check_loopback_offsets(&[-0.01, 0.0]).is_err());
+        assert!(check_loopback_offsets(&[25.01, 25.01]).is_err());
+        assert!(check_loopback_offsets(&[50.0; 4]).is_err());
+        assert!(check_loopback_offsets(&[16.0, 14.0, 18.0, 16.0]).is_err());
+    }
+
     /// Locate the fixture's two-tone bursts in the system mix. An amplitude threshold
     /// alone also counts notifications and any other audio the desktop plays.
     fn loopback_clicks(entries: Vec<mdcap_audio::Entry>, rate: u32) -> Vec<Instant> {
@@ -3930,15 +3958,21 @@ pub(crate) mod tests {
             .zip(actual_clicks)
             .map(|(&(_, shown), heard)| elapsed_ms(shown, heard))
             .collect();
-        let worst = render_offsets
+        // The endpoint tap supplies an independent timestamp. Check both its absolute
+        // offset from the render clock and the spread across playback and the seek.
+        let tap_offsets: Vec<_> = render_offsets
             .iter()
-            .chain(&loopback_offsets)
-            .fold(0f64, |m, o| m.max(o.abs()));
+            .zip(&loopback_offsets)
+            .map(|(render, tap)| render - tap)
+            .collect();
+        let worst_render = render_offsets.iter().map(|o| o.abs()).fold(0f64, f64::max);
         eprintln!(
-            "A/V offsets (ms): render clock {render_offsets:.2?}, endpoint loopback {loopback_offsets:.2?}; worst {worst:.2} ms"
+            "A/V offsets (ms): render clock {render_offsets:.2?}, endpoint loopback {loopback_offsets:.2?}; \
+             loopback minus render click times {tap_offsets:.2?}"
         );
         eprintln!("Seek check: zero queued PCM on restart and no extra click in endpoint loopback");
-        assert!(worst <= 20.0, "A/V offset {worst:.2} ms");
+        assert!(worst_render <= 20.0, "render-clock A/V offset {worst_render:.2} ms");
+        check_loopback_offsets(&tap_offsets).unwrap_or_else(|error| panic!("{error}"));
     }
 
     #[test]
