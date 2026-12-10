@@ -6,7 +6,7 @@
 use super::playback::{Action, Reply, Worker, pts};
 use mdcap_mux::movie::Track;
 use mdshared_text::bitmap::Bitmap;
-use std::io;
+use std::{io, time::Instant};
 
 pub(super) const STRIP_H: f32 = 44.;
 const MAX_TILES: usize = 64;
@@ -72,6 +72,18 @@ pub(super) struct Thumbs {
 }
 
 impl Thumbs {
+    pub fn close(&self) {
+        if let Some(worker) = &self.worker {
+            worker.close();
+        }
+    }
+
+    pub fn finish(&mut self, deadline: Instant) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.finish(deadline);
+        }
+    }
+
     pub fn tiles(&self) -> &[Option<Bitmap>] {
         &self.tiles
     }

@@ -1,7 +1,11 @@
 //! The recording editor. Indexing and preview decoding run off the window thread.
+#[path = "ui/playback.rs"]
 mod playback;
+#[path = "ui/sound.rs"]
 mod sound;
+#[path = "ui/strip.rs"]
 mod strip;
+#[path = "ui/trim.rs"]
 mod trim;
 
 use mdcap_media::preview_timing::composition_timing;
@@ -64,8 +68,7 @@ enum Msg {
     Preview(Reply),
     Thumb(Reply),
     Saved(Result<(), String>),
-    /// The sound device's first reading of a play is out.
-    SoundHeard,
+    SoundStatus(Option<u64>, Result<(), String>),
 }
 struct Shell {
     id: CaptureId,
@@ -220,6 +223,8 @@ const DEFAULT_REFRESH: Duration = Duration::from_nanos(16_666_667);
 /// With sound, a play holds its first picture until the device's first reading, but no
 /// longer than this; then it runs on the silent clock.
 const HOLD: Duration = Duration::from_millis(500);
+/// The shared grace period for the preview workers to release their devices.
+const PREVIEW_CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// A present latency above this is a stall, not the pipeline's depth.
 const MAX_LEAD: Duration = Duration::from_millis(100);
 
@@ -243,6 +248,10 @@ struct Transport {
     play_pressed: bool,
     /// The recording's sound, when it has a track the preview can play.
     sound: Option<Sound>,
+    sound_error: Option<String>,
+    last_device: Option<PreviewClock>,
+    waiting_for_sound: bool,
+    close_deadline: Option<Instant>,
     /// The measured time from a refresh that drew a picture to its scan-out, once known.
     lead: Option<Duration>,
     /// The frame number a refresh's new picture will be presented in, and that refresh's
@@ -274,6 +283,10 @@ impl Default for Transport {
             slider: slider::Slider::new(0., 1., 0.),
             play_pressed: false,
             sound: None,
+            sound_error: None,
+            last_device: None,
+            waiting_for_sound: false,
+            close_deadline: None,
             lead: None,
             presenting: None,
             sent: None,
@@ -396,8 +409,12 @@ impl Transport {
     }
 
     fn seek(&mut self, cx: &mut Cx<'_, Msg>, target: i64) {
-        let Some(worker) = &self.worker else { return };
-        self.position = target.clamp(0, self.duration);
+        if self.worker.is_none() {
+            return;
+        }
+        self.position = self.seek_target(target);
+        self.stop_clock(cx, false);
+        let worker = self.worker.as_ref().expect("checked above");
         worker.request(Action::Seek(self.position), self.bounds);
         self.queue.clear();
         self.ended = false;
@@ -405,8 +422,16 @@ impl Transport {
         self.pending_seek = None;
         self.outstanding = 0;
         self.error = None;
-        self.stop_clock(cx);
         cx.request_redraw_all();
+    }
+
+    fn seek_target(&self, target: i64) -> i64 {
+        if self.play {
+            let range = self.kept();
+            target.clamp(range.start, range.end.saturating_sub(1).max(range.start))
+        } else {
+            target.clamp(0, self.duration)
+        }
     }
 
     fn seek_thumb(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -419,7 +444,7 @@ impl Transport {
     /// has answered.
     fn seek_latest(&mut self, cx: &mut Cx<'_, Msg>, target: i64) {
         if self.seeking {
-            self.pending_seek = Some(target);
+            self.pending_seek = Some(self.seek_target(target));
         } else {
             self.seek(cx, target);
         }
@@ -484,8 +509,12 @@ impl Transport {
             lead: self.lead(),
             ..clock
         };
-        if let Some(device) = self.sound.as_ref().and_then(Sound::clock) {
-            next = next.follow(device, now);
+        if let Some(device) = self.sound.as_ref().and_then(Sound::clock)
+            && self.last_device != Some(device)
+        {
+            next = next.follow(device, now, self.waiting_for_sound);
+            self.last_device = Some(device);
+            self.waiting_for_sound = false;
         }
         self.clock = Some(next);
     }
@@ -497,9 +526,22 @@ impl Transport {
         }
     }
 
+    /// A device may report failure or recovery just as the user seeks elsewhere.
+    fn sound_status(&mut self, generation: Option<u64>, result: Result<(), String>) -> bool {
+        if generation.is_some_and(|g| !self.sound.as_ref().is_some_and(|s| s.is_current(g))) {
+            return false;
+        }
+        self.sound_error = result.err().map(|error| format!("Preview sound unavailable. {error}"));
+        true
+    }
+
     /// Half a refresh: a picture due this close after a tick is shown at that tick.
     fn half_refresh(&self) -> Duration {
-        self.cadence.map_or(DEFAULT_REFRESH, |cadence| cadence.period) / 2
+        if self.sound.is_some() {
+            self.cadence.map_or(DEFAULT_REFRESH, |cadence| cadence.period) / 2
+        } else {
+            Duration::ZERO
+        }
     }
 
     /// A present ended. The first one that shows the picture a refresh chose measures the
@@ -523,16 +565,34 @@ impl Transport {
             .clamp(0, self.duration)
     }
 
+    fn heard_position(&self, now: Instant) -> i64 {
+        self.sound
+            .as_ref()
+            .and_then(Sound::clock)
+            .map_or_else(|| self.media_time_now(now), |clock| clock.media_time_now(now))
+            .clamp(0, self.duration)
+    }
+
+    fn pause_position(&self, now: Instant) -> i64 {
+        if self.seeking || self.clock.is_none() {
+            self.pending_seek.unwrap_or(self.position)
+        } else if self.sound.is_some() {
+            self.heard_position(now).min(self.kept().end)
+        } else {
+            self.current_pts().clamp(0, self.duration)
+        }
+    }
+
     fn toggle(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.worker.is_none() {
             return;
         }
         self.play = !self.play;
         if !self.play {
-            if let Some(frame) = &self.displayed {
-                self.position = frame.pts.clamp(0, self.duration);
+            if !self.seeking {
+                self.position = self.pause_position(cx.now());
             }
-            self.stop_clock(cx);
+            self.stop_clock(cx, true);
         } else {
             // From outside the kept range (before the in point, or at the out point where a
             // play stopped) playback starts at the in point. From inside, it goes on from
@@ -548,14 +608,16 @@ impl Transport {
         cx.request_redraw_all();
     }
 
-    fn stop_clock(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn stop_clock(&mut self, cx: &mut Cx<'_, Msg>, fade: bool) {
         self.clock = None;
         self.next_tick = None;
         self.cadence = None;
         self.presenting = None;
         self.sent = None;
+        self.last_device = None;
+        self.waiting_for_sound = false;
         if let Some(sound) = &self.sound {
-            sound.pause();
+            sound.pause(fade);
         }
         if let Some(worker) = &self.worker {
             worker.set_clock(None);
@@ -571,13 +633,15 @@ impl Transport {
             // With sound the first picture is held until the device's first reading
             // (`sync_clock`), so the picture does not run ahead while the device starts.
             let hold = if self.sound.is_some() { HOLD } else { Duration::ZERO };
-            self.clock = Some(PreviewClock {
+            let clock = PreviewClock {
                 started: cx.now() + hold,
                 pts: self.position,
                 lead: self.lead(),
-            });
+            };
+            self.clock = Some(clock);
             if let Some(sound) = &self.sound {
-                sound.play(self.position, self.kept());
+                self.waiting_for_sound = true;
+                sound.play(clock, self.kept());
             }
         }
         self.refill();
@@ -620,7 +684,7 @@ impl Transport {
             // Playback stops at the out point, on its last kept picture.
             self.position = end;
             self.play = false;
-            self.stop_clock(cx);
+            self.stop_clock(cx, false);
             cx.request_redraw_all();
         } else {
             self.refill();
@@ -670,17 +734,35 @@ impl Transport {
             self.sent = given;
         }
         // The stop is when the out point is heard, not `lead` before it.
-        let stop = clock.at(self.kept().end);
+        let end = self.kept().end;
+        let stop = clock.at(end);
         let half = self.half_refresh();
-        let due = self.queue.front().map_or(stop, |frame| {
-            let due = clock.due(frame.pts);
-            due.checked_sub(half).unwrap_or(due)
-        });
+        let due = self
+            .queue
+            .front()
+            .filter(|frame| frame.pts < end)
+            .map_or(stop, |frame| {
+                let due = clock.due(frame.pts);
+                due.checked_sub(half).unwrap_or(due)
+            });
         let next = next_tick(now, cadence, due.min(stop));
         if self.next_tick != Some(next) {
             self.next_tick = Some(next);
             cx.timer_at(PRESENT, next);
         }
+    }
+
+    fn close_workers(&mut self) -> Instant {
+        *self.close_deadline.get_or_insert_with(|| {
+            let deadline = Instant::now() + PREVIEW_CLOSE_WAIT;
+            if let Some(sound) = &self.sound {
+                sound.close();
+            }
+            if let Some(worker) = &self.worker {
+                worker.close();
+            }
+            deadline
+        })
     }
 }
 
@@ -719,7 +801,7 @@ impl Shell {
         transport.pending_seek = None;
         transport.outstanding = 0;
         transport.queue.clear();
-        transport.stop_clock(cx);
+        transport.stop_clock(cx, false);
     }
 
     fn receive_preview(&mut self, cx: &mut Cx<'_, Msg>, reply: Reply) {
@@ -738,7 +820,14 @@ impl Shell {
                 true
             }
             (Action::Seek(_), Ok(frame)) => {
-                if let Some(frame) = frame {
+                // The kept range or play state may have changed while decoding.
+                let target = transport.seek_target(transport.position);
+                if target != transport.position {
+                    let target = transport.pending_seek.unwrap_or(target);
+                    transport.seek(cx, target);
+                    return;
+                }
+                if let Some(frame) = frame.filter(|frame| !transport.play || frame.pts < transport.kept().end) {
                     transport.show(frame);
                 }
                 if let Some(target) = transport.answered() {
@@ -859,12 +948,34 @@ impl Shell {
     /// the new range goes to the in point.
     fn edited(&mut self, cx: &mut Cx<'_, Msg>) {
         self.save_trim(cx);
-        if let Some(sound) = &self.transport.sound {
-            sound.set_kept_range(self.transport.kept());
-        }
-        let kept = self.transport.kept();
-        if self.transport.play && !kept.contains(self.transport.current_pts()) {
-            self.transport.seek(cx, kept.start);
+        let transport = &mut self.transport;
+        let kept = transport.kept();
+        if transport.play {
+            if !kept.contains(transport.current_pts()) {
+                transport.seek(cx, kept.start);
+            } else if let (Some(sound), Some(clock)) = (&transport.sound, transport.clock) {
+                let now = cx.now();
+                let heard = transport.heard_position(now);
+                if heard >= kept.end {
+                    transport.position = kept.end;
+                    transport.play = false;
+                    transport.stop_clock(cx, false);
+                } else if heard < kept.start {
+                    transport.seek(cx, kept.start);
+                } else {
+                    // The device has old-range PCM queued. Invalidate it immediately
+                    // and re-prime from what was heard, keeping the picture clock running.
+                    sound.play(PreviewClock {
+                        pts: heard,
+                        started: if transport.waiting_for_sound { clock.started.max(now) } else { now },
+                        ..clock
+                    }, kept);
+                    transport.last_device = None;
+                    transport.schedule(cx);
+                }
+            } else {
+                transport.schedule(cx);
+            }
         }
         cx.request_redraw_all();
     }
@@ -988,10 +1099,6 @@ fn guarded_load(f: impl FnOnce() -> State) -> State {
         State::Error("The recording could not be opened because the indexing worker failed.".into())
     })
 }
-fn close(cx: &mut Cx<'_, Msg>) {
-    cx.hide_window();
-    cx.exit();
-}
 fn caption(w: f32, b: WinButton) -> Rect {
     chrome::win_button_rect(
         w,
@@ -1003,6 +1110,35 @@ fn caption(w: f32, b: WinButton) -> Rect {
     )
 }
 impl Shell {
+    fn new(id: CaptureId, root: io::Result<PathBuf>, dark: bool) -> Self {
+        Self {
+            id,
+            root,
+            state: State::Loading,
+            cancel: Arc::new(AtomicBool::new(false)),
+            pal: if dark { DARK } else { LIGHT },
+            hover: None,
+            pressed: None,
+            worker: None,
+            transport: Transport::default(),
+            thumbs: strip::Thumbs::default(),
+            saver: None,
+            grab: None,
+            note: None,
+            save_error: None,
+            cuts_dir: None,
+            unreadable: false,
+        }
+    }
+
+    fn close(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.transport.close_workers();
+        self.thumbs.close();
+        self.cancel.store(true, Ordering::Relaxed);
+        cx.hide_window();
+        cx.exit();
+    }
+
     fn on_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         let (w, h) = cx.size();
         let (play, timeline, _) = transport_rects(w, h);
@@ -1076,7 +1212,7 @@ impl Shell {
                 if let Some(b) = self.pressed.take() {
                     if caption(w, b).contains(x, y) {
                         match b {
-                            WinButton::Close => close(cx),
+                            WinButton::Close => self.close(cx),
                             WinButton::Max => cx.toggle_maximize(),
                             WinButton::Min => cx.minimize(),
                         }
@@ -1094,7 +1230,7 @@ impl Shell {
                     cx.request_redraw_all();
                 }
             }
-            Event::CloseRequested => close(cx),
+            Event::CloseRequested => self.close(cx),
             Event::Key(k)
                 if k.name == Some(KeyName::Escape)
                     || (k.name == Some(KeyName::Char('w'))
@@ -1102,7 +1238,7 @@ impl Shell {
                         && !k.mods.shift
                         && !k.mods.alt) =>
             {
-                close(cx)
+                self.close(cx)
             }
             Event::Key(k)
                 if ready
@@ -1178,8 +1314,14 @@ impl App for Shell {
                 }
                 return;
             }
-            Msg::SoundHeard => {
-                self.transport.sound_heard(cx);
+            Msg::SoundStatus(generation, result) => {
+                let transport = &mut self.transport;
+                if transport.sound_status(generation, result) {
+                    if transport.sound_error.is_none() {
+                        transport.sound_heard(cx);
+                    }
+                    cx.request_redraw_all();
+                }
                 return;
             }
             Msg::Saved(result) => {
@@ -1193,7 +1335,7 @@ impl App for Shell {
         };
         if matches!(state, State::Screenshot) {
             eprintln!("screenshot editor not built yet");
-            close(cx);
+            self.close(cx);
             return;
         }
         self.state = state;
@@ -1231,9 +1373,16 @@ impl App for Shell {
                 Ok(worker) => {
                     self.transport.worker = Some(worker);
                     let proxy = cx.proxy();
-                    self.transport.sound = Sound::start(clip.path.clone(), Arc::clone(&clip.movie), move || {
-                        proxy.send(Msg::SoundHeard);
-                    });
+                    match Sound::start(
+                        clip.path.clone(),
+                        Arc::clone(&clip.movie),
+                        move |generation, result| {
+                            proxy.send(Msg::SoundStatus(generation, result));
+                        },
+                    ) {
+                        Ok(sound) => self.transport.sound = sound,
+                        Err(error) => self.transport.sound_error = Some(format!("Preview sound unavailable. {error}")),
+                    }
                     self.transport.dimensions(cx);
                 }
                 Err(error) => self.playback_failed(cx, Failure::Playback(error.to_string())),
@@ -1324,7 +1473,12 @@ impl App for Shell {
             &self.state,
             self.transport.displayed.as_ref(),
         );
-        if let Some(error) = &self.transport.error {
+        if let Some(error) = self
+            .transport
+            .error
+            .as_ref()
+            .or(self.transport.sound_error.as_ref())
+        {
             p.text(
                 Face::Ui,
                 12.,
@@ -1568,7 +1722,16 @@ fn paint_picture(
 }
 impl Drop for Shell {
     fn drop(&mut self) {
+        let deadline = self.transport.close_workers();
+        self.thumbs.close();
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(mut sound) = self.transport.sound.take() {
+            sound.finish(deadline);
+        }
+        if let Some(mut worker) = self.transport.worker.take() {
+            worker.finish(deadline);
+        }
+        self.thumbs.finish(deadline);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -1593,24 +1756,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         return mdcap_proto::exit::OK;
     }
     let dark = platform::system_is_dark();
-    let shell = Shell {
-        id,
-        root,
-        state: State::Loading,
-        cancel: Arc::new(AtomicBool::new(false)),
-        pal: if dark { DARK } else { LIGHT },
-        hover: None,
-        pressed: None,
-        worker: None,
-        transport: Transport::default(),
-        thumbs: strip::Thumbs::default(),
-        saver: None,
-        grab: None,
-        note: None,
-        save_error: None,
-        cuts_dir: None,
-        unreadable: false,
-    };
+    let shell = Shell::new(id, root, dark);
     match host::run(
         Config::new("mdcap")
             .size(1000., 700.)
@@ -1628,7 +1774,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mdcap_model::journal::{self, CaptureKind, Record};
     use std::fs;
@@ -2165,6 +2311,7 @@ mod tests {
         };
         let mut transport = Transport {
             clock: Some(held),
+            waiting_for_sound: true,
             sound: Some(Sound::detached()),
             duration: 100_000_000,
             ..Transport::default()
@@ -2174,7 +2321,7 @@ mod tests {
             end: 100_000_000,
         };
         let sound = transport.sound.as_ref().unwrap();
-        sound.play(1_000_000, kept);
+        sound.play(held, kept);
         assert_eq!(sound.kept_range(), Some(kept));
         transport.sync_clock(start + ms(40));
         let lead = 2 * DEFAULT_REFRESH;
@@ -2217,14 +2364,14 @@ mod tests {
         // A pause or seek starts a new generation: the old device reading is not taken
         // for the new play, which holds on its own.
         let sound = transport.sound.as_ref().unwrap();
-        sound.pause();
-        sound.play(5_000_000, kept);
+        sound.pause(true);
         let resumed = PreviewClock {
             started: start + ms(2000) + HOLD,
             pts: 5_000_000,
             lead,
         };
         transport.clock = Some(resumed);
+        sound.play(resumed, kept);
         transport.sync_clock(start + ms(2010));
         assert_eq!(transport.clock, Some(resumed));
 
@@ -2232,6 +2379,94 @@ mod tests {
         transport.lead = Some(ms(25));
         transport.sync_clock(start + ms(2010));
         assert_eq!(transport.clock.unwrap().lead, ms(25));
+    }
+
+    #[test]
+    fn pause_saves_heard_time_during_a_held_picture_and_preserves_a_seek() {
+        let now = Instant::now();
+        let position = PreviewClock { started: now, pts: 7_500_000, lead: 2 * DEFAULT_REFRESH };
+        let mut transport = Transport {
+            clock: Some(PreviewClock { pts: 8_000_000, ..position }),
+            position: 0, // The static picture began at zero.
+            sound: Some(Sound::detached()),
+            duration: 10_000_000,
+            trim: Trim::new(10_000_000, None),
+            ..Default::default()
+        };
+        let sound = transport.sound.as_ref().unwrap();
+        sound.play(position, transport.kept());
+        sound.publish_current(position);
+        assert_eq!(transport.pause_position(now), 7_500_000);
+        transport.seeking = true;
+        transport.pending_seek = Some(9_000_000);
+        assert_eq!(transport.pause_position(now), 9_000_000);
+    }
+
+    #[test]
+    fn each_device_reading_corrects_once_even_during_a_correction_hold() {
+        let now = Instant::now();
+        let clock = PreviewClock { started: now, pts: 1_000_000, lead: 2 * DEFAULT_REFRESH };
+        let mut transport = Transport {
+            clock: Some(clock),
+            sound: Some(Sound::detached()),
+            ..Default::default()
+        };
+        let behind = PreviewClock { pts: 900_000, ..clock };
+        transport.sound.as_ref().unwrap().publish_current(behind);
+        transport.sync_clock(now);
+        let corrected = transport.clock.unwrap();
+        assert_eq!(corrected.started, now + Duration::from_micros(2500));
+        transport.sync_clock(now + Duration::from_millis(1));
+        assert_eq!(transport.clock, Some(corrected));
+        let later = now + Duration::from_millis(1);
+        transport.sound.as_ref().unwrap().publish_current(PreviewClock {
+            started: later, pts: 905_000, ..behind
+        });
+        transport.sync_clock(later);
+        let next = transport.clock.unwrap();
+        assert_eq!(next.started, later + Duration::from_micros(2375));
+        assert_eq!(next.pts, corrected.pts);
+    }
+
+    #[test]
+    fn silent_presentation_uses_the_unshifted_vblank() {
+        let now = Instant::now();
+        let cadence = grid(now, DEFAULT_REFRESH);
+        let due = now + Duration::from_millis(20);
+        let mut transport = Transport { cadence: Some(cadence), ..Default::default() };
+        assert_eq!(next_tick(now, cadence, due - transport.half_refresh()), now + 2 * DEFAULT_REFRESH);
+        transport.sound = Some(Sound::detached());
+        assert_eq!(next_tick(now, cadence, due - transport.half_refresh()), now + DEFAULT_REFRESH);
+    }
+
+    #[test]
+    fn playing_scrubs_stay_inside_the_kept_range() {
+        let mut transport = Transport {
+            duration: 1_000_000,
+            trim: Trim::new(1_000_000, Some(Range { start: 200_000, end: 700_000 })),
+            play: true,
+            ..Default::default()
+        };
+        assert_eq!(transport.seek_target(850_000), 699_999);
+        assert_eq!(transport.seek_target(0), 200_000);
+        transport.play = false;
+        assert_eq!(transport.seek_target(850_000), 850_000);
+    }
+
+    #[test]
+    fn sound_status_is_visible_and_an_old_generation_cannot_clear_it() {
+        let mut transport = Transport { sound: Some(Sound::detached()), ..Default::default() };
+        let sound = transport.sound.as_ref().unwrap();
+        let clock = PreviewClock { started: Instant::now(), pts: 0, lead: Duration::ZERO };
+        sound.play(clock, transport.kept());
+        assert!(transport.sound_status(Some(1), Err("Endpoint disconnected".into())));
+        assert!(transport.sound_error.as_ref().unwrap().contains("Endpoint disconnected"));
+        transport.sound.as_ref().unwrap().pause(false);
+        assert!(!transport.sound_status(Some(1), Ok(())));
+        assert!(transport.sound_error.is_some());
+        transport.sound.as_ref().unwrap().play(clock, transport.kept());
+        assert!(transport.sound_status(Some(3), Ok(())));
+        assert!(transport.sound_error.is_none());
     }
 
     #[test]
@@ -2270,184 +2505,254 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "plays sound on the default output; needs Media Foundation, an output device and ffmpeg"]
+    #[ignore = "opens the real editor and captures default-endpoint audio; needs a desktop and ffmpeg"]
     fn flash_and_click_play_in_step_and_a_seek_leaves_no_stale_sound() {
-        use std::sync::mpsc;
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["test", "--locked", "--test", "preview_sound_live", "--", "--run-live-r24"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "live preview test exited with {status}");
+    }
+
+    #[derive(Default)]
+    struct LiveRun {
+        flashes: Vec<(i64, Instant)>,
+        clocks: Vec<PreviewClock>,
+    }
+
+    #[derive(Default)]
+    struct LiveResult {
+        runs: [LiveRun; 2],
+        written: Vec<sound::Written>,
+        completed: bool,
+    }
+
+    struct LiveEditor {
+        shell: Shell,
+        run: usize,
+        result: Arc<std::sync::Mutex<LiveResult>>,
+    }
+
+    impl LiveEditor {
+        fn reading(&self) {
+            if let Some(device) = self.shell.transport.sound.as_ref().and_then(Sound::clock) {
+                let mut result = self.result.lock().unwrap();
+                let clocks = &mut result.runs[self.run].clocks;
+                if clocks.last() != Some(&device) {
+                    clocks.push(device);
+                }
+            }
+        }
+    }
+
+    impl App for LiveEditor {
+        type Message = Msg;
+
+        fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+            self.shell.start(cx);
+            cx.timer_at("test deadline", cx.now() + Duration::from_secs(12));
+        }
+
+        fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+            self.shell.event(cx, event);
+        }
+
+        fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
+            self.shell.message(cx, message);
+            self.reading();
+        }
+
+        fn draw(&mut self, cx: &mut Cx<'_, Msg>, painter: &mut Painter, damage: Rect) {
+            self.shell.draw(cx, painter, damage);
+        }
+
+        fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
+            self.shell.presented(cx, report);
+            if !report.ok || !report.on_screen {
+                return;
+            }
+            let transport = &mut self.shell.transport;
+            let Some(frame) = &transport.displayed else { return };
+            if !transport.play {
+                transport.toggle(cx);
+                return;
+            }
+            let Some(cadence) = transport.cadence else { return };
+            let (w, h) = (frame.picture.width, frame.picture.height);
+            let white = frame.picture.pixels.as_chunks::<4>().0[(h / 2 * w + w / 2) as usize][1] > 200;
+            if white && !report.repeat {
+                let shown = cadence.vblank(report.at) + cadence.period;
+                let mut result = self.result.lock().unwrap();
+                let flashes = &mut result.runs[self.run].flashes;
+                if flashes.last().is_none_or(|&(pts, _)| pts != frame.pts) {
+                    flashes.push((frame.pts, shown));
+                    if flashes.len() == 2 {
+                        cx.timer_at("test advance", shown + Duration::from_millis(70));
+                    }
+                }
+            }
+            self.reading();
+        }
+
+        fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+            match name {
+                "test advance" if self.run == 0 => {
+                    assert!(self.shell.transport.play);
+                    self.run = 1;
+                    self.shell.transport.seek_latest(cx, 22_000_000);
+                }
+                "test advance" | "test deadline" => {
+                    let mut result = self.result.lock().unwrap();
+                    if let Some(sound) = &self.shell.transport.sound {
+                        result.written = sound.written();
+                    }
+                    result.completed = name == "test advance";
+                    self.shell.close(cx);
+                }
+                _ => {
+                    self.shell.timer_fired(cx, name);
+                    self.reading();
+                }
+            }
+        }
+    }
+
+    /// A device publication is a running correlation. Unlike a preview hold, it can
+    /// be evaluated in both directions around its timestamp.
+    fn device_time_at(device: PreviewClock, pts: i64) -> Instant {
+        let delta = pts - device.pts;
+        let span = Duration::from_nanos(delta.unsigned_abs() * 100);
+        if delta < 0 { device.started - span } else { device.started + span }
+    }
+
+    fn elapsed_ms(shown: Instant, heard: Instant) -> f64 {
+        if shown >= heard {
+            shown.duration_since(heard).as_secs_f64() * 1000.0
+        } else {
+            -heard.duration_since(shown).as_secs_f64() * 1000.0
+        }
+    }
+
+    /// Locate the fixture's two-tone bursts in the system mix. An amplitude threshold
+    /// alone also counts notifications and any other audio the desktop plays.
+    fn loopback_clicks(entries: Vec<mdcap_audio::Entry>, rate: u32) -> Vec<Instant> {
+        let clock = mdcap_capture::Clock::new().unwrap();
+        let before = Instant::now();
+        let qpc = clock.hundred_ns(0, clock.now());
+        let anchor = before + before.elapsed() / 2;
+        let mut mix = Vec::new();
+        for entry in entries {
+            if let mdcap_audio::Entry::Packet(packet) = entry {
+                for (i, &[left, right]) in packet.samples.as_chunks::<2>().0.iter().enumerate() {
+                    let time = packet.qpc.map(|start| start + i as u64 * 10_000_000 / u64::from(rate));
+                    mix.push(((left + right) / 2.0, time));
+                }
+            }
+        }
+        let width = (rate / 500) as usize;
+        let template: Vec<_> = (0..width).map(|i| {
+            let phase = std::f32::consts::TAU * i as f32 / rate as f32;
+            let (s1, c1) = (phase * 4700.).sin_cos();
+            let (s2, c2) = (phase * 6100.).sin_cos();
+            [s1, c1, s2, c2]
+        }).collect();
+        let threshold = (width as f32 * 0.10).powi(2);
+        let mut clicks = Vec::new();
+        let mut next = 0;
+        for (first, window) in mix.windows(width).enumerate().step_by((width / 6).max(1)) {
+            if first < next {
+                continue;
+            }
+            let mut sums = [0.; 4];
+            for (&(sample, _), coefficients) in window.iter().zip(&template) {
+                for (sum, coefficient) in sums.iter_mut().zip(coefficients) {
+                    *sum += sample * coefficient;
+                }
+            }
+            let [s1, c1, s2, c2] = sums;
+            if s1 * s1 + c1 * c1 > threshold && s2 * s2 + c2 * c2 > threshold {
+                let ticks = window[width / 2].1.expect("the loopback click needs a timestamp");
+                let span = Duration::from_nanos(ticks.abs_diff(qpc) * 100);
+                clicks.push(if ticks < qpc { anchor - span } else { anchor + span });
+                next = first + (rate / 100) as usize;
+            }
+        }
+        clicks
+    }
+
+    #[test]
+    fn a_device_clock_can_date_a_click_before_its_reading() {
+        let now = Instant::now();
+        let device = PreviewClock { started: now, pts: 1_000_000, lead: Duration::ZERO };
+        assert_eq!(device_time_at(device, 850_000), now - Duration::from_millis(15));
+    }
+
+    #[allow(dead_code)] // Main-thread entry for the harnessless test binary.
+    pub(crate) fn run_flash_click() {
+        use mdcap_audio::{Loopback, Source};
         let fixture = Fixture::new();
         let path = fixture.0.join("flash-click.mp4");
-        // One white frame and one 2 ms click at 0.5 s into every second. Without an edit
-        // list ffmpeg moves both streams by the encoder's 1024-sample priming, so in the
-        // file both sit at n + 0.5 s + 21.3 ms.
+        // One white frame and one 6 ms two-tone click at 0.5 s into every second. Without an edit
+        // list ffmpeg moves both streams by the encoder's 1024-sample priming.
         media_output(
             media_tool("ffmpeg.exe")
                 .args([
-                    "-v",
-                    "error",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
+                    "-v", "error", "-y",
+                    "-f", "lavfi", "-i",
                     r"color=c=black:s=160x90:r=60:d=4,drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='between(mod(t\,1)\,0.5\,0.51)'",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    r"aevalsrc='if(between(mod(t\,1)\,0.5\,0.502)\,0.9\,0)':s=48000:d=4",
-                    "-c:v",
-                    "libx264",
-                    "-g",
-                    "30",
-                    "-bf",
-                    "0",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "128k",
-                    "-use_editlist",
-                    "0",
+                    "-f", "lavfi", "-i",
+                    r"aevalsrc='if(between(mod(t\,1)\,0.5\,0.506)\,0.44*(sin(2*PI*4700*t)+sin(2*PI*6100*t))\,0)':s=48000:d=4",
+                    "-c:v", "libx264", "-g", "30", "-bf", "0", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "128k", "-use_editlist", "0",
                 ])
                 .arg(&path),
         );
-        let bytes = fs::read(&path).unwrap();
-        let movie = Arc::new(mdcap_mux::reader::read_index(&mut io::Cursor::new(&bytes)).unwrap());
-        let (send, replies) = mpsc::channel();
-        let worker = Worker::start(path.clone(), Arc::clone(&movie), move |reply| {
-            let _ = send.send(reply);
-        })
-        .unwrap();
-        let sound = Sound::start(path.clone(), Arc::clone(&movie), || {}).expect("a playable sound track");
-        let kept = Range {
-            start: 0,
-            end: movie.video().unwrap().presentation_end_100ns(),
+        let id = CaptureId::new(1, 0);
+        fixture.add(id, &fs::read(&path).unwrap());
+        let result = Arc::new(std::sync::Mutex::new(LiveResult::default()));
+        let app = LiveEditor {
+            shell: Shell::new(id, Ok(fixture.0.clone()), false),
+            run: 0,
+            result: Arc::clone(&result),
         };
-        let bounds = (160, 90);
-        let white = |frame: &Frame| {
-            let (w, h) = (frame.picture.width, frame.picture.height);
-            frame.picture.pixels.as_chunks::<4>().0[(h / 2 * w + w / 2) as usize][1] > 200
-        };
+        let output = Loopback::start(Source::System).unwrap().unwrap();
+        let ring = output.ring();
+        let rate = output.sample_rate();
+        host::run(Config::new("mdcap preview sync test").size(640., 480.).dark(false), app).unwrap();
+        let counters = output.stop().unwrap();
+        assert_eq!(counters.dropped_frames, 0);
+        let result = result.lock().unwrap();
+        let mut render_offsets = Vec::new();
         let ms = |d: i64| d as f64 / 10_000.0;
-
-        // Plays as the editor does (credits, the device's clock adopted at each tick, the
-        // newest due picture shown) from the picture at or before `target` until the clock
-        // reads `until`. Gives the flashes shown (timestamp, instant drawn) and every
-        // device clock adopted.
-        let play = |target: i64, until: i64| {
-            worker.request(Action::Seek(target), bounds);
-            let first = loop {
-                let reply = replies.recv_timeout(Duration::from_secs(10)).unwrap();
-                if worker.is_current(&reply) {
-                    break reply.result.unwrap().unwrap();
-                }
-            };
-            // As the editor: held at the first picture until the device's first reading.
-            let mut clock = PreviewClock {
-                started: Instant::now() + HOLD,
-                pts: first.pts,
-                lead: Duration::ZERO,
-            };
-            sound.play(first.pts, kept);
-            worker.set_clock(Some((clock, DEFAULT_REFRESH)));
-            let (mut queue, mut outstanding) = (VecDeque::new(), 0);
-            let (mut flashes, mut clocks) = (Vec::new(), Vec::<PreviewClock>::new());
-            let (mut read, mut moves) = (i64::MIN, 0);
-            loop {
-                outstanding += worker.prefetch(QUEUE_DEPTH.saturating_sub(queue.len() + outstanding));
-                while let Ok(reply) = replies.try_recv() {
-                    if worker.is_current(&reply) {
-                        outstanding = outstanding.saturating_sub(1);
-                        if let Ok(Some(frame)) = reply.result {
-                            queue.push_back(frame);
-                        }
-                    }
-                }
-                let now = Instant::now();
-                if let Some(device) = sound.clock() {
-                    if clocks.last() != Some(&device) {
-                        clocks.push(device);
-                    }
-                    let followed = clock.follow(device, now);
-                    if followed != clock {
-                        moves += 1;
-                        clock = followed;
-                        worker.set_clock(Some((clock, DEFAULT_REFRESH)));
-                    }
-                }
-                if let Some(frame) = latest_due(&mut queue, clock.shown(now), |f: &Frame| f.pts)
-                    && white(&frame)
-                {
-                    flashes.push((frame.pts, now));
-                }
-                // The picture's time never goes back while playing.
-                let time = clock.media_time_now(now);
-                assert!(time >= read, "the clock went back from {read} to {time}");
-                read = time;
-                if time >= until {
-                    eprintln!("the clock moved {moves} times for {} device readings", clocks.len());
-                    break;
-                }
-                std::thread::sleep(Duration::from_micros(500));
+        for (i, run) in result.runs.iter().enumerate() {
+            let n = i as u64 + 1;
+            let clicks = click_onsets(&result.written, n, 48_000);
+            eprintln!("run {n}: {} submitted clicks, {} presented flashes, {} clock readings",
+                clicks.len(), run.flashes.len(), run.clocks.len());
+            assert_eq!(run.flashes.len(), 2, "two flashed pictures reached the window");
+            assert_eq!(clicks.len(), run.flashes.len(), "one submitted click per flash");
+            for (&click, &(flash, shown)) in clicks.iter().zip(&run.flashes) {
+                assert!((click - flash).abs() <= 10_000, "content offset {} ms", ms(click - flash));
+                let device = *run.clocks.iter().min_by_key(|c| c.pts.abs_diff(click))
+                    .expect("the device clock never took over");
+                render_offsets.push(elapsed_ms(shown, device_time_at(device, click)));
             }
-            // The editor's seek: the clock stops and the sound is paused (flushed) at once.
-            sound.pause();
-            worker.set_clock(None);
-            (first.pts, flashes, clocks)
-        };
+        }
+        assert!(result.completed, "the editor hit the test deadline");
+        let second = result.written.iter().find(|write| write.run == 2).unwrap();
+        assert_eq!(second.queued_before, Some(0), "stale PCM was queued after the seek");
+        assert_eq!(second.start, 22_000_000);
+        assert!(result.written.iter().skip_while(|write| write.run != 2)
+            .all(|write| write.run == 2 && write.start == second.start));
 
-        let mut offsets = Vec::new();
-        let mut check = |run: u64, start: i64, flashes: &[(i64, Instant)], clocks: &[PreviewClock]| {
-            let written = sound.written();
-            let clicks = click_onsets(&written, run, 48_000);
-            eprintln!("run {run} from {:.1} ms: clicks {:?} ms, flashes {:?} ms", ms(start),
-                clicks.iter().map(|&c| ms(c)).collect::<Vec<_>>(),
-                flashes.iter().map(|&(p, _)| ms(p)).collect::<Vec<_>>());
-            assert!(!clocks.is_empty(), "the device clock never took over");
-            // The first device reading of the run: how far the device's start lagged.
-            let first = clocks[0];
-            eprintln!("run {run}: first device reading {:.1} ms into the run, {} readings",
-                ms(first.pts - start), clocks.len());
-            assert_eq!(clicks.len(), flashes.len(), "one click per flash");
-            for (&click, &(flash, drawn)) in clicks.iter().zip(flashes) {
-                // In the file: the click's sound and the flash's picture.
-                let content = click - flash;
-                // On the clocks: when the picture was drawn against when the device says
-                // the click was heard (the last device reading before the draw).
-                let device = clocks
-                    .iter()
-                    .rev()
-                    .find(|c| c.started <= drawn)
-                    .unwrap_or(&first);
-                let heard = device.at(click);
-                let shown = if drawn >= heard {
-                    drawn.duration_since(heard).as_secs_f64() * 1000.0
-                } else {
-                    -(heard.duration_since(drawn).as_secs_f64() * 1000.0)
-                };
-                eprintln!("flash {:.1} ms: click - flash in the file {:.2} ms; drawn - heard {:.2} ms",
-                    ms(flash), ms(content), shown);
-                assert!(content.abs() <= 10_000, "content offset {} ms", ms(content));
-                offsets.push(shown);
-            }
-        };
-
-        let (start, flashes, clocks) = play(0, 18_000_000);
-        assert_eq!(flashes.len(), 2);
-        check(1, start, &flashes, &clocks);
-        // A seek while playing: to 2.2 s.
-        let (start, flashes, clocks) = play(22_000_000, 38_000_000);
-        assert!(start <= 22_000_000 && start > 21_000_000);
-        assert_eq!(flashes.len(), 2);
-        check(2, start, &flashes, &clocks);
-        // No stale sound after the seek: the stream held nothing when the new run's first
-        // sound went in, and everything the run wrote is from its own start on.
-        let written = sound.written();
-        let second: Vec<_> = written.iter().filter(|w| w.run == 2).collect();
-        assert_eq!(second[0].queued_before, Some(0), "sound from before the seek was still queued");
-        assert!(second.iter().all(|w| w.start == start));
-        assert!(clocks.iter().all(|c| c.pts >= start), "a device reading from before the seek");
-        assert_eq!(click_onsets(&written, 2, 48_000).len(), 2, "a click from before the seek");
-        let worst = offsets.iter().fold(0f64, |m, o| m.max(o.abs()));
-        eprintln!("A/V offsets (ms): {offsets:.2?}; worst {worst:.2} ms");
+        // Check the output independently of the submitted-PCM instrumentation.
+        let actual_clicks = loopback_clicks(ring.take(), rate);
+        assert_eq!(actual_clicks.len(), 4, "the endpoint should play exactly four clicks across the seek");
+        let loopback_offsets: Vec<_> = result.runs.iter().flat_map(|run| &run.flashes)
+            .zip(actual_clicks).map(|(&(_, shown), heard)| elapsed_ms(shown, heard)).collect();
+        let worst = render_offsets.iter().chain(&loopback_offsets).fold(0f64, |m, o| m.max(o.abs()));
+        eprintln!("A/V offsets (ms): render clock {render_offsets:.2?}, endpoint loopback {loopback_offsets:.2?}; worst {worst:.2} ms");
+        eprintln!("Seek check: zero queued PCM on restart and no extra click in endpoint loopback");
         assert!(worst <= 20.0, "A/V offset {worst:.2} ms");
     }
 

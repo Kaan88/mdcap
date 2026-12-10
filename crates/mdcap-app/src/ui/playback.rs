@@ -111,10 +111,10 @@ impl PreviewClock {
     ///   moves all the way at once.
     /// - A move back becomes a hold: the clock stays where it is until the device has
     ///   caught up.
-    pub fn follow(self, device: PreviewClock, now: Instant) -> Self {
+    pub fn follow(self, device: PreviewClock, now: Instant, startup: bool) -> Self {
         let current = self.media_time_now(now);
         let difference = device.media_time_now(now).saturating_sub(current);
-        let step = if self.started > now || difference.abs() > HARD {
+        let step = if (startup && self.started > now) || difference.abs() > HARD {
             difference
         } else if difference.abs() <= DEADBAND {
             return self;
@@ -282,6 +282,7 @@ impl Work {
 pub(super) struct Worker {
     work: Arc<Work>,
     thread: Option<JoinHandle<()>>,
+    ended: Receiver<()>,
 }
 
 impl Worker {
@@ -317,12 +318,17 @@ impl Worker {
     fn spawn(run: impl FnOnce(&Work) + Send + 'static) -> io::Result<Self> {
         let work = Arc::new(Work::default());
         let shared = Arc::clone(&work);
+        let (alive, ended) = mpsc::channel::<()>();
         let thread = thread::Builder::new()
             .name("recording-preview".into())
-            .spawn(move || run(&shared))?;
+            .spawn(move || {
+                let _alive = alive;
+                run(&shared);
+            })?;
         Ok(Self {
             work,
             thread: Some(thread),
+            ended,
         })
     }
 
@@ -380,15 +386,25 @@ impl Worker {
     pub fn is_current(&self, reply: &Reply) -> bool {
         self.work.current(reply.generation)
     }
+
+    pub fn close(&self) {
+        self.work.closed.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    pub fn finish(&mut self, deadline: Instant) {
+        self.close();
+        let Some(thread) = self.thread.take() else { return };
+        let _ = self.ended.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        if thread.is_finished() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.work.closed.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            thread.thread().unpark();
-            let _ = thread.join();
-        }
+        self.finish(Instant::now() + super::PREVIEW_CLOSE_WAIT);
     }
 }
 
@@ -921,6 +937,23 @@ mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
 
+    #[test]
+    fn closing_a_video_worker_with_an_inflight_driver_call_is_bounded() {
+        let (entered, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut worker = Worker::spawn(move |work| {
+            entered.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(2));
+            assert!(work.closed.load(Ordering::Acquire));
+        }).unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let now = Instant::now();
+        worker.finish(now + Duration::from_millis(20));
+        assert!(now.elapsed() < Duration::from_secs(1));
+        assert!(worker.work.closed.load(Ordering::Acquire));
+        release.send(()).unwrap();
+    }
+
     const WAIT: Duration = Duration::from_secs(5);
 
     #[test]
@@ -938,21 +971,21 @@ mod tests {
             lead: Duration::ZERO,
         };
         // Within 3 ms: left alone.
-        assert_eq!(clock.follow(device(1_025_000), now), clock);
-        assert_eq!(clock.follow(device(975_000), now), clock);
+        assert_eq!(clock.follow(device(1_025_000), now, false), clock);
+        assert_eq!(clock.follow(device(975_000), now, false), clock);
         // 10 ms ahead: a quarter of the way, keeping the lead.
-        let ahead = clock.follow(device(1_100_000), now);
+        let ahead = clock.follow(device(1_100_000), now, false);
         assert_eq!((ahead.started, ahead.pts, ahead.lead), (now, 1_025_000, ms(20)));
         // 10 ms behind: a quarter of the way, as a hold of 2.5 ms; the time read never
         // goes back.
-        let behind = clock.follow(device(900_000), now);
+        let behind = clock.follow(device(900_000), now, false);
         assert_eq!((behind.started, behind.pts), (now + Duration::from_micros(2500), 1_000_000));
         assert_eq!(behind.media_time_now(now), 1_000_000);
         assert_eq!(behind.media_time_now(now + ms(1)), 1_000_000);
         assert_eq!(behind.media_time_now(now + ms(5)), 1_025_000);
         // 50 ms ahead or behind: all the way at once (behind as a 50 ms hold).
-        assert_eq!(clock.follow(device(1_500_000), now).pts, 1_500_000);
-        let far = clock.follow(device(500_000), now);
+        assert_eq!(clock.follow(device(1_500_000), now, false).pts, 1_500_000);
+        let far = clock.follow(device(500_000), now, false);
         assert_eq!((far.started, far.pts), (now + ms(50), 1_000_000));
         // Holding for the device's first sound: its reading is taken as it is, even a
         // millisecond ahead.
@@ -960,10 +993,10 @@ mod tests {
             started: now + ms(500),
             ..clock
         };
-        let first = holding.follow(device(1_010_000), now);
+        let first = holding.follow(device(1_010_000), now, true);
         assert_eq!((first.started, first.pts, first.lead), (now, 1_010_000, ms(20)));
         // A device reading behind a holding clock keeps holding until it catches up.
-        let still = holding.follow(device(990_000), now);
+        let still = holding.follow(device(990_000), now, true);
         assert_eq!((still.started, still.pts), (now + ms(1), 1_000_000));
     }
 

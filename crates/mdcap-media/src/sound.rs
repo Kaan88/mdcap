@@ -12,7 +12,9 @@
 use crate::decoder::MediaFoundation;
 use std::{
     cell::Cell,
+    marker::PhantomData,
     mem::ManuallyDrop,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,11 +26,12 @@ use windows::{
         Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::{
             Audio::{
-                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                DEVICE_STATE, EDataFlow, ERole, IAudioClient, IAudioClock, IAudioRenderClient,
-                IAudioStreamVolume, IMMDeviceEnumerator, IMMNotificationClient,
-                IMMNotificationClient_Impl, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
+                AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, EDataFlow, ERole,
+                IAudioClient, IAudioClock, IAudioRenderClient, IAudioStreamVolume,
+                IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+                MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
             },
             MediaFoundation::*,
         },
@@ -43,11 +46,17 @@ use windows::{
 
 /// COM (multithreaded) and Media Foundation for the calling thread, for as long as this
 /// lives. Make it first on the sound thread and drop it last.
-pub struct Apartment(#[allow(dead_code)] MediaFoundation);
+///
+/// ```compile_fail
+/// use mdcap_media::sound::Apartment;
+/// let apartment = Apartment::enter().unwrap();
+/// std::thread::spawn(move || drop(apartment));
+/// ```
+pub struct Apartment(#[allow(dead_code)] MediaFoundation, PhantomData<Rc<()>>);
 
 impl Apartment {
     pub fn enter() -> Result<Self> {
-        MediaFoundation::start().map(Self)
+        MediaFoundation::start().map(|mf| Self(mf, PhantomData))
     }
 }
 
@@ -165,7 +174,9 @@ impl AacDecoder {
             user.extend_from_slice(config);
             input.SetBlob(&MF_MT_USER_DATA, &user)?;
             transform.SetInputType(0, &input, 0)?;
-            // Float before 16-bit PCM, and the input's channel count before any other.
+            // Use the decoder's stereo fold-down for surround input. Prefer float
+            // within the desired layout.
+            let preferred = u32::from(channels.min(RENDER_CHANNELS));
             let mut best: Option<(u32, IMFMediaType, bool)> = None;
             for i in 0.. {
                 let Ok(o) = transform.GetOutputAvailableType(0, i) else {
@@ -179,7 +190,11 @@ impl AacDecoder {
                 {
                     continue;
                 }
-                let same = o.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) == Ok(u32::from(channels));
+                let channels = o.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?;
+                if !(1..=u32::from(RENDER_CHANNELS)).contains(&channels) {
+                    continue;
+                }
+                let same = channels == preferred;
                 let score = u32::from(same) * 2 + u32::from(float);
                 if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
                     best = Some((score, o, float));
@@ -359,10 +374,6 @@ impl Drop for AacDecoder {
 /// converts to the device's own layout and rate.
 pub const RENDER_CHANNELS: u16 = 2;
 
-/// The render buffer asked for. The engine sends an event each of its periods (about
-/// 10 ms) and the thread tops the buffer up; more than this only delays a seek's sound.
-const BUFFER: Duration = Duration::from_millis(60);
-
 #[implement(IMMNotificationClient)]
 struct Notifications {
     changed: Arc<AtomicBool>,
@@ -461,7 +472,6 @@ pub struct Render {
     stream: Option<Stream>,
     event: HANDLE,
     buffer: u32,
-    rate: u32,
     frequency: u64,
     qpc_frequency: i64,
     running: Cell<bool>,
@@ -491,7 +501,7 @@ impl Render {
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                (BUFFER.as_nanos() / 100) as i64,
+                0,
                 0,
                 &format,
                 None,
@@ -525,7 +535,6 @@ impl Render {
                 }),
                 event,
                 buffer,
-                rate,
                 frequency: frequency.max(1),
                 qpc_frequency: qpc_frequency.max(1),
                 running: Cell::new(false),
@@ -535,10 +544,6 @@ impl Render {
 
     fn stream(&self) -> &Stream {
         self.stream.as_ref().expect("released only in drop")
-    }
-
-    pub fn rate(&self) -> u32 {
-        self.rate
     }
 
     /// Frames the stream can take now.
@@ -555,10 +560,14 @@ impl Render {
     }
 
     /// Queues interleaved stereo frames; at most [`free`](Self::free) of them.
-    pub fn write(&self, stereo: &[f32]) -> Result<()> {
+    /// If cancelled while getting or filling the buffer, releases it as silence.
+    pub fn write(&self, stereo: &[f32], current: &dyn Fn() -> bool) -> Result<bool> {
         let frames = (stereo.len() / usize::from(RENDER_CHANNELS)) as u32;
         if frames == 0 {
-            return Ok(());
+            return Ok(current());
+        }
+        if !current() {
+            return Ok(false);
         }
         let render = &self.stream().render;
         // SAFETY: The buffer holds `frames` stereo f32 frames until released.
@@ -569,7 +578,10 @@ impl Render {
                 data.cast::<f32>(),
                 frames as usize * usize::from(RENDER_CHANNELS),
             );
-            render.ReleaseBuffer(frames, 0)
+            let current = current();
+            let flags = if current { 0 } else { AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 };
+            render.ReleaseBuffer(frames, flags)?;
+            Ok(current)
         }
     }
 
@@ -583,17 +595,17 @@ impl Render {
     /// Stops the stream and drops everything queued, and the position starts again at 0:
     /// nothing written before this is heard after it. A playing stream is first turned
     /// down to silence for about one engine period, so it fades instead of clicking.
-    pub fn halt(&self) -> Result<()> {
+    pub fn halt(&self, fade: bool) -> Result<()> {
         let stream = self.stream();
         // SAFETY: Calls on this thread's client. Reset needs a stopped stream.
         unsafe {
             let silent = [0.0f32; RENDER_CHANNELS as usize];
-            let faded = self.running.get() && stream.volume.SetAllVolumes(&silent).is_ok();
+            let faded = fade && self.running.get() && stream.volume.SetAllVolumes(&silent).is_ok();
             if faded {
                 std::thread::sleep(FADE_OUT);
             }
-            self.running.set(false);
             stream.client.Stop()?;
+            self.running.set(false);
             stream.client.Reset()?;
             if faded {
                 stream
@@ -643,6 +655,19 @@ impl Drop for Render {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_wait_consumes_a_wake_once_and_sleeps_without_a_timeout() {
+        let wake = Wake::new().unwrap();
+        wake.signal();
+        assert_eq!(wait(&wake, None, Some(Duration::ZERO)), Woken::Wake);
+        assert_eq!(wait(&wake, None, Some(Duration::ZERO)), Woken::Timeout);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| wait(&wake, None, None));
+            wake.signal();
+            assert_eq!(worker.join().unwrap(), Woken::Wake);
+        });
+    }
 
     /// Splits an ADTS stream into raw access units and the AudioSpecificConfig its first
     /// header implies (AAC-LC only).
@@ -784,5 +809,27 @@ mod tests {
         );
         let peak = steady.iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!((peak - 0.5).abs() < 0.05, "{peak}");
+    }
+
+    #[test]
+    fn surround_center_reaches_both_stereo_channels() {
+        // A 1 kHz tone on the 5.1 centre channel, with all five others silent.
+        let (asc, rate, channels, units) =
+            adts(include_bytes!("../tests/fixtures/sine-1k-center-48k.aac"));
+        assert_eq!((rate, channels), (48_000, 6));
+        let _mf = Apartment::enter().unwrap();
+        let mut decoder = AacDecoder::new(&asc, rate, channels).unwrap();
+        assert_eq!((decoder.rate(), decoder.channels()), (48_000, 2));
+        let mut peak = [0.0f32; 2];
+        for (i, data) in units.iter().enumerate() {
+            let t = |unit: usize| unit as i64 * 1024 * 10_000_000 / i64::from(rate);
+            for block in decoder.decode(data, t(i), t(i + 1) - t(i)).unwrap() {
+                for [left, right] in block.samples.as_chunks::<2>().0 {
+                    peak[0] = peak[0].max(left.abs());
+                    peak[1] = peak[1].max(right.abs());
+                }
+            }
+        }
+        assert!(peak.into_iter().all(|amplitude| amplitude > 0.2), "{peak:?}");
     }
 }
