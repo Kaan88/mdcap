@@ -1,6 +1,6 @@
 //! Windows application roles. The tray executable is a separate process.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(windows)]
 mod completion;

@@ -1844,14 +1844,24 @@ pub fn publish_hdr(stored: &Stored, jxr: &[u8]) -> io::Result<()> {
     sync_dir(&stored.directory)
 }
 
-/// Commits a confirmed live picture and its provenance before any external delivery.
-pub fn commit_live_picture(
+/// A GPU picture to put on disk before delivering it outside the library.
+#[derive(Clone, Copy)]
+pub enum ConfirmedPicture {
+    /// A frame sampled in live mode.
+    Live,
+    /// A frame sampled at the hotkey.
+    Key,
+}
+
+/// Commits the selected GPU pixels before they are delivered outside the library.
+pub fn commit_confirmed_picture(
     root: &Path,
     stored: &Stored,
     rect: Rect,
     png: &[u8],
     picture: &str,
     provenance: &[String],
+    kind: ConfirmedPicture,
 ) -> io::Result<()> {
     publish_exact(stored, png)?;
     let mut provenance = provenance
@@ -1864,7 +1874,10 @@ pub fn commit_live_picture(
         root,
         stored,
         Some(rect),
-        "confirmed-live",
+        match kind {
+            ConfirmedPicture::Live => "confirmed-live",
+            ConfirmedPicture::Key => "confirmed-key",
+        },
         None,
         picture,
         &provenance,
@@ -2349,11 +2362,31 @@ mod tests {
         let provenance = ["picture_file=exact.png".into()];
         let path = stored.directory.join("exact.png");
         fs::create_dir(&path).unwrap();
-        assert!(commit_live_picture(&root, &stored, rect, &png, "live test", &provenance).is_err());
+        assert!(
+            commit_confirmed_picture(
+                &root,
+                &stored,
+                rect,
+                &png,
+                "live test",
+                &provenance,
+                ConfirmedPicture::Live
+            )
+            .is_err()
+        );
         let replay = || journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
         assert!(!replay().get(stored.id).unwrap().used);
         fs::remove_dir(&path).unwrap();
-        commit_live_picture(&root, &stored, rect, &png, "live test", &provenance).unwrap();
+        commit_confirmed_picture(
+            &root,
+            &stored,
+            rect,
+            &png,
+            "live test",
+            &provenance,
+            ConfirmedPicture::Live,
+        )
+        .unwrap();
         verify_image(&path, &live).unwrap();
         let state = replay();
         let entry = state.get(stored.id).unwrap();
@@ -2373,6 +2406,34 @@ mod tests {
         let meta = fs::read_to_string(stored.directory.join("meta.txt")).unwrap();
         assert_eq!(meta.matches("outcome=").count(), 1);
         assert!(meta.contains("outcome=saved"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn key_commit_preserves_the_recovery_original_and_journals_the_gpu_picture() {
+        let root = test_root("key-commit");
+        let rect = Rect::new(0, 0, 1, 1);
+        let stored = store_fast(&root, &sample(rect, &[rect]), &[0]).unwrap();
+        let original = stored.directory.join("original.png");
+        let before = fs::read(&original).unwrap();
+        let image = Image::new(1, 1, vec![2, 4, 6, 255]).unwrap();
+        commit_confirmed_picture(
+            &root,
+            &stored,
+            rect,
+            &png(&image).unwrap(),
+            "held GPU frame",
+            &[],
+            ConfirmedPicture::Key,
+        )
+        .unwrap();
+        assert_eq!(fs::read(original).unwrap(), before);
+        verify_image(&stored.directory.join("exact.png"), &image).unwrap();
+        let state = journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
+        let entry = state.get(stored.id).unwrap();
+        assert!(entry.used);
+        assert!(entry.extras.used.contains(&"picture_file=exact.png".into()));
+        assert!(entry.extras.used.contains(&"outcome=confirmed-key".into()));
         fs::remove_dir_all(root).unwrap();
     }
 

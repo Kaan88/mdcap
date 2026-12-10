@@ -1238,6 +1238,7 @@ dependencies = [
  "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
+ "windows",
 ]
 
 [[package]]
@@ -1294,6 +1295,7 @@ dependencies = [
  "mdcap-model",
  "mdcap-mux",
  "windows",
+ "windows-core",
  "windows-future",
 ]
 

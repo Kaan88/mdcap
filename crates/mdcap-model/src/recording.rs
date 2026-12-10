@@ -211,6 +211,17 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// Text for a window that became unavailable before capture started.
+    pub fn window_start_notice(&self) -> Option<&'static str> {
+        match self {
+            Self::TargetClosed => Some("The window closed before recording started."),
+            Self::TargetMinimized => {
+                Some("The window is minimized or hidden. Restore it to start recording.")
+            }
+            _ => None,
+        }
+    }
+
     /// A typed notice from the worker rather than a diagnostic or an unreadable newer reason.
     pub fn is_stop_notice(&self) -> bool {
         matches!(self, Self::DiskLow { .. } | Self::TargetClosed)
@@ -418,6 +429,11 @@ impl Recorder {
 
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    /// The current target, including retargets accepted by the state machine.
+    pub fn target(&self) -> Option<Target> {
+        self.target
     }
 
     /// Replay the latest mutation's result with a fresh snapshot. Older mutations are refused so

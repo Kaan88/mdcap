@@ -91,14 +91,14 @@ impl DisplayInterest {
 pub(super) type Pictures = Vec<(Rect, Vec<u8>)>;
 
 pub(super) struct Preview {
-    pub(super) control: Arc<GpuCancel>,
+    pub(super) control: Option<Arc<GpuCancel>>,
     pub(super) pictures: Result<Pictures, &'static str>,
 }
 
 struct Sample {
     rect: Rect,
     completed: Instant,
-    key_ms: u32,
+    key_us: Option<u32>,
     result: LateResult,
     preview: Arc<OnceLock<Reconstruction>>,
     control: Arc<GpuCancel>,
@@ -126,6 +126,7 @@ pub(super) struct Jobs<'a> {
     worker: &'a super::Worker,
     frozen: &'a super::Frozen,
     capture_available: Instant,
+    rebuild_available: Instant,
     quiet: bool,
     verified_awake: bool,
     injected_panic: bool,
@@ -164,6 +165,7 @@ impl<'a> Jobs<'a> {
         worker: &'a super::Worker,
         frozen: &'a super::Frozen,
         available: Instant,
+        rebuild_available: Instant,
         options: &super::Options,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -171,6 +173,7 @@ impl<'a> Jobs<'a> {
             worker,
             frozen,
             capture_available: available,
+            rebuild_available,
             quiet: options.after == Some(mdcap_model::keytable::After::Quiet),
             verified_awake: options.script.is_some()
                 && options.no_clipboard
@@ -216,7 +219,7 @@ impl<'a> Jobs<'a> {
         if !self.worker.run_gpu
             || self.worker.cancelled.load(Ordering::Acquire)
             || !enough_time(
-                self.capture_available,
+                self.rebuild_available,
                 confirmed,
                 self.quiet,
                 Instant::now(),
@@ -258,12 +261,17 @@ impl<'a> Jobs<'a> {
                 let result = job
                     .until(Instant::now() + Duration::from_millis(430))
                     .map(Arc::new);
+                let key_us = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|frame| frame.acquired_qpc)
+                    .map(|acquired| clock.us(key, acquired));
                 let cached = Arc::new(OnceLock::new());
                 if tx
                     .send(Sample {
                         rect,
                         completed: Instant::now(),
-                        key_ms: clock.ms(key, clock.now()),
+                        key_us,
                         result: result.clone(),
                         preview: Arc::clone(&cached),
                         control: Arc::clone(&worker_control),
@@ -287,7 +295,7 @@ impl<'a> Jobs<'a> {
                             let rebuilt = cached.get_or_init(|| rebuilt);
                             if let Some(pictures) = rebuilt.preview(going) {
                                 let _ = preview.send(Preview {
-                                    control: Arc::clone(&worker_control),
+                                    control: Some(Arc::clone(&worker_control)),
                                     pictures: Ok(pictures),
                                 });
                                 wake.post();
@@ -296,7 +304,7 @@ impl<'a> Jobs<'a> {
                     });
                     if let Err(reason) = preview_result {
                         let _ = preview.send(Preview {
-                            control: worker_control,
+                            control: Some(worker_control),
                             pictures: Err(reason),
                         });
                         wake.post();
@@ -318,6 +326,11 @@ impl<'a> Jobs<'a> {
         self.retired.push(job);
     }
 
+    /// The held frame failed after durability, so the rebuild's time budget starts now.
+    pub(super) fn rebuild_available_now(&mut self) {
+        self.rebuild_available = Instant::now();
+    }
+
     pub(super) fn cancel(&mut self) {
         while !self.pending.is_empty() {
             self.retire(self.pending.len() - 1);
@@ -325,7 +338,7 @@ impl<'a> Jobs<'a> {
     }
 
     fn collect(&mut self, confirmed: Instant) -> (Vec<Sample>, Vec<String>) {
-        let deadline = deadline(self.capture_available, confirmed, self.quiet);
+        let deadline = deadline(self.rebuild_available, confirmed, self.quiet);
         let mut frames = Vec::new();
         let mut failures = Vec::new();
         while !self.pending.is_empty() {
@@ -375,7 +388,7 @@ impl<'a> Jobs<'a> {
             std::thread::sleep(Duration::from_millis(5));
         }
         let (frames, failures) = self.collect(selection.confirmed);
-        let key_ms = frames.iter().map(|sample| sample.key_ms).max();
+        let key_us = frames.iter().filter_map(|sample| sample.key_us).max();
         let (picture, message) = choose(&frames, selection);
         let message = if failures.is_empty() {
             if self.started_us.is_none() {
@@ -386,7 +399,7 @@ impl<'a> Jobs<'a> {
         } else {
             format!("{message}; GPU outputs: {}", failures.join("; "))
         };
-        (picture, message, key_ms)
+        (picture, message, key_us)
     }
 }
 

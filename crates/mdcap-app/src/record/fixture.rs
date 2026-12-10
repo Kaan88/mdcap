@@ -13,8 +13,10 @@ pub(super) fn target(request: Target) -> PreparedTarget {
     let display = Rect::new(0, 0, 1280, 720);
     PreparedTarget {
         request,
-        display,
-        source: mdcap_media::Target::Display(display),
+        source: PreparedSource::Display {
+            display,
+            capture: mdcap_media::Target::Display(display),
+        },
         bounds: display,
     }
 }

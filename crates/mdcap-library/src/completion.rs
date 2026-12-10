@@ -256,6 +256,8 @@ pub fn export_recording(
     )
 }
 
+// The test seams (identity, wait, checkpoint) are what take this past seven arguments.
+#[allow(clippy::too_many_arguments)]
 fn export_with(
     root: &Path,
     directory: &Path,

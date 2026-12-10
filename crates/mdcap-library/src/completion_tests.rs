@@ -1,5 +1,5 @@
 use super::*;
-use crate::{RecordingStart, LOW_DISK_BYTES, start_recording};
+use crate::{RecordingStart, start_recording};
 use mdcap_model::{geom::Rect, names::Fields};
 use std::{
     os::windows::fs::{MetadataExt, OpenOptionsExt},
@@ -418,7 +418,7 @@ fn low_space_is_pending_then_retries() {
 
 #[test]
 fn the_same_volume_reserves_room_for_the_next_recording() {
-    assert!(START_FREE_BYTES >= LOW_DISK_BYTES);
+    // `START_FREE_BYTES >= LOW_DISK_BYTES` is checked where it is compiled.
     let f = Fixture::new();
     let short = LENGTH.saturating_add(START_FREE_BYTES) - 1;
     assert_eq!(

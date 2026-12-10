@@ -7,7 +7,9 @@
 #![cfg(windows)]
 
 pub mod convert;
+pub mod decoder;
 pub mod encoder;
+pub mod preview_timing;
 pub mod source;
 pub mod window;
 

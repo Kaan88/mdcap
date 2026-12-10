@@ -219,12 +219,14 @@ pub struct SourceStats {
     pub timeouts: u64,
     /// Frames that were already queued behind the one delivered (the consumer was late).
     pub queued_behind: u64,
-    /// Frames that used the unscaled fallback after a scaling failure.
+    /// Frames skipped or copied unscaled after a window scaling failure.
     pub scaling_failures: u64,
 }
 
 /// A capture backend. The recorder owns the device and context for the later GPU stages.
 pub trait CaptureSource {
+    /// Opens admission to the prepared session on its opening thread.
+    fn start(&mut self) -> Result<(), SourceError>;
     /// The D3D11 device on the capture adapter.
     fn device(&self) -> &ID3D11Device;
     /// The immediate context of [`CaptureSource::device`].
@@ -746,6 +748,10 @@ pub(crate) fn one_pixel_box(x: u32, y: u32, w: u32, h: u32) -> D3D11_BOX {
 }
 
 impl CaptureSource for WgcSource {
+    fn start(&mut self) -> Result<(), SourceError> {
+        WgcSource::start(self)
+    }
+
     fn device(&self) -> &ID3D11Device {
         &self.device
     }
