@@ -501,16 +501,20 @@ fn an_already_exported_clip_loses_its_leftover_stage_and_intent() {
 
 // ---- The journal lock ----
 
-/// Free space that blocks until released, standing in for a slow destination.
+/// Free space whose first check blocks until released, standing in for a slow destination.
+/// Later checks (the re-checks during and after the copy) answer at once.
 struct Blocking {
     entered: Arc<Barrier>,
     release: Arc<Barrier>,
+    asked: std::sync::atomic::AtomicBool,
 }
 
 impl FreeSpace for Blocking {
     fn free_bytes(&self, _: &Path) -> io::Result<u64> {
-        self.entered.wait();
-        self.release.wait();
+        if !self.asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.wait();
+            self.release.wait();
+        }
         Ok(PLENTY)
     }
 }
@@ -522,6 +526,7 @@ fn blocking() -> (Blocking, Arc<Barrier>, Arc<Barrier>) {
         Blocking {
             entered: entered.clone(),
             release: release.clone(),
+            asked: std::sync::atomic::AtomicBool::new(false),
         },
         entered,
         release,
