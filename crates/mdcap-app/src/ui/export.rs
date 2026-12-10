@@ -1,0 +1,351 @@
+//! Streaming export; all file and mux work runs on the export worker.
+use super::Range;
+use mdcap_mux::movie::{Movie, Rewrite};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[allow(clippy::too_many_arguments)] // The worker owns these independent export inputs.
+pub(super) fn run(
+    source: &Path,
+    folder: &Path,
+    name: &str,
+    movie: &Movie,
+    range: Range,
+    full: bool,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u8),
+) -> io::Result<PathBuf> {
+    let mut input = File::open(source)?;
+    let rewrite = if full {
+        None
+    } else {
+        Some(
+            mdcap_mux::cut::cut_frame_end(movie, range.start, range.end)
+                .map_err(io::Error::other)?
+                .rewrite,
+        )
+    };
+    let total = rewrite
+        .as_ref()
+        .map_or(input.metadata()?.len(), Rewrite::len)
+        .max(1);
+    mdcap_library::publish_stream(folder, name, cancel, |out| {
+        let mut done = 0u64;
+        let mut last = 255;
+        let mut copy = |offset: u64, len: u64, out: &mut File| -> io::Result<()> {
+            input.seek(SeekFrom::Start(offset))?;
+            let mut remaining = len;
+            let mut buf = [0u8; 65536];
+            while remaining > 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Export cancelled",
+                    ));
+                }
+                let n = usize::try_from(remaining.min(buf.len() as u64)).unwrap();
+                input.read_exact(&mut buf[..n])?;
+                out.write_all(&buf[..n])?;
+                remaining -= n as u64;
+                done += n as u64;
+                let percent = ((u128::from(done) * 100 / u128::from(total)).min(100)) as u8;
+                if percent != last {
+                    progress(percent);
+                    last = percent;
+                }
+            }
+            Ok(())
+        };
+        if let Some(rewrite) = &rewrite {
+            out.write_all(&rewrite.header)?;
+            for range in &rewrite.copies {
+                copy(range.offset, range.len, out)?;
+            }
+        } else {
+            copy(0, total, out)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "mdcap-export-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    const SOURCE: &[u8] =
+        include_bytes!("../../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4");
+    fn hash(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(14695981039346656037u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(1099511628211)
+        })
+    }
+    fn fixture(dir: &Path) -> (PathBuf, Movie) {
+        let path = dir.join("source.mp4");
+        fs::write(&path, SOURCE).unwrap();
+        let movie = mdcap_mux::reader::read_index(&mut File::open(&path).unwrap()).unwrap();
+        (path, movie)
+    }
+    #[test]
+    fn export_reopens_with_matching_packets_and_offsets_and_never_overwrites() {
+        let tmp = Temp::new();
+        let (source, movie) = fixture(&tmp.0);
+        let video = movie.video().unwrap();
+        let end = mdcap_mux::movie::to_100ns(
+            video.samples[video.samples.len() / 2].time,
+            video.timescale,
+        );
+        let range = Range { start: 0, end };
+        let cut = mdcap_mux::cut::cut_frame_end(&movie, 0, end).unwrap();
+        let cancel = AtomicBool::new(false);
+        let folder = tmp.0.join("out");
+        let first = run(
+            &source,
+            &folder,
+            "clip (trimmed).mp4",
+            &movie,
+            range,
+            false,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let second = run(
+            &source,
+            &folder,
+            "clip (trimmed).mp4",
+            &movie,
+            range,
+            false,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second.file_name().unwrap(), "clip (trimmed) (2).mp4");
+        let bytes = fs::read(&first).unwrap();
+        let result = mdcap_mux::reader::read_index(&mut std::io::Cursor::new(&bytes)).unwrap();
+        let (start, end) = cut.kept[0];
+        for track in &result.tracks {
+            let original = movie.tracks.iter().find(|t| t.kind == track.kind).unwrap();
+            let selected: Vec<_> = original
+                .samples
+                .iter()
+                .filter(|s| {
+                    let pts = mdcap_mux::movie::to_100ns(
+                        s.time.saturating_add_signed(i64::from(s.cto)),
+                        original.timescale,
+                    );
+                    pts >= start && pts < end
+                })
+                .collect();
+            assert_eq!(track.samples.len(), selected.len());
+            for (actual, expected) in track.samples.iter().zip(selected) {
+                assert_eq!(
+                    hash(&bytes[actual.offset as usize..][..actual.size as usize]),
+                    hash(&SOURCE[expected.offset as usize..][..expected.size as usize])
+                );
+                let src = mdcap_mux::movie::to_100ns(expected.time, original.timescale);
+                let dst = mdcap_mux::movie::to_100ns(actual.time, track.timescale);
+                assert!((src - dst - start).abs() <= 1);
+            }
+        }
+        assert_eq!(hash(&fs::read(&source).unwrap()), hash(SOURCE));
+    }
+    #[test]
+    fn cancelled_export_removes_the_stage() {
+        let tmp = Temp::new();
+        let (source, movie) = fixture(&tmp.0);
+        let cancel = AtomicBool::new(false);
+        let folder = tmp.0.join("out");
+        let range = Range {
+            start: 0,
+            end: movie.video().unwrap().presentation_end_100ns(),
+        };
+        let result = run(
+            &source,
+            &folder,
+            "clip.mp4",
+            &movie,
+            range,
+            true,
+            &cancel,
+            |_| cancel.store(true, Ordering::Relaxed),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+        assert_eq!(hash(&fs::read(source).unwrap()), hash(SOURCE));
+    }
+    #[test]
+    fn reads_packet_offsets_past_four_gib_from_sparse_file() {
+        let tmp = Temp::new();
+        let (_, mut movie) = fixture(&tmp.0);
+        let source = tmp.0.join("sparse.mp4");
+        File::create(&source).unwrap();
+        let status = std::process::Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut file = File::options().write(true).open(&source).unwrap();
+        for track in &mut movie.tracks {
+            for sample in &mut track.samples {
+                let from = sample.offset as usize;
+                let data = &SOURCE[from..][..sample.size as usize];
+                sample.offset += 1u64 << 32;
+                file.seek(SeekFrom::Start(sample.offset)).unwrap();
+                file.write_all(data).unwrap();
+            }
+        }
+        drop(file);
+        let range = Range {
+            start: 0,
+            end: movie.video().unwrap().presentation_end_100ns(),
+        };
+        let output = run(
+            &source,
+            &tmp.0.join("out"),
+            "sparse.mp4",
+            &movie,
+            range,
+            false,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let bytes = fs::read(output).unwrap();
+        let result = mdcap_mux::reader::read_index(&mut std::io::Cursor::new(&bytes)).unwrap();
+        for (t, original) in result.tracks.iter().zip(&movie.tracks) {
+            for (a, b) in t.samples.iter().zip(&original.samples) {
+                let from = (b.offset - (1u64 << 32)) as usize;
+                assert_eq!(
+                    hash(&bytes[a.offset as usize..][..a.size as usize]),
+                    hash(&SOURCE[from..][..b.size as usize])
+                );
+            }
+        }
+    }
+    #[test]
+    fn exports_from_a_reopened_sparse_co64_movie() {
+        let tmp = Temp::new();
+        let (_, movie) = fixture(&tmp.0);
+        let mut track = movie.video().unwrap().clone();
+        let original = track.samples[0];
+        let data = &SOURCE[original.offset as usize..][..original.size as usize];
+        track.timescale = 1000;
+        track.samples = vec![
+            mdcap_mux::movie::Sample {
+                offset: 0,
+                size: u32::MAX,
+                time: 0,
+                duration: 100,
+                cto: 0,
+                key: true,
+            },
+            mdcap_mux::movie::Sample {
+                offset: 1u64 << 32,
+                size: original.size,
+                time: 100,
+                duration: 100,
+                cto: 0,
+                key: true,
+            },
+        ];
+        let layout = mdcap_mux::movie::progressive(&Movie {
+            tracks: vec![track],
+        })
+        .unwrap();
+        assert!(layout.header.windows(4).any(|w| w == b"co64"));
+        let source = tmp.0.join("co64.mp4");
+        File::create(&source).unwrap();
+        assert!(
+            std::process::Command::new("fsutil")
+                .args(["sparse", "setflag"])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut file = File::options().write(true).open(&source).unwrap();
+        file.write_all(&layout.header).unwrap();
+        file.set_len(layout.len()).unwrap();
+        file.seek(SeekFrom::Start(
+            layout.header.len() as u64 + u64::from(u32::MAX),
+        ))
+        .unwrap();
+        file.write_all(data).unwrap();
+        drop(file);
+        let movie = mdcap_mux::reader::read_index(&mut File::open(&source).unwrap()).unwrap();
+        assert!(movie.video().unwrap().samples[1].offset > (1u64 << 32));
+        let output = run(
+            &source,
+            &tmp.0.join("out"),
+            "co64.mp4",
+            &movie,
+            Range {
+                start: 1_000_000,
+                end: 2_000_000,
+            },
+            false,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let bytes = fs::read(output).unwrap();
+        let reopened = mdcap_mux::reader::read_index(&mut std::io::Cursor::new(&bytes)).unwrap();
+        let sample = &reopened.video().unwrap().samples[0];
+        assert_eq!(
+            hash(&bytes[sample.offset as usize..][..sample.size as usize]),
+            hash(data)
+        );
+    }
+    #[test]
+    #[ignore = "requires ffprobe on PATH"]
+    fn ffprobe_reads_export() {
+        let tmp = Temp::new();
+        let (source, movie) = fixture(&tmp.0);
+        let end = movie.video().unwrap().presentation_end_100ns();
+        let output = run(
+            &source,
+            &tmp.0.join("out"),
+            "clip.mp4",
+            &movie,
+            Range { start: 0, end },
+            false,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let status = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams"])
+            .arg(output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}

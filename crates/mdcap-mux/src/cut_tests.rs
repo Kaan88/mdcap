@@ -241,3 +241,68 @@ fn empty_reversed_and_out_of_range_cuts_keep_nothing() {
         vec![(0, 2 * SEC)]
     );
 }
+
+#[test]
+fn frame_end_stops_inside_a_gop_and_retains_audio_alignment() {
+    let m = regular(30, 10);
+    let cut = cut_frame_end(&m, SEC + SEC / 10, SEC + 4 * SEC / 10).unwrap();
+    assert_eq!(cut.kept, vec![(SEC, SEC + 4 * SEC / 10)]);
+    let source: Vec<u8> = (0..1_001_000u32).map(|i| (i % 251) as u8).collect();
+    let output = cut.rewrite.assemble(&source).unwrap();
+    let reopened = crate::reader::read_index(&mut std::io::Cursor::new(&output)).unwrap();
+    assert_eq!(reopened.tracks[0].samples.len(), 4);
+    assert_eq!(reopened.tracks[1].samples.len(), 8);
+    for (track, original) in reopened.tracks.iter().zip(&m.tracks) {
+        for (actual, expected) in track.samples.iter().zip(
+            original
+                .samples
+                .iter()
+                .filter(|s| s.time >= 1000 && s.time < 1400),
+        ) {
+            assert_eq!(
+                &output[actual.offset as usize..][..actual.size as usize],
+                &source[expected.offset as usize..][..expected.size as usize]
+            );
+            assert_eq!(actual.time, expected.time - 1000);
+        }
+    }
+}
+
+#[test]
+fn reordered_pictures_snap_back_to_a_safe_decode_prefix() {
+    let mut movie = regular(20, 10);
+    // Decode order 0, 3, 1, 2, 4 ...; a boundary at 0.2 or 0.3 s
+    // would retain an earlier-presented frame without its preceding decode sample.
+    for (s, cto) in movie.tracks[0].samples.iter_mut().zip([0, 200, -100, -100]) {
+        s.cto = cto;
+    }
+    let index = FrameBoundaries::new(movie.video().unwrap());
+    assert_eq!(index.bounds(0, 3 * SEC / 10).unwrap().3, SEC / 10);
+    assert_eq!(index.bounds(0, 4 * SEC / 10).unwrap().3, 4 * SEC / 10);
+}
+
+#[test]
+fn frame_end_ignores_reordered_pictures_before_the_selected_key() {
+    let mut movie = regular(20, 10);
+    movie.tracks[0].samples[9].cto = 150;
+    let bounds = FrameBoundaries::new(movie.video().unwrap());
+    assert_eq!(
+        bounds.bounds(SEC, 11 * SEC / 10).unwrap(),
+        (10, 11, SEC, 11 * SEC / 10)
+    );
+}
+
+#[test]
+fn frame_end_preserves_a_nonzero_audio_offset() {
+    let mut movie = regular(30, 10);
+    for sample in &mut movie.tracks[1].samples {
+        sample.time += 25;
+    }
+    let cut = cut_frame_end(&movie, SEC + SEC / 10, SEC + 4 * SEC / 10).unwrap();
+    let source = vec![0; 1_001_000];
+    let output = cut.rewrite.assemble(&source).unwrap();
+    let read = crate::reader::read_index(&mut std::io::Cursor::new(output)).unwrap();
+    assert_eq!(read.tracks[0].samples[0].time, 0);
+    assert_eq!(read.tracks[1].samples[0].time, 25);
+    assert_eq!(read.tracks[1].samples.len(), 8);
+}

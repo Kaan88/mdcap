@@ -1969,6 +1969,48 @@ pub fn save(root: &Path, folder: &Path, fields: &Fields, png: &[u8]) -> io::Resu
     }
 }
 
+/// Stream a new file to a hidden sibling and publish it without replacing an existing file.
+/// The writer runs on the caller's worker thread; an error removes the staged file.
+pub fn publish_stream(
+    folder: &Path,
+    name: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(folder)?;
+    let (temp, mut file) = create_sibling_temp(folder, true, &NEXT_TEMP)?;
+    let result = (|| {
+        write(&mut file)?;
+        file.sync_all()?;
+        drop(file);
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Export cancelled",
+            ));
+        }
+        let mut seen = fs::read_dir(folder)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        loop {
+            let existing: Vec<_> = seen.iter().map(String::as_str).collect();
+            let chosen = names::unique(name, &existing);
+            let path = folder.join(&chosen);
+            match publish(&temp, &path, false) {
+                Ok(()) => {
+                    reveal(&path)?;
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => seen.push(chosen),
+                Err(e) => return Err(e),
+            }
+        }
+    })();
+    let _ = fs::remove_file(&temp);
+    result
+}
+
 fn open_journal_lock(root: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -2211,7 +2253,7 @@ mod disk {
 #[cfg(not(windows))]
 use disk::{create_temp, reveal, same_volume, sync_dir};
 #[cfg(windows)]
-pub use paths::{default_folder, local_fields};
+pub use paths::{default_folder, local_fields, recordings_folder};
 
 /// Looks up a live capture and its kind in the journal. Deleted IDs are absent.
 pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::Capture>> {
