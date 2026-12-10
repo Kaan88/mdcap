@@ -118,16 +118,20 @@ R15 sync measurement (10 December 2026, reference desktop, 143.975 Hz, Sound Bla
 
 R15 review follow-ups (10 December 2026, debug build, same desktop). Conversion cost with every composition: a 30 fps display take over a window repainting every 2 ms, eight seconds each. The recorder process's GPU 3D engine averaged 0.32 to 0.44 % while converting every newer picture (142 a second, 1,139 of 1,442). It was 1.51 to 1.57 % when only encoded pictures were converted (30 a second) and skipped ones were kept as a raw FP16 copy for a later tick. The FP16 copy writes the whole 40 MB picture, while the NV12 conversion writes 7.4 MB, so converting is the cheaper way to keep the newest picture, and the recorder still converts every newer one. With WGC's default cap (48 pictures a second here) the 3D engine was 0.54 to 0.61 % and CPU 21 to 29 ms a second. With every composition CPU was 55 to 65 ms a second (debug build), spent on WGC frame handling rather than conversion. Video encode was about 11 % in every case. The measured sound delivery allowance is the longest delay from a packet's stamped end to its processing, at least one device period, plus 20 ms, capped at the endpoint buffer (210 ms). Idle fill and stop drain reserve at least the endpoint buffer for a newly delayed onset. Measured delays were -39 to +69 ms, an allowance of 84 to 89 ms, and 30 ms on a silent system. The reorder queue is bounded by 400 ms and 32 MB only, so a high refresh rate does not release pictures ahead of their sound. The AAC priming packet is still dropped: keeping it needs an edit list with a media time, which the reader rejects ("an edit list other than a start delay") and which the cut, rewrite, recovery and editor decode paths do not handle. When sound is already playing at the gate, FFmpeg decodes the first 1,024 samples (21 ms) as silence (RMS 0.0 against 92 to 133 in the next block); the rest is unshifted. With the test's 60 fps ceiling a flash picture that arrives before the next slot is encoded at the next picture's time, up to 16.7 ms later; the live errors after these changes (-6.2 to +9.0 ms) include that.
 
-R15 follow-up at Display rate on the reference desktop, ten takes per row. Each
-take produced the same error live and after finish or recovery. Error is clip
-click-minus-flash offset less the render-clock and WGC reference offset.
+R15 follow-up at Display rate on the reference desktop. Each row includes ten
+takes before and ten after integrating main at `0e3b6bc`. Each take produced the
+same error live and after finish or recovery. Error is clip click-minus-flash
+offset less the render-clock and WGC reference offset.
 
 | Target | Sound onset | Saved form | Error range (ms) | Spread (ms) |
 |---|---|---|---:|---:|
-| Display | Before gate | Finished | +8.91 to +9.69 | 0.77 |
-| Display | After gate | Recovered | −0.25 to +1.35 | 1.60 |
-| Region | Before gate | Recovered | +9.04 to +9.74 | 0.70 |
-| Region | After gate | Finished | −1.58 to +1.20 | 2.78 |
+| Display | Before gate | Finished | +8.915 to +17.636 | 8.721 |
+| Display | After gate | Recovered | −0.250 to +1.348 | 1.598 |
+| Region | Before gate | Recovered | +8.992 to +9.814 | 0.822 |
+| Region | After gate | Finished | −1.584 to +1.375 | 2.959 |
+
+The +17.636 ms take logged one coalesced capture. Native AAC and loopback setup
+took 14 to 35 ms across the two batches on this endpoint.
 
 ### Aiming and live controls
 
