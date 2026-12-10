@@ -6,10 +6,14 @@
 #   C  run beside an animation that repaints at display rate (start it with -Animate)
 # -Cover (run in its own hidden PowerShell) shows a still topmost window over the whole display
 # until <Work>\cover.stop exists, so other programs' redraws do not reach the screen.
-# Writes one CSV row per shot. Example:
-#   powershell -NoProfile -File gpu-standby-held-measure.ps1 -Exe <mdcap-app.exe> -Arm A -Count 30 -Work <dir> -Csv <file>
+# Writes one CSV row per shot, starting with -Desktop (which screen, e.g. covered-still or live)
+# and -Build (which code, e.g. before or after). $Exe must be a release build (a `release` folder).
+# Example:
+#   powershell -NoProfile -File gpu-standby-held-measure.ps1 -Exe <target\release\mdcap-app.exe> -Desktop live -Build after -Arm A -Count 30 -Work <dir> -Csv <file>
 param(
     [Parameter(Mandatory)] [string] $Exe,
+    [string] $Desktop,
+    [string] $Build,
     [Parameter(Mandatory)] [ValidateSet("A", "B", "C")] [string] $Arm,
     [int] $Count = 30,
     [Parameter(Mandatory)] [string] $Work,
@@ -18,6 +22,15 @@ param(
     [switch] $Cover
 )
 $ErrorActionPreference = "Stop"
+if (-not $Cover -and -not $Animate) {
+    # Debug builds are several times slower and say nothing about the product's timings.
+    $folder = Split-Path -Leaf (Split-Path -Parent ([IO.Path]::GetFullPath($Exe)))
+    if ($folder -ne "release") { throw "-Exe must be a release build (in a 'release' folder): $Exe" }
+    if (-not (Test-Path -PathType Leaf $Exe)) { throw "No such program: $Exe" }
+    foreach ($value in @($Desktop, $Build)) {
+        if (-not $value -or $value -match '[,"\s]') { throw "-Desktop and -Build are required single words (got '$Desktop', '$Build')" }
+    }
+}
 Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms @"
 using System;
 using System.Drawing;
@@ -113,7 +126,7 @@ $events = Join-Path $Work "events.txt"
     Set-Content -NoNewline -Encoding ascii $events
 $freq = [Diagnostics.Stopwatch]::Frequency
 if (-not (Test-Path $Csv)) {
-    "arm,shot,held,held_source,visible_ms,key_to_visible_us,prime_us,prime_copy_us,primed,prime_private_bytes,prime_gpu_local_bytes,prime_gpu_nonlocal_bytes,prime_copy_private_bytes,prime_copy_gpu_local_bytes,prime_copy_gpu_nonlocal_bytes,standby_private_bytes,exact_vs_gdi,gpu_frame_ms" |
+    "desktop,build,arm,shot,held,held_source,visible_ms,key_to_visible_us,prime_us,prime_copy_us,primed,prime_private_bytes,prime_gpu_local_bytes,prime_gpu_nonlocal_bytes,prime_copy_private_bytes,prime_copy_gpu_local_bytes,prime_copy_gpu_nonlocal_bytes,standby_private_bytes,exact_vs_gdi,gpu_frame_ms" |
         Set-Content -Encoding ascii $Csv
 }
 function Word($line, $key) {
@@ -165,7 +178,7 @@ for ($n = 1; $n -le $Count; $n++) {
         $original = Join-Path $exact.DirectoryName "original.png"
         $compare = [Held]::Compare($exact.FullName, $original, $region.x, $region.y)
     }
-    $row = @($Arm, $n, (Word $picture "held"), (Word $picture "held_source"), $visibleMs, $keyToVisible,
+    $row = @($Desktop, $Build, $Arm, $n, (Word $picture "held"), (Word $picture "held_source"), $visibleMs, $keyToVisible,
         (Word $picture "prime_us"), (Word $picture "prime_copy_us"), (Word $picture "primed"),
         (Word $picture "prime_private_bytes"), (Word $picture "prime_gpu_local_bytes"),
         (Word $picture "prime_gpu_nonlocal_bytes"), (Word $picture "prime_copy_private_bytes"),
