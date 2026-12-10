@@ -1240,7 +1240,6 @@ fn take(
                     &aim,
                     image,
                     path,
-                    &report.id,
                     options.script.is_some(),
                     clock,
                 ) {
@@ -1770,7 +1769,6 @@ fn quiet_thumbnail(
     aim: &Aim<'_>,
     picture: &mdshared_text::image::Image,
     path: &Path,
-    id: &str,
     scripted: bool,
     clock: Clock,
 ) -> ResultBox<()> {
@@ -1836,17 +1834,7 @@ fn quiet_thumbnail(
         if let Some(action) = action {
             window.capture_pointer(false);
             match action {
-                ThumbnailAction::Edit => {
-                    use std::os::windows::process::CommandExt;
-                    let exe = std::env::current_exe()?;
-                    std::process::Command::new(exe)
-                        .args(["ui", "--open", id])
-                        .creation_flags(0x0800_0000)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()?;
-                }
+                ThumbnailAction::Edit => {} // The screenshot editor is still a stub.
                 ThumbnailAction::Drag => {
                     let path = path.to_owned();
                     let (finished, wait) = mpsc::channel();

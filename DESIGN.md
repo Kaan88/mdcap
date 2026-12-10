@@ -565,7 +565,7 @@ The arrows step frame by frame. The preview plays the sound, in step with the pi
 - **MP4, exact (post-v1):** the kept parts are encoded again on the GPU (fast for short clips), in the
   recording's codec or another of the three; H.264 here is the way to make a copy that plays
   anywhere from an AV1 recording.
-- **MP4, without re-encoding:** cuts snap to the nearest key frames (about a second apart); no
+- **MP4, without re-encoding:** the start snaps to the preceding keyframe and the end to a decode-safe frame boundary; no
   quality is lost and it is instant.
 - **Animated WebP (post-v1):** made in the helper program, with a choice of size, frame rate and quality,
   and the resulting file size shown before it is written.
@@ -790,7 +790,7 @@ picture can be had as well.
 - A recording opens in the trim editor instead.
 - Settings is a page of the same window (the toolkit's inline settings form), reached from the
   gear in the title row: Keys, Screenshots, Recording, Library, Appearance, About.
-- The window follows the toolkit's look: its own title row, Mica behind the chrome, light, dark
+- The window follows the toolkit's look: its own title row, acrylic behind the chrome (flat colours when unfocused, under high contrast or with transparency off), light, dark
   or the system's.
 
 ## Architecture

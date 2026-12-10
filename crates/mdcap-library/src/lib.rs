@@ -1989,6 +1989,104 @@ pub fn save(root: &Path, folder: &Path, fields: &Fields, png: &[u8]) -> io::Resu
     }
 }
 
+/// Stream a new file to a hidden sibling and publish it without replacing an existing file.
+/// The writer runs on the caller's worker thread; an error removes the staged file.
+const EXPORT_STAGE_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+
+fn reclaim_export_stages(folder: &Path, cleanup: impl FnOnce(&Path) -> io::Result<()>) {
+    if let Err(error) = cleanup(folder) {
+        log_cleanup_error(folder, &error);
+    }
+}
+
+pub fn publish_stream(
+    folder: &Path,
+    name: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    publish_stream_with_cleanup(
+        folder,
+        name,
+        cancelled,
+        write,
+        |dir| remove_temps(dir, EXPORT_STAGE_MAX_AGE),
+        |from, to| publish(from, to, false),
+    )
+}
+
+fn publish_stream_with_cleanup(
+    folder: &Path,
+    name: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    cleanup: impl FnOnce(&Path) -> io::Result<()>,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(folder)?;
+    reclaim_export_stages(folder, cleanup);
+    let (temp, stage_file) = create_sibling_temp(folder, true, &NEXT_TEMP)?;
+    struct Stage(PathBuf);
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            if let Err(e) = remove(&self.0) {
+                log_cleanup_error(&self.0, &e);
+            }
+        }
+    }
+    let _stage = Stage(temp.clone());
+    let mut file = stage_file;
+    (|| {
+        file.lock()?;
+        write(&mut file)?;
+        file.sync_all()?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Export cancelled",
+            ));
+        }
+        let mut seen = fs::read_dir(folder)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Export cancelled",
+                ));
+            }
+            let existing: Vec<_> = seen.iter().map(String::as_str).collect();
+            let chosen = names::unique(name, &existing);
+            let path = folder.join(&chosen);
+            // The rename is the commit point; cancellation observed before it prevents publish.
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Export cancelled",
+                ));
+            }
+            // Make the completed stage visible before its atomic rename. A crash at any
+            // point then leaves either a reclaimable stage or a visible finished file.
+            reveal(&temp)?;
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Export cancelled",
+                ));
+            }
+            match rename(&temp, &path) {
+                Ok(()) => {
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => seen.push(chosen),
+                Err(e) => return Err(e),
+            }
+        }
+    })()
+}
+
 fn open_journal_lock(root: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -2193,7 +2291,10 @@ pub use finish::{
     finish_recording, finish_recording_with_drops,
 };
 mod recovery;
-pub use recovery::{RecordingRecovery, RecoveredRecording, recover_recordings};
+pub use recovery::{
+    RecordingRecovery, RecoveredRecording, acknowledge_recovery_offers, pending_recovery_offers,
+    recover_recordings, recover_startup_recordings,
+};
 mod recording;
 mod verified_rewrite;
 pub use recording::{
@@ -2231,7 +2332,7 @@ mod disk {
 #[cfg(not(windows))]
 use disk::{create_temp, reveal, same_volume, sync_dir};
 #[cfg(windows)]
-pub use paths::{default_folder, local_fields};
+pub use paths::{default_folder, local_fields, recordings_folder};
 
 /// Looks up a live capture and its kind in the journal. Deleted IDs are absent.
 pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::Capture>> {
@@ -2249,9 +2350,23 @@ pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::C
     Ok(replay.get(id).cloned())
 }
 
-/// Finds a recording's published clip, matching its ID in the local-date tree.
+/// Finds the candidate clip path for a live recording in the local-date tree.
+/// The file may not have been published yet.
 pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>> {
-    if !capture_by_id(root, id)?.is_some_and(|capture| capture.kind == CaptureKind::Recording) {
+    let Some(capture) = capture_by_id(root, id)? else {
+        return Ok(None);
+    };
+    recording_clip_path(root, &capture, || Ok(()))
+}
+
+/// Finds the candidate path using a capture from the caller's journal snapshot.
+/// Calls `check` before walking each directory and inspecting its entries.
+pub fn recording_clip_path(
+    root: &Path,
+    capture: &journal::Capture,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
+    if capture.kind != CaptureKind::Recording {
         return Ok(None);
     }
     fn find(
@@ -2259,13 +2374,16 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
         depth: usize,
         id: CaptureId,
         found: &mut Option<PathBuf>,
+        check: &impl Fn() -> io::Result<()>,
     ) -> io::Result<()> {
+        check()?;
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
         for entry in entries {
+            check()?;
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -2277,7 +2395,11 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
             if !matches {
                 continue;
             }
-            let metadata = fs::symlink_metadata(entry.path())?;
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             if !metadata.is_dir() || is_reparse_point(&metadata) {
                 continue;
             }
@@ -2287,13 +2409,13 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
                 }
                 *found = Some(entry.path().join(CLIP_FILE));
             } else {
-                find(&entry.path(), depth + 1, id, found)?;
+                find(&entry.path(), depth + 1, id, found, check)?;
             }
         }
         Ok(())
     }
     let mut found = None;
-    find(root, 0, id, &mut found)?;
+    find(root, 0, capture.id, &mut found, &check)?;
     Ok(found)
 }
 
@@ -3572,5 +3694,132 @@ mod tests {
         assert!(replay.get(a.id).unwrap().used);
         assert!(!replay.get(b.id).unwrap().used);
         fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod export_review_tests {
+    use super::*;
+    #[test]
+    fn cleanup_failure_is_not_a_publication_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("mdcap-stage-failed-reclaim-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = publish_stream_with_cleanup(
+            &dir,
+            "out.mp4",
+            &std::sync::atomic::AtomicBool::new(false),
+            |file| file.write_all(b"complete"),
+            |_| Err(io::Error::other("reclaim failed")),
+            |from, to| publish(from, to, false),
+        )
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"complete");
+        fs::remove_file(dir.join("out.mp4")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn completed_stage_is_visible_before_atomic_publication() {
+        use std::os::windows::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("mdcap-stage-visible-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = publish_stream_with_cleanup(
+            &dir,
+            "out.mp4",
+            &std::sync::atomic::AtomicBool::new(false),
+            |file| {
+                let stage = fs::read_dir(&dir)?.next().unwrap()?.path();
+                assert_ne!(fs::metadata(stage)?.file_attributes() & 2, 0);
+                file.write_all(b"complete")
+            },
+            |_| Ok(()),
+            |from, to| {
+                assert_eq!(fs::metadata(from)?.file_attributes() & 2, 0);
+                assert!(!to.exists());
+                publish(from, to, false)
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().file_attributes() & 2, 0);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn export_reclaims_only_old_unlocked_stages() {
+        let dir = std::env::temp_dir().join(format!("mdcap-stage-age-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join(".mdcap-11-12.tmp");
+        let recent = dir.join(".mdcap-11-13.tmp");
+        let foreign = dir.join(".mdcap-other.tmp");
+        for path in [&stale, &recent, &foreign] {
+            fs::write(path, b"data").unwrap();
+        }
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - EXPORT_STAGE_MAX_AGE - Duration::from_secs(1),
+            )
+            .unwrap();
+        let result = publish_stream(
+            &dir,
+            "out.mp4",
+            &std::sync::atomic::AtomicBool::new(false),
+            |f| f.write_all(b"done"),
+        )
+        .unwrap();
+        assert!(!stale.exists());
+        assert!(recent.exists() && foreign.exists());
+        for path in [recent, foreign, result] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn panic_and_cancel_leave_no_stage() {
+        let dir = std::env::temp_dir().join(format!("mdcap-panic-stage-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let _ = publish_stream(
+                &dir,
+                "out.mp4",
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| panic!("worker fault"),
+            );
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = publish_stream(&dir, "out.mp4", &cancel, |f| {
+            f.write_all(b"partial")?;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn abandoned_stage_is_removed_but_a_locked_stage_is_preserved() {
+        let dir = std::env::temp_dir().join(format!("mdcap-old-stage-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join(".mdcap-1-1.tmp");
+        fs::write(&old, b"old").unwrap();
+        let live = dir.join(".mdcap-1-2.tmp");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&live)
+            .unwrap();
+        file.lock().unwrap();
+        remove_temps(&dir, Duration::ZERO).unwrap();
+        assert!(!old.exists());
+        assert!(live.exists());
+        drop(file);
+        fs::remove_file(live).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

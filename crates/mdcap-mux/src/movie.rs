@@ -223,7 +223,12 @@ struct Chunks {
     list: Vec<(u32, u64)>,
 }
 
-fn write_moov(movie: &Movie, chunks: Option<&[Chunks]>, wide_offsets: bool) -> Vec<u8> {
+fn write_moov(
+    movie: &Movie,
+    chunks: Option<&[Chunks]>,
+    wide_offsets: bool,
+    limit: Option<u64>,
+) -> Vec<u8> {
     let mut o = Out::new();
     let moov = o.open(b"moov");
     let spans: Vec<Span> = movie.tracks.iter().map(span).collect();
@@ -234,6 +239,7 @@ fn write_moov(movie: &Movie, chunks: Option<&[Chunks]>, wide_offsets: bool) -> V
             t.timescale,
             MOVIE_TIMESCALE,
         )
+        .min(limit.unwrap_or(u64::MAX))
     };
     let duration = (0..movie.tracks.len()).map(movie_len).max().unwrap_or(0);
     let v = version_for(&[duration]);
@@ -309,10 +315,12 @@ fn write_trak(
     o.u32(t.width.min(65535) << 16);
     o.u32(t.height.min(65535) << 16);
     o.close(b);
-    if chunks.is_some() && sp.start > 0 && sp.media > 0 {
+    let empty = rescale(sp.start, t.timescale, MOVIE_TIMESCALE).min(movie_len);
+    let full_media = rescale(sp.media, t.timescale, MOVIE_TIMESCALE);
+    let shown_media = movie_len.saturating_sub(empty).min(full_media);
+    if chunks.is_some() && shown_media > 0 && (empty > 0 || shown_media < full_media) {
         let edts = o.open(b"edts");
-        let empty = rescale(sp.start, t.timescale, MOVIE_TIMESCALE);
-        let media = rescale(sp.media, t.timescale, MOVIE_TIMESCALE);
+        let media = shown_media;
         let v = version_for(&[empty, media]);
         let b = o.open_full(b"elst", v, 0);
         o.u32(if empty > 0 { 2 } else { 1 });
@@ -460,7 +468,7 @@ fn write_stbl(o: &mut Out, t: &Track, chunks: Option<&Chunks>, wide: bool) {
 /// sample tables and an `mvex` box with one `trex` per track. Samples in the movie are ignored.
 pub fn init_segment(movie: &Movie) -> Vec<u8> {
     let mut out = ftyp(movie, true);
-    out.extend_from_slice(&write_moov(movie, None, false));
+    out.extend_from_slice(&write_moov(movie, None, false, None));
     out
 }
 
@@ -477,6 +485,11 @@ pub fn init_segment(movie: &Movie) -> Vec<u8> {
 /// Samples that overlap, or a track whose times do not increase, give [`Error::Malformed`]; a
 /// movie with no video samples gives [`Error::NoVideo`].
 pub fn progressive(movie: &Movie) -> Result<Rewrite, Error> {
+    progressive_limit(movie, None)
+}
+
+/// Write a progressive movie with presentation edits limiting its duration in 100 ns ticks.
+pub fn progressive_limit(movie: &Movie, limit: Option<u64>) -> Result<Rewrite, Error> {
     if movie.video().is_none_or(|v| v.samples.is_empty()) {
         return Err(Error::NoVideo);
     }
@@ -535,17 +548,17 @@ pub fn progressive(movie: &Movie) -> Result<Rewrite, Error> {
     }
     let head = ftyp(movie, false);
     let mdat_head: u64 = if dest + 8 > u32::MAX as u64 { 16 } else { 8 };
-    let mut moov = write_moov(movie, Some(&chunks), false);
+    let mut moov = write_moov(movie, Some(&chunks), false, limit);
     let base = head.len() as u64 + moov.len() as u64 + mdat_head;
     let wide = base + dest > u32::MAX as u64;
     if wide {
-        moov = write_moov(movie, Some(&chunks), true);
+        moov = write_moov(movie, Some(&chunks), true, limit);
     }
     let base = head.len() as u64 + moov.len() as u64 + mdat_head;
     for c in &mut chunks {
         c.list.iter_mut().for_each(|x| x.1 += base);
     }
-    let moov = write_moov(movie, Some(&chunks), wide);
+    let moov = write_moov(movie, Some(&chunks), wide, limit);
     let mut header = head;
     header.extend_from_slice(&moov);
     if mdat_head == 16 {

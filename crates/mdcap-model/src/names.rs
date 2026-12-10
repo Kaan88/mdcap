@@ -88,6 +88,11 @@ pub struct Fields {
 /// caller must not write a file with no name.
 pub fn render(template: &str, fields: &Fields) -> String {
     let filled = fill(template, fields);
+    sanitize(&filled)
+}
+
+/// Sanitize a literal filename without interpreting template placeholders.
+pub fn sanitize(filled: &str) -> String {
     let mut name = String::with_capacity(filled.len());
     for c in filled.chars() {
         if is_forbidden(c) {
@@ -492,5 +497,13 @@ mod tests {
     fn unique_with_an_empty_name_still_works() {
         assert_eq!(unique("", &[""]), " (2)");
         assert_eq!(unique("", &[]), "");
+    }
+}
+
+#[cfg(test)]
+mod literal_review_tests {
+    #[test]
+    fn literal_braces_are_not_a_template() {
+        assert_eq!(super::sanitize("Demo {date}"), "Demo {date}");
     }
 }
