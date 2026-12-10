@@ -25,6 +25,12 @@ pub struct RecordingView {
     tip: Option<String>,
     notices: Vec<(u128, u8)>,
 }
+
+fn kept_duration(end_100ns: u64) -> String {
+    let ms = end_100ns.div_ceil(10_000);
+    format!("{}.{:03} s", ms / 1000, ms % 1000)
+}
+
 impl RecordingView {
     pub fn update(&mut self, status: Status, now_ms: u64) -> Option<Notice> {
         if let Some(old) = &self.status
@@ -40,7 +46,55 @@ impl RecordingView {
         }) {
             self.elapsed_at = now_ms;
         }
-        let notice = match (&status.phase, &status.reason) {
+        let diagnostic = |operation: &str, detail: &str, code: Option<i32>| {
+            format!("{operation}: {detail} (code {code:?})")
+        };
+        let notice = match (&status.phase, &status.reason, status.kept_100ns) {
+            (
+                Phase::Failed,
+                Some(Reason::DiscardFailed {
+                    operation,
+                    detail,
+                    code,
+                }),
+                kept,
+            ) => {
+                let (kind, text) = match kept {
+                    Some(end) => (
+                        6,
+                        format!(
+                            "Discard failed. The recording was kept ({}).",
+                            kept_duration(end)
+                        ),
+                    ),
+                    None => (5, "Discard failed. Details are in the log.".into()),
+                };
+                Some((
+                    kind,
+                    Notice {
+                        text,
+                        detail: Some(diagnostic(operation, detail, *code)),
+                    },
+                ))
+            }
+            (Phase::Failed, reason, Some(kept)) => {
+                let duration = kept_duration(kept);
+                let detail = match reason {
+                    Some(Reason::Diagnostic {
+                        operation,
+                        detail,
+                        code,
+                    }) => diagnostic(operation, detail, *code),
+                    _ => format!("{reason:?}"),
+                };
+                Some((
+                    4,
+                    Notice {
+                        text: format!("Recording failed. Kept {duration}. Details are in the log."),
+                        detail: Some(detail),
+                    },
+                ))
+            }
             (
                 Phase::Failed,
                 Some(Reason::Diagnostic {
@@ -48,33 +102,34 @@ impl RecordingView {
                     detail,
                     code,
                 }),
+                None,
             ) => Some((
                 3,
                 Notice {
                     text: format!(
                         "Recording failed: could not {operation}. Details are in the log."
                     ),
-                    detail: Some(format!("{operation}: {detail} (code {code:?})")),
+                    detail: Some(diagnostic(operation, detail, *code)),
                 },
             )),
-            (Phase::Failed, _) => Some((
+            (Phase::Failed, _, None) => Some((
                 3,
                 Notice {
                     text: "Recording failed. Details are in the log.".into(),
                     detail: Some(format!("{:?}", status.reason)),
                 },
             )),
-            (_, Some(Reason::DiskLow { .. })) => Some((
+            (_, Some(Reason::DiskLow { .. }), _) => Some((
                 1,
                 Notice {
                     text: "Recording stopped: disk space is low.".into(),
                     detail: None,
                 },
             )),
-            (_, Some(Reason::TargetClosed)) => Some((
+            (_, Some(Reason::TargetClosed), _) => Some((
                 2,
                 Notice {
-                    text: "Recording stopped: the window closed.".into(),
+                    text: "The capture target changed or closed.".into(),
                     detail: None,
                 },
             )),
@@ -245,6 +300,55 @@ mod tests {
         assert!(notice.detail.unwrap().contains("secret diagnostic"));
         s.sequence += 1;
         assert!(view.update(s, 2).is_none());
+    }
+
+    #[test]
+    fn a_late_kept_prefix_is_reported_once_at_its_published_duration() {
+        let mut view = RecordingView::default();
+        let mut failed = status(Phase::Failed);
+        failed.durable.end_100ns = 30_000_000;
+        let first = view.update(failed.clone(), 0).unwrap();
+        assert_eq!(first.text, "Recording failed. Details are in the log.");
+        failed.sequence += 1;
+        failed.kept_100ns = Some(12_345_678);
+        assert_eq!(
+            view.update(failed.clone(), 1).unwrap().text,
+            "Recording failed. Kept 1.235 s. Details are in the log."
+        );
+        failed.sequence += 1;
+        assert!(view.update(failed, 2).is_none());
+    }
+
+    #[test]
+    fn discard_failure_names_the_operation_and_claims_keep_only_after_publication() {
+        let mut view = RecordingView::default();
+        let mut failed = status(Phase::Failed);
+        failed.reason = Some(Reason::DiscardFailed {
+            operation: "request discard".into(),
+            detail: "journal busy".into(),
+            code: None,
+        });
+        assert_eq!(
+            view.update(failed.clone(), 0).unwrap().text,
+            "Discard failed. Details are in the log."
+        );
+        failed.sequence += 1;
+        failed.kept_100ns = Some(10_000_001);
+        assert_eq!(
+            view.update(failed, 1).unwrap().text,
+            "Discard failed. The recording was kept (1.001 s)."
+        );
+    }
+
+    #[test]
+    fn a_changed_capture_target_gets_a_neutral_notice() {
+        let mut view = RecordingView::default();
+        let mut s = status(Phase::Stopping);
+        s.reason = Some(Reason::TargetClosed);
+        assert_eq!(
+            view.update(s, 0).unwrap().text,
+            "The capture target changed or closed."
+        );
     }
     #[test]
     fn terminal_status_clears_old_recording_tooltip() {

@@ -12,9 +12,8 @@
 //! in the status but send no event. The status keeps the end time of the last acked piece
 //! that wrote bytes. After such an ack (at most once a second) the worker checks free space
 //! and sends a one-time [`RecEvent::LowDisk`] at [`LOW_DISK_BYTES`], or when free space
-//! cannot be read several times in a row. If the oldest unacked batch grows older than
-//! several times the age limit, the producer-side check sends a one-time
-//! [`RecEvent::Stalled`]. Mapping these to typed stop reasons is a later step (R14c). If a
+//! cannot be read several times in a row. When queued work goes several times the age
+//! limit without an acknowledgment, the producer-side check sends [`RecEvent::Stalled`]. If a
 //! write fails or the worker panics, it stops writing and sends [`RecEvent::WriteFailed`];
 //! the file holds everything up to the last ack and recovery reads it.
 
@@ -44,8 +43,9 @@ pub const START_FREE_BYTES: u64 = LOW_DISK_BYTES + (LOW_DISK_BYTES >> 1);
 const FREE_READ_FAILURES: u32 = 3;
 /// Free space is read at most this often.
 const FREE_CHECK_EVERY: Duration = Duration::from_secs(1);
-/// The oldest unacked batch is stalled at this many times the age limit.
+/// Queued work is stalled after this many times the age limit without an acknowledgment.
 const STALL_FACTOR: u32 = 4;
+const DRAIN_POLL: Duration = Duration::from_millis(250);
 /// How long dropping the handle waits for the queue to drain.
 const DROP_WAIT: Duration = Duration::from_secs(1);
 
@@ -164,6 +164,7 @@ pub enum RecEvent {
     /// A write failed. Nothing more is written. `durable_end` is the last acked end time.
     WriteFailed {
         error: String,
+        code: Option<i32>,
         durable_end: i64,
     },
 }
@@ -187,10 +188,12 @@ pub struct RecFileStatus {
     pub low_disk: bool,
     pub stalled: bool,
     pub failed: Option<String>,
+    pub failure_code: Option<i32>,
 }
 
 /// The write side of a [`FragmentFile`]; tests replace it with a slow or full disk.
-trait BatchSink: Send {
+pub trait BatchSink: Send {
+    /// Success acknowledges that the complete append and its timing boundary are durable.
     fn write(&mut self, batch: FragmentBatch) -> io::Result<WriteReport>;
 }
 
@@ -205,6 +208,7 @@ struct Shared {
     status: RecFileStatus,
     /// Enqueue time of every batch not yet acked, in order.
     pending: VecDeque<Instant>,
+    last_ack: Option<Instant>,
     /// Set when close or drop gave up: the worker discards all jobs it has not started.
     abandoned: bool,
 }
@@ -231,7 +235,7 @@ pub struct RecFileWorker {
 #[derive(Clone, Debug)]
 pub struct CloseReport {
     pub status: RecFileStatus,
-    /// False when the worker did not drain before the deadline. The worker is then abandoned:
+    /// False when the deadline expires or draining stalls. The worker is then abandoned:
     /// it discards every batch it has not started and may still write the one in flight.
     /// This process must NOT finalize, rename or publish the part file then; leave it for
     /// recovery.
@@ -261,14 +265,32 @@ impl RecFileWorker {
         limits: QueueLimits,
         space: Arc<dyn FreeSpace>,
     ) -> io::Result<(Self, Receiver<RecEvent>)> {
-        Self::start_part(
-            &recording.part_path(),
-            limits,
-            space,
-            Some(recording.worker_lease()),
-        )
+        Self::start_with_sink(recording, limits, space, |path| {
+            Ok(Box::new(FragmentFile::create(path)?))
+        })
     }
 
+    /// Starts the file worker with a caller-supplied batch sink. The worker still holds the
+    /// real recording lease and applies the same queue, flush and free-space policy.
+    pub fn start_with_sink(
+        recording: &crate::StartedRecording,
+        limits: QueueLimits,
+        space: Arc<dyn FreeSpace>,
+        open: impl FnOnce(&Path) -> io::Result<Box<dyn BatchSink>>,
+    ) -> io::Result<(Self, Receiver<RecEvent>)> {
+        let part = recording.part_path();
+        let sink = open(&part)?;
+        Ok(Self::start_with(
+            sink,
+            recording.directory.clone(),
+            limits,
+            space,
+            FREE_CHECK_EVERY,
+            Some(recording.worker_lease()),
+        ))
+    }
+
+    #[cfg(test)]
     fn start_part(
         part: &Path,
         limits: QueueLimits,
@@ -306,6 +328,7 @@ impl RecFileWorker {
         let worker_shared = Arc::clone(&shared);
         let worker_events = events.clone();
         let thread = thread::spawn(move || {
+            let _done = DoneGuard(done_tx);
             let _lease = lease;
             run(
                 sink,
@@ -315,7 +338,6 @@ impl RecFileWorker {
                 dir,
                 space,
                 check_every,
-                DoneGuard(done_tx),
             )
         });
         (
@@ -342,7 +364,7 @@ impl RecFileWorker {
             s.status.refused_after_failure += 1;
             return false;
         }
-        let age = self.check_stall(&mut s);
+        let age = self.check_stall(&mut s, None);
         let over = s.status.pending_bytes >= self.limits.max_bytes
             || age.is_some_and(|a| a >= self.limits.max_age);
         if over {
@@ -360,7 +382,10 @@ impl RecFileWorker {
         {
             let mut s = lock(&self.shared);
             if let Some(e) = &s.status.failed {
-                return Err(io::Error::other(e.clone()));
+                return Err(s
+                    .status
+                    .failure_code
+                    .map_or_else(|| io::Error::other(e.clone()), io::Error::from_raw_os_error));
             }
             s.pending.push_back(Instant::now());
             s.status.pending_bytes += bytes;
@@ -389,18 +414,17 @@ impl RecFileWorker {
         sent
     }
 
-    /// Raises [`RecEvent::Stalled`] if the oldest unacked batch is `STALL_FACTOR` times older
-    /// than the age limit and the flag is not already set; returns that batch's age.
-    fn check_stall(&self, s: &mut Shared) -> Option<Duration> {
-        let age = s.pending.front().map(|at| at.elapsed());
-        if let Some(age) = age
-            && !s.status.stalled
-            && age >= self.limits.max_age.saturating_mul(STALL_FACTOR)
-        {
+    /// Returns the oldest unacked batch's age for admission and raises [`RecEvent::Stalled`]
+    /// when the queue stops making progress for `STALL_FACTOR` times the age limit.
+    fn check_stall(&self, s: &mut Shared, draining_since: Option<Instant>) -> Option<Duration> {
+        let front = s.pending.front().copied();
+        let since = front.or(draining_since)?;
+        let stalled_for = since.max(s.last_ack.unwrap_or(since)).elapsed();
+        if !s.status.stalled && stalled_for >= self.limits.max_age.saturating_mul(STALL_FACTOR) {
             s.status.stalled = true;
-            let _ = self.events.send(RecEvent::Stalled { age });
+            let _ = self.events.send(RecEvent::Stalled { age: stalled_for });
         }
-        age
+        front.map(|at| at.elapsed())
     }
 
     /// A snapshot. Also raises [`RecEvent::Stalled`] when due, so a caller that polls the
@@ -409,7 +433,7 @@ impl RecFileWorker {
     pub fn status(&self) -> RecFileStatus {
         let mut s = lock(&self.shared);
         if s.status.failed.is_none() {
-            self.check_stall(&mut s);
+            self.check_stall(&mut s, None);
         }
         s.status.clone()
     }
@@ -424,13 +448,32 @@ impl RecFileWorker {
         }
     }
 
-    /// Drains all queued writes and joins the file worker. Call on a worker thread so a slow
-    /// disk cannot block recorder commands or cause an orderly shutdown to abandon writes.
-    pub fn drain(mut self) -> CloseReport {
+    /// Drains queued writes while the disk makes progress. Polls the caller's event pump
+    /// while waiting and abandons a stalled worker. Call on a worker thread.
+    pub fn drain(mut self, mut poll_events: impl FnMut()) -> CloseReport {
         self.tx = None;
         if let Some(thread) = self.thread.take() {
+            let draining_since = Instant::now();
+            while self.done.recv_timeout(DRAIN_POLL) == Err(RecvTimeoutError::Timeout) {
+                let stalled = {
+                    let mut s = lock(&self.shared);
+                    self.check_stall(&mut s, Some(draining_since));
+                    s.status.stalled.then(|| {
+                        s.abandoned = true;
+                        s.status.clone()
+                    })
+                };
+                poll_events();
+                if let Some(status) = stalled {
+                    return CloseReport {
+                        status,
+                        finished: false,
+                    };
+                }
+            }
             let _ = thread.join();
         }
+        poll_events();
         CloseReport {
             status: self.status(),
             finished: true,
@@ -457,14 +500,14 @@ impl RecFileWorker {
 }
 
 /// Dropping waits only [`DROP_WAIT`] and then abandons the worker, so a backlog can be lost.
-/// The Stop path must call [`RecFileWorker::close`] with a real deadline instead.
+/// Orderly shutdown uses [`RecFileWorker::drain`]. Discard can use
+/// [`RecFileWorker::close`] to limit how long it waits.
 impl Drop for RecFileWorker {
     fn drop(&mut self) {
         self.finish(DROP_WAIT);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run(
     sink: Box<dyn BatchSink>,
     rx: Receiver<Job>,
@@ -473,7 +516,6 @@ fn run(
     dir: PathBuf,
     space: Arc<dyn FreeSpace>,
     check_every: Duration,
-    _done: DoneGuard,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| {
         work(sink, &rx, &events, &shared, &dir, &*space, check_every)
@@ -493,7 +535,11 @@ fn run(
             s.status.pending_batches = 0;
             s.status.durable_end
         };
-        let _ = events.send(RecEvent::WriteFailed { error, durable_end });
+        let _ = events.send(RecEvent::WriteFailed {
+            error,
+            code: None,
+            durable_end,
+        });
     }
 }
 
@@ -528,6 +574,7 @@ fn work(
                     let mut s = lock(shared);
                     settle(&mut s);
                     s.status.acked += 1;
+                    s.last_ack = Some(Instant::now());
                     s.status.stalled = false;
                     s.status.durable_bytes += bytes as u64;
                     if durable {
@@ -569,14 +616,17 @@ fn work(
             }
             Err(e) => {
                 dead = true;
+                let code = e.raw_os_error();
                 let durable_end = {
                     let mut s = lock(shared);
                     settle(&mut s);
                     s.status.failed = Some(e.to_string());
+                    s.status.failure_code = code;
                     s.status.durable_end
                 };
                 let _ = events.send(RecEvent::WriteFailed {
                     error: e.to_string(),
+                    code,
                     durable_end,
                 });
             }

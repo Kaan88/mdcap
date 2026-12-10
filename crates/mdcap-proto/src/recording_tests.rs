@@ -75,6 +75,7 @@ fn populated_status(phase: Phase) -> Status {
             code: Some(i32::MIN),
         }),
         sound_level: None,
+        kept_100ns: None,
     }
 }
 
@@ -669,6 +670,7 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
             detail: "disk\tbusy".into(),
             code: Some(-1),
         }),
+        kept_100ns: None,
         sound_level: None,
     };
     for (line, expected) in [
@@ -1134,6 +1136,8 @@ fn older_and_newer_peers_still_read_reasons_and_levels() {
     assert_eq!(decode("-\tloud").sound_level, None);
     assert_eq!(decode("-\t9\tfuture").sound_level, Some(9));
     assert_eq!(decode("disk-low\t5\t9").sound_level, Some(9));
+    assert_eq!(decode("disk-low\t5\t9").kept_100ns, None);
+    assert_eq!(decode("-\t-\tkept\tbad").kept_100ns, None);
     // A malformed disk-low is kept raw instead of rejected.
     assert_eq!(
         decode("disk-low\tmuch").reason,
@@ -1153,8 +1157,59 @@ fn older_and_newer_peers_still_read_reasons_and_levels() {
 }
 
 #[test]
+fn kept_prefix_round_trips_after_the_stable_status_fields() {
+    for sound_level in [None, Some(55)] {
+        let duration = 12_345_678;
+        let status = Status {
+            reason: Some(Reason::Diagnostic {
+                operation: "write".into(),
+                detail: "injected\tdisk fault".into(),
+                code: Some(112),
+            }),
+            sound_level,
+            kept_100ns: Some(duration),
+            ..populated_status(Phase::Failed)
+        };
+        let message = FromRecorder::Status(status);
+        let line = message.encode().unwrap();
+        let level = sound_level.map_or_else(|| "-".into(), |n| n.to_string());
+        assert!(
+            line.ends_with(&format!("\t112\t{level}\tkept\t{duration}\n")),
+            "{line}"
+        );
+        response_round_trip(message);
+    }
+}
+
+#[test]
+fn discard_failure_carries_diagnostics_and_the_published_duration() {
+    let message = FromRecorder::Status(Status {
+        reason: Some(Reason::DiscardFailed {
+            operation: "request discard".into(),
+            detail: "journal busy".into(),
+            code: Some(33),
+        }),
+        kept_100ns: Some(10_000_001),
+        ..populated_status(Phase::Failed)
+    });
+    assert!(
+        message
+            .encode()
+            .unwrap()
+            .ends_with("\tdiscard-failed\trequest discard\tjournal busy\t33\t-\tkept\t10000001\n")
+    );
+    response_round_trip(message);
+}
+
+#[test]
 fn unknown_reason_kinds_cannot_collide_with_the_typed_reason_words() {
-    for kind in ["disk-low", "target-closed", "target-minimized", "reason"] {
+    for kind in [
+        "discard-failed",
+        "disk-low",
+        "target-closed",
+        "target-minimized",
+        "reason",
+    ] {
         let message = FromRecorder::Status(Status {
             reason: Some(Reason::Unknown {
                 kind: kind.into(),

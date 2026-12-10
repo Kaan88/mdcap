@@ -692,7 +692,7 @@ impl App {
             let was_active = self.recording.active();
             match event {
                 super::recording::Event::Status(status) => {
-                    if let Some(notice) = self.recording.update(status, now_ms()) {
+                    if let Some(notice) = self.recording.update(*status, now_ms()) {
                         if let Some(detail) = notice.detail {
                             self.log.line(&format!("recording failure: {detail}"));
                         }

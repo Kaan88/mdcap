@@ -983,8 +983,13 @@ fn recover_library(
     };
     let mut pending = Vec::new();
     let mut discards = Vec::new();
+    let mut recording_discards = Vec::new();
     for entry in entries.into_iter().flatten() {
         let entry = entry?;
+        if let Some(id) = recording::recording_discard_id(&entry.path()) {
+            recording_discards.push((entry.path(), id));
+            continue;
+        }
         if let Some(id) = entry
             .file_name()
             .to_str()
@@ -1004,6 +1009,14 @@ fn recover_library(
     }
     if !discards.is_empty() {
         recover_discards(root, discards, deadline)?;
+    }
+    for (marker, id) in recording_discards {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            break;
+        }
+        if let Err(error) = resume_recording_discard(root, id, deadline) {
+            log_cleanup_error(&marker, &error);
+        }
     }
     if !pending.is_empty() {
         recover_pending(root, pending, deadline)?;
@@ -2133,13 +2146,13 @@ fn rect_text(rect: Rect) -> String {
 
 mod recfile;
 pub use recfile::{
-    Ack, CloseReport, FreeSpace, LOW_DISK_BYTES, LowDisk, QueueLimits, RecEvent, RecFileStatus,
-    RecFileWorker, START_FREE_BYTES, SystemFreeSpace, ensure_free_space,
+    Ack, BatchSink, CloseReport, FreeSpace, LOW_DISK_BYTES, LowDisk, QueueLimits, RecEvent,
+    RecFileStatus, RecFileWorker, START_FREE_BYTES, SystemFreeSpace, ensure_free_space,
 };
 mod finish;
 pub use finish::{
-    CLIP_FILE, Finish, Published, RecordingDrops, SCRATCH_MARGIN, finish_recording,
-    finish_recording_with_drops,
+    CLIP_FILE, Finish, Published, RecordingDrops, SCRATCH_MARGIN, finish_active_recording,
+    finish_recording, finish_recording_with_drops,
 };
 mod recovery;
 pub use recovery::{RecordingRecovery, RecoveredRecording, recover_recordings};
@@ -2147,7 +2160,8 @@ mod recording;
 mod verified_rewrite;
 pub use recording::{
     ClaimedRecording, PART_FILE, RecordingStart, StartedRecording, UnfinishedRecording,
-    claim_recording, discard_empty_recording, start_recording, unfinished_recordings,
+    claim_recording, discard_empty_recording, discard_recording, request_recording_discard,
+    resume_recording_discard, start_recording, unfinished_recordings,
 };
 
 #[cfg(windows)]

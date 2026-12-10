@@ -24,7 +24,7 @@ use crate::{
     recording::{
         ClaimedRecording, PART_FILE, RecordingState, append_deleted, check_deadline,
         claim_recording_with, is_deadline, lock_journal_until, marker_id, reap_empty_directory,
-        recording_state, retire_marker,
+        recording_discard_id, recording_state, resume_recording_discard, retire_marker,
     },
     verified_rewrite,
 };
@@ -131,6 +131,17 @@ fn recover_entries(
                 continue;
             }
         };
+        if let Some(id) = recording_discard_id(&path) {
+            match resume_recording_discard(root, id, Some(deadline)) {
+                Ok(_) => {}
+                Err(error) if is_deadline(&error) => {
+                    report.timed_out = true;
+                    break;
+                }
+                Err(error) => crate::log_cleanup_error(&path, &error),
+            }
+            continue;
+        }
         let Some(id) = marker_id(&path) else { continue };
         let recovered = (|| {
             let Some(claim) = claim_recording_with(root, id, Some(deadline))? else {
