@@ -130,6 +130,11 @@ fn recording_worker(root: &Path, space: Arc<dyn FreeSpace>) -> (StartedRecording
     (started, w)
 }
 
+fn own_test_part(started: &StartedRecording) {
+    let file = File::open(started.part_path()).unwrap();
+    started.register(crate::PART_FILE, OwnedFile::of(&file).unwrap());
+}
+
 fn start_fixture(root: &Path) -> StartedRecording {
     start_recording(
         root,
@@ -181,6 +186,7 @@ fn discard_empty_removes_the_reservation_and_tombstones_it() {
         let marker = started.marker.clone();
         if let Some(bytes) = bytes {
             fs::write(started.part_path(), bytes).unwrap();
+            own_test_part(&started);
         }
         crate::discard_empty_recording(&root.0, &started).unwrap();
         assert!(!directory.exists());
@@ -361,6 +367,7 @@ fn finish_retires_a_zero_byte_part_without_publishing_a_clip() {
     let directory = started.directory.clone();
     let marker = started.marker.clone();
     fs::write(started.part_path(), b"").unwrap();
+    own_test_part(&started);
 
     assert!(
         finish_recording(&root.0, started, &done(), &PLENTY)
@@ -758,6 +765,39 @@ fn interrupt_at_each_point_never_loses_the_recording() {
 }
 
 #[test]
+fn confirmed_discard_preserves_a_foreign_clip_with_the_reserved_name() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let foreign = started.directory.join(CLIP_FILE);
+    fs::write(&foreign, b"foreign clip").unwrap();
+    assert!(finish_active_recording(
+        &root.0, &started, &done(), &PLENTY, RecordingDrops::default()
+    ).is_err());
+    crate::discard_recording(&root.0, &started).unwrap();
+    assert!(!started.part_path().exists());
+    assert_eq!(fs::read(foreign).unwrap(), b"foreign clip");
+}
+
+#[test]
+fn failed_write_never_truncates_a_replaced_part() {
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let part = started.part_path();
+    fs::rename(&part, started.directory.join("saved-original")).unwrap();
+    let foreign = b"foreign contents must remain whole";
+    fs::write(&part, foreign).unwrap();
+    let mut close = done();
+    close.status.failed = Some("failed write".into());
+    close.status.durable_end = 1;
+    close.status.durable_bytes = 16;
+    let error = finish_active_recording(
+        &root.0, &started, &close, &PLENTY, RecordingDrops::default()
+    ).unwrap_err();
+    assert!(error.to_string().contains("replaced"));
+    assert_eq!(fs::read(part).unwrap(), foreign);
+}
+
+#[test]
 fn interrupted_fragmented_publish_leaves_media_for_recovery() {
     for stop in [Step::Published, Step::Journaled, Step::PartRetired] {
         let root = Root::new();
@@ -821,6 +861,7 @@ fn a_part_with_fragments_past_4_gib_finishes() {
     f.write_all(&small[head..]).unwrap();
     f.sync_all().unwrap();
     drop(f);
+    own_test_part(&started);
     let movie = read_fragmented_index(&mut File::open(&part).unwrap())
         .unwrap()
         .movie;

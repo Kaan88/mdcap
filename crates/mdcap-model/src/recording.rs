@@ -742,7 +742,6 @@ impl Recorder {
     fn begin_discard(&mut self, effect: Effect) -> Effect {
         self.pending_completion = None;
         self.status.discard_confirmation = None;
-        self.status.kept_100ns = None;
         self.status.phase = Phase::Discarding;
         self.status.desired = Some(DesiredState::Stopped);
         effect
@@ -930,6 +929,14 @@ impl Recorder {
                 };
                 if !keep {
                     self.status.reason = reason;
+                }
+                Ok(None)
+            }
+            Failed(Reason::Diagnostic { operation, detail, .. }) if phase == Phase::Failed && self.status.capture_id.is_some() => {
+                if let Some(Reason::Diagnostic { detail: first, .. }) = &mut self.status.reason
+                    && !first.contains(&detail)
+                {
+                    first.push_str(&format!("\n{operation}: {detail}"));
                 }
                 Ok(None)
             }

@@ -124,10 +124,14 @@ impl RecordingView {
                     },
                 ))
             }
-            (_, Some(Reason::DiskLow { .. }), _) => Some((
+            (_, Some(Reason::DiskLow { free_bytes }), _) => Some((
                 1,
                 Notice {
-                    text: "Recording stopped: disk space is low.".into(),
+                    text: if *free_bytes == 0 {
+                        "Recording stopped: free disk space is unavailable or exhausted."
+                    } else {
+                        "Recording stopped: disk space is low."
+                    }.into(),
                     detail: None,
                 },
             )),

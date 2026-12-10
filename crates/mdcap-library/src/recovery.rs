@@ -387,7 +387,7 @@ fn recover_one(
             finish
         }
         Publication::Part(movie, prepared) => {
-            let finish = publish_part(&part, directory, &movie, prepared)?;
+            let finish = publish_part(&part, directory, &movie, prepared, None)?;
             in_finish(finish::Step::Published)?;
             finish
         }

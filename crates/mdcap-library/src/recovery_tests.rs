@@ -798,21 +798,19 @@ fn a_deleted_take_is_never_published_or_rejournaled() {
     }
 }
 
+fn request_test_discard(root: &Root, take: &Take, started: &crate::StartedRecording) {
+    use crate::recording::OwnedFile;
+    started.register(PART_FILE, OwnedFile::of(&File::open(&take.part).unwrap()).unwrap());
+    crate::request_recording_discard(&root.0, started).unwrap();
+}
+
 #[test]
 fn recording_discard_intents_win_over_media_recovery_and_converge() {
     for tombstoned in [false, true] {
         let root = Root::new();
         let (take, started) = Take::new(&root, Some(FIXTURE));
         let intent = take.marker.with_extension(DISCARD_EXTENSION);
-        fs::write(
-            &intent,
-            take.directory
-                .strip_prefix(&root.0)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-        )
-        .unwrap();
+        request_test_discard(&root, &take, &started);
         let note = take.directory.join("keep.txt");
         fs::write(&note, b"user file").unwrap();
         // A live marker still guards a take whose discard was requested before draining.
@@ -1199,17 +1197,10 @@ fn recovery_crash_child() {
 fn each_discard_replay_crash_checkpoint_converges_after_restart() {
     for (index, step) in DISCARD_STOPS.into_iter().enumerate() {
         let root = Root::new();
-        let take = Take::abandoned(&root, Some(FIXTURE));
+        let (take, started) = Take::new(&root, Some(FIXTURE));
         let intent = take.marker.with_extension(DISCARD_EXTENSION);
-        fs::write(
-            &intent,
-            take.directory
-                .strip_prefix(&root.0)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-        )
-        .unwrap();
+        request_test_discard(&root, &take, &started);
+        started.release();
         let note = take.directory.join("keep.txt");
         fs::write(&note, b"user file").unwrap();
         let child = Command::new(std::env::current_exe().unwrap())

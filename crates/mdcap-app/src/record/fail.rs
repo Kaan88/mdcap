@@ -175,6 +175,10 @@ struct TestSink {
 
 #[cfg(test)]
 impl mdcap_library::BatchSink for TestSink {
+    fn recording_file(&self) -> Option<&std::fs::File> {
+        Some(self.file.file())
+    }
+
     fn write(
         &mut self,
         batch: mdcap_mux::sink::FragmentBatch,

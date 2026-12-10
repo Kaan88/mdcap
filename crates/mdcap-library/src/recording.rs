@@ -18,9 +18,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -33,7 +33,7 @@ use mdcap_model::{
 
 use crate::{
     Reservation, append, journal as read_journal, journal_tail, open_journal_lock, provenance,
-    rect_text, reserve, reserved_path, sync_capture_dirs, write_new,
+    rect_text, reserve, reserved_path, sync_capture_dirs,
 };
 
 #[path = "record_discard.rs"]
@@ -41,6 +41,7 @@ mod discard;
 pub(crate) use discard::{
     DiscardReplay, Step as DiscardStep, recording_discard_id, resume_recording_discard_with,
 };
+pub(crate) use discard::{intent_path as discard_intent_path, remove_owned};
 pub use discard::{
     discard_empty_recording, discard_recording, request_recording_discard, resume_recording_discard,
 };
@@ -82,9 +83,49 @@ pub struct StartedRecording {
     /// `tmp/<id>.recording`.
     pub marker: PathBuf,
     lease: Arc<File>,
+    owned: Mutex<BTreeMap<&'static str, OwnedFile>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedFile(pub u64, pub u128, pub u128);
+
+impl OwnedFile {
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        let (volume, id) = crate::verified_rewrite::file_identity(file)?;
+        let created = file.metadata()?.created()?.duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        Ok(Self(volume, id, created.as_nanos()))
+    }
+}
+
+pub(crate) fn write_owned(path: &Path, bytes: &[u8]) -> io::Result<OwnedFile> {
+    let directory = path.parent().expect("recording file has a parent");
+    let (temp, mut file) = crate::create_sibling_temp(directory, false, &crate::NEXT_TEMP)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let owned = OwnedFile::of(&file)?;
+        drop(file);
+        crate::publish(&temp, path, false)?;
+        #[cfg(not(windows))]
+        crate::remove(&temp)?;
+        Ok(owned)
+    })();
+    if result.is_err() {
+        let _ = crate::remove(&temp);
+    }
+    result
 }
 
 impl StartedRecording {
+    pub(crate) fn register(&self, name: &'static str, file: OwnedFile) {
+        self.owned.lock().expect("recording inventory lock").insert(name, file);
+    }
+
+    pub(crate) fn identity(&self, name: &str) -> Option<OwnedFile> {
+        self.owned.lock().expect("recording inventory lock").get(name).copied()
+    }
+
     /// Where the fragment writer creates the part file.
     pub fn part_path(&self) -> PathBuf {
         self.directory.join(PART_FILE)
@@ -275,7 +316,7 @@ pub(crate) fn start_with(
         provenance(&f.app, &f.title, None),
         start.extra_meta
     );
-    write_new(&directory.join("meta.txt"), meta.as_bytes())?;
+    let meta = write_owned(&directory.join("meta.txt"), meta.as_bytes())?;
     checkpoint(Step::Metadata)?;
     sync_capture_dirs(root, &directory)?;
     checkpoint(Step::Flushed)?;
@@ -304,6 +345,7 @@ pub(crate) fn start_with(
         directory,
         marker,
         lease: Arc::new(lease),
+        owned: Mutex::new(BTreeMap::from([("meta.txt", meta)])),
     })
 }
 
@@ -376,6 +418,7 @@ fn marker_directory(
 
 struct JournalIds {
     created: BTreeMap<CaptureId, CaptureKind>,
+    conflicting: BTreeSet<CaptureId>,
     deleted: BTreeSet<CaptureId>,
     recordings: BTreeMap<CaptureId, bool>,
 }
@@ -390,6 +433,10 @@ pub(crate) enum RecordingState {
 }
 
 impl JournalIds {
+    fn owns_recording(&self, id: CaptureId) -> bool {
+        self.created.get(&id) == Some(&CaptureKind::Recording) && !self.conflicting.contains(&id)
+    }
+
     fn state(&self, id: CaptureId) -> RecordingState {
         if self.deleted.contains(&id) {
             return RecordingState::Deleted;
@@ -469,6 +516,7 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
     }
     let mut ids = JournalIds {
         created: BTreeMap::new(),
+        conflicting: BTreeSet::new(),
         deleted: BTreeSet::new(),
         recordings: replayed
             .captures
@@ -484,7 +532,13 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
                 ids.deleted.insert(id);
             }
             Ok(Record::Created { id, kind, .. }) => {
-                ids.created.entry(id).or_insert(kind);
+                match ids.created.entry(id) {
+                    std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(kind); }
+                    std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != kind => {
+                        ids.conflicting.insert(id);
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }

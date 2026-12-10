@@ -35,8 +35,8 @@ use mdcap_mux::{
 use crate::{
     CloseReport, FreeSpace, StartedRecording, append, journal_tail,
     recording::{
-        RESERVATION_LOCK_WAIT, check_deadline, discard_empty_recording, is_deadline,
-        lock_reservation,
+        OwnedFile, RESERVATION_LOCK_WAIT, check_deadline, discard_empty_recording, is_deadline,
+        lock_reservation, remove_owned,
     },
     sync_dir, verified_rewrite,
 };
@@ -171,6 +171,22 @@ pub fn finish_active_recording(
     drops: RecordingDrops,
 ) -> io::Result<Finish> {
     require_drained(root, started, close)?;
+    let (scan, len) = scan_finished_part(started, close)?;
+    let scanned = movie_of(scan, len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    finish_scanned(
+        root,
+        started,
+        &scanned,
+        space,
+        drops.journal_fields(),
+        |_| Ok(()),
+    )
+}
+
+fn scan_finished_part(
+    started: &StartedRecording,
+    close: &CloseReport,
+) -> io::Result<(mdcap_mux::scan::Scanned, u64)> {
     let part = started.part_path();
     if close.status.failed.is_some() {
         // A failed append or sync can leave otherwise valid unacknowledged bytes.
@@ -179,7 +195,21 @@ pub fn finish_active_recording(
                 "The recorder did not acknowledge any video",
             ));
         }
-        let file = File::options().write(true).open(&part)?;
+        let mut options = File::options();
+        options.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+            options.share_mode(FILE_SHARE_READ.0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        let mut file = options.open(&part)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || crate::is_reparse_point(&meta)
+            || started.identity(crate::PART_FILE) != Some(OwnedFile::of(&file)?)
+        {
+            return Err(io::Error::other("The failed recording part was replaced"));
+        }
         let end = close.status.durable_bytes;
         match file.metadata()?.len().cmp(&end) {
             std::cmp::Ordering::Less => {
@@ -191,17 +221,9 @@ pub fn finish_active_recording(
             }
             std::cmp::Ordering::Equal => {}
         }
+        return scan_recording_part(&mut file);
     }
-    let (scan, len) = scan_recording_part(&mut File::open(&part)?)?;
-    let scanned = movie_of(scan, len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    finish_scanned(
-        root,
-        started,
-        &scanned,
-        space,
-        drops.journal_fields(),
-        |_| Ok(()),
-    )
+    scan_recording_part(&mut File::open(&part)?)
 }
 
 pub(crate) fn finish_with(
@@ -235,14 +257,16 @@ fn finish_with_extra(
     checkpoint: impl Fn(Step) -> io::Result<()>,
 ) -> io::Result<Option<Finish>> {
     require_drained(root, &started, close)?;
-    let (scan, len) = scan_recording_part(&mut File::open(started.part_path())?)?;
+    let (scan, len) = scan_finished_part(&started, close)?;
     if len == 0 {
         discard_empty_recording(root, &started)?;
         return Ok(None);
     }
     let scanned = movie_of(scan, len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let finished = finish_scanned(root, &started, &scanned, space, extra, checkpoint)?;
-    started.retire(root)?;
+    if !started.part_path().try_exists()? {
+        started.retire(root)?;
+    }
     Ok(Some(finished))
 }
 
@@ -262,7 +286,7 @@ fn finish_scanned(
         checkpoint: &checkpoint,
     };
     let prepared = prepare_part(&part, directory, scanned, false, &options)?;
-    let finished = publish_part(&part, directory, &scanned.movie, prepared)?;
+    let finished = publish_part(&part, directory, &scanned.movie, prepared, Some(started))?;
     checkpoint(Step::Published)?;
     {
         let _lock = lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT)?;
@@ -270,7 +294,13 @@ fn finish_scanned(
     }
     checkpoint(Step::Journaled)?;
     if finished.published == Published::Progressive || cfg!(not(windows)) {
-        retire_part(&part, directory)?;
+        if let Some(owned) = started.identity(crate::PART_FILE) {
+            remove_owned(&part, owned)?;
+        }
+        if let Some(owned) = started.identity(verified_rewrite::RECEIPT) {
+            remove_owned(&directory.join(verified_rewrite::RECEIPT), owned)?;
+        }
+        sync_dir(directory)?;
     }
     checkpoint(Step::PartRetired)?;
     Ok(finished)
@@ -336,6 +366,7 @@ pub(crate) enum PreparedPart {
 pub(crate) struct RewriteTemp {
     path: PathBuf,
     receipt: Option<String>,
+    owned: Option<OwnedFile>,
 }
 
 impl Drop for RewriteTemp {
@@ -377,24 +408,29 @@ pub(crate) fn publish_part(
     directory: &Path,
     movie: &Movie,
     prepared: PreparedPart,
+    recording: Option<&StartedRecording>,
 ) -> io::Result<Finish> {
     let clip = directory.join(CLIP_FILE);
     let fallback = match prepared {
         PreparedPart::Progressive(temp) => {
-            let saved = temp
-                .receipt
-                .as_deref()
-                .is_some_and(|receipt| verified_rewrite::save(directory, receipt).is_ok());
+            let saved = temp.receipt.as_deref()
+                .and_then(|receipt| verified_rewrite::save(directory, receipt).ok());
+            if let (Some(recording), Some(owned)) = (recording, saved) {
+                recording.register(verified_rewrite::RECEIPT, owned);
+            }
             match crate::publish(&temp.path, &clip, false) {
                 Ok(()) => {
+                    if let (Some(recording), Some(owned)) = (recording, temp.owned) {
+                        recording.register(CLIP_FILE, owned);
+                    }
                     sync_dir(directory)?;
                     #[cfg(not(windows))]
                     crate::remove(&temp.path)?;
                     return finish_details(clip, movie, Published::Progressive, None);
                 }
                 Err(error) => {
-                    if saved {
-                        verified_rewrite::remove(directory)?;
+                    if let Some(owned) = saved {
+                        remove_owned(&directory.join(verified_rewrite::RECEIPT), owned)?;
                     }
                     if error.kind() == io::ErrorKind::AlreadyExists {
                         return Err(error);
@@ -406,6 +442,11 @@ pub(crate) fn publish_part(
         PreparedPart::Fragmented(why) => why,
     };
     crate::publish(part, &clip, false)?;
+    if let Some(recording) = recording
+        && let Some(identity) = recording.identity(crate::PART_FILE)
+    {
+        recording.register(CLIP_FILE, identity);
+    }
     sync_dir(directory)?;
     finish_details(clip, movie, Published::Fragmented, Some(fallback))
 }
@@ -464,6 +505,7 @@ fn rewrite(
     let mut temp = RewriteTemp {
         path: temp,
         receipt: None,
+        owned: OwnedFile::of(&out).ok(),
     };
     let mut out = out;
     let mut src = CheckedReader::new(

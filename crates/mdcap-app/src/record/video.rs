@@ -330,6 +330,10 @@ impl Session {
             }
             Effect::Quiesce => {
                 self.running = None;
+                if self.closed.as_ref().is_some_and(|close| !close.finished) {
+                    // The volume may still be stuck in the writer. Leave its lease and files alone.
+                    return Ok(None);
+                }
                 // Salvage is available when there is no durable discard intent.
                 if self.recording.as_ref().is_some_and(|recording| {
                     recording.discard_requested(&self.root).unwrap_or(true)
@@ -343,6 +347,9 @@ impl Session {
                     eprintln!("record: mux tail during quiesce: {reason:?}");
                 }
                 self.close_pipeline(notify, false);
+                if let Some(reason) = self.closed.as_ref().and_then(fail::file_failure) {
+                    notify(Failed(reason));
+                }
                 if self
                     .closed
                     .as_ref()

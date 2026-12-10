@@ -2234,6 +2234,9 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
     if !capture_by_id(root, id)?.is_some_and(|capture| capture.kind == CaptureKind::Recording) {
         return Ok(None);
     }
+    if recording::discard_intent_path(root, id).try_exists()? {
+        return Ok(None);
+    }
     fn find(
         path: &Path,
         depth: usize,
@@ -2274,6 +2277,9 @@ pub fn recording_clip(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>>
     }
     let mut found = None;
     find(root, 0, id, &mut found)?;
+    if recording::discard_intent_path(root, id).try_exists()? {
+        return Ok(None);
+    }
     Ok(found)
 }
 
