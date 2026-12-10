@@ -207,6 +207,9 @@ fn connect_or_start(
     ];
     if let Some(instance) = instance {
         args.extend(["--instance".into(), instance.into()]);
+        if instance.starts_with("selftest-") {
+            args.extend(["--stop-on-picker-loss".into(), "1".into()]);
+        }
     }
     let began = Instant::now();
     let deadline = began + Duration::from_secs(8);

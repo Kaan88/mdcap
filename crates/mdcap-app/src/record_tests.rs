@@ -400,6 +400,20 @@ fn local_confirm_discards_the_take() {
 }
 
 #[test]
+fn isolated_selftest_stops_accepted_take_when_picker_disappears() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.stop_on_picker_loss = true;
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    accept(&mut host, &mut client);
+    assert_eq!(host.recorder().status().phase, Phase::Running);
+    host.disconnected(1, Instant::now());
+    assert_ne!(host.recorder().status().phase, Phase::Running);
+}
+
+#[test]
 fn controls_failure_survives_a_later_warning_and_wire_roundtrip() {
     let root = scratch();
     let mut host = host(&root);

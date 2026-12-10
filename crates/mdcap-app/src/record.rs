@@ -127,6 +127,8 @@ pub(crate) struct Host<W: Effects> {
     pushed: u64,
     local_sequence: u64,
     pub(crate) library_identity: Option<String>,
+    stop_on_picker_loss: bool,
+    accepted_picker: Option<ClientId>,
 }
 
 impl<W: Effects> Host<W> {
@@ -145,6 +147,8 @@ impl<W: Effects> Host<W> {
             pushed,
             local_sequence: 0,
             library_identity: None,
+            stop_on_picker_loss: false,
+            accepted_picker: None,
         }
     }
 
@@ -171,6 +175,10 @@ impl<W: Effects> Host<W> {
             .is_some_and(|picker| picker.client == client)
         {
             return self.cancel_picker();
+        }
+        if self.stop_on_picker_loss && self.accepted_picker == Some(client) {
+            self.accepted_picker = None;
+            return self.local(ui::Action::Stop);
         }
         Vec::new()
     }
@@ -204,6 +212,15 @@ impl<W: Effects> Host<W> {
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
+            if self.stop_on_picker_loss
+                && matches!(request.command, Command::Accept { .. })
+                && self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.client == client)
+            {
+                self.accepted_picker = Some(client);
+            }
             if request.command == Command::Watch {
                 self.watchers.insert(client);
                 if self.clients.len() == self.watchers.len() && self.alone_since.is_none() {
@@ -662,12 +679,16 @@ fn attach(
 pub fn run(args: Vec<OsString>) -> i32 {
     let mut library = None;
     let mut instance = None;
+    let mut stop_on_picker_loss = false;
     let mut args = args.into_iter().map(|a| a.into_string());
     while let Some(arg) = args.next() {
         let value = args.next().and_then(Result::ok);
         match (arg.as_deref(), value) {
             (Ok("--library"), Some(value)) => library = Some(PathBuf::from(value)),
             (Ok("--instance"), Some(value)) => instance = Some(value),
+            (Ok("--stop-on-picker-loss"), Some(value)) if value == "1" => {
+                stop_on_picker_loss = true
+            }
             _ => {
                 eprintln!("usage: mdcap-app record --library <dir> [--instance <name>]");
                 return exit::BAD_ARGUMENTS;
@@ -679,7 +700,14 @@ pub fn run(args: Vec<OsString>) -> i32 {
         eprintln!("usage: mdcap-app record --library <dir> [--instance <name>]");
         return exit::BAD_ARGUMENTS;
     };
-    serve(&library, instance.as_deref())
+    if stop_on_picker_loss && instance.is_none() {
+        return exit::BAD_ARGUMENTS;
+    }
+    if stop_on_picker_loss {
+        serve_with_options(&library, instance.as_deref(), true, video::Worker::spawn)
+    } else {
+        serve(&library, instance.as_deref())
+    }
 }
 
 /// Run the recorder until it should exit.
@@ -700,6 +728,15 @@ pub(crate) fn canonical_library(root: &Path) -> io::Result<(PathBuf, String)> {
 fn serve_with<W: Effects>(
     library: &Path,
     instance: Option<&str>,
+    make_worker: impl FnOnce(&Path, mpsc::SyncSender<Input>) -> io::Result<W>,
+) -> i32 {
+    serve_with_options(library, instance, false, make_worker)
+}
+
+fn serve_with_options<W: Effects>(
+    library: &Path,
+    instance: Option<&str>,
+    stop_on_picker_loss: bool,
     make_worker: impl FnOnce(&Path, mpsc::SyncSender<Input>) -> io::Result<W>,
 ) -> i32 {
     let (library, library_identity) = match canonical_library(library) {
@@ -781,6 +818,7 @@ fn serve_with<W: Effects>(
 
     let mut host = Host::new(new_session(), worker, Instant::now());
     host.library_identity = Some(library_identity);
+    host.stop_on_picker_loss = stop_on_picker_loss;
     let mut clients: BTreeMap<ClientId, (Arc<Outbox>, mdcap_capture::PipeConn)> = BTreeMap::new();
     let drop_client = |clients: &mut BTreeMap<_, (Arc<Outbox>, mdcap_capture::PipeConn)>,
                        host: &mut Host<W>,
