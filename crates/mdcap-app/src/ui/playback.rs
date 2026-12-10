@@ -137,6 +137,7 @@ impl Failure {
 
 pub(super) struct Frame {
     pub pts: i64,
+    pub skipped_span: Option<(i64, i64)>,
     /// The bounds this picture was made for; one made for others is not shown after a resize.
     pub bounds: (u32, u32),
     /// Which way the pixels were made: the video processor or the processor. The editor
@@ -158,6 +159,23 @@ impl Drop for Frame {
         let _ = self
             .recycle
             .try_send(std::mem::take(&mut self.picture.pixels));
+    }
+}
+
+#[cfg(test)]
+impl Frame {
+    pub(super) fn test_picture(pts: i64) -> Self {
+        Self {
+            pts,
+            skipped_span: None,
+            bounds: (1, 1),
+            path: PicturePath::Processor,
+            picture: Bitmap::new(1, 1),
+            recycle: mpsc::sync_channel(1).0,
+            backend: Backend::Software,
+            conversion: Duration::ZERO,
+            skipped: 0,
+        }
     }
 }
 
@@ -231,6 +249,16 @@ pub(super) struct Worker {
     thread: Thread,
 }
 
+struct NotifyStopped<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for NotifyStopped<F> {
+    fn drop(&mut self) {
+        if let Some(stopped) = self.0.take() {
+            stopped();
+        }
+    }
+}
+
 impl Worker {
     #[cfg(test)]
     pub fn start(
@@ -269,7 +297,7 @@ impl Worker {
         deliver: impl Fn(Reply) + Send + 'static,
         stopped: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
-        Self::spawn(move |work| {
+        Self::spawn_with_stop(move |work| {
             let mut preview = Preview::open(path, &movie, keys, backend, || {
                 !work.closed.load(Ordering::Acquire)
             });
@@ -281,21 +309,43 @@ impl Worker {
                 },
                 deliver,
             );
-            drop(preview);
-            stopped();
-        })
+        }, stopped)
     }
 
+    #[cfg(test)]
     fn spawn(run: impl FnOnce(&Work) + Send + 'static) -> io::Result<Self> {
+        Self::spawn_with_stop(run, || {})
+    }
+
+    fn spawn_with_stop(
+        run: impl FnOnce(&Work) + Send + 'static,
+        stopped: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
         let work = Arc::new(Work::default());
         let shared = Arc::clone(&work);
         let thread = thread::Builder::new()
             .name("recording-preview".into())
-            .spawn(move || run(&shared))?;
+            .spawn(move || {
+                let _stopped = NotifyStopped(Some(stopped));
+                run(&shared);
+            })?;
+        let control = thread.thread().clone();
+        super::track_worker(thread);
         Ok(Self {
             work,
-            thread: thread.thread().clone(),
+            thread: control,
         })
+    }
+
+    /// Invalidate any in-flight reply and leave the decoder parked for the next seek.
+    pub fn supersede(&self) {
+        let mut pending = self.work.pending.lock().unwrap();
+        self.work.generation.fetch_add(1, Ordering::AcqRel);
+        pending.seek = None;
+        pending.credits = 0;
+        pending.video_done = false;
+        drop(pending);
+        self.wake();
     }
 
     pub fn request(&self, action: Action, bounds: (u32, u32)) {
@@ -507,6 +557,47 @@ struct Run {
     start: usize,
     reset: bool,
     last_picture: Option<i64>,
+    damage_start: Option<i64>,
+    skipped_span: Option<(i64, i64)>,
+}
+
+enum DecodeAttempt {
+    Failed(Failure),
+    Damaged {
+        error: io::Error,
+        next: Option<usize>,
+    },
+}
+
+const MAX_DAMAGED_GOP_RETRIES: usize = 2;
+
+/// Bound recovery between output pictures, then give the backend fallback a chance.
+fn decode_with_recovery<T>(
+    mut attempt: impl FnMut(Option<usize>) -> Result<Option<T>, DecodeAttempt>,
+) -> Result<Option<T>, Failure> {
+    let mut next = None;
+    let mut retries = 0;
+    loop {
+        match attempt(next) {
+            Ok(frame) => return Ok(frame),
+            Err(DecodeAttempt::Failed(error)) => return Err(error),
+            Err(DecodeAttempt::Damaged { error, next: clean }) => {
+                if retries >= MAX_DAMAGED_GOP_RETRIES {
+                    return Err(Failure::transform(error));
+                }
+                if clean.is_none() {
+                    // A Media Foundation stream rejection can reflect the decoder
+                    // rather than the recorded data, even at the last clean point.
+                    if error.get_ref().is_some_and(|cause| cause.is::<windows::core::Error>()) {
+                        return Err(Failure::transform(error));
+                    }
+                    return Ok(None);
+                }
+                retries += 1;
+                next = clean;
+            }
+        }
+    }
 }
 
 struct Preview<'a> {
@@ -637,6 +728,8 @@ impl<'a> Preview<'a> {
                 run.lookahead = None;
                 run.selected = None;
                 run.last_picture = None;
+                run.damage_start = None;
+                run.skipped_span = None;
                 // Some drivers cannot fence an outstanding async event. Reopen the
                 // same cached backend if that driver's transform cannot be flushed.
                 match run.decoder.reset(current) {
@@ -709,6 +802,8 @@ impl<'a> Preview<'a> {
             selected: None,
             reset: false,
             last_picture: None,
+            damage_start: None,
+            skipped_span: None,
         });
         Ok(())
     }
@@ -748,7 +843,24 @@ impl<'a> Preview<'a> {
     }
 
     fn decoded(&mut self, current: &dyn Fn() -> bool) -> Result<Option<Decoded>, Failure> {
-        while let Some(run) = &mut self.run {
+        decode_with_recovery(|next| {
+            if !current() {
+                return Err(DecodeAttempt::Failed(Failure::Cancelled));
+            }
+            if let Some(next) = next {
+                let old = self.run.take().expect("decoder to recover");
+                let (last_picture, damage_start, skipped_span) =
+                    (old.last_picture, old.damage_start, old.skipped_span);
+                drop(old);
+                self.open_run(next).map_err(DecodeAttempt::Failed)?;
+                let run = self.run.as_mut().expect("reopened decoder");
+                run.last_picture = last_picture;
+                run.damage_start = damage_start;
+                run.skipped_span = skipped_span;
+            }
+            let Some(run) = &mut self.run else {
+                return Ok(None);
+            };
             if let Some(frame) = run.lookahead.take() {
                 return Ok(Some(frame));
             }
@@ -756,34 +868,43 @@ impl<'a> Preview<'a> {
                 |first| self.index.packet(&mut self.file, &mut run.cursor, first),
                 current,
             ) {
-                Ok(frame) => return Ok(frame),
+                Ok(frame) => {
+                    if let Some(frame) = &frame
+                        && let Some(start) = run.damage_start.take()
+                    {
+                        run.skipped_span = Some((start, frame.pts));
+                    }
+                    Ok(frame)
+                }
                 Err(_) if !current() => {
                     run.reset = true;
-                    return Err(Failure::Cancelled);
+                    Err(DecodeAttempt::Failed(Failure::Cancelled))
                 }
                 Err(DecodeError::Input(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                    // The input callback consumes each damaged access unit once.
-                    // Resume only at a clean point in the remaining decode order.
                     run.reset = true;
-                    let Some(next) = self.index.next_clean_point(run.cursor, run.start) else {
-                        return Ok(None);
-                    };
-                    let last_picture = run.last_picture;
-                    self.run = None;
-                    self.open_run(next)?;
-                    self.run.as_mut().expect("active decoder").last_picture = last_picture;
+                    let samples = &self.index.track.samples;
+                    let consumed = run.cursor.max(run.start + 1).min(samples.len());
+                    let key = samples[run.start..consumed].iter().rfind(|sample| sample.key);
+                    if let Some(key) = key {
+                        let start = pts(key, self.index.track.timescale);
+                        let start = run.last_picture.map_or(start, |last| start.max(last.saturating_add(1)));
+                        run.damage_start.get_or_insert(start);
+                    }
+                    Err(DecodeAttempt::Damaged {
+                        error,
+                        next: self.index.next_clean_point(run.cursor, run.start),
+                    })
                 }
                 Err(error) => {
                     run.reset = true;
-                    return Err(match error {
+                    Err(DecodeAttempt::Failed(match error {
                         DecodeError::Input(error) => Failure::playback(error),
                         DecodeError::Transform(error) => Failure::transform(error),
                         DecodeError::Cancelled => Failure::transform("The video decoder aborted the current request"),
-                    });
+                    }))
                 }
             }
-        }
-        Ok(None)
+        })
     }
 
     fn present(
@@ -821,10 +942,16 @@ impl<'a> Preview<'a> {
                 return Err(Failure::Cancelled);
             }
         };
-        self.run.as_mut().expect("active run").last_picture = Some(decoded.pts);
+        let run = self.run.as_mut().expect("active run");
+        run.last_picture = Some(decoded.pts);
+        let skipped_span = run.skipped_span.filter(|&(_, end)| decoded.pts >= end);
+        if skipped_span.is_some() {
+            run.skipped_span = None;
+        }
         Ok(Some(Frame {
             bounds,
             pts: decoded.pts,
+            skipped_span,
             picture: Bitmap { width, height, pixels },
             recycle: self.recycle.clone(),
             #[cfg(test)]
@@ -845,6 +972,66 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn next_picture_skips_two_damaged_gops_and_caps_consecutive_retries() {
+        let damage = |next| DecodeAttempt::Damaged {
+            error: io::Error::new(io::ErrorKind::InvalidData, "damaged access unit"),
+            next: Some(next),
+        };
+        let mut cursor = 0;
+        let mut next_frame = |seek: Option<usize>| {
+            cursor = seek.unwrap_or(cursor);
+            match cursor {
+                0 => Err(damage(10)),
+                10 => Err(damage(20)),
+                20 => {
+                    cursor += 1;
+                    Ok(Some(20))
+                }
+                21 => Ok(None),
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(decode_with_recovery(&mut next_frame).unwrap(), Some(20));
+        assert_eq!(decode_with_recovery(&mut next_frame).unwrap(), None);
+
+        let mut attempts = vec![];
+        let result = decode_with_recovery(|seek| -> Result<Option<i64>, _> {
+            attempts.push(seek);
+            assert!(attempts.len() <= 3, "decoder reopened beyond the retry cap");
+            Err(damage(seek.unwrap_or(0) + 10))
+        });
+        assert!(matches!(result, Err(Failure::Transform(_))));
+        assert_eq!(attempts, [None, Some(10), Some(20)]);
+    }
+
+    #[test]
+    fn decoder_stream_rejection_at_last_gop_can_fall_back() {
+        let result = decode_with_recovery(|_| -> Result<Option<i64>, _> {
+            Err(DecodeAttempt::Damaged {
+                error: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    windows::core::Error::from_hresult(
+                        windows::Win32::Media::MediaFoundation::MF_E_INVALID_STREAM_DATA,
+                    ),
+                ),
+                next: None,
+            })
+        });
+        assert!(matches!(result, Err(Failure::Transform(_))));
+    }
+
+    #[test]
+    fn preview_stopped_callback_survives_a_startup_panic() {
+        let (stopped, received) = mpsc::channel();
+        let _worker = Worker::spawn_with_stop(
+            |_| panic!("preview startup failed"),
+            move || stopped.send(()).unwrap(),
+        )
+        .unwrap();
+        received.recv_timeout(WAIT).unwrap();
+    }
 
     #[test]
     fn seeks_start_at_the_previous_clean_point_in_presentation_time() {

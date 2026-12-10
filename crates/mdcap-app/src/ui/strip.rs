@@ -40,8 +40,7 @@ struct Layout {
 
 /// Makes the tiles with a second decoder that lives only while there is something to make:
 /// it is dropped when the strip is full or has failed, and made again for a new layout.
-/// The strip cancels outstanding work during playback and scrubbing. It can resume
-/// filling once the old decoder has retired.
+/// Playback retires the decoder. Short seeks park it so subsequent tiles can reuse it.
 #[derive(Default)]
 pub(super) struct Thumbs {
     worker: Option<Worker>,
@@ -65,7 +64,18 @@ impl Thumbs {
         self.in_flight = false;
     }
 
+    pub fn suspend(&mut self) {
+        if self.in_flight && let Some(worker) = &self.worker {
+            worker.supersede();
+            self.in_flight = false;
+        }
+    }
+
     pub fn stopped(&mut self) {
+        if !self.retiring && self.worker.take().is_some() {
+            self.failed = true;
+            self.in_flight = false;
+        }
         self.retiring = false;
     }
 
@@ -84,7 +94,7 @@ impl Thumbs {
         let (count, bounds) = tile_layout(width, aspect, scale);
         let layout = Layout { count, bounds };
         if self.layout != Some(layout) {
-            self.cancel();
+            self.suspend();
             self.layout = Some(layout);
             self.tiles = vec![None; layout.count];
             self.next = 0;
@@ -184,6 +194,30 @@ mod tests {
             Err(io::Error::other("test decoder unavailable"))
         });
         assert!(started);
+    }
+
+    #[test]
+    fn scrubbing_supersedes_a_tile_and_reuses_the_strip_worker() {
+        use mdcap_mux::movie::Movie;
+        use std::{sync::{Arc, mpsc}, time::Duration};
+
+        let (send, replies) = mpsc::channel();
+        let mut thumbs = Thumbs::default();
+        let geometry = (300., 16. / 9., 1.);
+        let keys = [(0, 0)];
+        thumbs.advance(geometry, 100, &keys, || {
+            Worker::start(Default::default(), Arc::new(Movie { tracks: vec![] }), move |reply| {
+                send.send(reply).unwrap();
+            })
+        });
+        let old = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        thumbs.suspend();
+        assert!(!thumbs.receive(old));
+        thumbs.advance(geometry, 100, &keys, || panic!("strip worker should be reused"));
+        assert!(thumbs.in_flight);
+        assert!(!thumbs.retiring);
+        let new = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(thumbs.worker.as_ref().unwrap().is_current(&new));
     }
 
     #[test]

@@ -22,6 +22,7 @@ use playback::{
 };
 use trim::{Cuts, Frames, Handle, Range, Saver, Snapshot, Trim};
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     ffi::OsString,
     fs::File,
@@ -31,8 +32,37 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+thread_local! {
+    static EDITOR_WORKERS: RefCell<Vec<JoinHandle<()>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn track_worker(worker: JoinHandle<()>) {
+    EDITOR_WORKERS.with_borrow_mut(|workers| {
+        workers.retain(|worker| !worker.is_finished());
+        workers.push(worker);
+    });
+}
+
+fn editor_workers_running() -> bool {
+    EDITOR_WORKERS.with_borrow(|workers| workers.iter().any(|worker| !worker.is_finished()))
+}
+
+#[allow(unsafe_code)]
+pub fn exit(status: i32) -> ! {
+    if editor_workers_running() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: This is our own process, after the window loop has exited and
+        // the close decision has accounted for the latest trim save.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), status as u32);
+        }
+    }
+    std::process::exit(status)
+}
 
 struct Clip {
     path: PathBuf,
@@ -69,12 +99,22 @@ impl FragmentInfo {
     }
 }
 enum State {
-    Loading,
+    Loading { slow: bool },
     Ready(Clip),
     Unfinished,
     Screenshot,
     Error(String),
     DecoderMissing(Clip, String),
+}
+
+impl State {
+    fn note_slow_open(&mut self) -> bool {
+        if let Self::Loading { slow } = self {
+            *slow = true;
+            return true;
+        }
+        false
+    }
 }
 enum Msg {
     Loaded(State),
@@ -90,6 +130,7 @@ enum SaveStatus {
     Saved,
     Saving,
     Failed,
+    Conflict,
 }
 
 #[derive(Default)]
@@ -115,16 +156,25 @@ impl HandleGrab {
 }
 
 impl SaveProgress {
-    fn acknowledge(&mut self, edit: u64, saved: bool) -> bool {
+    fn acknowledge(&mut self, edit: u64, result: &io::Result<()>) -> bool {
         if edit != self.edit || self.status != SaveStatus::Saving {
             return false;
         }
-        self.status = if saved {
-            SaveStatus::Saved
-        } else {
-            SaveStatus::Failed
+        self.status = match result {
+            Ok(()) => SaveStatus::Saved,
+            Err(error) if trim::is_conflict(error) => SaveStatus::Conflict,
+            Err(_) => SaveStatus::Failed,
         };
         true
+    }
+
+    fn close_is_waiting_for_save(&self) -> bool {
+        self.close_after_save && self.status == SaveStatus::Saving
+    }
+
+    fn on_save_deadline(&self) -> Option<&'static str> {
+        self.close_is_waiting_for_save()
+            .then_some("The trim save is taking longer than expected.")
     }
 }
 struct Shell {
@@ -308,6 +358,8 @@ struct Transport {
     queue: VecDeque<Frame>,
     play: bool,
     seeking: bool,
+    rebuilding_video: bool,
+    skipped_span: Option<(i64, i64)>,
     pending_seek: Option<i64>,
     outstanding: usize,
     ended: bool,
@@ -331,6 +383,8 @@ impl Default for Transport {
             queue: VecDeque::new(),
             play: false,
             seeking: false,
+            rebuilding_video: false,
+            skipped_span: None,
             pending_seek: None,
             outstanding: 0,
             ended: false,
@@ -440,25 +494,53 @@ impl Transport {
         // Rebuild from the current time so pictures prefetched at the old size
         // are decoded again. An in-flight seek applies the latest size on reply.
         if !self.seeking {
-            self.seek(cx, self.media_time_now(cx.now()));
+            if self.displayed.is_some() {
+                self.rebuild_video(cx);
+            } else {
+                self.seek(cx, self.position);
+            }
         }
     }
 
-    fn seek(&mut self, cx: &mut Cx<'_, Msg>, target: i64) {
+    fn resize_target(&self, now: Instant) -> i64 {
+        if self.clock.is_some() {
+            self.seek_target(self.media_time_now(now))
+        } else {
+            self.displayed.as_ref().map_or(self.position, |frame| frame.pts)
+        }
+    }
+
+    fn rebuild_video(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Geometry changes replace only the video generation. The playback
+        // clock keeps running and will still stop at the exclusive out point.
+        self.request_video_seek(self.resize_target(cx.now()), true);
+        self.schedule(cx);
+        cx.request_redraw_all();
+    }
+
+    fn request_video_seek(&mut self, target: i64, rebuilding: bool) {
         let Some(worker) = &self.worker else { return };
+        worker.request(Action::Seek(target), self.bounds);
+        self.queue.clear();
+        self.ended = false;
+        self.seeking = true;
+        self.rebuilding_video = rebuilding;
+        self.pending_seek = None;
+        self.outstanding = 0;
+        self.error = None;
+    }
+
+    fn seek(&mut self, cx: &mut Cx<'_, Msg>, target: i64) {
+        if self.worker.is_none() {
+            return;
+        }
         self.position = self.seek_target(target);
         if let Some(frame) = &self.displayed
             && !self.accepts_picture(frame.pts)
         {
             self.displayed = None;
         }
-        worker.request(Action::Seek(self.position), self.bounds);
-        self.queue.clear();
-        self.ended = false;
-        self.seeking = true;
-        self.pending_seek = None;
-        self.outstanding = 0;
-        self.error = None;
+        self.request_video_seek(self.position, false);
         self.stop_clock(cx);
         cx.request_redraw_all();
     }
@@ -501,17 +583,20 @@ impl Transport {
     /// The picture a key acts on: the one on screen, or the target of the seek on its way,
     /// so quick presses of an arrow key add up.
     fn current_pts(&self) -> i64 {
-        if self.seeking {
-            self.pending_seek.unwrap_or(self.position)
-        } else {
-            self.displayed.as_ref().map_or(self.position, |frame| frame.pts)
-        }
+        self.pending_seek.unwrap_or_else(|| {
+            if self.seeking && !self.rebuilding_video {
+                self.position
+            } else {
+                self.displayed.as_ref().map_or(self.position, |frame| frame.pts)
+            }
+        })
     }
 
     /// A seek has been answered. Gives the target a drag held back for that moment,
     /// which goes out next, or `None` when the clock should simply resume.
     fn answered(&mut self) -> Option<i64> {
         self.seeking = false;
+        self.rebuilding_video = false;
         self.pending_seek.take()
     }
 
@@ -522,6 +607,9 @@ impl Transport {
     }
 
     fn show(&mut self, frame: Frame) {
+        if let Some(span) = frame.skipped_span {
+            self.skipped_span = Some(span);
+        }
         if !self.slider.dragging() && self.duration > 0 {
             self.slider
                 .set((frame.pts as f64 / self.duration as f64) as f32);
@@ -539,13 +627,10 @@ impl Transport {
         if self.worker.is_none() {
             return;
         }
-        self.play = !self.play;
-        if !self.play {
-            if !self.seeking && let Some(frame) = &self.displayed {
-                self.position = frame.pts.clamp(0, self.duration);
-            }
-            self.stop_clock(cx);
+        if self.play {
+            self.pause(cx);
         } else {
+            self.play = true;
             // From outside the kept range (before the in point, or at the out point where a
             // play stopped) playback starts at the in point. From inside, it goes on from
             // where it is.
@@ -559,6 +644,17 @@ impl Transport {
             }
         }
         cx.request_redraw_all();
+    }
+
+    fn pause(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.play
+            && (!self.seeking || self.rebuilding_video)
+            && let Some(frame) = &self.displayed
+        {
+            self.position = frame.pts.clamp(0, self.duration);
+        }
+        self.play = false;
+        self.stop_clock(cx);
     }
 
     fn stop_clock(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -588,6 +684,7 @@ impl Transport {
     fn refill(&mut self) {
         // Credits cover queued and outstanding pictures together.
         if self.clock.is_some()
+            && !self.seeking
             && !self.ended
             && let Some(worker) = &self.worker
         {
@@ -687,7 +784,7 @@ impl Shell {
         match failure {
             Failure::Cancelled => return,
             Failure::DecoderMissing(error) if transport.displayed.is_none() => {
-                let State::Ready(clip) = std::mem::replace(&mut self.state, State::Loading) else {
+                let State::Ready(clip) = std::mem::replace(&mut self.state, State::Loading { slow: false }) else {
                     return;
                 };
                 self.state = State::DecoderMissing(clip, error);
@@ -701,6 +798,7 @@ impl Shell {
         transport.position = transport.media_time_now(cx.now());
         transport.play = false;
         transport.seeking = false;
+        transport.rebuilding_video = false;
         transport.pending_seek = None;
         transport.outstanding = 0;
         transport.queue.clear();
@@ -731,10 +829,21 @@ impl Shell {
             (Action::Seek(_), Ok(frame)) => {
                 if let Some(frame) = frame {
                     if frame.bounds != transport.bounds {
-                        transport.seek(cx, transport.pending_seek.unwrap_or(transport.position));
+                        if let Some(target) = transport.pending_seek.take() {
+                            transport.seek(cx, target);
+                        } else if transport.rebuilding_video {
+                            transport.rebuild_video(cx);
+                        } else {
+                            transport.request_video_seek(transport.position, false);
+                        }
                         return;
                     }
-                    if !transport.accepts_picture(frame.pts) {
+                    let resizing_at_end = transport.rebuilding_video
+                        && transport.position == transport.kept().end
+                        && transport.displayed.as_ref().is_some_and(|old| transport.kept().contains(old.pts));
+                    if resizing_at_end && !transport.kept().contains(frame.pts) {
+                        // Keep the last displayed picture if damage prevented its rebuild.
+                    } else if !transport.accepts_picture(frame.pts) {
                         if let Some(target) = transport.answered() {
                             transport.seek(cx, target);
                         } else {
@@ -742,9 +851,12 @@ impl Shell {
                             cx.request_redraw_all();
                         }
                         return;
+                    } else {
+                        if !transport.rebuilding_video {
+                            transport.seek_answer(&frame);
+                        }
+                        transport.show(frame);
                     }
-                    transport.seek_answer(&frame);
-                    transport.show(frame);
                 }
                 if let Some(target) = transport.answered() {
                     transport.seek(cx, target);
@@ -771,12 +883,12 @@ impl Shell {
     }
 
     fn kick_thumbs(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.transport.play
-            || self.transport.seeking
-            || self.transport.slider.dragging()
-            || self.grab.is_some()
-        {
+        if self.transport.play {
             self.thumbs.cancel();
+            return;
+        }
+        if self.transport.seeking || self.transport.slider.dragging() || self.grab.is_some() {
+            self.thumbs.suspend();
             return;
         }
         let State::Ready(clip) = &self.state else {
@@ -813,6 +925,9 @@ impl Shell {
     }
 
     fn save_trim(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.save.status == SaveStatus::Conflict {
+            return;
+        }
         self.save.edit += 1;
         let result = (|| {
             if self.saver.is_none() {
@@ -841,6 +956,7 @@ impl Shell {
     }
 
     fn request_close(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.transport.pause(cx);
         self.release_handle(cx);
         if self.save.status == SaveStatus::Saved {
             close(cx);
@@ -889,7 +1005,11 @@ impl Shell {
         let Some(frames) = frames_of(&self.state) else { return };
         let raw = self.transport.current_pts();
         let at = frames.floor(raw).unwrap_or(raw);
-        let target = if forward { frames.next(at) } else { frames.previous(at) };
+        let target = if forward {
+            frames.next(at)
+        } else {
+            previous_playable_frame(frames, at, self.transport.skipped_span)
+        };
         if let Some(target) = target {
             self.transport.seek_latest(cx, target);
         }
@@ -983,6 +1103,16 @@ impl Shell {
 /// trim can be edited while it is held.
 fn frames_of(state: &State) -> Option<&Frames> {
     Some(&state.clip()?.frames)
+}
+
+fn previous_playable_frame(frames: &Frames, at: i64, skipped: Option<(i64, i64)>) -> Option<i64> {
+    let previous = frames.previous(at)?;
+    if let Some((start, end)) = skipped
+        && (start..end).contains(&previous)
+    {
+        return frames.previous(start);
+    }
+    Some(previous)
 }
 
 fn guarded_load(f: impl FnOnce() -> State) -> State {
@@ -1173,13 +1303,16 @@ impl App for Shell {
             proxy.send(Msg::Loaded(state));
         });
         match started {
-            Ok(_) => cx.timer_at(OPEN_DEADLINE, Instant::now() + OPEN_TIMEOUT),
+            Ok(worker) => {
+                track_worker(worker);
+                cx.timer_at(OPEN_DEADLINE, Instant::now() + OPEN_TIMEOUT);
+            }
             Err(e) => self.state = State::Error(format!("Cannot start recording indexing: {e}")),
         }
     }
     fn message(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
         let state = match msg {
-            Msg::Loaded(state) if matches!(self.state, State::Loading) => {
+            Msg::Loaded(state) if matches!(self.state, State::Loading { .. }) => {
                 cx.cancel_timer(OPEN_DEADLINE);
                 state
             }
@@ -1203,7 +1336,7 @@ impl App for Shell {
                 return;
             }
             Msg::Saved(edit, result) => {
-                if !self.save.acknowledge(edit, result.is_ok()) {
+                if !self.save.acknowledge(edit, &result) {
                     return;
                 }
                 cx.cancel_timer(SAVE_DEADLINE);
@@ -1278,13 +1411,11 @@ impl App for Shell {
             self.transport.refresh(cx);
             self.kick_thumbs(cx);
         }
-        if name == OPEN_DEADLINE && matches!(self.state, State::Loading) {
-            self.cancel.store(true, Ordering::Relaxed);
-            self.state = State::Error("Opening the recording timed out.".into());
+        if name == OPEN_DEADLINE && self.state.note_slow_open() {
             cx.request_redraw_all();
         }
-        if name == SAVE_DEADLINE && std::mem::take(&mut self.save.close_after_save) {
-            self.save_error = Some("The trim save is taking longer than expected.".into());
+        if name == SAVE_DEADLINE && let Some(warning) = self.save.on_save_deadline() {
+            self.save_error = Some(warning.into());
             cx.request_redraw_all();
         }
     }
@@ -1496,10 +1627,10 @@ impl Shell {
             .as_ref()
             .map_or(transport.position, |frame| frame.pts);
         p.fill(Rect::new(at(head) - 1., strip.y - 6., 2., strip.h + 12.), pal.text);
-        let line = if self.save.close_after_save {
-            "Saving trim before closing…".into()
-        } else if let Some(error) = &self.save_error {
+        let line = if let Some(error) = &self.save_error {
             error.clone()
+        } else if self.save.close_is_waiting_for_save() {
+            "Saving trim before closing…".into()
         } else if let Some(note) = &self.note {
             note.clone()
         } else {
@@ -1564,7 +1695,8 @@ fn draw_preview(
     }
     p.fill(preview, pal.page);
     let (message, detail) = match state {
-        State::Loading => ("Opening recording".to_string(), String::new()),
+        State::Loading { slow: false } => ("Opening recording".to_string(), String::new()),
+        State::Loading { slow: true } => ("Still opening recording…".to_string(), String::new()),
         State::Unfinished => (
             "Recording unavailable".to_string(),
             "This recording is still being recorded or waiting for recovery.".to_string(),
@@ -1639,7 +1771,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let shell = Shell {
         id,
         root,
-        state: State::Loading,
+        state: State::Loading { slow: false },
         cancel: Arc::new(AtomicBool::new(false)),
         pal: if dark { DARK } else { LIGHT },
         hover: None,
@@ -2428,6 +2560,81 @@ mod tests {
     }
 
     #[test]
+    fn resize_after_out_stop_keeps_the_last_visible_picture() {
+        let transport = Transport {
+            duration: 100,
+            position: 50,
+            displayed: Some(Frame::test_picture(45)),
+            trim: Trim::new(100, Some(Range { start: 20, end: 50 })),
+            ..Transport::default()
+        };
+        assert_eq!(transport.resize_target(Instant::now()), 45);
+        assert_eq!(transport.position, 50);
+    }
+
+    #[test]
+    fn video_rebuild_keeps_the_running_clock_and_advances_the_generation() {
+        let now = Instant::now();
+        let worker = Worker::start(PathBuf::new(), Arc::new(Movie { tracks: vec![] }), |_| {}).unwrap();
+        let mut transport = Transport {
+            clock: Some(PreviewClock { started: now, pts: 20 }),
+            worker: Some(worker),
+            play: true,
+            duration: 100,
+            trim: Trim::new(100, Some(Range { start: 20, end: 50 })),
+            queue: VecDeque::from([Frame::test_picture(22)]),
+            outstanding: 1,
+            ..Transport::default()
+        };
+        let late = now + Duration::from_nanos(1_000);
+        let target = transport.resize_target(late);
+        assert_eq!(target, 30);
+        transport.request_video_seek(target, true);
+        assert!(transport.seeking && transport.rebuilding_video && transport.play);
+        assert_eq!(transport.media_time_now(late), 30);
+        assert!(transport.queue.is_empty());
+        assert_eq!(transport.outstanding, 0);
+    }
+
+    #[test]
+    fn backward_step_jumps_over_the_skipped_gop() {
+        let fixture = Fixture::new();
+        let id = CaptureId::new(908, 0);
+        fixture.add(id, include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"));
+        let clip = ready(&fixture, id);
+        let frames = &clip.frames;
+        let first = frames.first().unwrap();
+        let start = frames.next(first).unwrap();
+        let recovered = frames.next(start).unwrap();
+        assert_eq!(previous_playable_frame(frames, recovered, None), Some(start));
+        assert_eq!(previous_playable_frame(frames, recovered, Some((start, recovered))), Some(first));
+    }
+
+    #[test]
+    fn editor_shutdown_tracks_a_worker_until_its_thread_finishes() {
+        std::thread::spawn(|| {
+            let (release, wait) = std::sync::mpsc::channel();
+            assert!(!editor_workers_running());
+            track_worker(std::thread::spawn(move || wait.recv().unwrap()));
+            assert!(editor_workers_running());
+            release.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while editor_workers_running() {
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn slow_open_stays_eligible_to_receive_the_loaded_clip() {
+        let mut state = State::Loading { slow: false };
+        assert!(state.note_slow_open());
+        assert!(matches!(state, State::Loading { slow: true }));
+        assert!(!State::Unfinished.note_slow_open());
+    }
+
+    #[test]
     fn active_seeks_and_replies_stay_inside_the_kept_range() {
         let mut transport = Transport {
             duration: 100,
@@ -2457,15 +2664,17 @@ mod tests {
         let mut save = SaveProgress {
             edit: 2, status: SaveStatus::Saving, close_after_save: true,
         };
-        assert!(!save.acknowledge(1, true));
+        assert!(!save.acknowledge(1, &Ok(())));
         assert!(save.status == SaveStatus::Saving);
-        assert!(save.acknowledge(2, false));
+        assert!(save.acknowledge(2, &Err(io::Error::other("disk error"))));
         assert!(save.status == SaveStatus::Failed);
-        assert!(!save.acknowledge(2, true));
+        assert!(!save.acknowledge(2, &Ok(())));
         save.edit = 3;
         save.status = SaveStatus::Saving;
-        assert!(save.acknowledge(3, true));
+        assert!(save.on_save_deadline().is_some());
+        assert!(save.acknowledge(3, &Ok(())));
         assert!(save.status == SaveStatus::Saved);
+        assert!(save.close_after_save);
     }
 
     #[test]
@@ -2740,7 +2949,7 @@ mod tests {
         let shell = Shell {
             id: CaptureId::new(0, 0),
             root: Ok(PathBuf::new()),
-            state: State::Loading,
+            state: State::Loading { slow: false },
             pal: LIGHT,
             hover: None,
             pressed: None,

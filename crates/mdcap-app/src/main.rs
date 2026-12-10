@@ -43,7 +43,7 @@ fn main() {
             experiments::warm(args.next().and_then(|a| a.into_string().ok()).as_deref())
         }
         #[cfg(windows)]
-        Some(mdcap_proto::args::UI) => ui::run(args.collect()),
+        Some(mdcap_proto::args::UI) => ui::exit(ui::run(args.collect())),
         Some(mdcap_proto::args::PIN) => {
             eprintln!("not built yet");
             match (args.next(), args.next(), args.next()) {

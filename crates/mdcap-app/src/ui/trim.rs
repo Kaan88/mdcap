@@ -486,6 +486,21 @@ fn write_atomic(path: &Path, bytes: &[u8], sequence: &AtomicU64) -> io::Result<(
     written
 }
 
+#[derive(Debug)]
+struct TrimConflict;
+
+impl std::fmt::Display for TrimConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cuts.txt changed since it was read. Reopen the recording to load the saved trim.")
+    }
+}
+
+impl std::error::Error for TrimConflict {}
+
+pub(super) fn is_conflict(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<TrimConflict>())
+}
+
 fn save(dir: &Path, range: Option<Range>, snapshot: &mut Snapshot) -> io::Result<()> {
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -495,9 +510,7 @@ fn save(dir: &Path, range: Option<Range>, snapshot: &mut Snapshot) -> io::Result
     lock.lock()?;
     let current = revision(dir)?;
     if snapshot.revision.as_ref().unwrap_or(&Revision::Missing) != &current {
-        return Err(io::Error::other(
-            "cuts.txt changed since it was read. Reopen the recording to load the saved trim.",
-        ));
+        return Err(io::Error::other(TrimConflict));
     }
     if matches!(snapshot.cuts, Cuts::Corrupt(_))
         && let Revision::Present(bytes) = &current
@@ -1052,7 +1065,7 @@ mod tests {
         let mut second = load(&d);
         let range = Range { start: 10, end: 100 };
         save(&d, Some(range), &mut first).unwrap();
-        assert!(save(&d, None, &mut second).is_err());
+        assert!(is_conflict(&save(&d, None, &mut second).unwrap_err()));
         assert!(save(&d, Some(Range { start: 20, end: 100 }), &mut second).is_err());
         assert_eq!(load(&d).cuts, Cuts::Range(range));
         assert_eq!(fs::read(d.join(CORRUPT_NAME)).unwrap(), b"bad cuts");

@@ -275,6 +275,19 @@ fn complete(
                 remove(&file)?;
             }
         }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if !entry.file_name().to_str().is_some_and(is_cuts_artifact) {
+                continue;
+            }
+            let path = entry.path();
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && !is_reparse_point(&meta) => remove(&path)?,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         sync_dir(directory)?;
         match fs::remove_dir(directory) {
             Ok(()) => sync_dir(directory.parent().expect("capture has a parent"))?,
@@ -289,6 +302,19 @@ fn complete(
     checkpoint(Step::MarkerRemoved)?;
     retire_intent(root, id)?;
     checkpoint(Step::IntentRemoved)
+}
+
+fn is_cuts_artifact(name: &str) -> bool {
+    if matches!(name, "cuts.txt" | "cuts.txt.lock" | "cuts.txt.corrupt") {
+        return true;
+    }
+    name.strip_prefix("cuts.txt.")
+        .and_then(|tail| tail.strip_suffix(".tmp"))
+        .and_then(|sequence| sequence.split_once('.'))
+        .is_some_and(|(pid, serial)| {
+            pid.parse::<u32>().is_ok_and(|n| n.to_string() == pid)
+                && serial.parse::<u64>().is_ok_and(|n| n.to_string() == serial)
+        })
 }
 
 fn ordinary_file(path: &Path) -> io::Result<bool> {
@@ -311,6 +337,20 @@ mod tests {
 
     const CHILD_ROOT: &str = "MDCAP_R14C_DISCARD_CHILD_ROOT";
     const CHILD_POINT: &str = "MDCAP_R14C_DISCARD_CHILD_POINT";
+    const CUTS_ARTIFACTS: &[&str] = &[
+        "cuts.txt",
+        "cuts.txt.lock",
+        "cuts.txt.corrupt",
+        "cuts.txt.123.0.tmp",
+    ];
+    const OTHER_FILES: &[&str] = &[
+        "notes.txt",
+        "cuts.txt.backup",
+        "cuts.txt.123.tmp",
+        "cuts.txt.123.0.tmp.bak",
+        "cuts.txt.0123.0.tmp",
+        "cuts.txt.123.x.tmp",
+    ];
 
     #[test]
     fn discard_child() {
@@ -336,7 +376,13 @@ mod tests {
         )
         .unwrap();
         let id = started.id;
-        fs::write(started.directory.join("notes.txt"), b"user-owned").unwrap();
+        for name in CUTS_ARTIFACTS {
+            fs::write(started.directory.join(name), b"cuts").unwrap();
+        }
+        for name in OTHER_FILES {
+            fs::write(started.directory.join(name), b"user-owned").unwrap();
+        }
+        fs::create_dir(started.directory.join("cuts.txt.123.1.tmp")).unwrap();
         if empty {
             File::create(started.part_path()).unwrap();
         } else {
@@ -467,7 +513,13 @@ mod tests {
             ] {
                 assert!(!capture.join(name).exists(), "{point}: {name}");
             }
-            assert_eq!(fs::read(capture.join("notes.txt")).unwrap(), b"user-owned");
+            for name in CUTS_ARTIFACTS {
+                assert!(!capture.join(name).exists(), "{point}: {name}");
+            }
+            for name in OTHER_FILES {
+                assert_eq!(fs::read(capture.join(name)).unwrap(), b"user-owned", "{point}: {name}");
+            }
+            assert!(capture.join("cuts.txt.123.1.tmp").is_dir());
             fs::remove_dir_all(root).unwrap();
         }
     }
