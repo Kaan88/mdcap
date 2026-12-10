@@ -23,6 +23,7 @@ use windows::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
             Dxgi::{Common::*, *},
+            Gdi::{DEVMODE_DISPLAY_ORIENTATION, DMDO_90, DMDO_180, DMDO_270},
         },
         System::{
             Power::*,
@@ -504,59 +505,180 @@ pub(crate) fn white_levels() -> Vec<([u16; 32], f64)> {
         .collect()
 }
 
-/// A physical rectangle's state in a single active DisplayConfig snapshot.
+/// A recorded display's state in a single active DisplayConfig snapshot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RecordingDisplaySample {
     Present { white: Option<f64> },
+    GeometryChanged,
     Missing,
     Unavailable,
 }
 
-/// Reads geometry and SDR white without running GDI enumeration or querying nominal refresh.
-pub fn sample_recording_display(bounds: Rect) -> RecordingDisplaySample {
-    use RecordingDisplaySample::*;
-    let Some((paths, modes)) = display_paths() else {
-        return Unavailable;
-    };
-    let mut unknown = false;
-    let mut present = false;
-    for path in paths {
-        // SAFETY: Without QDC_VIRTUAL_MODE_AWARE the source union stores modeInfoIdx.
-        let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
-        let Some(mode) = modes
-            .get(index as usize)
-            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-        else {
-            unknown = true;
-            continue;
+/// Identity and fixed canvas of the monitor bound when the take starts.
+pub struct RecordingDisplay {
+    device_path: [u16; 128],
+    size: (u32, u32),
+    rotation: DISPLAYCONFIG_ROTATION,
+}
+
+impl RecordingDisplay {
+    pub(crate) fn new(
+        device_path: [u16; 128],
+        bounds: Rect,
+        orientation: DEVMODE_DISPLAY_ORIENTATION,
+    ) -> Self {
+        let rotation = match orientation {
+            DMDO_90 => DISPLAYCONFIG_ROTATION_ROTATE90,
+            DMDO_180 => DISPLAYCONFIG_ROTATION_ROTATE180,
+            DMDO_270 => DISPLAYCONFIG_ROTATION_ROTATE270,
+            _ => DISPLAYCONFIG_ROTATION_IDENTITY,
         };
-        // SAFETY: infoType identifies sourceMode as the active member.
-        let source = unsafe { mode.Anonymous.sourceMode };
-        let rect = Rect::new(
-            source.position.x,
-            source.position.y,
-            source.width as i32,
-            source.height as i32,
-        );
-        if rect == bounds {
-            present = true;
-            if let Some(white) = sdr_white(&path) {
-                return Present { white: Some(white) };
-            }
+        Self {
+            device_path,
+            size: (bounds.w as u32, bounds.h as u32),
+            rotation,
         }
     }
-    if present {
-        Present { white: None }
-    } else if unknown {
-        Unavailable
-    } else {
-        Missing
+
+    /// Reads one active topology snapshot independently of desktop position.
+    pub fn sample(&self) -> RecordingDisplaySample {
+        let Some((paths, modes)) = display_paths() else {
+            return RecordingDisplaySample::Unavailable;
+        };
+        self.sample_paths(&paths, &modes, target_device_path, sdr_white)
     }
+
+    fn sample_paths(
+        &self,
+        paths: &[DISPLAYCONFIG_PATH_INFO],
+        modes: &[DISPLAYCONFIG_MODE_INFO],
+        device_path: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> Option<[u16; 128]>,
+        white: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> Option<f64>,
+    ) -> RecordingDisplaySample {
+        use RecordingDisplaySample::*;
+        let mut unavailable = false;
+        for path in paths {
+            let Some(current) = device_path(path) else {
+                unavailable = true;
+                continue;
+            };
+            if !device_paths_match(&self.device_path, &current) {
+                continue;
+            }
+            if path.targetInfo.rotation != self.rotation {
+                return GeometryChanged;
+            }
+            // SAFETY: Without QDC_VIRTUAL_MODE_AWARE the source union stores modeInfoIdx.
+            let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+            let Some(mode) = modes
+                .get(index as usize)
+                .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            else {
+                return Unavailable;
+            };
+            // SAFETY: infoType identifies sourceMode as the active member.
+            let source = unsafe { mode.Anonymous.sourceMode };
+            return if (source.width, source.height) == self.size {
+                Present { white: white(path) }
+            } else {
+                GeometryChanged
+            };
+        }
+        if unavailable { Unavailable } else { Missing }
+    }
+}
+
+fn target_device_path(path: &DISPLAYCONFIG_PATH_INFO) -> Option<[u16; 128]> {
+    let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    name.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+    name.header.adapterId = path.targetInfo.adapterId;
+    name.header.id = path.targetInfo.id;
+    // SAFETY: The header describes the initialized structure the API writes to.
+    let found = unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0;
+    (found && name.monitorDevicePath[0] != 0).then_some(name.monitorDevicePath)
+}
+
+fn device_paths_match(left: &[u16], right: &[u16]) -> bool {
+    let fold = |c: u16| u8::try_from(c).map_or(c, |c| u16::from(c.to_ascii_lowercase()));
+    left.iter()
+        .copied()
+        .take_while(|&c| c != 0)
+        .map(fold)
+        .eq(right.iter().copied().take_while(|&c| c != 0).map(fold))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_follows_the_device_when_monitors_are_rearranged() {
+        use RecordingDisplaySample::*;
+        use windows::Win32::{Foundation::POINTL, Graphics::Gdi::DMDO_DEFAULT};
+
+        fn mode(x: i32, y: i32, width: u32, height: u32) -> DISPLAYCONFIG_MODE_INFO {
+            DISPLAYCONFIG_MODE_INFO {
+                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
+                    sourceMode: DISPLAYCONFIG_SOURCE_MODE {
+                        width,
+                        height,
+                        position: POINTL { x, y },
+                        ..Default::default()
+                    },
+                },
+                ..Default::default()
+            }
+        }
+        let mut primary = [0; 128];
+        primary[..3].copy_from_slice(&[b'A' as u16, b'B' as u16, b'C' as u16]);
+        let mut lower = primary;
+        lower[0] = b'a' as u16;
+        let mut other = primary;
+        other[0] = b'z' as u16;
+        let display = RecordingDisplay::new(primary, Rect::new(0, 0, 1920, 1080), DMDO_DEFAULT);
+        let mut path = DISPLAYCONFIG_PATH_INFO::default();
+        path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        let mut replacement = path;
+        replacement.targetInfo.id = 2;
+        replacement.sourceInfo.Anonymous.modeInfoIdx = 1;
+        let lookup = |path: &DISPLAYCONFIG_PATH_INFO| {
+            Some(if path.targetInfo.id == 2 {
+                other
+            } else {
+                lower
+            })
+        };
+        let white = |_: &DISPLAYCONFIG_PATH_INFO| Some(2.0);
+        assert_eq!(
+            display.sample_paths(
+                &[replacement, path],
+                &[mode(-1920, 2160, 1920, 1080), mode(0, 0, 1920, 1080)],
+                lookup,
+                white
+            ),
+            Present { white: Some(2.0) },
+        );
+        assert_eq!(
+            display.sample_paths(
+                &[replacement],
+                &[mode(-1920, 2160, 1920, 1080), mode(0, 0, 1920, 1080)],
+                lookup,
+                white
+            ),
+            Missing,
+        );
+        assert_eq!(
+            display.sample_paths(&[path], &[mode(0, 0, 1280, 720)], lookup, white),
+            GeometryChanged,
+        );
+        path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE180;
+        assert_eq!(
+            display.sample_paths(&[path], &[mode(0, 0, 1920, 1080)], lookup, white),
+            GeometryChanged,
+        );
+    }
 
     #[test]
     fn cancellation_and_elapsed_budget_stop_new_gpu_commands() {

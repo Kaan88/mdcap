@@ -25,6 +25,12 @@ pub struct RecordingView {
     tip: Option<String>,
     notices: Vec<(u128, u8)>,
 }
+
+fn kept_duration(end_100ns: u64) -> String {
+    let ms = end_100ns.div_ceil(10_000);
+    format!("{}.{:03} s", ms / 1000, ms % 1000)
+}
+
 impl RecordingView {
     pub fn update(&mut self, status: Status, now_ms: u64) -> Option<Notice> {
         if let Some(old) = &self.status
@@ -44,13 +50,35 @@ impl RecordingView {
             format!("{operation}: {detail} (code {code:?})")
         };
         let notice = match (&status.phase, &status.reason, status.kept_100ns) {
-            (Phase::Failed, reason, Some(kept)) => {
-                let ms = kept / 10_000;
-                let duration = if ms == 0 {
-                    "less than 1 ms".into()
-                } else {
-                    format!("{}.{:03} s", ms / 1000, ms % 1000)
+            (
+                Phase::Failed,
+                Some(Reason::DiscardFailed {
+                    operation,
+                    detail,
+                    code,
+                }),
+                kept,
+            ) => {
+                let (kind, text) = match kept {
+                    Some(end) => (
+                        6,
+                        format!(
+                            "Discard failed. The recording was kept ({}).",
+                            kept_duration(end)
+                        ),
+                    ),
+                    None => (5, "Discard failed. Details are in the log.".into()),
                 };
+                Some((
+                    kind,
+                    Notice {
+                        text,
+                        detail: Some(diagnostic(operation, detail, *code)),
+                    },
+                ))
+            }
+            (Phase::Failed, reason, Some(kept)) => {
+                let duration = kept_duration(kept);
                 let detail = match reason {
                     Some(Reason::Diagnostic {
                         operation,
@@ -285,10 +313,31 @@ mod tests {
         failed.kept_100ns = Some(12_345_678);
         assert_eq!(
             view.update(failed.clone(), 1).unwrap().text,
-            "Recording failed. Kept 1.234 s. Details are in the log."
+            "Recording failed. Kept 1.235 s. Details are in the log."
         );
         failed.sequence += 1;
         assert!(view.update(failed, 2).is_none());
+    }
+
+    #[test]
+    fn discard_failure_names_the_operation_and_claims_keep_only_after_publication() {
+        let mut view = RecordingView::default();
+        let mut failed = status(Phase::Failed);
+        failed.reason = Some(Reason::DiscardFailed {
+            operation: "request discard".into(),
+            detail: "journal busy".into(),
+            code: None,
+        });
+        assert_eq!(
+            view.update(failed.clone(), 0).unwrap().text,
+            "Discard failed. Details are in the log."
+        );
+        failed.sequence += 1;
+        failed.kept_100ns = Some(10_000_001);
+        assert_eq!(
+            view.update(failed, 1).unwrap().text,
+            "Discard failed. The recording was kept (1.001 s)."
+        );
     }
 
     #[test]

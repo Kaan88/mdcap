@@ -1,7 +1,7 @@
 //! DisplayConfig monitoring runs independently of capture admission.
 
 use super::*;
-use mdcap_capture::{RecordingDisplaySample, sample_recording_display};
+use mdcap_capture::{RecordingDisplay, RecordingDisplaySample};
 use mdcap_media::convert::SdrWhite;
 
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -20,7 +20,7 @@ pub(super) struct DisplayWatch {
 }
 
 impl DisplayWatch {
-    pub(super) fn start(bounds: Rect) -> io::Result<Self> {
+    pub(super) fn start(display: RecordingDisplay) -> io::Result<Self> {
         let (updates, changes) = mpsc::sync_channel(1);
         let (stop, stopped) = mpsc::channel();
         thread::Builder::new()
@@ -28,7 +28,7 @@ impl DisplayWatch {
             .spawn(move || {
                 let mut missed = false;
                 while stopped.recv_timeout(INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    if let Some(change) = observe(sample_recording_display(bounds), &mut missed) {
+                    if let Some(change) = observe(display.sample(), &mut missed) {
                         match updates.try_send(change) {
                             Ok(()) if change == Change::Closed => break,
                             Err(mpsc::TrySendError::Disconnected(_)) => break,
@@ -55,6 +55,7 @@ fn observe(sample: RecordingDisplaySample, missed: &mut bool) -> Option<Change> 
         RecordingDisplaySample::Present { white: Some(white) } => {
             SdrWhite::from_scrgb(white as f32).ok().map(Change::White)
         }
+        RecordingDisplaySample::GeometryChanged => Some(Change::Closed),
         RecordingDisplaySample::Missing if consecutive => Some(Change::Closed),
         _ => None,
     }
@@ -78,5 +79,10 @@ mod tests {
         assert_eq!(observe(Unavailable, &mut missed), None);
         assert_eq!(observe(Missing, &mut missed), None);
         assert_eq!(observe(Missing, &mut missed), Some(Change::Closed));
+    }
+
+    #[test]
+    fn a_resolution_or_rotation_change_closes_the_fixed_canvas() {
+        assert_eq!(observe(GeometryChanged, &mut false), Some(Change::Closed));
     }
 }

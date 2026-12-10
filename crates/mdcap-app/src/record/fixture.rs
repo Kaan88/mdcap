@@ -24,7 +24,7 @@ pub(super) struct Fixture {
     frames: i64,
     next_frame: Instant,
     encoder_fault: bool,
-    slow_stop: bool,
+    queue_at_stop: bool,
     stop_before_drain: bool,
 }
 
@@ -52,7 +52,7 @@ impl Fixture {
             frames: 0,
             next_frame: Instant::now(),
             encoder_fault: hooks.encoder_fault(),
-            slow_stop: hooks.slow_stop(),
+            queue_at_stop: hooks.queue_at_stop(),
             stop_before_drain: hooks.stop_before_drain(),
         })
     }
@@ -83,7 +83,7 @@ impl CapturePipeline for Fixture {
         if self.encoder_fault && self.output.durable().fragments > 0 {
             return Err(diagnostic("poll encoder", "injected encoder fault"));
         }
-        if !self.slow_stop && Instant::now() >= self.next_frame {
+        if !self.queue_at_stop && Instant::now() >= self.next_frame {
             self.picture()?;
             self.next_frame += PERIOD;
         }
@@ -99,7 +99,7 @@ impl CapturePipeline for Fixture {
             ));
         }
         // In this scenario the first media write begins only after Stop.
-        if self.slow_stop {
+        if self.queue_at_stop {
             for _ in 0..3 {
                 self.picture()?;
             }

@@ -349,15 +349,18 @@ Ten standalone Tab scripts each saved a live sample and exited normally. Tab to 
   GeometryChanged stop with TargetClosed. DeviceLost and encoder errors enter Quiesce.
   Without a discard intent, Quiesce tries to drain an unfinished encoder when the disk
   is writable and finishes the buffered mux fragment even when encoder drain fails.
-  Stop and Quiesce drain a healthy file queue on the media worker. Only discard and a
-  stalled disk bound the file-worker close.
+  Stop and Quiesce drain the file queue on the media worker while forwarding durable
+  acknowledgments. A watchdog abandons the file worker after the stall interval passes
+  without progress, even if the disk was healthy when the drain began.
 - A failed write publishes only through the file worker's last acknowledged byte boundary.
   A salvaged clip is journaled as Finished. Its Failed control snapshot carries the
-  measured publication duration in `kept_100ns` for the tray. If publication cannot
+  measured publication duration in `kept_100ns` for the tray. A failed discard has its
+  own notice, including the kept duration when publication succeeds. If publication cannot
   complete, the part or clip and recording marker stay available for recovery.
 - The display watcher queries DisplayConfig once a second off the media thread. It
-  keeps the previous SDR white on a lookup miss. Two consecutive topology snapshots
-  without the target rectangle stop the take.
+  follows the recorded device path across desktop rearrangements and keeps the previous
+  SDR white on a lookup miss. Resolution or orientation changes and two consecutive
+  snapshots without the device stop the take.
 - Confirmed discard writes a separate recording-discard intent while holding the lease.
   Deleted precedes removal of the part, clip and metadata. Other files in the folder are
   preserved. Empty discard performs the same transaction after verifying there is no media.

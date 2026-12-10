@@ -434,6 +434,11 @@ fn live_display_accept_stop() {
         .into_iter()
         .find(|d| d.id != 0)
         .unwrap();
+    let (_, _, watched) = mdcap_capture::recording_display_mode(display.rect).unwrap();
+    assert!(matches!(
+        watched.sample(),
+        mdcap_capture::RecordingDisplaySample::Present { .. }
+    ));
     let mut recorder = Recorder::spawn();
     let selection = recorder.start(display.id, None);
     thread::sleep(Duration::from_secs(10));

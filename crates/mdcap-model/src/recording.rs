@@ -194,6 +194,12 @@ pub enum Reason {
         /// The platform error code, when available (for example a signed HRESULT).
         code: Option<i32>,
     },
+    /// The discard transaction failed. A separately reported kept duration means publication succeeded.
+    DiscardFailed {
+        operation: String,
+        detail: String,
+        code: Option<i32>,
+    },
     /// Free space fell below the recorder's floor. The recording ended normally and was kept.
     DiskLow { free_bytes: u64 },
     /// The capture target changed or closed.
@@ -832,7 +838,21 @@ impl Recorder {
             Discarded if matches!(phase, Phase::Discarding | Phase::Finalizing) => {
                 Ok(self.complete(Completion::Discarded))
             }
-            DiscardFailed(reason) if phase == Phase::Discarding => Ok(Some(self.fail(reason))),
+            DiscardFailed(reason) if phase == Phase::Discarding => {
+                let reason = match reason {
+                    Reason::Diagnostic {
+                        operation,
+                        detail,
+                        code,
+                    } => Reason::DiscardFailed {
+                        operation,
+                        detail,
+                        code,
+                    },
+                    _ => reason,
+                };
+                Ok(Some(self.fail(reason)))
+            }
             Failed(reason) if phase == Phase::Discarding => {
                 // A queued media failure does not settle the outstanding discard.
                 self.status.reason = Some(reason);

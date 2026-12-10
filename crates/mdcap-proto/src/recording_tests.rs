@@ -1182,8 +1182,34 @@ fn kept_prefix_round_trips_after_the_stable_status_fields() {
 }
 
 #[test]
+fn discard_failure_carries_diagnostics_and_the_published_duration() {
+    let message = FromRecorder::Status(Status {
+        reason: Some(Reason::DiscardFailed {
+            operation: "request discard".into(),
+            detail: "journal busy".into(),
+            code: Some(33),
+        }),
+        kept_100ns: Some(10_000_001),
+        ..populated_status(Phase::Failed)
+    });
+    assert!(
+        message
+            .encode()
+            .unwrap()
+            .ends_with("\tdiscard-failed\trequest discard\tjournal busy\t33\t-\tkept\t10000001\n")
+    );
+    response_round_trip(message);
+}
+
+#[test]
 fn unknown_reason_kinds_cannot_collide_with_the_typed_reason_words() {
-    for kind in ["disk-low", "target-closed", "target-minimized", "reason"] {
+    for kind in [
+        "discard-failed",
+        "disk-low",
+        "target-closed",
+        "target-minimized",
+        "reason",
+    ] {
         let message = FromRecorder::Status(Status {
             reason: Some(Reason::Unknown {
                 kind: kind.into(),

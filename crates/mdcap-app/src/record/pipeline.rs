@@ -58,7 +58,7 @@ impl Pipeline {
         recording: &StartedRecording,
         hooks: &fail::Hooks,
     ) -> Result<Self, Reason> {
-        let (refresh, white) = mdcap_capture::recording_display_mode(target.display)
+        let (refresh, white, display) = mdcap_capture::recording_display_mode(target.display)
             .map_err(|e| diagnostic("display mode", e))?;
         let white = SdrWhite::from_scrgb(white as f32).map_err(|e| diagnostic("SDR white", e))?;
         let (ceiling, fps) = match options.frame_rate {
@@ -104,7 +104,7 @@ impl Pipeline {
         .with_visible_size(visible.0, visible.1);
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
         let display =
-            DisplayWatch::start(target.display).map_err(|e| io_diagnostic("watch display", e))?;
+            DisplayWatch::start(display).map_err(|e| io_diagnostic("watch display", e))?;
         let (file, events) = hooks
             .start_file(recording)
             .map_err(|e| io_diagnostic("prepare file", e))?;

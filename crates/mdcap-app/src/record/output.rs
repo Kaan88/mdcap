@@ -78,9 +78,16 @@ impl Output {
             mut durable,
             ..
         } = self;
-        let report = fail::close_file(file, discard);
-        let _ = file_events(&events, &mut durable, notify);
-        report
+        let mut poll_events = || {
+            let _ = file_events(&events, &mut durable, notify);
+        };
+        if discard {
+            let report = file.close(Duration::from_secs(5));
+            poll_events();
+            report
+        } else {
+            file.drain(poll_events)
+        }
     }
 
     fn queue(&mut self, bytes: Vec<u8>) -> Result<(), Reason> {

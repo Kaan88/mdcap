@@ -453,12 +453,25 @@ impl Line {
         self.field(status.dropped_frames);
         self.optional(status.discard_confirmation);
         match &status.reason {
-            Some(Reason::Diagnostic {
-                operation,
-                detail,
-                code,
-            }) => {
-                self.field("reason");
+            Some(
+                Reason::Diagnostic {
+                    operation,
+                    detail,
+                    code,
+                }
+                | Reason::DiscardFailed {
+                    operation,
+                    detail,
+                    code,
+                },
+            ) => {
+                self.field(
+                    if matches!(&status.reason, Some(Reason::DiscardFailed { .. })) {
+                        "discard-failed"
+                    } else {
+                        "reason"
+                    },
+                );
                 let code = code.map_or_else(|| "-".to_owned(), |code| code.to_string());
                 // Reserve the separators, code, optional tail and newline before adding text.
                 let budget = MAX_FRAME_BYTES
@@ -722,11 +735,24 @@ impl<'line> Fields<'_, 'line> {
             discard_confirmation: self.optional("confirmation", str::parse)?,
             reason: match self.optional_word("reason_kind")? {
                 None => None,
-                Some("reason") => Some(Reason::Diagnostic {
-                    operation: self.text("operation")?,
-                    detail: self.text("reason")?,
-                    code: self.optional("error_code", str::parse)?,
-                }),
+                Some(kind @ ("reason" | "discard-failed")) => {
+                    let operation = self.text("operation")?;
+                    let detail = self.text("reason")?;
+                    let code = self.optional("error_code", str::parse)?;
+                    Some(if kind == "discard-failed" {
+                        Reason::DiscardFailed {
+                            operation,
+                            detail,
+                            code,
+                        }
+                    } else {
+                        Reason::Diagnostic {
+                            operation,
+                            detail,
+                            code,
+                        }
+                    })
+                }
                 Some("target-closed") => Some(Reason::TargetClosed),
                 Some("target-minimized") => Some(Reason::TargetMinimized),
                 Some("disk-low") if self.0.first().is_some_and(|f| f.parse::<u64>().is_ok()) => {
@@ -761,7 +787,7 @@ impl<'line> Fields<'_, 'line> {
 fn is_known_reason_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "reason" | "disk-low" | "target-closed" | "target-minimized"
+        "reason" | "discard-failed" | "disk-low" | "target-closed" | "target-minimized"
     )
 }
 

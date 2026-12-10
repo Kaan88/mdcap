@@ -1250,9 +1250,12 @@ struct MediaTake {
 
 impl MediaTake {
     fn start(display: Option<u64>, fault: Option<video::InjectedFault>) -> Self {
+        Self::start_in(scratch(), display, fault)
+    }
+
+    fn start_in(root: PathBuf, display: Option<u64>, fault: Option<video::InjectedFault>) -> Self {
         use mdcap_model::recording::FrameRate;
 
-        let root = scratch();
         let (tx, updates) = mpsc::sync_channel(MAX_INPUTS);
         let worker = if display.is_some() {
             video::Worker::spawn_fault(&root, tx, fault.unwrap())
@@ -1383,6 +1386,86 @@ fn stop_waits_for_slow_sink_and_publishes_every_sample() {
     take.complete();
 }
 
+#[test]
+fn stop_forwards_acks_and_exits_when_a_write_hangs_during_drain() {
+    const CHILD_ROOT: &str = "MDCAP_R14C_STALL_CHILD_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let mut take =
+            MediaTake::start_in(root.into(), None, Some(video::InjectedFault::StalledStop));
+        take.drive(|s, settled| settled && s.phase == Phase::Running);
+        let began = Instant::now();
+        take.stop();
+        let ack = take.drive(|s, _| s.durable.fragments > 0 || s.phase == Phase::Failed);
+        assert_eq!(ack.phase, Phase::Stopping, "{ack:?}");
+        assert_eq!(ack.durable.fragments, 1);
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "ack was buffered until the stall alarm"
+        );
+        let failed = take.settled();
+        assert_eq!(failed.phase, Phase::Failed);
+        assert_eq!(failed.durable, ack.durable);
+        assert_eq!(failed.kept_100ns, None);
+        assert!(
+            matches!(failed.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("disk stalled"))
+        );
+        take.host.disconnected(1, Instant::now());
+        assert!(take.host.should_exit(Instant::now()));
+        drop(take.host);
+        assert!(
+            files(&take.root)
+                .iter()
+                .any(|p| p.file_name().unwrap() == mdcap_library::PART_FILE)
+        );
+        assert!(
+            !files(&take.root)
+                .iter()
+                .any(|p| p.file_name().unwrap() == mdcap_library::CLIP_FILE)
+        );
+        return;
+    }
+
+    // Only the child owns the parked file thread. The parent can fail promptly if a
+    // regression causes Stop or process teardown to join that thread.
+    let root = scratch();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "record::tests::stop_forwards_acks_and_exits_when_a_write_hangs_during_drain",
+        ])
+        .env(CHILD_ROOT, &root)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let prefix = status.filter(|status| status.success()).map(|_| {
+        let part = files(&root)
+            .into_iter()
+            .find(|path| path.file_name().unwrap() == mdcap_library::PART_FILE)
+            .unwrap();
+        mdcap_mux::reader_frag::read_fragmented_index(
+            &mut std::fs::File::open(root.join(part)).unwrap(),
+        )
+        .unwrap()
+    });
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        prefix.map(|prefix| prefix.fragments),
+        Some(1),
+        "stalled Stop did not exit with its recoverable prefix: {status:?}"
+    );
+}
+
 fn faults_keep_prefix_and_report_reason(display: Option<u64>, fault: video::InjectedFault) {
     use video::InjectedFault;
     let mut take = MediaTake::start(display, Some(fault));
@@ -1406,7 +1489,9 @@ fn faults_keep_prefix_and_report_reason(display: Option<u64>, fault: video::Inje
                 ..
             })
         )),
-        InjectedFault::SlowStop | InjectedFault::StopBeforeDrain => unreachable!(),
+        InjectedFault::SlowStop | InjectedFault::StalledStop | InjectedFault::StopBeforeDrain => {
+            unreachable!()
+        }
     }
     let done = take.settled();
     assert_eq!(
@@ -1533,7 +1618,7 @@ fn a_failed_discard_can_retry_using_its_original_reservation() {
     assert_eq!(failed.phase, Phase::Failed, "{failed:?}");
     assert_eq!(failed.kept_100ns, None);
     assert!(
-        matches!(failed.reason, Some(Reason::Diagnostic { operation, .. }) if operation == "discard recording")
+        matches!(failed.reason, Some(Reason::DiscardFailed { operation, .. }) if operation == "discard recording")
     );
     let marker = take
         .root
@@ -1552,6 +1637,31 @@ fn a_failed_discard_can_retry_using_its_original_reservation() {
             .iter()
             .any(|p| p.file_name().unwrap() == mdcap_library::PART_FILE)
     );
+    take.complete();
+}
+
+#[test]
+fn failure_to_record_discard_intent_reports_discard_failed_with_the_kept_duration() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.durable.fragments > 0);
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(take.root.join("journal.lock"))
+        .unwrap();
+    locked.try_lock().unwrap();
+    take.discard();
+    let failed = take.drive(|s, _| s.phase == Phase::Failed);
+    assert!(
+        matches!(failed.reason, Some(Reason::DiscardFailed { operation, .. }) if operation == "request discard")
+    );
+    assert_eq!(failed.kept_100ns, None);
+    drop(locked);
+    let kept = take.settled();
+    assert_eq!(kept.phase, Phase::Failed);
+    let duration = take.movie().video().unwrap().end_100ns() as u64;
+    assert_eq!(kept.kept_100ns, Some(duration));
+    assert!(matches!(kept.reason, Some(Reason::DiscardFailed { .. })));
     take.complete();
 }
 

@@ -3,16 +3,6 @@
 use super::*;
 use mdcap_library::{QueueLimits, RecEvent, RecFileWorker};
 
-const ABANDON_WAIT: Duration = Duration::from_secs(5);
-
-pub(super) fn close_file(file: RecFileWorker, discard: bool) -> CloseReport {
-    if discard || file.status().stalled {
-        file.close(ABANDON_WAIT)
-    } else {
-        file.drain()
-    }
-}
-
 pub(super) fn effect_failure(effect: Effect, reason: Reason) -> WorkerEvent {
     match effect {
         Effect::Reserve { .. } => WorkerEvent::ReservationFailed(reason),
@@ -23,10 +13,12 @@ pub(super) fn effect_failure(effect: Effect, reason: Reason) -> WorkerEvent {
 
 pub(super) fn file_failure(close: &CloseReport) -> Option<Reason> {
     if !close.finished {
-        return Some(diagnostic(
-            "write recording",
-            "The file worker did not drain",
-        ));
+        let detail = if close.status.stalled {
+            "The recording disk stalled while draining"
+        } else {
+            "The file worker did not drain"
+        };
+        return Some(diagnostic("write recording", detail));
     }
     close
         .status
@@ -61,32 +53,25 @@ impl Hooks {
                     Arc::new(FallingSpace::default()),
                 );
             }
-            Some(InjectedFault::DiskFull) => {
+            Some(
+                fault @ (InjectedFault::DiskFull
+                | InjectedFault::SlowStop
+                | InjectedFault::StalledStop),
+            ) => {
+                let mut limits = QueueLimits::default();
+                if matches!(fault, InjectedFault::StalledStop) {
+                    limits.max_age = Duration::from_millis(600);
+                }
                 return RecFileWorker::start_with_sink(
                     recording,
-                    QueueLimits::default(),
+                    limits,
                     Arc::new(Plenty),
                     |path| {
                         Ok(Box::new(TestSink {
                             path: path.to_owned(),
                             file: mdcap_mux::sink::FragmentFile::create(path)?,
                             written: 0,
-                            slow: false,
-                        }))
-                    },
-                );
-            }
-            Some(InjectedFault::SlowStop) => {
-                return RecFileWorker::start_with_sink(
-                    recording,
-                    QueueLimits::default(),
-                    Arc::new(Plenty),
-                    |path| {
-                        Ok(Box::new(TestSink {
-                            path: path.to_owned(),
-                            file: mdcap_mux::sink::FragmentFile::create(path)?,
-                            written: 0,
-                            slow: true,
+                            fault,
                         }))
                     },
                 );
@@ -122,8 +107,11 @@ impl Hooks {
     }
 
     #[cfg(test)]
-    pub(super) fn slow_stop(&self) -> bool {
-        matches!(self.fault, Some(InjectedFault::SlowStop))
+    pub(super) fn queue_at_stop(&self) -> bool {
+        matches!(
+            self.fault,
+            Some(InjectedFault::SlowStop | InjectedFault::StalledStop)
+        )
     }
 
     #[cfg(test)]
@@ -144,6 +132,7 @@ pub(in crate::record) enum InjectedFault {
     Encoder,
     DiskFull,
     SlowStop,
+    StalledStop,
     StopBeforeDrain,
 }
 
@@ -178,7 +167,7 @@ struct TestSink {
     path: PathBuf,
     file: mdcap_mux::sink::FragmentFile,
     written: u8,
-    slow: bool,
+    fault: InjectedFault,
 }
 
 #[cfg(test)]
@@ -189,16 +178,21 @@ impl mdcap_library::BatchSink for TestSink {
     ) -> io::Result<mdcap_mux::sink::WriteReport> {
         use std::io::Write;
         if batch.byte_len() != 0 {
-            if self.slow && self.written == 1 {
-                thread::sleep(Duration::from_millis(5500));
-            } else if !self.slow && self.written == 2 {
-                // Init and the first media fragment succeeded. Simulate an append failing
-                // partway through the next moof after a successful free-space check.
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&self.path)?
-                    .write_all(b"\0\0\x01\0moof")?;
-                return Err(io::Error::from_raw_os_error(112)); // ERROR_DISK_FULL
+            match (self.fault, self.written) {
+                (InjectedFault::SlowStop, 1) => thread::sleep(Duration::from_millis(5500)),
+                (InjectedFault::StalledStop, 2) => loop {
+                    thread::park();
+                },
+                (InjectedFault::DiskFull, 2) => {
+                    // Init and the first media fragment succeeded. Simulate an append failing
+                    // partway through the next moof after a successful free-space check.
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&self.path)?
+                        .write_all(b"\0\0\x01\0moof")?;
+                    return Err(io::Error::from_raw_os_error(112)); // ERROR_DISK_FULL
+                }
+                _ => {}
             }
             self.written += 1;
         }
