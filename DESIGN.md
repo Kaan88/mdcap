@@ -463,9 +463,8 @@ keeping a reference in view.
    keeps running across it), only at stop, including stop while paused. The Paused reply accepts
    the command. The last-saved time shows when the checkpoint is recoverable. A crash can lose
    the AAC still buffered in the encoder (two blocks, or 42.7 ms, in the S4 measurement).
-   Stop and Discard can interrupt checkpoint preparation. Once the checkpoint is sealed,
-   the paused worker checks target liveness and file progress at 5 Hz. WGC holds its frame
-   pool (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
+   Stop and Discard can interrupt checkpoint preparation. WGC holds its frame pool
+   (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
    **Discard** asks once.
 5. The tray icon is red with the time while recording.
    If system sound is lost, the capture-excluded bar shows the warning. The tray reports it
@@ -474,6 +473,13 @@ keeping a reference in view.
 ### What is recorded
 
 - **Target:** a region of a display, a window (followed), or a whole display.
+- **Window availability:** minimizing, hiding or cloaking the target closes admission through the
+  same checkpoint path as Pause. This includes windows that hide to the tray. Status reports
+  `TargetMinimized` for an automatic pause and preserves an existing manual pause. Restoring makes
+  Resume possible. A Resume while the target is still unavailable returns to Paused with
+  `TargetMinimized` before admitting media. A window already unavailable at Accept starts paused
+  with media setup deferred until Resume. Destroying the window stops the take and saves its
+  playable prefix, including during a pause. This policy applies only to window targets.
 - **Frames** come from the compositor on the GPU and stay there: capture texture, colour
   conversion and scaling by the video processor, hardware encoder. No frame crosses to main
   memory. Frames are stamped with the time the compositor made them, so the file plays back at

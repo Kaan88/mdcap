@@ -218,6 +218,7 @@ struct Shared {
     /// Enqueue time of every batch not yet acked, in order.
     pending: VecDeque<Instant>,
     last_ack: Option<Instant>,
+    waker: Option<Box<dyn Fn() + Send>>,
     /// Set when close or drop gave up: the worker discards all jobs it has not started.
     abandoned: bool,
 }
@@ -265,6 +266,22 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 impl RecFileWorker {
+    /// Schedules a wake after a worker acknowledgment or event. The callback must be
+    /// nonblocking and must not call back into this worker.
+    pub fn set_waker(&mut self, wake: impl Fn() + Send + 'static) {
+        lock(&self.shared).waker = Some(Box::new(wake));
+    }
+
+    /// A one-shot watchdog wait for outstanding work. An empty queue needs no timer.
+    pub fn stall_wait(&self) -> Option<Duration> {
+        let s = lock(&self.shared);
+        let front = *s.pending.front()?;
+        (!s.status.stalled && s.status.failed.is_none()).then(|| {
+            self.limits.max_age.saturating_mul(STALL_FACTOR)
+                .saturating_sub(front.max(s.last_ack.unwrap_or(front)).elapsed())
+        })
+    }
+
     /// Creates the recording's part and starts the worker, which holds the recording lease
     /// until it exits. The volume of the part's folder is checked after acks of batches with
     /// bytes, at most once a second. The event channel may never disconnect (the handle keeps
@@ -554,6 +571,13 @@ fn run(
             code: None,
             durable_end,
         });
+        wake(&shared);
+    }
+}
+
+fn wake(shared: &Mutex<Shared>) {
+    if let Some(wake) = &lock(shared).waker {
+        wake();
     }
 }
 
@@ -597,6 +621,7 @@ fn work(
                     s.status.failed_patches += report.failed_patches as u64;
                 }
                 if !durable {
+                    wake(shared);
                     continue;
                 }
                 let _ = events.send(RecEvent::Flushed(Ack {
@@ -607,6 +632,7 @@ fn work(
                     failed_patches: report.failed_patches,
                     patch_sync_failed: report.patch_sync_failed,
                 }));
+                wake(shared);
                 if low_sent || last_check.is_some_and(|t| t.elapsed() < check_every) {
                     continue;
                 }
@@ -626,6 +652,7 @@ fn work(
                     low_sent = true;
                     lock(shared).status.low_disk = true;
                     let _ = events.send(RecEvent::LowDisk { free });
+                    wake(shared);
                 }
             }
             Err(e) => {
@@ -643,6 +670,7 @@ fn work(
                     code,
                     durable_end,
                 });
+                wake(shared);
             }
         }
     }

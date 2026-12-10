@@ -20,6 +20,7 @@ const WIDTH: usize = 400;
 const HEIGHT: usize = 300;
 const RESIZE: u32 = WM_APP + 1;
 const FLASH: u32 = WM_APP + 2;
+const SHOW: u32 = WM_APP + 3;
 
 pub(super) struct TestWindow {
     handle: usize,
@@ -92,6 +93,22 @@ impl TestWindow {
         assert_eq!(painted.0, 1);
     }
 
+    pub(super) fn minimize(&self) {
+        self.show(SW_MINIMIZE);
+        assert!(unsafe { IsIconic(self.hwnd()) }.as_bool());
+    }
+
+    pub(super) fn restore(&self) {
+        self.show(SW_RESTORE);
+        assert!(!unsafe { IsIconic(self.hwnd()) }.as_bool());
+    }
+
+    fn show(&self, command: SHOW_WINDOW_CMD) {
+        let changed =
+            unsafe { SendMessageW(self.hwnd(), SHOW, Some(WPARAM(command.0 as usize)), None) };
+        assert_eq!(changed.0, 1);
+    }
+
     fn target(&self) -> Target {
         let pid = std::process::id();
         Target::Window {
@@ -138,6 +155,10 @@ impl Drop for TestWindow {
 }
 
 unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == SHOW {
+        let _ = unsafe { ShowWindow(hwnd, SHOW_WINDOW_CMD(w.0 as i32)) };
+        return LRESULT(1);
+    }
     // SAFETY: Runs on the test window thread, and pairs GDI paint and brush calls.
     unsafe {
         match msg {
@@ -331,18 +352,48 @@ fn live_window_closed_before_accept_discards_empty() {
 }
 
 #[test]
-#[ignore = "requires a Windows desktop"]
-fn live_window_hidden_before_accept_reports_minimized() {
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_window_hidden_before_accept_waits_for_resume() {
+    check_window_unavailable_before_accept(SW_HIDE, SW_SHOWNOACTIVATE);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_window_minimized_before_accept_waits_for_resume() {
+    check_window_unavailable_before_accept(SW_MINIMIZE, SW_RESTORE);
+}
+
+fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore: SHOW_WINDOW_CMD) {
     let window = TestWindow::spawn();
     let mut recorder = Recorder::spawn();
     let selection = window.arm(&mut recorder);
-    // SAFETY: The test window remains alive and its owner thread pumps messages.
-    assert!(unsafe { ShowWindow(window.hwnd(), SW_HIDE) }.as_bool());
+    window.show(unavailable);
     recorder.accept(selection);
-    let done = recorder.until(|s| s.phase == Phase::Discarded);
-    assert_eq!(done.reason, Some(Reason::TargetMinimized));
-    assert!(find_file(&recorder.root, CLIP_FILE).is_none());
-    assert!(unfinished_recordings(&recorder.root).unwrap().is_empty());
+    let paused = recorder.until(|s| s.phase == Phase::Paused);
+    assert_eq!(paused.reason, Some(Reason::TargetMinimized));
+    assert_eq!(paused.elapsed_100ns, 0);
+    desire(&mut recorder, selection, DesiredState::Running);
+    recorder.until(|s| s.phase == Phase::Paused && s.sequence > paused.sequence);
+    window.show(restore);
+    assert_eq!(recorder.request(Command::Snapshot).phase, Phase::Paused);
+    desire(&mut recorder, selection, DesiredState::Running);
+    let running = recorder.until(|s| s.phase == Phase::Running && s.durable.fragments > 0);
+    assert_eq!(running.reason, None);
+    window.show(SW_HIDE);
+    let paused = recorder.until(|s| {
+        s.phase == Phase::Paused && s.durable.end_100ns > running.durable.end_100ns
+    });
+    assert_eq!(paused.reason, Some(Reason::TargetMinimized));
+    drop(window);
+    let done = recorder.until(|s| s.phase == Phase::Finished);
+    assert_eq!(done.reason, Some(Reason::TargetClosed));
+    assert_eq!(done.durable.end_100ns, paused.durable.end_100ns);
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(clip).unwrap()).unwrap();
+    assert_eq!(
+        movie.video().unwrap().end_100ns() as u64,
+        paused.durable.end_100ns
+    );
     recorder.disconnect_and_wait();
 }
 

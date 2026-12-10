@@ -321,11 +321,28 @@ impl WindowItem {
     }
 
     pub fn size(&self) -> Result<(u32, u32), SourceError> {
+        self.check_alive()?;
+        let size = self.item.Size().map_err(stage("Capture size"))?;
+        Ok((size.Width.max(1) as u32, size.Height.max(1) as u32))
+    }
+
+    fn check_alive(&self) -> Result<(), SourceError> {
         if self.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid) {
             return Err(SourceError::ItemClosed);
         }
-        let size = self.item.Size().map_err(stage("Capture size"))?;
-        Ok((size.Width.max(1) as u32, size.Height.max(1) as u32))
+        Ok(())
+    }
+
+    /// Snapshot used at Accept and before an explicit resume.
+    pub fn check_available(&self) -> Result<(), SourceError> {
+        self.check_alive()?;
+        let minimized = is_minimized(self.hwnd);
+        self.check_alive()?;
+        if minimized {
+            Err(SourceError::WindowUnavailable)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -392,6 +409,15 @@ impl WindowSource {
 
     /// Sets up the session on a window item already bound on this thread.
     pub fn prepare_bound(options: WindowOptions, bound: &WindowItem) -> Result<Self, SourceError> {
+        Self::prepare_bound_on_canvas(options, bound, None)
+    }
+
+    /// Uses the visible canvas reserved at Accept if capture setup was deferred.
+    pub fn prepare_bound_on_canvas(
+        options: WindowOptions,
+        bound: &WindowItem,
+        visible: Option<(u32, u32)>,
+    ) -> Result<Self, SourceError> {
         if bound.hwnd != options.hwnd
             || bound.pid != options.pid
             || bound.closed.load(Ordering::Acquire)
@@ -454,7 +480,7 @@ impl WindowSource {
                     )
                     .map_err(stage("Closed event"))?,
             );
-            let visible = (size.Width as u32, size.Height as u32);
+            let visible = visible.unwrap_or((size.Width as u32, size.Height as u32));
             let canvas = (even(visible.0), even(visible.1));
             let ring = (0..4)
                 .map(|_| {
@@ -558,6 +584,15 @@ impl WindowSource {
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid)
+    }
+
+    fn require_available(&mut self) -> Result<(), SourceError> {
+        self.check_alive()?;
+        if self.minimized {
+            Err(SourceError::WindowUnavailable)
+        } else {
+            Ok(())
+        }
     }
 
     fn try_next(&self) -> Result<Option<Direct3D11CaptureFrame>, SourceError> {
@@ -896,12 +931,9 @@ unsafe fn blit(
 
 impl CaptureSource for WindowSource {
     fn start(&mut self) -> Result<(), SourceError> {
-        self.check_alive()?;
-        if self.minimized {
-            return Err(SourceError::WindowUnavailable);
-        }
+        self.require_available()?;
         if let Err(error) = self.session.session.StartCapture() {
-            self.check_alive()?;
+            self.require_available()?;
             return Err(stage("Start capture")(error));
         }
         (self.border, self.pending) = request_border(self.hide_border);
@@ -909,17 +941,13 @@ impl CaptureSource for WindowSource {
     }
 
     fn refresh(&mut self) -> Result<(), SourceError> {
-        self.check_alive()?;
-        // R16b handles resuming a minimized window; keep polling availability meanwhile.
-        if self.minimized {
-            return Ok(());
-        }
+        self.require_available()?;
         let refreshed =
             self.session
                 .refresh(&self.winrt, self.pixel, self.pool_size, &mut self.border);
-        self.arrived = recheck_target(refreshed, || self.check_alive())?;
+        self.arrived = recheck_target(refreshed, || self.require_available())?;
         self.lost_frames.clear();
-        Ok(())
+        self.require_available()
     }
 
     fn check_target(&mut self) -> Result<(), SourceError> {

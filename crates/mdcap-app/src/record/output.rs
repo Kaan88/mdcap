@@ -45,6 +45,14 @@ impl Output {
         self.durable
     }
 
+    pub(super) fn set_file_waker(&mut self, wake: impl Fn() + Send + 'static) {
+        self.file.set_waker(wake);
+    }
+
+    pub(super) fn stall_wait(&self) -> Option<Duration> {
+        self.file.stall_wait()
+    }
+
     pub(super) fn admit_frame(&self) -> bool {
         self.file.admit_frame()
     }
