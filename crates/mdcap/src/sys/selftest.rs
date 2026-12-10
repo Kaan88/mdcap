@@ -371,7 +371,10 @@ fn steps(run: &mut Run, menu: bool) -> Vec<Owned> {
     std::thread::sleep(Duration::from_millis(500));
     let roles = std::fs::read_to_string(run.dir.join("roles.txt")).unwrap_or_default();
     run.check(
-        roles.lines().any(|l| l.starts_with("ui --open fake-")) && roles.lines().any(|l| l.starts_with("pin --add fake-")),
+        roles.lines().any(|line| {
+            matches!(line.split_whitespace().collect::<Vec<_>>().as_slice(),
+                ["ui", "--open", id, "--instance", name] if id.starts_with("fake-") && *name == run.instance)
+        }) && roles.lines().any(|l| l.starts_with("pin --add fake-")),
         &format!("the editor and pin roles were started with their arguments: {:?}", roles.lines().collect::<Vec<_>>()),
     );
     run.check(run.log_text().contains("role: started ui --open"), "the role start was logged");

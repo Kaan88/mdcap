@@ -65,9 +65,23 @@ fn the_fake_child_quits_on_quit_and_on_the_end_of_its_input() {
 }
 
 #[test]
+fn the_fake_editor_records_the_named_launcher_arguments() {
+    let log = std::env::temp_dir().join(format!("mdcap-fake-roles-{}.txt", std::process::id()));
+    let status = Command::new(env!("CARGO_BIN_EXE_mdcap-fake-app"))
+        .args(["ui", "--open", "fake-3", "--instance", "selftest-12"])
+        .env("MDCAP_FAKE_ROLES", &log)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let roles = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(log).unwrap();
+    assert_eq!(roles.trim(), "ui --open fake-3 --instance selftest-12");
+}
+
+#[test]
 fn the_fake_child_refuses_other_arguments() {
     let status = Command::new(env!("CARGO_BIN_EXE_mdcap-fake-app"))
-        .arg("ui")
+        .args(["ui", "--instance"])
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(mdcap_proto::exit::BAD_ARGUMENTS));
