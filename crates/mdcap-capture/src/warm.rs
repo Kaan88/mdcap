@@ -32,7 +32,6 @@ struct Output {
     float: bool,
     rotation: DXGI_MODE_ROTATION,
     duplication: Option<IDXGIOutputDuplication>,
-    opened: u64,
     primed: Option<(ID3D11Texture2D, u64)>,
     name: [u16; 32],
 }
@@ -99,6 +98,24 @@ fn prime<F, C>(
             }
         }
     }
+}
+
+/// Builds every adapter (its device and duplications) before priming any, so creating a later
+/// adapter's device never spends the prime's shared bound. A build error stops before any prime.
+fn build_then_prime<T, B, C: ?Sized>(
+    topology: Vec<T>,
+    context: &mut C,
+    mut build: impl FnMut(&mut C, T) -> Result<B, String>,
+    mut prime: impl FnMut(&mut C, &mut B),
+) -> Result<Vec<B>, String> {
+    let mut built = Vec::with_capacity(topology.len());
+    for item in topology {
+        built.push(build(context, item)?);
+    }
+    for item in &mut built {
+        prime(context, item);
+    }
+    Ok(built)
 }
 
 /// Copies an acquired FP16 desktop image into a texture of our own.
@@ -286,7 +303,6 @@ impl Warm {
                         float: desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
                         rotation: desc.Rotation,
                         duplication: None,
-                        opened: 0,
                         primed: None,
                     });
                 }
@@ -305,71 +321,87 @@ impl Warm {
             {
                 return Ok(None);
             }
-            let mut adapters = Vec::new();
-            let clock = Clock::new().map_err(|e| e.to_string())?;
             let profile = std::env::var_os("MDCAP_PROFILE").is_some();
             let mut cost = PrimeCost::default();
             let mut prime_started = None;
-            for (adapter, mut outputs) in topology {
-                if abandoned.load(Ordering::Acquire) {
-                    return Err("Standby GPU build abandoned".into());
-                }
-                let (device, context) = d3d(&adapter)?;
-                if hold_duplication {
-                    for output in &mut outputs {
-                        if abandoned.load(Ordering::Acquire) {
-                            return Err("Standby GPU build abandoned".into());
-                        }
-                        phase("build");
-                        let duplication = output.open(&device).map_err(|e| e.to_string())?;
-                        output.opened = clock.now();
-                        if hdr_only && output.float {
-                            let started = *prime_started.get_or_insert_with(Instant::now);
-                            let begun = Instant::now();
-                            let measure = || profile.then(|| memory_use(&adapter)).flatten();
-                            let (rect, rotation) = (output.rect, output.rotation);
-                            let before = measure();
-                            let mut copy_cost = None;
-                            output.primed = prime(
-                                PRIME_LIMIT,
-                                || started.elapsed(),
-                                abandoned,
-                                phase,
-                                |wait, phase| image_once_phased(&duplication, wait, phase).ok(),
-                                |frame| {
-                                    let before = measure();
-                                    let begun = Instant::now();
-                                    let copy = copy_image(
-                                        &device,
-                                        &context,
-                                        &frame.texture,
-                                        rect,
-                                        rotation,
-                                    );
-                                    copy_cost = Some((begun.elapsed(), before.zip(measure())));
-                                    copy
-                                },
-                                |frame| frame.release().is_ok(),
-                            );
-                            phase("build");
-                            cost.us += begun.elapsed().as_micros() as u64;
-                            cost.tried += 1;
-                            cost.copied += u32::from(output.primed.is_some());
-                            if let Some((time, memory)) = copy_cost {
-                                cost.copy_us += time.as_micros() as u64;
-                                cost.copy_memory = add(cost.copy_memory, memory);
-                            }
-                            cost.memory = add(cost.memory, before.zip(measure()));
-                        }
-                        output.duplication = Some(duplication);
+            let built = build_then_prime(
+                topology,
+                phase,
+                |phase, (adapter, mut outputs)| {
+                    if abandoned.load(Ordering::Acquire) {
+                        return Err("Standby GPU build abandoned".into());
                     }
-                }
-                adapters.push(Adapter {
-                    device,
-                    context,
-                    outputs,
-                });
+                    let (device, context) = d3d(&adapter)?;
+                    if hold_duplication {
+                        for output in &mut outputs {
+                            if abandoned.load(Ordering::Acquire) {
+                                return Err("Standby GPU build abandoned".into());
+                            }
+                            phase("build");
+                            output.duplication =
+                                Some(output.open(&device).map_err(|e| e.to_string())?);
+                        }
+                    }
+                    Ok((
+                        Adapter {
+                            device,
+                            context,
+                            outputs,
+                        },
+                        adapter,
+                    ))
+                },
+                |phase, (built, adapter)| {
+                    if !hdr_only {
+                        return;
+                    }
+                    let Adapter {
+                        device,
+                        context,
+                        outputs,
+                    } = built;
+                    for output in outputs.iter_mut().filter(|output| output.float) {
+                        let Some(duplication) = output.duplication.clone() else {
+                            continue;
+                        };
+                        let started = *prime_started.get_or_insert_with(Instant::now);
+                        let begun = Instant::now();
+                        let measure = || profile.then(|| memory_use(adapter)).flatten();
+                        let (rect, rotation) = (output.rect, output.rotation);
+                        let before = measure();
+                        let mut copy_cost = None;
+                        output.primed = prime(
+                            PRIME_LIMIT,
+                            || started.elapsed(),
+                            abandoned,
+                            phase,
+                            |wait, phase| image_once_phased(&duplication, wait, phase).ok(),
+                            |frame| {
+                                let before = measure();
+                                let begun = Instant::now();
+                                let copy =
+                                    copy_image(device, context, &frame.texture, rect, rotation);
+                                copy_cost = Some((begun.elapsed(), before.zip(measure())));
+                                copy
+                            },
+                            |frame| frame.release().is_ok(),
+                        );
+                        phase("build");
+                        cost.us += begun.elapsed().as_micros() as u64;
+                        cost.tried += 1;
+                        cost.copied += u32::from(output.primed.is_some());
+                        if let Some((time, memory)) = copy_cost {
+                            cost.copy_us += time.as_micros() as u64;
+                            cost.copy_memory = add(cost.copy_memory, memory);
+                        }
+                        cost.memory = add(cost.memory, before.zip(measure()));
+                    }
+                },
+            )?;
+            if abandoned.load(Ordering::Acquire) {
+                return Err("Standby GPU build abandoned".into());
             }
+            let adapters: Vec<_> = built.into_iter().map(|(adapter, _)| adapter).collect();
             if adapters.is_empty() {
                 return Err("No attached output".into());
             }
@@ -1065,7 +1097,6 @@ mod tests {
                         float: output.float,
                         rotation: output.rotation,
                         duplication: None,
-                        opened: output.opened,
                         primed: None,
                         name: output.name,
                     })
@@ -1446,6 +1477,66 @@ mod tests {
         });
         assert_eq!(copy, None);
         assert!(phases.is_empty());
+    }
+
+    #[test]
+    fn every_adapter_is_built_before_the_first_prime_so_a_slow_device_does_not_spend_the_bound() {
+        struct Run {
+            now: Duration,
+            started: Option<Duration>,
+            events: Vec<String>,
+        }
+        let mut run = Run {
+            now: Duration::ZERO,
+            started: None,
+            events: Vec::new(),
+        };
+        // Creating each adapter's device takes 150 ms, more than the whole prime bound.
+        let built = build_then_prime(
+            vec!["first", "second"],
+            &mut run,
+            |run, name| {
+                run.now += Duration::from_millis(150);
+                run.events.push(format!("build {name}"));
+                Ok((name, None))
+            },
+            |run, (name, copy)| {
+                let started = *run.started.get_or_insert(run.now);
+                let now = run.now;
+                *copy = prime(
+                    PRIME_LIMIT,
+                    || now - started,
+                    &AtomicBool::new(false),
+                    &mut |_| {},
+                    |_, _| Some(ImageStatus::Image("desktop", 1)),
+                    |frame| Some(*frame),
+                    |_| true,
+                );
+                run.now += Duration::from_millis(1);
+                run.events.push(format!("prime {name}"));
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            run.events,
+            ["build first", "build second", "prime first", "prime second"]
+        );
+        assert!(built.iter().all(|(_, copy)| copy.is_some()), "{built:?}");
+        // A failed build primes nothing.
+        let mut primed = 0;
+        let failed = build_then_prime(
+            vec![1, 2],
+            &mut primed,
+            |_, n| {
+                if n == 2 {
+                    Err("no device".into())
+                } else {
+                    Ok(n)
+                }
+            },
+            |primed, _| *primed += 1,
+        );
+        assert_eq!((failed, primed), (Err("no device".into()), 0));
     }
 
     #[test]
