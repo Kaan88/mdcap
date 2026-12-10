@@ -120,7 +120,7 @@ try {
 
     $regression = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
     foreach ($name in $selected) {
-        switch ($name) {
+        try { switch ($name) {
             regression {
                 foreach ($entry in $regression) { Invoke-BatchTest $entry 'regression' }
             }
@@ -143,6 +143,8 @@ try {
                     Invoke-Evidence 'r19c-deferred' 180
                 } -Timing)
             }
+        } } catch {
+            Add-BatchRow $name 'phase-error' FAIL $_.Exception.Message 0
         }
     }
 } catch {

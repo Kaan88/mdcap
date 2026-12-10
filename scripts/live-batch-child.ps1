@@ -12,10 +12,17 @@ try {
     if ($request.Cargo) {
         # Capture the original stderr stream at cmd, before PowerShell interprets
         # native stderr as errors. Merge any cmd-level diagnostics at the boundary.
-        $ErrorActionPreference = 'Continue'
-        & cmd.exe /d /s /c ('"("' + $request.Executable + '" ' + ($arguments -join ' ') +
-            ' 2>"' + $request.CargoStderr + '") 2>&1"')
-        exit $LASTEXITCODE
+        $cmd = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\cmd.exe'))
+        $cmd.UseShellExecute = $false
+        $cmd.CreateNoWindow = $true
+        $cmd.WorkingDirectory = $request.Directory
+        $cmd.EnvironmentVariables['MDCAP_BATCH_CARGO_EXE'] = $request.Executable
+        $cmd.EnvironmentVariables['MDCAP_BATCH_CARGO_LOG'] = $request.CargoStderr
+        $cmd.Arguments = '/d /v:off /s /c "("%MDCAP_BATCH_CARGO_EXE%" ' + ($arguments -join ' ') +
+            ' 2>"%MDCAP_BATCH_CARGO_LOG%") 2>&1"'
+        $child = [Diagnostics.Process]::Start($cmd)
+        $child.WaitForExit()
+        exit $child.ExitCode
     }
     if ($request.Gui) {
         $info = [Diagnostics.ProcessStartInfo]::new($request.Executable)

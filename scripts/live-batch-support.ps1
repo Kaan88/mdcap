@@ -16,15 +16,30 @@ function Get-BatchEndpointName([string]$Id) {
 }
 
 function Get-BatchPowerSetting([string]$Scheme, [string]$Group, [string]$Setting) {
-    $lines = @(& powercfg.exe /query $Scheme $Group $Setting)
+    $settingIds = @{
+        VIDEOIDLE = '3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e'
+        STANDBYIDLE = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'
+        LIDACTION = '5ca83367-6e45-459f-a27b-476b1d01c936'
+    }
+    $lines = @(& powercfg.exe /qh $Scheme $Group)
     if ($LASTEXITCODE -ne 0) { throw "powercfg query failed for $Setting" }
+    $section = [System.Collections.Generic.List[string]]::new()
+    $found = $false
+    foreach ($line in $lines) {
+        if ($line -match '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}') {
+            if ($found) { break }
+            $found = $Matches[0] -eq $settingIds[$Setting]
+        } elseif ($found) {
+            $section.Add($line)
+        }
+    }
     # The two final hexadecimal indices are AC and DC in that order, including
     # when the preceding English labels are localized.
-    $matches = [regex]::Matches(($lines -join "`n"), '0x([0-9a-f]{8})\s*$', 'IgnoreCase, Multiline')
-    if ($matches.Count -lt 2) { throw "Could not read AC/DC indices for $Setting" }
+    $indices = [regex]::Matches(($section -join "`n"), '0x([0-9a-f]{8})\s*$', 'IgnoreCase, Multiline')
+    if ($indices.Count -lt 2) { throw "Could not read AC/DC indices for $Setting" }
     [pscustomobject]@{
-        AC = [Convert]::ToUInt32($matches[$matches.Count - 2].Groups[1].Value, 16)
-        DC = [Convert]::ToUInt32($matches[$matches.Count - 1].Groups[1].Value, 16)
+        AC = [Convert]::ToUInt32($indices[$indices.Count - 2].Groups[1].Value, 16)
+        DC = [Convert]::ToUInt32($indices[$indices.Count - 1].Groups[1].Value, 16)
     }
 }
 
@@ -207,7 +222,7 @@ function Invoke-BatchTest($Test, [string]$Stage) {
             $_ -ne $default -and (Get-BatchEndpointName $_) -eq $R17Endpoint
         } | Select-Object -First 1
         if (!$endpoint) { $reason = "Requested alternate render endpoint '$R17Endpoint' is unavailable or already the console default." }
-        elseif ((Get-BatchEndpointName $default) -ne 'Speakers') { $reason = "R17 laptop pair requires Speakers as the console default." }
+        elseif (!$default -or (Get-BatchEndpointName $default) -ne 'Speakers') { $reason = "R17 laptop pair requires Speakers as the console default." }
     }
     for ($repeat = 1; $repeat -le [int]$Test.Repeat; $repeat++) {
         $item = $Test.Crate + '-' + ($Test.Test -replace '::', '-') + "-$repeat"
@@ -257,6 +272,19 @@ function Invoke-Evidence([string]$Mode, [int]$Seconds) {
         if ($marker.Success) { Set-StageOutcome $marker.Groups[1].Value $marker.Groups[2].Value }
     } finally {
         Remove-Item Env:MDCAP_R26_STAGE, Env:MDCAP_R26_OUT, Env:MDCAP_R26_DESIGN_HARDWARE -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-ControlScreens {
+    $env:MDCAP_R26_OUT = $itemPath
+    try {
+        Invoke-BatchCommand $cargo (@('test') + $cargoFlags + @('-p', 'mdcap-app', '--bin', 'mdcap-app',
+            '--', '--ignored', '--exact', 'record::ui::live_batch::screenshots', '--nocapture')) -Cargo -TimeoutSeconds 120
+        $images = @(Get-ChildItem -LiteralPath $itemPath -Filter '*.png' -File)
+        if ($images.Count -ne 4) { throw 'Expected four bar and pill PNGs in the evidence folder.' }
+        $images.Name -join ", " | Set-Content -LiteralPath (Join-Path $itemPath 'images.txt') -Encoding UTF8
+    } finally {
+        Remove-Item Env:MDCAP_R26_OUT -ErrorAction SilentlyContinue
     }
 }
 

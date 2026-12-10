@@ -17,6 +17,7 @@ fn evidence() {
         "steady" => crash(&output, 8, false),
         "paused" => crash(&output, 3, true),
         "low-disk" | "short-scratch" | "enospc" => disk_take(&output, &mode),
+        "r19c-deferred" => super::r19c::deferred(&output),
         _ => panic!("unknown stage {mode}"),
     }
 }
@@ -30,7 +31,12 @@ fn options(rate: FrameRate) -> Options {
     }
 }
 
-pub(super) fn start(recorder: &mut Recorder, display: u64, region: Option<Rect>, rate: FrameRate) -> Selection {
+pub(super) fn start(
+    recorder: &mut Recorder,
+    display: u64,
+    region: Option<Rect>,
+    rate: FrameRate,
+) -> Selection {
     let selection = recorder.arm(display, region);
     recorder.accept_with(selection, options(rate));
     recorder.until(|s| s.phase == Phase::Running);
@@ -54,14 +60,19 @@ fn native_output(hdr: bool) -> Option<mdcap_capture::Display> {
             return None;
         }
         return Some(
-            displays.into_iter().find(|d| d.id != 0 && outputs.contains(&d.rect))
+            displays
+                .into_iter()
+                .find(|d| d.id != 0 && outputs.contains(&d.rect))
                 .expect("HDR output has no matching recorder display ID"),
         );
     }
     Some(
-        displays.iter().find(|d| d.id != 0 && d.rect.x == 0 && d.rect.y == 0)
+        displays
+            .iter()
+            .find(|d| d.id != 0 && d.rect.x == 0 && d.rect.y == 0)
             .or_else(|| displays.iter().find(|d| d.id != 0))
-            .copied().expect("no usable recorder display"),
+            .copied()
+            .expect("no usable recorder display"),
     )
 }
 
@@ -72,7 +83,10 @@ struct Motion {
 
 impl Motion {
     fn start(rect: Rect) -> Self {
-        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let running = stop.clone();
         let (ready, started) = mpsc::channel();
@@ -87,14 +101,19 @@ impl Motion {
             }
             frames
         });
-        let motion = Self { stop, thread: Some(thread) };
+        let motion = Self {
+            stop,
+            thread: Some(thread),
+        };
         started.recv_timeout(TIMEOUT).unwrap();
         motion
     }
 
     fn finish(&mut self) -> u64 {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.thread.take().map_or(0, |handle| handle.join().unwrap_or(0))
+        self.thread
+            .take()
+            .map_or(0, |handle| handle.join().unwrap_or(0))
     }
 }
 
@@ -117,9 +136,11 @@ fn p95(values: &mut [f64]) -> f64 {
 
 fn slope(points: &[(f64, f64)]) -> f64 {
     let n = points.len() as f64;
-    let (x, y, xy, xx) = points.iter().fold((0., 0., 0., 0.), |(x, y, xy, xx), &(t, v)| {
-        (x + t, y + v, xy + t * v, xx + t * t)
-    });
+    let (x, y, xy, xx) = points
+        .iter()
+        .fold((0., 0., 0., 0.), |(x, y, xy, xx), &(t, v)| {
+            (x + t, y + v, xy + t * v, xx + t * t)
+        });
     (n * xy - x * y) / (n * xx - x * x)
 }
 
@@ -138,7 +159,11 @@ fn media_index(path: &Path) -> (mdcap_mux::movie::Movie, bool) {
         _ => {
             let fragmented = read_fragmented_index(&mut file).unwrap();
             assert!(fragmented.fragments > 0);
-            assert_eq!(fragmented.whole_end, file.metadata().unwrap().len(), "torn published tail");
+            assert_eq!(
+                fragmented.whole_end,
+                file.metadata().unwrap().len(),
+                "torn published tail"
+            );
             (fragmented.movie, true)
         }
     }
@@ -150,7 +175,10 @@ fn display_take(output: &Path, hdr: bool) {
         return;
     };
     let (hz, white, _) = mdcap_capture::recording_display_mode(display.rect).unwrap();
-    println!("display={:?} refresh={hz} Hz HDR case={hdr} SDR white={white:?}", display.rect);
+    println!(
+        "display={:?} refresh={hz} Hz HDR case={hdr} SDR white={white:?}",
+        display.rect
+    );
     let mut motion = Motion::start(display.rect);
     let mut recorder = Recorder::spawn_in(Some(output.join("library")), true);
     let selection = start(&mut recorder, display.id, None, FrameRate::Display);
@@ -159,7 +187,11 @@ fn display_take(output: &Path, hdr: bool) {
     let mut next = Duration::ZERO;
     let (initial_cpu, _) = process_sample(&recorder.child);
     let mut data = File::create(output.join("recording-samples.csv")).unwrap();
-    writeln!(data, "seconds,cpu_seconds,private_bytes,elapsed_100ns,durable_100ns,fragments,drops,lag_seconds").unwrap();
+    writeln!(
+        data,
+        "seconds,cpu_seconds,private_bytes,elapsed_100ns,durable_100ns,fragments,drops,lag_seconds"
+    )
+    .unwrap();
     let mut lag = Vec::new();
     let mut memory = Vec::new();
     let mut cpu = Vec::new();
@@ -176,8 +208,15 @@ fn display_take(output: &Path, hdr: bool) {
                 first = Some((time, status.durable.fragments));
             }
             let age = (time - status.durable.end_100ns as f64 / 10_000_000.).max(0.);
-            writeln!(data, "{time:.6},{used:.6},{private},{},{},{},{},{age:.6}",
-                status.elapsed_100ns, status.durable.end_100ns, status.durable.fragments, status.dropped_frames).unwrap();
+            writeln!(
+                data,
+                "{time:.6},{used:.6},{private},{},{},{},{},{age:.6}",
+                status.elapsed_100ns,
+                status.durable.end_100ns,
+                status.durable.fragments,
+                status.dropped_frames
+            )
+            .unwrap();
             memory.push((time, private as f64));
             cpu.push((time, used));
             if time >= 5. {
@@ -186,7 +225,10 @@ fn display_take(output: &Path, hdr: bool) {
             last = Some(status);
             next += Duration::from_millis(100);
         }
-        match recorder.incoming.recv_timeout(next.saturating_sub(clock.elapsed())) {
+        match recorder
+            .incoming
+            .recv_timeout(next.saturating_sub(clock.elapsed()))
+        {
             Ok(FromRecorder::Status(status)) if status.durable.fragments > 0 && first.is_none() => {
                 first = Some((clock.elapsed().as_secs_f64(), status.durable.fragments));
             }
@@ -202,39 +244,81 @@ fn display_take(output: &Path, hdr: bool) {
     fs::write(output.join("clip-path.txt"), clip.to_str().unwrap()).unwrap();
     let (movie, fragmented) = media_index(&clip);
     let track = movie.video().unwrap();
-    assert_eq!((track.width, track.height), (display.rect.w as u32, display.rect.h as u32));
+    assert_eq!(
+        (track.width, track.height),
+        (display.rect.w as u32, display.rect.h as u32)
+    );
     assert!(track.presentation_end_100ns() as f64 / 10_000_000. >= duration.as_secs_f64() - 0.5);
-    assert!(track.entry.windows(15).any(|f| f == b"colrnclx\0\x01\0\x01\0\x01\0"));
+    assert!(
+        track
+            .entry
+            .windows(15)
+            .any(|f| f == b"colrnclx\0\x01\0\x01\0\x01\0")
+    );
     let (first_time, first_count) = first.expect("no first video flush observed");
-    assert_eq!(first_count, 1, "first observed video acknowledgement was coalesced");
+    assert_eq!(
+        first_count, 1,
+        "first observed video acknowledgement was coalesced"
+    );
     let tail = last.unwrap();
     let p95 = p95(&mut lag);
     let core = 100. * (final_cpu - initial_cpu) / wall;
     let log = recorder.log();
-    let counters = log.lines().find(|line| line.contains("WGC coalesces")).expect("capture pipeline counters");
+    let counters = log
+        .lines()
+        .find(|line| line.contains("WGC coalesces"))
+        .expect("capture pipeline counters");
     println!("{counters}");
-    println!("first_flush_seconds={first_time:.3} steady_durable_lag_p95_seconds={p95:.3} steady_samples={}; 1.5 s plan target", lag.len());
-    println!("motion_updates={motion_frames} video_samples={} fragments={} dropped_frames={} fragmented={fragmented}",
-        track.samples.len(), tail.durable.fragments, done.dropped_frames);
-    println!("total_recorder_cpu_one_core_pct={core:.3} cpu_slope_core_pct={:.3} private_bytes_slope_per_second={:.3}",
-        slope(&cpu) * 100., slope(&memory));
+    println!(
+        "first_flush_seconds={first_time:.3} steady_durable_lag_p95_seconds={p95:.3} steady_samples={}; 1.5 s plan target",
+        lag.len()
+    );
+    println!(
+        "motion_updates={motion_frames} video_samples={} fragments={} dropped_frames={} fragmented={fragmented}",
+        track.samples.len(),
+        tail.durable.fragments,
+        done.dropped_frames
+    );
+    println!(
+        "total_recorder_cpu_one_core_pct={core:.3} cpu_slope_core_pct={:.3} private_bytes_slope_per_second={:.3}",
+        slope(&cpu) * 100.,
+        slope(&memory)
+    );
     let mut misses = Vec::new();
     if !hdr && p95 > 1.5 {
         misses.push("steady durable lag p95 > 1.5 s");
     }
-    let reference = !hdr && std::env::var_os("MDCAP_R26_DESIGN_HARDWARE").is_some()
+    let reference = !hdr
+        && std::env::var_os("MDCAP_R26_DESIGN_HARDWARE").is_some()
         && (display.rect.w, display.rect.h, hz) == (3440, 1440, 143);
-    let coalesces: u64 = counters.split_whitespace().collect::<Vec<_>>()
-        .windows(2).find(|pair| pair[1] == "WGC").unwrap()[0].parse().unwrap();
+    let coalesces: u64 = counters
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|pair| pair[1] == "WGC")
+        .unwrap()[0]
+        .parse()
+        .unwrap();
     if reference && (done.dropped_frames != 0 || coalesces != 0) {
         misses.push("capture/encode/mux drop or WGC coalescing budget");
     }
-    println!("DESIGN recording comparison: {}", if reference { "reference mode" } else { "other hardware or separate HDR smoke" });
+    println!(
+        "DESIGN recording comparison: {}",
+        if reference {
+            "reference mode"
+        } else {
+            "other hardware or separate HDR smoke"
+        }
+    );
     assert!(misses.is_empty(), "{}", misses.join("; "));
-    if reference && (core >= 5. || motion_frames as f64 / wall < f64::from(hz) * 0.98
-        || track.samples.len() as f64 / wall < f64::from(hz) * 0.98)
+    if reference
+        && (core >= 5.
+            || motion_frames as f64 / wall < f64::from(hz) * 0.98
+            || track.samples.len() as f64 / wall < f64::from(hz) * 0.98)
     {
-        println!("R26_RESULT=REVIEW CPU attribution or sustained native-rate workload needs review (see stage log)");
+        println!(
+            "R26_RESULT=REVIEW CPU attribution or sustained native-rate workload needs review (see stage log)"
+        );
     }
 }
 
@@ -243,21 +327,40 @@ fn verify_recovery(recorder: &Recorder, saved: &Status, output: &Path) -> PathBu
     let mut original = None;
     for pass in 1..=2 {
         let result = Process::new(env!("CARGO_BIN_EXE_mdcap-app"))
-            .arg("recover-recordings").arg("--library").arg(&recorder.root)
-            .output().unwrap();
+            .arg("recover-recordings")
+            .arg("--library")
+            .arg(&recorder.root)
+            .output()
+            .unwrap();
         let stdout = String::from_utf8_lossy(&result.stdout);
-        println!("startup recovery pass {pass}: {} stdout={stdout} stderr={}",
-            result.status, String::from_utf8_lossy(&result.stderr));
-        assert!(result.status.success() && stdout.trim().is_empty(), "startup recovery diagnostic");
+        println!(
+            "startup recovery pass {pass}: {} stdout={stdout} stderr={}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            result.status.success() && stdout.trim().is_empty(),
+            "startup recovery diagnostic"
+        );
         let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
         assert!(find_file(&recorder.root, PART_FILE).is_none());
         let (movie, _) = media_index(&clip);
         let video = movie.video().unwrap();
-        assert!(video.end_100ns() as u64 + 112 >= saved.durable.end_100ns, "{saved:?}");
-        let finished = recorder.records().into_iter()
-            .filter(|record| matches!(record, Record::Finished { id: actual, .. } if *actual == id)).count();
+        assert!(
+            video.end_100ns() as u64 + 112 >= saved.durable.end_100ns,
+            "{saved:?}"
+        );
+        let finished = recorder
+            .records()
+            .into_iter()
+            .filter(|record| matches!(record, Record::Finished { id: actual, .. } if *actual == id))
+            .count();
         assert_eq!(finished, 1);
-        let state = (video.end_100ns(), video.samples.len(), fs::metadata(&clip).unwrap().len());
+        let state = (
+            video.end_100ns(),
+            video.samples.len(),
+            fs::metadata(&clip).unwrap().len(),
+        );
         if let Some(before) = original {
             assert_eq!(state, before, "recovery replay changed the published clip");
         }
@@ -271,18 +374,29 @@ fn verify_recovery(recorder: &Recorder, saved: &Status, output: &Path) -> PathBu
 
 fn crash(output: &Path, fragments: u64, paused: bool) {
     let mut recorder = Recorder::spawn_in(Some(output.join("library")), true);
-    let selection = start(&mut recorder, display_id(), Some(Rect::new(17, 19, 640, 480)), FrameRate::Fps30);
+    let selection = start(
+        &mut recorder,
+        display_id(),
+        Some(Rect::new(17, 19, 640, 480)),
+        FrameRate::Fps30,
+    );
     let mut saved = recorder.until(|s| s.durable.fragments >= fragments);
     if paused {
         saved = pause_checkpoint(&mut recorder, selection, &saved);
     } else {
-        assert_eq!(saved.durable.fragments, fragments, "missed the requested video flush");
+        assert_eq!(
+            saved.durable.fragments, fragments,
+            "missed the requested video flush"
+        );
     }
     recorder.child.kill().unwrap();
     recorder.child.wait().unwrap();
     assert!(find_file(&recorder.root, PART_FILE).is_some());
     assert!(find_file(&recorder.root, CLIP_FILE).is_none());
-    println!("killed at phase={:?}, durable={:?}", saved.phase, saved.durable);
+    println!(
+        "killed at phase={:?}, durable={:?}",
+        saved.phase, saved.durable
+    );
     verify_recovery(&recorder, &saved, output);
 }
 
@@ -295,25 +409,44 @@ fn fill_to(volume: &Path, filler: &File, target: u64) {
     filler.sync_all().unwrap();
     let actual = SystemFreeSpace.free_bytes(volume).unwrap();
     println!("VHD free={actual}, target={target}");
-    assert!(actual.abs_diff(target) <= 64 * 1024, "filler allocation did not constrain the volume");
+    assert!(
+        actual.abs_diff(target) <= 64 * 1024,
+        "filler allocation did not constrain the volume"
+    );
 }
 
 fn disk_take(output: &Path, mode: &str) {
-    let volume = PathBuf::from(std::env::var_os("MDCAP_R26_VHD").expect("dedicated batch VHD required"));
+    let volume =
+        PathBuf::from(std::env::var_os("MDCAP_R26_VHD").expect("dedicated batch VHD required"));
     let token = std::env::var("MDCAP_R26_VHD_TOKEN").unwrap();
-    assert_eq!(fs::read_to_string(volume.join("mdcap-volume-token")).unwrap(), token);
+    assert_eq!(
+        fs::read_to_string(volume.join("mdcap-volume-token")).unwrap(),
+        token
+    );
     let mut recorder = Recorder::spawn_in(Some(volume.join(mode)), true);
-    let selection = start(&mut recorder, display_id(), Some(Rect::new(17, 19, 640, 480)), FrameRate::Fps30);
+    let selection = start(
+        &mut recorder,
+        display_id(),
+        Some(Rect::new(17, 19, 640, 480)),
+        FrameRate::Fps30,
+    );
     let before = recorder.until(|s| s.durable.fragments >= 3);
     let filler_path = volume.join(format!("{mode}.fill"));
-    let filler = File::options().write(true).create_new(true).open(&filler_path).unwrap();
+    let filler = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&filler_path)
+        .unwrap();
     if mode == "enospc" {
         let paused = pause_checkpoint(&mut recorder, selection, &before);
         fill_to(&volume, &filler, 0);
         desire(&mut recorder, selection, DesiredState::Running);
         let failed = recorder.until(|s| s.phase == Phase::Failed);
-        assert!(matches!(&failed.reason, Some(Reason::Diagnostic { operation, code: Some(code), .. })
-            if operation == "write recording" && DISK_FULL.contains(code)), "{failed:?}");
+        assert!(
+            matches!(&failed.reason, Some(Reason::Diagnostic { operation, code: Some(code), .. })
+            if operation == "write recording" && DISK_FULL.contains(code)),
+            "{failed:?}"
+        );
         println!("real ENOSPC: {failed:?}");
         drop(filler);
         fs::remove_file(filler_path).unwrap();
@@ -322,13 +455,22 @@ fn disk_take(output: &Path, mode: &str) {
             Some(clip) => clip,
             None => verify_recovery(&recorder, &paused, output),
         };
-        assert!(media_index(&clip).0.video().unwrap().end_100ns() as u64 + 112 >= paused.durable.end_100ns);
+        assert!(
+            media_index(&clip).0.video().unwrap().end_100ns() as u64 + 112
+                >= paused.durable.end_100ns
+        );
         fs::copy(clip, output.join("published.mp4")).unwrap();
     } else {
-        let target = if mode == "short-scratch" { 32 << 20 } else { LOW_DISK_BYTES - (16 << 20) };
+        let target = if mode == "short-scratch" {
+            32 << 20
+        } else {
+            LOW_DISK_BYTES - (16 << 20)
+        };
         fill_to(&volume, &filler, target);
         let done = recorder.until(|s| s.phase == Phase::Finished);
-        assert!(matches!(done.reason, Some(Reason::DiskLow { free_bytes }) if free_bytes < LOW_DISK_BYTES));
+        assert!(
+            matches!(done.reason, Some(Reason::DiskLow { free_bytes }) if free_bytes < LOW_DISK_BYTES)
+        );
         let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
         let (movie, fragmented) = media_index(&clip);
         assert!(movie.video().unwrap().end_100ns() as u64 + 112 >= before.durable.end_100ns);
@@ -341,5 +483,9 @@ fn disk_take(output: &Path, mode: &str) {
         fs::copy(clip, output.join("published.mp4")).unwrap();
         recorder.disconnect_and_wait();
     }
-    fs::copy(recorder.root.join("recorder.log"), output.join("recorder.log")).unwrap();
+    fs::copy(
+        recorder.root.join("recorder.log"),
+        output.join("recorder.log"),
+    )
+    .unwrap();
 }

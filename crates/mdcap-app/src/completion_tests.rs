@@ -1,6 +1,23 @@
 use super::*;
 use std::cell::RefCell;
 
+#[test]
+#[ignore = "child of the R19c live deferred editor evidence test"]
+fn live_batch_editor_child() {
+    let root = PathBuf::from(std::env::var_os("MDCAP_EDITOR_LIBRARY").unwrap());
+    let app = PathBuf::from(std::env::var_os("MDCAP_EDITOR_APP").unwrap());
+    let marker = PathBuf::from(std::env::var_os("MDCAP_EDITOR_MARKER").unwrap());
+    let instance = std::env::var("MDCAP_EDITOR_INSTANCE").unwrap();
+    let id = CaptureId::parse(&std::env::var("MDCAP_EDITOR_ID").unwrap()).unwrap();
+    let launched = editor_with(&root, id, Some(&instance), &app, || {
+        std::fs::write(marker.with_extension("waiting"), "resident registered the deferred editor").unwrap();
+    }).unwrap();
+    std::fs::write(
+        marker.with_extension("result"),
+        launched.map_or_else(|| "suppressed".into(), |pid| pid.to_string()),
+    ).unwrap();
+}
+
 fn words(line: &[&str]) -> Vec<OsString> {
     line.iter().map(OsString::from).collect()
 }

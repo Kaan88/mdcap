@@ -76,6 +76,8 @@ mod audio;
 mod window;
 #[path = "recorder_video/r26.rs"]
 mod r26;
+#[path = "recorder_video/r19c.rs"]
+mod r19c;
 
 struct Reader(PipeConn);
 
@@ -115,9 +117,13 @@ impl Recorder {
             .unwrap()
             .as_nanos();
         let instance = format!("r14c-{}-{nonce}", std::process::id());
+        Self::spawn_instance(library, &instance, log)
+    }
+
+    fn spawn_instance(library: Option<PathBuf>, instance: &str, log: bool) -> Self {
         let retain_library = library.is_some();
-        let root = library.unwrap_or_else(|| std::env::temp_dir().join(&instance));
-        let (_, pipe) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+        let root = library.unwrap_or_else(|| std::env::temp_dir().join(instance));
+        let (_, pipe) = mdcap_capture::recorder_names(Some(instance)).unwrap();
         let mut command = Process::new(env!("CARGO_BIN_EXE_mdcap-app"));
         command.creation_flags(0x0800_0000);
         if log {
@@ -129,7 +135,7 @@ impl Recorder {
             .arg("--library")
             .arg(&root)
             .arg("--instance")
-            .arg(&instance)
+            .arg(instance)
             .spawn()
             .unwrap();
         let mut recorder = Self {

@@ -26,11 +26,15 @@ function Invoke-R26 {
 
 function Invoke-LimitedDisk([string]$Mode) {
     $vhd = Join-Path $itemPath 'scratch.vhd'
-    $mount = Join-Path $itemPath 'mounted'
-    [IO.Directory]::CreateDirectory($mount) | Out-Null
     $diskpart = (Get-Command diskpart.exe -ErrorAction Stop).Source
     $token = [guid]::NewGuid().ToString('N')
     $label = 'MD' + $token.Substring(0, 8)
+    $mount = Join-Path (Split-Path -Parent $run) ("mdcap-vhd-mount-" + $token)
+    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($vhd)).AvailableFreeSpace -lt 4GB) {
+        Set-StageOutcome SKIPPED 'Less than 4 GiB free on the VHD host volume'
+        return
+    }
+    [IO.Directory]::CreateDirectory($mount) | Out-Null
     $create = Join-Path $itemPath 'diskpart-create.txt'
     $detach = Join-Path $itemPath 'diskpart-detach.txt'
     if (($vhd + $mount) -match '["\r\n]') { throw 'VHD paths contain an unsupported character' }
@@ -46,7 +50,10 @@ function Invoke-LimitedDisk([string]$Mode) {
         if (!((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'DiskPart did not mount a separate volume. Refusing to fill any disk.'
         }
-        if (!(Test-Path -LiteralPath $vhd -PathType Leaf)) { throw 'Dedicated VHD file is missing' }
+        if (!(Test-Path -LiteralPath $vhd -PathType Leaf) -or
+            [LiveBatchDisk]::VolumeLabel($mount + '\') -ne $label) {
+            throw 'The mount does not identify the dedicated batch VHD. Refusing to fill any disk.'
+        }
         [IO.File]::WriteAllText((Join-Path $mount 'mdcap-volume-token'), $token)
         $env:MDCAP_R26_VHD = $mount
         $env:MDCAP_R26_VHD_TOKEN = $token
@@ -55,6 +62,10 @@ function Invoke-LimitedDisk([string]$Mode) {
         Remove-Item Env:MDCAP_R26_VHD, Env:MDCAP_R26_VHD_TOKEN -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $vhd -PathType Leaf) {
             if ((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $mountvol = (Get-Command mountvol.exe -ErrorAction Stop).Source
+                try { Invoke-BatchCommand $mountvol @("$mount\", '/D') -TimeoutSeconds 30 } catch {
+                    [IO.File]::WriteAllText((Join-Path $itemPath 'unmount-warning.txt'), $_.Exception.Message)
+                }
                 Invoke-BatchCommand $diskpart @('/s', $detach) -TimeoutSeconds 60
             } else {
                 # Creation may have attached the disk before it could assign the mount point.
@@ -66,6 +77,9 @@ function Invoke-LimitedDisk([string]$Mode) {
             $unlocked = [IO.File]::Open($vhd, 'Open', 'ReadWrite', 'None')
             $unlocked.Dispose()
             Remove-Item -LiteralPath $vhd
+        }
+        if (Test-Path -LiteralPath $mount -PathType Container) {
+            [IO.Directory]::Delete($mount)
         }
     }
 }

@@ -148,13 +148,26 @@ public static class LiveBatchDesktop {
     }
 }
 
+public static class LiveBatchDisk {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool GetVolumeInformation(string root, StringBuilder name, int size, IntPtr serial,
+        IntPtr maxComponentLength, IntPtr filesystemFlags, IntPtr filesystemName, int filesystemSize);
+
+    public static string VolumeLabel(string root) {
+        var label = new StringBuilder(256);
+        if (!GetVolumeInformation(root, label, label.Capacity, IntPtr.Zero, IntPtr.Zero,
+            IntPtr.Zero, IntPtr.Zero, 0)) throw new Win32Exception();
+        return label.ToString();
+    }
+}
+
 public static class LiveBatchAudio {
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface Enumerator {
         void EnumAudioEndpoints(int flow, int stateMask, out Collection devices);
         [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out Device device);
     }
-    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-C0A7BBF95622"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface Collection { void GetCount(out int count); void Item(int index, out Device device); }
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface Device {
@@ -222,6 +235,10 @@ public static class LiveBatchAudio {
                 } catch (Exception error) { errors.Add(error); }
             }
         } finally { if (policy != null) Marshal.ReleaseComObject(policy); }
+        current = Defaults();
+        for (int role = 0; role < original.Length; role++)
+            if (current[role] != original[role])
+                errors.Add(new InvalidOperationException("Default endpoint read-back differs for audio role " + role));
         if (errors.Count != 0) throw new AggregateException(errors);
     }
 }

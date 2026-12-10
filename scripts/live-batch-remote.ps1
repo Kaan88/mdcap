@@ -98,26 +98,30 @@ if (!$Resume) {
         if (!(Test-Path -LiteralPath (Join-Path $source 'scripts\live-batch-task.ps1'))) { throw 'Selected commit does not contain the live batch launcher.' }
         $cargoExe = (Get-Command cargo.exe -ErrorAction Stop).Source
         $vendorLog = Join-Path $stage 'vendor.stderr.log'
-        Push-Location -LiteralPath $source
-        $old = $ErrorActionPreference
+        $cmd = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\cmd.exe'))
+        $cmd.UseShellExecute = $false
+        $cmd.CreateNoWindow = $true
+        $cmd.RedirectStandardOutput = $true
+        $cmd.WorkingDirectory = $source
+        $cmd.EnvironmentVariables['MDCAP_BATCH_CARGO_EXE'] = $cargoExe
+        $cmd.EnvironmentVariables['MDCAP_BATCH_CARGO_LOG'] = $vendorLog
+        $cmd.Arguments = '/d /v:off /s /c "("%MDCAP_BATCH_CARGO_EXE%" vendor --locked --versioned-dirs vendor 2>"%MDCAP_BATCH_CARGO_LOG%") 2>&1"'
+        $vendor = [Diagnostics.Process]::Start($cmd)
         try {
-            $ErrorActionPreference = 'Continue'
-            $replaceConfig = @(& cmd.exe /d /s /c (
-                '"("' + $cargoExe + '" vendor --locked --versioned-dirs vendor 2>"' + $vendorLog + '") 2>&1"'
-            ))
-            if ($LASTEXITCODE -ne 0) {
+            $replaceConfig = $vendor.StandardOutput.ReadToEnd()
+            $vendor.WaitForExit()
+            if ($vendor.ExitCode -ne 0) {
                 if (Test-Path -LiteralPath $vendorLog) { Get-Content -LiteralPath $vendorLog -Tail 20 | Write-Host }
                 throw 'cargo vendor failed. Check access to the pinned private dependency on this PC.'
             }
         } finally {
-            $ErrorActionPreference = $old
-            Pop-Location
+            $vendor.Dispose()
         }
-        if (($replaceConfig -join "`n") -notmatch '(?m)^\[source\.vendored-sources\]\s*$') {
+        if ($replaceConfig -notmatch '(?m)^\[source\.vendored-sources\]\s*$') {
             throw 'Cargo did not print source-replacement configuration.'
         }
         [IO.Directory]::CreateDirectory((Split-Path -Parent $config)) | Out-Null
-        [IO.File]::WriteAllLines($config, [string[]]$replaceConfig)
+        [IO.File]::WriteAllText($config, $replaceConfig)
         & tar.exe -czf $bundle -C $source .
         if ($LASTEXITCODE -ne 0) { throw 'Vendored archive compression failed.' }
 

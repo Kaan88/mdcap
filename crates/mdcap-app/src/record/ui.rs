@@ -110,6 +110,9 @@ thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None
 thread_local! { static TEST_PRESENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 #[cfg(test)]
 thread_local! { static TEST_MOUSE_TIME: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) }; }
+#[cfg(test)]
+#[path = "ui_live_batch.rs"]
+mod live_batch;
 
 fn mouse_time() -> u32 {
     #[cfg(test)]
@@ -963,7 +966,14 @@ unsafe fn paint(hwnd: HWND) {
                     pressed: index(s.pressed),
                 };
                 let presented = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view)
-                    .is_some_and(|sprite| present(hwnd, &sprite).is_ok());
+                    .is_some_and(|sprite| {
+                        let shown = present(hwnd, &sprite).is_ok();
+                        #[cfg(test)]
+                        if shown {
+                            live_batch::capture(status.phase, s.scale, sprite);
+                        }
+                        shown
+                    });
                 let flipped = accept_presented_confirmation(&mut s.confirm_visible, confirm, presented);
                 if !presented { presentation_failed_at(s, Instant::now()); }
                 else { s.presentation_failure_since = None; }
