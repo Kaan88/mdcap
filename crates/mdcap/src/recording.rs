@@ -39,6 +39,7 @@ pub struct RecordingView {
     last_draw_ms: Option<u64>,
     tip: Option<String>,
     notices: Vec<(u128, u8)>,
+    contact_unknown: bool,
 }
 
 fn kept_duration(end_100ns: u64) -> String {
@@ -54,17 +55,44 @@ impl RecordingView {
         {
             return None;
         }
-        if self.status.as_ref().is_none_or(|old| {
+        let changed = self.status.as_ref().is_none_or(|old| {
             old.session != status.session
                 || old.elapsed_100ns != status.elapsed_100ns
                 || old.phase != status.phase
-        }) {
+        });
+        let refresh_paused = status.phase == Phase::Paused && changed;
+        if changed {
             self.elapsed_at = now_ms;
         }
         let diagnostic = |operation: &str, detail: &str, code: Option<i32>| {
             format!("{operation}: {detail} (code {code:?})")
         };
-        let notice = match (&status.phase, &status.reason, status.kept_100ns) {
+        let notice =
+            if status.controls_unavailable
+                && matches!(
+                    status.phase,
+                    Phase::Starting | Phase::Running | Phase::Paused
+                )
+                && !self.notices.contains(&(status.session.0, 7))
+            {
+                Some((
+                    7,
+                    Notice {
+                        text:
+                            "Recording controls could not be shown. Use the tray to stop recording."
+                                .into(),
+                        detail: None,
+                    },
+                ))
+            } else {
+                match (&status.phase, &status.reason, status.kept_100ns) {
+            (Phase::Finished, Some(Reason::ControlsUnavailable), _) => Some((
+                11,
+                Notice {
+                    text: "Recording stopped because its controls were unavailable.".into(),
+                    detail: None,
+                },
+            )),
             (Phase::Finished, _, Some(_)) => Some((
                 10,
                 Notice {
@@ -72,6 +100,7 @@ impl RecordingView {
                     detail: None,
                 },
             )),
+
             (
                 Phase::Failed,
                 Some(Reason::DiscardPending {
@@ -146,8 +175,9 @@ impl RecordingView {
                     text: if detail == mdcap_model::recording::MEDIA_FEATURE_PACK_REQUIRED {
                         detail.clone()
                     } else {
-                        format!("Recording failed: could not {operation}. Details are in the log.")
+                        "Recording failed. Details are in the log.".into()
                     },
+
                     detail: Some(diagnostic(operation, detail, *code)),
                 },
             )),
@@ -196,6 +226,13 @@ impl RecordingView {
                     detail: None,
                 },
             )),
+            (_, Some(Reason::ControlsUnavailable), _) => Some((
+                11,
+                Notice {
+                    text: "Recording stopped because its controls were unavailable.".into(),
+                    detail: None,
+                },
+            )),
             (
                 _,
                 Some(Reason::Diagnostic {
@@ -213,12 +250,17 @@ impl RecordingView {
                 },
             )),
             _ => None,
-        };
+        }
+            };
         let mut take_notice = |(kind, notice)| {
+
             let key = (status.session.0, kind);
             if self.notices.contains(&key) {
                 None
             } else {
+                if self.notices.len() >= 64 {
+                    self.notices.remove(0);
+                }
                 self.notices.push(key);
                 Some(notice)
             }
@@ -249,19 +291,37 @@ impl RecordingView {
             }
         }
         let was_active = self.active();
+        let was_unknown = self.contact_unknown;
+        self.contact_unknown = false;
         self.status = Some(status);
         if !self.active() {
             self.tip = None;
             self.last_draw_ms = None;
-        } else if !was_active {
+        } else if !was_active || was_unknown || refresh_paused {
+            self.last_draw_ms = None;
             self.refresh_tip(now_ms);
         }
         notice
     }
     pub fn disconnect(&mut self) {
+        if self.active() {
+            self.contact_unknown = true;
+            self.tip = Some("mdcap: recording status unknown".into());
+            self.last_draw_ms = None;
+            return;
+        }
         self.status = None;
         self.tip = None;
         self.last_draw_ms = None;
+    }
+    pub fn contact_lost(&mut self) {
+        self.contact_unknown = false;
+        self.status = None;
+        self.tip = None;
+        self.last_draw_ms = None;
+    }
+    pub fn timer_needed(&self) -> bool {
+        self.active() && !self.contact_unknown && self.status.as_ref().is_none_or(|s| s.phase != Phase::Paused)
     }
     pub fn active(&self) -> bool {
         self.status.as_ref().is_some_and(|s| {
@@ -318,6 +378,9 @@ impl RecordingView {
         if !self.active() {
             let changed = self.tip.take().is_some();
             return changed;
+        }
+        if self.contact_unknown {
+            return false;
         }
         if self
             .last_draw_ms
@@ -376,6 +439,63 @@ mod tests {
                 .contains("controls")
         );
         assert!(view.update(value, 1).is_none());
+    }
+
+    #[test]
+    fn retained_controls_failure_is_not_hidden_by_other_warning() {
+        let mut view = RecordingView::default();
+        let mut value = status(Phase::Running);
+        value.controls_unavailable = true;
+        value.reason = Some(Reason::Diagnostic {
+            operation: "capture border".into(),
+            detail: "denied".into(),
+            code: None,
+        });
+        assert!(
+            view.update(value.clone(), 0)
+                .unwrap()
+                .text
+                .contains("controls")
+        );
+        assert!(view.update(value, 1).is_none());
+    }
+
+    #[test]
+    fn notice_history_is_bounded_across_sessions() {
+        let mut view = RecordingView::default();
+        for session in 1..=100 {
+            let mut value = status(Phase::Stopping);
+            value.session = SessionToken(session);
+            value.reason = Some(Reason::DiskLow { free_bytes: 1 });
+            assert!(view.update(value, 0).is_some());
+        }
+        assert_eq!(view.notices.len(), 64);
+    }
+
+    #[test]
+    fn lost_contact_disables_timer_and_inactivates_view() {
+        let mut view = RecordingView::default();
+        view.update(status(Phase::Running), 0);
+        assert!(view.timer_needed());
+        view.disconnect();
+        assert!(!view.timer_needed());
+        view.contact_lost();
+        assert!(!view.active());
+        assert!(!view.timer_needed());
+        assert_eq!(view.key_action(false, false), KeyAction::Unavailable);
+    }
+    #[test]
+    fn active_disconnect_marks_recording_status_unknown_until_reattached() {
+        let mut view = RecordingView::default();
+        let mut value = status(Phase::Running);
+        view.update(value.clone(), 0);
+        view.disconnect();
+        assert!(view.active());
+        assert_eq!(view.tip(), Some("mdcap: recording status unknown"));
+        assert!(!view.refresh_tip(5_000));
+        value.sequence += 1;
+        view.update(value, 6_000);
+        assert!(view.tip().unwrap().contains("recording 00:"));
     }
     fn status(phase: Phase) -> Status {
         let mut s = Recorder::new(SessionToken(1)).status().clone();
@@ -479,13 +599,23 @@ mod tests {
         s.phase = Phase::Failed;
         s.sequence += 1;
         let notice = view.update(s.clone(), 1).unwrap();
-        assert_eq!(
-            notice.text,
-            "Recording failed: could not encode. Details are in the log."
-        );
+        assert_eq!(notice.text, "Recording failed. Details are in the log.");
         assert!(notice.detail.unwrap().contains("secret diagnostic"));
         s.sequence += 1;
         assert!(view.update(s, 2).is_none());
+    }
+    #[test]
+    fn technical_operation_stays_in_log_not_user_message() {
+        let mut view = RecordingView::default();
+        let mut value = status(Phase::Failed);
+        value.reason = Some(Reason::Diagnostic {
+            operation: "QPC".into(),
+            detail: "clock failed".into(),
+            code: None,
+        });
+        let notice = view.update(value, 0).unwrap();
+        assert!(!notice.text.contains("QPC"));
+        assert!(notice.detail.unwrap().contains("QPC"));
     }
 
     #[test]
@@ -595,10 +725,15 @@ mod tests {
         s.sequence += 1;
         s.elapsed_100ns = 12_345_678;
         view.update(s, 1234);
-        assert!(view.refresh_tip(1234));
+        assert!(!view.timer_needed());
         assert_eq!(view.tip(), Some("mdcap: Paused 00:00:01"));
         assert!(!view.refresh_tip(11_234));
         assert_eq!(view.tip(), Some("mdcap: Paused 00:00:01"));
+        let mut updated = status(Phase::Paused);
+        updated.sequence = 3;
+        updated.elapsed_100ns = 30_000_000;
+        view.update(updated, 12_000);
+        assert_eq!(view.tip(), Some("mdcap: Paused 00:00:03"));
     }
 
     #[test]

@@ -75,8 +75,23 @@ fn populated_status(phase: Phase) -> Status {
             code: Some(i32::MIN),
         }),
         sound_level: None,
+        controls_unavailable: false,
         sound_warning: None,
+
         kept_100ns: None,
+    }
+}
+
+#[test]
+fn controls_and_sound_warning_extensions_coexist() {
+    for kept in [None, Some(100)] {
+        for controls in [false, true] {
+            let mut status = populated_status(Phase::Finished);
+            status.kept_100ns = kept;
+            status.controls_unavailable = controls;
+            status.sound_warning = Some("controls-unavailable".into());
+            response_round_trip(FromRecorder::Status(status));
+        }
     }
 }
 
@@ -91,6 +106,9 @@ fn every_recorder_command_round_trips() {
         Command::Malformed,
         Command::Snapshot,
         Command::Watch,
+        Command::CheckLibrary {
+            identity: "0043003a".into(),
+        },
         Command::Arm {
             attempt: SELECTION.attempt,
             monitor: u64::MAX,
@@ -673,6 +691,7 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
         }),
         kept_100ns: None,
         sound_level: None,
+        controls_unavailable: false,
         sound_warning: None,
     };
     for (line, expected) in [
@@ -1218,6 +1237,8 @@ fn discard_failure_carries_diagnostics_and_the_published_duration() {
 #[test]
 fn a_durable_pending_discard_carries_diagnostics_without_a_kept_duration() {
     let message = FromRecorder::Status(Status {
+        controls_unavailable: true,
+        sound_warning: Some("audio warning".into()),
         reason: Some(Reason::DiscardPending {
             operation: "request discard".into(),
             detail: "journal busy".into(),
@@ -1237,6 +1258,7 @@ fn a_durable_pending_discard_carries_diagnostics_without_a_kept_duration() {
 #[test]
 fn unknown_reason_kinds_cannot_collide_with_the_typed_reason_words() {
     for kind in [
+        "controls-unavailable-stop",
         "discard-failed",
         "discard-pending",
         "disk-low",

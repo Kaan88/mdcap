@@ -22,6 +22,7 @@
 //! Usage: `mdcap-app record --library <dir> [--instance <name>]`. Until the tray is wired,
 //! `--library` is required.
 
+use std::os::windows::ffi::OsStrExt;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
@@ -59,6 +60,7 @@ pub const IDLE_EXIT: Duration = Duration::from_secs(60);
 pub const ABANDON: Duration = Duration::from_secs(30);
 /// How often the control loop looks at the clock when no input arrives.
 const TICK: Duration = Duration::from_millis(500);
+const CONTROLS_GRACE: Duration = Duration::from_secs(10);
 /// Replies queued for one client before it counts as stuck and is dropped.
 pub const MAX_QUEUED: usize = 32;
 /// Frames and connection events waiting for the control thread.
@@ -189,6 +191,11 @@ pub(crate) struct Host<W: Effects> {
     pushed: u64,
     local_sequence: u64,
     completion: Option<(CaptureId, bool)>,
+    pub(crate) library_identity: Option<String>,
+    stop_on_picker_loss: bool,
+    accepted_picker: Option<ClientId>,
+    controls_lost_since: Option<Instant>,
+    failsafe_triggered: bool,
 }
 
 impl<W: Effects> Host<W> {
@@ -207,6 +214,11 @@ impl<W: Effects> Host<W> {
             pushed,
             local_sequence: 0,
             completion: None,
+            library_identity: None,
+            stop_on_picker_loss: false,
+            accepted_picker: None,
+            controls_lost_since: None,
+            failsafe_triggered: false,
         }
     }
 
@@ -234,6 +246,10 @@ impl<W: Effects> Host<W> {
         {
             return self.cancel_picker();
         }
+        if self.stop_on_picker_loss && self.accepted_picker == Some(client) {
+            self.accepted_picker = None;
+            return self.local(ui::Action::Stop);
+        }
         Vec::new()
     }
 
@@ -254,13 +270,30 @@ impl<W: Effects> Host<W> {
             .and_then(|line| decode_request(line).ok());
         let (response, effect) =
             handle_request_with(&mut self.recorder, frame, |command, status| {
+                if let Command::CheckLibrary { identity } = command {
+                    return if self.library_identity.as_ref() == Some(identity) {
+                        Ok(())
+                    } else {
+                        Err(ControlError::Unsupported)
+                    };
+                }
                 self.worker.validate(command, status)
             });
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
+            if self.stop_on_picker_loss
+                && matches!(request.command, Command::Accept { .. })
+                && self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.client == client)
+            {
+                self.accepted_picker = Some(client);
+            }
             if request.command == Command::Watch {
                 self.watchers.insert(client);
+                self.controls_lost_since = None;
                 if self.clients.len() == self.watchers.len() && self.alone_since.is_none() {
                     self.alone_since = Some(now);
                 }
@@ -322,6 +355,28 @@ impl<W: Effects> Host<W> {
         {
             return self.cancel_picker();
         }
+        let status = self.recorder.status();
+        if status.controls_unavailable
+            && self.watchers.is_empty()
+            && matches!(
+                status.phase,
+                Phase::Starting | Phase::Running | Phase::Paused
+            )
+        {
+            let since = *self.controls_lost_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= CONTROLS_GRACE
+                && let Some(selection) = status.selection
+            {
+                self.failsafe_triggered = true;
+                return self.worker_update(WorkerUpdate {
+                    selection,
+                    settled: false,
+                    event: Some(WorkerEvent::ControlsUnavailableStop),
+                });
+            }
+        } else {
+            self.controls_lost_since = None;
+        }
         Vec::new()
     }
 
@@ -372,22 +427,31 @@ impl<W: Effects> Host<W> {
         let Some(selection) = status.selection else {
             return Vec::new();
         };
+        if action == ui::Action::Unavailable {
+            return self.worker_update(WorkerUpdate {
+                selection,
+                settled: false,
+                event: Some(WorkerEvent::Warning(Some(
+                    mdcap_model::recording::Reason::Diagnostic {
+                        operation: "recording controls".into(),
+                        detail: "controls could not be presented safely".into(),
+                        code: None,
+                    },
+                ))),
+            });
+        }
         let command = match action {
             ui::Action::Stop => Command::SetDesired {
                 selection,
                 desired: DesiredState::Stopped,
             },
             ui::Action::Discard => Command::RequestDiscard { selection },
-            ui::Action::Answer(confirm) => {
-                let Some(confirmation) = status.discard_confirmation else {
-                    return Vec::new();
-                };
-                Command::AnswerDiscard {
-                    selection,
-                    confirmation,
-                    confirm,
-                }
-            }
+            ui::Action::Answer(confirm, confirmation) => Command::AnswerDiscard {
+                selection,
+                confirmation,
+                confirm,
+            },
+            ui::Action::Unavailable => unreachable!(),
         };
         self.local_sequence += 1;
         let request = Request {
@@ -618,6 +682,44 @@ enum Input {
     Gone(ClientId),
     Ui,
 }
+fn publish_controls_ready<T>(
+    ready: &mpsc::SyncSender<T>,
+    result: T,
+    wake: &mpsc::SyncSender<Input>,
+) {
+    let _ = ready.send(result);
+    let _ = wake.try_send(Input::Ui);
+}
+fn start_controls_async<T: Send + 'static>(
+    start: impl FnOnce() -> io::Result<T> + Send + 'static,
+    wake: mpsc::SyncSender<Input>,
+    timeout: Duration,
+) -> (mpsc::Receiver<io::Result<T>>, Instant) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || publish_controls_ready(&tx, start(), &wake));
+    (rx, Instant::now() + timeout)
+}
+fn poll_controls_start<T>(
+    rx: &mpsc::Receiver<io::Result<T>>,
+    deadline: Instant,
+    now: Instant,
+) -> Option<io::Result<T>> {
+    match rx.try_recv() {
+        Ok(result) => Some(result),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            Some(Err(io::Error::other("controls thread stopped")))
+        }
+        Err(mpsc::TryRecvError::Empty) if now >= deadline => {
+            Some(Err(io::Error::other("controls startup timed out")))
+        }
+        Err(mpsc::TryRecvError::Empty) => None,
+    }
+}
+
+#[cfg(not(test))]
+const INITIAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const INITIAL_COMMAND_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Start both workers before publishing the connection. The reader waits until Connected
 /// is queued so that a fast peer cannot send frames or leave before the host sees it.
@@ -654,13 +756,43 @@ fn attach(
         }
         let mut framer = Framer::default();
         let mut buffer = [0u8; 4096];
+        let deadline = Instant::now() + INITIAL_COMMAND_TIMEOUT;
+        let mut registered = false;
         loop {
-            let n = match reader.read(&mut buffer) {
+            let result = if registered {
+                reader.read(&mut buffer)
+            } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    Err(io::ErrorKind::TimedOut.into())
+                } else {
+                    reader.read_timeout(
+                        &mut buffer,
+                        remaining
+                            .as_millis()
+                            .saturating_add(1)
+                            .min(u128::from(u32::MAX - 1)) as u32,
+                    )
+                }
+            };
+            let n = match result {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
             let (frames, overflow) = framer.push(&buffer[..n]);
             for frame in frames {
+                registered |= std::str::from_utf8(&frame)
+                    .ok()
+                    .and_then(|line| decode_request(line).ok())
+                    .is_some_and(|request| {
+                        !matches!(
+                            request.command,
+                            Command::Snapshot
+                                | Command::CheckLibrary { .. }
+                                | Command::Malformed
+                                | Command::Unsupported
+                        )
+                    });
                 if incoming.send(Input::Frame(id, frame)).is_err() {
                     return;
                 }
@@ -696,12 +828,16 @@ fn attach(
 pub fn run(args: Vec<OsString>) -> i32 {
     let mut library = None;
     let mut instance = None;
+    let mut stop_on_picker_loss = false;
     let mut args = args.into_iter().map(|a| a.into_string());
     while let Some(arg) = args.next() {
         let value = args.next().and_then(Result::ok);
         match (arg.as_deref(), value) {
             (Ok("--library"), Some(value)) => library = Some(PathBuf::from(value)),
             (Ok("--instance"), Some(value)) => instance = Some(value),
+            (Ok("--stop-on-picker-loss"), Some(value)) if value == "1" => {
+                stop_on_picker_loss = true
+            }
             _ => {
                 eprintln!("usage: mdcap-app record --library <dir> [--instance <name>]");
                 return exit::BAD_ARGUMENTS;
@@ -713,7 +849,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
         eprintln!("usage: mdcap-app record --library <dir> [--instance <name>]");
         return exit::BAD_ARGUMENTS;
     };
-    serve(&library, instance.as_deref())
+    if stop_on_picker_loss && instance.is_none() {
+        return exit::BAD_ARGUMENTS;
+    }
+    serve_with_options(&library, instance.as_deref(), stop_on_picker_loss)
 }
 
 /// How a recorder hands its finished recordings to the completion process: a detached
@@ -740,17 +879,77 @@ impl Completion {
 }
 
 /// Run the recorder until it should exit.
-pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
+fn serve_with_options(library: &Path, instance: Option<&str>, stop_on_picker_loss: bool) -> i32 {
     let completion = Completion::new(instance);
-    serve_with(library, instance, Some(&completion), video::Worker::spawn)
+    serve_inner(
+        library,
+        Some(&completion),
+        instance,
+        stop_on_picker_loss,
+        video::Worker::spawn,
+        Arc::new(ui::Controls::start),
+        Duration::from_secs(5),
+    )
 }
 
+pub(crate) fn canonical_library(root: &Path) -> io::Result<(PathBuf, String)> {
+    std::fs::create_dir_all(root)?;
+    let path = std::fs::canonicalize(root)?;
+    let identity = library_key(path.as_os_str());
+    Ok((path, identity))
+}
+fn library_key(path: &std::ffi::OsStr) -> String {
+    let mut hash = 0x6c62272e07bb014262b821756295c58du128;
+    for byte in path.encode_wide().flat_map(u16::to_le_bytes) {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(0x0000000001000000000000000000013b);
+    }
+    format!("{hash:032x}")
+}
+
+#[cfg(test)]
 fn serve_with<W: Effects>(
     library: &Path,
     instance: Option<&str>,
-    completion: Option<&Completion>,
     make_worker: impl FnOnce(&Path, WorkerUpdates) -> io::Result<W>,
 ) -> i32 {
+    serve_inner(
+        library,
+        None,
+        instance,
+        false,
+        make_worker,
+        Arc::new(ui::Controls::start),
+        Duration::from_secs(5),
+    )
+}
+
+type ControlsFactory = Arc<
+    dyn Fn(
+            mdcap_model::recording::Target,
+            Status,
+            bool,
+            Box<dyn Fn(ui::Action) + Send>,
+        ) -> io::Result<ui::Controls>
+        + Send
+        + Sync,
+>;
+fn serve_inner<W: Effects>(
+    library: &Path,
+    completion: Option<&Completion>,
+    instance: Option<&str>,
+    stop_on_picker_loss: bool,
+    make_worker: impl FnOnce(&Path, WorkerUpdates) -> io::Result<W>,
+    controls_factory: ControlsFactory,
+    controls_timeout: Duration,
+) -> i32 {
+    let (library, library_identity) = match canonical_library(library) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("record: cannot access library: {error}");
+            return exit::FAILED;
+        }
+    };
     let (mutex, pipe) = match mdcap_capture::recorder_names(instance) {
         Ok(names) => names,
         Err(error) => {
@@ -798,7 +997,7 @@ fn serve_with<W: Effects>(
     }
     let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
     let worker_updates = WorkerUpdates::new(inputs.clone());
-    let worker = match make_worker(library, worker_updates.clone()) {
+    let worker = match make_worker(&library, worker_updates.clone()) {
         Ok(worker) => worker,
         Err(error) => {
             eprintln!("record: cannot start the media worker: {error}");
@@ -831,6 +1030,8 @@ fn serve_with<W: Effects>(
     };
 
     let mut host = Host::new(new_session(), worker, Instant::now());
+    host.library_identity = Some(library_identity);
+    host.stop_on_picker_loss = stop_on_picker_loss;
     let mut clients: BTreeMap<ClientId, (Arc<Outbox>, mdcap_capture::PipeConn)> = BTreeMap::new();
     let drop_client = |clients: &mut BTreeMap<_, (Arc<Outbox>, mdcap_capture::PipeConn)>,
                        host: &mut Host<W>,
@@ -845,8 +1046,11 @@ fn serve_with<W: Effects>(
     };
     let mut next_tick = Instant::now() + TICK;
     let mut controls: Option<ui::Controls> = None;
+    let mut controls_starting = None;
     let (ui_actions, local_actions) = mpsc::channel();
     let mut controls_attempted = false;
+    let mut notice_write: Option<(mpsc::Receiver<io::Result<()>>, Instant)> = None;
+    let mut notice_started = false;
     loop {
         // `inputs` is still held here, so the channel never disconnects.
         let input = received.recv_timeout(next_tick.saturating_duration_since(Instant::now()));
@@ -875,6 +1079,49 @@ fn serve_with<W: Effects>(
         if now >= next_tick {
             out.extend(host.tick(now, mdcap_capture::process_identity_is_alive));
             next_tick = now + TICK;
+        }
+        if host.failsafe_triggered && !notice_started {
+            notice_started = true;
+            let path = library.join("controls-failsafe-notice");
+            let (tx, rx) = mpsc::sync_channel(1);
+            thread::spawn(move || {
+                use std::io::Write;
+                let result = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .and_then(|mut file| {
+                        file.write_all(b"controls-unavailable-stop\n")?;
+                        file.sync_all()
+                    })
+                    .or_else(|error| {
+                        if error.kind() == io::ErrorKind::AlreadyExists {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    });
+                let _ = tx.send(result);
+            });
+            notice_write = Some((rx, now + Duration::from_secs(2)));
+        }
+        if let Some((rx, deadline)) = &notice_write {
+            match rx.try_recv() {
+                Ok(result) => {
+                    if let Err(error) = result {
+                        eprintln!("record: cannot persist controls notice: {error}");
+                    }
+                    notice_write = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    notice_write = None;
+                }
+                Err(mpsc::TryRecvError::Empty) if now >= *deadline => {
+                    eprintln!("record: controls notice write timed out");
+                    notice_write = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         while let Some(message) = out.pop_front() {
             match message {
@@ -911,31 +1158,56 @@ fn serve_with<W: Effects>(
             if !controls_attempted && let Some(target) = host.recorder.target() {
                 controls_attempted = true;
                 let sender = inputs.clone();
+                let ready_wake = inputs.clone();
                 let actions = ui_actions.clone();
-                match ui::Controls::start(target, status.clone(), move |action| {
-                    if actions.send(action).is_ok() {
-                        let _ = sender.try_send(Input::Ui);
-                    }
-                }) {
-                    Ok(window) => controls = Some(window),
-                    Err(error) => {
-                        eprintln!("record: cannot show controls: {error}");
-                        if let Some(selection) = status.selection {
-                            let update = WorkerUpdate {
-                                selection,
-                                settled: false,
-                                event: Some(WorkerEvent::Warning(Some(
-                                    mdcap_model::recording::Reason::Diagnostic {
-                                        operation: "recording controls".into(),
-                                        detail: error.to_string(),
-                                        code: error.raw_os_error(),
-                                    },
-                                ))),
-                            };
-                            for message in host.worker_update(update) {
-                                if let Out::All(line) = message {
-                                    for (outbox, _) in clients.values() {
-                                        outbox.status(line.clone());
+                let factory = controls_factory.clone();
+                let initial_status = status.clone();
+                let sound_enabled = host
+                    .recorder
+                    .options()
+                    .is_some_and(|options| options.sound != mdcap_model::recording::Sound::Off);
+                controls_starting = Some(start_controls_async(
+                    move || {
+                        factory(
+                            target,
+                            initial_status,
+                            sound_enabled,
+                            Box::new(move |action| {
+                                if actions.send(action).is_ok() {
+                                    let _ = sender.try_send(Input::Ui);
+                                }
+                            }),
+                        )
+                    },
+                    ready_wake,
+                    controls_timeout,
+                ));
+            }
+            if let Some((rx, deadline)) = &controls_starting {
+                let result = poll_controls_start(rx, *deadline, Instant::now());
+                if let Some(result) = result {
+                    controls_starting = None;
+                    match result {
+                        Ok(window) => controls = Some(window),
+                        Err(error) => {
+                            eprintln!("record: cannot show controls: {error}");
+                            if let Some(selection) = status.selection {
+                                let update = WorkerUpdate {
+                                    selection,
+                                    settled: false,
+                                    event: Some(WorkerEvent::Warning(Some(
+                                        mdcap_model::recording::Reason::Diagnostic {
+                                            operation: "recording controls".into(),
+                                            detail: error.to_string(),
+                                            code: error.raw_os_error(),
+                                        },
+                                    ))),
+                                };
+                                for message in host.worker_update(update) {
+                                    if let Out::All(line) = message {
+                                        for (outbox, _) in clients.values() {
+                                            outbox.status(line.clone());
+                                        }
                                     }
                                 }
                             }
@@ -948,10 +1220,12 @@ fn serve_with<W: Effects>(
             }
         } else {
             controls.take();
+            controls_starting = None;
             controls_attempted = false;
         }
-        if host.should_exit(Instant::now())
-            || (completion.is_some() && host.completion.is_some() && host.pending == 0)
+        if notice_write.is_none()
+            && (host.should_exit(Instant::now())
+                || (completion.is_some() && host.completion.is_some() && host.pending == 0))
         {
             break;
         }
@@ -985,9 +1259,9 @@ fn serve_with<W: Effects>(
     drop(host);
     if let Some(completion) = completion {
         if let Some((id, editor)) = handoff {
-            crate::completion::launch(library, id, completion.instance.as_deref(), editor);
+            crate::completion::launch(&library, id, completion.instance.as_deref(), editor);
         } else {
-            completion.retry(library);
+            completion.retry(&library);
         }
     }
     exit::OK

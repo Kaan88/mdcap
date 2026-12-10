@@ -1410,6 +1410,21 @@ fn minimizing_the_target_pauses_until_an_explicit_resume() {
 }
 
 #[test]
+fn controls_failure_preserves_auto_pause_reason_until_the_fail_safe_stops() {
+    let mut take = Fixture::new();
+    take.running();
+    take.worker(WorkerEvent::TargetMinimized).unwrap();
+    take.worker(WorkerEvent::Warning(Some(Reason::Diagnostic {
+        operation: "recording controls".into(), detail: "presentation failed".into(), code: None,
+    }))).unwrap();
+    assert!(take.status().controls_unavailable);
+    assert_eq!(take.status().phase, Phase::Paused);
+    assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
+    assert_eq!(take.worker(WorkerEvent::ControlsUnavailableStop), Ok(Some(Effect::Stop)));
+    assert_eq!(take.status().reason, Some(Reason::ControlsUnavailable));
+}
+
+#[test]
 fn minimizing_during_startup_starts_the_recording_paused() {
     let mut take = Fixture::new();
     take.arm();

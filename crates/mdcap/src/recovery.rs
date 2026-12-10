@@ -25,6 +25,7 @@ pub(crate) fn editor_for(
 pub struct Batch {
     recovered: BTreeMap<CaptureId, String>,
     issues: BTreeSet<CaptureId>,
+    controls_unavailable: bool,
 }
 
 pub struct Offer {
@@ -46,6 +47,10 @@ impl Batch {
             }
             Event::Diagnostic(detail) => Some(format!("recording recovery: {detail}")),
             Event::OfferReady => None,
+            Event::ControlsUnavailableStop => {
+                self.controls_unavailable = true;
+                None
+            }
         }
     }
 
@@ -70,6 +75,10 @@ impl Batch {
                 "Recovered {count} recordings. Click to open the latest, or choose one from the tray menu."
             ),
         };
+        if self.controls_unavailable {
+            if !text.is_empty() { text.push(' '); }
+            text.push_str("Recording stopped because its controls were unavailable.");
+        }
         if warnings != 0 {
             if !text.is_empty() {
                 text.push(' ');

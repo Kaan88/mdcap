@@ -687,8 +687,8 @@ fn live_display_accept_stop() {
         if let [export] = exports.as_slice() {
             use std::os::windows::fs::MetadataExt;
             assert_eq!(
-                export.parent(),
-                Some(recorder.root.join("exports").as_path())
+                export.parent().unwrap().canonicalize().unwrap(),
+                recorder.root.join("exports").canonicalize().unwrap()
             );
             assert_eq!(fs::metadata(export).unwrap().file_attributes() & 2, 0);
             assert_eq!(fs::read(export).unwrap(), fs::read(&clip).unwrap());
@@ -839,7 +839,7 @@ fn live_controls_are_excluded_and_do_not_activate() {
             let deadline = Instant::now() + TIMEOUT;
             loop {
                 let mut after = HWND::default();
-                while let Ok(hwnd) = FindWindowExW(None, Some(after), w!("mdcap-record-bar"), None)
+                while let Ok(hwnd) = FindWindowExW(None, Some(after), w!("mdcap record-bar"), None)
                 {
                     let mut owner = 0;
                     GetWindowThreadProcessId(hwnd, Some(&mut owner));
@@ -985,7 +985,7 @@ fn live_controls_are_excluded_and_do_not_activate() {
         assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
         let mut after = HWND::default();
         let mut edges = 0;
-        while let Ok(edge) = FindWindowExW(None, Some(after), w!("mdcap-record-edge"), None) {
+        while let Ok(edge) = FindWindowExW(None, Some(after), w!("mdcap record-edge"), None) {
             let mut owner = 0;
             GetWindowThreadProcessId(edge, Some(&mut owner));
             if owner == region_recorder.child.id() {

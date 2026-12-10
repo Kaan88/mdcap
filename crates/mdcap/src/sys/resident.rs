@@ -1,7 +1,7 @@
 //! The resident program: a hidden window, the tray icon, the hotkeys, the notifications, the
 //! standby child, and the one loop that waits for all of them.
 //!
-//! **One thread, asleep while idle.** The loop waits in `MsgWaitForMultipleObjectsEx` on the
+//! **The main thread sleeps while idle.** The loop waits in `MsgWaitForMultipleObjectsEx` on the
 //! message queue plus, while a child exists, the event of the outstanding read on its output and
 //! its process handle (see [`super::child`]). The wait has no time limit unless the standby
 //! machine has a deadline, which it has only while a child is starting (its five-second ready
@@ -11,7 +11,8 @@
 //! (A timer exists for one moment only when a test
 //! asks the menu to close itself, `MDCAP_MENU_CLOSE_MS`; it is killed with the menu.)
 //!
-//! The watcher thread blocks without timeouts while idle and while awaiting recorder data.
+//! The recorder watcher uses bounded deadlines for outstanding requests and blocks indefinitely
+//! while idle or registered without a pending command. Shutdown wakes its wait.
 //! The owner approved a one-second tooltip timer only while a recording is active (2026-12-10).
 //!
 //! **The window** is a zero-sized `WS_OVERLAPPED` top-level window that is never shown: a
@@ -789,6 +790,8 @@ impl App {
         }
         for event in events {
             let was_active = self.recording.active();
+            let timer_was_needed = self.recording.timer_needed();
+            let tip_before = self.recording.tip().map(str::to_owned);
             match event {
                 super::recording::Event::Status(status) => {
                     if let Some(notice) = self.recording.update(*status, now_ms()) {
@@ -799,6 +802,12 @@ impl App {
                     }
                 }
                 super::recording::Event::Disconnected => self.recording.disconnect(),
+                super::recording::Event::ContactLost => {
+                    self.recording.contact_lost();
+                    self.recording_notice(
+                        "Lost contact with the recorder. Recording may still be active.",
+                    );
+                }
                 super::recording::Event::Error(error) => {
                     self.log.line(&format!("recording: {error}"))
                 }
@@ -808,17 +817,24 @@ impl App {
                 }
             }
             let active = self.recording.active();
-            if active != was_active {
+            let timer_needed = self.recording.timer_needed();
+            if timer_needed != timer_was_needed {
                 // SAFETY: this timer belongs to our hidden window.
                 unsafe {
-                    if active {
+                    if timer_needed {
                         SetTimer(Some(self.hwnd), RECORDING_TIMER, 1000, None);
                     } else {
                         let _ = KillTimer(Some(self.hwnd), RECORDING_TIMER);
                     }
                 }
             }
-            if active != was_active {
+            if active != was_active || timer_needed != timer_was_needed
+                || (!timer_needed && tip_before.as_deref() != self.recording.tip())
+                || matches!(
+                    self.recording.tip(),
+                    Some("mdcap: recording status unknown")
+                )
+            {
                 self.tray(false);
             }
         }
@@ -1099,6 +1115,10 @@ impl Resident {
         let Some((mut items, close_ms, recovered)) = with_app(|a| {
             let taken = super::backup_path().exists();
             let items = menu::build(&MenuState {
+                recording_can_stop: matches!(
+                    a.recording.key_action(false, false),
+                    crate::recording::KeyAction::Stop(..)
+                ),
                 rows: &a.rows,
                 paused: a.paused,
                 windows_keys_taken: taken,
@@ -1172,6 +1192,22 @@ impl Resident {
         let Some(command) = Command::from_id(chosen) else {
             return;
         };
+        if command == Command::StopRecording {
+            with_app(|a| {
+                let connecting = a.watcher.as_ref().is_some_and(|w| w.connecting());
+                if let crate::recording::KeyAction::Stop(session, selection) =
+                    a.recording.key_action(connecting, false)
+                {
+                    if let Some(watcher) = &a.watcher {
+                        watcher.stop(super::recording::Stop { session, selection });
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            return;
+        }
         let select_after = with_app(|a| a.select_after()).unwrap_or(After::AsSetting);
         if let Some((mode, after)) = command.capture(select_after) {
             with_app(|a| a.capture(Shot { mode, after, qpc }, "menu"));

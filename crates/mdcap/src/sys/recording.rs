@@ -17,12 +17,18 @@ use mdcap_recorder_ipc::{
     wait_signals_timeout,
 };
 
+#[cfg(not(test))]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(300);
+
 #[derive(Debug)]
 pub enum Event {
     Status(Box<Status>),
     Disconnected,
     Error(String),
     StopFailed(String),
+    ContactLost,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Stop {
@@ -121,19 +127,46 @@ fn terminal(phase: Phase) -> bool {
         Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
     )
 }
+fn uncertain_recording(phase: Phase) -> bool {
+    matches!(phase, Phase::Starting | Phase::Running | Phase::Paused | Phase::Stopping | Phase::Finalizing)
+}
+fn exhausted_event(uncertain: bool, pending: bool) -> Option<Event> {
+    if uncertain { Some(Event::ContactLost) }
+    else if pending { Some(Event::StopFailed("Stop was not acknowledged after reconnecting".into())) }
+    else { None }
+}
 
 fn may_retry_disconnect(status: Option<&Status>) -> bool {
     status.is_none_or(|s| s.phase != Phase::Idle && !terminal(s.phase))
 }
 
-fn stop_still_needed(status: &Status, stop: Stop) -> bool {
+fn stop_matches(status: &Status, stop: Stop) -> bool {
     status.session == stop.session
-        && status.selection == Some(stop.selection)
+        && if matches!(status.phase, Phase::Arming | Phase::Armed) {
+            status
+                .selection
+                .is_some_and(|selection| selection.attempt == stop.selection.attempt)
+        } else {
+            status.selection == Some(stop.selection)
+        }
+}
+
+fn stop_still_needed(status: &Status, stop: Stop) -> bool {
+    stop_matches(status, stop)
         && matches!(
             status.phase,
             Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused
         )
         && status.desired != Some(DesiredState::Stopped)
+}
+
+fn crossed_cancel(status: &Status, stop: Stop) -> Option<Stop> {
+    let selection = status.selection?;
+    (status.session == stop.session
+        && selection.attempt == stop.selection.attempt
+        && matches!(status.phase, Phase::Starting | Phase::Running | Phase::Paused)
+        && status.desired != Some(DesiredState::Stopped))
+    .then_some(Stop { session: stop.session, selection })
 }
 
 fn send(conn: &mdcap_recorder_ipc::PipeConn, request: Request) -> io::Result<()> {
@@ -183,6 +216,7 @@ fn run(
     let mut pending = None;
     let mut retries = 0u8;
     let mut retrying = false;
+    let mut uncertain = false;
     loop {
         iterations.fetch_add(1, Ordering::Relaxed);
         if !alive.load(Ordering::Acquire) {
@@ -190,11 +224,12 @@ fn run(
         }
         if !attempt {
             connecting.store(false, Ordering::Release);
-            if retries == 0 && retrying && pending.take().is_some() {
-                let _ = events.send(Event::StopFailed(
-                    "Stop was not acknowledged after reconnecting".into(),
-                ));
-                wake();
+            if retries == 0 && retrying {
+                if let Some(event) = exhausted_event(uncertain, pending.take().is_some()) {
+                    let _ = events.send(event);
+                    wake();
+                }
+                uncertain = false;
             }
             let waited = if retries > 0 {
                 wait_signals_timeout(&up, &command, 650)
@@ -270,9 +305,11 @@ fn run(
             continue;
         }
         let connected_at = Instant::now();
+        let mut watch_deadline = Some(connected_at + REQUEST_TIMEOUT);
+        let mut stop_deadline = None;
         let mut retry_disconnect = true;
         let mut latest: Option<Status> = None;
-        let mut in_flight: Option<(RequestId, Stop)> = None;
+        let mut in_flight: Option<(RequestId, Stop, bool)> = None;
         let mut bytes = Vec::new();
         let mut legacy = false;
         'connected: loop {
@@ -284,6 +321,7 @@ fn run(
             // A genuinely stable connection earns a fresh recovery budget, but never reset a
             // budget while a user-requested stop is awaiting delivery or acknowledgement.
             if connected_at.elapsed() >= Duration::from_secs(2)
+                && watch_deadline.is_none()
                 && pending.is_none()
                 && in_flight.is_none()
             {
@@ -300,9 +338,11 @@ fn run(
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            if let (Some(stop), Some(status)) = (pending, &latest) {
+            if in_flight.is_none()
+                && let (Some(stop), Some(status)) = (pending, &latest)
+            {
                 pending = None;
-                if status.session == stop.session && status.selection == Some(stop.selection) {
+                if stop_matches(status, stop) {
                     let action = match status.phase {
                         Phase::Arming | Phase::Armed => Some(Command::Cancel {
                             attempt: stop.selection.attempt,
@@ -318,6 +358,7 @@ fn run(
                         _ => None,
                     };
                     if let Some(action) = action {
+                        let was_cancel = matches!(action, Command::Cancel { .. });
                         id.sequence += 1;
                         if send(
                             &conn,
@@ -332,12 +373,28 @@ fn run(
                             pending = Some(stop);
                             break;
                         }
-                        in_flight = Some((id, stop));
+                        in_flight = Some((id, stop, was_cancel));
+                        stop_deadline = Some(Instant::now() + REQUEST_TIMEOUT);
                     }
                 }
             }
             let mut buf = [0u8; 2048];
-            match conn.read_or_signal(&mut buf, &command) {
+            let deadline = watch_deadline.into_iter().chain(stop_deadline).min();
+            let result = if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    Err(io::ErrorKind::TimedOut.into())
+                } else {
+                    let millis = remaining
+                        .as_millis()
+                        .saturating_add(1)
+                        .min(u128::from(u32::MAX - 1)) as u32;
+                    conn.read_or_signal_timeout(&mut buf, &command, millis)
+                }
+            } else {
+                conn.read_or_signal(&mut buf, &command)
+            };
+            match result {
                 Ok(0) => {
                     retry_disconnect = may_retry_disconnect(latest.as_ref());
                     break;
@@ -352,20 +409,26 @@ fn run(
                         let status = match FromRecorder::decode(line) {
                             Ok(FromRecorder::Status(status)) => Some(status),
                             Ok(FromRecorder::Reply(reply)) => {
-                                if reply.request == watch_id && reply.result.is_err() {
-                                    legacy = true;
+                                if reply.request == watch_id {
+                                    watch_deadline = None;
+                                    if reply.result.is_err() {
+                                        legacy = true;
+                                    }
                                 }
-                                if let Some((request, stop)) = in_flight
+                                if let Some((request, stop, was_cancel)) = in_flight
                                     && reply.request == request
                                 {
-                                    if let Err(error) = reply.result
-                                        && stop_still_needed(&reply.status, stop)
-                                    {
-                                        let _ =
-                                            events.send(Event::StopFailed(format!("{error:?}")));
-                                        wake();
+                                    if let Err(error) = reply.result {
+                                        if let Some(next) = was_cancel.then(|| crossed_cancel(&reply.status, stop)).flatten() {
+                                            pending = Some(next);
+                                        } else if stop_still_needed(&reply.status, stop) {
+                                            let _ = events
+                                                .send(Event::StopFailed(format!("{error:?}")));
+                                            wake();
+                                        }
                                     }
                                     in_flight = None;
+                                    stop_deadline = None;
                                 }
                                 Some(reply.status)
                             }
@@ -379,17 +442,23 @@ fn run(
                             Err(_) => None,
                         };
                         if let Some(status) = status {
-                            if let Some((_, stop)) = in_flight
+                            uncertain = false;
+                            if let Some((_, stop, was_cancel)) = in_flight
                                 && !stop_still_needed(&status, stop)
+                                && !(was_cancel && crossed_cancel(&status, stop).is_some())
                             {
                                 in_flight = None;
+                                stop_deadline = None;
                             }
                             connecting.store(false, Ordering::Release);
                             if latest.as_ref().is_none_or(|old| {
                                 old.session != status.session || status.sequence > old.sequence
                             }) {
                                 latest = Some(status.clone());
-                                if events.send(Event::Status(Box::new(status.clone()))).is_err() {
+                                if events
+                                    .send(Event::Status(Box::new(status.clone())))
+                                    .is_err()
+                                {
                                     conn.shutdown();
                                     return;
                                 }
@@ -408,6 +477,10 @@ fn run(
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    retry_disconnect = true;
+                    break;
+                }
                 Err(_) => {
                     retry_disconnect = may_retry_disconnect(latest.as_ref());
                     break;
@@ -416,15 +489,18 @@ fn run(
         }
         conn.shutdown();
         connecting.store(false, Ordering::Release);
-        if retry_disconnect && let Some((_, stop)) = in_flight {
-            pending = Some(stop);
+        if retry_disconnect && let Some((_, stop, was_cancel)) = in_flight {
+            pending = Some(if was_cancel { latest.as_ref().and_then(|status| crossed_cancel(status, stop)).unwrap_or(stop) } else { stop });
         } else if !retry_disconnect {
             pending = None;
         }
         if retry_disconnect {
             // Only a stable connection starts a new recovery budget. A peer that accepts,
             // answers, and immediately drops must not turn retries into idle polling.
-            if !retrying || (pending.is_none() && connected_at.elapsed() >= Duration::from_secs(2))
+            if !retrying
+                || (watch_deadline.is_none()
+                    && pending.is_none()
+                    && connected_at.elapsed() >= Duration::from_secs(2))
             {
                 retries = 3;
                 retrying = true;
@@ -437,6 +513,11 @@ fn run(
             && events.send(Event::Disconnected).is_ok()
             && alive.load(Ordering::Acquire)
         {
+            if retry_disconnect
+                && latest.as_ref().is_some_and(|s| uncertain_recording(s.phase))
+            {
+                uncertain = true;
+            }
             wake();
         }
     }
@@ -450,6 +531,15 @@ mod tests {
     use mdcap_recorder_ipc::{PipeConn, PipeServer, PipeStop};
     use std::sync::{Mutex, atomic::AtomicUsize};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn exhausted_recovery_emits_one_appropriate_notice() {
+        assert!(!uncertain_recording(Phase::Armed));
+        assert!(uncertain_recording(Phase::Running));
+        assert!(matches!(exhausted_event(true, true), Some(Event::ContactLost)));
+        assert!(matches!(exhausted_event(false, true), Some(Event::StopFailed(_))));
+        assert!(exhausted_event(false, false).is_none());
+    }
 
     fn names() -> (String, Signal) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -472,6 +562,22 @@ mod tests {
         });
         status
     }
+    #[test]
+    fn armed_stop_follows_retarget_but_active_stop_requires_exact_selection() {
+        let mut status = running();
+        let stop = Stop {
+            session: status.session,
+            selection: status.selection.unwrap(),
+        };
+        status.selection.as_mut().unwrap().generation += 1;
+        status.phase = Phase::Armed;
+        assert!(stop_still_needed(&status, stop));
+        status.phase = Phase::Running;
+        assert!(!stop_still_needed(&status, stop));
+        status.phase = Phase::Armed;
+        status.selection.as_mut().unwrap().attempt = AttemptId(18);
+        assert!(!stop_still_needed(&status, stop));
+    }
     struct Fake {
         peer: Arc<Mutex<Option<PipeConn>>>,
         status: Arc<Mutex<Status>>,
@@ -481,6 +587,9 @@ mod tests {
         finish_on_stop: Arc<AtomicBool>,
         close_on_stop: Arc<AtomicBool>,
         reject_stop: Arc<AtomicBool>,
+        accept_on_cancel: Arc<AtomicBool>,
+        ignore_watch: Arc<AtomicBool>,
+        ignore_mutations: Arc<AtomicBool>,
         drop_stops: Arc<AtomicUsize>,
         accept_before_drop: Arc<AtomicBool>,
         stop: PipeStop,
@@ -499,6 +608,12 @@ mod tests {
             let finish_on_stop = Arc::new(AtomicBool::new(false));
             let close_on_stop = Arc::new(AtomicBool::new(false));
             let reject_stop = Arc::new(AtomicBool::new(false));
+            let accept_on_cancel = Arc::new(AtomicBool::new(false));
+            let accept_cancel = accept_on_cancel.clone();
+            let ignore_watch = Arc::new(AtomicBool::new(false));
+            let ignore_mutations = Arc::new(AtomicBool::new(false));
+            let silent_watch = ignore_watch.clone();
+            let silent_mutations = ignore_mutations.clone();
             let drop_stops = Arc::new(AtomicUsize::new(0));
             let drop_remaining = drop_stops.clone();
             let accept_before_drop = Arc::new(AtomicBool::new(false));
@@ -526,12 +641,38 @@ mod tests {
                                 recording::decode_request(std::str::from_utf8(&frame).unwrap())
                                     .unwrap();
                             count.fetch_add(1, Ordering::SeqCst);
+                            if (matches!(req.command, Command::Watch)
+                                && silent_watch.load(Ordering::SeqCst))
+                                || (matches!(
+                                    req.command,
+                                    Command::Cancel { .. } | Command::SetDesired { .. }
+                                ) && silent_mutations.load(Ordering::SeqCst))
+                            {
+                                continue;
+                            }
                             let mut s = st.lock().unwrap();
                             let result = match &req.command {
                                 Command::Watch if legacy => Err(ControlError::Unsupported),
                                 Command::SetDesired { .. } | Command::Cancel { .. } => {
                                     stopped.fetch_add(1, Ordering::SeqCst);
                                     observed.lock().unwrap().push(req.command.clone());
+                                    if matches!(req.command, Command::Cancel { .. })
+                                        && accept_cancel.swap(false, Ordering::SeqCst)
+                                    {
+                                        s.phase = Phase::Running;
+                                        s.selection.as_mut().unwrap().generation += 1;
+                                        s.sequence += 1;
+                                        let reply = FromRecorder::Reply(Reply {
+                                            request: req.id,
+                                            result: Err(ControlError::IllegalTransition),
+                                            status: s.clone(),
+                                        })
+                                        .encode()
+                                        .unwrap();
+                                        drop(s);
+                                        let _ = conn.write_all_timeout(reply.as_bytes(), 200);
+                                        continue;
+                                    }
                                     if drop_remaining
                                         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                                             n.checked_sub(1)
@@ -604,6 +745,9 @@ mod tests {
                 finish_on_stop,
                 close_on_stop,
                 reject_stop,
+                accept_on_cancel,
+                ignore_watch,
+                ignore_mutations,
                 drop_stops,
                 accept_before_drop,
                 stop,
@@ -741,6 +885,76 @@ mod tests {
         drop(watcher);
         drop(fake);
     }
+
+    #[test]
+    fn unanswered_watch_retries_without_idle_polling() {
+        let (name, up) = names();
+        let fake = Fake::new(&name, running(), false);
+        fake.ignore_watch.store(true, Ordering::SeqCst);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        let until = Instant::now() + Duration::from_secs(4);
+        while fake.requests.load(Ordering::SeqCst) < 2 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let attempts = fake.requests.load(Ordering::SeqCst);
+        drop(watcher);
+        drop(fake);
+        assert!(attempts >= 2, "silent Watch did not reconnect");
+    }
+
+    #[test]
+    fn unanswered_stop_or_cancel_is_retried() {
+        for phase in [Phase::Armed, Phase::Running] {
+            let (name, up) = names();
+            let mut initial = running();
+            initial.phase = phase;
+            let fake = Fake::new(&name, initial, false);
+            fake.ignore_mutations.store(true, Ordering::SeqCst);
+            let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+            let status = next_status(&watcher);
+            watcher.stop(Stop {
+                session: status.session,
+                selection: status.selection.unwrap(),
+            });
+            let until = Instant::now() + Duration::from_secs(4);
+            while fake.requests.load(Ordering::SeqCst) < 3 && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+            }
+            let requests = fake.requests.load(Ordering::SeqCst);
+            drop(watcher);
+            drop(fake);
+            assert!(requests >= 3, "silent {phase:?} command did not reconnect");
+        }
+    }
+    #[test]
+    fn cancel_crossing_accept_reconciles_to_stop() {
+        let (name, up) = names();
+        let mut armed = running();
+        armed.phase = Phase::Armed;
+        let fake = Fake::new(&name, armed, false);
+        fake.accept_on_cancel.store(true, Ordering::SeqCst);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        let observed = next_status(&watcher);
+        let selection = observed.selection.unwrap();
+        watcher.stop(Stop {
+            session: observed.session,
+            selection,
+        });
+        assert_eq!(next_status(&watcher).phase, Phase::Running);
+        assert_eq!(next_status(&watcher).phase, Phase::Stopping);
+        assert_eq!(
+            *fake.mutations.lock().unwrap(),
+            vec![
+                Command::Cancel {
+                    attempt: selection.attempt
+                },
+                Command::SetDesired {
+                    selection: Selection { generation: selection.generation + 1, ..selection },
+                    desired: DesiredState::Stopped
+                }
+            ]
+        );
+    }
     #[test]
     fn shutdown_suppresses_future_window_wakes() {
         let (name, up) = names();
@@ -841,6 +1055,27 @@ mod tests {
         assert_eq!(next_status(&watcher).session, first.session);
         drop(watcher);
         drop(fake);
+    }
+    #[test]
+    fn exhausted_recovery_reports_unknown_active_recording() {
+        let (name, up) = names();
+        let fake = Fake::new(&name, running(), false);
+        let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
+        next_status(&watcher);
+        fake.disconnect();
+        drop(fake);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut notified = false;
+        while Instant::now() < deadline {
+            if matches!(
+                watcher.events.recv_timeout(Duration::from_millis(100)),
+                Ok(Event::ContactLost)
+            ) {
+                notified = true;
+                break;
+            }
+        }
+        assert!(notified, "lost active recording was not reported");
     }
     #[test]
     fn repeated_handshake_failures_stop_retrying_and_return_to_idle() {
@@ -1056,7 +1291,7 @@ mod tests {
         });
         let deadline = started + Duration::from_secs(6);
         loop {
-            if let Event::StopFailed(_) = watcher
+            if let Event::ContactLost = watcher
                 .events
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap()

@@ -157,6 +157,10 @@ pub fn encode_request(request: &Request) -> Result<String, FrameError> {
         Command::Malformed => {}
         Command::Snapshot => line.field("snapshot"),
         Command::Watch => line.field("watch"),
+        Command::CheckLibrary { ref identity } => {
+            line.field("check-library");
+            line.token("library_identity", identity)?;
+        }
         Command::Arm { attempt, monitor } => {
             line.field("arm");
             line.field(attempt.0);
@@ -442,6 +446,12 @@ impl Line {
             let (warning, _) = escaped_prefix(warning, 512);
             let _ = write!(tail, "\tsound-warning\t{}", escape(warning));
         }
+        if status.controls_unavailable {
+            if tail.is_empty() {
+                tail.push_str("\t-");
+            }
+            tail.push_str("\tcontrols-unavailable");
+        }
         self.field(status.session.0);
         self.field(status.sequence);
         match status.selection {
@@ -500,6 +510,7 @@ impl Line {
             }
             Some(Reason::TargetClosed) => self.field("target-closed"),
             Some(Reason::TargetMinimized) => self.field("target-minimized"),
+            Some(Reason::ControlsUnavailable) => self.field("controls-unavailable-stop"),
             Some(Reason::Unknown { kind, fields }) => {
                 self.unknown_token("reason_kind", kind, is_known_reason_kind(kind))?;
                 for field in fields {
@@ -623,6 +634,9 @@ impl<'line> Fields<'_, 'line> {
         Ok(match self.required_word("command")? {
             "snapshot" => Command::Snapshot,
             "watch" => Command::Watch,
+            "check-library" => Command::CheckLibrary {
+                identity: self.required_word("library_identity")?.to_owned(),
+            },
             "arm" => Command::Arm {
                 attempt: AttemptId(self.number("attempt")?),
                 monitor: self.number("monitor")?,
@@ -770,6 +784,7 @@ impl<'line> Fields<'_, 'line> {
                 }
                 Some("target-closed") => Some(Reason::TargetClosed),
                 Some("target-minimized") => Some(Reason::TargetMinimized),
+                Some("controls-unavailable-stop") => Some(Reason::ControlsUnavailable),
                 Some("disk-low") if self.0.first().is_some_and(|f| f.parse::<u64>().is_ok()) => {
                     Some(Reason::DiskLow {
                         free_bytes: self.number("free_bytes")?,
@@ -800,6 +815,13 @@ impl<'line> Fields<'_, 'line> {
                 [_, "kept", duration, ..] => duration.parse().ok().filter(|&end| end > 0),
                 _ => None,
             },
+            controls_unavailable: matches!(
+                self.0,
+                [_, "controls-unavailable", ..]
+                    | [_, "sound-warning", _, "controls-unavailable", ..]
+                    | [_, "kept", _, "controls-unavailable", ..]
+                    | [_, "kept", _, "sound-warning", _, "controls-unavailable", ..]
+            ),
         })
     }
 }
@@ -813,6 +835,7 @@ fn is_known_reason_kind(kind: &str) -> bool {
             | "disk-low"
             | "target-closed"
             | "target-minimized"
+            | "controls-unavailable-stop"
     )
 }
 

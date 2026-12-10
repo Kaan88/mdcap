@@ -203,6 +203,71 @@ fn accept(host: &mut Host<FakeWorker>, client: &mut TestClient) -> String {
     line
 }
 
+#[test]
+fn failed_controls_stop_after_grace_unless_a_tray_attaches() {
+    for attach in [false, true] {
+        let root = scratch();
+        let mut host = host(&root);
+        host.connected(1);
+        let mut picker = TestClient::new(1);
+        arm(&mut host, &mut picker);
+        accept(&mut host, &mut picker);
+        assert_eq!(host.recorder().status().phase, Phase::Running);
+        let now = Instant::now();
+        // Temporary hiding emits no Unavailable event, so it cannot start the grace period.
+        host.tick(now + CONTROLS_GRACE + CONTROLS_GRACE, |_| true);
+        assert_eq!(host.recorder().status().phase, Phase::Running);
+        host.local(ui::Action::Unavailable);
+        host.tick(now, |_| true);
+        host.tick(now + CONTROLS_GRACE - Duration::from_millis(1), |_| true);
+        assert_eq!(host.recorder().status().phase, Phase::Running);
+        if attach {
+            host.connected(2);
+            let mut tray = TestClient::new(2);
+            assert!(send(&mut host, &mut tray, Command::Watch).0.is_ok());
+        }
+        host.tick(now + CONTROLS_GRACE, |_| true);
+        assert_eq!(host.recorder().status().phase == Phase::Running, attach);
+        if !attach {
+            assert_eq!(
+                host.recorder().status().reason,
+                Some(Reason::Diagnostic {
+                    operation: "finish".into(),
+                    detail: "test worker has no media".into(),
+                    code: None,
+                })
+            );
+        }
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn watch_never_injects_a_previous_recorders_stop_reason() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected(2);
+    let mut tray = TestClient::new(2);
+    let (result, status, _) = send(&mut host, &mut tray, Command::Watch);
+    assert_eq!(result, Ok(()));
+    assert_eq!(status.reason, None);
+    assert_eq!(send(&mut host, &mut tray, Command::Watch).1.reason, None);
+    let mut picker = TestClient::new(1);
+    host.connected(1);
+    arm(&mut host, &mut picker);
+    accept(&mut host, &mut picker);
+    host.recorder
+        .worker(SELECTION, WorkerEvent::DiskLow { free_bytes: 1 })
+        .unwrap();
+    assert_eq!(
+        send(&mut host, &mut tray, Command::Watch).1.reason,
+        Some(Reason::DiskLow { free_bytes: 1 })
+    );
+    drop(host);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// The phase in a status push.
 fn pushed_phase(line: &str) -> Phase {
     let FromRecorder::Status(status) = FromRecorder::decode(line).unwrap() else {
@@ -377,7 +442,8 @@ fn local_controls_cancel_confirmation_and_stop_without_a_client() {
     host.disconnected(1, Instant::now());
     host.local(ui::Action::Discard);
     assert!(host.recorder().status().discard_confirmation.is_some());
-    host.local(ui::Action::Answer(false));
+    let confirmation = host.recorder().status().discard_confirmation.unwrap();
+    host.local(ui::Action::Answer(false, confirmation));
     assert_eq!(host.recorder().status().discard_confirmation, None);
     assert_eq!(host.recorder().status().phase, Phase::Running);
     host.local(ui::Action::Stop);
@@ -394,8 +460,72 @@ fn local_confirm_discards_the_take() {
     arm(&mut host, &mut client);
     accept(&mut host, &mut client);
     host.local(ui::Action::Discard);
-    host.local(ui::Action::Answer(true));
+    let confirmation = host.recorder().status().discard_confirmation.unwrap();
+    host.local(ui::Action::Answer(true, confirmation));
     assert_eq!(host.recorder().status().phase, Phase::Discarded);
+}
+
+#[test]
+fn isolated_selftest_stops_accepted_take_when_picker_disappears() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.stop_on_picker_loss = true;
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    accept(&mut host, &mut client);
+    assert_eq!(host.recorder().status().phase, Phase::Running);
+    host.disconnected(1, Instant::now());
+    assert_ne!(host.recorder().status().phase, Phase::Running);
+}
+
+#[test]
+fn controls_failure_survives_a_later_warning_and_wire_roundtrip() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    accept(&mut host, &mut client);
+    host.local(ui::Action::Unavailable);
+    host.worker_update(WorkerUpdate {
+        selection: SELECTION,
+        settled: false,
+        event: Some(WorkerEvent::Warning(Some(Reason::Diagnostic {
+            operation: "capture border".into(),
+            detail: "denied".into(),
+            code: None,
+        }))),
+    });
+    let status = host.recorder().status().clone();
+    assert!(status.controls_unavailable);
+    assert!(
+        matches!(&status.reason, Some(Reason::Diagnostic { operation, .. }) if operation == "capture border")
+    );
+    let encoded = FromRecorder::Status(status.clone()).encode().unwrap();
+    assert_eq!(
+        FromRecorder::decode(&encoded).unwrap(),
+        FromRecorder::Status(status)
+    );
+}
+
+#[test]
+fn stale_local_confirmation_cannot_discard_a_new_prompt() {
+    let root = scratch();
+    let mut host = host(&root);
+    host.connected(1);
+    let mut client = TestClient::new(1);
+    arm(&mut host, &mut client);
+    accept(&mut host, &mut client);
+    host.local(ui::Action::Discard);
+    let old = host.recorder().status().discard_confirmation.unwrap();
+    host.local(ui::Action::Answer(false, old));
+    host.local(ui::Action::Discard);
+    let current = host.recorder().status().discard_confirmation.unwrap();
+    assert_ne!(old, current);
+    host.local(ui::Action::Answer(true, old));
+    assert_eq!(host.recorder().status().discard_confirmation, Some(current));
+    assert_eq!(host.recorder().status().phase, Phase::Running);
 }
 
 #[test]
@@ -977,6 +1107,206 @@ fn failed_worker_creation_leaves_no_published_client() {
 }
 
 #[test]
+fn silent_new_connection_is_released_before_registration() {
+    let instance = format!(
+        "silent-client-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let (_, name) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+    let mut server = mdcap_capture::PipeServer::bind(&name).unwrap();
+    let client = mdcap_capture::connect_recorder(&name, 0).unwrap();
+    let conn = server.accept().unwrap();
+    let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
+    assert!(attach(1, conn, &inputs, |worker| thread::Builder::new()
+        .spawn(worker)));
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Connected(1, _, _))
+    ));
+    let gone = matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Gone(1))
+    );
+    client.shutdown();
+    assert!(gone, "silent client retained the recorder");
+}
+
+#[test]
+fn long_library_identity_is_fixed_size_and_distinct() {
+    let path = OsString::from("a".repeat(3000));
+    let other = OsString::from(format!("{}b", "a".repeat(2999)));
+    let id = library_key(&path);
+    assert_eq!(id.len(), 32);
+    assert_eq!(id, library_key(&path));
+    assert_ne!(id, library_key(&other));
+    assert_eq!(
+        library_key(std::ffi::OsStr::new("abc")),
+        "d6016002763c64bf6f105ccc14f3dc15"
+    );
+}
+
+#[test]
+fn ready_controls_wake_the_recorder_loop() {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+    publish_controls_ready(&ready_tx, 7, &wake_tx);
+    assert_eq!(ready_rx.try_recv().unwrap(), 7);
+    assert!(matches!(wake_rx.try_recv(), Ok(Input::Ui)));
+}
+
+#[test]
+fn stuck_controls_startup_is_async_and_has_a_deadline() {
+    let (release, blocked) = mpsc::channel::<()>();
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(600));
+        let _ = release.send(());
+    });
+    let (wake, _) = mpsc::sync_channel(1);
+    let started = Instant::now();
+    let (ready, deadline) = start_controls_async(
+        move || {
+            let _ = blocked.recv();
+            Ok(())
+        },
+        wake,
+        Duration::from_millis(100),
+    );
+    let returned = started.elapsed() < Duration::from_millis(300);
+    let still_waiting = poll_controls_start(&ready, deadline, started).is_none();
+    let timed_out =
+        poll_controls_start(&ready, deadline, deadline).is_some_and(|value| value.is_err());
+    releaser.join().unwrap();
+    assert!(returned, "controls startup blocked the recorder");
+    assert!(
+        still_waiting && timed_out,
+        "controls startup had no deadline"
+    );
+}
+
+#[test]
+fn serve_loop_continues_and_reports_a_stuck_controls_startup() {
+    let root = scratch();
+    let instance = format!(
+        "stuck-ui-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let pipe = mdcap_capture::recorder_names(Some(&instance)).unwrap().1;
+    let (release, blocked) = mpsc::channel::<()>();
+    let blocked = Arc::new(Mutex::new(blocked));
+    let server = {
+        let root = root.clone();
+        let instance = instance.clone();
+        let factory: ControlsFactory = Arc::new(move |_, _, _, _| {
+            let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            Err(io::Error::other("test startup released"))
+        });
+        thread::spawn(move || {
+            serve_inner(
+                &root,
+                None,
+                Some(&instance),
+                false,
+                |root, _| {
+                    Ok(FakeWorker {
+                        root: root.to_owned(),
+                        lease: None,
+                    })
+                },
+                factory,
+                Duration::from_millis(200),
+            )
+        })
+    };
+    let (reported, result) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = connect_pipe(&pipe);
+        let mut reader = BufReader::new(PipeReader(conn.clone()));
+        let mut picker = TestClient::new(1);
+        pipe_exchange(&conn, &mut reader, &mut picker, Command::Snapshot);
+        pipe_exchange(
+            &conn,
+            &mut reader,
+            &mut picker,
+            Command::Arm {
+                attempt: ATTEMPT,
+                monitor: 1,
+            },
+        );
+        pipe_exchange(
+            &conn,
+            &mut reader,
+            &mut picker,
+            Command::Accept {
+                selection: SELECTION,
+                options: Options::default(),
+            },
+        );
+        loop {
+            let status = pipe_exchange(&conn, &mut reader, &mut picker, Command::Snapshot).status;
+            if status.controls_unavailable {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = reported.send(());
+        pipe_exchange(
+            &conn,
+            &mut reader,
+            &mut picker,
+            Command::SetDesired {
+                selection: SELECTION,
+                desired: DesiredState::Stopped,
+            },
+        );
+    });
+    let deadline_observed = result.recv_timeout(Duration::from_secs(2)).is_ok();
+    let _ = release.send(());
+    client.join().unwrap();
+    assert_eq!(server.join().unwrap(), exit::OK);
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        deadline_observed,
+        "the recorder stalled or failed to report the controls deadline"
+    );
+}
+
+#[test]
+fn snapshot_alone_does_not_register_a_client() {
+    let instance = format!(
+        "snapshot-client-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let (_, name) = mdcap_capture::recorder_names(Some(&instance)).unwrap();
+    let mut server = mdcap_capture::PipeServer::bind(&name).unwrap();
+    let client = mdcap_capture::connect_recorder(&name, 0).unwrap();
+    let conn = server.accept().unwrap();
+    let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
+    assert!(attach(1, conn, &inputs, |worker| thread::Builder::new()
+        .spawn(worker)));
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Connected(1, _, _))
+    ));
+    let mut peer = TestClient::new(1);
+    client
+        .write_all(peer.line(Command::Snapshot).as_bytes())
+        .unwrap();
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Frame(1, _))
+    ));
+    let gone = matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Ok(Input::Gone(1))
+    );
+    client.shutdown();
+    assert!(gone, "snapshot-only client retained the recorder");
+}
+
+#[test]
 fn a_full_input_queue_rejects_a_new_connection_without_blocking() {
     let instance = format!(
         "full-queue-test-{}-{}",
@@ -1037,6 +1367,72 @@ fn connect_pipe(pipe: &str) -> mdcap_capture::PipeConn {
     panic!("no recorder pipe")
 }
 
+#[test]
+fn old_controls_marker_never_overwrites_watch_or_take_status() {
+    let root = scratch();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("controls-failsafe-notice"),
+        b"controls-unavailable-stop\n",
+    )
+    .unwrap();
+    let instance = format!(
+        "old-controls-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let pipe = mdcap_capture::recorder_names(Some(&instance)).unwrap().1;
+    let server = {
+        let root = root.clone();
+        let instance = instance.clone();
+        thread::spawn(move || {
+            serve_with(&root, Some(&instance), |root, _| {
+                Ok(FakeWorker {
+                    root: root.to_owned(),
+                    lease: None,
+                })
+            })
+        })
+    };
+    let conn = connect_pipe(&pipe);
+    let mut reader = BufReader::new(PipeReader(conn.clone()));
+    let mut client = TestClient::new(1);
+    assert_eq!(
+        pipe_exchange(&conn, &mut reader, &mut client, Command::Watch)
+            .status
+            .reason,
+        None
+    );
+    assert_eq!(
+        pipe_exchange(&conn, &mut reader, &mut client, Command::Watch)
+            .status
+            .reason,
+        None
+    );
+    pipe_exchange(
+        &conn,
+        &mut reader,
+        &mut client,
+        Command::Arm {
+            attempt: ATTEMPT,
+            monitor: 1,
+        },
+    );
+    let cancelled = pipe_exchange(
+        &conn,
+        &mut reader,
+        &mut client,
+        Command::Cancel { attempt: ATTEMPT },
+    );
+    assert_eq!(cancelled.status.phase, Phase::Cancelled);
+    assert_eq!(cancelled.status.reason, None);
+    drop(reader);
+    drop(conn);
+    assert_eq!(server.join().unwrap(), exit::OK);
+    assert!(root.join("controls-failsafe-notice").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn read_pipe(reader: &mut BufReader<PipeReader>) -> FromRecorder {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -1074,7 +1470,7 @@ fn recorder_keeps_serving_when_start_signal_creation_fails() {
         let root = root.clone();
         let instance = instance.clone();
         thread::spawn(move || {
-            serve_with(&root, Some(&instance), None, |root, _| {
+            serve_with(&root, Some(&instance), |root, _| {
                 Ok(FakeWorker {
                     root: root.to_owned(),
                     lease: None,
@@ -1140,7 +1536,7 @@ fn pipe_end_to_end() {
         let root = root.clone();
         let instance = instance.clone();
         thread::spawn(move || {
-            serve_with(&root, Some(&instance), None, |root, _| {
+            serve_with(&root, Some(&instance), |root, _| {
                 Ok(FakeWorker {
                     root: root.to_owned(),
                     lease: None,
@@ -1159,11 +1555,6 @@ fn pipe_end_to_end() {
     pipe_exchange(&first, &mut reader, &mut picker, Command::Snapshot);
     assert!(startup.take(), "recorder startup must signal discovery");
 
-    // Connect/close spam does not stop the accept loop.
-    for _ in 0..50 {
-        drop(connect());
-    }
-
     let reply = pipe_exchange(
         &first,
         &mut reader,
@@ -1174,6 +1565,10 @@ fn pipe_end_to_end() {
         },
     );
     assert_eq!(reply.result, Ok(()));
+    // Connect/close spam does not stop the accept loop.
+    for _ in 0..50 {
+        drop(connect());
+    }
     // A tray can attach during aiming and receive the cancellation when the picker leaves.
     let second = connect();
     let mut watched = BufReader::new(PipeReader(second.clone()));
@@ -1198,7 +1593,6 @@ fn pipe_end_to_end() {
     };
     assert_eq!(cancelled.phase, Phase::Cancelled);
     assert_eq!(server.join().unwrap(), exit::OK);
-    drop(second);
     assert!(files(&root).is_empty());
     // The name is free again.
     assert!(mdcap_capture::claim_recorder(&mutex).unwrap().is_some());
@@ -1213,6 +1607,39 @@ fn pipe_end_to_end() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    let next_server = {
+        let root = root.clone();
+        let instance = instance.clone();
+        thread::spawn(move || {
+            serve_with(&root, Some(&instance), |root, _| {
+                Ok(FakeWorker {
+                    root: root.to_owned(),
+                    lease: None,
+                })
+            })
+        })
+    };
+    let next = connect_pipe(&pipe);
+    let mut next_reader = BufReader::new(PipeReader(next.clone()));
+    let mut next_picker = TestClient::new(3);
+    pipe_exchange(&next, &mut next_reader, &mut next_picker, Command::Snapshot);
+    assert_eq!(
+        pipe_exchange(
+            &next,
+            &mut next_reader,
+            &mut next_picker,
+            Command::Arm {
+                attempt: ATTEMPT,
+                monitor: 1
+            }
+        )
+        .result,
+        Ok(())
+    );
+    drop(next_reader);
+    drop(next);
+    assert_eq!(next_server.join().unwrap(), exit::OK);
+    drop(second);
 }
 
 #[test]
@@ -1227,7 +1654,7 @@ fn a_broken_pipe_during_discard_confirmation_keeps_the_recording() {
     let server = {
         let root = root.clone();
         thread::spawn(move || {
-            serve_with(&root, Some(&instance), None, |root, updates| {
+            serve_with(&root, Some(&instance), |root, updates| {
                 video::Worker::spawn_fixture(root, updates, None)
             })
         })
@@ -1502,6 +1929,63 @@ impl MediaTake {
 }
 
 #[test]
+fn controls_fail_safe_stops_and_publishes_the_recording() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.phase == Phase::Running && s.durable.fragments > 0);
+    take.host.local(ui::Action::Unavailable);
+    let now = Instant::now();
+    take.host.tick(now, |_| true);
+    take.host.tick(now + CONTROLS_GRACE, |_| true);
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Finished, "{done:?}");
+    assert_eq!(done.reason, Some(Reason::ControlsUnavailable));
+    assert!(take.movie().video().is_some());
+    let id = done.capture_id.unwrap();
+    assert_eq!(take.host.completion, Some((id, true)));
+    assert!(take.host.failsafe_triggered);
+    take.complete();
+}
+
+#[test]
+fn paused_take_only_fails_safe_on_real_controls_failure_and_keeps_the_file() {
+    let mut take = MediaTake::start(None, None);
+    let before =
+        take.drive(|s, settled| settled && s.phase == Phase::Running && s.durable.fragments > 0);
+    take.send(Command::SetDesired {
+        selection: take.selection,
+        desired: DesiredState::Paused,
+    });
+    let paused = take.drive(|s, settled| {
+        settled && s.phase == Phase::Paused && s.durable.end_100ns > before.durable.end_100ns
+    });
+    let now = Instant::now();
+    // Temporary hiding does not mark controls unavailable, even while paused.
+    take.host.tick(now, |_| true);
+    take.host
+        .tick(now + CONTROLS_GRACE + CONTROLS_GRACE, |_| true);
+    assert_eq!(take.host.recorder().status().phase, Phase::Paused);
+    assert_eq!(
+        take.host.recorder().status().elapsed_100ns,
+        paused.elapsed_100ns
+    );
+    take.host.local(ui::Action::Unavailable);
+    let lost = now + CONTROLS_GRACE + CONTROLS_GRACE;
+    take.host.tick(lost, |_| true);
+    take.host.tick(lost + CONTROLS_GRACE, |_| true);
+    assert_ne!(take.host.recorder().status().phase, Phase::Paused);
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Finished, "{done:?}");
+    assert_eq!(done.reason, Some(Reason::ControlsUnavailable));
+    let movie = take.movie();
+    let video = movie.video().unwrap();
+    assert_eq!(
+        video.end(),
+        mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, video.timescale)
+    );
+    take.complete();
+}
+
+#[test]
 fn prepared_paused_take_detects_target_close_before_admission() {
     let mut take = MediaTake::start(None, Some(video::InjectedFault::PreparedTargetClosed));
     let reply = take.send(Command::SetDesired {
@@ -1513,6 +1997,7 @@ fn prepared_paused_take_detects_target_close_before_admission() {
     assert_eq!(done.phase, Phase::Discarded);
     assert_eq!(done.reason, Some(Reason::TargetClosed));
     assert_eq!(done.durable.end_100ns, 0);
+
     take.complete();
 }
 
@@ -1646,6 +2131,7 @@ fn pause_and_resume_settlements_survive_worker_update_coalescing() {
 }
 
 #[test]
+
 fn missing_media_foundation_fails_before_creating_a_reservation() {
     let mut take = MediaTake::start(None, Some(video::InjectedFault::MissingMediaFoundation));
     let status = take.settled();

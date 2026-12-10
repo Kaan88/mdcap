@@ -1001,6 +1001,12 @@ and presented as layered windows with per-pixel alpha.
 The recording bar does not take focus, so its controls cannot currently be reached by keyboard;
 the recording hotkey and tray remain the keyboard-accessible stop routes.
 
+Owner decision: if the bar has a real presentation failure and no tray
+attaches or reattaches within approximately ten seconds, stop the recording normally and keep the
+file, never discard it. Preserve the reason so the tray can report it when it next attaches.
+Temporary hiding, including a minimized target or unavailable display geometry, does not trigger
+this fail-safe.
+
 What is not yet checked by a human (S1's manual checks): that an application's acrylic stays
 drawn and its menu stays open through hotkey, selection and close, and that the overlay's keys
 work over a normal and an elevated window. S1 measured that the foreground window did not change
@@ -1041,7 +1047,8 @@ mdcap exits.
 
 | Thread | Work |
 |---|---|
-| Resident (`mdcap.exe`, its only thread) | The message loop: hotkeys, tray, notifications, starting and waking children. Never blocks |
+| Resident (`mdcap.exe`, main thread) | The message loop: hotkeys, tray, notifications, starting and waking children. Never blocks |
+| Resident recorder watcher | Waits for recorder startup, control commands and pipe events. Request deadlines and bounded reconnects apply only while work is outstanding; otherwise its waits are indefinite. Shutdown signals the watcher and interrupts its pipe wait. |
 | Interface (each `mdcap-app` role) | The window loop and drawing; in `shot`, the GDI copy on the key, before any window. Never blocks: no file, no clipboard wait, no call into another program |
 | Capture (`shot`, `record`) | The GPU device, duplication and Windows.Graphics.Capture, created behind the overlay; in `shot`, one GPU step per display after the original is durable, and the rebuild with its 150 ms limit |
 | Library | The journal and files; one writer, so order is certain |
