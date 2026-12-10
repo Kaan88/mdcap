@@ -957,6 +957,9 @@ first frame with GDI (decision of 2026-12-04, which the owner can overturn).
 The recording frame, the bar, pins and notices are small windows; they are drawn by the painter
 and presented as layered windows with per-pixel alpha.
 
+The recording bar does not take focus, so its controls cannot currently be reached by keyboard;
+the recording hotkey and tray remain the keyboard-accessible stop routes.
+
 What is not yet checked by a human (S1's manual checks): that an application's acrylic stays
 drawn and its menu stays open through hotkey, selection and close, and that the overlay's keys
 work over a normal and an elevated window. S1 measured that the foreground window did not change

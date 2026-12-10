@@ -675,6 +675,12 @@ fn live_controls_are_excluded_and_do_not_activate() {
             let y = (r.bottom - r.top) / 2;
             let _ = SendMessageW(
                 hwnd,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(LPARAM(((y << 16) | x) as isize)),
+            );
+            let _ = SendMessageW(
+                hwnd,
                 WM_LBUTTONUP,
                 Some(WPARAM(0)),
                 Some(LPARAM(((y << 16) | x) as isize)),
@@ -792,6 +798,10 @@ fn live_controls_are_excluded_and_do_not_activate() {
             GetWindowThreadProcessId(edge, Some(&mut owner));
             if owner == region_recorder.child.id() {
                 assert!(IsWindowVisible(edge).as_bool());
+                let style = WINDOW_EX_STYLE(GetWindowLongPtrW(edge, GWL_EXSTYLE) as u32);
+                assert!(style.contains(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+                ));
                 GetWindowDisplayAffinity(edge, &mut affinity).unwrap();
                 assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
                 edges += 1;
@@ -822,13 +832,19 @@ fn live_controls_are_excluded_and_do_not_activate() {
         click(region_bar, 550);
         let confirming = region_recorder.until(|s| s.discard_confirmation.is_some());
         assert_eq!(confirming.phase, Phase::Running);
-        thread::sleep(Duration::from_millis(1100));
+        click(region_bar, 460);
+        let guarded = region_recorder.request(Command::Snapshot);
+        assert_eq!(guarded.phase, Phase::Running);
+        assert!(guarded.discard_confirmation.is_some());
+        thread::sleep(Duration::from_millis(350));
         click(region_bar, 550);
         region_recorder.until(|s| s.discard_confirmation.is_none());
-        thread::sleep(Duration::from_millis(1100));
+        thread::sleep(Duration::from_millis(350));
         assert_eq!(GetForegroundWindow(), foreground);
+        region_recorder.disconnect();
+        thread::sleep(Duration::from_millis(100));
         click(region_bar, 460);
-        region_recorder.until(|s| s.phase == Phase::Finished);
+        region_recorder.disconnect_and_wait();
         click(display_bar, 460);
         display_recorder.until(|s| s.phase == Phase::Finished);
         assert_eq!(GetForegroundWindow(), foreground);
@@ -859,7 +875,6 @@ fn live_controls_are_excluded_and_do_not_activate() {
             "pill={display_bar_rect:?} region bar={region_bar_rect:?} frame={region:?}; local discard/cancel and stop passed"
         );
         display_recorder.disconnect_and_wait();
-        region_recorder.disconnect_and_wait();
         let _ = DestroyWindow(witness);
         let _ = UnregisterClassW(w!("mdcap-r19b-green"), Some(instance));
         let _ = DeleteObject(brush.into());

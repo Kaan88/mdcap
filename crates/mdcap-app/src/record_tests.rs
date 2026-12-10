@@ -434,7 +434,7 @@ fn repeated_arm_does_not_replace_the_retargeted_frame() {
         .0,
         Ok(())
     );
-    assert_eq!(host.target, Some(target));
+    assert_eq!(host.recorder.target(), Some(target));
 }
 
 #[test]

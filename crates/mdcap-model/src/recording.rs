@@ -420,6 +420,11 @@ impl Recorder {
         &self.status
     }
 
+    /// The current target, including retargets accepted by the state machine.
+    pub fn target(&self) -> Option<Target> {
+        self.target
+    }
+
     /// Replay the latest mutation's result with a fresh snapshot. Older mutations are refused so
     /// a delayed pause retry cannot undo a subsequent resume. Retries have no effect to dispatch.
     pub fn request(&mut self, request: Request) -> (Reply, Option<Effect>) {

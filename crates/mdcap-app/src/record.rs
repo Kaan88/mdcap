@@ -123,7 +123,6 @@ pub(crate) struct Host<W: Effects> {
     alone_since: Option<Instant>,
     exit: bool,
     pushed: u64,
-    target: Option<mdcap_model::recording::Target>,
     local_sequence: u64,
 }
 
@@ -141,7 +140,6 @@ impl<W: Effects> Host<W> {
             alone_since: Some(now),
             exit: false,
             pushed,
-            target: None,
             local_sequence: 0,
         }
     }
@@ -195,13 +193,6 @@ impl<W: Effects> Host<W> {
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
-            match &request.command {
-                Command::Arm { monitor, .. } if was_idle => {
-                    self.target = Some(mdcap_model::recording::Target::Display(*monitor))
-                }
-                Command::Retarget { target, .. } => self.target = Some(*target),
-                _ => {}
-            }
             if request.command == Command::Watch {
                 self.watchers.insert(client);
                 if self.clients.len() == self.watchers.len() && self.alone_since.is_none() {
@@ -787,9 +778,12 @@ fn serve_with<W: Effects>(
                 }
             }
         }
-        let status = host.recorder.status();
-        if status.phase == Phase::Running {
-            if !controls_attempted && let Some(target) = host.target {
+        let status = host.recorder.status().clone();
+        if matches!(
+            status.phase,
+            Phase::Starting | Phase::Running | Phase::Paused
+        ) {
+            if !controls_attempted && let Some(target) = host.recorder.target() {
                 controls_attempted = true;
                 let sender = inputs.clone();
                 let actions = ui_actions.clone();
@@ -799,7 +793,29 @@ fn serve_with<W: Effects>(
                     }
                 }) {
                     Ok(window) => controls = Some(window),
-                    Err(error) => eprintln!("record: cannot show controls: {error}"),
+                    Err(error) => {
+                        eprintln!("record: cannot show controls: {error}");
+                        if let Some(selection) = status.selection {
+                            let update = WorkerUpdate {
+                                selection,
+                                settled: false,
+                                event: Some(WorkerEvent::Warning(Some(
+                                    mdcap_model::recording::Reason::Diagnostic {
+                                        operation: "recording controls".into(),
+                                        detail: error.to_string(),
+                                        code: error.raw_os_error(),
+                                    },
+                                ))),
+                            };
+                            for message in host.worker_update(update) {
+                                if let Out::All(line) = message {
+                                    for (outbox, _) in clients.values() {
+                                        outbox.status(line.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if let Some(controls) = &controls {

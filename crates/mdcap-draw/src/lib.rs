@@ -258,6 +258,14 @@ pub struct Sprite {
     pub bgra: Vec<u8>,
 }
 
+/// Presentation state for the recording control bar.
+pub struct RecordingControls<'a> {
+    pub text: &'a str,
+    pub confirm: bool,
+    pub hover: Option<usize>,
+    pub pressed: Option<usize>,
+}
+
 /// The toolkit font and glyph caches for one capture. Create after the first frozen frame.
 pub struct Draw {
     gfx: Gfx,
@@ -265,6 +273,30 @@ pub struct Draw {
 }
 
 impl Draw {
+    /// Draw the recorder's small control bar with transparent rounded corners.
+    pub fn recording_controls(
+        &mut self,
+        rect: Rect,
+        dpi: u32,
+        state: &RecordingControls<'_>,
+    ) -> Option<Sprite> {
+        let mut sprites = Vec::new();
+        self.piece(&mut sprites, rect, rect, dpi, Art::RecordingControls(state));
+        sprites.pop()
+    }
+
+    /// Draw one dashed edge of the recording frame.
+    pub fn recording_edge(&mut self, rect: Rect, dpi: u32, horizontal: bool) -> Option<Sprite> {
+        let mut sprites = Vec::new();
+        self.piece(
+            &mut sprites,
+            rect,
+            rect,
+            dpi,
+            Art::RecordingEdge(horizontal),
+        );
+        sprites.pop()
+    }
     /// Starts a renderer using the requested light or dark toolkit palette.
     pub fn new(dark: bool) -> Self {
         Self {
@@ -581,6 +613,8 @@ fn loupe_rect(bounds: Rect, at: Pt, dpi: u32) -> Option<Rect> {
 
 #[derive(Clone, Copy)]
 enum Art<'a> {
+    RecordingControls(&'a RecordingControls<'a>),
+    RecordingEdge(bool),
     Cross(bool),
     Outline,
     Corner(Rounded, Rect),
@@ -614,6 +648,98 @@ fn outline_edges(frame: Rect, radius: i32) -> [Rect; 4] {
 
 fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
     match art {
+        Art::RecordingEdge(horizontal) => {
+            let length = if horizontal { r.w } else { r.h };
+            let mut start = 0.0;
+            while start < length {
+                let len = 8.0_f32.min(length - start);
+                p.fill(
+                    if horizontal {
+                        BoxRect::new(r.x + start, r.y, len, r.h)
+                    } else {
+                        BoxRect::new(r.x, r.y + start, r.w, len)
+                    },
+                    RECORD_RED,
+                );
+                start += 13.0;
+            }
+        }
+        Art::RecordingControls(state) => {
+            p.frame(r, 8.0, pal.popup, pal.popup_line);
+            let left = (r.w - 200.0).max(0.0);
+            if !state.confirm {
+                p.rbox(
+                    BoxRect::new(r.x + 12.0, r.cy() - 5.0, 10.0, 10.0),
+                    5.0,
+                    RECORD_RED,
+                );
+            }
+            p.text(
+                Face::Ui,
+                12.0,
+                r.x + if state.confirm { 12.0 } else { 29.0 },
+                r.cy(),
+                state.text,
+                pal.text,
+                (left - 38.0).max(0.0),
+            );
+            if !state.confirm && left > 330.0 {
+                for (i, h) in [5.0, 9.0, 13.0, 9.0, 5.0].into_iter().enumerate() {
+                    p.rbox(
+                        BoxRect::new(r.x + left - 32.0 + i as f32 * 5.0, r.cy() - h / 2.0, 3.0, h),
+                        1.0,
+                        pal.faint,
+                    );
+                }
+            }
+            for i in 0..2 {
+                let slot = BoxRect::new(
+                    r.x + left + if i == 0 { 0.0 } else { 85.0 },
+                    r.y + 4.0,
+                    if i == 0 { 80.0 } else { 110.0 },
+                    r.h - 8.0,
+                );
+                if state.hover == Some(i) || state.pressed == Some(i) {
+                    p.rbox(
+                        slot,
+                        5.0,
+                        if state.pressed == Some(i) {
+                            pal.press
+                        } else {
+                            pal.hover
+                        },
+                    );
+                }
+                let label = if state.confirm {
+                    if i == 0 { "Discard" } else { "Keep recording" }
+                } else if i == 0 {
+                    "Stop"
+                } else {
+                    "Discard"
+                };
+                if !state.confirm {
+                    p.icon(
+                        if i == 0 { glyph::STOP } else { glyph::DELETE },
+                        14.0,
+                        slot.x + 13.0,
+                        slot.cy(),
+                        pal.text,
+                    );
+                }
+                p.text_center(
+                    Face::Semibold,
+                    11.0,
+                    BoxRect::new(
+                        slot.x + if state.confirm { 0.0 } else { 14.0 },
+                        slot.y,
+                        slot.w - if state.confirm { 0.0 } else { 14.0 },
+                        slot.h,
+                    ),
+                    label,
+                    pal.text,
+                );
+            }
+        }
         Art::Cross(vertical) => {
             p.fill(r, DARK.page);
             p.fill(
@@ -825,6 +951,47 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recording_furniture_has_transparent_corners_and_dashes() {
+        let mut draw = Draw::recording(true);
+        let bar = draw
+            .recording_controls(
+                Rect::new(0, 0, 650, 44),
+                96,
+                &RecordingControls {
+                    text: "0:12",
+                    confirm: false,
+                    hover: None,
+                    pressed: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(bar.bgra[3], 0);
+        assert!(
+            bar.bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] == 255)
+        );
+        let edge = draw
+            .recording_edge(Rect::new(0, 0, 52, 2), 96, true)
+            .unwrap();
+        assert!(
+            edge.bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] == 0)
+        );
+        assert!(
+            edge.bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] == 255)
+        );
+    }
 
     fn contains(sprite: &Sprite, rgb: [u8; 3]) -> bool {
         sprite

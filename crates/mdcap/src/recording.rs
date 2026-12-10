@@ -133,6 +133,22 @@ impl RecordingView {
                     detail: None,
                 },
             )),
+            (
+                _,
+                Some(Reason::Diagnostic {
+                    operation,
+                    detail,
+                    code,
+                }),
+                _,
+            ) if operation == "recording controls" => Some((
+                7,
+                Notice {
+                    text: "Recording controls could not be shown. Use the tray to stop recording."
+                        .into(),
+                    detail: Some(diagnostic(operation, detail, *code)),
+                },
+            )),
             _ => None,
         };
         let notice = notice.and_then(|(kind, notice)| {
@@ -248,6 +264,23 @@ impl RecordingView {
 mod tests {
     use super::*;
     use mdcap_model::recording::{AttemptId, Recorder};
+    #[test]
+    fn controls_failure_notifies_once_while_recording() {
+        let mut view = RecordingView::default();
+        let mut value = status(Phase::Running);
+        value.reason = Some(Reason::Diagnostic {
+            operation: "recording controls".into(),
+            detail: "exclusion unavailable".into(),
+            code: None,
+        });
+        assert!(
+            view.update(value.clone(), 0)
+                .unwrap()
+                .text
+                .contains("controls")
+        );
+        assert!(view.update(value, 1).is_none());
+    }
     fn status(phase: Phase) -> Status {
         let mut s = Recorder::new(SessionToken(1)).status().clone();
         s.phase = phase;
