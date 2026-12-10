@@ -367,7 +367,10 @@ fn marker_directory(
     id: CaptureId,
 ) -> io::Result<Option<PathBuf>> {
     let mut text = String::new();
-    match file.read_to_string(&mut text) {
+    // The writer emits a single date directory and capture name. Bound reads under the lock.
+    const MAX_MARKER: u64 = 128;
+    match file.take(MAX_MARKER + 1).read_to_string(&mut text) {
+        Ok(len) if len as u64 > MAX_MARKER => Ok(None),
         Ok(_) => Ok(reserved_path(&text, id).map(|p| root.join(p))),
         Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
         Err(error) => Err(error),
@@ -377,14 +380,14 @@ fn marker_directory(
 struct JournalIds {
     created: BTreeMap<CaptureId, CaptureKind>,
     deleted: BTreeSet<CaptureId>,
-    recordings: BTreeMap<CaptureId, bool>,
+    recordings: BTreeMap<CaptureId, Option<u64>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecordingState {
     Unjournaled,
     Unfinished,
-    Finished,
+    Finished(u64),
     Deleted,
     OtherCapture,
 }
@@ -395,8 +398,8 @@ impl JournalIds {
             return RecordingState::Deleted;
         }
         match self.recordings.get(&id) {
-            Some(false) => RecordingState::Unfinished,
-            Some(true) => RecordingState::Finished,
+            Some(None) => RecordingState::Unfinished,
+            Some(Some(bytes)) => RecordingState::Finished(*bytes),
             None if self.created.contains_key(&id) => RecordingState::OtherCapture,
             None => RecordingState::Unjournaled,
         }
@@ -475,7 +478,7 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
             .captures
             .into_iter()
             .filter(|capture| capture.kind == CaptureKind::Recording)
-            .map(|capture| (capture.id, capture.finished.is_some()))
+            .map(|capture| (capture.id, capture.finished.map(|finish| finish.bytes)))
             .collect(),
     };
     for line in text.lines() {

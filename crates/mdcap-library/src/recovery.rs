@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -10,9 +10,9 @@ use std::{
 use mdcap_model::ids::CaptureId;
 use mdcap_mux::{
     Error,
-    movie::Movie,
+    movie::{Movie, progressive},
     reader::read_index,
-    reader_frag::{Fragmented, movie_of, read_fragmented_index, scan_recording_part},
+    reader_frag::{Fragmented, matches_recording_init, movie_of, scan_recording_part},
 };
 
 use crate::{
@@ -80,6 +80,7 @@ enum Step {
     Claimed,
     TempsRemoved,
     ComparingPayload,
+    SyncingMedia,
     Finish(finish::Step),
     MarkerRetired,
     Discard(DiscardStep),
@@ -113,13 +114,46 @@ fn recover_with(
         }
         Err(error) => return Err(error),
     };
-    Ok(recover_entries(
+    let cursor = tmp.join("recording-recovery-cursor.txt");
+    let start_after = File::open(&cursor).ok().and_then(|file| {
+        let mut text = String::new();
+        file.take(64).read_to_string(&mut text).ok()?;
+        CaptureId::parse(&text).filter(|id| id.to_text() == text)
+    });
+    let mut entries: Vec<_> = entries
+        .filter_map(|entry| match entry {
+            Err(error) => Some((None, Err(error))),
+            Ok(entry) => {
+                let path = entry.path();
+                recording_discard_id(&path)
+                    .or_else(|| marker_id(&path))
+                    .map(|id| (Some(id), Ok(path)))
+            }
+        })
+        .collect();
+    entries.sort_by_key(|(id, _)| (start_after.is_some() && *id <= start_after, *id));
+    let mut last = None;
+    let mut report = recover_entries(
         root,
         space,
         deadline,
         &checkpoint,
-        entries.map(|entry| entry.map(|e| e.path())),
-    ))
+        entries.into_iter().map(|(_, entry)| entry),
+        &mut last,
+    );
+    let saved = if report.timed_out {
+        last.map_or(Ok(()), |id| {
+            crate::replace_small(&cursor, id.to_text().as_bytes())
+        })
+    } else {
+        crate::remove(&cursor)
+    };
+    if let Err(error) = saved {
+        report
+            .diagnostics
+            .push(format!("saving recovery position: {error}"));
+    }
+    Ok(report)
 }
 
 fn recover_entries(
@@ -128,6 +162,7 @@ fn recover_entries(
     deadline: Instant,
     checkpoint: &impl Fn(Step) -> io::Result<()>,
     entries: impl Iterator<Item = io::Result<PathBuf>>,
+    last: &mut Option<CaptureId>,
 ) -> RecordingRecovery {
     let mut report = RecordingRecovery::default();
     for entry in entries {
@@ -168,6 +203,7 @@ fn recover_entries(
         } else {
             continue;
         };
+        *last = Some(id);
         match recovered {
             Ok(Some(finish)) => report.recovered.push(RecoveredRecording { id, finish }),
             Ok(None) => {}
@@ -256,7 +292,7 @@ fn recover_one(
             "recording files exist without a Created entry",
         ));
     }
-    if claim.state == Finished && !has_clip {
+    if matches!(claim.state, Finished(_)) && !has_clip {
         return Err(unrecoverable(
             "Finished is journaled but clip.mp4 is missing",
         ));
@@ -287,39 +323,38 @@ fn recover_one(
         ));
     }
 
-    if claim.state == Unjournaled || claim.state == Finished || (!has_clip && part_index.is_none())
-    {
+    if claim.state == Unjournaled || (!has_clip && part_index.is_none()) {
         drop(scan_priority);
         let _journal = lock_journal_until(root, lock_deadline)?;
         if recording_state(root, id, deadline)? != claim.state {
             return Ok(None);
         }
-        if claim.state == Finished {
-            // A crash could have happened after writing the line, before syncing it.
-            crate::journal_tail(root)?.0.sync_all()?;
-            retire_published()?;
-        } else {
-            let removed = reap_empty_directory(directory, has_part)?;
-            if claim.state == Unfinished {
-                append_deleted(root, id)?;
-            }
-            if !removed {
-                return Err(unrecoverable("empty recording folder holds other files"));
-            }
-            retire()?;
+        let removed = reap_empty_directory(directory, has_part)?;
+        if claim.state == Unfinished {
+            append_deleted(root, id)?;
         }
+        if !removed {
+            return Err(unrecoverable("empty recording folder holds other files"));
+        }
+        retire()?;
         return Ok(None);
     }
 
     let open = |path: &Path| File::open(path).map(|file| CheckedReader::new(file, budget));
+    let sync_media = |path: &Path| {
+        checkpoint(Step::SyncingMedia)?;
+        File::options().write(true).open(path)?.sync_all()
+    };
     let publication = if has_clip {
         let mut existing = open(&clip)?;
         let (movie, published) = match read_index(&mut existing) {
             Ok(movie) => (movie, Published::Progressive),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => (
-                read_fragmented_index(&mut existing)?.movie,
-                Published::Fragmented,
-            ),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let (scan, len) = scan_recording_part(&mut existing)?;
+                let index = movie_of(scan, len)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                (index.movie, Published::Fragmented)
+            }
             Err(error) => return Err(error),
         };
         if !same_file && let Some(scanned) = &part_index {
@@ -344,15 +379,32 @@ fn recover_one(
                 checkpoint(Step::ComparingPayload)?;
             }
             let payloads = (!verified).then_some((&mut source, &mut existing));
-            compare_samples(&scanned.movie, &movie, payloads, None, budget).map_err(|error| {
-                if !verified && is_deadline(&error) {
-                    payload_budget_error()
-                } else {
-                    error
-                }
-            })?;
+            let plan = if verified {
+                Some(
+                    progressive(&scanned.movie)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+                )
+            } else {
+                None
+            };
+            compare_samples(&scanned.movie, &movie, payloads, plan.as_ref(), budget).map_err(
+                |error| {
+                    if !verified && is_deadline(&error) {
+                        payload_budget_error()
+                    } else {
+                        error
+                    }
+                },
+            )?;
         }
-        Publication::Existing(finish_details(clip, &movie, published, None)?)
+        let finish = finish_details(clip, &movie, published, None)?;
+        if let Finished(bytes) = claim.state
+            && finish.bytes != bytes
+        {
+            return Err(unrecoverable("published clip length differs from Finished"));
+        }
+        sync_media(&finish.path)?;
+        Publication::Existing(finish)
     } else if let Some(scanned) = part_index {
         let options = RewriteOptions {
             space,
@@ -364,6 +416,8 @@ fn recover_one(
             checkpoint: &in_finish,
         };
         let prepared = prepare_part(&part, directory, &scanned, true, &options)?;
+        // A progressive publication can still fall back to the original at rename time.
+        sync_media(&part)?;
         Publication::Part(scanned.movie, prepared)
     } else {
         return Ok(None);
@@ -376,6 +430,13 @@ fn recover_one(
     let state = recording_state(root, id, deadline)?;
     if state == Deleted {
         return Err(unrecoverable("recording was deleted during recovery"));
+    }
+    if state == claim.state && matches!(state, Finished(_)) {
+        // A crash could have happened after writing the line, before syncing it.
+        crate::sync_dir(directory)?;
+        crate::journal_tail(root)?.0.sync_all()?;
+        retire_published()?;
+        return Ok(None);
     }
     if state != Unfinished {
         return Ok(None);
@@ -446,13 +507,15 @@ fn unrecoverable(reason: &'static str) -> io::Error {
 }
 
 fn index_part(path: &Path, deadline: Option<Instant>) -> io::Result<Option<Fragmented>> {
-    let (scan, len) = scan_recording_part(&mut CheckedReader::new(File::open(path)?, deadline))?;
+    let mut file = CheckedReader::new(File::open(path)?, deadline);
+    let (scan, len) = scan_recording_part(&mut file)?;
     if len == 0 {
         return Ok(None);
     }
     let empty = scan.fragments == 0
         && (scan.problem.is_none() && scan.whole_end == len
-            || scan.truncated_at_eof && len - scan.whole_end <= MAX_EMPTY_TAIL);
+            || scan.truncated_at_eof && len - scan.whole_end <= MAX_EMPTY_TAIL)
+        && matches_recording_init(&mut file, scan.movie.as_ref(), scan.whole_end)?;
     let problem = scan.problem;
     match movie_of(scan, len) {
         Ok(index) => Ok(Some(index)),
