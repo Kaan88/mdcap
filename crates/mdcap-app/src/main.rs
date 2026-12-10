@@ -69,7 +69,7 @@ fn main() {
             mdcap_proto::exit::BAD_ARGUMENTS
         }
         _ => {
-            eprintln!("usage: mdcap-app shot | record");
+            eprintln!("usage: mdcap-app shot | record | ui --open ID [--library DIR]");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
     };

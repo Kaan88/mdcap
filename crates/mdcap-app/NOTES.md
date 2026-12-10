@@ -1,6 +1,6 @@
 # M1 capture child
 
-The shot role serves one capture. In standby it prints Ready and waits on stdin before creating a window, a bitmap, a font, a painter or a device. The existing v1 protocol uses stdin and stdout. The resident can start it with no test flags, or supply them with MDCAP_TEST_ARGS. This variable accepts whitespace-separated flags and double-quoted paths and requires --no-clipboard plus explicit library and folder overrides. The direct --mode and --after entry point still works. Valid ui --open and pin --add requests print “not built yet” and exit successfully.
+The shot role serves one capture. In standby it prints Ready and waits on stdin before creating a window, a bitmap, a font, a painter or a device. The existing v1 protocol uses stdin and stdout. The resident can start it with no test flags, or supply them with MDCAP_TEST_ARGS. This variable accepts whitespace-separated flags and double-quoted paths and requires --no-clipboard plus explicit library and folder overrides. The direct --mode and --after entry point still works. Use `ui --open ID [--library DIR]` to open a recording. Valid `pin --add` requests print “not built yet” and exit successfully.
 
 ## Review fixes
 
@@ -277,7 +277,7 @@ Window picks apply the DWM corner preference at the window's DPI, using the 8- a
 
 Shift+Esc takes the specific discard instruction in the design literally. It appends a deletion record and removes the original, with the ID reserved in the journal. Escape keeps the unused original. The resident's existing Ctrl+Shift+PrtSc row sends LastRegion/Quiet. The child reads the newest used screenshot selection from the journal and clips it to the current virtual desktop. L uses the same rule while aiming. A quiet repeat with no suitable region reports a failure.
 
-The quiet thumbnail appears for three seconds at the lower right of the pointer display's work area. Dragging offers the saved PNG to the shell. Clicking sends the capture ID to the existing editor entry point, which is still a stub. The palette and thumbnail come from the same picture that was saved. Tests exercised the thumbnail with clipboard access disabled.
+The quiet thumbnail appears for three seconds at the lower right of the pointer display's work area. Dragging offers the saved PNG to the shell. Clicking has no effect until the screenshot editor is built. The palette and thumbnail come from the same picture that was saved. Tests exercised the thumbnail with clipboard access disabled.
 
 Tab queues Windows Graphics Capture until the original is durable and the capture device supplies frames. Live aiming uses invisible pointer targets and keeps the selection frame. Confirmation takes a live sample, and Tab again freezes a fresh GPU sample. The hotkey-time original remains in the library and the live selection goes to exact.png, with JPEG XR for above-white samples. Live failure stays on the available picture or reports a failed live confirmation. Window geometry is sampled at the hotkey, including when a window is picked later in live mode. WGC border visibility follows the platform's permission for the borderless request. The live transitions and crop logic were tested headlessly.
 

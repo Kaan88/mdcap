@@ -28,7 +28,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -36,7 +35,6 @@ struct Clip {
     path: PathBuf,
     movie: Arc<Movie>,
     duration: i64,
-    #[allow(dead_code)] // Retained with the index for recovered clips.
     fragmented: Option<FragmentInfo>,
     title: String,
     /// What `cuts.txt` held when the recording was opened.
@@ -44,10 +42,27 @@ struct Clip {
     /// Every picture's time, for stepping and snapping.
     frames: Frames,
 }
-#[allow(dead_code)]
 struct FragmentInfo {
     problem: Option<&'static str>,
     lost_bytes: u64,
+    truncated_at_eof: bool,
+}
+
+impl FragmentInfo {
+    fn warning(&self) -> Option<String> {
+        if self.lost_bytes == 0 && self.problem.is_none() {
+            return None;
+        }
+        let reason = if self.truncated_at_eof {
+            "incomplete end of file"
+        } else {
+            self.problem.unwrap_or("unindexed data")
+        };
+        Some(format!(
+            "Preview shows the readable prefix ({reason}, {} bytes skipped).",
+            self.lost_bytes
+        ))
+    }
 }
 enum State {
     Loading,
@@ -71,7 +86,6 @@ struct Shell {
     hover: Option<WinButton>,
     pressed: Option<WinButton>,
     cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
     transport: Transport,
     thumbs: strip::Thumbs,
     saver: Option<Saver>,
@@ -94,11 +108,14 @@ struct CancelReader<R> {
 }
 impl<R> CancelReader<R> {
     fn check(&self) -> io::Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
-            Err(io::Error::other("Indexing cancelled"))
-        } else {
-            Ok(())
-        }
+        check_load(&self.cancel)
+    }
+}
+fn check_load(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(io::Error::other("Indexing cancelled"))
+    } else {
+        Ok(())
     }
 }
 impl<R: Read> Read for CancelReader<R> {
@@ -123,10 +140,12 @@ fn read_movie<R: Read + Seek>(file: &mut R) -> io::Result<(Movie, Option<Fragmen
                     let info = FragmentInfo {
                         problem: f.problem,
                         lost_bytes: f.lost_bytes(),
+                        truncated_at_eof: f.truncated_at_eof,
                     };
                     Ok((f.movie, Some(info)))
                 }
-                Err(_) => Err(original),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(original),
+                Err(e) => Err(e),
             }
         }
         Err(e) => Err(e),
@@ -134,35 +153,51 @@ fn read_movie<R: Read + Seek>(file: &mut R) -> io::Result<(Movie, Option<Fragmen
 }
 fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
     let result = (|| -> io::Result<State> {
+        check_load(&cancel)?;
         let Some(capture) = mdcap_library::capture_by_id(root, id)? else {
             return Ok(State::Error("Recording not found in the library.".into()));
         };
+        check_load(&cancel)?;
         if capture.kind == CaptureKind::Screenshot {
             return Ok(State::Screenshot);
         }
         if capture.kind != CaptureKind::Recording {
             return Ok(State::Error("This capture is not a recording.".into()));
         }
-        let path = mdcap_library::recording_clip(root, id)?;
-        let Some(path) = path else {
-            return Ok(if capture.finished.is_none() {
-                State::Unfinished
-            } else {
-                State::Error("Recording clip is missing.".into())
-            });
+        let missing = || {
+            check_load(&cancel)?;
+            let state = match mdcap_library::capture_by_id(root, id)? {
+                None => State::Error("Recording not found in the library.".into()),
+                Some(capture) if capture.finished.is_none() => State::Unfinished,
+                Some(_) => State::Error("Recording clip is missing.".into()),
+            };
+            Ok(state)
+        };
+        let Some(path) =
+            mdcap_library::recording_clip_path(root, &capture, || check_load(&cancel))?
+        else {
+            return missing();
         };
         let file = match File::open(&path) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && capture.finished.is_none() => {
-                return Ok(State::Unfinished);
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return missing(),
             Err(e) => return Err(e),
         };
+        if capture.finished.is_none()
+            && path.with_file_name(mdcap_library::PART_FILE).try_exists()?
+        {
+            match mdcap_library::capture_by_id(root, id)? {
+                None => return Ok(State::Error("Recording not found in the library.".into())),
+                Some(capture) if capture.finished.is_none() => return Ok(State::Unfinished),
+                Some(_) => {}
+            }
+        }
         let mut file = CancelReader {
             inner: file,
             cancel,
         };
         let (movie, fragmented) = read_movie(&mut file)?;
+        file.check()?;
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let parts: Vec<_> = relative
             .components()
@@ -196,7 +231,9 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
             .expect("validated video")
             .presentation_end_100ns();
         let cuts = trim::load(path.parent().unwrap_or(Path::new(".")));
+        file.check()?;
         let frames = Frames::new(movie.video().expect("validated video"), duration);
+        file.check()?;
         Ok(State::Ready(Clip {
             path,
             movie: Arc::new(movie),
@@ -212,6 +249,8 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
 
 const TICKS_PER_SECOND: f64 = 10_000_000.;
 const PRESENT: &str = "present video";
+const OPEN_DEADLINE: &str = "open recording deadline";
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_REFRESH: Duration = Duration::from_nanos(16_666_667);
 
 struct Transport {
@@ -1032,23 +1071,29 @@ impl App for Shell {
         cx.set_backdrop(Backdrop::Mica, &self.pal);
         let proxy = cx.proxy();
         let id = self.id;
-        let root = self
-            .root
-            .as_ref()
-            .map(Clone::clone)
-            .map_err(|e| e.to_string());
+        let root = self.root.as_ref().map(Clone::clone).map_err(ToString::to_string);
         let cancel = Arc::clone(&self.cancel);
-        self.worker = Some(std::thread::spawn(move || {
+        // The worker owns only read-only inputs. Detach it so that stalled I/O cannot
+        // keep the editor alive after close.
+        let started = std::thread::Builder::new().name("recording index".into()).spawn(move || {
             let state = guarded_load(|| match root {
                 Ok(root) => load(&root, id, cancel),
                 Err(e) => State::Error(format!("Cannot open the library: {e}")),
             });
             proxy.send(Msg::Loaded(state));
-        }));
+        });
+        match started {
+            Ok(_) => cx.timer_at(OPEN_DEADLINE, Instant::now() + OPEN_TIMEOUT),
+            Err(e) => self.state = State::Error(format!("Cannot start recording indexing: {e}")),
+        }
     }
     fn message(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
         let state = match msg {
-            Msg::Loaded(state) => state,
+            Msg::Loaded(state) if matches!(self.state, State::Loading) => {
+                cx.cancel_timer(OPEN_DEADLINE);
+                state
+            }
+            Msg::Loaded(_) => return,
             Msg::Preview(reply) => {
                 self.receive_preview(cx, reply);
                 self.kick_thumbs();
@@ -1120,6 +1165,11 @@ impl App for Shell {
         if name == PRESENT {
             self.transport.refresh(cx);
             self.kick_thumbs();
+        }
+        if name == OPEN_DEADLINE && matches!(self.state, State::Loading) {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.state = State::Error("Opening the recording timed out.".into());
+            cx.request_redraw_all();
         }
     }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
@@ -1196,7 +1246,8 @@ impl App for Shell {
             &self.state,
             self.transport.displayed.as_ref(),
         );
-        if let Some(error) = &self.transport.error {
+        let warning = self.state.clip().and_then(|clip| clip.fragmented.as_ref()).and_then(FragmentInfo::warning);
+        if let Some(error) = self.transport.error.as_deref().or(warning.as_deref()) {
             p.text(
                 Face::Ui,
                 12.,
@@ -1441,29 +1492,24 @@ fn paint_picture(
 impl Drop for Shell {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
-fn is_screenshot(root: &Path, id: CaptureId) -> bool {
-    matches!(mdcap_library::capture_by_id(root, id), Ok(Some(c)) if c.kind == CaptureKind::Screenshot)
-}
-pub fn run(args: Vec<OsString>) -> i32 {
-    let [flag, id] = args.as_slice() else {
-        return mdcap_proto::exit::BAD_ARGUMENTS;
-    };
-    let Some(id) = id.to_str().and_then(CaptureId::parse) else {
-        return mdcap_proto::exit::BAD_ARGUMENTS;
+fn open_args(args: &[OsString]) -> Option<(CaptureId, Option<PathBuf>)> {
+    let (flag, id, library) = match args {
+        [flag, id] => (flag, id, None),
+        [flag, id, option, dir] if option == "--library" => (flag, id, Some(PathBuf::from(dir))),
+        _ => return None,
     };
     if flag != "--open" {
+        return None;
+    }
+    Some((CaptureId::parse(id.to_str()?)?, library))
+}
+pub fn run(args: Vec<OsString>) -> i32 {
+    let Some((id, library)) = open_args(&args) else {
         return mdcap_proto::exit::BAD_ARGUMENTS;
-    }
-    let root = mdcap_library::default_root();
-    if root.as_ref().is_ok_and(|root| is_screenshot(root, id)) {
-        eprintln!("screenshot editor not built yet");
-        return mdcap_proto::exit::OK;
-    }
+    };
+    let root = library.map_or_else(mdcap_library::default_root, Ok);
     let dark = platform::system_is_dark();
     let shell = Shell {
         id,
@@ -1473,7 +1519,6 @@ pub fn run(args: Vec<OsString>) -> i32 {
         pal: if dark { DARK } else { LIGHT },
         hover: None,
         pressed: None,
-        worker: None,
         transport: Transport::default(),
         thumbs: strip::Thumbs::default(),
         saver: None,
@@ -2334,37 +2379,29 @@ mod tests {
         ));
     }
     #[test]
-    fn closing_joins_the_index_worker() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-        let finished = Arc::new(AtomicBool::new(false));
-        let done = finished.clone();
-        let worker = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            done.store(true, Ordering::SeqCst);
-        });
-        let shell = Shell {
-            id: CaptureId::new(0, 0),
-            root: Ok(PathBuf::new()),
-            cancel: Arc::new(AtomicBool::new(false)),
-            state: State::Loading,
-            pal: LIGHT,
-            hover: None,
-            pressed: None,
-            worker: Some(worker),
-            transport: Transport::default(),
-            thumbs: strip::Thumbs::default(),
-            saver: None,
-            grab: None,
-            note: None,
-            save_error: None,
-            cuts_dir: None,
-            unreadable: false,
-        };
-        drop(shell);
-        assert!(finished.load(Ordering::SeqCst));
+    fn open_accepts_an_explicit_library() {
+        let id = CaptureId::new(42, 0);
+        let args = [
+            "--open".into(),
+            id.to_string().into(),
+            "--library".into(),
+            "custom library".into(),
+        ];
+        assert_eq!(open_args(&args), Some((id, Some(PathBuf::from("custom library")))));
+        assert_eq!(open_args(&args[..2]), Some((id, None)));
+        assert_eq!(open_args(&args[..3]), None);
+    }
+    #[test]
+    fn unverified_clip_with_part_waits_for_recovery() {
+        let f = Fixture::new();
+        let id = CaptureId::new(42, 0);
+        f.add(id, include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"));
+        let path = mdcap_library::recording_clip(&f.0, id).unwrap().unwrap();
+        fs::write(path.with_file_name(mdcap_library::PART_FILE), b"source part").unwrap();
+        assert!(matches!(
+            load(&f.0, id, Arc::new(AtomicBool::new(false))),
+            State::Unfinished
+        ));
     }
     #[test]
     fn errors_render_in_both_palettes() {
@@ -2466,7 +2503,6 @@ mod tests {
         let f = Fixture::new();
         let shot = CaptureId::new(40, 0);
         f.add_kind(shot, b"", CaptureKind::Screenshot);
-        assert!(is_screenshot(&f.0, shot));
         assert!(mdcap_library::recording_clip(&f.0, shot).unwrap().is_none());
         assert!(matches!(
             load(&f.0, shot, Arc::new(AtomicBool::new(false))),
@@ -2519,16 +2555,6 @@ mod tests {
         assert!(reader.read(&mut [0; 1]).is_err());
         assert!(reader.seek(SeekFrom::Start(0)).is_err());
         let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        let worker = std::thread::spawn(move || {
-            let mut reader = CancelReader {
-                inner: std::io::Cursor::new(vec![0; 64]),
-                cancel: worker_cancel,
-            };
-            while reader.seek(SeekFrom::Start(0)).is_ok() {
-                std::thread::yield_now();
-            }
-        });
         let shell = Shell {
             id: CaptureId::new(0, 0),
             root: Ok(PathBuf::new()),
@@ -2537,7 +2563,6 @@ mod tests {
             hover: None,
             pressed: None,
             cancel: cancel.clone(),
-            worker: Some(worker),
             transport: Transport::default(),
             thumbs: strip::Thumbs::default(),
             saver: None,
@@ -2602,9 +2627,10 @@ mod tests {
         let (_, info) = read_movie(&mut std::io::Cursor::new(data)).unwrap();
         let info = info.unwrap();
         assert!(info.lost_bytes > 0);
+        assert!(info.warning().unwrap().contains("incomplete end of file"));
     }
     #[test]
-    fn failed_fragment_retry_keeps_the_original_format_error() {
+    fn fragment_retry_reports_the_io_error() {
         struct FailsOnRetry {
             inner: std::io::Cursor<&'static [u8]>,
             seeks: usize,
@@ -2628,14 +2654,12 @@ mod tests {
             inner: std::io::Cursor::new(b"not an mp4"),
             seeks: 0,
         };
-        let expected =
-            mdcap_mux::reader::read_index(&mut std::io::Cursor::new(b"not an mp4")).unwrap_err();
         let actual = match read_movie(&mut file) {
             Err(e) => e,
             Ok(_) => panic!("expected failure"),
         };
-        assert_eq!(actual.to_string(), expected.to_string());
-        assert_eq!(actual.kind(), expected.kind());
+        assert_eq!(actual.to_string(), "retry");
+        assert_eq!(actual.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(file.seeks, 3);
     }
 }
