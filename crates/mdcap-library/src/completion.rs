@@ -415,7 +415,7 @@ fn export_with(
     };
     if let Some(previous) = intent.take() {
         let saved = previous.destination.as_deref().unwrap_or(&destination);
-        let available = destination_available(saved, previous.destination_identity)?;
+        let available = destination_available(saved, previous.destination_identity);
         let stage = saved.join(&previous.stage);
         if available && owned_stage(&stage, &previous, identity)? {
             if previous.identity != INCOMPLETE
@@ -591,23 +591,10 @@ fn same_directory(a: &Path, b: &Path) -> bool {
             .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
 }
 
-fn destination_available(path: &Path, expected: Option<Identity>) -> io::Result<bool> {
-    match directory_identity(path) {
-        Ok(actual) => Ok(expected.is_none_or(|expected| expected == actual)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::NotConnected
-                    | io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::NetworkUnreachable
-                    | io::ErrorKind::HostUnreachable
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
+fn destination_available(path: &Path, expected: Option<Identity>) -> bool {
+    // A saved location may be unplugged, inaccessible or temporarily offline. Any of
+    // those failures means there is no directory identity authorizing reconciliation.
+    directory_identity(path).is_ok_and(|actual| expected.is_none_or(|expected| expected == actual))
 }
 
 fn defer_destination(
@@ -1115,7 +1102,7 @@ fn cleanup_intent(intent: &Intent) -> io::Result<bool> {
     if intent.stage_identity.is_none() && matches!(intent.identity, INCOMPLETE | UNAVAILABLE) {
         return Ok(true);
     }
-    if !destination_available(destination, intent.destination_identity)? {
+    if !destination_available(destination, intent.destination_identity) {
         return Ok(false);
     }
     remove_owned_stage(destination, intent)?;

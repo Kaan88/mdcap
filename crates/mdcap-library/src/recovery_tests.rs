@@ -168,8 +168,7 @@ impl Take {
         assert!(self.clip.is_file());
         assert!(!self.part.exists());
         assert!(!self.marker.exists());
-        assert!(self.directory.join("export.pending").is_file());
-        assert_eq!(fs::read_dir(&self.directory).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(&self.directory).unwrap().count(), 2);
     }
 
     fn assert_offered(&self, root: &Root, report: RecordingRecovery, form: Published) {
@@ -187,6 +186,12 @@ impl Take {
             )]
         );
         self.assert_clean();
+        assert!(
+            crate::pending_completions(&root.0)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == self.id && entry.export)
+        );
         assert!(root.pass(&PLENTY).recovered.is_empty());
         assert_eq!(root.finished().len(), 1);
     }

@@ -942,6 +942,7 @@ fn an_unavailable_destination_or_replacement_directory_cannot_redirect_recovery(
     );
     fs::create_dir(&f.dest).unwrap();
     assert_eq!(f.run(PLENTY).unwrap(), ExportOutcome::DeferredDestination);
+    assert_eq!(fs::read_to_string(f.root.join(LOG)).unwrap(), log);
     assert!(f.receipt().exists());
     assert!(!f.dest.join("clip.mp4").exists());
     assert_eq!(fs::read(old.join("clip.mp4")).unwrap(), CLIP);
