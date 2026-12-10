@@ -447,8 +447,13 @@ impl<'a> Index<'a> {
         .1
     }
 
-    fn next_clean_point(&self, first: usize) -> Option<usize> {
-        self.track.samples.get(first..)?.iter().position(|sample| sample.key)
+    fn next_clean_point(&self, cursor: usize, start: usize) -> Option<usize> {
+        let first = cursor.max(start.saturating_add(1));
+        self.track
+            .samples
+            .get(first..)?
+            .iter()
+            .position(|sample| sample.key)
             .map(|offset| first + offset)
     }
 
@@ -499,6 +504,7 @@ struct Run {
     selected: Option<Decoded>,
     decoder: Decoder,
     cursor: usize,
+    start: usize,
     reset: bool,
     last_picture: Option<i64>,
 }
@@ -636,6 +642,7 @@ impl<'a> Preview<'a> {
                 match run.decoder.reset(current) {
                     Ok(()) => {
                         run.cursor = cursor;
+                        run.start = cursor;
                         run.reset = false;
                     }
                     Err(_) if !current() => {
@@ -697,6 +704,7 @@ impl<'a> Preview<'a> {
         self.run = Some(Run {
             decoder,
             cursor,
+            start: cursor,
             lookahead: None,
             selected: None,
             reset: false,
@@ -744,7 +752,6 @@ impl<'a> Preview<'a> {
             if let Some(frame) = run.lookahead.take() {
                 return Ok(Some(frame));
             }
-            let before = run.cursor;
             match run.decoder.next(
                 |first| self.index.packet(&mut self.file, &mut run.cursor, first),
                 current,
@@ -758,8 +765,7 @@ impl<'a> Preview<'a> {
                     // The input callback consumes each damaged access unit once.
                     // Resume only at a clean point in the remaining decode order.
                     run.reset = true;
-                    let first = run.cursor.max(before.saturating_add(1));
-                    let Some(next) = self.index.next_clean_point(first) else {
+                    let Some(next) = self.index.next_clean_point(run.cursor, run.start) else {
                         return Ok(None);
                     };
                     let last_picture = run.last_picture;
@@ -855,6 +861,8 @@ mod tests {
         assert_eq!(index.clean_point(second_key - 1), 0);
         assert_eq!(index.clean_point(second_key), 2);
         assert_eq!(index.clean_point(i64::MAX), 2);
+        assert_eq!(index.next_clean_point(2, 0), Some(2));
+        assert_eq!(index.next_clean_point(2, 2), None);
     }
 
     #[test]
