@@ -3,6 +3,7 @@ use super::{
     header_version, needs_newline_before_append, replay, with_checksum,
 };
 use crate::ids::CaptureId;
+use std::collections::HashSet;
 
 fn id(n: u64) -> CaptureId {
     CaptureId::new(1_733_311_333_000 + n, 0)
@@ -746,4 +747,81 @@ fn resuming_from_the_replayed_highest_id_stays_above_it() {
     let highest = replayed.highest_id.expect("an id");
     let mut ids = crate::ids::Ids::resume(highest);
     assert!(ids.next(0) > highest);
+}
+
+fn used(n: u64, extra: &[&str]) -> Record {
+    Record::Used {
+        id: id(n),
+        used: true,
+        extra: extra.iter().map(ToString::to_string).collect(),
+    }
+}
+
+#[test]
+fn a_damaged_line_casts_doubt_only_on_the_captures_it_could_have_changed() {
+    // An unreadable line between two captures: the one before it may have been changed by it,
+    // the one created after it cannot have been.
+    let text = format!(
+        "{}{}{}garbage without an id\n{}{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1"])),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&used(2, &["selection=0,0,2,2"])),
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert_eq!(replayed.uncertain, HashSet::from([id(1)]));
+}
+
+#[test]
+fn a_later_intact_use_record_settles_earlier_damage() {
+    let text = format!(
+        "{}{}garbage\n{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1"])),
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert!(replayed.uncertain.is_empty());
+}
+
+#[test]
+fn a_torn_record_that_still_names_its_capture_leaves_the_others_alone() {
+    let whole = encode(&used(1, &["selection=0,0,1,1"]));
+    // Torn after the id's tab: the id field is complete.
+    let torn = &whole[..whole.find("\t1\t").unwrap() + 3];
+    let text = format!(
+        "{}{}{}{}{torn}\n",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&used(2, &["selection=0,0,2,2"])),
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert_eq!(replayed.uncertain, HashSet::from([id(1)]));
+
+    // Torn inside the id: it could have been any capture's record.
+    let inside = &whole[..whole.find('\t').unwrap() + 5];
+    let text = format!(
+        "{}{}{}{}{inside}\n",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&used(2, &["selection=0,0,2,2"])),
+    );
+    assert_eq!(replay(&text).uncertain, HashSet::from([id(1), id(2)]));
+}
+
+#[test]
+fn a_torn_header_casts_no_doubt_on_the_captures_after_it() {
+    let text = format!(
+        "#mdcap-jour\n{}",
+        encode(&created(1, CaptureKind::Screenshot))
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert!(replayed.uncertain.is_empty());
 }

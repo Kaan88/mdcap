@@ -243,6 +243,61 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
 }
 
 & {
+    # Window reuse: the owner keeps its first command line while its status file names the
+    # capture it shows now.
+    $library = Join-Path ([IO.Path]::GetTempPath()) ('mdcap-batch-window-' + [guid]::NewGuid().ToString('N'))
+    $log = Join-Path $library 'log'
+    [void][IO.Directory]::CreateDirectory($log)
+    try {
+        $canonical = [LiveBatchTree]::CanonicalDirectory($library)
+        $app = 'fixture\mdcap-app.exe'
+        $first = '00000000000000000001-0000000000000000'
+        $second = '00000000000000000002-0000000000000000'
+        $owner = '"' + $app + '" "ui" "--open" "' + $first + '" "--library" "' + $canonical + '"'
+        $script:windowFixtures = @(
+            [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = $owner; ProcessId = 31 }
+            [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = '"' + $app + '" "ui" "--open" "' + $second + '" "--library" "' + (Split-Path -Parent $canonical) + '"'; ProcessId = 32 }
+            [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = '"' + $app + '" "record" "--library" "' + $canonical + '"'; ProcessId = 33 }
+            [pscustomobject]@{ SessionId = 4; ExecutablePath = $app; CommandLine = $owner; ProcessId = 34 }
+            [pscustomobject]@{ SessionId = 3; ExecutablePath = 'other\mdcap-app.exe'; CommandLine = $owner; ProcessId = 35 }
+        )
+        function Get-CimInstance {
+            [CmdletBinding()] param($ClassName, $Filter)
+            $script:windowFixtures
+        }
+        function Set-Selection([int]$ProcessId, [string]$Value) {
+            [IO.File]::WriteAllText((Join-Path $log "main-window-$ProcessId.txt"), "selected=$Value`n")
+        }
+        Assert-Equal (@(Get-ProductMainWindows 3 $app $library).ProcessId -join ',') 31 'only the live main window of this session, executable and library'
+        # A stale file of a process that is not a live main window names the expected capture.
+        Set-Selection 99 $second
+        Set-Selection 32 $second
+        Set-Selection 31 '-'
+        Assert-Equal (Get-ProductMainWindowSelection $library 31) $null 'nothing loaded yet'
+        $failure = $null
+        try { [void](Wait-ProductMainWindowSelection 3 $app $library $second 250) } catch { $failure = $_.Exception.Message }
+        Assert-Equal $failure "Expected one main window showing $second. Found PID 31 selected=-." 'a stale or foreign status file is not the owner selection'
+        Set-Selection 31 $first
+        $failure = $null
+        try { [void](Wait-ProductMainWindowSelection 3 $app $library $second 250) } catch { $failure = $_.Exception.Message }
+        Assert-Equal $failure "Expected one main window showing $second. Found PID 31 selected=$first." 'the first take is not the second'
+        # The reused window now shows the second take; its command line still names the first.
+        Set-Selection 31 $second
+        $reused = Wait-ProductMainWindowSelection 3 $app $library $second 250
+        Assert-Equal $reused.ProcessId 31 'the reused window is recognised by its published selection'
+        Assert-Equal ($reused.CommandLine -like "*$first*") $true 'the reused window keeps its original command line'
+        # A second window for the same library is a reuse failure even when it shows the take.
+        $script:windowFixtures += [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = '"' + $app + '" "ui" "--open" "' + $second + '"'; ProcessId = 36 }
+        Set-Selection 36 $second
+        $failure = $null
+        try { [void](Wait-ProductMainWindowSelection 3 $app $library $second 250) } catch { $failure = $_.Exception.Message }
+        Assert-Equal ($failure -like 'Expected one main window*PID 31*PID 36*') $true 'two windows for one library fail the reuse check'
+    } finally {
+        [IO.Directory]::Delete($library, $true)
+    }
+}
+
+& {
     function Get-ItemProperty {
         [CmdletBinding()] param([string]$LiteralPath)
         switch -Wildcard ($LiteralPath) {

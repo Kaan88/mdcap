@@ -855,6 +855,25 @@ starts on the newest capture or an empty state. Open preserves the active select
 window. Explicit capture IDs select their row after a pending trim save succeeds. The screenshot
 viewer reads the committed SDR image or crops the durable original using the saved selection.
 Copy and Save As require a confirmed selection with current journal and geometry records.
+A capture's `created` record carries the original's whole rectangle (`region=x,y,w,h`, origin
+included) under the journal checksum. The viewer crops by that rectangle, refuses a `meta.txt`
+that disagrees with it, and checks it again immediately before each output. Whether a picture
+may be output is a state the viewer shows: a view-only picture has Copy and Save As disabled
+and the reason in its status line. View-only are an unused original (the whole desktop of a
+capture that was never confirmed, including a crash-recovered one), a crop taken by an older
+mdcap whose desktop origin or corner geometry is not in the journal, and a capture that a
+damaged journal line may have changed. A damaged line casts doubt only on captures it could
+have changed: it names its capture when its id field is whole, it cannot have changed a capture
+created after it, and a later intact `used` record settles it. The partial-history warning
+stays for the whole library.
+At most two screenshot decodes run at once, counting thumbnails; an abandoned load stops
+between rows, and a load whose history entry was superseded is repeated from the current entry
+instead of being shown.
+One window serves a library and instance, found by the library directory's identity (its
+case-preserving canonical path on a volume without file ids). Launches and the window, and the
+window and the resident, must be the same build: a mismatch shows "mdcap was updated; restart
+it" instead of waiting. The window waits while the resident reports a capture, and at most five
+seconds for a resident that does not answer.
 Its image-space transform is shared by the raster and future annotation objects. The grid, settings,
 annotation objects and crop-edit controls below describe later work.
 

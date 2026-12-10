@@ -143,9 +143,12 @@ The product harness saves resident log excerpts and standby status per
 case. It checks recorded start routes, delivered tray and hotkey input,
 picker retirement, a fresh ready standby PID, one
 Created/Finished ID and one byte-identical journaled Videos copy per
-successful take, full MP4 decode, and the automatic editor command line
-for the matching ID. The back-to-back case verifies both clips and the
-newest editor. Cancel must report Done(Cancelled) with no new recording
+successful take, full MP4 decode, and that exactly one main window of
+the library publishes the matching ID as its selection (see
+[Querying the main window selection](#querying-the-main-window-selection)).
+The back-to-back case verifies both clips and that the window opened for
+the first take is reused for the second: its command line still names the
+first take, its status file the second. Cancel must report Done(Cancelled) with no new recording
 or Videos copy. The input log shows delivery of the key or menu selection.
 The operator verifies whether the requested control actually stopped the take.
 If it failed, enter `failed` at the prompt before using another control. On
@@ -438,7 +441,7 @@ outcome, or REVIEW with the observed behavior and capture ID. Use
 | Stage | What to verify on the laptop |
 | --- | --- |
 | `main-window-empty-library` | Open mdcap from the tray with an empty library. The recent strip and the empty message appear. Take a screenshot and use Open again. The screenshot appears in the same window. |
-| `main-window-populated-library` | Include an old unused screenshot, a committed exact PNG, an original-only screenshot with an offset selection and a recovered MP4. Verify newest-first order, thumbnails or appropriate placeholders, selection after scrolling, and the recording duration badge. Compare Copy and Save As PNG to the confirmed pixels, including transparent gaps, and compare the original file hash before and after viewing. An unused screenshot can be viewed when its journal is intact and must refuse Copy and Save As. A legacy original-only shot without confirmed corner geometry also remains view-only. In the disposable library, remove or damage an asset and verify the pane reports it while other items still open. |
+| `main-window-populated-library` | Include an old unused screenshot, a committed exact PNG, an original-only screenshot with an offset selection and a recovered MP4. Verify newest-first order, thumbnails or appropriate placeholders, selection after scrolling, and the recording duration badge. Compare Copy and Save As PNG to the confirmed pixels, including transparent gaps, and compare the original file hash before and after viewing. An unused screenshot can be viewed and shows Copy and Save As disabled with the reason in the status line. A legacy original-only crop without a journaled desktop origin or confirmed corner geometry is view-only in the same way, and so is a capture next to a damaged journal line, while captures taken after the damage keep both outputs. In the disposable library, remove or damage an asset and verify the pane reports it while other items still open. |
 | `main-window-repeated-open` | Open twice quickly, then select a different item, minimize, and choose Open again. Verify one main window for the library and instance, restored with its selection intact. Repeat with a direct open-by-ID and verify the requested item is selected in that window. |
 | `main-window-thumbnail-and-key-edit` | Click a quiet screenshot thumbnail after it appears. Verify the viewer opens the matching capture. Repeat using Ctrl+E after selecting a region and with a per-key Open editor action. Verify wheel zoom, drag pan, Fit and PNG output. |
 | `main-window-foreground-and-deferral` | With another app active, verify an ordinary capture keeps that app in front. Use tray Open and verify the window comes forward. Finish a recording or request Edit while a later capture is active, and verify the editor waits for capture to finish. Verify a recovered clip from the tray selects the same window once capture is idle. |
@@ -447,10 +450,19 @@ outcome, or REVIEW with the observed behavior and capture ID. Use
 ### Querying the main window selection
 
 A running main window publishes its acknowledged selection in
-`<library>\log\main-window-<pid>.txt`. Use the PID of the owning main window,
-such as `MainWindowHandle`'s process ID, in the same session and library. Read
+`<library>\log\main-window-<pid>.txt`. Use the PID of the owning main window:
+the one live `mdcap-app ui` process of the session, executable and library (a
+launch that reached an open window has already exited). Read
 `selected=<capture-id>` and compare it to the expected library ID. Poll during
 a switch because `selected=-` means no capture has been loaded yet. The file
-is replaced atomically and removed on normal close. Ignore files whose PID
-has no matching live main window. After a second take, the owner can retain
-the original process command line while this file reports the newer ID.
+is written through a uniquely named temporary file and renamed into place, and
+the window removes its own file on normal close. Ignore files whose PID has no
+matching live main window. After a second take, the owner retains the original
+process command line while this file reports the newer ID.
+
+The product recording route checks reuse this way: after each take
+`Wait-ProductMainWindowSelection` waits for exactly one main window of the
+library whose status file names the newest take, and writes its PID, selection
+and original command line to `<case>-editor.txt`. A second window for the same
+library fails the case, as does a window that never selects the take.
+`scripts/live-batch-unit.ps1` covers the check with fixtures.

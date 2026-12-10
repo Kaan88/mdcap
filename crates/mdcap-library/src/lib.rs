@@ -848,7 +848,9 @@ fn store_with(
                     app: f.app.clone(),
                     title: f.title.clone(),
                     taken: "gdi-sdr".into(),
-                    extra: vec![],
+                    // The original's whole rectangle, origin included, under the record's
+                    // checksum: a viewer crops by it and never by `meta.txt` alone.
+                    extra: vec![format!("region={}", rect_text(shot.bounds))],
                 },
                 unused(id),
             ],
@@ -2356,9 +2358,13 @@ fn read_captures(root: &Path) -> io::Result<journal::Replayed> {
 
 mod history;
 pub use history::{
-    History, HistoryEntry, ScreenshotSource, history, history_entry, load_screenshot,
-    screenshot_picture, thumbnail_picture, verify_screenshot_output,
+    History, HistoryEntry, Output, ScreenshotSource, ViewOnly, history, history_entry,
+    load_screenshot, screenshot_picture, thumbnail_picture, verify_screenshot_output,
 };
+#[cfg(windows)]
+mod status;
+#[cfg(windows)]
+pub use status::{StatusFile, library_identity};
 
 /// Finds the candidate clip path for a live recording in the local-date tree.
 /// The file may not have been published yet.
