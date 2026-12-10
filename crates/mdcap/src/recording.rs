@@ -125,9 +125,7 @@ impl RecordingView {
             ) => Some((
                 3,
                 Notice {
-                    text: format!(
-                        "Recording failed: could not {operation}. Details are in the log."
-                    ),
+                    text: "Recording failed. Details are in the log.".into(),
                     detail: Some(diagnostic(operation, detail, *code)),
                 },
             )),
@@ -423,13 +421,23 @@ mod tests {
         s.phase = Phase::Failed;
         s.sequence += 1;
         let notice = view.update(s.clone(), 1).unwrap();
-        assert_eq!(
-            notice.text,
-            "Recording failed: could not encode. Details are in the log."
-        );
+        assert_eq!(notice.text, "Recording failed. Details are in the log.");
         assert!(notice.detail.unwrap().contains("secret diagnostic"));
         s.sequence += 1;
         assert!(view.update(s, 2).is_none());
+    }
+    #[test]
+    fn technical_operation_stays_in_log_not_user_message() {
+        let mut view = RecordingView::default();
+        let mut value = status(Phase::Failed);
+        value.reason = Some(Reason::Diagnostic {
+            operation: "QPC".into(),
+            detail: "clock failed".into(),
+            code: None,
+        });
+        let notice = view.update(value, 0).unwrap();
+        assert!(!notice.text.contains("QPC"));
+        assert!(notice.detail.unwrap().contains("QPC"));
     }
 
     #[test]
