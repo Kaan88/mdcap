@@ -637,7 +637,6 @@ pub(crate) fn create_device(
     }
 }
 
-/// Starts the borderless access request without waiting, when asked.
 /// Asks for every composed picture. Without this WGC delivers at most about 60 pictures a
 /// second, on a 144 Hz display every third composition: the pacer's 120 and display rates
 /// would be out of reach, and a change could be stamped up to two refreshes after it was
@@ -647,6 +646,7 @@ pub(crate) fn every_composition(session: &GraphicsCaptureSession) {
     let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 }
 
+/// Starts the borderless access request without waiting, when asked.
 pub(crate) fn request_border(hide_border: bool) -> (BorderOutcome, Option<Pending>) {
     if hide_border {
         match GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {

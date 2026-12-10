@@ -460,6 +460,16 @@ fn check_av(path: &Path, movie: &Movie, xy: i32, early: bool, reference: &Refere
             leading_peak > 30,
             "pre-existing playback should survive the gate"
         );
+        // The priming packet is not kept (no edit list), so the decoder starts cold: report
+        // how the first 1,024-sample block compares with the next.
+        let rms = |block: &[i16]| {
+            (block.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / block.len() as f64).sqrt()
+        };
+        println!(
+            "{label}: first AAC block RMS {:.1}, second {:.1}",
+            rms(&pcm[..1024]),
+            rms(&pcm[1024..2048])
+        );
     } else {
         assert!(
             leading_peak <= 2,

@@ -1,7 +1,7 @@
 //! Capture, pacing, encoding and durable fragment submission on the media worker.
 
 use super::*;
-use audio::{Audio, Reorder};
+use audio::{Audio, Message, Reorder, SoundLoss};
 use display::{Change, DisplayWatch};
 use mdcap_capture::Clock;
 use mdcap_media::{
@@ -36,7 +36,7 @@ pub(super) struct Pipeline {
     pacer: Pacer,
     output: Output,
     audio: Option<Audio>,
-    audio_warning: Option<Reason>,
+    sound_lost: SoundLoss,
     reorder: Reorder,
     clock: Clock,
     gate: Option<u64>,
@@ -48,6 +48,7 @@ pub(super) struct Pipeline {
     missed_keys: u64,
     drops: RecordingDrops,
     recovered_credits: u64,
+    converted: u64,
     border_reported: bool,
     #[cfg(test)]
     encoder_fault: bool,
@@ -113,7 +114,7 @@ impl Pipeline {
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
         // A sound request the machine cannot honour (no endpoint, no AAC encoder, a hung
         // audio stack) warns and continues as a video-only take instead of failing Accept.
-        let (audio, audio_warning) = match (options.sound == Sound::System)
+        let (audio, sound_lost) = match (options.sound == Sound::System)
             .then(|| Audio::prepare(clock))
             .transpose()
         {
@@ -151,7 +152,7 @@ impl Pipeline {
             pacer: Pacer::new(ceiling).expect("positive FPS"),
             output: Output::new(mux, file, events),
             audio,
-            audio_warning,
+            sound_lost: SoundLoss::new(sound_lost),
             reorder: Reorder::default(),
             clock,
             gate: None,
@@ -164,6 +165,7 @@ impl Pipeline {
             missed_keys: 0,
             drops: RecordingDrops::default(),
             recovered_credits: 0,
+            converted: 0,
             border_reported: false,
             #[cfg(test)]
             encoder_fault: hooks.encoder_fault(),
@@ -185,8 +187,11 @@ impl CapturePipeline for Pipeline {
                     .unwrap_or_else(|| diagnostic("start capture", error))
             }
         })?;
-        if let Some(audio) = &mut self.audio {
-            audio.start(self.clock, gate)?;
+        // A sound worker that died before the gate costs the sound, not the take.
+        if let Some(audio) = &mut self.audio
+            && let Err(reason) = audio.start(self.clock, gate)
+        {
+            self.lose_sound(reason);
         }
         self.gate = Some(gate);
         self.encoder_pending = true;
@@ -250,12 +255,16 @@ impl CapturePipeline for Pipeline {
                 return Ok(true);
             };
             let decision = self.pacer.offer(time);
-            // Tick may encode the last ceiling-skipped picture if the screen holds.
+            // Tick may encode the last ceiling-skipped picture if the screen holds, so every
+            // newer picture is converted, also the ones the ceiling skips. Converting is the
+            // cheapest way to keep it: one FP16 to NV12 pass costs less GPU time than a raw
+            // copy of the FP16 picture (R15 review measurement in docs/recorder-plan.md).
             if self
                 .latest
                 .as_ref()
                 .is_none_or(|latest| frame.qpc > latest.qpc)
             {
+                self.converted += 1;
                 self.latest = Some(
                     self.converter
                         .convert(&frame, self.white)
@@ -275,6 +284,8 @@ impl CapturePipeline for Pipeline {
         {
             self.border_reported = true;
             notify(WorkerEvent::Warning(Some(warning)));
+            self.sound_lost.overwritten();
+            self.report_audio_warning(notify);
         }
         if let Some(emit) = emit {
             self.submit(emit, INPUT_CREDIT_WAIT)?;
@@ -316,15 +327,16 @@ impl CapturePipeline for Pipeline {
             && self.output.has_video()
             && let Err(reason) = audio.drain(|packet| self.output.push_audio(&packet))
         {
-            self.audio_warning = Some(reason);
+            self.lose_sound(reason);
         }
         self.report_audio_warning(notify);
         self.flush_reorder()?;
         self.output.finish(Some(end))?;
         self.report(elapsed, notify);
         eprintln!(
-            "record: {} source frames, {} submitted, {} checkpoint key misses, pacing {:?}, drops {:?}, {} WGC coalesces, {} recovered credits over {:.3} s",
+            "record: {} source frames, {} converted, {} submitted, {} checkpoint key misses, pacing {:?}, drops {:?}, {} WGC coalesces, {} recovered credits over {:.3} s",
             self.source.stats().frames,
+            self.converted,
             self.accepted,
             self.missed_keys,
             self.pacer.counters(),
@@ -465,18 +477,18 @@ impl Pipeline {
         // Fixed work per step even when the audio worker is catching up.
         for _ in 0..32 {
             let reason = match audio.packets.try_recv() {
-                Ok(Ok(packet)) => {
+                Ok(Message::Packet(packet)) => {
                     self.reorder.audio_packet(&packet);
                     self.output.push_audio(&packet);
                     continue;
                 }
-                Ok(Err(reason)) => reason,
-                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(Message::Failed(reason)) => reason,
+                // Only after stop; `drain` reads it.
+                Ok(Message::Done) | Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) if self.gate.is_none() => return,
                 Err(error) => diagnostic("audio worker", error),
             };
-            self.audio_warning = Some(reason);
-            self.audio = None;
+            self.lose_sound(reason);
             return;
         }
     }
@@ -488,8 +500,14 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Continues the take without sound and remembers why.
+    fn lose_sound(&mut self, reason: Reason) {
+        self.audio = None;
+        self.sound_lost.lose(reason);
+    }
+
     fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
-        if let Some(reason) = self.audio_warning.take() {
+        if let Some(reason) = self.sound_lost.report() {
             notify(WorkerEvent::Warning(Some(reason)));
         }
     }

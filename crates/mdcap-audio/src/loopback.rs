@@ -82,9 +82,10 @@ pub struct Loopback {
     origin: u64,
     rate: u32,
     delivery_latency: Duration,
+    period: Duration,
 }
 
-type Ready = Result<(u64, u32, Duration), String>;
+type Ready = Result<(u64, u32, Duration, Duration), String>;
 
 impl Loopback {
     /// `Ok(None)` for `Source::Off`, without touching the audio system.
@@ -116,7 +117,7 @@ impl Loopback {
                 })?
         };
         match ready_rx.recv() {
-            Ok(Ok((origin, rate, delivery_latency))) => Ok(Some(Loopback {
+            Ok(Ok((origin, rate, delivery_latency, period))) => Ok(Some(Loopback {
                 stop,
                 thread: Some(thread),
                 failure,
@@ -125,6 +126,7 @@ impl Loopback {
                 origin,
                 rate,
                 delivery_latency,
+                period,
             })),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -147,9 +149,15 @@ impl Loopback {
         self.rate
     }
 
-    /// Conservative delivery allowance for idle padding and the final capture drain.
+    /// The longest a captured frame can wait before delivery: the whole endpoint buffer plus
+    /// one device period. An upper bound; the recorder measures the actual delay.
     pub fn delivery_latency(&self) -> Duration {
         self.delivery_latency
+    }
+
+    /// The engine's device period, the spacing of capture events.
+    pub fn device_period(&self) -> Duration {
+        self.period
     }
 
     pub fn level(&self) -> Arc<Level> {
@@ -302,7 +310,7 @@ fn capture(
         let _ = ready.send(Err(e.to_string()));
         return Err(e.into());
     }
-    let _ = ready.send(Ok((origin, fmt.sample_rate, latency)));
+    let _ = ready.send(Ok((origin, fmt.sample_rate, latency, period)));
 
     let run = (|| -> AudioResult<()> {
         let mut last_delivery = Instant::now();

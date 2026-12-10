@@ -419,3 +419,42 @@ fn a_header_with_more_than_eight_tracks_is_refused() {
     assert!(s.movie.is_none());
     assert_eq!(s.problem, Some("the header has no usable track"));
 }
+
+#[test]
+fn an_audio_track_that_never_gets_a_packet_scans_and_rewrites() {
+    // The recorder declares the AAC track before the gate; sound can fail before its first
+    // packet and the take continues with video alone.
+    let fr = frames(Codec::H264, 60, 15, 30, false);
+    let mut w = FragmentWriter::new(
+        VideoFormat {
+            codec: Codec::H264,
+            colour: Default::default(),
+        },
+        Some(&ASC[..]),
+        Cutting::After(1_000_000),
+    )
+    .unwrap();
+    let mut file = Vec::new();
+    for f in &fr {
+        file.extend(
+            w.push_video(VideoSample {
+                data: &f.data,
+                time: f.time,
+                decode_time: None,
+                key: f.key,
+                cut_here: f.key,
+            })
+            .unwrap(),
+        );
+    }
+    file.extend(w.finish(None));
+    let s = scan(&file);
+    assert_eq!(s.problem, None);
+    let index = s.movie.unwrap();
+    assert_eq!(index.tracks.len(), 2);
+    assert!(index.tracks[1].samples.is_empty());
+    assert_eq!(index.tracks[0].samples.len(), fr.len());
+    let plain = progressive(&index).unwrap().assemble(&file).unwrap();
+    assert_eq!(table_samples(&plain, 0).len(), fr.len());
+    assert!(table_samples(&plain, 1).is_empty());
+}
