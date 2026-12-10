@@ -130,32 +130,36 @@ fn copy_image(
     }
 }
 
-/// Process private bytes and this process's GPU memory use, for the profile line.
-fn memory_use(adapter: &IDXGIAdapter1) -> Option<(i64, i64)> {
+/// Process private bytes and this process's local (dedicated) and non-local (shared) GPU
+/// memory use, for the profile line.
+fn memory_use(adapter: &IDXGIAdapter1) -> Option<[i64; 3]> {
     // SAFETY: The adapter is live; QueryVideoMemoryInfo writes the local structures.
     unsafe {
         let adapter: IDXGIAdapter3 = adapter.cast().ok()?;
-        let mut gpu = 0;
-        for group in [
+        let mut gpu = [0; 2];
+        for (used, group) in gpu.iter_mut().zip([
             DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
             DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-        ] {
+        ]) {
             let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             adapter.QueryVideoMemoryInfo(0, group, &mut info).ok()?;
-            gpu += info.CurrentUsage as i64;
+            *used = info.CurrentUsage as i64;
         }
         let (private, _) = desktop::process_usage(std::process::id()).ok()?;
-        Some((private as i64, gpu))
+        Some([private as i64, gpu[0], gpu[1]])
     }
 }
 
-type Memory = Option<((i64, i64), (i64, i64))>;
+type Memory = Option<([i64; 3], [i64; 3])>;
 
 /// Adds the change between two [`memory_use`] samples to a running total.
-fn add(total: Option<(i64, i64)>, change: Memory) -> Option<(i64, i64)> {
-    let ((p0, g0), (p1, g1)) = change?;
-    let (private, gpu) = total.unwrap_or_default();
-    Some((private + p1 - p0, gpu + g1 - g0))
+fn add(total: Option<[i64; 3]>, change: Memory) -> Option<[i64; 3]> {
+    let (before, after) = change?;
+    let mut total = total.unwrap_or_default();
+    for ((sum, b), a) in total.iter_mut().zip(before).zip(after) {
+        *sum += a - b;
+    }
+    Some(total)
 }
 
 /// What the standby start's image copy cost, reported with the key-time decision.
@@ -167,10 +171,10 @@ struct PrimeCost {
     /// HDR outputs with a startup copy, and HDR outputs tried.
     copied: u32,
     tried: u32,
-    /// Process private bytes and GPU bytes added over the whole prime and by the copies alone
-    /// (MDCAP_PROFILE only).
-    memory: Option<(i64, i64)>,
-    copy_memory: Option<(i64, i64)>,
+    /// Process private bytes, local and non-local GPU bytes added over the whole prime and by
+    /// the copies alone (MDCAP_PROFILE only).
+    memory: Option<[i64; 3]>,
+    copy_memory: Option<[i64; 3]>,
 }
 
 struct Adapter {
@@ -677,8 +681,10 @@ impl KeyFrame {
             cost.tried
         );
         for (name, memory) in [("prime", cost.memory), ("prime_copy", cost.copy_memory)] {
-            if let Some((private, gpu)) = memory {
-                words += &format!(" {name}_private_bytes={private} {name}_gpu_bytes={gpu}");
+            if let Some([private, local, shared]) = memory {
+                words += &format!(
+                    " {name}_private_bytes={private} {name}_gpu_local_bytes={local} {name}_gpu_nonlocal_bytes={shared}"
+                );
             }
         }
         words
