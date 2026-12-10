@@ -25,3 +25,8 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gd
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+
+# Winit requires the process's main thread. The ignored unit test launches this runner.
+[[test]]
+name = "preview_sound_live"
+harness = false
