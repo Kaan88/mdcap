@@ -810,6 +810,21 @@ impl App {
         });
     }
 
+    /// A notice from the completion process. It yields to a balloon already on screen, so a
+    /// recording's stop notice is never covered by "the copy could not be made".
+    fn completion_notice(&mut self, text: &str) {
+        self.log.line(&format!("recording: {text}"));
+        self.balloons.notify_behind(
+            Balloon {
+                text: text.into(),
+                warning: true,
+                open: None,
+            },
+            now_ms(),
+        );
+        self.present_balloon();
+    }
+
     fn queue_balloon(&mut self, notice: Balloon) {
         self.balloons.notify(notice);
         self.present_balloon();
@@ -820,7 +835,7 @@ impl App {
         if self.icon_added {
             let hwnd = self.hwnd;
             self.balloons
-                .present(|notice| Self::show_balloon(hwnd, notice));
+                .present(now_ms(), |notice| Self::show_balloon(hwnd, notice));
         }
     }
 
@@ -862,8 +877,11 @@ impl App {
             if let Some(id) = self.balloons.click() {
                 self.open_recovered(id);
             }
+            // A notice held back for the clicked balloon can be shown now.
+            self.present_balloon();
         } else {
             self.balloons.dismiss();
+            self.present_balloon();
         }
     }
 
@@ -1015,6 +1033,12 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
+        Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
+            if let Some(text) = crate::recording::completion_text(&request) {
+                app.completion_notice(text);
+            }
+        })
+        .is_some(),
     }
 }
 

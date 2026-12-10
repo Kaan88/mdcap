@@ -81,7 +81,15 @@ fn recover(root: &Path, instance: Option<&str>, out: &mut impl Write) -> io::Res
     // A recorder can start after the probes. R3b's exclusive per-take marker lease is the
     // authority for each take, including takes held in another instance or Windows session.
     let report = recover_recordings(root, &SystemFreeSpace, Instant::now() + BUDGET)?;
+    // A recovered clip is completed like any other, in the process of its own and at low
+    // priority. Nobody asked to see it, so no editor opens; the tray offers it instead.
     for item in report.recovered {
+        if let Err(error) = crate::completion::spawn(root, item.id, instance, false) {
+            emit(
+                out,
+                Event::Diagnostic(format!("{}: cannot start completion: {error}", item.id)),
+            )?;
+        }
         let label = mdcap_library::local_fields(item.id.time_ms()).map_or_else(
             |_| item.id.to_text(),
             |local| {

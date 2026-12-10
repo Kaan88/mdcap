@@ -995,7 +995,7 @@ fn recorder_keeps_serving_when_start_signal_creation_fails() {
         let root = root.clone();
         let instance = instance.clone();
         thread::spawn(move || {
-            serve_with(&root, Some(&instance), |root, _| {
+            serve_with(&root, Some(&instance), None, |root, _| {
                 Ok(FakeWorker {
                     root: root.to_owned(),
                     lease: None,
@@ -1061,7 +1061,7 @@ fn pipe_end_to_end() {
         let root = root.clone();
         let instance = instance.clone();
         thread::spawn(move || {
-            serve_with(&root, Some(&instance), |root, _| {
+            serve_with(&root, Some(&instance), None, |root, _| {
                 Ok(FakeWorker {
                     root: root.to_owned(),
                     lease: None,
@@ -1148,8 +1148,8 @@ fn a_broken_pipe_during_discard_confirmation_keeps_the_recording() {
     let server = {
         let root = root.clone();
         thread::spawn(move || {
-            serve_with(&root, Some(&instance), |root, updates| {
-                video::Worker::spawn_fixture(root, updates, None)
+            serve_with(&root, Some(&instance), None, |root, updates| {
+                video::Worker::spawn_fixture(root, updates, None, None)
             })
         })
     };
@@ -1254,13 +1254,23 @@ impl MediaTake {
     }
 
     fn start_in(root: PathBuf, display: Option<u64>, fault: Option<video::InjectedFault>) -> Self {
+        Self::start_with(root, display, fault, None)
+    }
+
+    /// The same, with a hand-off that stands in for the completion process.
+    fn start_with(
+        root: PathBuf,
+        display: Option<u64>,
+        fault: Option<video::InjectedFault>,
+        launcher: Option<Launcher>,
+    ) -> Self {
         use mdcap_model::recording::FrameRate;
 
         let (tx, updates) = mpsc::sync_channel(MAX_INPUTS);
         let worker = if display.is_some() {
-            video::Worker::spawn_fault(&root, tx, fault.unwrap())
+            video::Worker::spawn_fault(&root, tx, fault.unwrap(), launcher)
         } else {
-            video::Worker::spawn_fixture(&root, tx, fault)
+            video::Worker::spawn_fixture(&root, tx, fault, launcher)
         }
         .unwrap();
         let mut take = Self {
@@ -1383,6 +1393,43 @@ fn stop_waits_for_slow_sink_and_publishes_every_sample() {
     let track = movie.video().unwrap();
     assert_eq!(track.samples.len(), 4);
     assert_eq!(track.end_100ns(), 6_000_000);
+    take.complete();
+}
+
+#[test]
+fn a_published_recording_is_reported_before_its_completion_starts() {
+    let root = scratch();
+    let (handed, start) = mpsc::channel();
+    let (release, running) = mpsc::channel();
+    let launcher: Launcher = Box::new(move |_: &Path, id: CaptureId| {
+        handed.send(id).unwrap();
+        // Completion keeps running until the test lets it finish.
+        let _ = running.recv();
+    });
+    let mut take = MediaTake::start_with(root, None, None, Some(launcher));
+    take.drive(|s, settled| settled && s.phase == Phase::Running);
+    take.stop();
+
+    // `Published` reaches the host and makes the recording Finished while completion
+    // is still running.
+    let done = take.drive(|s, _| s.phase == Phase::Finished);
+    let id = done.capture_id.unwrap();
+    assert_eq!(start.recv_timeout(Duration::from_secs(1)).unwrap(), id);
+    assert_eq!(take.host.pending, 1, "only the hand-off is still in progress");
+
+    // Once it returns the effect settles, and the recorder can exit normally.
+    release.send(()).unwrap();
+    assert_eq!(take.settled().phase, Phase::Finished);
+    take.complete();
+}
+
+#[test]
+fn a_recording_without_a_hand_off_still_publishes_and_exits() {
+    let mut take = MediaTake::start(None, None);
+    take.drive(|s, settled| settled && s.phase == Phase::Running);
+    take.stop();
+    assert_eq!(take.settled().phase, Phase::Finished);
+    take.movie();
     take.complete();
 }
 

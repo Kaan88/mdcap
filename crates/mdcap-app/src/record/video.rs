@@ -52,32 +52,41 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn spawn(root: &Path, updates: mpsc::SyncSender<Input>) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::default())
+    pub(super) fn spawn(
+        root: &Path,
+        updates: mpsc::SyncSender<Input>,
+        launcher: Launcher,
+    ) -> io::Result<Self> {
+        Self::spawn_with(root, updates, fail::Hooks::default(), Some(launcher))
     }
 
+    /// A worker on the real pipeline with one fault injected.
     #[cfg(test)]
     pub(super) fn spawn_fault(
         root: &Path,
         updates: mpsc::SyncSender<Input>,
         fault: InjectedFault,
+        launcher: Option<Launcher>,
     ) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::inject(fault))
+        Self::spawn_with(root, updates, fail::Hooks::inject(fault), launcher)
     }
 
+    /// A worker on the fixture pipeline.
     #[cfg(test)]
     pub(super) fn spawn_fixture(
         root: &Path,
         updates: mpsc::SyncSender<Input>,
         fault: Option<InjectedFault>,
+        launcher: Option<Launcher>,
     ) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::fixture(fault))
+        Self::spawn_with(root, updates, fail::Hooks::fixture(fault), launcher)
     }
 
     fn spawn_with(
         root: &Path,
         updates: mpsc::SyncSender<Input>,
         hooks: fail::Hooks,
+        launcher: Option<Launcher>,
     ) -> io::Result<Self> {
         let (send, effects) = mpsc::channel();
         let root = root.to_owned();
@@ -95,6 +104,7 @@ impl Worker {
                     drops: RecordingDrops::default(),
                     running: None,
                     published: false,
+                    launcher,
                     hooks,
                 }
                 .run(effects, updates);
@@ -163,6 +173,8 @@ struct Session {
     drops: RecordingDrops,
     running: Option<Selection>,
     published: bool,
+    /// How a published recording is handed to the completion process; `None` completes nothing.
+    launcher: Option<Launcher>,
     hooks: fail::Hooks,
 }
 
@@ -303,18 +315,14 @@ impl Session {
             }
             Effect::Finalize => {
                 self.publish()?;
-                #[cfg(test)]
-                let do_completion = !self.hooks.is_fixture();
-                #[cfg(not(test))]
-                let do_completion = true;
-                if do_completion && let Some(recording) = &self.recording {
-                    let result =
-                        super::completion::complete(&self.root, &recording.directory, recording.id);
-                    if let Err(error) = result {
-                        notify(Warning(Some(diagnostic("complete recording", error))));
-                    }
+                // The recording is durable: say so first. Its completion (thumbnail, folder
+                // copy, editor) runs in a process of its own and is never waited for here, so
+                // this effect settles at once and the recorder can exit.
+                notify(Published);
+                if let (Some(recording), Some(launcher)) = (&self.recording, &mut self.launcher) {
+                    launcher(&self.root, recording.id);
                 }
-                Some(Published)
+                None
             }
             Effect::Discard | Effect::DiscardEmpty => {
                 self.running = None;

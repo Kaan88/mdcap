@@ -467,6 +467,26 @@ pub fn start_role(app: &Path, args: &[String]) -> Result<u32, String> {
     Err(windows::core::Error::from_thread().message().to_string())
 }
 
+/// Waits up to `limit` for a process to end: `true` when it has ended by then. One wait on
+/// the process handle, with no polling.
+pub fn wait_exit(
+    process: &std::process::Child,
+    limit: std::time::Duration,
+) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    let milliseconds = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: the caller's live process handle is only borrowed for the duration of the wait.
+    let result = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), milliseconds) };
+    if result == WAIT_OBJECT_0 {
+        Ok(true)
+    } else if result == WAIT_TIMEOUT {
+        Ok(false)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// One argument quoted for a Windows command line when it needs it.
 pub fn quote(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
@@ -548,6 +568,34 @@ mod tests {
         let flags = limits.BasicLimitInformation.LimitFlags;
         assert!(flags.contains(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE));
         assert!(flags.contains(JOB_OBJECT_LIMIT_BREAKAWAY_OK));
+    }
+
+    #[test]
+    fn waiting_on_a_process_reports_whether_it_ended_in_time() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let mut quick = Command::new(&shell);
+        quick
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .args(["/D", "/Q", "/C", "exit", "0"]);
+        let mut quick = quick.spawn().unwrap();
+        assert!(wait_exit(&quick, Duration::from_secs(10)).unwrap());
+        assert!(quick.wait().unwrap().success());
+
+        // `/K` keeps the shell reading its (silent) input for ever.
+        let mut slow = Command::new(&shell);
+        slow.creation_flags(CREATE_NO_WINDOW.0)
+            .args(["/D", "/Q", "/K"])
+            .stdin(Stdio::piped());
+        let mut slow = slow.spawn().unwrap();
+        assert!(!wait_exit(&slow, Duration::from_millis(100)).unwrap());
+        slow.kill().unwrap();
+        slow.wait().unwrap();
+        assert!(wait_exit(&slow, Duration::ZERO).unwrap());
     }
 
     #[test]

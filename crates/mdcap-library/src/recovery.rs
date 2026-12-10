@@ -407,13 +407,13 @@ fn payload_budget_error() -> io::Error {
 
 /// Lowers the current worker thread's I/O priority for streaming only. The guard ends
 /// before any journal lock acquisition or durable publication transaction.
-struct BackgroundScan {
+pub(crate) struct BackgroundScan {
     #[cfg(windows)]
     entered: bool,
 }
 
 impl BackgroundScan {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         Self {
             #[cfg(windows)]
             entered: {

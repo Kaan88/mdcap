@@ -1,8 +1,23 @@
 //! Tray-side interpretation of recorder snapshots. No I/O or clocks are read here.
+use crate::args::Request;
 use mdcap_proto::recording::{DesiredState, Phase, Reason, Selection, SessionToken, Status};
 
 /// Flip only when the complete recording start pipeline is wired.
 pub const RECORD_START_ENABLED: bool = false;
+
+/// The balloon for a request from the completion process, which has no window of its own to
+/// show one. Each recording's completion asks at most once.
+pub fn completion_text(request: &Request) -> Option<&'static str> {
+    match request {
+        Request::CompletionLowSpace => Some(
+            "Saved in mdcap. Not copied to Videos\\Screen Recordings: not enough space. mdcap will try again next time you record.",
+        ),
+        Request::CompletionFailed => Some(
+            "Saved in mdcap. Could not copy the recording to Videos\\Screen Recordings. mdcap will try again next time you record.",
+        ),
+        _ => None,
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -50,23 +65,6 @@ impl RecordingView {
             format!("{operation}: {detail} (code {code:?})")
         };
         let notice = match (&status.phase, &status.reason, status.kept_100ns) {
-            (
-                _,
-                Some(Reason::Diagnostic {
-                    operation,
-                    detail,
-                    code,
-                }),
-                _,
-            ) if operation == "complete recording" => Some((
-                7,
-                Notice {
-                    text:
-                        "Recording saved, but completion needs attention. Details are in the log."
-                            .into(),
-                    detail: Some(diagnostic(operation, detail, *code)),
-                },
-            )),
             (
                 Phase::Failed,
                 Some(Reason::DiscardFailed {
@@ -264,7 +262,7 @@ impl RecordingView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdcap_model::recording::{AttemptId, Recorder};
+    use mdcap_model::{keytable::Mode, recording::{AttemptId, Recorder}};
     fn status(phase: Phase) -> Status {
         let mut s = Recorder::new(SessionToken(1)).status().clone();
         s.phase = phase;
@@ -309,24 +307,26 @@ mod tests {
         s.reason = Some(Reason::DiskLow { free_bytes: 100 });
         assert!(view.update(s, 1).is_none());
     }
+
     #[test]
-    fn completion_warning_is_shown_once_without_diagnostic_details() {
-        let mut view = RecordingView::default();
-        let mut s = status(Phase::Finalizing);
-        s.reason = Some(Reason::Diagnostic {
-            operation: "complete recording".into(),
-            detail: "private path".into(),
-            code: None,
-        });
-        let notice = view.update(s.clone(), 0).unwrap();
+    fn completion_requests_carry_their_own_notice_and_nothing_else_does() {
+        // A completion failure is reported by the completion process, which has no window:
+        // the resident shows the words for it.
         assert_eq!(
-            notice.text,
-            "Recording saved, but completion needs attention. Details are in the log."
+            completion_text(&Request::CompletionLowSpace).unwrap(),
+            "Saved in mdcap. Not copied to Videos\\Screen Recordings: not enough space. mdcap will try again next time you record."
         );
-        assert!(notice.detail.unwrap().contains("private path"));
-        s.sequence += 1;
-        s.phase = Phase::Finished;
-        assert!(view.update(s, 1).is_none());
+        let failed = completion_text(&Request::CompletionFailed).unwrap();
+        assert!(failed.starts_with("Saved in mdcap."), "{failed}");
+        assert!(failed.contains("Videos\\Screen Recordings"), "{failed}");
+        for other in [
+            Request::Menu,
+            Request::Quit,
+            Request::Capture(Mode::Window),
+            Request::Status(String::from("s.txt")),
+        ] {
+            assert_eq!(completion_text(&other), None);
+        }
     }
     #[test]
     fn diagnostics_only_notify_on_failure_and_hide_details() {

@@ -284,7 +284,13 @@ pub(crate) fn append_finished(
         .path
         .parent()
         .ok_or_else(|| io::Error::other("Finished clip has no directory"))?;
-    crate::mark_export_pending(directory)?;
+    // The intent is secondary to `Finished`: losing it costs the folder copy, not the recording.
+    if let Err(error) = crate::mark_export_pending(directory) {
+        crate::completion_log(
+            root,
+            &format!("Cannot mark recording {id} for export: {error}"),
+        );
+    }
     let (mut file, tail) = journal_tail(root)?;
     append(
         &mut file,

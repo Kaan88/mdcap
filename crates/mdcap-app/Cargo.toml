@@ -9,6 +9,7 @@ mdcap-model = { path = "../mdcap-model" }
 mdcap-proto = { path = "../mdcap-proto" }
 
 [target.'cfg(windows)'.dependencies]
+mdcap = { path = "../mdcap" }
 mdcap-capture = { path = "../mdcap-capture" }
 mdcap-clip = { path = "../mdcap-clip" }
 mdcap-draw = { path = "../mdcap-draw" }
@@ -19,5 +20,3 @@ mdshared-text.workspace = true
 mdshared-ui = { workspace = true, features = ["host"] }
 mdshared-app.workspace = true
 
-[target.'cfg(windows)'.dev-dependencies]
-mdcap = { path = "../mdcap" }

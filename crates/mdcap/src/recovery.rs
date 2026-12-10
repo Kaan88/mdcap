@@ -95,22 +95,58 @@ pub(crate) struct Balloon {
     pub open: Option<CaptureId>,
 }
 
+/// How long a balloon has to be confirmed on screen; after that a later notice may take
+/// its place, since Explorer may never confirm one at all.
+const SHOW_GRACE_MS: u64 = 2_000;
+
 #[derive(Default)]
 pub(crate) struct Balloons {
     pending: Option<Balloon>,
     current: Option<Balloon>,
     shown: bool,
+    /// When the current balloon was submitted, in monotonic milliseconds.
+    since: Option<u64>,
+    /// A notice waiting for the current balloon to go.
+    held: Option<Balloon>,
 }
 
 impl Balloons {
+    /// Queues a notice to show next; it replaces whatever balloon is up.
     pub fn notify(&mut self, notice: Balloon) {
         self.pending = Some(notice);
     }
 
-    pub fn present(&mut self, submit: impl FnOnce(&Balloon) -> bool) {
+    /// Queues a notice that yields to the balloon on screen, as a completion notice does to
+    /// a recording's stop notice: it is shown once that balloon is dismissed, timed out or
+    /// clicked, and never over it.
+    pub fn notify_behind(&mut self, notice: Balloon, now: u64) {
+        // A notice still waiting to be shown (the icon may be gone while Explorer restarts)
+        // is not replaced either.
+        if self.on_screen(now) || self.pending.is_some() {
+            self.held = Some(notice);
+        } else {
+            self.pending = Some(notice);
+        }
+    }
+
+    /// Whether a balloon is on screen, or may still be about to appear.
+    fn on_screen(&self, now: u64) -> bool {
+        self.current.is_some()
+            && (self.shown
+                || self
+                    .since
+                    .is_some_and(|since| now.saturating_sub(since) < SHOW_GRACE_MS))
+    }
+
+    pub fn present(&mut self, now: u64, submit: impl FnOnce(&Balloon) -> bool) {
+        // A balloon Explorer never confirmed gives way once the grace is over.
+        if self.pending.is_none() && self.held.is_some() && !self.on_screen(now) {
+            self.pending = self.held.take();
+        }
         if self.pending.as_ref().is_some_and(submit) {
             self.current = self.pending.take();
             self.shown = false;
+            self.since = Some(now);
         }
     }
 
@@ -195,7 +231,7 @@ mod tests {
             warning: false,
             open: Some(id),
         });
-        balloons.present(|notice| {
+        balloons.present(0, |notice| {
             assert_eq!(notice.open, Some(id));
             true
         });
@@ -206,7 +242,7 @@ mod tests {
             open: None,
         });
         let mut submitted = false;
-        balloons.present(|notice| {
+        balloons.present(0, |notice| {
             submitted = true;
             assert_eq!(notice.text, "disk warning");
             true
@@ -221,10 +257,113 @@ mod tests {
             warning: false,
             open: Some(newer),
         });
-        balloons.present(|_| true);
+        balloons.present(0, |_| true);
         balloons.dismiss(); // A late hide for the old warning must leave the new notice pending show.
         balloons.shown();
         assert_eq!(balloons.click(), Some(newer));
+    }
+
+    fn stop_notice() -> Balloon {
+        Balloon {
+            text: String::from("Recording stopped: disk space is low."),
+            warning: true,
+            open: None,
+        }
+    }
+
+    fn completion_notice() -> Balloon {
+        Balloon {
+            text: String::from("Saved in mdcap. Not copied."),
+            warning: true,
+            open: None,
+        }
+    }
+
+    /// What `present` submits now.
+    fn submitted(balloons: &mut Balloons, now: u64) -> Option<String> {
+        let mut shown = None;
+        balloons.present(now, |notice| {
+            shown = Some(notice.text.clone());
+            true
+        });
+        shown
+    }
+
+    #[test]
+    fn a_completion_notice_never_replaces_a_stop_notice_on_screen() {
+        let mut balloons = Balloons::default();
+        balloons.notify(stop_notice());
+        assert_eq!(
+            submitted(&mut balloons, 0).as_deref(),
+            Some("Recording stopped: disk space is low.")
+        );
+        balloons.shown();
+        // The recording is finished and its copy found no room while the stop notice is up.
+        balloons.notify_behind(completion_notice(), 500);
+        assert_eq!(submitted(&mut balloons, 500), None);
+        assert_eq!(submitted(&mut balloons, 9_000), None);
+        // The stop notice times out; only then does the completion notice follow.
+        balloons.dismiss();
+        assert_eq!(submitted(&mut balloons, 20_000).as_deref(), Some("Saved in mdcap. Not copied."));
+    }
+
+    #[test]
+    fn a_held_completion_notice_survives_a_newer_recording_notice() {
+        let mut balloons = Balloons::default();
+        balloons.notify(stop_notice());
+        submitted(&mut balloons, 0);
+        balloons.shown();
+        balloons.notify_behind(completion_notice(), 100);
+        // Another recording fails in the meantime: its notice is shown at once.
+        balloons.notify(Balloon {
+            text: String::from("Recording failed."),
+            warning: true,
+            open: None,
+        });
+        assert_eq!(submitted(&mut balloons, 200).as_deref(), Some("Recording failed."));
+        balloons.shown();
+        assert_eq!(submitted(&mut balloons, 300), None);
+        balloons.dismiss();
+        assert_eq!(submitted(&mut balloons, 400).as_deref(), Some("Saved in mdcap. Not copied."));
+    }
+
+    #[test]
+    fn a_completion_notice_waits_only_a_moment_for_an_unconfirmed_balloon() {
+        // Explorer may never confirm a balloon. The held notice waits a grace period for
+        // that confirmation and then takes its turn.
+        let mut balloons = Balloons::default();
+        balloons.notify(stop_notice());
+        submitted(&mut balloons, 0);
+        balloons.notify_behind(completion_notice(), 100);
+        assert_eq!(submitted(&mut balloons, 100), None);
+        assert_eq!(submitted(&mut balloons, SHOW_GRACE_MS + 100).as_deref(), Some("Saved in mdcap. Not copied."));
+    }
+
+    #[test]
+    fn a_completion_notice_never_replaces_a_stop_notice_not_yet_shown() {
+        // The icon is away (Explorer restarting): the stop notice waits to be submitted.
+        let mut balloons = Balloons::default();
+        balloons.notify(stop_notice());
+        balloons.notify_behind(completion_notice(), 0);
+        assert_eq!(
+            submitted(&mut balloons, 10).as_deref(),
+            Some("Recording stopped: disk space is low.")
+        );
+        balloons.shown();
+        assert_eq!(submitted(&mut balloons, 20), None);
+        balloons.dismiss();
+        assert_eq!(submitted(&mut balloons, 30).as_deref(), Some("Saved in mdcap. Not copied."));
+    }
+
+    #[test]
+    fn a_completion_notice_with_nothing_on_screen_is_shown_at_once() {
+        let mut balloons = Balloons::default();
+        balloons.notify_behind(completion_notice(), 0);
+        assert_eq!(submitted(&mut balloons, 0).as_deref(), Some("Saved in mdcap. Not copied."));
+        // And once shown it is an ordinary balloon: the next notice replaces it.
+        balloons.shown();
+        balloons.notify(stop_notice());
+        assert_eq!(submitted(&mut balloons, 5).as_deref(), Some("Recording stopped: disk space is low."));
     }
 
     #[test]
@@ -236,12 +375,12 @@ mod tests {
             warning: false,
             open: Some(id),
         });
-        balloons.present(|_| true);
+        balloons.present(0, |_| true);
         balloons.shown();
         balloons.explorer_restarted();
         assert_eq!(balloons.click(), None);
         let mut submitted = false;
-        balloons.present(|notice| {
+        balloons.present(0, |notice| {
             submitted = true;
             assert_eq!(notice.open, Some(id));
             true
@@ -261,7 +400,7 @@ mod tests {
             warning: false,
             open: Some(id),
         });
-        balloons.present(|_| true);
+        balloons.present(0, |_| true);
         balloons.shown();
         balloons.dismiss();
         assert_eq!(balloons.click(), None);

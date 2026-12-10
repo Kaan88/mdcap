@@ -34,8 +34,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use mdcap_model::recording::{
-    Client, Command, ControlError, Effect, Recorder, Selection, Status, WorkerEvent,
+use mdcap_model::{
+    ids::CaptureId,
+    recording::{
+        Client, Command, ControlError, Effect, Recorder, Selection, Status, WorkerEvent,
+    },
 };
 use mdcap_proto::{
     exit,
@@ -45,8 +48,6 @@ use mdcap_proto::{
     },
 };
 
-#[path = "record/completion.rs"]
-mod completion;
 #[path = "record/video.rs"]
 mod video;
 
@@ -580,14 +581,52 @@ pub fn run(args: Vec<OsString>) -> i32 {
     serve(&library, instance.as_deref())
 }
 
+/// How a recorder hands its finished recordings to the completion process: a detached
+/// `mdcap-app complete` that it never waits for.
+#[derive(Clone)]
+pub(crate) struct Completion {
+    /// This recorder's `--instance`, when it is a test recorder.
+    instance: Option<String>,
+}
+
+impl Completion {
+    pub(crate) fn new(instance: Option<&str>) -> Self {
+        Self {
+            instance: instance.map(str::to_owned),
+        }
+    }
+
+    /// The worker's hand-off for each published recording.
+    fn launcher(&self) -> Launcher {
+        let instance = self.instance.clone();
+        Box::new(move |root, id| crate::completion::launch(root, id, instance.as_deref()))
+    }
+
+    /// One pass over what earlier completions left undone, at every recorder start.
+    fn retry(&self, root: &Path) {
+        if let Err(error) = crate::completion::spawn_retry(root, self.instance.as_deref()) {
+            crate::completion::log(root, &format!("Cannot start the completion retry: {error}"));
+        }
+    }
+}
+
+/// Hands one published recording to the completion process. It returns as soon as that
+/// process is started; the recorder never waits for the work itself.
+pub(crate) type Launcher = Box<dyn FnMut(&Path, CaptureId) + Send>;
+
 /// Run the recorder until it should exit.
 pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
-    serve_with(library, instance, video::Worker::spawn)
+    let completion = Completion::new(instance);
+    let launcher = completion.launcher();
+    serve_with(library, instance, Some(&completion), move |root, updates| {
+        video::Worker::spawn(root, updates, launcher)
+    })
 }
 
 fn serve_with<W: Effects>(
     library: &Path,
     instance: Option<&str>,
+    completion: Option<&Completion>,
     make_worker: impl FnOnce(&Path, mpsc::SyncSender<Input>) -> io::Result<W>,
 ) -> i32 {
     let (mutex, pipe) = match mdcap_capture::recorder_names(instance) {
@@ -608,12 +647,8 @@ fn serve_with<W: Effects>(
             return exit::FAILED;
         }
     };
-    #[cfg(not(test))]
-    {
-        let root = library.to_owned();
-        let _ = thread::Builder::new()
-            .name("record-export-retry".into())
-            .spawn(move || completion::retry_pending(&root));
+    if let Some(completion) = completion {
+        completion.retry(library);
     }
     let mut server = match mdcap_capture::PipeServer::bind(&pipe) {
         Ok(server) => server,

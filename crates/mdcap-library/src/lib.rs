@@ -2098,6 +2098,15 @@ fn publish(temp: &Path, path: &Path, replace: bool) -> io::Result<()> {
         },
         core::PCWSTR,
     };
+    let temp = temp.canonicalize()?;
+    let path = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Destination has no parent"))?
+        .canonicalize()?
+        .join(
+            path.file_name()
+                .ok_or_else(|| io::Error::other("Destination has no name"))?,
+        );
     let temp: Vec<_> = temp.as_os_str().encode_wide().chain([0]).collect();
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     if temp[..temp.len() - 1].contains(&0) || path[..path.len() - 1].contains(&0) {
@@ -2158,7 +2167,8 @@ mod recovery;
 pub use recovery::{RecordingRecovery, RecoveredRecording, recover_recordings};
 mod completion;
 pub use completion::{
-    ExportOutcome, export_recording, mark_export_pending, pending_recording_exports,
+    ExportOutcome, PENDING, PendingCompletion, THUMBNAIL, THUMBNAIL_UNAVAILABLE, completion_log,
+    export_recording, mark_export_pending, mark_thumbnail_unavailable, pending_completions,
 };
 mod recording;
 mod verified_rewrite;
@@ -2175,7 +2185,7 @@ mod paths;
 #[cfg(windows)]
 mod thumbnail;
 #[cfg(windows)]
-use disk::{create_temp, reveal, same_volume, sync_dir};
+use disk::{create_temp, reveal, same_volume, sync_dir, volumes_share};
 #[cfg(windows)]
 pub use thumbnail::recording_thumbnail;
 #[cfg(not(windows))]
@@ -2194,14 +2204,18 @@ mod disk {
             .zip(fs::metadata(b).ok())
             .is_some_and(|(a, b)| a.dev() == b.dev())
     }
+    pub(super) fn volumes_share(a: &Path, b: &Path) -> Option<bool> {
+        use std::os::unix::fs::MetadataExt;
+        Some(fs::metadata(a).ok()?.dev() == fs::metadata(b).ok()?.dev())
+    }
     pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
         File::open(path)?.sync_all()
     }
 }
 #[cfg(not(windows))]
-use disk::{create_temp, reveal, same_volume, sync_dir};
+use disk::{create_temp, reveal, same_volume, sync_dir, volumes_share};
 #[cfg(windows)]
-pub use paths::{default_folder, default_recording_folder, local_fields};
+pub use paths::{default_folder, default_recording_folder, local_fields, recording_export_stem};
 
 /// Looks up a live capture and its kind in the journal. Deleted IDs are absent.
 pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::Capture>> {

@@ -92,3 +92,9 @@ pub fn send(hwnd: HWND, request: &Request) -> bool {
         sent.0 != 0 && result == 1
     }
 }
+
+/// Give a newly launched editor the foreground right when Windows permits it.
+pub fn allow_foreground(pid: u32) {
+    // SAFETY: This API takes only a process ID.
+    let _ = unsafe { AllowSetForegroundWindow(pid) };
+}

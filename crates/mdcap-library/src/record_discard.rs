@@ -270,6 +270,8 @@ fn complete(
             "meta.txt",
             "export.pending",
             "thumb.png",
+            "thumb.pending.png",
+            "thumb.unavailable",
             crate::verified_rewrite::RECEIPT,
         ] {
             let file = directory.join(name);

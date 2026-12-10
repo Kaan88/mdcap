@@ -85,6 +85,22 @@ impl FreeSpace for Space {
 
 const PLENTY: Space = Space(u64::MAX);
 
+#[test]
+fn pending_write_failure_does_not_prevent_finished_journal() {
+    let root = Root::new();
+    let take = start_fixture(&root.0);
+    let bad_parent = root.0.join("not-a-directory");
+    fs::write(&bad_parent, b"file").unwrap();
+    let finish = Finish {
+        path: bad_parent.join(CLIP_FILE), published: Published::Fragmented,
+        duration_ms: 10, duration_100ns: 100_000, bytes: 5, fallback: None,
+    };
+    let _lock = lock_journal(&root.0).unwrap();
+    append_finished(&root.0, take.id, &finish, Vec::new()).unwrap();
+    let text = fs::read_to_string(root.0.join("journal.txt")).unwrap();
+    assert!(text.lines().any(|line| matches!(journal::decode_line(line), Ok(Record::Finished { id, .. }) if id == take.id)));
+}
+
 fn done() -> CloseReport {
     CloseReport {
         status: RecFileStatus::default(),
