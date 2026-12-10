@@ -719,7 +719,7 @@ unsafe fn paint(hwnd: HWND) {
                             ""
                         },
                         if status.sound_warning.is_some() {
-                            "Sound lost  "
+                            "Sound warning  "
                         } else {
                             ""
                         },

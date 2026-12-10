@@ -2,17 +2,18 @@
 
 use super::*;
 use mdcap_audio::{
-    AAC_BLOCK, AacEncoder, AacPacket, BreakReason, CHANNELS, Entry, Level, Loopback, PauseBlock,
-    RATE, Ring, Source,
+    AAC_BLOCK, AacEncoder, AacPacket, BreakReason, CHANNELS, EndpointFormat, Entry, Level,
+    PauseBlock, RATE, RecoveringLoopback, Ring,
 };
 use mdcap_capture::Clock;
 use mdcap_dsp::{ClockInput, DriftController, Feed, PacketStamp, Resampler};
 use mdcap_media::encoder::EncodedFrame;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const POLL: Duration = Duration::from_millis(5);
 const IDLE: i64 = 2_000_000;
+const FINAL_CAPTURE_WAIT: Duration = Duration::from_millis(20);
 const UNUSABLE_STAMPS_TIMEOUT: i64 = 10_000_000;
 /// Added to the longest measured delay from a packet's stamped end to its processing.
 const DELIVERY_MARGIN: i64 = 200_000;
@@ -49,9 +50,10 @@ pub(super) struct Audio {
     pub(super) config: Vec<u8>,
     pub(super) level: Arc<Level>,
     ring: Ring,
+    device_changed: Arc<AtomicBool>,
 }
 
-type Ready = Result<(Vec<u8>, Arc<Level>, Ring), Reason>;
+type Ready = Result<(Vec<u8>, Arc<Level>, Ring, Arc<AtomicBool>), Reason>;
 
 pub(super) struct AudioSetup {
     gate: mpsc::Sender<i64>,
@@ -74,12 +76,11 @@ impl AudioSetup {
             .name("mdcap-record-audio".into())
             .spawn(move || {
                 let result = (|| {
+                    let capture =
+                        RecoveringLoopback::start().map_err(|e| diagnostic("start loopback", e))?;
                     let encoder = AacEncoder::new().map_err(|e| diagnostic("prepare AAC", e))?;
-                    let capture = Loopback::start(Source::System)
-                        .map_err(|e| diagnostic("start loopback", e))?
-                        .expect("system loopback");
                     eprintln!(
-                        "record: AAC and loopback ready in {} ms",
+                        "record: AAC ready and loopback worker started in {} ms",
                         started.elapsed().as_millis()
                     );
                     if ready
@@ -87,6 +88,7 @@ impl AudioSetup {
                             encoder.audio_specific_config().to_vec(),
                             capture.level(),
                             capture.ring(),
+                            capture.changed(),
                         )))
                         .is_err()
                     {
@@ -96,12 +98,8 @@ impl AudioSetup {
                     let Ok(gate) = start.recv() else {
                         return Ok(());
                     };
-                    let mut process = Pcm::new(
-                        capture.sample_rate(),
-                        gate,
-                        capture.device_period(),
-                        capture.delivery_latency(),
-                    );
+                    let mut process =
+                        Pcm::new(RATE, gate, Duration::ZERO, Duration::from_millis(210));
                     let mut encoder = encoder;
                     let ring = capture.ring();
                     let mut paused = None;
@@ -119,13 +117,6 @@ impl AudioSetup {
                         };
                         match command {
                             Ok(Control::Resume(resume)) => {
-                                // The endpoint may have closed after the media worker checked it.
-                                // Seal the paused stream without feeding any PCM past the cut.
-                                if let Some(end) = paused
-                                    && capture.is_finished()
-                                {
-                                    break end;
-                                }
                                 process.resume(resume);
                                 paused = None;
                                 continue;
@@ -142,7 +133,7 @@ impl AudioSetup {
                                 // Pre-boundary packets can still be in the endpoint.
                                 let until = process.clock.due_qpc(end).max(qpc(clock))
                                     + process.delivery_window();
-                                while !capture.is_finished() {
+                                while !ring.is_closed() {
                                     let left = until - qpc(clock);
                                     if left <= 0 {
                                         break;
@@ -168,7 +159,7 @@ impl AudioSetup {
                             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                             Err(mpsc::TryRecvError::Empty) => {}
                         }
-                        let batch = ring.wait(POLL);
+                        let batch = ring.wait(process.idle_wait(qpc(clock)));
                         let now = qpc(clock);
                         process.captured(batch.entries, now, u64::MAX, &mut encode)?;
                         if batch.closed {
@@ -180,35 +171,35 @@ impl AudioSetup {
                         process.fill_idle(now, &mut encode)?;
                     };
 
-                    let ended_while_paused = paused.is_some() && capture.is_finished();
-                    let (stopped, capture_error) = capture.stop_report();
-                    #[cfg(test)]
-                    let capture_error = capture_error.or_else(|| {
-                        fail_final_capture.then(|| "injected GetNextPacketSize failure".into())
-                    });
+                    capture.request_stop();
                     if paused.is_none() {
                         let mut encode = |pcm: &[f32]| {
                             let packets =
                                 encoder.push(pcm).map_err(|e| diagnostic("encode AAC", e))?;
                             send_packets(&send, packets)
                         };
+                        let deadline = Instant::now() + FINAL_CAPTURE_WAIT;
+                        while !ring.is_closed() && Instant::now() < deadline {
+                            let batch =
+                                ring.wait(deadline.saturating_duration_since(Instant::now()));
+                            process.captured(batch.entries, qpc(clock), end, &mut encode)?;
+                        }
                         process.captured(ring.take(), qpc(clock), end, &mut encode)?;
                         process.fill_tail(end, &mut encode)?;
                     }
+                    let capture_error = capture.failure();
+                    #[cfg(test)]
+                    let capture_error = capture_error.or_else(|| {
+                        fail_final_capture.then(|| "injected GetNextPacketSize failure".into())
+                    });
                     send_packets(
                         &send,
                         encoder.finish().map_err(|e| diagnostic("drain AAC", e))?,
                     )?;
+                    process.finish_gap(end);
                     eprintln!("record: {}", process.summary());
-                    let warning = if ended_while_paused {
-                        Some(paused_endpoint_loss())
-                    } else if let Some(error) = capture_error {
-                        Some(diagnostic("capture loopback at stop", error))
-                    } else {
-                        stopped
-                            .err()
-                            .map(|error| diagnostic("stop loopback", error))
-                    };
+                    let warning =
+                        capture_error.map(|error| diagnostic("capture loopback at stop", error));
                     let _ = send.send(Message::Done(end, warning));
                     Ok(())
                 })();
@@ -227,7 +218,7 @@ impl AudioSetup {
     }
 
     pub(super) fn complete(self) -> Result<Audio, Reason> {
-        let (config, level, ring) = self
+        let (config, level, ring, device_changed) = self
             .ready
             .recv_timeout(PREPARE_TIMEOUT)
             .map_err(|e| diagnostic("prepare sound", e))??;
@@ -238,6 +229,7 @@ impl AudioSetup {
             config,
             level,
             ring,
+            device_changed,
         })
     }
 }
@@ -253,12 +245,15 @@ impl Audio {
 
     pub(super) fn begin_stop(&self, end: u64) {
         let _ = self.control.send(Control::Stop(end));
+        self.ring.wake();
     }
 
     pub(super) fn begin_pause(&self, end: u64) -> Result<(), Reason> {
         self.control
             .send(Control::Pause(end))
-            .map_err(|e| diagnostic("pause sound", e))
+            .map_err(|e| diagnostic("pause sound", e))?;
+        self.ring.wake();
+        Ok(())
     }
 
     pub(super) fn poll_pause(
@@ -288,14 +283,14 @@ impl Audio {
             .map_err(|e| diagnostic("resume sound", e))
     }
 
-    pub(super) fn capture_ended(&self) -> bool {
-        self.ring.is_closed()
+    pub(super) fn device_changed(&self) -> bool {
+        self.device_changed.load(Ordering::Acquire)
     }
 
     /// Submits the packets left at stop, up to the worker's `Done`. Bounded by
     /// [`BOUNDARY_TIMEOUT`], so video never waits longer than that for sound.
     pub(super) fn drain(
-        self,
+        &self,
         submit: impl FnMut(AacPacket) -> Result<(), Reason>,
     ) -> Result<(u64, Option<Reason>), Reason> {
         self.boundary("drain audio worker", submit)
@@ -368,30 +363,20 @@ pub(super) fn poll(
     }
 }
 
-pub(super) fn resume_after_pause(
-    audio: &mut Option<Audio>,
-    loss: &mut SoundLoss,
-    resume_qpc: i64,
-    end: u64,
-    submit: impl FnMut(AacPacket) -> Result<(), Reason>,
-) {
+pub(super) fn resume_after_pause(audio: &mut Option<Audio>, loss: &mut SoundLoss, resume_qpc: i64) {
     let Some(worker) = audio else { return };
     worker.level.take();
-    if worker.capture_ended() {
-        let worker = audio.take().expect("paused audio worker");
-        worker.begin_stop(end);
-        if let Err(reason) = worker.drain(submit) {
-            eprintln!("record: {reason:?}");
-        }
-        loss.lose(paused_endpoint_loss());
-    } else if let Err(reason) = worker.resume(resume_qpc) {
+    if let Err(reason) = worker.resume(resume_qpc) {
         *audio = None;
         loss.lose(reason);
     }
 }
 
-pub(super) fn paused_endpoint_loss() -> Reason {
-    diagnostic("capture loopback", "Loopback ended while paused")
+pub(super) fn device_warning() -> Reason {
+    diagnostic(
+        "capture loopback",
+        "System sound device changed or became unavailable",
+    )
 }
 
 #[cfg(test)]
@@ -405,6 +390,7 @@ pub(super) fn fake_audio() -> (Audio, mpsc::SyncSender<Message>, mpsc::Receiver<
         config: Vec::new(),
         level: Arc::new(Level::default()),
         ring: Ring::new(4800),
+        device_changed: Arc::default(),
     };
     (audio, send, gated)
 }
@@ -487,6 +473,11 @@ struct Pcm {
     last_delivery: i64,
     unusable_since: Option<i64>,
     next_output: u64,
+    endpoint: Option<u64>,
+    last_packet_end: u64,
+    gap_start: Option<u64>,
+    device_gaps: u64,
+    device_gap_frames: u64,
     zeros: Vec<f32>,
     output: Vec<f32>,
 }
@@ -506,6 +497,11 @@ impl Pcm {
             last_delivery: gate,
             unusable_since: None,
             next_output: 0,
+            endpoint: None,
+            last_packet_end: 0,
+            gap_start: None,
+            device_gaps: 0,
+            device_gap_frames: 0,
             zeros: vec![0.0; (rate as usize / 10) * CHANNELS],
             output: Vec::new(),
         }
@@ -529,6 +525,59 @@ impl Pcm {
         self.unusable_since = None;
     }
 
+    fn change_endpoint(
+        &mut self,
+        generation: u64,
+        format: Option<EndpointFormat>,
+        limit: u64,
+        sink: &mut PcmSink<'_>,
+    ) -> Result<(), Reason> {
+        if self.endpoint == Some(generation) {
+            return Ok(()); // The ring may repeat its format after overflow.
+        }
+        if generation > 0 || format.is_none() {
+            // Already emitted idle silence belongs to the preceding active span.
+            self.gap_start
+                .get_or_insert(self.last_packet_end.max(self.next_output));
+        }
+        let Some(format) = format else { return Ok(()) };
+        self.endpoint = Some(generation);
+        // Emit the old filter's remaining real frames, then discard its device fit and
+        // sample history. The first new stamp positions the new stream on the same timeline.
+        let step = f64::from(format.rate) / f64::from(RATE);
+        let old = std::mem::replace(&mut self.resampler, Resampler::new(CHANNELS, step));
+        old.finish(&mut self.output);
+        self.output.truncate(
+            limit
+                .saturating_sub(self.next_output)
+                .saturating_mul(CHANNELS as u64) as usize,
+        );
+        self.emit(sink)?;
+        self.clock.restart_endpoint(
+            f64::from(format.rate),
+            &mut self.resampler,
+            self.next_output,
+        );
+        self.rate = format.rate;
+        self.period = (format.period.as_nanos() / 100) as i64;
+        self.upper = (format.delivery_latency.as_nanos() / 100) as i64;
+        self.delay = None;
+        self.zeros.resize(self.rate as usize / 10 * CHANNELS, 0.0);
+        self.unusable_since = None;
+        Ok(())
+    }
+
+    fn finish_gap(&mut self, end: u64) {
+        if let Some(start) = self.gap_start.take() {
+            self.device_gaps += 1;
+            self.device_gap_frames += end.saturating_sub(start);
+        }
+    }
+
+    fn output_at(&self, qpc: i64) -> u64 {
+        mdcap_mux::movie::from_100ns(qpc - self.clock.due_qpc(0), RATE)
+    }
+
     fn captured(
         &mut self,
         entries: Vec<Entry>,
@@ -537,7 +586,7 @@ impl Pcm {
         sink: &mut PcmSink<'_>,
     ) -> Result<(), Reason> {
         for entry in entries {
-            let (input, samples, bad_stamp) = match entry {
+            let (input, samples, stamp) = match entry {
                 Entry::Packet(packet) => {
                     // Packets staged before the gate waited for it, not for delivery.
                     if let Some(stamp) = packet.qpc.map(|q| q as i64).filter(|&q| q >= self.gate) {
@@ -556,17 +605,22 @@ impl Pcm {
                             frames: packet.frames,
                         }),
                         packet.samples,
-                        packet.qpc.is_none(),
+                        Some((packet.qpc, packet.frames)),
                     )
                 }
                 Entry::Break(reason) => (
                     ClockInput::SegmentBreak(clock_break(reason)),
                     Vec::new(),
-                    false,
+                    None,
                 ),
+                Entry::Endpoint { generation, format } => {
+                    self.change_endpoint(generation, format, limit, sink)?;
+                    continue;
+                }
             };
             if self.next_output >= limit {
-                break;
+                // A paused or stopped batch can still carry a format transition.
+                continue;
             }
             let plan = self
                 .clock
@@ -580,6 +634,13 @@ impl Pcm {
             {
                 self.last_delivery = now;
                 self.unusable_since = None;
+                if let Some((Some(stamp), frames)) = stamp {
+                    let start = (stamp as i64).max(self.gate);
+                    self.finish_gap(self.output_at(start).min(limit));
+                    let end = stamp as i64
+                        + (i64::from(frames) - trim as i64) * 10_000_000 / i64::from(self.rate);
+                    self.last_packet_end = self.last_packet_end.max(self.output_at(end).min(limit));
+                }
                 plan.prepare_resampler(&mut self.resampler);
                 self.silence(silence, limit, sink)?;
                 self.feed(
@@ -588,7 +649,7 @@ impl Pcm {
                     sink,
                 )?;
                 self.clock.steer(&mut self.resampler, self.next_output);
-            } else if bad_stamp
+            } else if matches!(stamp, Some((None, _)))
                 && now.saturating_sub(*self.unusable_since.get_or_insert(now))
                     >= UNUSABLE_STAMPS_TIMEOUT
             {
@@ -622,7 +683,7 @@ impl Pcm {
         format!(
             "sound delivered {:+.1} to {:+.1} ms after the stamped packet end, allowance {:.1} ms; \
              {} clock segments, {} fit restarts, {holes} holes ({hole_frames} frames), \
-             {:+.1} ppm against QPC, {} idle frames replaced",
+             {:+.1} ppm against QPC, {} idle frames replaced, {} device gaps ({} samples)",
             ms(lo),
             ms(hi),
             ms(self.latency()),
@@ -630,12 +691,23 @@ impl Pcm {
             self.clock.fit_restarts(),
             self.clock.rate_error_ppm(),
             self.clock.idle_replaced_frames(),
+            self.device_gaps,
+            self.device_gap_frames,
         )
+    }
+
+    fn idle_wait(&self, now: i64) -> Duration {
+        // A PCM delivery deadline, also used when no device exists. Endpoint discovery
+        // has its own event wait and never runs on this cadence.
+        let due = (self.last_delivery + IDLE).max(
+            self.clock.due_qpc(self.next_output + 2 * AAC_BLOCK as u64) + self.delivery_window(),
+        );
+        Duration::from_nanos((due - now).max(0) as u64 * 100)
     }
 
     fn fill_idle(&mut self, now: i64, sink: &mut PcmSink<'_>) -> Result<(), Reason> {
         if now - self.last_delivery >= IDLE {
-            // One chunk per poll gives newly arrived packets priority over more padding.
+            // One chunk per wake gives newly arrived packets priority over more padding.
             let frames = self.clock.silence_until(
                 now - self.delivery_window(),
                 self.resampler.position(),
@@ -710,12 +782,12 @@ fn clock_break(reason: BreakReason) -> mdcap_dsp::BreakReason {
     }
 }
 
-/// Tracks the sound loss separately from other warnings. Closure during pause is
-/// reported once across the pause check, resume and drain.
+/// Tracks the sound loss separately from other warnings.
 #[derive(Default)]
 pub(super) struct SoundLoss {
     reason: Option<Reason>,
     unreported: bool,
+    device_reported: bool,
 }
 
 impl SoundLoss {
@@ -723,6 +795,7 @@ impl SoundLoss {
         Self {
             unreported: reason.is_some(),
             reason,
+            device_reported: false,
         }
     }
 
@@ -730,6 +803,12 @@ impl SoundLoss {
         if self.reason.as_ref() != Some(&reason) {
             self.reason = Some(reason);
             self.unreported = true;
+        }
+    }
+
+    pub(super) fn device_changed(&mut self) {
+        if !std::mem::replace(&mut self.device_reported, true) {
+            self.lose(device_warning());
         }
     }
 
@@ -794,6 +873,155 @@ mod tests {
             silent: value == 0.0,
             samples: vec![value; 960],
         })
+    }
+
+    fn endpoint(generation: u64, rate: u32) -> Entry {
+        Entry::Endpoint {
+            generation,
+            format: Some(EndpointFormat {
+                rate,
+                period: PERIOD,
+                delivery_latency: UPPER,
+            }),
+        }
+    }
+
+    fn mono(frame: u64, offset: i64) -> Entry {
+        let format = mdcap_audio::MixFormat {
+            sample_rate: 44_100,
+            channels: 1,
+            bits: 16,
+            float: false,
+            channel_mask: 0,
+        };
+        let samples = mdcap_audio::to_stereo_f32(&[0, 64].repeat(441), &format);
+        Entry::Packet(Packet {
+            frames: 441,
+            device_frame: frame,
+            qpc: Some((GATE + offset) as u64),
+            discontinuity: false,
+            silent: false,
+            samples,
+        })
+    }
+
+    #[test]
+    fn an_unavailable_endpoint_fills_measured_silence_then_mono_44100_keeps_the_aac_track() {
+        let mut pcm = Pcm::new(RATE, GATE, PERIOD, UPPER);
+        let mut encoder = AacEncoder::new().unwrap();
+        let config = encoder.audio_specific_config().to_vec();
+        let mut packets = Vec::new();
+        let mut samples = Vec::new();
+        let mut sink = |values: &[f32]| {
+            samples.extend_from_slice(values);
+            packets.extend(encoder.push(values).unwrap());
+            Ok(())
+        };
+        let initial = std::iter::once(endpoint(0, RATE))
+            .chain((0..20).map(|i| packet(i * 480, i as i64 * 100_000, 0.25)))
+            .collect();
+        pcm.captured(initial, GATE + 2_100_000, u64::MAX, &mut sink)
+            .unwrap();
+        pcm.captured(
+            vec![Entry::Endpoint {
+                generation: 1,
+                format: None,
+            }],
+            GATE + 2_230_000,
+            u64::MAX,
+            &mut sink,
+        )
+        .unwrap();
+        for ms in [420, 500, 600, 700, 750] {
+            pcm.fill_idle(GATE + ms * 10_000, &mut sink).unwrap();
+        }
+        assert!(
+            pcm.next_output > 24_000,
+            "AAC must advance while there is no endpoint"
+        );
+        let reopen = 7_400_000;
+        let replacement = std::iter::once(endpoint(1, 44_100))
+            .chain((0..22).map(|i| mono(i * 441, reopen + i as i64 * 100_000)))
+            .collect();
+        pcm.captured(replacement, GATE + 9_700_000, u64::MAX, &mut sink)
+            .unwrap();
+        let end = pcm.boundary(46_080);
+        pcm.fill_tail(end, &mut sink).unwrap();
+        pcm.finish_gap(end);
+        assert_eq!((pcm.device_gaps, pcm.device_gap_frames), (1, 25_920));
+        assert_eq!(pcm.clock.segments(), 2);
+        let stereo = samples.as_chunks::<2>().0;
+        assert!(stereo[9_680..35_440].iter().all(|s| *s == [0.0; 2]));
+        let onset = stereo[30_000..].iter().position(|s| s[0] > 0.25).unwrap() + 30_000;
+        assert!(onset.abs_diff(35_520) <= 96, "onset at sample {onset}");
+        assert!(
+            stereo[35_700..45_000]
+                .iter()
+                .all(|s| s[0] == s[1] && s[0] > 0.49)
+        );
+        assert_eq!(encoder.audio_specific_config(), config);
+        packets.extend(encoder.finish().unwrap());
+        let media: Vec<_> = packets.iter().filter(|p| p.start_sample >= 0).collect();
+        assert_eq!(media.len() as u64 * AAC_BLOCK as u64, end);
+        assert!(
+            media
+                .iter()
+                .enumerate()
+                .all(|(n, p)| p.start_sample == (n * AAC_BLOCK) as i64)
+        );
+    }
+
+    #[test]
+    fn device_change_while_paused_excludes_paused_time_and_warns_once() {
+        let mut pcm = Pcm::new(RATE, GATE, PERIOD, UPPER);
+        let mut samples = Vec::new();
+        let mut sink = |values: &[f32]| {
+            samples.extend_from_slice(values);
+            Ok(())
+        };
+        let initial = std::iter::once(endpoint(0, RATE))
+            .chain((0..20).map(|i| packet(i * 480, i as i64 * 100_000, 0.25)))
+            .collect();
+        pcm.captured(initial, GATE + 2_100_000, u64::MAX, &mut sink)
+            .unwrap();
+        let cut = pcm.boundary(10_240);
+        pcm.pause(cut);
+        pcm.fill_tail(cut, &mut sink).unwrap();
+        let resume = pcm.clock.due_qpc(cut) + 50_000_000;
+        pcm.resume(resume);
+        pcm.captured(
+            vec![endpoint(1, 44_100), mono(0, 30_000_000)],
+            resume,
+            u64::MAX,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(pcm.next_output, cut);
+        assert_eq!(pcm.clock.due_qpc(cut), resume);
+        let offset = resume - GATE + 300_000;
+        pcm.captured(
+            vec![mono(44_100, offset), mono(44_541, offset + 100_000)],
+            resume + 550_000,
+            u64::MAX,
+            &mut sink,
+        )
+        .unwrap();
+        let onset = samples.as_chunks::<2>().0[cut as usize..]
+            .iter()
+            .position(|s| s[0] > 0.25)
+            .unwrap();
+        assert!(
+            onset.abs_diff(1_440) <= 96,
+            "resumed onset {onset} samples past the cut"
+        );
+        assert_eq!(pcm.clock.segments(), 2);
+        assert_eq!((pcm.device_gaps, pcm.device_gap_frames), (1, 1_440));
+
+        let mut loss = SoundLoss::default();
+        loss.device_changed();
+        assert_eq!(loss.report(), Some(device_warning()));
+        loss.device_changed(); // Resume, another notification, and stop see the same latch.
+        assert_eq!(loss.report(), None);
     }
 
     #[test]
@@ -1072,6 +1300,7 @@ mod tests {
                 vec![0x11, 0x90],
                 Arc::new(Level::default()),
                 Ring::new(4800),
+                Arc::default(),
             )))
             .is_ok()
         });
@@ -1088,7 +1317,8 @@ mod tests {
             send.send(Ok((
                 Vec::new(),
                 Arc::new(Level::default()),
-                Ring::new(4800)
+                Ring::new(4800),
+                Arc::default(),
             )))
             .is_err()
         );
@@ -1110,41 +1340,6 @@ mod tests {
         loss.lose(reason.clone());
         assert_eq!(loss.report(), Some(reason));
         assert!(loss.report().is_none());
-    }
-
-    #[test]
-    fn resume_drains_closed_loopback_to_the_cut_and_warns_once() {
-        let end = 3 * AAC_BLOCK as u64;
-        for already_warned in [false, true] {
-            let (mut worker, send, _) = fake_audio();
-            let (control, commands) = mpsc::channel();
-            worker.control = control;
-            worker.ring.close();
-            let send_tail = thread::spawn(move || {
-                assert!(matches!(commands.recv_timeout(Duration::from_secs(1)),
-                    Ok(Control::Stop(at)) if at == end));
-                for start in [1024, 2048] {
-                    send.send(Message::Packet(aac(block_time(start)))).unwrap();
-                }
-                send.send(Message::Done(end, Some(paused_endpoint_loss())))
-                    .unwrap();
-            });
-            let mut audio = Some(worker);
-            let mut loss = SoundLoss::new(already_warned.then(paused_endpoint_loss));
-            let mut warnings = Vec::new();
-            warnings.extend(loss.report());
-            let mut received = Vec::new();
-            resume_after_pause(&mut audio, &mut loss, GATE, end, |packet| {
-                received.push(packet.time_100ns);
-                Ok(())
-            });
-            send_tail.join().unwrap();
-            assert!(audio.is_none());
-            assert_eq!(received, [block_time(1024), block_time(2048)]);
-            warnings.extend(loss.report());
-            assert_eq!(warnings, [paused_endpoint_loss()]);
-            assert!(loss.report().is_none());
-        }
     }
 
     #[test]

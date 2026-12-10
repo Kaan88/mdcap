@@ -273,6 +273,33 @@ impl DriftController {
         self.nominal
     }
 
+    /// Start a fresh device fit and input cursor on the same active output timeline.
+    /// The caller finishes and replaces the resampler along with its endpoint.
+    pub fn restart_endpoint(&mut self, in_rate: f64, r: &mut Resampler, next_output: u64) {
+        *self = Self {
+            paused_ticks: self.paused_ticks,
+            paused_at: self.paused_at,
+            last_resume: self.last_resume,
+            segments: self.segments,
+            holes: self.holes,
+            hole_frames: self.hole_frames,
+            idle_replaced_frames: self.idle_replaced_frames,
+            rejected_fits: self.rejected_fits,
+            step_errors: self.step_errors,
+            ..Self::new(in_rate, self.out_rate, self.ticks as i64, self.start_qpc)
+        };
+        if self.segments > 0 {
+            r.cut_input(self.input_fade_frames() as i64);
+        }
+        if let Some(at) = self.paused_at {
+            let cut = ((at - self.due_qpc(0)) as f64 * self.out_rate / self.ticks).round() as u64;
+            r.fade_out_at_pause(
+                cut.saturating_sub(next_output),
+                (SPLICE_FADE_S * self.out_rate).ceil() as u64,
+            );
+        }
+    }
+
     /// Exclusive resampler input index, including planned feeds and padding.
     pub fn fed(&self) -> u64 {
         self.fed

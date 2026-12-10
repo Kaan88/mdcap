@@ -32,6 +32,7 @@ struct Inner {
     capacity: usize,
     dropped: u64,
     closed: bool,
+    woken: bool,
 }
 
 impl Ring {
@@ -43,6 +44,7 @@ impl Ring {
                 capacity: capacity_frames.max(1),
                 dropped: 0,
                 closed: false,
+                woken: false,
             }),
             ready: Condvar::new(),
         }))
@@ -58,17 +60,30 @@ impl Ring {
         if let Entry::Packet(p) = &entry {
             g.frames += p.frames as usize;
         }
+        if matches!(entry, Entry::Endpoint { .. })
+            && matches!(g.queue.back(), Some(Entry::Endpoint { .. }))
+        {
+            g.queue.pop_back();
+        }
         g.queue.push_back(entry);
         let mut overflowed = false;
+        let mut endpoint = None;
         while g.frames > g.capacity && g.queue.len() > 1 {
-            if let Some(Entry::Packet(p)) = g.queue.pop_front() {
-                g.frames -= p.frames as usize;
-                g.dropped += u64::from(p.frames);
+            match g.queue.pop_front() {
+                Some(Entry::Packet(p)) => {
+                    g.frames -= p.frames as usize;
+                    g.dropped += u64::from(p.frames);
+                }
+                entry @ Some(Entry::Endpoint { .. }) => endpoint = entry,
+                _ => {}
             }
             overflowed = true;
         }
         if overflowed && !matches!(g.queue.front(), Some(Entry::Break(_))) {
             g.queue.push_front(Entry::Break(BreakReason::Overflow));
+        }
+        if let Some(endpoint) = endpoint {
+            g.queue.push_front(endpoint);
         }
         drop(g);
         self.0.ready.notify_one();
@@ -88,13 +103,20 @@ impl Ring {
         let (mut g, _) = self
             .0
             .ready
-            .wait_timeout_while(g, timeout, |i| i.queue.is_empty() && !i.closed)
+            .wait_timeout_while(g, timeout, |i| i.queue.is_empty() && !i.closed && !i.woken)
             .unwrap_or_else(PoisonError::into_inner);
         g.frames = 0;
+        g.woken = false;
         Batch {
             entries: g.queue.drain(..).collect(),
             closed: g.closed,
         }
+    }
+
+    /// Interrupt a consumer's wait for a recorder control command.
+    pub fn wake(&self) {
+        self.lock().woken = true;
+        self.0.ready.notify_one();
     }
 
     /// Changes the bound (in frames); used once the mix rate is known.
@@ -143,6 +165,27 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(matches!(got[0], Entry::Break(BreakReason::Overflow)));
         assert!(ring.take().is_empty());
+    }
+
+    #[test]
+    fn overflow_keeps_the_format_of_retained_packets() {
+        let ring = Ring::new(100);
+        ring.push(packet(10));
+        let endpoint = Entry::Endpoint {
+            generation: 1,
+            format: Some(crate::EndpointFormat {
+                rate: 44_100,
+                period: Duration::from_millis(10),
+                delivery_latency: Duration::from_millis(210),
+            }),
+        };
+        ring.push(endpoint.clone());
+        ring.push(packet(60));
+        ring.push(packet(60));
+        assert_eq!(
+            ring.take(),
+            [endpoint, Entry::Break(BreakReason::Overflow), packet(60)]
+        );
     }
 
     #[test]

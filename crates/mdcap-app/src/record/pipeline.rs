@@ -524,13 +524,7 @@ impl CapturePipeline for Pipeline {
             &mut self.audio_progress,
             Instant::now(),
         );
-        audio::resume_after_pause(
-            &mut self.audio,
-            &mut self.sound_lost,
-            segment.wall,
-            audio::stop_boundary(end).0,
-            |packet| self.output.push_audio(packet).map(|_| ()),
-        );
+        audio::resume_after_pause(&mut self.audio, &mut self.sound_lost, segment.wall);
         self.report_audio_warning(notify);
         self.segment = Some(segment);
         self.paused_end = None;
@@ -574,14 +568,15 @@ impl CapturePipeline for Pipeline {
         {
             match audio.drain(|packet| self.output.push_audio(packet).map(|_| ())) {
                 Ok((block, warning)) => {
-                    // A loopback that ended at the pause cut can report an earlier end
-                    // when Stop arrives before the resume step consumes its final packets.
                     end = video_end.max(audio::block_time(block));
                     if let Some(reason) = warning {
                         self.sound_lost.lose(reason);
                     }
                 }
                 Err(reason) => self.lose_sound(reason),
+            }
+            if audio.device_changed() {
+                self.sound_lost.device_changed();
             }
         }
         self.report_audio_warning(notify);
@@ -725,12 +720,6 @@ impl Pipeline {
     fn check_paused(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason> {
         if self.output.poll_paused(notify)? || !self.check_display(notify) {
             return Ok(false);
-        }
-        if self.pause_seal.is_none()
-            && let Some(audio) = &self.audio
-            && audio.capture_ended()
-        {
-            self.sound_lost.lose(audio::paused_endpoint_loss());
         }
         self.report_audio_warning(notify);
         match self.source.check_target() {
@@ -903,6 +892,9 @@ impl Pipeline {
     }
 
     fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
+        if self.audio.as_ref().is_some_and(Audio::device_changed) {
+            self.sound_lost.device_changed();
+        }
         if let Some(reason) = self.sound_lost.report() {
             let detail = match reason {
                 Reason::Diagnostic {

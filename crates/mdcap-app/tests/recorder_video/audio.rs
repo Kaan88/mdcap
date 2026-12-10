@@ -1036,3 +1036,162 @@ fn live_r16_sound_off_resume_and_discard_paused() {
         recorder.assert_pause_counters(1, !discard);
     }
 }
+
+#[repr(transparent)]
+#[derive(Clone)]
+struct PolicyConfig(windows::core::IUnknown);
+
+#[repr(C)]
+struct PolicyConfigVtable {
+    unknown: windows::core::IUnknown_Vtbl,
+    unused: [unsafe extern "system" fn(); 10],
+    set_default: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        windows::core::PCWSTR,
+        ERole,
+    ) -> windows::core::HRESULT,
+}
+
+// SAFETY: IPolicyConfig vtable and IID, as published in the community PolicyConfig.h.
+// https://github.com/LizardByte/Sunshine/blob/master/src/platform/windows/PolicyConfig.h
+unsafe impl windows::core::Interface for PolicyConfig {
+    type Vtable = PolicyConfigVtable;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+}
+
+struct DefaultRender {
+    policy: PolicyConfig,
+    original: Vec<u16>,
+}
+
+impl DefaultRender {
+    fn select(&self, id: &[u16]) -> windows::core::Result<()> {
+        use windows::core::{Interface, PCWSTR};
+        assert_eq!(id.last(), Some(&0));
+        unsafe {
+            (self.policy.vtable().set_default)(self.policy.as_raw(), PCWSTR(id.as_ptr()), eConsole)
+                .ok()
+        }
+    }
+}
+
+impl Drop for DefaultRender {
+    fn drop(&mut self) {
+        if let Err(error) = self.select(&self.original) {
+            eprintln!("could not restore the original console default: {error}");
+        }
+    }
+}
+
+fn endpoint_id(device: &IMMDevice) -> Vec<u16> {
+    unsafe {
+        let id = device.GetId().unwrap();
+        let mut owned = id.as_wide().to_vec();
+        owned.push(0);
+        CoTaskMemFree(Some(id.0.cast()));
+        owned
+    }
+}
+
+#[test]
+#[ignore = "temporarily switches the Windows console default between two active render endpoints"]
+fn live_r17_default_render_change_keeps_one_track() {
+    let _apartment = mdcap_media::sound::Apartment::enter().unwrap();
+    let (default, other, enumerator) = unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let original = endpoint_id(
+            &enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .unwrap(),
+        );
+        let endpoints = enumerator
+            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            .unwrap();
+        let other = (0..endpoints.GetCount().unwrap())
+            .map(|i| endpoint_id(&endpoints.Item(i).unwrap()))
+            .find(|id| id != &original)
+            .expect("a second active render endpoint");
+        let clsid = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+        let policy = CoCreateInstance(&clsid, None, CLSCTX_ALL).expect("IPolicyConfig");
+        (DefaultRender { policy, original }, other, enumerator)
+    };
+    let display = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id != 0)
+        .unwrap();
+    let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
+    let mut recorder = Recorder::spawn();
+    let selection = recorder.arm(display.id, None);
+    accept_sound(&mut recorder, selection, Sound::System);
+    let before = recorder.until(|s| s.durable.fragments >= 2);
+    assert!(before.sound_warning.is_none());
+    default.select(&other).expect("switch the console default");
+    let current = || unsafe {
+        endpoint_id(
+            &enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .unwrap(),
+        )
+    };
+    assert_eq!(current(), other);
+    let changed = recorder.until(|s| s.sound_warning.is_some());
+    assert_eq!(changed.phase, Phase::Running);
+    let click = Click::start(false);
+    let probe = FlashProbe::start(display.rect.x + 132, display.rect.y + 132);
+    let reference = click.flash(&window, probe);
+    recorder.until(|s| s.durable.end_100ns > changed.elapsed_100ns + 10_000_000);
+    recorder.request(Command::SetDesired {
+        selection,
+        desired: DesiredState::Stopped,
+    });
+    recorder.until(|s| s.phase == Phase::Finished);
+    let original = default.original.clone();
+    drop(default);
+    assert_eq!(current(), original);
+
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    assert_eq!(
+        movie
+            .tracks
+            .iter()
+            .filter(|t| t.kind == Kind::Audio)
+            .count(),
+        1
+    );
+    let audio = audio_track(&movie);
+    assert_eq!(audio.timescale, RATE);
+    let asc = mdcap_mux::aac::config_from_entry(&audio.entry).unwrap();
+    assert_eq!(mdcap_mux::aac::parse_config(&asc).unwrap().channels, 2);
+    assert!(
+        audio
+            .samples
+            .iter()
+            .enumerate()
+            .all(|(i, p)| p.time == i as u64 * 1024 && p.duration == 1024)
+    );
+    assert!(
+        movie
+            .video()
+            .unwrap()
+            .end_100ns()
+            .abs_diff(audio.end_100ns())
+            <= 60
+    );
+    if Path::new(media_tool("ffmpeg.exe").get_program()).is_file() {
+        check_av(
+            &clip,
+            &movie,
+            140,
+            None,
+            0,
+            &reference,
+            "default render change",
+        );
+    } else {
+        eprintln!("FFmpeg unavailable; skipped decoding the flash and click for A/V measurement");
+    }
+}
