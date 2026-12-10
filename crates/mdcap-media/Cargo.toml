@@ -9,6 +9,8 @@ publish.workspace = true
 mdcap-model = { path = "../mdcap-model" }
 
 [target.'cfg(windows)'.dependencies]
+# The IMFAsyncCallback implementation macro expands through windows-core.
+windows-core = "=0.62.2"
 # The WinRT async type the borderless request returns; the version the windows crate locks.
 windows-future = "0.3"
 windows = { workspace = true, features = [

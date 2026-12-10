@@ -10,6 +10,64 @@
 use crate::Error;
 use crate::bits::{Bits, Out, unescape};
 
+/// The H.264 parameters taken from an AVC sample entry for Annex B decoding.
+pub struct DecoderConfig {
+    nal_length: usize,
+    pub parameter_sets: Vec<u8>,
+}
+
+impl DecoderConfig {
+    pub fn from_entry(entry: &[u8]) -> Result<Self, Error> {
+        let bad = Error::BadCodecHeader("AVC decoder configuration");
+        let data = entry
+            .get(86..)
+            .and_then(|children| crate::boxes::child(children, b"avcC"))
+            .filter(|data| data.len() >= 7 && data[0] == 1)
+            .ok_or_else(|| bad.clone())?;
+        let mut rest = &data[6..];
+        let mut parameter_sets = Vec::new();
+        let sps = data[5] & 31;
+        for _ in 0..sps {
+            append_nal(&mut rest, 2, &mut parameter_sets).ok_or_else(|| bad.clone())?;
+        }
+        let (&pps, mut rest) = rest.split_first().ok_or_else(|| bad.clone())?;
+        for _ in 0..pps {
+            append_nal(&mut rest, 2, &mut parameter_sets).ok_or_else(|| bad.clone())?;
+        }
+        if sps == 0 || pps == 0 {
+            return Err(bad);
+        }
+        Ok(Self {
+            nal_length: usize::from(data[4] & 3) + 1,
+            parameter_sets,
+        })
+    }
+
+    /// Appends a length-prefixed MP4 access unit as start-code-delimited NAL units.
+    pub fn append_sample(&self, mut bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        while !bytes.is_empty() {
+            append_nal(&mut bytes, self.nal_length, out)
+                .ok_or(Error::Malformed("invalid H.264 sample NAL length"))?;
+        }
+        Ok(())
+    }
+}
+
+fn append_nal(bytes: &mut &[u8], length_size: usize, out: &mut Vec<u8>) -> Option<()> {
+    let (length, data) = bytes.split_at_checked(length_size)?;
+    let len = length
+        .iter()
+        .fold(0usize, |n, &b| (n << 8) | usize::from(b));
+    let (nal, rest) = data.split_at_checked(len)?;
+    if nal.is_empty() {
+        return None;
+    }
+    out.extend_from_slice(&[0, 0, 0, 1]);
+    out.extend_from_slice(nal);
+    *bytes = rest;
+    Some(())
+}
+
 /// Splits an Annex B byte stream into its NAL units (without start codes). Bytes before the
 /// first start code are dropped, and zero bytes just before a start code (the first byte of a
 /// four-byte start code, or trailing zeros) are not part of the unit before it. A stream with no

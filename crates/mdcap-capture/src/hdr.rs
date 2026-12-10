@@ -17,6 +17,8 @@ pub(crate) struct Float {
 
 /// The late float and GDI samples, grouped by display.
 pub struct LateFrame {
+    /// Performance counter when the GPU texture was available, if a frame was acquired.
+    pub acquired_qpc: Option<u64>,
     pub(crate) outputs: Vec<Output>,
     /// Time spent acquiring and copying the displays.
     pub elapsed_ms: u128,
@@ -465,11 +467,16 @@ pub(crate) fn to_half(v: f64) -> u16 {
     ((exponent + 14) as u16) * 1024 + significand
 }
 
-pub(crate) fn rotate(source: Vec<u16>, width: usize, height: usize, turns: u8) -> Vec<u16> {
+pub(crate) fn rotate<T: Copy + Default>(
+    source: Vec<T>,
+    width: usize,
+    height: usize,
+    turns: u8,
+) -> Vec<T> {
     if turns == 0 {
         return source;
     }
-    let mut result = vec![0; source.len()];
+    let mut result = vec![T::default(); source.len()];
     let stride = if turns == 2 { width } else { height };
     for y in 0..height {
         for x in 0..width {
@@ -525,6 +532,7 @@ mod tests {
         let display = Rect::new(-2, 3, 2, 1);
         let desktop = Rect::new(-2, 3, 3, 1);
         let late = Arc::new(LateFrame {
+            acquired_qpc: None,
             outputs: vec![Output {
                 rect: display,
                 gdi: vec![0, 9],
@@ -591,6 +599,7 @@ mod tests {
         let hdr = Rect::new(0, 0, 1, 1);
         let sdr = Rect::new(1, 0, 1, 1);
         let frame = Arc::new(LateFrame {
+            acquired_qpc: None,
             outputs: vec![
                 Output {
                     rect: hdr,
@@ -637,6 +646,7 @@ mod tests {
         let right = Rect::new(0, 0, 1, 1);
         let all = left.union(right);
         let frame = Arc::new(LateFrame {
+            acquired_qpc: None,
             outputs: vec![
                 Output {
                     rect: left,
@@ -693,6 +703,7 @@ mod tests {
         let all = left.union(right);
         let pixels = [0, 0xaabbcc, 0x808080];
         let frame = Arc::new(LateFrame {
+            acquired_qpc: None,
             outputs: vec![Output {
                 rect: left,
                 gdi: vec![0],
@@ -731,6 +742,7 @@ mod tests {
         let display = Rect::new(0, 0, 3, 1);
         let pixels = [0; 3];
         let frame = Arc::new(LateFrame {
+            acquired_qpc: None,
             outputs: vec![Output {
                 rect: display,
                 gdi: pixels.to_vec(),

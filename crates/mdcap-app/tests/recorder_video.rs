@@ -639,3 +639,261 @@ fn broken_pipe_keeps_recording_until_an_explicit_discard() {
     assert!(unfinished_recordings(&recorder.root).unwrap().is_empty());
     assert_eq!(fs::read(notes).unwrap(), b"user-owned");
 }
+
+// Exercises the recorder's own windows, with a second recorder observing the region frame.
+#[test]
+#[ignore = "live desktop, hardware H.264 and bundled FFmpeg required"]
+fn live_controls_are_excluded_and_do_not_activate() {
+    use windows::{
+        Win32::{
+            Foundation::*,
+            Graphics::Gdi::*,
+            System::LibraryLoader::GetModuleHandleW,
+            UI::{
+                HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+                WindowsAndMessaging::*,
+            },
+        },
+        core::w,
+    };
+    unsafe extern "system" fn witness_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+    unsafe fn bar_for(pid: u32) -> HWND {
+        unsafe {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let mut after = HWND::default();
+                while let Ok(hwnd) = FindWindowExW(None, Some(after), w!("mdcap-record-bar"), None)
+                {
+                    let mut owner = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut owner));
+                    if owner == pid {
+                        return hwnd;
+                    }
+                    after = hwnd;
+                }
+                assert!(Instant::now() < deadline, "bar not shown for {pid}");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    unsafe fn rect(hwnd: HWND) -> RECT {
+        unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r).unwrap();
+            r
+        }
+    }
+    unsafe fn click(hwnd: HWND, x: i32) {
+        unsafe {
+            let r = rect(hwnd);
+            let x = x * (r.right - r.left) / 650;
+            let y = (r.bottom - r.top) / 2;
+            let _ = SendMessageW(
+                hwnd,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(LPARAM(((y << 16) | x) as isize)),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_LBUTTONUP,
+                Some(WPARAM(0)),
+                Some(LPARAM(((y << 16) | x) as isize)),
+            );
+        }
+    }
+    fn green_frames(clip: &Path, crop: (i32, i32, i32, i32), from: f64, duration: f64) {
+        let (x, y, w, h) = crop;
+        let result = media_tool("ffmpeg.exe")
+            .args(["-v", "error", "-i"])
+            .arg(clip)
+            .args([
+                "-ss",
+                &format!("{from:.3}"),
+                "-t",
+                &format!("{duration:.3}"),
+                "-vf",
+                &format!("crop={w}:{h}:{x}:{y},format=rgb24"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let size = (w * h * 3) as usize;
+        assert!(result.stdout.len() >= size, "no decoded frames");
+        for (index, frame) in result.stdout.chunks_exact(size).enumerate() {
+            let green = frame
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|p| {
+                    p[0] < 55
+                        && p[1] > 60
+                        && p[1] > p[0].saturating_add(30)
+                        && p[1] > p[2].saturating_add(30)
+                })
+                .count();
+            assert!(
+                green * 10 >= (w * h) as usize * 9,
+                "frame {index}: {green} green pixels of {} at {crop:?}, first {:?}",
+                w * h,
+                &frame[..3]
+            );
+        }
+    }
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let display = mdcap_capture::displays()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id != 0 && d.rect.w >= 800 && d.rect.h >= 600)
+            .unwrap();
+        let d = display.rect;
+        let foreground = GetForegroundWindow();
+        let instance = GetModuleHandleW(None).unwrap().into();
+        let brush = CreateSolidBrush(COLORREF(0x0000c000));
+        let class = WNDCLASSW {
+            hInstance: instance,
+            lpszClassName: w!("mdcap-r19b-green"),
+            lpfnWndProc: Some(witness_proc),
+            hbrBackground: brush,
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        let witness = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("mdcap-r19b-green"),
+            w!(""),
+            WS_POPUP,
+            d.x,
+            d.y,
+            d.w,
+            d.h,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .unwrap();
+        let _ = ShowWindow(witness, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(witness);
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(GetForegroundWindow(), foreground);
+        let mut display_recorder = Recorder::spawn();
+        let _display_selection = display_recorder.start(display.id, None);
+        let display_bar = bar_for(display_recorder.child.id());
+        let display_bar_rect = rect(display_bar);
+        let region = Rect::new(
+            (d.w / 4) & !1,
+            (d.h / 4) & !1,
+            (d.w / 2) & !1,
+            (d.h / 3) & !1,
+        );
+        let mut region_recorder = Recorder::spawn();
+        let _region_selection = region_recorder.start(display.id, Some(region));
+        let region_bar = bar_for(region_recorder.child.id());
+        let region_bar_rect = rect(region_bar);
+        assert!(IsWindowVisible(display_bar).as_bool());
+        assert!(IsWindowVisible(region_bar).as_bool());
+        let mut affinity = 0u32;
+        GetWindowDisplayAffinity(display_bar, &mut affinity).unwrap();
+        assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
+        let mut after = HWND::default();
+        let mut edges = 0;
+        while let Ok(edge) = FindWindowExW(None, Some(after), w!("mdcap-record-edge"), None) {
+            let mut owner = 0;
+            GetWindowThreadProcessId(edge, Some(&mut owner));
+            if owner == region_recorder.child.id() {
+                assert!(IsWindowVisible(edge).as_bool());
+                let style = WINDOW_EX_STYLE(GetWindowLongPtrW(edge, GWL_EXSTYLE) as u32);
+                assert!(style.contains(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+                ));
+                GetWindowDisplayAffinity(edge, &mut affinity).unwrap();
+                assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
+                edges += 1;
+            }
+            after = edge;
+        }
+        assert_eq!(edges, 4);
+        let screen = GetDC(None);
+        let witness_pixel = GetPixel(screen, d.x + 40, d.y + 40);
+        let _ = ReleaseDC(None, screen);
+        assert!(
+            (witness_pixel.0 >> 8 & 255) > 60,
+            "witness must be visible: {witness_pixel:?}"
+        );
+        let from =
+            display_recorder.request(Command::Snapshot).elapsed_100ns as f64 / 10_000_000.0 + 0.5;
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(GetForegroundWindow(), foreground);
+        assert_eq!(
+            SendMessageW(
+                region_bar,
+                WM_MOUSEACTIVATE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0))
+            ),
+            LRESULT(MA_NOACTIVATE as isize)
+        );
+        click(region_bar, 550);
+        let confirming = region_recorder.until(|s| s.discard_confirmation.is_some());
+        assert_eq!(confirming.phase, Phase::Running);
+        click(region_bar, 460);
+        let guarded = region_recorder.request(Command::Snapshot);
+        assert_eq!(guarded.phase, Phase::Running);
+        assert!(guarded.discard_confirmation.is_some());
+        thread::sleep(Duration::from_millis(350));
+        click(region_bar, 550);
+        region_recorder.until(|s| s.discard_confirmation.is_none());
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(GetForegroundWindow(), foreground);
+        region_recorder.disconnect();
+        thread::sleep(Duration::from_millis(100));
+        click(region_bar, 460);
+        region_recorder.disconnect_and_wait();
+        click(display_bar, 460);
+        display_recorder.until(|s| s.phase == Phase::Finished);
+        assert_eq!(GetForegroundWindow(), foreground);
+        let clip = find_file(&display_recorder.root, CLIP_FILE).unwrap();
+        let pill = (
+            display_bar_rect.left - d.x + 4,
+            display_bar_rect.top - d.y + 4,
+            8,
+            8,
+        );
+        green_frames(&clip, pill, from, 1.0);
+        green_frames(&clip, (region.x + 20, region.y - 2, 16, 2), from, 1.0);
+        green_frames(
+            &clip,
+            (
+                region_bar_rect.left - d.x + 4,
+                region_bar_rect.top - d.y + 4,
+                8,
+                8,
+            ),
+            from,
+            1.0,
+        );
+        let region_clip = find_file(&region_recorder.root, CLIP_FILE).unwrap();
+        // Region recording itself remains the unobscured green witness.
+        green_frames(&region_clip, (20, 20, 8, 8), 0.5, 1.0);
+        println!(
+            "pill={display_bar_rect:?} region bar={region_bar_rect:?} frame={region:?}; local discard/cancel and stop passed"
+        );
+        display_recorder.disconnect_and_wait();
+        let _ = DestroyWindow(witness);
+        let _ = UnregisterClassW(w!("mdcap-r19b-green"), Some(instance));
+        let _ = DeleteObject(brush.into());
+    }
+}

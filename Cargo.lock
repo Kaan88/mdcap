@@ -1297,6 +1297,7 @@ dependencies = [
  "mdcap-model",
  "mdcap-mux",
  "windows",
+ "windows-core",
  "windows-future",
 ]
 

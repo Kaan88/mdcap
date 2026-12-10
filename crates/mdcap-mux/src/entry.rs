@@ -12,6 +12,59 @@ use crate::Error;
 use crate::aac;
 use crate::bits::Out;
 
+/// An integer-pixel clean aperture inside a visual sample entry's coded raster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Aperture {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Reads the coded size and clean aperture. Recordings use whole pixels, with a
+/// half-pixel center offset when one column or row was added at the right or bottom.
+pub fn visual_aperture(entry: &[u8]) -> Result<((u32, u32), Aperture), Error> {
+    let bad = Error::Malformed("invalid video clean aperture or coded size");
+    let children = entry.get(86..).ok_or_else(|| bad.clone())?;
+    let (w, h) = (
+        u32::from(u16::from_be_bytes([entry[32], entry[33]])),
+        u32::from(u16::from_be_bytes([entry[34], entry[35]])),
+    );
+    if w == 0 || h == 0 {
+        return Err(bad);
+    }
+    let mut aperture = Aperture {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+    if let Some(clap) = crate::boxes::child(children, b"clap") {
+        let fields: [u8; 32] = clap.try_into().map_err(|_| bad.clone())?;
+        let fields = std::array::from_fn(|i| u32::from_be_bytes(fields.as_chunks::<4>().0[i]));
+        (aperture.x, aperture.width) =
+            aperture_axis(w, &fields, 0, 4).ok_or_else(|| bad.clone())?;
+        (aperture.y, aperture.height) = aperture_axis(h, &fields, 2, 6).ok_or(bad)?;
+    }
+    Ok(((w, h), aperture))
+}
+
+fn aperture_axis(coded: u32, f: &[u32; 8], extent: usize, offset: usize) -> Option<(u32, u32)> {
+    let denom = f[extent + 1];
+    let offset_denom = i64::from(f[offset + 1]);
+    if denom == 0 || offset_denom == 0 || !f[extent].is_multiple_of(denom) {
+        return None;
+    }
+    let visible = f[extent] / denom;
+    let margin = coded.checked_sub(visible)?;
+    let origin = i64::from(margin) * offset_denom + 2 * i64::from(f[offset] as i32);
+    let divisor = 2 * offset_denom;
+    if visible == 0 || origin < 0 || origin % divisor != 0 || origin / divisor > i64::from(margin) {
+        return None;
+    }
+    Some(((origin / divisor) as u32, visible))
+}
+
 /// Colour description in H.273 code points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colour {

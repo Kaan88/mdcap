@@ -43,4 +43,4 @@ pub use overlay::{
     next_event, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, rebuild};
-pub use warm::{Warm, fp16_fixture};
+pub use warm::{KeyFrame, KeyFrameError, Warm, fp16_fixture};
