@@ -21,8 +21,9 @@ and embeds the owner's icon at `packaging/windows/mdcap.ico`.
    and `SHA256SUMS`. The ZIP should contain `mdcap.exe`, `mdcap-app.exe`
    and `README.txt`. Compare the manifest's setup hash and byte count to
    the actual file. Compare the manifest shape with Hub's checked-in setup
-   samples. Use `dumpbin /dependents` on both executables to check for
-   Visual C++ runtime DLL imports. [Hub manifest rules](https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md)
+   samples. The script verifies normal and delay-load imports with
+   `dumpbin /imports`. It requires `RUSTFLAGS` and
+   `CARGO_ENCODED_RUSTFLAGS` to be unset. [Hub manifest rules](https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md)
 5. Test on a separate Windows 11 laptop. Cover interactive and silent first
    install, silent updates with the resident idle and already stopped, the
    startup task checked and unchecked, and install/uninstall attempts
@@ -50,11 +51,13 @@ Extract it on the offline machine and use
   they prevent an update. The wait also covers detached editors, recorders
   and completion workers. Setup and uninstall abort if that check fails.
   Both executables share the launch gate, and Setup holds it exclusively
-  across file replacement. Hub's close request uses the same guarded quit.
-  Acknowledged quits are remembered across update retries. Elevated Setup
-  logs and skips automatic restart.
+  across file replacement. Hub delegates maintenance to Setup. The window's
+  guarded close remains available if it receives a Windows close request.
+  Only an acknowledgement to Setup from the resident at the install path
+  is remembered across retries. Elevated Setup logs and skips restart.
 - Uninstall restores saved Windows key settings through `--restore` if a
-  takeover backup exists. The command writes the registry and leaves
+  takeover backup exists. It lends the restore command its exclusive gate.
+  Manual takeover and restore acquire the shared gate. Restore leaves
   Explorer running. Sign out and back in to reload the shell settings.
 - Uninstall preserves the capture library, settings and exported captures.
   Local data lives in `%LOCALAPPDATA%\mdcap`.

@@ -9,6 +9,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ((Test-Path Env:RUSTFLAGS) -or (Test-Path Env:CARGO_ENCODED_RUSTFLAGS)) {
+    throw 'Unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS so Cargo uses the release CRT settings.'
+}
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
@@ -37,6 +40,17 @@ try {
         Select-Object -First 1).Source
     if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
     if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'Inno Setup 6 ISCC.exe was not found.' }
+
+    $dumpbin = (Get-Command dumpbin.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1).Source
+    if (-not $dumpbin) {
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+        }
+    }
+    if (-not $dumpbin) { throw 'MSVC dumpbin.exe was not found. Use an x64 Visual Studio Developer PowerShell.' }
 
     $artifactPaths = @{}
     & cargo build --release --locked -p mdcap -p mdcap-app --message-format=json-render-diagnostics |
@@ -69,6 +83,16 @@ try {
         } finally {
             $reader.Dispose()
         }
+        # /imports reports both ordinary and delay-load DLLs in the linked PE.
+        $imports = & $dumpbin /nologo /imports $file.FullName
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin could not read the imports of $exe ($LASTEXITCODE)." }
+        $dlls = @($imports | ForEach-Object {
+            if ($_ -match '^\s*([\w.-]+\.dll)\s*$') { $Matches[1] }
+        })
+        if ($dlls.Count -eq 0) { throw "No PE imports were parsed for $exe." }
+        $crt = @($dlls -match '^(?:VCRUNTIME140.*|api-ms-win-crt-.*|ucrtbase|MSVCP140.*)\.dll$')
+        if ($crt.Count) { throw "$exe imports dynamic CRT DLLs ($($crt -join ', '))." }
+        Write-Host "$($file.Name) passed the static CRT import check ($($dlls.Count) DLLs)."
     }
 
     $setupName = "mdcap-Setup-$Version.exe"

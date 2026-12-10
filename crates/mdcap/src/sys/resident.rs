@@ -1108,20 +1108,28 @@ impl App {
             self.log.line("quit refused: another process is still in the capture job");
             return false;
         }
-        // The installer will keep waiting for the helper if it outlasts the resident.
-        if let Err(error) = self.job.allow_exit_after_close() {
-            self.log.line(&format!(
-                "quit refused: could not clear kill-on-close for the capture job: {error}"
-            ));
-            return false;
-        }
         // Commit to quit before the pipe closes, so an exit here cannot count as a
         // failure or start a replacement.
         self.feed(Event::Quit);
         if let Some(child) = current.and_then(|id| self.child(id))
             && !child.close_and_wait(1_000)
         {
-            self.log.line("quit: the idle capture helper is still exiting");
+            // No capture was pending and the job contained only this standby.
+            // Terminate by its owned handle, never by executable name or PID.
+            let pid = child.pid;
+            child.kill();
+            let stopped = child.close_and_wait(1_000);
+            self.log.line(&format!(
+                "quit: idle standby pid {pid} missed its exit deadline; {}",
+                if stopped { "terminated" } else { "still supervised after termination request" }
+            ));
+            if !stopped {
+                return false;
+            }
+        }
+        if !self.job.wait_until_only(None, 250) {
+            self.log.line("quit deferred: the capture job still has a live process");
+            return false;
         }
         true
     }
@@ -1151,7 +1159,7 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             // SAFETY: posts to our own window.
             unsafe { PostMessageW(Some(hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) }.is_ok()
         }
-        Request::Quit => request_quit(hwnd, false),
+        Request::Quit => request_quit(hwnd),
         Request::Capture(mode) => {
             let qpc = stamp;
             with_app(|a| {
@@ -1449,7 +1457,7 @@ fn recorder_stopped(instance: Option<&str>) -> bool {
         .is_ok_and(|exists| !exists)
 }
 
-fn request_quit(hwnd: HWND, hub_close: bool) -> bool {
+fn request_quit(hwnd: HWND) -> bool {
     if !begin_quit() {
         return false;
     }
@@ -1458,15 +1466,6 @@ fn request_quit(hwnd: HWND, hub_close: bool) -> bool {
         return false;
     }
     with_app(|a| {
-        if hub_close && a.instance.is_none() {
-            use super::maintenance::{REGISTRY_KEY, restart_value};
-            let saved = restart_value().map_err(|error| error.to_string()).and_then(|value| {
-                super::registry::write(REGISTRY_KEY, &value, &takeover::Val::Dword(1))
-            });
-            if let Err(error) = saved {
-                a.log.line(&format!("could not save Hub restart acknowledgement: {error}"));
-            }
-        }
         if let Some(watcher) = &a.watcher {
             watcher.shutdown();
         }
@@ -1678,7 +1677,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_CLOSE => {
-            request_quit(hwnd, true);
+            request_quit(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1718,13 +1717,17 @@ mod tests {
     use super::*;
 
     // Launch the test runner as a headless stand-in. The job cleans it up on a test failure.
-    fn sleeping_child(job: &Job) -> Child {
+    fn standby_fixture(job: &Job, fixture: &str) -> Child {
         Child::start_recovery(
             &std::env::current_exe().unwrap(),
             job,
-            &["--ignored", "--exact", "sys::resident::tests::quit_stdin_fixture"],
+            &["--ignored", "--exact", &format!("sys::resident::tests::{fixture}")],
         )
         .unwrap()
+    }
+
+    fn sleeping_child(job: &Job) -> Child {
+        standby_fixture(job, "quit_stdin_fixture")
     }
 
     #[test]
@@ -1732,6 +1735,14 @@ mod tests {
     fn quit_stdin_fixture() {
         use std::io::Read;
         std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture started by the shutdown tests"]
+    fn unresponsive_standby_fixture() {
+        loop {
+            std::thread::park();
+        }
     }
 
     fn ready_standby() -> App {
@@ -1774,6 +1785,32 @@ mod tests {
         app.poll_children();
         assert!(app.children.is_empty());
         assert_eq!(app.standby.word(), "quitting");
+        assert_eq!(app.standby.failures(), 0);
+    }
+
+    #[test]
+    fn quit_keeps_an_active_helper_but_terminates_an_unresponsive_idle_standby() {
+        let mut app = ready_standby();
+        assert!(app.child(1).unwrap().close_and_wait(5_000));
+        app.children.clear();
+        app.children.push((1, standby_fixture(&app.job, "unresponsive_standby_fixture")));
+        let ready = app.standby.clone();
+        app.standby.step(
+            Event::Hotkey(Shot {
+                mode: mdcap_model::keytable::Mode::Select,
+                after: After::AsSetting,
+                qpc: 0,
+            }),
+            2,
+        );
+        assert!(!app.prepare_quit());
+        assert!(!app.child(1).unwrap().has_exited());
+        app.standby = ready;
+
+        assert!(app.prepare_quit());
+        assert_eq!(app.child(1).unwrap().exit_code(), 1);
+        app.poll_children();
+        assert!(app.children.is_empty());
         assert_eq!(app.standby.failures(), 0);
     }
 

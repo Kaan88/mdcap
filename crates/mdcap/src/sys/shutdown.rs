@@ -2,6 +2,7 @@
 //! session can receive the request. Every mdcap process of this account must exit.
 
 use std::{
+    path::Path,
     ptr, thread,
     time::{Duration, Instant},
 };
@@ -77,35 +78,66 @@ fn running() -> Result<Running, String> {
 }
 
 /// Exit codes for Setup: 0 closed, 1 still running, 2 unable to verify.
-/// Add 10 if the local resident acknowledged quit.
-pub(super) fn for_setup(title: &str) -> i32 {
-    match quit_and_wait(title) {
-        Ok((acknowledged, still_running)) => i32::from(acknowledged) * 10 + i32::from(still_running),
-        Err((acknowledged, error)) => {
+/// Add 10 for an installed resident's acknowledgement or 20 for a portable
+/// resident, which takes precedence over an earlier attempt's restart intent.
+pub(super) fn for_setup(title: &str, installed: Option<&Path>) -> i32 {
+    match quit_and_wait(title, installed) {
+        Ok((restart_code, still_running)) => restart_code + i32::from(still_running),
+        Err((restart_code, error)) => {
             super::console();
             eprintln!("mdcap: {error}");
-            2 + i32::from(acknowledged) * 10
+            2 + restart_code
         }
     }
 }
 
-fn quit_and_wait(title: &str) -> Result<(bool, bool), (bool, String)> {
+fn quit_and_wait(title: &str, installed: Option<&Path>) -> Result<(i32, bool), (i32, String)> {
     let until = Instant::now() + Duration::from_secs(12);
-    let mut state = running().map_err(|error| (false, error))?;
-    let acknowledged = if !state.local_residents.is_empty()
+    let mut state = running().map_err(|error| (0, error))?;
+    let restart_code = if !state.local_residents.is_empty()
         && let Some(hwnd) = single::find(title, 2_000)
-        && state.local_residents.contains(&single::window_pid(hwnd))
+        && let pid = single::window_pid(hwnd)
+        && state.local_residents.contains(&pid)
     {
-        single::send(hwnd, &Request::Quit)
+        let installed_resident = installed
+            .and_then(single::app_image_path)
+            .and_then(|path| single::app_process(pid, &path));
+        let acknowledged = single::window_pid(hwnd) == pid && single::send(hwnd, &Request::Quit);
+        restart_code(
+            installed.map(|_| installed_resident.is_some()),
+            acknowledged,
+        )
     } else {
-        false
+        0
     };
     while state.any {
         if Instant::now() >= until {
-            return Ok((acknowledged, true));
+            return Ok((restart_code, true));
         }
         thread::sleep(Duration::from_millis(200));
-        state = running().map_err(|error| (acknowledged, error))?;
+        state = running().map_err(|error| (restart_code, error))?;
     }
-    Ok((acknowledged, false))
+    Ok((restart_code, false))
+}
+
+fn restart_code(installed: Option<bool>, acknowledged: bool) -> i32 {
+    match installed {
+        Some(true) if acknowledged => 10,
+        Some(false) => 20,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_installed_acknowledgement_requests_a_restart() {
+        assert_eq!(restart_code(Some(true), true), 10);
+        assert_eq!(restart_code(Some(true), false), 0);
+        assert_eq!(restart_code(None, true), 0);
+        assert_eq!(restart_code(Some(false), true), 20);
+        assert_eq!(restart_code(Some(false), false), 20);
+    }
 }

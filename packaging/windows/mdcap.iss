@@ -114,10 +114,11 @@ end;
 
 function StopMdcap(Uninstalling: Boolean): String;
 var
-  Exe: String;
+  Exe, Params: String;
   QuitCode: Integer;
 begin
   Result := '';
+  Params := '--quit --wait';
   if Uninstalling then
     Exe := ExpandConstant('{app}\mdcap.exe')
   else
@@ -126,18 +127,31 @@ begin
     if not FileExists(ExpandConstant('{tmp}\mdcap.exe')) then
       ExtractTemporaryFile('mdcap.exe');
     Exe := ExpandConstant('{tmp}\mdcap.exe');
+    Params := Params + ' --setup-exe "' + ExpandConstant('{app}\mdcap.exe') + '"';
   end;
-  if Exec(Exe, '--quit --wait', '', SW_HIDE, ewWaitUntilTerminated, QuitCode) then
+  if Exec(Exe, Params, '', SW_HIDE, ewWaitUntilTerminated, QuitCode) then
   begin
     Log('mdcap --quit --wait returned ' + IntToStr(QuitCode));
     if (QuitCode >= 10) and (QuitCode <= 12) then
     begin
-      if not Uninstalling and not RegWriteDWordValue(HKCU, 'Software\mdcap', RestartValue, 1) then
+      if not Uninstalling and not RegWriteStringValue(HKCU, 'Software\mdcap',
+        RestartValue, ExpandConstant('{app}\mdcap.exe')) then
       begin
         Result := 'Could not save mdcap restart history. Try again.';
         Exit;
       end;
       QuitCode := QuitCode - 10;
+    end;
+    if (QuitCode >= 20) and (QuitCode <= 22) then
+    begin
+      // A portable resident supersedes restart history left by a failed attempt.
+      if RegValueExists(HKCU, 'Software\mdcap', RestartValue)
+        and not RegDeleteValue(HKCU, 'Software\mdcap', RestartValue) then
+      begin
+        Result := 'Could not clear mdcap restart history. Try again.';
+        Exit;
+      end;
+      QuitCode := QuitCode - 20;
     end;
     if QuitCode = 0 then
     begin
@@ -184,7 +198,7 @@ end;
 
 procedure CurStepChanged(Step: TSetupStep);
 var
-  Pending: Cardinal;
+  Pending, ResidentExe: String;
   LaunchCode: Integer;
   Value: String;
 begin
@@ -192,16 +206,18 @@ begin
     Exit;
   ReleaseLaunchGate;
   Value := RestartValue;
+  ResidentExe := ExpandConstant('{app}\mdcap.exe');
   if Updating then
   begin
-    if RegQueryDWordValue(HKCU, 'Software\mdcap', Value, Pending) and (Pending = 1) then
+    if RegQueryStringValue(HKCU, 'Software\mdcap', Value, Pending)
+      and (CompareText(Pending, ResidentExe) = 0) then
     begin
       if IsAdmin then
       begin
         Log('Skipping mdcap restart because Setup is elevated.');
         RegDeleteValue(HKCU, 'Software\mdcap', Value);
       end
-      else if ExecAsOriginalUser(ExpandConstant('{app}\mdcap.exe'), '', '', SW_SHOWNORMAL, ewNoWait, LaunchCode) then
+      else if ExecAsOriginalUser(ResidentExe, '', '', SW_SHOWNORMAL, ewNoWait, LaunchCode) then
         RegDeleteValue(HKCU, 'Software\mdcap', Value)
       else
         Log('Could not restart mdcap: ' + SysErrorMessage(LaunchCode));
@@ -240,7 +256,9 @@ begin
     end;
     if FileExists(DataRoot + '\takeover-backup.txt') then
     begin
-      if not ExecAndLogOutput(ExpandConstant('{app}\mdcap.exe'), '--restore', '', SW_HIDE, ewWaitUntilTerminated, Code, nil)
+      if not ExecAndLogOutput(ExpandConstant('{app}\mdcap.exe'),
+        '--restore --setup-gate ' + IntToStr(GetCurrentProcessId) + ':' + IntToStr(LaunchGate),
+        '', SW_HIDE, ewWaitUntilTerminated, Code, nil)
         or (Code <> 0) then
       begin
         UninstallError('Could not restore the Windows screenshot keys. Run mdcap.exe --restore for details, then retry uninstalling.');

@@ -113,11 +113,6 @@ impl Job {
             })
     }
 
-    /// A cooperative quit may leave the standby finishing after our wait expires.
-    pub(super) fn allow_exit_after_close(&self) -> windows::core::Result<()> {
-        self.set_limits(JOB_OBJECT_LIMIT_BREAKAWAY_OK)
-    }
-
     fn set_limits(&self, flags: JOB_OBJECT_LIMIT) -> windows::core::Result<()> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = flags;

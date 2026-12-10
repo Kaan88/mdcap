@@ -41,6 +41,10 @@ pub struct Options {
     pub library: Option<String>,
     /// `--wait`: use the setup shutdown and process check.
     pub wait: bool,
+    /// `--setup-exe`: only acknowledge restart for this installed resident.
+    pub setup_exe: Option<String>,
+    /// `--setup-gate`: Uninstall's process ID and exclusive launch-gate handle.
+    pub setup_gate: Option<(u32, usize)>,
 }
 
 /// What the command line asks for.
@@ -173,6 +177,18 @@ where
             }
             "--quit" => set(&mut command, Command::Send(Request::Quit))?,
             "--wait" => options.wait = true,
+            "--setup-exe" => options.setup_exe = Some(value("--setup-exe")?),
+            "--setup-gate" => {
+                let spec = value("--setup-gate")?;
+                options.setup_gate = spec.split_once(':').and_then(|(pid, handle)| {
+                    let pid = pid.parse().ok()?;
+                    let handle = handle.parse().ok()?;
+                    (pid != 0 && handle != 0).then_some((pid, handle))
+                });
+                if options.setup_gate.is_none() {
+                    return Err("--setup-gate needs a process ID and handle separated by ':'".into());
+                }
+            }
             "--capture" => {
                 let mode = value("--capture")?;
                 let mode = Mode::parse(&mode)?;
@@ -195,6 +211,12 @@ where
     if options.wait && (command != Some(Command::Send(Request::Quit)) || options.instance.is_some()) {
         return Err("--wait requires --quit on the default instance".into());
     }
+    if options.setup_exe.is_some() && !options.wait {
+        return Err("--setup-exe requires --quit --wait".into());
+    }
+    if options.setup_gate.is_some() && command != Some(Command::Restore) {
+        return Err("--setup-gate is only for --restore".into());
+    }
     Ok((command.unwrap_or(Command::Run), options))
 }
 
@@ -215,6 +237,17 @@ pub fn names(instance: Option<&str>) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_arguments_are_limited_to_their_commands() {
+        let (_, options) = parse(["--restore", "--setup-gate", "123:456"]).unwrap();
+        assert_eq!(options.setup_gate, Some((123, 456)));
+        assert!(parse(["--takeover", "--setup-gate", "123:456"]).is_err());
+        assert!(parse(["--restore", "--setup-gate", "123:0"]).is_err());
+        let (_, options) = parse(["--quit", "--wait", "--setup-exe", r"C:\mdcap\mdcap.exe"]).unwrap();
+        assert_eq!(options.setup_exe.as_deref(), Some(r"C:\mdcap\mdcap.exe"));
+        assert!(parse(["--quit", "--setup-exe", "mdcap.exe"]).is_err());
+    }
 
     #[test]
     fn no_arguments_run_the_resident() {

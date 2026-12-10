@@ -143,7 +143,7 @@ pub(super) fn allow_app_foreground(pid: u32, expected: &[u16]) -> bool {
     allow_foreground(pid)
 }
 
-fn app_process(pid: u32, expected: &[u16]) -> Option<Owned> {
+pub(super) fn app_process(pid: u32, expected: &[u16]) -> Option<Owned> {
     // SAFETY: A successful open returns a handle owned by this caller. The query's output
     // buffer is writable, and holding the handle keeps the PID from being reused.
     let process =

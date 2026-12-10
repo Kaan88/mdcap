@@ -194,24 +194,32 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
     };
     let (mutex, title) = names(options.instance.as_deref());
     if options.wait {
-        return shutdown::for_setup(&title);
+        return shutdown::for_setup(&title, options.setup_exe.as_deref().map(Path::new));
     }
     match command {
         Command::Selftest => {
             console();
             selftest::run()
         }
-        Command::Takeover => {
+        Command::Takeover | Command::Restore => {
             console();
+            let gate = match options.setup_gate {
+                Some((pid, handle)) => maintenance::restore_gate(pid, handle),
+                None => maintenance::launch(),
+            };
+            let _gate = match gate {
+                Ok(gate) => gate,
+                Err(error) => {
+                    eprintln!("mdcap could not lock the Windows key settings for maintenance: {error}");
+                    return 1;
+                }
+            };
             print_result(
-                registry::apply(&backup_path()),
-                "Restart Explorer (or sign out and in) for this to take effect.",
-            )
-        }
-        Command::Restore => {
-            console();
-            print_result(
-                registry::restore(&backup_path()),
+                if command == Command::Takeover {
+                    registry::apply(&backup_path())
+                } else {
+                    registry::restore(&backup_path())
+                },
                 "Restart Explorer (or sign out and in) for this to take effect.",
             )
         }
@@ -259,14 +267,8 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
                         return 1;
                     }
                 };
-                if options.instance.is_none()
-                    && let Ok(value) = maintenance::restart_value()
-                {
-                    let _ = registry::write(
-                        maintenance::REGISTRY_KEY,
-                        &value,
-                        &crate::takeover::Val::Absent,
-                    );
+                if options.instance.is_none() {
+                    maintenance::clear_current_restart();
                 }
                 resident::Resident::run(resident::Config {
                     keys_given: options.keys.is_some(),
