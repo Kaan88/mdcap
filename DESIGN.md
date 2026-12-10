@@ -460,7 +460,13 @@ keeping a reference in view.
    the file has no gap. The pause point follows the muxer's pause contract in
    `crates\mdcap-mux\NOTES.md`: sound stops at the end of a whole 1,024-sample block, which is
    also the video checkpoint and the resume time; the AAC encoder is not drained at a pause (it
-   keeps running across it), only at stop, including stop while paused. **Discard** asks once.
+   keeps running across it), only at stop, including stop while paused. The Paused reply accepts
+   the command. The last-saved time shows when the checkpoint is recoverable. A crash can lose
+   the AAC still buffered in the encoder (two blocks, or 42.7 ms, in the S4 measurement).
+   Stop and Discard can interrupt checkpoint preparation. Once the checkpoint is sealed,
+   the paused worker checks target liveness and file progress at 5 Hz. WGC holds its frame
+   pool (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
+   **Discard** asks once.
 5. The tray icon is red with the time while recording.
    If system sound is lost, the capture-excluded bar shows the warning. The tray reports it
    after capture admission closes.

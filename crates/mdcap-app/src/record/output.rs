@@ -11,11 +11,16 @@ use mdcap_mux::{
     sink::FragmentBatch,
 };
 
+// Twenty seconds of whole AAC blocks while waiting for the first video key.
+const STARTUP_AUDIO_PACKETS: usize = 20 * mdcap_audio::RATE as usize / mdcap_audio::AAC_BLOCK;
+
 pub(super) struct Output {
     mux: FragmentWriter,
     file: RecFileWorker,
     events: mpsc::Receiver<RecEvent>,
     durable: DurableProgress,
+    startup_audio: Vec<AacPacket>,
+    audio_through: Option<i64>,
     fragment_video_bytes: usize,
 }
 
@@ -30,6 +35,8 @@ impl Output {
             file,
             events,
             durable: DurableProgress::default(),
+            startup_audio: Vec::new(),
+            audio_through: None,
             fragment_video_bytes: 0,
         }
     }
@@ -80,12 +87,31 @@ impl Output {
             self.fragment_video_bytes = 0;
         }
         self.fragment_video_bytes += frame.data.len();
-        self.queue(bytes)
+        self.queue(bytes)?;
+        if self.has_video() {
+            for packet in std::mem::take(&mut self.startup_audio) {
+                self.push_audio(packet)?;
+            }
+        }
+        Ok(())
     }
 
-    pub(super) fn push_audio(&mut self, packet: &AacPacket) -> bool {
-        match self.mux.push_audio(&packet.data, packet.time_100ns) {
-            AudioOutcome::Accepted => true,
+    pub(super) fn push_audio(&mut self, packet: AacPacket) -> Result<bool, Reason> {
+        if !self.has_video() {
+            if self.startup_audio.len() == STARTUP_AUDIO_PACKETS {
+                return Err(diagnostic(
+                    "stage AAC",
+                    "The first video key has not arrived",
+                ));
+            }
+            self.startup_audio.push(packet);
+            return Ok(false);
+        }
+        Ok(match self.mux.push_audio(&packet.data, packet.time_100ns) {
+            AudioOutcome::Accepted => {
+                self.audio_through = Some(packet.time_100ns);
+                true
+            }
             AudioOutcome::Dropped(reason) => {
                 let drops = self.mux.dropped_audio();
                 if drops.is_power_of_two() {
@@ -96,7 +122,33 @@ impl Output {
                 false
             }
             AudioOutcome::Trimmed | AudioOutcome::Ignored => false,
-        }
+        })
+    }
+
+    pub(super) fn audio_through(&self) -> Option<i64> {
+        self.audio_through
+    }
+
+    pub(super) fn checkpoint(&mut self, end: i64) -> Result<(), Reason> {
+        let bytes = self
+            .mux
+            .checkpoint(end)
+            .map_err(|e| diagnostic("pause MP4", e))?;
+        self.fragment_video_bytes = 0;
+        self.queue(bytes)
+    }
+
+    pub(super) fn pause_counters(&self) -> (u64, u64) {
+        (self.mux.late_resumes(), self.mux.dropped_audio())
+    }
+
+    pub(super) fn poll_paused(
+        &mut self,
+        notify: &mut dyn FnMut(WorkerEvent),
+    ) -> Result<bool, Reason> {
+        // status() drives the stall detector even with admission closed.
+        self.file.status();
+        self.poll(notify)
     }
 
     pub(super) fn finish(&mut self, end: Option<i64>) -> Result<(), Reason> {
@@ -182,4 +234,134 @@ fn file_events(
         }
     }
     error.map_or(Ok(stop), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdcap_mux::{
+        fragment::{Codec, Cutting, VideoFormat},
+        reader_frag::read_fragmented_index,
+    };
+
+    fn test_output() -> (PathBuf, StartedRecording, Output) {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("mdcap-r16-startup-{}-{nonce}", std::process::id()));
+        let recording = reserve(
+            &root,
+            None,
+            Rect::new(0, 0, 1280, 720),
+            Options::default(),
+            mdcap_capture::Source::default(),
+        )
+        .unwrap();
+        let (file, events) = fail::Hooks::fixture(None).start_file(&recording).unwrap();
+        let mux = FragmentWriter::new_at(
+            VideoFormat {
+                codec: Codec::H264,
+                colour: Default::default(),
+            },
+            Some(&[0x11, 0x90]),
+            Cutting::Caller,
+            0,
+        )
+        .unwrap();
+        (root, recording, Output::new(mux, file, events))
+    }
+
+    fn packet(start: i64) -> AacPacket {
+        AacPacket {
+            data: include_bytes!("../../../mdcap-mux/tests/fixtures/aac-lc.raw").to_vec(),
+            start_sample: start,
+            time_100ns: audio::block_time(start as u64),
+        }
+    }
+
+    fn key(time: i64) -> EncodedFrame {
+        EncodedFrame {
+            data: [
+                include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720.header").as_slice(),
+                include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720-idr.annexb").as_slice(),
+            ]
+            .concat(),
+            time,
+            key: true,
+            key_requested: true,
+        }
+    }
+
+    #[test]
+    fn pause_before_first_idr_keeps_early_aac_and_video_start_delay() {
+        let (root, recording, mut output) = test_output();
+        let boundary = audio::block_time(2048);
+        assert!(!output.push_audio(packet(0)).unwrap());
+        assert_eq!(output.audio_through(), None);
+        output.checkpoint(boundary).unwrap();
+        output.push(&key(boundary), true).unwrap();
+        assert_eq!(output.audio_through(), Some(0));
+        output.push_audio(packet(1024)).unwrap();
+        output.push_audio(packet(2048)).unwrap();
+        output.finish(Some(audio::block_time(3072))).unwrap();
+        assert_eq!(output.pause_counters(), (0, 0));
+        assert_eq!(output.mux.trimmed_audio(), 0);
+        assert!(output.close(&mut |_| {}, false).finished);
+        let file = std::fs::File::open(recording.part_path()).unwrap();
+        let index = read_fragmented_index(&mut std::io::BufReader::new(file)).unwrap();
+        assert_eq!(index.movie.video().unwrap().samples[0].time, 3840);
+        let audio = &index.movie.tracks[1];
+        assert_eq!(
+            audio
+                .samples
+                .iter()
+                .map(|sample| sample.time)
+                .collect::<Vec<_>>(),
+            [0, 1024, 2048]
+        );
+        drop(recording);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn full_startup_audio_buffer_disables_sound_and_keeps_video_recording() {
+        let (root, recording, mut output) = test_output();
+        let block = mdcap_audio::AAC_BLOCK as i64;
+        for n in 0..STARTUP_AUDIO_PACKETS {
+            output.push_audio(packet(n as i64 * block)).unwrap();
+        }
+        let end_sample = STARTUP_AUDIO_PACKETS as i64 * block;
+        let (worker, send, _) = audio::fake_audio();
+        send.send(audio::Message::Packet(packet(end_sample)))
+            .unwrap();
+        let mut worker = Some(worker);
+        let mut loss = audio::SoundLoss::default();
+        audio::poll(
+            &mut worker,
+            &mut loss,
+            &mut Instant::now(),
+            Instant::now(),
+            |packet| output.push_audio(packet).map(|_| ()),
+        );
+        assert!(worker.is_none());
+        assert_eq!(output.startup_audio.len(), STARTUP_AUDIO_PACKETS);
+        assert!(
+            matches!(loss.report(), Some(Reason::Diagnostic { operation, .. }) if operation == "stage AAC")
+        );
+        assert!(loss.report().is_none());
+
+        let first_key = audio::block_time(end_sample as u64);
+        output.push(&key(first_key), true).unwrap();
+        let end = first_key + 2_000_000;
+        output.finish(Some(end)).unwrap();
+        assert!(output.close(&mut |_| {}, false).finished);
+        let index = read_fragmented_index(&mut std::fs::File::open(recording.part_path()).unwrap())
+            .unwrap();
+        assert_eq!(index.movie.video().unwrap().end_100ns(), end);
+        assert_eq!(index.movie.tracks[1].end(), end_sample as u64);
+        drop(recording);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

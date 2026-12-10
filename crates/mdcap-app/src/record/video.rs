@@ -9,7 +9,7 @@ use mdcap_library::{
 use mdcap_media::{CaptureSource, WindowSource};
 use mdcap_model::{
     geom::Rect,
-    recording::{DesiredState, Options, Reason, Target},
+    recording::{Options, Reason, Target},
 };
 
 #[path = "audio.rs"]
@@ -36,7 +36,13 @@ const WORKER_EXIT_WAIT: Duration = Duration::from_millis(250);
 
 trait CapturePipeline {
     fn start(&mut self) -> Result<(), Reason>;
+    fn admitting(&self) -> bool;
+    fn step_wait(&self) -> Duration {
+        admission_wait(self.admitting())
+    }
     fn step(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<bool, Reason>;
+    fn pause(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
+    fn resume(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
     fn stop(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
     fn drain_encoder(&mut self) -> Result<(), Reason>;
     fn output(&mut self) -> &mut Output;
@@ -192,10 +198,6 @@ impl Effects for Worker {
 
     fn validate(&self, command: &Command, status: &Status) -> Result<(), ControlError> {
         match command {
-            Command::SetDesired {
-                desired: DesiredState::Paused,
-                ..
-            } => Err(ControlError::Unsupported),
             Command::Cancel { .. } if status.phase == Phase::Starting => {
                 Err(ControlError::IllegalTransition)
             }
@@ -220,14 +222,28 @@ struct Session {
     hooks: fail::Hooks,
 }
 
+const PAUSED_CHECK: Duration = Duration::from_millis(200);
+
+fn admission_wait(admitting: bool) -> Duration {
+    if admitting {
+        Duration::ZERO
+    } else {
+        PAUSED_CHECK
+    }
+}
+
 impl Session {
     fn run(&mut self, effects: mpsc::Receiver<(Selection, Effect)>, updates: WorkerUpdates) {
         loop {
             let work = if self.running.is_some() {
-                match effects.try_recv() {
+                let wait = self
+                    .pipeline
+                    .as_ref()
+                    .map_or(PAUSED_CHECK, |pipeline| pipeline.step_wait());
+                match effects.recv_timeout(wait) {
                     Ok(work) => Some(work),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else {
                 let Ok(work) = effects.recv() else { break };
@@ -249,6 +265,10 @@ impl Session {
                 match guard(|| video.step(&mut notify)) {
                     Ok(true) => {}
                     Ok(false) => self.running = None,
+                    Err(Reason::TargetClosed) => {
+                        self.running = None;
+                        notify(WorkerEvent::TargetClosed);
+                    }
                     Err(reason) => {
                         self.running = None;
                         notify(WorkerEvent::Failed(reason));
@@ -338,6 +358,9 @@ impl Session {
                     .recording
                     .as_ref()
                     .ok_or_else(|| diagnostic("prepare media", "The reservation is missing"))?;
+                // StartReady can leave the take paused before StartAdmission. Watch the
+                // prepared target in that state as well.
+                self.running = Some(selection);
                 #[cfg(test)]
                 if self.hooks.is_fixture() {
                     self.pipeline =
@@ -455,7 +478,20 @@ impl Session {
                 // Keep Failed and its notice visible to clients even when the prefix publishes.
                 None
             }
-            Effect::ResumeAdmission | Effect::CloseAdmission | Effect::Exit => {
+            Effect::CloseAdmission => {
+                if let Some(pipeline) = &mut self.pipeline {
+                    pipeline.pause(notify)?;
+                }
+                None
+            }
+            Effect::ResumeAdmission => {
+                if let Some(pipeline) = &mut self.pipeline {
+                    pipeline.resume(notify)?;
+                }
+                self.running = Some(selection);
+                None
+            }
+            Effect::Exit => {
                 return Err(diagnostic(
                     "recording control",
                     "This effect is unavailable",
