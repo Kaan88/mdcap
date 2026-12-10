@@ -3,9 +3,7 @@
 use std::{cell::Cell, ffi::c_void, marker::PhantomData, path::Path, rc::Rc, slice};
 
 use mdcap_model::geom::{Pt, Rect};
-use windows::Win32::Foundation::{
-    CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE, HWND, LPARAM, POINT, RECT,
-};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::{Dwm::*, Gdi::*};
 use windows::Win32::System::{Performance::*, StationsAndDesktops::*, Threading::*};
 use windows::Win32::UI::{
@@ -266,11 +264,15 @@ fn with_physical_display_coordinates<T>(operation: impl FnOnce() -> T) -> T {
 }
 
 /// The initial refresh rate, SDR white, and device identity of a physical display.
-pub fn recording_display_mode(bounds: Rect) -> Result<(u32, Option<f64>, crate::RecordingDisplay)> {
+pub fn recording_display_mode(
+    bounds: Rect,
+) -> Result<(u32, Option<f64>, Option<crate::RecordingDisplay>)> {
     with_physical_display_coordinates(|| physical_display_mode(bounds))
 }
 
-fn physical_display_mode(bounds: Rect) -> Result<(u32, Option<f64>, crate::RecordingDisplay)> {
+fn physical_display_mode(
+    bounds: Rect,
+) -> Result<(u32, Option<f64>, Option<crate::RecordingDisplay>)> {
     let rect = RECT {
         left: bounds.x,
         top: bounds.y,
@@ -294,13 +296,12 @@ fn physical_display_mode(bounds: Rect) -> Result<(u32, Option<f64>, crate::Recor
         )
         .ok()?;
     }
-    let device = monitor_device(info.szDevice)
-        .ok_or_else(|| Error::new(E_FAIL, "The recording display has no device path"))?;
     // SAFETY: ENUM_CURRENT_SETTINGS with a display device fills the display-mode member.
     let orientation = unsafe { mode.Anonymous1.Anonymous2.dmDisplayOrientation };
-    let display = crate::RecordingDisplay::new(device.DeviceID, bounds, orientation);
-    let white = match display.sample() {
-        crate::RecordingDisplaySample::Present { white } => white,
+    let display = monitor_device(info.szDevice)
+        .map(|device| crate::RecordingDisplay::new(device.DeviceID, bounds, orientation));
+    let white = match display.as_ref().map(crate::RecordingDisplay::sample) {
+        Some(crate::RecordingDisplaySample::Present { white }) => white,
         _ => None,
     };
     Ok((mode.dmDisplayFrequency, white, display))

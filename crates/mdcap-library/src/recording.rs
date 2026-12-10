@@ -20,7 +20,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -41,10 +44,10 @@ mod discard;
 pub(crate) use discard::{
     DiscardReplay, Step as DiscardStep, recording_discard_id, resume_recording_discard_with,
 };
-pub(crate) use discard::{intent_path as discard_intent_path, remove_owned};
 pub use discard::{
     discard_empty_recording, discard_recording, request_recording_discard, resume_recording_discard,
 };
+pub(crate) use discard::{intent_path as discard_intent_path, remove_owned};
 
 /// The extension of a recording's marker in `tmp`.
 pub(crate) const MARKER_EXTENSION: &str = "recording";
@@ -84,6 +87,7 @@ pub struct StartedRecording {
     pub marker: PathBuf,
     lease: Arc<File>,
     owned: Mutex<BTreeMap<&'static str, OwnedFile>>,
+    unverified_media: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,21 +96,25 @@ pub(crate) struct OwnedFile(pub u64, pub u128, pub u128);
 impl OwnedFile {
     pub(crate) fn of(file: &File) -> io::Result<Self> {
         let (volume, id) = crate::verified_rewrite::file_identity(file)?;
-        let created = file.metadata()?.created()?.duration_since(std::time::UNIX_EPOCH)
+        let created = file
+            .metadata()?
+            .created()?
+            .duration_since(std::time::UNIX_EPOCH)
             .map_err(io::Error::other)?;
         Ok(Self(volume, id, created.as_nanos()))
     }
 }
 
-pub(crate) fn write_owned(path: &Path, bytes: &[u8]) -> io::Result<OwnedFile> {
+pub(crate) fn write_owned(path: &Path, bytes: &[u8]) -> io::Result<Option<OwnedFile>> {
     let directory = path.parent().expect("recording file has a parent");
     let (temp, mut file) = crate::create_sibling_temp(directory, false, &crate::NEXT_TEMP)?;
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
-        let owned = OwnedFile::of(&file)?;
-        drop(file);
         crate::publish(&temp, path, false)?;
+        // The open handle still names this file after publishing, even on volumes
+        // that assign a different ID at its new name.
+        let owned = OwnedFile::of(&file).ok();
         #[cfg(not(windows))]
         crate::remove(&temp)?;
         Ok(owned)
@@ -118,12 +126,31 @@ pub(crate) fn write_owned(path: &Path, bytes: &[u8]) -> io::Result<OwnedFile> {
 }
 
 impl StartedRecording {
+    pub(crate) fn has_unverified_media(&self) -> bool {
+        self.unverified_media.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn register_media(&self, name: &'static str, identity: Option<OwnedFile>) {
+        if let Some(identity) = identity {
+            self.register(name, identity);
+        } else {
+            self.unverified_media.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn register(&self, name: &'static str, file: OwnedFile) {
-        self.owned.lock().expect("recording inventory lock").insert(name, file);
+        self.owned
+            .lock()
+            .expect("recording inventory lock")
+            .insert(name, file);
     }
 
     pub(crate) fn identity(&self, name: &str) -> Option<OwnedFile> {
-        self.owned.lock().expect("recording inventory lock").get(name).copied()
+        self.owned
+            .lock()
+            .expect("recording inventory lock")
+            .get(name)
+            .copied()
     }
 
     /// Where the fragment writer creates the part file.
@@ -345,7 +372,8 @@ pub(crate) fn start_with(
         directory,
         marker,
         lease: Arc::new(lease),
-        owned: Mutex::new(BTreeMap::from([("meta.txt", meta)])),
+        owned: Mutex::new(meta.map(|file| ("meta.txt", file)).into_iter().collect()),
+        unverified_media: AtomicBool::new(false),
     })
 }
 
@@ -531,15 +559,15 @@ fn read_ids(root: &Path, deadline: Option<Instant>) -> io::Result<JournalIds> {
             Ok(Record::Deleted { id, .. }) => {
                 ids.deleted.insert(id);
             }
-            Ok(Record::Created { id, kind, .. }) => {
-                match ids.created.entry(id) {
-                    std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(kind); }
-                    std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != kind => {
-                        ids.conflicting.insert(id);
-                    }
-                    _ => {}
+            Ok(Record::Created { id, kind, .. }) => match ids.created.entry(id) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(kind);
                 }
-            }
+                std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != kind => {
+                    ids.conflicting.insert(id);
+                }
+                _ => {}
+            },
             _ => {}
         }
     }

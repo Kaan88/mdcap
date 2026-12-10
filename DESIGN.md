@@ -462,6 +462,8 @@ keeping a reference in view.
    also the video checkpoint and the resume time; the AAC encoder is not drained at a pause (it
    keeps running across it), only at stop, including stop while paused. **Discard** asks once.
 5. The tray icon is red with the time while recording.
+   If system sound is lost, the capture-excluded bar shows the warning. The tray reports it
+   after capture admission closes.
 
 ### What is recorded
 
@@ -480,6 +482,9 @@ keeping a reference in view.
 - **Codec:** V1 uses H.264 through Media Foundation's hardware encoder, with constant quality
   and a bit-rate ceiling. If the encoder cannot start, mdcap reports the error. AV1 and HEVC
   choices and their H.264 fallback are post-v1. See spike S4.
+  The shared application delay-loads Media Foundation. Screenshots can start on Windows N.
+  The recorder and recording editor check for the Media Feature Pack before using media codecs
+  and show **Media Feature Pack required** if it is absent.
 - **Quality:** high by default, normal colour (4:2:0 chroma). Coloured text edges may come out
   slightly soft; the owner accepted this on 2026-12-05.
 - **Length and disk:** no cap on length or size. When free space on the recording's disk falls
@@ -514,7 +519,8 @@ keeping a reference in view.
   about +9 ms (steady stream) or about +1 ms (stream started during the take) from the render
   clock, inside the 20 ms budget, which those tests check for display and region takes, live,
   finished and recovered. The recorder cannot see another program's render clock, so it does not
-  correct for the offset; each take's log records the loopback delivery delay and clock fit.
+  correct for the offset. Each take's log records the loopback delivery delay and clock fit.
+  Retain AAC priming once all recording and playback paths support its edit-list timing.
 - **Placing the sound in time** (S5, second round). The system-mix "discontinuities" were not lost
   sound: the flag came only on the first packet, and the gaps and overlaps came from placing every
   packet by its QPC timestamp, which jittered by about ±40 frames while the device position moved
@@ -533,6 +539,8 @@ keeping a reference in view.
   that can grow past 4 GB; and write the sound as it records, as the spike's file already does.
 - **HDR:** on an HDR display the recording is SDR by default (converted as in
   [Colour and HDR](#colour-and-hdr)); "keep HDR" records HDR10 (10 bits, PQ, BT.2020).
+  Followed windows currently use WGC's BGRA8 output. Measure HDR test cards and moves
+  between HDR and SDR displays before changing the window capture or scaling format.
 
 ### The file survives
 
@@ -542,6 +550,16 @@ last piece plays. On a normal stop the file is rewritten once into an ordinary M
 at the front (quick, no re-encoding), which is what uploads and players prefer. At the next start
 mdcap finds any unfinished recording and offers it. Measured in S4: a recording killed 6.35
 seconds in played through 6.000 s for all three codecs, with no repair needed.
+
+Live finish after a write failure publishes only the acknowledged prefix. After a crash,
+recovery keeps structurally valid surviving fragments, including a complete fragment beyond
+the last live acknowledgement. Record the acknowledged byte count in the marker on a future
+write-failure follow-up. The 20-second writer watchdog measures progress at completed batch
+boundaries and cannot observe bytes inside a pending write or sync. During backpressure the
+recorder drops and counts source pictures until the writer resumes or the watchdog fires.
+A timed-out progressive rewrite can publish the fragmented file. If the clip is already
+durable when the journal lock times out, the recorder reports it saved and leaves the
+marker for recovery to index.
 
 The muxer is written by hand (`crates\mdcap-mux`) and is **required, not optional**: Windows'
 fragmented MP4 sink worked for AV1 and H.264 in S4 but rejected the NVIDIA HEVC stream, so it is

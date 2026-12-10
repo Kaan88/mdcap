@@ -800,8 +800,28 @@ fn a_deleted_take_is_never_published_or_rejournaled() {
 
 fn request_test_discard(root: &Root, take: &Take, started: &crate::StartedRecording) {
     use crate::recording::OwnedFile;
-    started.register(PART_FILE, OwnedFile::of(&File::open(&take.part).unwrap()).unwrap());
+    started.register(
+        PART_FILE,
+        OwnedFile::of(&File::open(&take.part).unwrap()).unwrap(),
+    );
     crate::request_recording_discard(&root.0, started).unwrap();
+}
+
+#[test]
+fn legacy_path_only_discard_is_retired_and_the_take_is_offered() {
+    let root = Root::new();
+    let (take, started) = Take::new(&root, Some(FIXTURE));
+    let intent = take.marker.with_extension(DISCARD_EXTENSION);
+    let relative = take.directory.strip_prefix(&root.0).unwrap();
+    fs::write(
+        &intent,
+        format!("{}\n", relative.to_string_lossy().replace('\\', "/")),
+    )
+    .unwrap();
+    started.release();
+    assert!(crate::claim_recording(&root.0, take.id).unwrap().is_none());
+    take.assert_offered(&root, root.pass(&PLENTY), Published::Progressive);
+    assert!(!intent.exists());
 }
 
 #[test]

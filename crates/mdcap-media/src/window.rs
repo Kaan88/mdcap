@@ -354,7 +354,8 @@ pub struct WindowSource {
     ring: Vec<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     next: usize,
     scaler: Option<Scaler>,
-    refused_size: Option<((u32, u32), Instant)>,
+    scaler_input: Option<((u32, u32), ID3D11Texture2D)>,
+    scale_retry: ScaleRetry,
     padding: (Option<ID3D11Texture2D>, Option<ID3D11Texture2D>),
     lost_frames: Vec<i64>,
     /// Whether the most recent scaling attempt failed.
@@ -514,7 +515,8 @@ impl WindowSource {
                 ring,
                 next: 0,
                 scaler: None,
-                refused_size: None,
+                scaler_input: None,
+                scale_retry: ScaleRetry::default(),
                 padding: (
                     (visible.0 != canvas.0)
                         .then(|| crop_texture(&device, 1, visible.1, options.pixel))
@@ -623,7 +625,10 @@ impl WindowSource {
             let processor = vd
                 .CreateVideoProcessor(&enumerator, 0)
                 .map_err(stage("Video processor"))?;
-            let input = crop_texture(&self.device, size.0, size.1, self.pixel)?;
+            let input = match &self.scaler_input {
+                Some((cached_size, input)) if *cached_size == size => input.clone(),
+                _ => crop_texture(&self.device, size.0, size.1, self.pixel)?,
+            };
             let mut iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
                 ..Default::default()
@@ -754,8 +759,9 @@ impl WindowSource {
             if replacement.is_some() {
                 self.scaler = replacement;
             }
-        } else if replacement.is_none() {
-            self.scaler = None;
+            self.scaler_input = None;
+        } else if let Some(failed) = replacement.or_else(|| self.scaler.take()) {
+            self.scaler_input = Some((failed.size, failed.input));
         }
         result
     }
@@ -768,12 +774,11 @@ impl WindowSource {
         let mut scaled_ok = false;
         if !scaled.unscaled() {
             // A repeatedly refused size should not rebuild the processor on every frame.
-            if retry_scaling(self.refused_size, used, Instant::now()) {
+            if self.scale_retry.ready(Instant::now()) {
                 match self.scale(whole, used, slot, scaled) {
                     Ok(()) => scaled_ok = true,
                     Err(error) => {
-                        self.refused_size =
-                            Some((used, Instant::now() + Duration::from_millis(250)));
+                        self.scale_retry.failed(Instant::now());
                         self.scaling_error = Some(error);
                     }
                 }
@@ -789,7 +794,8 @@ impl WindowSource {
             }
         }
         if scaled.unscaled() || scaled_ok {
-            self.refused_size = None;
+            self.scale_retry = ScaleRetry::default();
+            self.scaler_input = None;
             self.scaler_failed = false;
             self.scaling_error = None;
         }
@@ -840,8 +846,20 @@ impl WindowSource {
     }
 }
 
-fn retry_scaling(refused: Option<((u32, u32), Instant)>, used: (u32, u32), now: Instant) -> bool {
-    refused.is_none_or(|(size, due)| size != used || now >= due)
+#[derive(Default)]
+struct ScaleRetry(Option<(Instant, Duration)>);
+
+impl ScaleRetry {
+    fn ready(&self, now: Instant) -> bool {
+        self.0.is_none_or(|(due, _)| now >= due)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        let wait = self.0.map_or(Duration::from_millis(250), |(_, wait)| {
+            (wait * 2).min(Duration::from_secs(4))
+        });
+        self.0 = Some((now + wait, wait));
+    }
 }
 
 /// Scales the scaler's input into ring slot `slot` with black bars.
@@ -1060,12 +1078,15 @@ mod tests {
 
     #[test]
     fn failed_scaler_retries_the_same_size_after_backoff() {
-        let now = Instant::now();
-        let used = (800, 600);
-        let due = now + Duration::from_millis(250);
-        assert!(!retry_scaling(Some((used, due)), used, now));
-        assert!(retry_scaling(Some((used, due)), used, due));
-        assert!(retry_scaling(Some((used, due)), (801, 600), now));
+        let mut now = Instant::now();
+        let mut retry = ScaleRetry::default();
+        for delay_ms in [250, 500, 1000, 2000, 4000, 4000] {
+            assert!(retry.ready(now));
+            retry.failed(now);
+            now += Duration::from_millis(delay_ms);
+            assert!(!retry.ready(now - Duration::from_millis(1)));
+        }
+        assert!(retry.ready(now));
     }
 
     #[test]

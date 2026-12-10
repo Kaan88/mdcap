@@ -354,8 +354,10 @@ pub(crate) fn find_output(target: Target) -> Result<Found, SourceError> {
             }
         }
     }
-    best.map(|(_, f)| f)
-        .ok_or_else(|| other("No attached display matches the capture target"))
+    best.map(|(_, f)| f).ok_or_else(|| match target {
+        Target::Display(_) | Target::DisplayRegion { .. } => SourceError::GeometryChanged,
+        Target::Region(_) => other("No attached display matches the capture target"),
+    })
 }
 
 pub(crate) fn pin_capture_runtime() -> Result<(), SourceError> {

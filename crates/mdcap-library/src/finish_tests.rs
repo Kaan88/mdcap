@@ -222,6 +222,41 @@ fn discard_empty_preserves_video_or_a_damaged_part() {
 }
 
 #[test]
+fn missing_file_identity_keeps_the_recording_publishable_and_refuses_discard() {
+    let root = Root::new();
+    let started = start_fixture(&root.0);
+    let bytes =
+        include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-phase-521-56930bc.fragmented.mp4");
+    fs::write(started.part_path(), bytes).unwrap();
+    started.register_media(crate::PART_FILE, None);
+    assert!(crate::request_recording_discard(&root.0, &started).is_err());
+    assert!(!started.discard_requested(&root.0).unwrap());
+    let saved = finish_active_recording(
+        &root.0,
+        &started,
+        &done(),
+        &PLENTY,
+        RecordingDrops::default(),
+    )
+    .unwrap();
+    assert_eq!(saved.published, Published::Fragmented);
+    assert_eq!(fs::read(&saved.path).unwrap(), bytes);
+    assert!(crate::discard_recording(&root.0, &started).is_err());
+    started.retire_published(&root.0).unwrap();
+}
+
+#[test]
+fn the_public_finish_preserves_an_empty_part_created_outside_the_worker() {
+    let root = Root::new();
+    let started = start_fixture(&root.0);
+    let part = started.part_path();
+    let marker = started.marker.clone();
+    File::create(&part).unwrap();
+    assert!(finish_recording(&root.0, started, &done(), &PLENTY).is_err());
+    assert!(part.exists() && marker.exists());
+}
+
+#[test]
 fn publication_retains_the_lease_for_a_confirmed_discard() {
     let root = Root::new();
     let started = recorded(&root.0);
@@ -337,6 +372,7 @@ fn finish_publishes_a_verified_progressive_clip_and_retires_part_and_marker() {
         &PLENTY,
         RecordingDrops {
             disk: 9,
+            capture: 2,
             ..RecordingDrops::default()
         },
     )
@@ -355,6 +391,12 @@ fn finish_publishes_a_verified_progressive_clip_and_retires_part_and_marker() {
     let c = state.get(id).unwrap();
     assert_eq!(c.finished, Some(journal::Finished::new(4000, f.bytes)));
     assert!(c.extras.finished.iter().any(|extra| extra == "drop_disk=9"));
+    assert!(
+        c.extras
+            .finished
+            .iter()
+            .any(|extra| extra == "drop_capture=2")
+    );
     assert_eq!(finished_lines(&root.0), 1);
     assert!(crate::unfinished_recordings(&root.0).unwrap().is_empty());
 }
@@ -676,10 +718,9 @@ fn finish_leaves_a_published_clip_for_recovery_on_lock_timeout() {
         });
         let before_unlock = result.recv_timeout(Duration::from_secs(8));
         drop(journal);
-        assert_eq!(
-            before_unlock.unwrap().unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
+        let saved = before_unlock.unwrap().unwrap().unwrap();
+        assert!(saved.journal_pending);
+        assert!(saved.duration_100ns > 0);
     });
     assert!(clip.is_file());
     assert!(marker.is_file());
@@ -770,9 +811,16 @@ fn confirmed_discard_preserves_a_foreign_clip_with_the_reserved_name() {
     let started = recorded(&root.0);
     let foreign = started.directory.join(CLIP_FILE);
     fs::write(&foreign, b"foreign clip").unwrap();
-    assert!(finish_active_recording(
-        &root.0, &started, &done(), &PLENTY, RecordingDrops::default()
-    ).is_err());
+    assert!(
+        finish_active_recording(
+            &root.0,
+            &started,
+            &done(),
+            &PLENTY,
+            RecordingDrops::default()
+        )
+        .is_err()
+    );
     crate::discard_recording(&root.0, &started).unwrap();
     assert!(!started.part_path().exists());
     assert_eq!(fs::read(foreign).unwrap(), b"foreign clip");
@@ -791,8 +839,13 @@ fn failed_write_never_truncates_a_replaced_part() {
     close.status.durable_end = 1;
     close.status.durable_bytes = 16;
     let error = finish_active_recording(
-        &root.0, &started, &close, &PLENTY, RecordingDrops::default()
-    ).unwrap_err();
+        &root.0,
+        &started,
+        &close,
+        &PLENTY,
+        RecordingDrops::default(),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("replaced"));
     assert_eq!(fs::read(part).unwrap(), foreign);
 }

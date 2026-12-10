@@ -50,6 +50,13 @@ impl RecordingView {
             format!("{operation}: {detail} (code {code:?})")
         };
         let notice = match (&status.phase, &status.reason, status.kept_100ns) {
+            (Phase::Finished, _, Some(_)) => Some((
+                10,
+                Notice {
+                    text: "Recording saved. The library entry is pending recovery.".into(),
+                    detail: None,
+                },
+            )),
             (
                 Phase::Failed,
                 Some(Reason::DiscardFailed {
@@ -106,9 +113,11 @@ impl RecordingView {
             ) => Some((
                 3,
                 Notice {
-                    text: format!(
-                        "Recording failed: could not {operation}. Details are in the log."
-                    ),
+                    text: if detail == mdcap_model::recording::MEDIA_FEATURE_PACK_REQUIRED {
+                        detail.clone()
+                    } else {
+                        format!("Recording failed: could not {operation}. Details are in the log.")
+                    },
                     detail: Some(diagnostic(operation, detail, *code)),
                 },
             )),
@@ -185,7 +194,10 @@ impl RecordingView {
             }
         };
         let mut notice = notice.and_then(&mut take_notice);
-        if let Some(detail) = &status.sound_warning
+        if matches!(
+            status.phase,
+            Phase::Finalizing | Phase::Finished | Phase::Failed
+        ) && let Some(detail) = &status.sound_warning
             && let Some(sound) = take_notice((
                 9,
                 Notice {
@@ -359,9 +371,13 @@ mod tests {
         assert_eq!(view.key_action(false, true), KeyAction::Ignore);
     }
     #[test]
-    fn sound_warning_is_visible_even_with_a_stop_notice() {
+    fn sound_warning_waits_until_admission_is_closed() {
         let mut view = RecordingView::default();
-        let mut status = status(Phase::Stopping);
+        let mut status = status(Phase::Running);
+        status.sound_warning = Some("loopback ended".into());
+        assert!(view.update(status.clone(), 0).is_none());
+        status.sequence += 1;
+        status.phase = Phase::Stopping;
         status.reason = Some(Reason::DiskLow { free_bytes: 123 });
         assert!(
             view.update(status.clone(), 0)
@@ -370,7 +386,7 @@ mod tests {
                 .contains("disk space")
         );
         status.sequence += 1;
-        status.sound_warning = Some("loopback ended".into());
+        status.phase = Phase::Finalizing;
         let notice = view.update(status.clone(), 0).unwrap();
         assert!(notice.text.contains("System sound"));
         assert_eq!(notice.detail.as_deref(), Some("loopback ended"));

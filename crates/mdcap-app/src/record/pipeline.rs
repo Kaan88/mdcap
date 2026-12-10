@@ -7,7 +7,7 @@ use mdcap_capture::Clock;
 use mdcap_media::{
     BorderOutcome, CaptureSource, Pixel, SourceError, SourceOptions, WgcSource,
     convert::{Converter, Nv12Frame, SdrWhite},
-    encoder::{EncodedFrame, Encoder, EncoderOptions, Submit},
+    encoder::{EncodedFrame, Encoder, EncoderError, EncoderOptions, Submit},
 };
 use mdcap_model::{
     pacing::{Ceiling, Decision, Emit, HNS_PER_SEC, Pacer},
@@ -23,7 +23,8 @@ const CAPTURE_WAIT: Duration = Duration::from_millis(5);
 const INPUT_CREDIT_WAIT: Duration = Duration::from_millis(5);
 const FINAL_INPUT_WAIT: Duration = Duration::from_millis(100);
 const ENCODER_DRAIN: Duration = Duration::from_secs(2);
-const KEY_DEADLINE: Duration = Duration::from_secs(3);
+const CHECKPOINT_KEY_WAIT: Duration = Duration::from_millis(50);
+const KEY_DEADLINE: Duration = Duration::from_secs(10);
 const AUDIO_PROGRESS_LIMIT: Duration = Duration::from_secs(2);
 const REPORT_EVERY: u64 = HNS_PER_SEC / 4;
 
@@ -35,6 +36,7 @@ pub(super) struct Pipeline {
     source: Box<dyn CaptureSource>,
     white: SdrWhite,
     display: Option<DisplayWatch>,
+    display_capture: bool,
     pacer: Pacer,
     output: Output,
     audio: Option<Audio>,
@@ -59,6 +61,8 @@ pub(super) struct Pipeline {
     encoder_fault: bool,
     #[cfg(test)]
     stop_before_drain: bool,
+    #[cfg(test)]
+    no_initial_idr: bool,
 }
 
 impl Pipeline {
@@ -69,9 +73,17 @@ impl Pipeline {
         hooks: &fail::Hooks,
         prepared_window: Option<Result<WindowSource, Reason>>,
     ) -> Result<Self, Reason> {
+        crate::mf::require().map_err(|detail| diagnostic("prepare recording", detail))?;
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
-        let audio_setup = (options.sound == Sound::System).then(|| AudioSetup::begin(clock));
+        let audio_setup = (options.sound == Sound::System).then(|| {
+            AudioSetup::begin(
+                clock,
+                #[cfg(test)]
+                hooks.has_fault(fail::InjectedFault::FinalAudioFailure),
+            )
+        });
         let source: Box<dyn CaptureSource>;
+        let display_capture = matches!(target.source, PreparedSource::Display { .. });
         let (refresh, white, display) = match &target.source {
             PreparedSource::Display {
                 id,
@@ -79,7 +91,15 @@ impl Pipeline {
                 capture,
             } => {
                 let (refresh, white, watched) = mdcap_capture::recording_display_mode(*display)
-                    .map_err(|e| diagnostic("display mode", e))?;
+                    .map_err(|e| {
+                        if mdcap_capture::displays()
+                            .is_ok_and(|displays| target_display(&displays, *id) != Some(*display))
+                        {
+                            Reason::TargetClosed
+                        } else {
+                            diagnostic("display mode", e)
+                        }
+                    })?;
                 source = Box::new(
                     WgcSource::prepare_checked(
                         SourceOptions {
@@ -88,16 +108,28 @@ impl Pipeline {
                             pixel: Pixel::Fp16,
                             hide_border: true,
                         },
-                        |monitor| mdcap_capture::recording_monitor_id(monitor) == *id,
+                        |monitor| {
+                            mdcap_capture::recording_monitor_id(monitor) == *id
+                                && (*id != 0
+                                    || mdcap_capture::displays().is_ok_and(|displays| {
+                                        target_display(&displays, 0) == Some(*display)
+                                    }))
+                        },
                     )
-                    .map_err(|e| diagnostic("prepare capture", e))?,
+                    .map_err(|error| {
+                        if capture_closed(&error, true) {
+                            Reason::TargetClosed
+                        } else {
+                            diagnostic("prepare capture", error)
+                        }
+                    })?,
                 );
                 if white.is_none() {
                     eprintln!(
                         "record: SDR white unavailable; using 80 nits for display conversion"
                     );
                 }
-                (refresh, white.unwrap_or(1.0), Some(watched))
+                (refresh, white.unwrap_or(1.0), watched)
             }
             PreparedSource::Window(_) => {
                 let window = prepared_window.ok_or_else(|| {
@@ -116,21 +148,7 @@ impl Pipeline {
             }
         };
         let white = SdrWhite::from_scrgb(white as f32).map_err(|e| diagnostic("SDR white", e))?;
-        let (ceiling, fps) = match options.frame_rate {
-            FrameRate::Fps30 => (Ceiling::Fps(30), 30),
-            FrameRate::Fps60 => (Ceiling::Fps(60), 60),
-            FrameRate::Fps120 => (Ceiling::Fps(120), 120),
-            FrameRate::Display if refresh > 1 => {
-                // A followed window can move to a faster display after H.264 negotiation.
-                let pace = if display.is_none() {
-                    Ceiling::Fps(refresh)
-                } else {
-                    Ceiling::Display
-                };
-                (pace, refresh)
-            }
-            FrameRate::Display => return Err(diagnostic("display mode", "Unknown refresh rate")),
-        };
+        let (ceiling, fps) = capture_rate(options.frame_rate, refresh, !display_capture)?;
         let (w, h) = source.size();
         let visible = source.visible_size();
         let converter = Converter::new(source.device(), source.context(), w, h, 2)
@@ -152,6 +170,12 @@ impl Pipeline {
             Ok(audio) => (audio, None),
             Err(reason) => (None, Some(reason)),
         };
+        #[cfg(test)]
+        if hooks.has_fault(fail::InjectedFault::InvalidAudioConfig)
+            && let Some(audio) = &mut audio
+        {
+            audio.config.clear();
+        }
         let mux = match new_mux(audio.as_ref().map(|audio| audio.config.as_slice())) {
             Err(mdcap_mux::Error::BadAudioConfig) if audio.is_some() => {
                 audio = None;
@@ -176,6 +200,7 @@ impl Pipeline {
             source,
             white,
             display,
+            display_capture,
             pacer: Pacer::new(ceiling).expect("positive FPS"),
             output: Output::new(mux, file, events),
             audio,
@@ -201,6 +226,8 @@ impl Pipeline {
             encoder_fault: hooks.encoder_fault(),
             #[cfg(test)]
             stop_before_drain: hooks.stop_before_drain(),
+            #[cfg(test)]
+            no_initial_idr: hooks.has_fault(fail::InjectedFault::NoInitialIdr),
         })
     }
 }
@@ -210,7 +237,7 @@ impl CapturePipeline for Pipeline {
         // Both clocks start here, even if the first picture is delivered later.
         let gate = self.clock.now();
         self.source.start().map_err(|error| {
-            if capture_closed(&error, self.display.is_some()) {
+            if capture_closed(&error, self.display_capture) {
                 Reason::TargetClosed
             } else {
                 mdcap_media::reason_for_error(&error)
@@ -254,7 +281,8 @@ impl CapturePipeline for Pipeline {
         if self
             .checkpoint
             .as_ref()
-            .is_some_and(|key| key.requested.elapsed() >= KEY_DEADLINE)
+            .and_then(|key| key.accepted_at)
+            .is_some_and(|accepted| accepted.elapsed() >= KEY_DEADLINE)
         {
             return Err(diagnostic(
                 "encode video",
@@ -277,7 +305,7 @@ impl CapturePipeline for Pipeline {
         // follows the normal pacer tick path.
         let frame = match self.source.next_frame(CAPTURE_WAIT) {
             Ok(frame) => frame,
-            Err(error) if capture_closed(&error, self.display.is_some()) => {
+            Err(error) if capture_closed(&error, self.display_capture) => {
                 notify(WorkerEvent::TargetClosed);
                 return Ok(false);
             }
@@ -322,13 +350,13 @@ impl CapturePipeline for Pipeline {
             self.pacer
                 .tick(self.clock.hundred_ns(gate, self.clock.now()))
         };
-        for qpc in self.source.take_lost_frames() {
-            if let Some(time) = capture_time(self.clock, gate, qpc, first)
-                && before_offer.counts_coalesced_picture(time)
-            {
-                self.drops.capture += 1;
-            }
-        }
+        self.drops.capture += capture_losses(
+            self.source.take_lost_frames(),
+            &before_offer,
+            self.clock,
+            gate,
+            first,
+        );
         if !self.border_reported
             && let Some(warning) = border_warning(self.source.border())
         {
@@ -453,10 +481,7 @@ impl Pipeline {
         };
         let time = to_100ns(emit.pts, VIDEO_TIMESCALE);
         if emit.key {
-            self.checkpoint.get_or_insert(PendingKey {
-                time,
-                requested: Instant::now(),
-            });
+            self.checkpoint.get_or_insert(PendingKey::new(time));
         }
         let count_drop = self.last_counted_picture != Some(qpc);
         self.last_counted_picture = Some(qpc);
@@ -465,7 +490,6 @@ impl Pipeline {
             self.drop_picture(emit.key, count_drop);
             return Ok(());
         }
-        let deadline = Instant::now() + wait;
         let missing_credit = self.encoder.credits() == 0;
         if missing_credit || wait == FINAL_INPUT_WAIT {
             // NeedInput can arrive shortly after the next picture is due. Give the MFT a
@@ -476,28 +500,19 @@ impl Pipeline {
         }
         // The lease stays live through submit. R8 copies into its own MFT sample pool.
         let texture = self.latest.as_ref().unwrap().texture();
-        let result = self.encoder.submit_with_key_wait(
-            texture,
-            time,
-            emit.key,
-            deadline.saturating_duration_since(Instant::now()),
-            &mut self.outputs,
-        );
-        let result = match result {
-            // Some transforms need another input to return the preceding output. Keep the
-            // checkpoint pending and give the transform its input without a key request.
-            Ok(Submit::KeyWait) => {
-                self.pacer.force_key();
-                self.encoder.submit_with_key_wait(
-                    texture,
-                    time,
-                    false,
-                    Duration::ZERO,
-                    &mut self.outputs,
-                )
-            }
-            other => other,
-        };
+        let (result, forced) = submit_picture(emit.key, |key, wait| {
+            self.encoder
+                .submit_with_key_wait(texture, time, key, wait, &mut self.outputs)
+        });
+        if emit.key && !forced {
+            self.pacer.force_key();
+        }
+        if matches!(result, Ok(Submit::Accepted)) && forced {
+            self.checkpoint
+                .get_or_insert(PendingKey::new(time))
+                .accepted_at
+                .get_or_insert_with(Instant::now);
+        }
         self.mux_outputs()?;
         let outcome = result.map_err(|e| diagnostic("submit video", e))?;
         match outcome {
@@ -537,6 +552,12 @@ impl Pipeline {
         let now = self.gate.map_or(0, |gate| {
             self.clock.hundred_ns(gate, self.clock.now()) as i64
         });
+        #[cfg(test)]
+        if self.no_initial_idr {
+            for frame in &mut self.outputs {
+                frame.key = false;
+            }
+        }
         for frame in self.outputs.drain(..) {
             if self.audio.is_none() || !self.output.has_video() {
                 push_video(&mut self.output, &mut self.checkpoint, &frame)?;
@@ -625,6 +646,23 @@ impl Pipeline {
     }
 }
 
+fn submit_picture(
+    key: bool,
+    mut submit: impl FnMut(bool, Duration) -> Result<Submit, EncoderError>,
+) -> (Result<Submit, EncoderError>, bool) {
+    let wait = if key {
+        CHECKPOINT_KEY_WAIT
+    } else {
+        Duration::ZERO
+    };
+    match submit(key, wait) {
+        // A buffered transform can require another input to release the preceding
+        // picture. Give it that input only after allowing ordinary output to drain.
+        Ok(Submit::KeyWait) if key => (submit(false, Duration::ZERO), false),
+        outcome => (outcome, key),
+    }
+}
+
 fn new_mux(config: Option<&[u8]>) -> Result<FragmentWriter, mdcap_mux::Error> {
     FragmentWriter::new_at(
         VideoFormat {
@@ -642,10 +680,17 @@ fn new_mux(config: Option<&[u8]>) -> Result<FragmentWriter, mdcap_mux::Error> {
 
 struct PendingKey {
     time: i64,
-    requested: Instant,
+    accepted_at: Option<Instant>,
 }
 
 impl PendingKey {
+    fn new(time: i64) -> Self {
+        Self {
+            time,
+            accepted_at: None,
+        }
+    }
+
     fn matches(&self, frame: &EncodedFrame) -> bool {
         frame.key && frame.time >= self.time
     }
@@ -669,9 +714,32 @@ fn capture_closed(error: &SourceError, watches_display: bool) -> bool {
         || (watches_display && matches!(error, SourceError::GeometryChanged))
 }
 
+fn capture_rate(rate: FrameRate, refresh: u32, window: bool) -> Result<(Ceiling, u32), Reason> {
+    Ok(match rate {
+        FrameRate::Fps30 => (Ceiling::Fps(30), 30),
+        FrameRate::Fps60 => (Ceiling::Fps(60), 60),
+        FrameRate::Fps120 => (Ceiling::Fps(120), 120),
+        FrameRate::Display if refresh > 1 && window => {
+            // DEVMODE truncates fractional rates. Keep their full cadence while bounding
+            // input to the level negotiated before the window can move to another display.
+            let fps = refresh.saturating_add(1);
+            (Ceiling::Fps(fps), fps)
+        }
+        FrameRate::Display if refresh > 1 => (Ceiling::Display, refresh),
+        FrameRate::Display => return Err(diagnostic("display mode", "Unknown refresh rate")),
+    })
+}
+
 fn capture_time(clock: Clock, gate: u64, qpc: i64, first: bool) -> Option<u64> {
     let qpc = u64::try_from(qpc).unwrap_or(0);
     (first || qpc >= gate).then(|| clock.hundred_ns(gate, qpc))
+}
+
+fn capture_losses(lost: Vec<i64>, pacer: &Pacer, clock: Clock, gate: u64, first: bool) -> u64 {
+    lost.into_iter()
+        .filter_map(|qpc| capture_time(clock, gate, qpc, first))
+        .filter(|&time| pacer.counts_coalesced_picture(time))
+        .count() as u64
 }
 
 fn border_warning(border: &BorderOutcome) -> Option<Reason> {
@@ -695,11 +763,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_natural_idr_only_satisfies_a_checkpoint_at_or_after_its_target() {
-        let pending = PendingKey {
-            time: 100,
-            requested: Instant::now(),
+    fn a_picture_held_longer_than_the_credit_wait_does_not_starve_checkpoints() {
+        let (result, forced) = submit_picture(true, |key, wait| {
+            Ok(if key && wait < Duration::from_millis(30) {
+                Submit::KeyWait
+            } else {
+                Submit::Accepted
+            })
+        });
+        assert!(matches!(result, Ok(Submit::Accepted)));
+        assert!(forced);
+    }
+
+    #[test]
+    fn a_transform_that_needs_another_input_can_release_its_held_picture() {
+        let mut held = true;
+        let mut submit = |key, _| {
+            if key && held {
+                return Ok(Submit::KeyWait);
+            }
+            held = false;
+            Ok(Submit::Accepted)
         };
+        let (result, forced) = submit_picture(true, &mut submit);
+        assert!(matches!(result, Ok(Submit::Accepted)));
+        assert!(!forced);
+        let (result, forced) = submit_picture(true, submit);
+        assert!(matches!(result, Ok(Submit::Accepted)));
+        assert!(forced);
+    }
+
+    #[test]
+    fn window_display_rate_keeps_fractional_refreshes() {
+        for (reported, actual_millihertz) in [(143, 143_975), (59, 59_940)] {
+            let (ceiling, fps) = capture_rate(FrameRate::Display, reported, true).unwrap();
+            assert_eq!(fps, reported + 1);
+            let mut pacer = Pacer::new(ceiling).unwrap();
+            for frame in 0..1000 {
+                let stamp = frame * HNS_PER_SEC * 1000 / actual_millihertz;
+                assert!(
+                    matches!(pacer.offer(stamp), Decision::Encode { .. }),
+                    "frame {frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_natural_idr_only_satisfies_a_checkpoint_at_or_after_its_target() {
+        let pending = PendingKey::new(100);
         let mut frame = EncodedFrame {
             data: Vec::new(),
             time: 99,
@@ -756,6 +868,16 @@ mod tests {
         let clock = Clock::new().unwrap();
         assert_eq!(capture_time(clock, 101, 100, true), Some(0));
         assert_eq!(capture_time(clock, 101, 100, false), None);
+    }
+
+    #[test]
+    fn a_resize_without_a_returned_picture_counts_both_lost_captures() {
+        let clock = Clock::new().unwrap();
+        let pacer = Pacer::new(Ceiling::Display).unwrap();
+        assert_eq!(
+            capture_losses(vec![99, 101, 102], &pacer, clock, 100, false),
+            2
+        );
     }
 
     #[test]

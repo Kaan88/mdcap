@@ -21,7 +21,7 @@ const REORDER_HNS: i64 = 4_000_000;
 const REORDER_BYTES: usize = 32 * 1024 * 1024;
 const PACKET_QUEUE: usize = 32;
 /// Additional time for sound setup after the video pipeline is ready.
-const PREPARE_TIMEOUT: Duration = Duration::from_millis(250);
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(1);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// What the audio worker sends the media worker.
@@ -51,7 +51,11 @@ pub(super) struct AudioSetup {
 }
 
 impl AudioSetup {
-    pub(super) fn begin(clock: Clock) -> Result<Self, Reason> {
+    pub(super) fn begin(
+        clock: Clock,
+        #[cfg(test)] fail_final_capture: bool,
+    ) -> Result<Self, Reason> {
+        let started = Instant::now();
         let (ready, setup) = mpsc::sync_channel(1);
         let (gate, start) = mpsc::channel();
         let (stop, stopped) = mpsc::channel();
@@ -64,6 +68,10 @@ impl AudioSetup {
                     let capture = Loopback::start(Source::System)
                         .map_err(|e| diagnostic("start loopback", e))?
                         .expect("system loopback");
+                    eprintln!(
+                        "record: AAC and loopback ready in {} ms",
+                        started.elapsed().as_millis()
+                    );
                     if ready
                         .send(Ok((
                             encoder.audio_specific_config().to_vec(),
@@ -121,6 +129,10 @@ impl AudioSetup {
                         process.captured(batch.entries, qpc(clock), end, &mut encode)?;
                     }
                     let (stopped, capture_error) = capture.stop_report();
+                    #[cfg(test)]
+                    let capture_error = capture_error.or_else(|| {
+                        fail_final_capture.then(|| "injected GetNextPacketSize failure".into())
+                    });
                     process.captured(ring.take(), qpc(clock), end, &mut encode)?;
                     process.fill_tail(end, &mut encode)?;
                     send_packets(
@@ -713,6 +725,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hung_audio_setup_is_bounded_and_cold_setup_can_finish() {
+        let setup = || {
+            let (send, ready) = mpsc::sync_channel(1);
+            (
+                send,
+                AudioSetup {
+                    gate: mpsc::channel().0,
+                    stop: mpsc::channel().0,
+                    packets: mpsc::channel().1,
+                    ready,
+                },
+            )
+        };
+        let (send, cold) = setup();
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            send.send(Ok((vec![0x11, 0x90], Arc::new(Level::default()))))
+                .is_ok()
+        });
+        assert!(cold.complete().is_ok());
+        assert!(worker.join().unwrap());
+
+        let (send, hung) = setup();
+        let started = Instant::now();
+        assert!(
+            matches!(hung.complete(), Err(Reason::Diagnostic { operation, .. }) if operation == "prepare sound")
+        );
+        assert!(started.elapsed() >= PREPARE_TIMEOUT);
+        assert!(
+            send.send(Ok((Vec::new(), Arc::new(Level::default()))))
+                .is_err()
+        );
+    }
     #[test]
     fn stop_rounds_up_even_one_tick_past_a_whole_block() {
         let boundary = mdcap_mux::movie::to_100ns(AAC_BLOCK as u64, RATE);

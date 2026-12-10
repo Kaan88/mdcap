@@ -61,7 +61,7 @@ impl Click {
         let requested = clock.hundred_ns(0, clock.now()) as i64;
         window.flash(true);
         let shown = probe.white();
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(350));
         window.flash(false);
         let fitted = self.render.join().unwrap().expect("render clock fit");
         Reference {
@@ -340,7 +340,7 @@ fn accept_sound(recorder: &mut Recorder, selection: Selection, sound: Sound) {
     recorder.accept_with(
         selection,
         Options {
-            frame_rate: FrameRate::Fps60,
+            frame_rate: FrameRate::Display,
             countdown: false,
             cursor: false,
             sound,
@@ -542,10 +542,10 @@ fn live_sound(region: bool) {
         .unwrap();
     // Region rects are local to the display; the flash window sits 40 px into it on screen.
     let bounds = Rect::new(20, 20, 640, 480);
-    let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
     let x = if region { 120 } else { 140 };
     let label = if region { "region" } else { "display" };
     for recover in [false, true] {
+        let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
         let early = recover == region;
         let mut recorder = Recorder::spawn();
         let selection = recorder.arm(display.id, region.then_some(bounds));
@@ -616,13 +616,17 @@ fn live_sound(region: bool) {
 #[test]
 #[ignore = "requires a Windows desktop, an audible default endpoint, hardware H.264 and FFmpeg"]
 fn live_r15_display_flash_and_click() {
-    live_sound(false);
+    for _ in 0..10 {
+        live_sound(false);
+    }
 }
 
 #[test]
 #[ignore = "requires a Windows desktop, an audible default endpoint, hardware H.264 and FFmpeg"]
 fn live_r15_region_flash_and_click() {
-    live_sound(true);
+    for _ in 0..10 {
+        live_sound(true);
+    }
 }
 
 #[test]

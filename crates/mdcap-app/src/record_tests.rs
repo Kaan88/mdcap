@@ -1317,7 +1317,40 @@ struct MediaTake {
     host: Host<video::Worker>,
     client: TestClient,
     updates: mpsc::Receiver<Input>,
+    mailbox: WorkerUpdates,
     selection: Selection,
+}
+
+#[test]
+fn telemetry_and_settlement_do_not_wait_for_a_full_input_pipe() {
+    let (wake, inputs) = mpsc::sync_channel(1);
+    wake.try_send(Input::Ui).unwrap();
+    let mailbox = WorkerUpdates::new(wake);
+    for end_100ns in 1..=200 {
+        mailbox.send(WorkerUpdate {
+            selection: SELECTION,
+            event: Some(WorkerEvent::Flushed(
+                mdcap_model::recording::DurableProgress {
+                    end_100ns,
+                    bytes: end_100ns,
+                    fragments: end_100ns,
+                },
+            )),
+            settled: false,
+        });
+    }
+    mailbox.send(WorkerUpdate {
+        selection: SELECTION,
+        event: Some(WorkerEvent::Published),
+        settled: true,
+    });
+    let pending = mailbox.take();
+    assert_eq!(pending.len(), 2);
+    assert!(
+        matches!(&pending[0].event, Some(WorkerEvent::Flushed(progress)) if progress.end_100ns == 200)
+    );
+    assert!(pending[1].settled);
+    assert!(inputs.try_recv().is_ok());
 }
 
 impl MediaTake {
@@ -1329,10 +1362,11 @@ impl MediaTake {
         use mdcap_model::recording::FrameRate;
 
         let (tx, updates) = mpsc::sync_channel(MAX_INPUTS);
+        let mailbox = WorkerUpdates::new(tx);
         let worker = if display.is_some() {
-            video::Worker::spawn_fault(&root, tx, fault.unwrap())
+            video::Worker::spawn_fault(&root, mailbox.clone(), fault.unwrap())
         } else {
-            video::Worker::spawn_fixture(&root, tx, fault)
+            video::Worker::spawn_fixture(&root, mailbox.clone(), fault)
         }
         .unwrap();
         let mut take = Self {
@@ -1340,6 +1374,7 @@ impl MediaTake {
             host: Host::new(SessionToken(99), worker, Instant::now()),
             client: TestClient::new(1),
             updates,
+            mailbox,
             selection: SELECTION,
         };
         take.host.connected(1);
@@ -1365,6 +1400,17 @@ impl MediaTake {
                 frame_rate: FrameRate::Fps30,
                 cursor: false,
                 countdown: false,
+                sound: if matches!(
+                    fault,
+                    Some(
+                        video::InjectedFault::InvalidAudioConfig
+                            | video::InjectedFault::FinalAudioFailure
+                    )
+                ) {
+                    mdcap_model::recording::Sound::System
+                } else {
+                    Options::default().sound
+                },
                 ..Options::default()
             },
         });
@@ -1402,14 +1448,12 @@ impl MediaTake {
             if ready(status, self.host.pending == 0) {
                 return status.clone();
             }
-            let input = self
-                .updates
+            self.updates
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|error| panic!("{error}, last status {status:?}"));
-            let Input::Worker(update) = input else {
-                panic!("a worker update")
-            };
-            self.host.worker_update(update);
+            for update in self.mailbox.take() {
+                self.host.worker_update(update);
+            }
         }
     }
 
@@ -1561,7 +1605,13 @@ fn faults_keep_prefix_and_report_reason(display: Option<u64>, fault: video::Inje
                 ..
             })
         )),
-        InjectedFault::SlowStop | InjectedFault::StalledStop | InjectedFault::StopBeforeDrain => {
+        InjectedFault::SlowStop
+        | InjectedFault::StalledStop
+        | InjectedFault::StopBeforeDrain
+        | InjectedFault::SlowLiveDisk
+        | InjectedFault::NoInitialIdr
+        | InjectedFault::InvalidAudioConfig
+        | InjectedFault::FinalAudioFailure => {
             unreachable!()
         }
     }
@@ -1735,6 +1785,94 @@ fn failure_to_record_discard_intent_reports_discard_failed_with_the_kept_duratio
     assert_eq!(kept.kept_100ns, Some(duration));
     assert!(matches!(kept.reason, Some(Reason::DiscardFailed { .. })));
     take.complete();
+}
+
+fn live_fault_display() -> u64 {
+    mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|display| display.id != 0)
+        .unwrap()
+        .id
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_slow_disk_recovers_checkpoints_and_counts_admission_drops() {
+    let mut take = MediaTake::start(
+        Some(live_fault_display()),
+        Some(video::InjectedFault::SlowLiveDisk),
+    );
+    let first = take.drive(|s, _| s.durable.fragments > 0 || s.phase == Phase::Failed);
+    assert_eq!(first.phase, Phase::Running, "{first:?}");
+    let pressure = take.drive(|s, _| s.dropped_frames > 0 || s.phase == Phase::Failed);
+    assert_eq!(pressure.phase, Phase::Running, "{pressure:?}");
+    let resumed = take.drive(|s, _| s.durable.end_100ns > 120_000_000 || s.phase == Phase::Failed);
+    assert_eq!(resumed.phase, Phase::Running, "{resumed:?}");
+    take.stop();
+    assert_eq!(take.settled().phase, Phase::Finished);
+    let journal = std::fs::read_to_string(take.root.join("journal.txt")).unwrap();
+    let dropped = journal
+        .lines()
+        .flat_map(|line| line.split_whitespace())
+        .find_map(|field| field.strip_prefix("drop_disk=")?.parse::<u64>().ok())
+        .unwrap();
+    assert!(dropped > 0, "{journal}");
+    take.complete();
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_an_encoder_without_an_initial_idr_fails_instead_of_discarding() {
+    let mut take = MediaTake::start(
+        Some(live_fault_display()),
+        Some(video::InjectedFault::NoInitialIdr),
+    );
+    take.drive(|s, _| s.elapsed_100ns > 5_000_000);
+    take.stop();
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Failed);
+    assert!(
+        matches!(done.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("initial IDR"))
+    );
+    assert_eq!(done.durable.end_100ns, 0);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop, a default audio endpoint and hardware H.264"]
+fn live_audio_setup_and_stop_failures_keep_the_video() {
+    for (fault, warning, tracks) in [
+        (video::InjectedFault::InvalidAudioConfig, "prepare AAC", 1),
+        (
+            video::InjectedFault::FinalAudioFailure,
+            "injected GetNextPacketSize failure",
+            2,
+        ),
+    ] {
+        let mut take = MediaTake::start(Some(live_fault_display()), Some(fault));
+        let running = take.drive(|s, _| s.durable.fragments >= 2);
+        assert_eq!(running.sound_warning.is_some(), tracks == 1);
+        take.stop();
+        let done = take.settled();
+        assert_eq!(done.phase, Phase::Finished);
+        assert!(
+            done.sound_warning
+                .as_deref()
+                .is_some_and(|detail| detail.contains(warning)),
+            "{done:?}"
+        );
+        let movie = take.movie();
+        assert_eq!(movie.tracks.len(), tracks);
+        if tracks == 2 {
+            assert!(
+                movie.tracks[0]
+                    .end_100ns()
+                    .abs_diff(movie.tracks[1].end_100ns())
+                    <= 60
+            );
+        }
+        take.complete();
+    }
 }
 
 #[test]

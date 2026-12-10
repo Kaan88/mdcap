@@ -1,10 +1,10 @@
 //! One decoder worker per window, with bounded decode credits and retained pictures.
 
+#[cfg(test)]
+use mdcap_media::decoder::PicturePath;
 use mdcap_media::decoder::{
     Backend, Converter, Crop, DecodeError, Decoded, Decoder, Factory, Packet, PictureError,
 };
-#[cfg(test)]
-use mdcap_media::decoder::PicturePath;
 use mdcap_mux::{
     avc::DecoderConfig,
     entry::visual_aperture,
@@ -83,7 +83,8 @@ impl PreviewClock {
     /// When the picture with this timestamp is due: the instant at which the clock reads
     /// that time. R24 subtracts the measured present latency here.
     pub fn due(self, pts: i64) -> Instant {
-        self.started + Duration::from_nanos((pts.saturating_sub(self.pts).max(0) as u64).saturating_mul(100))
+        self.started
+            + Duration::from_nanos((pts.saturating_sub(self.pts).max(0) as u64).saturating_mul(100))
     }
 }
 
@@ -281,7 +282,9 @@ impl Worker {
                 pending.video_done = false;
             }
             Action::Reconvert(id) => pending.reconvert = Some(id),
-            Action::Next if !pending.video_done => pending.credits = (pending.credits + 1).min(QUEUE_DEPTH),
+            Action::Next if !pending.video_done => {
+                pending.credits = (pending.credits + 1).min(QUEUE_DEPTH)
+            }
             Action::Next => return,
         }
         drop(pending);
@@ -357,7 +360,8 @@ fn serve(
             restart = outcome.is_err();
             let result = outcome.unwrap_or_else(|_| Err(Failure::playback(WORKER_FAILED)));
             if current() {
-                if !matches!(request.action, Action::Reconvert(_)) && !matches!(result, Ok(Some(_))) {
+                if !matches!(request.action, Action::Reconvert(_)) && !matches!(result, Ok(Some(_)))
+                {
                     work.end_video(request.generation);
                 }
                 deliver(Reply {
@@ -572,7 +576,12 @@ impl<'a> Preview<'a> {
             self.sent.clear();
         }
         if let Action::Reconvert(id) = request.action {
-            let Some(source) = self.presented.as_ref().filter(|source| source.id == id).cloned() else {
+            let Some(source) = self
+                .presented
+                .as_ref()
+                .filter(|source| source.id == id)
+                .cloned()
+            else {
                 return Ok(None);
             };
             return self.render(&source, request.bounds, current, 0);
@@ -595,11 +604,17 @@ impl<'a> Preview<'a> {
             self.run = None;
             self.backend = Some(backend);
             result = if matches!(request.action, Action::Next) {
-                self.select_seek(resume, current).and_then(|()| self.frame_once(request, current, &wanted))
+                self.select_seek(resume, current)
+                    .and_then(|()| self.frame_once(request, current, &wanted))
             } else {
                 self.frame_once(request, current, &wanted)
             };
-            if !current() || !matches!(result, Err(Failure::Transform(_) | Failure::DecoderMissing(_))) {
+            if !current()
+                || !matches!(
+                    result,
+                    Err(Failure::Transform(_) | Failure::DecoderMissing(_))
+                )
+            {
                 break;
             }
         }
@@ -705,6 +720,7 @@ impl<'a> Preview<'a> {
 
     fn open_run(&mut self, cursor: usize) -> Result<(), Failure> {
         if self.factory.is_none() {
+            crate::mf::require().map_err(|detail| Failure::DecoderMissing(detail.into()))?;
             self.factory =
                 Some(Factory::new().map_err(|e| Failure::DecoderMissing(e.to_string()))?);
         }
@@ -787,7 +803,9 @@ impl<'a> Preview<'a> {
         current: &dyn Fn() -> bool,
         skipped: usize,
     ) -> Result<Option<Frame>, Failure> {
-        let Some(run) = self.run.as_ref() else { return Ok(None) };
+        let Some(run) = self.run.as_ref() else {
+            return Ok(None);
+        };
         let Some(decoded) = run.selected.as_ref().filter(|_| current()).cloned() else {
             return Ok(None);
         };
@@ -822,7 +840,13 @@ impl<'a> Preview<'a> {
         let mut pixels = self.buffers.try_recv().unwrap_or_default();
         #[cfg(test)]
         let started = Instant::now();
-        let conversion = self.converter.picture(decoded, self.index.crop, (width, height), &mut pixels, current);
+        let conversion = self.converter.picture(
+            decoded,
+            self.index.crop,
+            (width, height),
+            &mut pixels,
+            current,
+        );
         // The editor does not branch on which way the pixels were made; the release
         // measurement reports it.
         #[cfg_attr(not(test), allow(unused_variables))]
@@ -834,7 +858,9 @@ impl<'a> Preview<'a> {
             }
             Err(PictureError::InvalidRaster) if current() => {
                 let _ = self.recycle.try_send(pixels);
-                return Err(Failure::playback("Invalid decoded NV12 raster or clean aperture"));
+                return Err(Failure::playback(
+                    "Invalid decoded NV12 raster or clean aperture",
+                ));
             }
             _ => {
                 let _ = self.recycle.try_send(pixels);
@@ -845,7 +871,11 @@ impl<'a> Preview<'a> {
             id: source.id,
             bounds,
             pts: decoded.pts,
-            picture: Bitmap { width, height, pixels },
+            picture: Bitmap {
+                width,
+                height,
+                pixels,
+            },
             recycle: self.recycle.clone(),
             #[cfg(test)]
             backend: source.backend,
@@ -971,4 +1001,3 @@ mod tests {
         assert!(receive.recv_timeout(WAIT).unwrap().result.is_ok());
     }
 }
-

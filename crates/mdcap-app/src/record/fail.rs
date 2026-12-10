@@ -61,11 +61,14 @@ impl Hooks {
             }
             Some(
                 fault @ (InjectedFault::DiskFull
+                | InjectedFault::SlowLiveDisk
                 | InjectedFault::SlowStop
                 | InjectedFault::StalledStop),
             ) => {
                 let mut limits = QueueLimits::default();
-                if matches!(fault, InjectedFault::StalledStop) {
+                if matches!(fault, InjectedFault::SlowLiveDisk) {
+                    limits.max_age = Duration::from_millis(150);
+                } else if matches!(fault, InjectedFault::StalledStop) {
                     limits.max_age = Duration::from_millis(600);
                 }
                 return RecFileWorker::start_with_sink(
@@ -129,10 +132,15 @@ impl Hooks {
     pub(super) fn encoder_fault(&self) -> bool {
         matches!(self.fault, Some(InjectedFault::Encoder))
     }
+
+    #[cfg(test)]
+    pub(super) fn has_fault(&self, fault: InjectedFault) -> bool {
+        self.fault == Some(fault)
+    }
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::record) enum InjectedFault {
     LowDisk,
     Encoder,
@@ -140,6 +148,10 @@ pub(in crate::record) enum InjectedFault {
     SlowStop,
     StalledStop,
     StopBeforeDrain,
+    SlowLiveDisk,
+    NoInitialIdr,
+    InvalidAudioConfig,
+    FinalAudioFailure,
 }
 
 #[cfg(test)]
@@ -189,6 +201,7 @@ impl mdcap_library::BatchSink for TestSink {
         use std::io::Write;
         if batch.byte_len() != 0 {
             match (self.fault, self.written) {
+                (InjectedFault::SlowLiveDisk, 2) => thread::sleep(Duration::from_secs(12)),
                 (InjectedFault::SlowStop, 1) => thread::sleep(Duration::from_millis(5500)),
                 (InjectedFault::StalledStop, 2) => loop {
                     thread::park();

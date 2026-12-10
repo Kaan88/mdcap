@@ -26,6 +26,29 @@ use mdcap_proto::recording::{
 const TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTTER_TOOLS: &str = r"C:\Program Files\Shutter Encoder\app\Library";
 
+#[cfg(target_env = "msvc")]
+#[test]
+fn the_shared_screenshot_executable_delay_loads_media_foundation() {
+    let executable = std::fs::read(env!("CARGO_BIN_EXE_mdcap-app")).unwrap();
+    let imports = mdcap::pe::imports(&executable).unwrap();
+    let media_foundation = |name: &str| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "mf.dll" | "mfplat.dll" | "mfreadwrite.dll" | "mfuuid.dll"
+        )
+    };
+    assert!(
+        !imports.normal.iter().any(|name| media_foundation(name)),
+        "{imports:?}"
+    );
+    assert!(
+        imports
+            .delayed
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("mfplat.dll"))
+    );
+}
+
 #[path = "recorder_video/audio.rs"]
 mod audio;
 #[path = "recorder_video/window.rs"]
@@ -453,7 +476,7 @@ fn live_display_accept_stop() {
         .unwrap();
     let (_, _, watched) = mdcap_capture::recording_display_mode(display.rect).unwrap();
     assert!(matches!(
-        watched.sample(),
+        watched.unwrap().sample(),
         mdcap_capture::RecordingDisplaySample::Present { .. }
     ));
     let mut recorder = Recorder::spawn();

@@ -210,6 +210,8 @@ pub enum Reason {
     Unknown { kind: String, fields: Vec<String> },
 }
 
+pub const MEDIA_FEATURE_PACK_REQUIRED: &str = "Media Feature Pack required";
+
 impl Reason {
     /// Text for a window that became unavailable before capture started.
     pub fn window_start_notice(&self) -> Option<&'static str> {
@@ -347,6 +349,10 @@ pub enum WorkerEvent {
     DrainedEmpty,
     /// A playable final file was verified and published.
     Published,
+    /// The clip is saved but its library index entry needs recovery.
+    PublishedPending {
+        end_100ns: u64,
+    },
     /// The discard transaction completed, including an empty take found during finalization.
     /// The `Reserved` notification might still be in transit.
     Discarded,
@@ -852,7 +858,10 @@ impl Recorder {
                 self.status.kept_100ns = Some(end_100ns);
                 Ok(None)
             }
-            Published if phase == Phase::Finalizing => {
+            event @ (Published | PublishedPending { .. }) if phase == Phase::Finalizing => {
+                if let PublishedPending { end_100ns } = event {
+                    self.status.kept_100ns = Some(end_100ns);
+                }
                 self.status.phase = Phase::Finished;
                 self.status.discard_confirmation = None;
                 Ok(None)

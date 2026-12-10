@@ -28,7 +28,7 @@ pub(super) struct TestWindow {
 
 impl TestWindow {
     fn spawn() -> Self {
-        Self::open(100, 100, false)
+        Self::open(100, 100, true)
     }
 
     pub(super) fn open(x: i32, y: i32, topmost: bool) -> Self {

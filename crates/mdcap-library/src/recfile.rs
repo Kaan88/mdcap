@@ -290,7 +290,7 @@ impl RecFileWorker {
         let part = recording.part_path();
         let sink = open(&part)?;
         if let Some(file) = sink.recording_file() {
-            recording.register(crate::PART_FILE, crate::recording::OwnedFile::of(file)?);
+            recording.register_media(crate::PART_FILE, crate::recording::OwnedFile::of(file).ok());
         }
         Ok(Self::start_with(
             sink,
