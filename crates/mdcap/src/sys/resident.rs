@@ -1067,7 +1067,39 @@ impl App {
         }
     }
 
-    /// Quit: the child is told to quit and given a second, then the job closes on anything left.
+    /// Maintenance shutdown leaves all active work alone, including captures that sent
+    /// "done" but haven't exited and recovery workers still writing to the library.
+    fn prepare_quit(&mut self) -> bool {
+        self.recorder_events();
+        let current = self.standby.current();
+        if self.recording.active()
+            || self.watcher.as_ref().is_some_and(|w| w.connecting())
+            || self.standby.capture_pending()
+            || self.recovery.running()
+            || self
+                .children
+                .iter()
+                .any(|(id, child)| Some(*id) != current && !child.has_exited())
+        {
+            self.log.line("quit refused: capture, recording or recovery is still in progress");
+            return false;
+        }
+        if let Some(child) = current.and_then(|id| self.child(id))
+            && !child.close_and_wait(1_000)
+        {
+            self.log.line("quit refused: the idle capture helper did not exit");
+            return false;
+        }
+        // A recorder can inherit the job if Windows denies breakaway. Always check the
+        // job itself before closing it, even if none of the tracked helpers are busy.
+        if !self.job.is_empty() {
+            self.log.line("quit refused: the capture job is not empty");
+            return false;
+        }
+        true
+    }
+
+    /// Finish quitting. The maintenance request has already waited for the job's children.
     fn shutdown(&mut self) {
         let current = self.standby.current();
         self.feed(Event::Quit);
@@ -1092,10 +1124,7 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             // SAFETY: posts to our own window.
             unsafe { PostMessageW(Some(hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) }.is_ok()
         }
-        Request::Quit => {
-            // SAFETY: posts to our own window.
-            unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
-        }
+        Request::Quit => with_app(App::prepare_quit).unwrap_or(false) && close_window(hwnd),
         Request::Capture(mode) => {
             let qpc = stamp;
             with_app(|a| {
@@ -1265,11 +1294,10 @@ impl Resident {
             }
             Command::TakeWindowsKeys => take_keys(hwnd),
             Command::GiveWindowsKeysBack => give_keys_back(hwnd),
-            Command::Quit => {
-                // SAFETY: request normal shutdown of our own window.
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+            Command::Quit if !on_request(hwnd, Request::Quit, qpc) => {
+                with_app(|a| {
+                    a.recording_notice("Finish the capture, recording or recovery before quitting.");
+                });
             }
             _ => {}
         }
@@ -1385,6 +1413,16 @@ fn finish_registry(hwnd: HWND, what: &str, result: Result<Vec<String>, String>, 
     );
     // The keys may be free now (or taken by Windows again).
     with_app(|a| a.register_all(what));
+}
+
+fn close_window(hwnd: HWND) -> bool {
+    with_app(|a| {
+        if let Some(watcher) = &a.watcher {
+            watcher.shutdown();
+        }
+    });
+    // SAFETY: called on the thread that owns the resident window.
+    unsafe { DestroyWindow(hwnd) }.is_ok()
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1545,6 +1583,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         } else { false }
                     })
                 },
+                Some(Request::Quit) => usize::from(on_request(hwnd, Request::Quit, stamp)),
                 Some(r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.
@@ -1584,18 +1623,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
-        WM_CLOSE => {
-            with_app(|a| {
-                if let Some(watcher) = &a.watcher {
-                    watcher.shutdown();
-                }
-            });
-            // SAFETY: our own window.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-            LRESULT(0)
-        }
+        // Hub may send WM_CLOSE even to the hidden tray window. Let Setup decide when to
+        // request shutdown, so it can check whether it needs to restart the resident.
+        WM_CLOSE => LRESULT(0),
         WM_DESTROY => {
             with_app(|a| {
                 a.unregister_all(false);

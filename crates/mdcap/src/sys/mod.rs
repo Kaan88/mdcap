@@ -15,6 +15,7 @@ pub mod registry;
 pub mod resident;
 pub mod selftest;
 pub mod single;
+mod shutdown;
 
 use std::path::{Path, PathBuf};
 
@@ -191,6 +192,9 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
         }
     };
     let (mutex, title) = names(options.instance.as_deref());
+    if options.wait {
+        return shutdown::for_setup(&title);
+    }
     match command {
         Command::Selftest => {
             console();
@@ -236,7 +240,11 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
                 0
             } else {
                 console();
-                eprintln!("mdcap: the running mdcap did not answer");
+                if matches!(request, Request::Quit) {
+                    eprintln!("mdcap: could not quit safely; finish any capture, recording or recovery and retry");
+                } else {
+                    eprintln!("mdcap: the running mdcap did not answer");
+                }
                 1
             }
         }

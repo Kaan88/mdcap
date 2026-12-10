@@ -1,4 +1,7 @@
+include!("../../packaging/windows/resource.rs");
+
 fn main() {
+    embed_resource("mdcap-app", "mdcap capture, editor and recorder");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {

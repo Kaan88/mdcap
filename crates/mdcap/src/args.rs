@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! mdcap.exe [options]            run the resident; if one runs already, it shows its menu
-//! mdcap.exe --quit               ask the running resident to quit
+//! mdcap.exe --quit               ask the running resident to quit when idle
+//! mdcap.exe --quit --wait        setup: wait for this user's mdcap processes to exit
 //! mdcap.exe --capture <mode>     ask it to capture (`select`, `window`, `display`, `delay:5` ...)
 //! mdcap.exe --status <file>      ask it to write its state to <file>
 //! mdcap.exe --takeover           take the Windows screenshot keys (registry, see takeover.rs)
@@ -38,6 +39,8 @@ pub struct Options {
     pub instance: Option<String>,
     /// `--library`: an explicit recovery library for a named test instance.
     pub library: Option<String>,
+    /// `--wait`: use the setup shutdown and process check.
+    pub wait: bool,
 }
 
 /// What the command line asks for.
@@ -78,12 +81,12 @@ pub enum Request {
 }
 
 impl Request {
-    /// The request as the text of the message: `menu`, `quit`, `capture\t<mode>`,
+    /// The request as the text of the message: `menu`, `quit-idle`, `capture\t<mode>`,
     /// `status\t<path>`, and the two completion notices.
     pub fn encode(&self) -> String {
         match self {
             Request::Menu => String::from("menu"),
-            Request::Quit => String::from("quit"),
+            Request::Quit => String::from("quit-idle"),
             Request::Capture(mode) => format!("capture\t{}", mode.to_text()),
             Request::Status(path) => format!("status\t{path}"),
             Request::CompletionLowSpace => String::from("completion-low-space"),
@@ -101,7 +104,8 @@ impl Request {
         };
         match (word, rest) {
             ("menu", None) => Some(Request::Menu),
-            ("quit", None) => Some(Request::Quit),
+            // Binaries built before safe shutdown used "quit", which could kill a capture.
+            ("quit-idle", None) => Some(Request::Quit),
             ("capture", Some(mode)) => Mode::parse(mode).ok().map(Request::Capture),
             ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
             ("completion-low-space", None) => Some(Request::CompletionLowSpace),
@@ -168,6 +172,7 @@ where
                 options.instance = Some(name);
             }
             "--quit" => set(&mut command, Command::Send(Request::Quit))?,
+            "--wait" => options.wait = true,
             "--capture" => {
                 let mode = value("--capture")?;
                 let mode = Mode::parse(&mode)?;
@@ -186,6 +191,9 @@ where
     }
     if options.library.is_some() && options.instance.is_none() {
         return Err("--library requires an isolated --instance".into());
+    }
+    if options.wait && (command != Some(Command::Send(Request::Quit)) || options.instance.is_some()) {
+        return Err("--wait requires --quit on the default instance".into());
     }
     Ok((command.unwrap_or(Command::Run), options))
 }
@@ -224,6 +232,14 @@ mod tests {
         assert_eq!(command, Command::Run);
         assert_eq!(options.instance.as_deref(), Some("r14e"));
         assert_eq!(options.library.as_deref(), Some("test library"));
+    }
+
+    #[test]
+    fn setup_wait_only_applies_to_quit_on_the_default_instance() {
+        assert!(parse(["--quit", "--wait"]).unwrap().1.wait);
+        assert!(parse(["--wait"]).is_err());
+        assert!(parse(["--quit", "--wait", "--instance", "test"]).is_err());
+        assert!(Request::decode("quit").is_none());
     }
 
     #[test]

@@ -721,7 +721,8 @@ mod tests {
     #[test]
     fn future_prerelease_marker_is_removed_but_newer_version_is_preserved() {
         let dir = scratch("future-version");
-        let old = dir.join(format!("gpu-start-v{VERSION}-beta-1-2{SUFFIX}"));
+        let core = VERSION.split(['-', '+']).next().unwrap();
+        let old = dir.join(format!("gpu-start-v{core}-0-1-2{SUFFIX}"));
         let newer = dir.join(format!("gpu-start-v999.0.0-1-2{SUFFIX}"));
         for path in [&old, &newer] {
             fs::write(path, b"build").unwrap();
@@ -1060,14 +1061,16 @@ mod tests {
     }
 
     #[test]
-    fn prerelease_version_does_not_match_release_version() {
+    fn prerelease_and_stable_markers_do_not_match_each_other() {
         let dir = scratch("version");
-        fs::write(
-            dir.join(format!("gpu-start-v{VERSION}-beta-1-2{SUFFIX}")),
-            "",
-        )
-        .unwrap();
+        let version = VERSION.split('+').next().unwrap();
+        let other_version = match version.split_once('-') {
+            Some((core, _)) => core.to_owned(),
+            None => format!("{version}-beta"),
+        };
+        fs::write(dir.join(format!("gpu-start-v{other_version}-1-2{SUFFIX}")), b"B").unwrap();
         assert_eq!(assess(&dir, SystemTime::now()).faults, 0);
+        assert_eq!(markers(&dir), 1);
     }
 
     #[test]

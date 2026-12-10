@@ -66,6 +66,10 @@ impl StartupRecovery {
         self.library.as_deref()
     }
 
+    pub(super) fn running(&self) -> bool {
+        self.launch.is_some() || self.worker.is_some()
+    }
+
     pub fn standby_ready(&mut self, app: &Path, job: &Arc<Job>) -> Result<bool, String> {
         let Some(args) = self.args.take() else {
             return Ok(false);

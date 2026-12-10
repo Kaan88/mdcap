@@ -1214,7 +1214,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mdcap"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "mdcap-model",
  "mdcap-proto",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-app"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "mdcap",
  "mdcap-audio",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-audio"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "windows",
  "windows-core",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-capture"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "mdcap-clip",
  "mdcap-model",
@@ -1264,11 +1264,11 @@ dependencies = [
 
 [[package]]
 name = "mdcap-clip"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 
 [[package]]
 name = "mdcap-draw"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "mdcap-model",
  "mdshared-text",
@@ -1277,11 +1277,11 @@ dependencies = [
 
 [[package]]
 name = "mdcap-dsp"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 
 [[package]]
 name = "mdcap-library"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "mdcap-model",
  "mdcap-mux",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-media"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "mdcap-clip",
  "mdcap-model",
@@ -1304,22 +1304,22 @@ dependencies = [
 
 [[package]]
 name = "mdcap-model"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 
 [[package]]
 name = "mdcap-mux"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 
 [[package]]
 name = "mdcap-proto"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "mdcap-model",
 ]
 
 [[package]]
 name = "mdcap-recorder-ipc"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "mdcap-proto",
  "windows",

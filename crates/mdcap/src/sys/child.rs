@@ -31,8 +31,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject,
 };
 use windows::Win32::System::Pipes::{
     CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -60,6 +61,22 @@ unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
 impl Job {
+    /// Confirm that closing this job cannot terminate any processes.
+    pub(super) fn is_empty(&self) -> bool {
+        let mut stats = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: stats has the layout and size specified by the information class.
+        let result = unsafe {
+            QueryInformationJobObject(
+                Some(self.0.raw()),
+                JobObjectBasicAccountingInformation,
+                (&mut stats as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&stats) as u32,
+                None,
+            )
+        };
+        result.is_ok() && stats.ActiveProcesses == 0
+    }
+
     /// A job that kills its processes when its last handle closes.
     pub fn new() -> windows::core::Result<Job> {
         // SAFETY: plain creation; the limit structure is ours and its size is passed.

@@ -1,0 +1,103 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z')]
+    [string]$Version,
+
+    [ValidatePattern('\AKaan88/(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}\z')]
+    [string]$Repo = 'Kaan88/mdcap'
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location $root
+try {
+    $cargo = Get-Content -LiteralPath Cargo.toml -Raw
+    $workspace = [regex]::Match($cargo, '(?m)^\[workspace\.package\][^\S\r\n]*\r?\n(?<fields>[^\[]*)')
+    $cargoVersion = [regex]::Match($workspace.Groups['fields'].Value, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+    if ($cargoVersion -cne $Version) {
+        throw "Cargo.toml workspace version '$cargoVersion' differs from requested version '$Version'."
+    }
+
+    $notesName = "release-notes-$Version.md"
+    $notesSource = "docs/release-notes/$Version.md"
+    $notesFile = Get-Item -LiteralPath $notesSource
+    if ($notesFile.Length -gt 64KB) { throw 'Release notes exceed the Hub 64 KiB limit.' }
+    $notes = Get-Content -LiteralPath $notesSource -Encoding UTF8 |
+        Where-Object { $_.Trim() -and $_ -notmatch '^\s*#' } | Select-Object -First 1
+    if (-not $notes) { throw 'Put a one-line summary after the release notes heading.' }
+
+    $installerScript = 'packaging/windows/mdcap.iss'
+    $appGuid = [regex]::Match((Get-Content -LiteralPath $installerScript -Raw),
+        '(?m)^#define AppGuid "([0-9A-Fa-f-]{36})"').Groups[1].Value
+    $null = [guid]::ParseExact($appGuid, 'D')
+    $uninstallKey = "{$appGuid}_is1"
+
+    $iscc = (Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1).Source
+    if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+    if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'Inno Setup 6 ISCC.exe was not found.' }
+
+    & cargo build --release --locked -p mdcap -p mdcap-app
+    if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)." }
+
+    $executables = @('target/release/mdcap.exe', 'target/release/mdcap-app.exe')
+    foreach ($exe in $executables) {
+        $file = Get-Item -LiteralPath $exe
+        $info = $file.VersionInfo
+        if ($info.FileVersion -cne $Version -or $info.ProductVersion -cne $Version) {
+            throw "$exe has FileVersion '$($info.FileVersion)' and ProductVersion '$($info.ProductVersion)'."
+        }
+        $reader = New-Object IO.BinaryReader ([IO.File]::OpenRead($file.FullName))
+        try {
+            $reader.BaseStream.Position = 0x3c
+            $reader.BaseStream.Position = $reader.ReadInt32()
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+                throw "$exe is not an x64 Windows executable."
+            }
+        } finally {
+            $reader.Dispose()
+        }
+    }
+
+    & $iscc "/DAppVersion=$Version" $installerScript
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)." }
+
+    $setupName = "mdcap-Setup-$Version.exe"
+    $zipName = "mdcap-$Version-windows-x64.zip"
+    $stage = "target/release-package/$Version"
+    New-Item -ItemType Directory -Force $stage, dist | Out-Null
+    Copy-Item -LiteralPath "target/installer/$setupName" -Destination "$stage/$setupName" -Force
+    Copy-Item -LiteralPath $notesSource -Destination "$stage/$notesName" -Force
+    Compress-Archive -LiteralPath ($executables + 'packaging/windows/portable/README.txt') `
+        -DestinationPath "$stage/$zipName" -CompressionLevel Optimal -Force
+
+    $files = @(@{
+        Name = $setupName; Path = "$stage/$setupName"; Role = 'setup'
+        Silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; Scope = 'user'
+    })
+    $repoName = ($Repo -split '/', 2)[1]
+    $global:LASTEXITCODE = 0
+    & ./tools/write-hub-txt.ps1 -App mdcap -Repo $repoName -Version $Version -Notes $notes `
+        -NotesFile $notesName -Kind setup -Exe mdcap.exe -Uninstall $uninstallKey `
+        -Wait @('mdcap.exe', 'mdcap-app.exe') -Files $files -Out "$stage/hub.txt"
+    if ($LASTEXITCODE -ne 0) { throw "Hub manifest generation failed ($LASTEXITCODE)." }
+
+    $assetNames = @($setupName, $zipName, $notesName, 'hub.txt')
+    $sums = foreach ($asset in $assetNames) {
+        $hash = (Get-FileHash -LiteralPath "$stage/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $asset"
+    }
+    [IO.File]::WriteAllText((Join-Path $root "$stage/SHA256SUMS"), ($sums -join "`n") + "`n")
+    $assetNames += 'SHA256SUMS'
+    foreach ($asset in $assetNames) {
+        Copy-Item -LiteralPath "$stage/$asset" -Destination "dist/$asset" -Force
+    }
+
+    $assets = ($assetNames | ForEach-Object { "dist/$_" }) -join ' '
+    Write-Host ''
+    Write-Host 'Publication command for the release owner:'
+    Write-Host "gh release create v$Version --repo $Repo --verify-tag --latest --title `"mdcap $Version`" --notes-file dist/$notesName $assets"
+} finally {
+    Pop-Location
+}
