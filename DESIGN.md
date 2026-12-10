@@ -156,7 +156,7 @@ named in each row.
 
 | Topic | Decision |
 |---|---|
-| Overlay speed against idle memory | **In progress (being implemented).** The sleeping standby `shot` child keeps the GPU device and the duplication ready by default: about 56 MiB idle for resident and child together. At standby start the child copies one image of each HDR output (once, at most 100 ms of waiting, no idle work afterwards); at the key one zero-timeout acquire decides between that copy, a newer frame presented by the key, or the fallback. Before a copy is used it is compared with the GDI original in the rebuild's tiles and tolerance; any difference sends the shot to the fallback. Release measurement (before that check existed) on a still screen: held frame used 30 of 30 (60 of 60 with the pointer moving between Ready and the key and stopping 600 ms before it); on the owner's desktop with programs redrawing, 42 of 60, all frames presented by the key, none the copy; with content redrawing at display rate, 0 of 30. Using the copy is **unproven for long gaps, a display waking at the key, games and video** until live arm D runs. The copy costs per 3440 x 1440 HDR output about +79 MiB of local graphics memory and +39 MiB private memory, about 95 MiB private for resident and child together (see [Budgets](#budgets)); **this memory cost awaits the owner's acceptance.** The GPU-frame rebuild stays as the fallback when no held frame is available. Overlay windows created in advance stay off. Closes [open question 23](#open-questions); see [Capture](#capture) and [Idle in the tray](#idle-in-the-tray) |
+| Overlay speed against idle memory | **In progress (being implemented).** The sleeping standby `shot` child keeps the GPU device and the duplication ready by default: about 56 MiB idle for resident and child together. At standby start the child copies one image of each HDR output (once, at most 100 ms of waiting, no idle work afterwards); at the key one zero-timeout acquire decides between that copy, a newer frame presented by the key, or the fallback. A copy is kept only if a GDI copy of the output is unchanged in every 64-pixel tile across it (hashes taken just before the acquisition and just after the copy), and it is used only if the GDI original at the key hashes the same in every tile of the output; otherwise the shot goes to the fallback at once. Release measurement (before that check existed) on a screen covered by one still window: held frame used 30 of 30, all the copy (60 of 60 with the pointer moving between Ready and the key and stopping 600 ms before it); with content redrawing at display rate, 0 of 30; on the real desktop 30 of 38, all frames presented by the key, none the copy. A still real desktop was not measured. Using the copy is **unproven for long gaps, a display waking at the key, games and video** until live arm D runs. The copy costs per 3440 x 1440 HDR output about +79 MiB of local graphics memory and +39 MiB private memory, about 95 MiB private for resident and child together (see [Budgets](#budgets)); **this memory cost awaits the owner's acceptance.** The GPU-frame rebuild stays as the fallback when no held frame is available. Overlay windows created in advance stay off. Closes [open question 23](#open-questions); see [Capture](#capture) and [Idle in the tray](#idle-in-the-tray) |
 | Recording length, size and disk | No length or size cap. When free space on the recording's disk falls to about 1 GB, the recording stops by itself, the file is finished and kept, and a notice says why |
 | Trim preview sound | The trim editor's preview plays the sound, in step with the picture |
 | Default recording quality | High quality, normal colour (4:2:0). Coloured text edges may be slightly soft; accepted |
@@ -958,9 +958,11 @@ for the device. Keeping a device ready was measured again in M1 ([open question 
 **Owner's decision of 2026-12-05, in progress (being implemented):** the sleeping standby `shot`
 child keeps the GPU device and the duplication ready by default, and when it starts copies one
 current image of each HDR output into a texture of its own (the copy is the implementation's
-choice; its memory cost awaits the owner's acceptance). At the key that copy stands for the GPU
-frame when nothing was presented since (measured on a still screen: every shot), and it is used
-only if it also matches the GDI original within the rebuild's tolerance in every tile; a frame
+choice; its memory cost awaits the owner's acceptance). The copy is kept only if a GDI copy of
+the output taken just before the acquisition and one taken just after the copy hash the same in
+every 64-pixel tile. At the key that copy stands for the GPU frame when nothing was presented
+since (measured on a screen covered by one still window: every shot), and it is used only if
+the GDI original at the key hashes exactly the same in every tile of the output; a frame
 presented no later than the key replaces it; a present after the key, or a frame whose metadata
 does not show that nothing changed, sends the shot to the fallback (every shot while something
 redraws at display rate). The copy is unproven for long gaps, a display waking at the key, games
@@ -1224,42 +1226,76 @@ copy (nothing new), a newer frame presented by the key, or the fallback (a prese
 
 | Screen | Arm | held used / no-frame / read / lost | Source of used frames | Key to visible min/median/max ms |
 |---|---|---|---|---|
-| Still (a static window over the whole display) | A still | 30 / 0 / 0 / 0 | copy 30 | 48.6 / 53.8 / 62.5 |
-| Still | B pointer moved after Ready, stopped 600 ms before the key | 30 / 0 / 0 / 0 | copy 30 | 48.3 / 52.1 / 62.0 |
-| Still, plus a window redrawn every composition (142.5 frames/s) | C | 0 / 30 / 0 / 0 | (all after-key) | 50.5 / 56.2 / 66.7 |
-| Owner's desktop as left, with programs redrawing timers | A | 20 / 10 / 0 / 0 | fresh 20 | 50.1 / 59.1 / 64.1 |
-| Owner's desktop as left | B | 22 / 8 / 0 / 0 | fresh 22 | 51.8 / 60.2 / 101.3 |
+| Covered: one still window over the whole display | A still | 30 / 0 / 0 / 0 | copy 30 | 48.6 / 53.8 / 62.5 |
+| Covered | B pointer moved after Ready, stopped 600 ms before the key | 30 / 0 / 0 / 0 | copy 30 | 48.3 / 52.1 / 62.0 |
+| Covered, plus a window redrawn every composition (142.5 frames/s) | C | 0 / 30 / 0 / 0 | (all after-key) | 50.5 / 56.2 / 66.7 |
+| "Live" run A: 14 shots of the real desktop, 16 of a screen covered by one solid colour | A | 20 / 10 / 0 / 0 (desktop 11 / 3, covered 9 / 7) | fresh 20 | 50.1 / 59.1 / 64.1 |
+| "Live" run B: 24 shots of the real desktop, 6 covered | B | 22 / 8 / 0 / 0 (desktop 19 / 5, covered 3 / 3) | fresh 22 | 51.8 / 60.2 / 101.3 |
 
-These runs predate the check of the copy against the GDI original (below), and the code then
-treated a frame with mixed metadata as "nothing new". Whether either would change the counts was
-not measured: `exact_vs_gdi` compared only the selection, while the check covers the whole
-output, and the old code did not log mixed metadata. On the still screen every used
-frame was the copy, and the cropped `exact.png` matched the GDI original in all 54,400 pixels of
-each shot (a solid SDR window, which GDI renders exactly). In arm B the pointer moved between
-Ready and the key and stopped 600 ms before the key, so it was not moving at the key. On the
-owner's desktop the copy was never the answer: something presented in every gap between standby
-start and key, and the newer frame was used when that present came before the key. There, 30 of
-the 42 used shots differ from the GDI original (10,034 of 54,400 pixels, up to 51 levels; the
-other 12 match exactly). The saved pairs (opened in review) show the same layout and text with small tonal
-differences over the wallpaper photo and icon edges: HDR composition against GDI composition,
-not a stale frame. `exact_vs_gdi` is an oracle only on the solid SDR cover; on a still screen it
-cannot tell a stale copy from a correct one. With the check, a copy over such pixels falls back.
-A video was not played; arm C used a window repainted at display rate instead. Key-to-visible is
-key to overlay shown including the pipe to the child. It was not compared with the code before
-the copy in an interleaved run on an undisturbed screen: one such run (20 shots each) was
-disturbed by other activity on the display and is kept in the CSV only for reference (visible
-50.9/54.4/72.1 ms before, 51.3/56.4/64.5 after; held used 7 of 20 before, no-frame 13; used 10
-of 20 after, 6 the copy and 4 fresh, no-frame 10 after the key). The code adds no work before
-the overlay; the copy and the key-time staging run on the standby worker, and the check runs on
-the library worker after the original is durable and the overlay is up.
+These runs predate the check (below) and the handling of frames with mixed metadata, which the
+code then treated as "nothing new"; the old code did not log them. On the covered screen every
+used frame was the copy, and the cropped `exact.png` matched the GDI original in all 54,400
+pixels of each shot (a solid SDR window, which GDI renders exactly). That screen is not a still
+real desktop, which was not measured. In arm B the pointer moved between Ready and the key and
+stopped 600 ms before the key, so it was not moving at the key.
 
-Not yet measured, so using the copy is unproven for these: long gaps between standby start and
-key (minutes to hours), the display off or waking at the key, borderless flip-model games, and
-HDR video on an overlay plane. The check against the GDI original turns a stale copy into a
-fallback in each, unless the GDI original shows the same picture (then the saved picture is no
-staler than the original). No display-state notification is used: it would add nothing the check
-does not catch. Live arm D (one change after the copy, then the key at 2 s, 60 s and 10 min, and
-the display off then woken by the key) is still to run.
+The two "live" runs mixed two screens. Review of the saved originals found that 22 of the 60
+shots were of a screen covered edge to edge by one solid colour (a cover window was up); these
+are the shots whose result matched GDI exactly in the selection (12 used, 10 no-frame). The other
+38 were of the real desktop with programs redrawing timers: 30 used, all frames presented by the
+key, none the copy (something presented in every gap between standby start and key), and 8
+no-frame. All 30 used real-desktop shots differ from the GDI original inside the 340 x 160
+selection (10,034 of 54,400 pixels, up to 51 levels), and so do the 8 rebuilt ones. The
+differing pixels are the ones DWM blends: icon outlines and label shadows, window shadows,
+rounded corners. DWM blends the HDR composition in linear light and the GDI composition in gamma
+space, so they are inherent, not a stale frame. `exact_vs_gdi` is an oracle only on a solid SDR
+screen. A video was not played; arm C used a window repainted at display rate instead.
+Key-to-visible is key to overlay shown including the pipe to the child; the "live" rows' times
+mix both screens. It was not compared with the code before the copy in an interleaved run on an
+undisturbed screen: one such run (20 shots each) was disturbed by other activity on the display
+and is kept in the CSV only for reference (visible 50.9/54.4/72.1 ms before, 51.3/56.4/64.5
+after; held used 7 of 20 before, no-frame 13; used 10 of 20 after, 6 the copy and 4 fresh,
+no-frame 10 after the key). The code adds no work before the overlay: the copy and the
+key-time staging run on the standby worker, and the check runs on the library worker once the
+original is durable (in practice the overlay is up by then, but nothing orders the two).
+
+The check, after the measurement. Comparing the FP16 copy with the GDI original cannot work,
+because of the blending difference above: it would reject the copy on every real desktop. So
+GDI is compared with GDI, exactly. When the standby starts, each HDR output is copied with GDI
+just before the prime's acquisition and again just after `CopyResource`, and each 64-pixel tile
+is hashed (64-bit SipHash, the unused top byte ignored); the copy is kept only if every tile is
+unchanged, and only the hashes are kept (about 10 KB per 3440 x 1440 output). At the key, every
+HDR output whose image is not a frame acquired at the key is checked: on the library worker,
+once the original is durable and before any GPU read, the GDI original's tiles over the whole
+output (the selection is not known yet) must hash exactly the same. A mismatch, a missing record
+or an unchecked copy is `held=copy-mismatch`, decided before the read, so the rebuild starts at
+once as it did for `no-frame` before the copy. This is the rebuild's own test for an unchanged
+tile (GDI against GDI, exact). What it cannot see:
+- A change that GDI does not show either: a change only in HDR highlights above SDR white
+  (GDI clips them, and so the copy's HDR result could carry an old intensity). The GDI original
+  has the same blind spot.
+- A change that comes and goes between the two GDI copies at standby start (a caret blink in
+  the about 30 to 60 ms between them): the copy may show the other state.
+- A 64-bit hash collision (negligible).
+The whole-output scope means a change anywhere on the output rejects the copy: a taskbar clock
+on that output changes every minute, so after a minute the copy is used only on an output
+without a visible clock, unless the check is narrowed to the selection later. No display-state
+notification is used: a copy made stale while the display was off differs from the GDI original
+unless the GDI original shows the same picture, and then the saved picture is no staler than
+the original. The two GDI copies add one-off work at standby start (two BitBlts per HDR output,
+about 30 ms each at 3440 x 1440 by the key's `blit_us`; not yet measured here), not idle work
+and not on the key path, but they lengthen the "standby still starting" window.
+
+Not yet measured, so using the copy is unproven for these: a still real desktop, long gaps
+between standby start and key (minutes to hours), the display off or waking at the key,
+borderless flip-model games, and HDR video on an overlay plane. Live batch, not yet run (it
+takes over the PC): (1) copy / `copy-mismatch` / fresh rates on the uncovered real desktop at
+the key 2 s after Ready; (2) whether two BitBlts of an unchanged desktop are bit-identical (HDR
+on, Night light and colour management as the owner uses them) and what the two GDI copies cost
+at standby start (`prime_gdi_us`, `prime_unsettled`); (3) arm D: one change after the copy, then
+the key at 2 s, 60 s and 10 min, and the display off then woken by the key, where `copy` must
+never appear after a change; (4) an acquire-only prime (no texture, no GDI copies) for its fresh
+rate and memory, so the owner can weigh the copy's memory against its gain.
 
 Cost of the copy, measured inside the child for every shot: the whole standby-start step took
 2.9/10.3/28.5 ms (min/median/max of 170 standbys, waits included), the `CopyResource` itself
@@ -1422,10 +1458,12 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
     about 56 MiB private with the resident, 15.6 ms of processor time in the first idle minute
     (172 ms over five minutes), and 15.5 ms median to visible in the flip-chain experiment. The
     held frame's relationship to the key is now measured for the standby-start copy (see
-    [Budgets](#budgets)): used on every still-screen shot (the copy), on 42 of 60 on the owner's
-    busy desktop (all frames presented by the key, none the copy), and on none while something
-    redraws at display rate. The copy is unproven for long gaps, a display waking at the key,
-    games and video until live arm D runs, and is checked against the GDI original before use.
+    [Budgets](#budgets)): used on every shot of a screen covered by one still window (the copy),
+    on 30 of 38 shots of the owner's busy real desktop (all frames presented by the key, none the
+    copy), and on none while something redraws at display rate. A still real desktop was not
+    measured. The copy is unproven for long gaps, a display waking at the key, games and video
+    until the live batch runs, and is used only if GDI at the key matches the GDI copies taken
+    around it exactly.
     It costs about +79 MiB of graphics memory and +39 MiB private per 3440 x 1440 HDR output,
     awaiting the owner's acceptance.
     The compositor's own load was higher during the warm runs, but the runs do not show that the
