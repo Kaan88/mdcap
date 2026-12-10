@@ -2599,6 +2599,22 @@ fn choose_key_picture(
     (picture, info, time, kind)
 }
 
+/// The held frame as the writer takes it over, on the library worker once the original is
+/// durable and before any GPU read: rejected if it covers other displays than the GDI original,
+/// otherwise with every startup copy decided against that original (`verify_copies`).
+fn take_held(held: HeldFrame, coverage: &[Rect], gdi: &[u32], bounds: Rect) -> HeldFrame {
+    held.and_then(|held| match held {
+        Some(frame) if !frame.matches(coverage) => Err(HeldMiss::key_frame(
+            &KeyFrameError::LostDetail("held output coverage differs from captured displays"),
+        )),
+        Some(mut lease) => {
+            lease.verify_copies(gdi, bounds);
+            Ok(Some(lease))
+        }
+        None => Ok(None),
+    })
+}
+
 fn write_shot(
     root: &Path,
     options: &Options,
@@ -2635,17 +2651,7 @@ fn write_shot(
             provenance_update.push(format!("{key}={late}"));
         }
     }
-    let held = held.collect().and_then(|held| match held {
-        Some(frame) if !frame.matches(coverage) => Err(HeldMiss::key_frame(
-            &KeyFrameError::LostDetail("held output coverage differs from captured displays"),
-        )),
-        // On the library worker, after the original is durable and before any GPU read.
-        Some(mut lease) => {
-            lease.verify_copies(pixels.as_ref(), bounds);
-            Ok(Some(lease))
-        }
-        None => Ok(None),
-    });
+    let held = take_held(held.collect(), coverage, pixels.as_ref(), bounds);
     if let Err(miss) = &held {
         miss.notify_late(worker.notify_requests.clone());
     }
@@ -3293,6 +3299,41 @@ mod tests {
             },
         );
         (kind, info, rebuilt, read)
+    }
+
+    #[test]
+    fn the_writer_decides_every_startup_copy_when_it_takes_the_held_frame() {
+        let display = Rect::new(0, 0, 2, 1);
+        let standby = [10, 20];
+        let lease = || HeldLease {
+            bounds: vec![display],
+            acquired: 10,
+            read: mpsc::channel().0,
+            failures: Vec::new(),
+            source: String::new(),
+            copies: vec![copy_of(display, "DISPLAY1", display, &standby)],
+        };
+        let taken = |gdi: &[u32]| take_held(Ok(Some(lease())), &[display], gdi, display);
+        let Ok(Some(same)) = taken(&standby) else {
+            panic!("held frame lost")
+        };
+        assert!(same.copy_miss(&[display]).is_none());
+        let Ok(Some(changed)) = taken(&[10, 21]) else {
+            panic!("held frame lost")
+        };
+        assert!(
+            changed
+                .copy_miss(&[display])
+                .is_some_and(|miss| miss.detail.contains("changed since"))
+        );
+        // A held frame over other displays than the GDI original is not used at all.
+        let other = take_held(
+            Ok(Some(lease())),
+            &[Rect::new(0, 0, 3, 1)],
+            &[0; 3],
+            Rect::new(0, 0, 3, 1),
+        );
+        assert!(matches!(other, Err(miss) if miss.kind == "lost"));
     }
 
     #[test]

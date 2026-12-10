@@ -58,6 +58,8 @@ impl Output {
 
 /// The longest the standby start may wait, over all HDR outputs, for an image to copy.
 const PRIME_LIMIT: Duration = Duration::from_millis(100);
+/// Set (to anything) in the standby child's environment to prime without copying.
+const PRIME_ACQUIRE_ONLY: &str = "MDCAP_PRIME_ACQUIRE_ONLY";
 /// The longest single wait inside [`PRIME_LIMIT`], so an abandoned build stops soon.
 const PRIME_SLICE: u32 = 20;
 
@@ -239,6 +241,8 @@ struct PrimeCost {
     tried: u32,
     /// Copies dropped because the GDI picture changed around them (or could not be taken).
     unsettled: u32,
+    /// The prime only acquired and released (measurement switch), with no copy kept.
+    acquire_only: bool,
     /// Process private bytes, local and non-local GPU bytes added over the whole prime and by
     /// the copies alone (MDCAP_PROFILE only).
     memory: Option<[i64; 3]>,
@@ -375,6 +379,11 @@ impl Warm {
             let profile = std::env::var_os("MDCAP_PROFILE").is_some();
             let mut cost = PrimeCost::default();
             let clock = Clock::new().map_err(|e| e.to_string())?;
+            // Measurement only (docs/gpu-standby-held-measure.ps1 -AcquireOnly): prime by
+            // acquire and release, with no texture and no GDI copies, to compare its fresh rate
+            // and memory with the copy's. Unset, the standby copies as described.
+            let acquire_only = std::env::var_os(PRIME_ACQUIRE_ONLY).is_some();
+            cost.acquire_only = acquire_only;
             // The bound covers the time spent waiting in `prime`, not the GDI copies around it.
             let mut spent = Duration::ZERO;
             let built = build_then_prime(
@@ -426,7 +435,7 @@ impl Warm {
                         let before = measure();
                         // The screen the copy must show: GDI just before the acquisition.
                         let gdi = Instant::now();
-                        let screen = screen_tiles(clock, rect);
+                        let screen = (!acquire_only).then(|| screen_tiles(clock, rect)).flatten();
                         let mut gdi_time = gdi.elapsed();
                         let (waited, waiting) = (spent, Instant::now());
                         let mut copy_cost = None;
@@ -437,6 +446,9 @@ impl Warm {
                             phase,
                             |wait, phase| image_once_phased(&duplication, wait, phase).ok(),
                             |frame| {
+                                if acquire_only {
+                                    return None;
+                                }
                                 let before = measure();
                                 let begun = Instant::now();
                                 let copy =
@@ -449,7 +461,10 @@ impl Warm {
                         spent += waiting.elapsed();
                         phase("build");
                         // ...and again just after the copy.
-                        let after = (copy.is_some() && screen.is_some()).then(|| {
+                        let after = (copy.is_some()
+                            && screen.is_some()
+                            && !abandoned.load(Ordering::Acquire))
+                        .then(|| {
                             let gdi = Instant::now();
                             let after = screen_tiles(clock, rect);
                             gdi_time += gdi.elapsed();
@@ -808,12 +823,17 @@ impl KeyFrame {
     pub fn describe(&self) -> String {
         let cost = &self.prime;
         let mut words = format!(
-            "held_source={} prime_us={} prime_copy_us={} prime_gdi_us={} primed={}/{} prime_unsettled={}",
+            "held_source={} prime_mode={} prime_us={} prime_copy_us={} prime_gdi_us={} primed={}/{} prime_unsettled={}",
             if self.sources.is_empty() {
                 "-".to_owned()
             } else {
                 // Not a comma: the measurement script writes this word into one CSV column.
                 self.sources.join(";")
+            },
+            if cost.acquire_only {
+                "acquire-only"
+            } else {
+                "copy"
             },
             cost.us,
             cost.copy_us,
@@ -1450,12 +1470,20 @@ mod tests {
             prime: PrimeCost::default(),
         };
         assert!(
-            frame
-                .describe()
-                .starts_with("held_source=DISPLAY1:copy;DISPLAY12:after-key prime_us=0"),
+            frame.describe().starts_with(
+                "held_source=DISPLAY1:copy;DISPLAY12:after-key prime_mode=copy prime_us=0"
+            ),
             "{}",
             frame.describe()
         );
+        let measuring = KeyFrame {
+            prime: PrimeCost {
+                acquire_only: true,
+                ..PrimeCost::default()
+            },
+            ..frame
+        };
+        assert!(measuring.describe().contains(" prime_mode=acquire-only "));
     }
 
     #[test]
