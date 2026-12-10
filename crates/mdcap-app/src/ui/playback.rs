@@ -1,8 +1,10 @@
-//! A single decoder worker per window with one request in flight.
+//! One decoder worker per window, with bounded decode credits and retained pictures.
 
 use mdcap_media::decoder::{
     Backend, Converter, Crop, DecodeError, Decoded, Decoder, Factory, Packet, PictureError,
 };
+#[cfg(test)]
+use mdcap_media::decoder::PicturePath;
 use mdcap_mux::{
     avc::DecoderConfig,
     entry::visual_aperture,
@@ -11,6 +13,7 @@ use mdcap_mux::{
 };
 use mdshared_text::bitmap::Bitmap;
 use std::{
+    collections::VecDeque,
     fs::File,
     io,
     path::PathBuf,
@@ -23,8 +26,45 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How many pictures the interface may hold, queued and not yet answered by the worker
+/// together. Three keeps the worker a refresh or two ahead of the clock without holding
+/// many decoder surfaces.
 pub(super) const QUEUE_DEPTH: usize = 3;
 
+/// The preview's time base while a recording plays: the recording timestamp that was on
+/// screen when the monotonic clock `started`. Timestamps are in 100 ns units, as in the
+/// file. While it runs the clock never goes backwards: a picture that arrives late is
+/// dropped, and the time it should have had is kept.
+///
+/// # R24 seam: sound is to drive this clock
+///
+/// R22 plays video alone, so the clock is a plain mapping from [`Instant`] to recording
+/// time with no state of its own. Everything that asks "where are we now" reads it, and
+/// nothing else keeps a time base. R24 adds sound, and sound must not get a second clock
+/// beside this one:
+///
+/// 1. **The audio device becomes the master.** `IAudioClock::GetPosition` on the render
+///    stream, mapped into recording timestamps by the placement of the first packet, is
+///    to answer [`media_time_now`](PreviewClock::media_time_now). What is heard cannot
+///    drift against the device's own clock, and neither can the picture once it reads
+///    that number. The struct is `Copy` and has no behaviour today, so replacing its two
+///    methods with that reading (behind a small `Clock` the interface owns and lends the
+///    worker) changes no caller.
+/// 2. **Video leads by the measured present latency.** A picture drawn at a tick is
+///    scanned out some blanks later. [`due`](PreviewClock::due) is where that offset
+///    belongs: a frame is due `latency` *before* its timestamp, with the latency measured
+///    from the tick that drew it to the compositor's blank that showed it (the blank grid
+///    is `mdcap_media::preview_timing::composition_timing`; the host's `Presented` report
+///    says which frame was shown). R22 asks for no lead, because with video alone the
+///    picture is its own reference.
+/// 3. **One publication point.** The worker learns the clock only through
+///    [`Worker::set_clock`], which the interface calls from one place when the clock
+///    starts, the monitor changes, or the clock stops. R24 keeps that call and passes the
+///    mapping the interface itself uses, so "too late to be worth converting"
+///    (`Work::wanted`) and "due now" (`Transport::schedule` in `ui.rs`) cannot disagree.
+/// 4. **What does not change.** A seek or a pause stops the clock and drops queued
+///    pictures by generation. R24 flushes the render stream in those same two places
+///    (`Transport::seek` and `Transport::toggle`), not on a path of its own.
 #[derive(Clone, Copy)]
 pub(super) struct PreviewClock {
     pub started: Instant,
@@ -33,18 +73,29 @@ pub(super) struct PreviewClock {
 
 impl PreviewClock {
     /// The recording timestamp at a monotonic instant, including while video falls behind.
-    /// R24 can use this mapping to schedule audio on the same timebase.
+    /// The worker's dropping and the interface's scheduling both read this one mapping.
     pub fn media_time_now(self, now: Instant) -> i64 {
         let elapsed = now.saturating_duration_since(self.started).as_nanos() / 100;
         self.pts
             .saturating_add(elapsed.min(i64::MAX as u128) as i64)
     }
+
+    /// When the picture with this timestamp is due: the instant at which the clock reads
+    /// that time. R24 subtracts the measured present latency here.
+    pub fn due(self, pts: i64) -> Instant {
+        self.started + Duration::from_nanos((pts.saturating_sub(self.pts).max(0) as u64).saturating_mul(100))
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
+    /// A new generation, at the picture with this timestamp or the one before it.
     Seek(i64),
+    /// The next picture. Costs one credit; see [`Worker::prefetch`].
     Next,
+    /// The picture with this id again, at the bounds now set. The same generation, so
+    /// a seek in flight is neither cancelled nor answered twice.
+    Reconvert(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +103,7 @@ struct Request {
     generation: u64,
     action: Action,
     bounds: (u32, u32),
+    displayed: Option<u64>,
     restart: bool,
 }
 
@@ -74,7 +126,14 @@ impl Failure {
 }
 
 pub(super) struct Frame {
+    pub id: u64,
     pub pts: i64,
+    /// The bounds this picture was made for; one made for others is not shown after a resize.
+    pub bounds: (u32, u32),
+    /// Which way the pixels were made: the video processor or the processor. The editor
+    /// does not branch on it; the release measurement reports it.
+    #[cfg(test)]
+    pub path: PicturePath,
     pub picture: Bitmap,
     recycle: SyncSender<Vec<u8>>,
     #[cfg(test)]
@@ -101,10 +160,20 @@ pub(super) struct Reply {
 
 #[derive(Default)]
 struct Work {
-    pending: Mutex<Option<Request>>,
+    pending: Mutex<Pending>,
     clock: Mutex<Option<(PreviewClock, Duration)>>,
     generation: AtomicU64,
     closed: AtomicBool,
+}
+
+#[derive(Default)]
+struct Pending {
+    seek: Option<i64>,
+    reconvert: Option<u64>,
+    credits: usize,
+    video_done: bool,
+    bounds: (u32, u32),
+    displayed: Option<u64>,
 }
 
 impl Work {
@@ -121,6 +190,35 @@ impl Work {
                 .media_time_now(Instant::now())
                 .saturating_sub((refresh.as_nanos() / 100) as i64),
         )
+    }
+
+    fn take(&self) -> Option<Request> {
+        let mut pending = self.pending.lock().unwrap();
+        let action = if let Some(pts) = pending.seek.take() {
+            Action::Seek(pts)
+        } else if let Some(id) = pending.reconvert.take() {
+            Action::Reconvert(id)
+        } else if pending.credits > 0 {
+            pending.credits -= 1;
+            Action::Next
+        } else {
+            return None;
+        };
+        Some(Request {
+            action,
+            generation: self.generation.load(Ordering::Acquire),
+            bounds: pending.bounds,
+            displayed: pending.displayed,
+            restart: false,
+        })
+    }
+
+    fn end_video(&self, generation: u64) {
+        let mut pending = self.pending.lock().unwrap();
+        if self.current(generation) {
+            pending.credits = 0;
+            pending.video_done = true;
+        }
     }
 }
 
@@ -172,16 +270,47 @@ impl Worker {
     }
 
     pub fn request(&self, action: Action, bounds: (u32, u32)) {
-        let generation = match action {
-            Action::Seek(_) => self.work.generation.fetch_add(1, Ordering::AcqRel) + 1,
-            Action::Next => self.work.generation.load(Ordering::Acquire),
-        };
-        *self.work.pending.lock().unwrap() = Some(Request {
-            generation,
-            action,
-            bounds,
-            restart: false,
-        });
+        let mut pending = self.work.pending.lock().unwrap();
+        pending.bounds = bounds;
+        match action {
+            Action::Seek(pts) => {
+                self.work.generation.fetch_add(1, Ordering::AcqRel);
+                pending.seek = Some(pts);
+                pending.reconvert = None;
+                pending.credits = 0;
+                pending.video_done = false;
+            }
+            Action::Reconvert(id) => pending.reconvert = Some(id),
+            Action::Next if !pending.video_done => pending.credits = (pending.credits + 1).min(QUEUE_DEPTH),
+            Action::Next => return,
+        }
+        drop(pending);
+        self.wake();
+    }
+
+    pub fn prefetch(&self, credits: usize) -> usize {
+        let mut pending = self.work.pending.lock().unwrap();
+        if pending.video_done {
+            return 0;
+        }
+        let admitted = credits.min(QUEUE_DEPTH - pending.credits);
+        pending.credits += admitted;
+        drop(pending);
+        if admitted > 0 {
+            self.wake();
+        }
+        admitted
+    }
+
+    pub fn set_bounds(&self, bounds: (u32, u32)) {
+        self.work.pending.lock().unwrap().bounds = bounds;
+    }
+
+    pub fn displayed(&self, id: u64) {
+        self.work.pending.lock().unwrap().displayed = Some(id);
+    }
+
+    fn wake(&self) {
         if let Some(worker) = &self.thread {
             worker.thread().unpark();
         }
@@ -215,7 +344,7 @@ fn serve(
 ) {
     let mut restart = false;
     while !work.closed.load(Ordering::Acquire) {
-        let request = work.pending.lock().unwrap().take();
+        let request = work.take();
         let Some(mut request) = request else {
             thread::park();
             continue;
@@ -228,6 +357,9 @@ fn serve(
             restart = outcome.is_err();
             let result = outcome.unwrap_or_else(|_| Err(Failure::playback(WORKER_FAILED)));
             if current() {
+                if !matches!(request.action, Action::Reconvert(_)) && !matches!(result, Ok(Some(_))) {
+                    work.end_video(request.generation);
+                }
                 deliver(Reply {
                     generation: request.generation,
                     action: request.action,
@@ -360,16 +492,42 @@ struct Run {
     last_picture: Option<i64>,
 }
 
+#[derive(Clone)]
+struct PictureSource {
+    id: u64,
+    decoded: Decoded,
+    #[cfg(test)]
+    backend: Backend,
+}
+
 struct Preview<'a> {
     index: Index<'a>,
     file: File,
-    run: Option<Run>,
     factory: Option<Factory>,
     backend: Option<Backend>,
     forced_backend: bool,
     converter: Converter,
     buffers: Receiver<Vec<u8>>,
     recycle: SyncSender<Vec<u8>>,
+    generation: u64,
+    next_id: u64,
+    sent: VecDeque<PictureSource>,
+    presented: Option<PictureSource>,
+    run: Option<Run>,
+}
+
+impl Drop for Preview<'_> {
+    fn drop(&mut self) {
+        // Retained pictures hold decoder surfaces and the converter holds video
+        // processor objects from the decoder's device: both are released while the
+        // transform and Media Foundation are still alive. Only then is the decoder
+        // shut down. `factory` is a second reference to the same `Factory` and keeps
+        // Media Foundation up until after this, at the field drop that follows.
+        self.presented = None;
+        self.sent.clear();
+        self.converter = Converter::default();
+        self.run = None;
+    }
 }
 
 impl<'a> Preview<'a> {
@@ -388,13 +546,17 @@ impl<'a> Preview<'a> {
         Ok(Self {
             index,
             file,
-            run: None,
             factory: None,
             backend,
             forced_backend: backend.is_some(),
             converter: Converter::default(),
             buffers,
             recycle,
+            generation: 0,
+            next_id: 0,
+            sent: VecDeque::new(),
+            presented: None,
+            run: None,
         })
     }
 
@@ -404,28 +566,54 @@ impl<'a> Preview<'a> {
         current: &dyn Fn() -> bool,
         wanted: impl Fn() -> Option<i64>,
     ) -> Result<Option<Frame>, Failure> {
+        self.acknowledge(request.displayed);
+        if self.generation != request.generation {
+            self.generation = request.generation;
+            self.sent.clear();
+        }
+        if let Action::Reconvert(id) = request.action {
+            let Some(source) = self.presented.as_ref().filter(|source| source.id == id).cloned() else {
+                return Ok(None);
+            };
+            return self.render(&source, request.bounds, current, 0);
+        }
         if request.restart {
             self.run = None;
         }
-        let result = self.frame_once(request, current, &wanted);
-        if !current() {
+        let mut result = self.frame_once(request, current, &wanted);
+        if !current() || self.forced_backend || !matches!(result, Err(Failure::Transform(_))) {
             return result;
         }
-        if matches!(result, Err(Failure::Transform(_)))
-            && !self.forced_backend
-            && self
-                .run
-                .as_ref()
-                .is_some_and(|r| r.decoder.backend() != Backend::Software)
-        {
-            let resume = self.run.take().and_then(|r| r.last_picture);
-            self.backend = Some(Backend::Software);
-            if matches!(request.action, Action::Next) {
-                self.select_seek(resume.unwrap_or(0), current)?;
+        let Some(run) = &self.run else { return result };
+        let backends: &[_] = match run.decoder.backend() {
+            Backend::Dxva => &[Backend::HardwareMft, Backend::Software],
+            Backend::HardwareMft => &[Backend::Dxva, Backend::Software],
+            Backend::Software => return result,
+        };
+        let resume = run.last_picture.unwrap_or(0);
+        for &backend in backends {
+            self.run = None;
+            self.backend = Some(backend);
+            result = if matches!(request.action, Action::Next) {
+                self.select_seek(resume, current).and_then(|()| self.frame_once(request, current, &wanted))
+            } else {
+                self.frame_once(request, current, &wanted)
+            };
+            if !current() || !matches!(result, Err(Failure::Transform(_) | Failure::DecoderMissing(_))) {
+                break;
             }
-            return self.frame_once(request, current, &wanted);
         }
         result
+    }
+
+    fn acknowledge(&mut self, displayed: Option<u64>) {
+        let Some(id) = displayed else { return };
+        while self.sent.front().is_some_and(|source| source.id <= id) {
+            let front = self.sent.pop_front();
+            if front.as_ref().is_some_and(|source| source.id == id) {
+                self.presented = front;
+            }
+        }
     }
 
     fn frame_once(
@@ -445,6 +633,7 @@ impl<'a> Preview<'a> {
                 };
                 skipped
             }
+            Action::Reconvert(_) => return Ok(None),
         };
         self.present(request.bounds, current, skipped)
     }
@@ -464,11 +653,16 @@ impl<'a> Preview<'a> {
                 run.last_picture = None;
                 // Some drivers cannot fence an outstanding async event. Reopen the
                 // same cached backend if that driver's transform cannot be flushed.
-                if run.decoder.reset(current).is_ok() {
-                    run.cursor = cursor;
-                    run.reset = false;
-                } else {
-                    self.run = None;
+                match run.decoder.reset(current) {
+                    Ok(()) => {
+                        run.cursor = cursor;
+                        run.reset = false;
+                    }
+                    Err(error) if !current() || Decoder::cancelled_reset(&error) => {
+                        run.reset = true;
+                        return Err(Failure::Cancelled);
+                    }
+                    Err(_) => self.run = None,
                 }
             }
             if !current() {
@@ -591,50 +785,76 @@ impl<'a> Preview<'a> {
         &mut self,
         bounds: (u32, u32),
         current: &dyn Fn() -> bool,
+        skipped: usize,
+    ) -> Result<Option<Frame>, Failure> {
+        let Some(run) = self.run.as_ref() else { return Ok(None) };
+        let Some(decoded) = run.selected.as_ref().filter(|_| current()).cloned() else {
+            return Ok(None);
+        };
+        self.next_id += 1;
+        let source = PictureSource {
+            id: self.next_id,
+            decoded,
+            #[cfg(test)]
+            backend: run.decoder.backend(),
+        };
+        let frame = self.render(&source, bounds, current, skipped)?;
+        if frame.is_some() {
+            self.run.as_mut().expect("active run").last_picture = Some(source.decoded.pts);
+            // Keep outstanding credits plus a picture the UI just acknowledged.
+            if self.sent.len() > QUEUE_DEPTH {
+                self.sent.pop_front();
+            }
+            self.sent.push_back(source);
+        }
+        Ok(frame)
+    }
+
+    fn render(
+        &mut self,
+        source: &PictureSource,
+        bounds: (u32, u32),
+        current: &dyn Fn() -> bool,
         _skipped: usize,
     ) -> Result<Option<Frame>, Failure> {
-        let Some(run) = self.run.as_mut() else {
-            return Ok(None);
-        };
-        let Some(decoded) = run.selected.as_ref().filter(|_| current()) else {
-            return Ok(None);
-        };
+        let decoded = &source.decoded;
         let (width, height) = self.index.crop.fit(bounds);
         let mut pixels = self.buffers.try_recv().unwrap_or_default();
         #[cfg(test)]
         let started = Instant::now();
-        if let Err(error) = self.converter.picture(
-            decoded,
-            self.index.crop,
-            (width, height),
-            &mut pixels,
-            current,
-        ) {
-            let _ = self.recycle.try_send(pixels);
-            return Err(match error {
-                _ if !current() => Failure::Cancelled,
-                PictureError::MediaFoundation(error) => Failure::transform(error),
-                PictureError::InvalidRaster => {
-                    Failure::playback("Invalid decoded NV12 raster or clean aperture")
-                }
-                PictureError::Cancelled => Failure::Cancelled,
-            });
-        }
-        run.last_picture = Some(decoded.pts);
+        let conversion = self.converter.picture(decoded, self.index.crop, (width, height), &mut pixels, current);
+        // The editor does not branch on which way the pixels were made; the release
+        // measurement reports it.
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let path = match conversion {
+            Ok(path) if current() => path,
+            Err(PictureError::MediaFoundation(error)) if current() => {
+                let _ = self.recycle.try_send(pixels);
+                return Err(Failure::transform(error));
+            }
+            Err(PictureError::InvalidRaster) if current() => {
+                let _ = self.recycle.try_send(pixels);
+                return Err(Failure::playback("Invalid decoded NV12 raster or clean aperture"));
+            }
+            _ => {
+                let _ = self.recycle.try_send(pixels);
+                return Err(Failure::Cancelled);
+            }
+        };
         Ok(Some(Frame {
+            id: source.id,
+            bounds,
             pts: decoded.pts,
-            picture: Bitmap {
-                width,
-                height,
-                pixels,
-            },
+            picture: Bitmap { width, height, pixels },
             recycle: self.recycle.clone(),
             #[cfg(test)]
-            backend: run.decoder.backend(),
+            backend: source.backend,
             #[cfg(test)]
             conversion: started.elapsed(),
             #[cfg(test)]
             skipped: _skipped,
+            #[cfg(test)]
+            path,
         }))
     }
 }
@@ -751,3 +971,4 @@ mod tests {
         assert!(receive.recv_timeout(WAIT).unwrap().result.is_ok());
     }
 }
+

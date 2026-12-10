@@ -4,7 +4,7 @@
 mod pixels;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io,
     mem::ManuallyDrop,
     ptr::null_mut,
@@ -34,7 +34,7 @@ use windows::{
     core::{AgileReference, Error, GUID, HRESULT, IUnknown, Interface, Ref, Result, implement},
 };
 
-pub use pixels::{Converter, Crop, PictureError};
+pub use pixels::{Converter, Crop, PictureError, PicturePath};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -178,11 +178,27 @@ impl Events {
 }
 
 /// One decoded picture still owned by Media Foundation, with its real presentation timestamp.
+#[derive(Clone)]
 pub struct Decoded {
     pub pts: i64,
-    sample: IMFSample,
+    sample: Rc<OutputSample>,
     raster: (u32, u32),
     stride: usize,
+}
+
+type OutputSpare = Rc<RefCell<Option<IMFSample>>>;
+
+struct OutputSample {
+    sample: IMFSample,
+    spare: Option<OutputSpare>,
+}
+
+impl Drop for OutputSample {
+    fn drop(&mut self) {
+        if let Some(spare) = &self.spare {
+            spare.borrow_mut().get_or_insert_with(|| self.sample.clone());
+        }
+    }
 }
 
 pub struct Decoder {
@@ -194,6 +210,7 @@ pub struct Decoder {
     draining: bool,
     ended: bool,
     discontinuity: bool,
+    output_spare: OutputSpare,
     _activation: Activation,
     _factory: Factory,
 }
@@ -218,6 +235,9 @@ pub enum DecodeError {
 
 impl DecodeError {
     fn from_transform(error: Error) -> Self {
+        if error.code() == E_ABORT {
+            return Self::Cancelled;
+        }
         if matches!(
             error.code(),
             MF_E_INVALID_STREAM_DATA | MF_E_INVALID_FILE_FORMAT
@@ -266,8 +286,8 @@ impl Factory {
         let decoder = if let Some(backend) = backend {
             self.open_backend(&input, backend)
         } else {
-            self.open_backend(&input, Backend::HardwareMft)
-                .or_else(|_| self.open_backend(&input, Backend::Dxva))
+            self.open_backend(&input, Backend::Dxva)
+                .or_else(|_| self.open_backend(&input, Backend::HardwareMft))
                 .or_else(|_| self.open_backend(&input, Backend::Software))
         }?;
         self.0.in_use.set(true);
@@ -311,6 +331,7 @@ impl Decoder {
             draining: false,
             ended: false,
             discontinuity: true,
+            output_spare: OutputSpare::default(),
             _activation: parts.activation,
             _factory: factory,
         }
@@ -320,13 +341,27 @@ impl Decoder {
         self.backend
     }
 
+    pub fn cancelled_reset(error: &Error) -> bool {
+        error.code() == E_ABORT
+    }
+
     pub fn reset(&mut self, current: impl Fn() -> bool) -> Result<()> {
+        if !current() {
+            return Err(Error::from_hresult(E_ABORT));
+        }
         // SAFETY: This worker owns the transform. Media types and the device remain set.
         unsafe {
+            if !self.draining {
+                self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                self.draining = true;
+            }
             self.transform
                 .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
             if let Some(events) = &mut self.events {
                 events.discard_flushed(&current)?;
+            }
+            if !current() {
+                return Err(Error::from_hresult(E_ABORT));
             }
             self.transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -365,7 +400,7 @@ impl Decoder {
                 match MF_EVENT_TYPE(kind as i32) {
                     NEED_INPUT if !self.draining => self.feed(&mut input)?,
                     HAVE_OUTPUT => {
-                        if let Some(frame) = self.output().map_err(DecodeError::from_transform)? {
+                        if let Some(frame) = self.output(&current).map_err(DecodeError::from_transform)? {
                             return Ok(Some(frame));
                         }
                     }
@@ -373,7 +408,7 @@ impl Decoder {
                     _ => {}
                 }
             } else {
-                match self.output() {
+                match self.output(&current) {
                     Ok(Some(frame)) => return Ok(Some(frame)),
                     Ok(None) => {}
                     Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
@@ -421,17 +456,22 @@ impl Decoder {
         Ok(())
     }
 
-    fn output(&mut self) -> Result<Option<Decoded>> {
-        loop {
+    fn output(&mut self, current: &impl Fn() -> bool) -> Result<Option<Decoded>> {
+        for _ in 0..4 {
+            if !current() {
+                return Err(Error::from_hresult(E_ABORT));
+            }
             match self.output_once() {
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     // Retry the output that signaled the change, including when the
                     // async transform has issued only one HaveOutput notification.
                     (self.raster, self.stride) = set_nv12(&self.transform)?;
+                    self.output_spare = OutputSpare::default();
                 }
                 result => return result,
             }
         }
+        Err(Error::new(MF_E_TRANSFORM_STREAM_CHANGE, "Repeated H.264 decoder output format changes"))
     }
 
     fn output_once(&self) -> Result<Option<Decoded>> {
@@ -441,11 +481,33 @@ impl Decoder {
             let mut buffer = MFT_OUTPUT_DATA_BUFFER::default();
             let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
                 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
-            if info.dwFlags & provides == 0 {
-                let sample = MFCreateSample()?;
-                let data =
-                    MFCreateAlignedMemoryBuffer(info.cbSize, info.cbAlignment.saturating_sub(1))?;
-                sample.AddBuffer(&data)?;
+            let supplies_output = info.dwFlags & provides == 0;
+            if supplies_output {
+                // Reuse the sample handed back by the last consumer when it still fits
+                // this stream; its buffer is kept attached, only emptied. The MFT sets
+                // the length when it writes.
+                let spare = self.output_spare.borrow_mut().take();
+                let mut reused = None;
+                if let Some(sample) = spare
+                    && let Ok(buffer) = sample.GetBufferByIndex(0)
+                    && let Ok(max) = buffer.GetMaxLength()
+                    && max >= info.cbSize
+                    && buffer.SetCurrentLength(0).is_ok()
+                {
+                    reused = Some(sample);
+                }
+                let sample = match reused {
+                    Some(sample) => sample,
+                    None => {
+                        let sample = MFCreateSample()?;
+                        let data = MFCreateAlignedMemoryBuffer(
+                            info.cbSize,
+                            info.cbAlignment.saturating_sub(1),
+                        )?;
+                        sample.AddBuffer(&data)?;
+                        sample
+                    }
+                };
                 buffer.pSample = ManuallyDrop::new(Some(sample));
             }
             let result = self
@@ -453,6 +515,10 @@ impl Decoder {
                 .ProcessOutput(0, std::slice::from_mut(&mut buffer), &mut 0);
             let sample = ManuallyDrop::take(&mut buffer.pSample);
             ManuallyDrop::drop(&mut buffer.pEvents);
+            let sample = sample.map(|sample| OutputSample {
+                sample,
+                spare: supplies_output.then(|| self.output_spare.clone()),
+            });
             result?;
             if buffer.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32
                 == MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32
@@ -462,8 +528,8 @@ impl Decoder {
             sample
                 .map(|sample| {
                     Ok(Decoded {
-                        pts: sample.GetSampleTime()?,
-                        sample,
+                        pts: sample.sample.GetSampleTime()?,
+                        sample: Rc::new(sample),
                         raster: self.raster,
                         stride: self.stride,
                     })

@@ -1,6 +1,7 @@
 //! The recording editor. Indexing and preview decoding run off the window thread.
 mod playback;
 
+use mdcap_media::preview_timing::composition_timing;
 use mdcap_model::{ids::CaptureId, journal::CaptureKind};
 use mdcap_mux::movie::Movie;
 use mdshared_app::backdrop::Backdrop;
@@ -195,12 +196,13 @@ struct Transport {
     queue: VecDeque<Frame>,
     play: bool,
     seeking: bool,
-    requested: bool,
+    pending_seek: Option<i64>,
+    outstanding: usize,
     ended: bool,
     duration: i64,
     position: i64,
     clock: Option<PreviewClock>,
-    refresh: Duration,
+    cadence: Option<Cadence>,
     next_tick: Option<Instant>,
     bounds: (u32, u32),
     error: Option<String>,
@@ -216,12 +218,13 @@ impl Default for Transport {
             queue: VecDeque::new(),
             play: false,
             seeking: false,
-            requested: false,
+            pending_seek: None,
+            outstanding: 0,
             ended: false,
             duration: 0,
             position: 0,
             clock: None,
-            refresh: DEFAULT_REFRESH,
+            cadence: None,
             next_tick: None,
             bounds: (0, 0),
             error: None,
@@ -231,16 +234,109 @@ impl Default for Transport {
     }
 }
 
+/// The vertical blanks of the monitor the editor is on, as the compositor reports them.
+/// While a recording plays, the interface wakes only on these, and only when a picture
+/// is due (see [`next_tick`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cadence {
+    /// Where the monitor was, in device pixels: the editor reads its rate again when
+    /// the window has moved to another one or the display mode changed.
+    monitor: Option<Monitor>,
+    /// One vertical blank. Every `phase + n * period` is another.
+    phase: Instant,
+    period: Duration,
+    /// The compositor's refresh period when this was read, `None` when it gave none. The
+    /// compositor is asked again at every tick; a change here is a display mode change.
+    compositor: Option<Duration>,
+}
+
+/// A monitor by its position and size in device pixels.
+type Monitor = (i32, i32, u32, u32);
+
+/// A monitor and its own refresh period, when its rate could be read.
+type Placement = (Monitor, Option<Duration>);
+
+impl Cadence {
+    /// The grid for the monitor the editor is on. `monitor` is its position and size in
+    /// device pixels and, when its rate was read, that rate in one refresh.
+    fn read(now: Instant, monitor: Option<Placement>, compositor: Option<(Instant, Duration)>) -> Self {
+        let (location, nominal) = monitor.unzip();
+        let nominal = nominal.flatten();
+        let (phase, period) = composition_grid(now, nominal, compositor);
+        Self {
+            monitor: location,
+            phase,
+            period,
+            compositor: compositor.map(|(_, period)| period),
+        }
+    }
+
+    fn stale(self, monitor: Option<Monitor>, compositor: Option<Duration>) -> bool {
+        self.monitor != monitor || self.compositor != compositor
+    }
+
+    /// The first vertical blank at or after `at`: `at` itself when it is on the grid,
+    /// so a picture due at a blank is not shown one refresh late.
+    fn vblank(self, at: Instant) -> Instant {
+        if at <= self.phase {
+            return self.phase;
+        }
+        let since = at.duration_since(self.phase).as_nanos();
+        let period = self.period.as_nanos();
+        let into = since % period;
+        if into == 0 {
+            return at;
+        }
+        // A period is nanoseconds of a refresh, far below 2^64.
+        at + Duration::from_nanos((period - into) as u64)
+    }
+}
+
+/// The grid the editor wakes on: the compositor's own when it agrees with the monitor's
+/// rate, else the monitor's rate from now, else the default. The compositor is asked for
+/// the whole desktop, so on a monitor it does not time its phase would be wrong.
+fn composition_grid(
+    now: Instant,
+    nominal: Option<Duration>,
+    compositor: Option<(Instant, Duration)>,
+) -> (Instant, Duration) {
+    if let Some((phase, period)) = compositor.filter(|(_, period)| !period.is_zero())
+        && nominal.is_none_or(|nominal| period.abs_diff(nominal) < Duration::from_micros(500))
+    {
+        return (phase, period);
+    }
+    (now, nominal.unwrap_or(DEFAULT_REFRESH))
+}
+
+/// When to wake for the picture due at `due` (the end of the recording when none is
+/// queued): the first vertical blank at or after it, so 30 pictures a second on a 144 Hz
+/// display wake about 30 times a second, and never before `now`.
+fn next_tick(now: Instant, cadence: Cadence, due: Instant) -> Instant {
+    cadence.vblank(due.max(now)).max(now)
+}
+
 impl Transport {
     fn dimensions(&mut self, cx: &mut Cx<'_, Msg>) {
         let (w, h) = cx.size();
         let bounds = device_bounds(preview_rect(w, h), cx.scale());
-        if self.bounds != bounds {
-            self.bounds = bounds;
-            if self.worker.is_some() {
-                self.seek(cx, self.media_time_now(cx.now()));
-            }
+        if self.bounds == bounds {
+            return;
         }
+        self.bounds = bounds;
+        let Some(worker) = &self.worker else { return };
+        worker.set_bounds(bounds);
+        // A resize does not seek, so the clock runs on. Pictures made for the old bounds
+        // would be shown letterboxed or clipped, so they are dropped, and the one on
+        // screen is made again from the decoded sample it came from.
+        self.queue.retain(|frame| frame.bounds == bounds);
+        if let Some(frame) = &self.displayed {
+            worker.request(Action::Reconvert(frame.id), bounds);
+        } else if !self.seeking {
+            self.seek(cx, self.position);
+            return;
+        }
+        self.refill();
+        self.schedule(cx);
     }
 
     fn seek(&mut self, cx: &mut Cx<'_, Msg>, target: i64) {
@@ -250,7 +346,8 @@ impl Transport {
         self.queue.clear();
         self.ended = false;
         self.seeking = true;
-        self.requested = false;
+        self.pending_seek = None;
+        self.outstanding = 0;
         self.error = None;
         self.stop_clock(cx);
         cx.request_redraw_all();
@@ -258,13 +355,33 @@ impl Transport {
 
     fn seek_thumb(&mut self, cx: &mut Cx<'_, Msg>) {
         let target = (f64::from(self.slider.fraction()) * self.duration as f64).round() as i64;
-        self.seek(cx, target);
+        if self.seeking {
+            // A drag does not cancel the seek in flight: that one still shows its
+            // picture, and only the latest target goes out once it has answered.
+            self.pending_seek = Some(target);
+        } else {
+            self.seek(cx, target);
+        }
+    }
+
+    /// A seek has been answered. Gives the target a drag held back for that moment,
+    /// which goes out next, or `None` when the clock should simply resume.
+    fn answered(&mut self) -> Option<i64> {
+        self.seeking = false;
+        self.pending_seek.take()
     }
 
     fn show(&mut self, frame: Frame) {
         if !self.slider.dragging() && self.duration > 0 {
             self.slider
                 .set((frame.pts as f64 / self.duration as f64) as f32);
+        }
+        if let Some(worker) = &self.worker {
+            worker.displayed(frame.id);
+            // The bounds moved while this picture was on its way.
+            if frame.bounds != self.bounds {
+                worker.request(Action::Reconvert(frame.id), self.bounds);
+            }
         }
         self.displayed = Some(frame);
     }
@@ -281,7 +398,9 @@ impl Transport {
         }
         self.play = !self.play;
         if !self.play {
-            self.position = self.media_time_now(cx.now());
+            if let Some(frame) = &self.displayed {
+                self.position = frame.pts.clamp(0, self.duration);
+            }
             self.stop_clock(cx);
         } else if self.position >= self.duration || self.error.is_some() {
             let at = if self.position >= self.duration {
@@ -299,6 +418,7 @@ impl Transport {
     fn stop_clock(&mut self, cx: &mut Cx<'_, Msg>) {
         self.clock = None;
         self.next_tick = None;
+        self.cadence = None;
         if let Some(worker) = &self.worker {
             worker.set_clock(None);
         }
@@ -310,47 +430,29 @@ impl Transport {
             return;
         }
         if self.clock.is_none() {
-            self.refresh = cx
-                .window()
-                .current_monitor()
-                .and_then(|m| m.refresh_rate_millihertz())
-                .filter(|r| *r >= 1000)
-                .map_or(DEFAULT_REFRESH, |r| {
-                    Duration::from_secs_f64(1000. / f64::from(r))
-                });
-            let clock = PreviewClock {
+            self.clock = Some(PreviewClock {
                 started: cx.now(),
                 pts: self.position,
-            };
-            self.clock = Some(clock);
-            if let Some(worker) = &self.worker {
-                worker.set_clock(Some((clock, self.refresh)));
-            }
-            let at = cx.now() + self.refresh;
-            self.next_tick = Some(at);
-            cx.timer_at(PRESENT, at);
+            });
         }
         self.refill();
+        self.schedule(cx);
     }
 
     fn refill(&mut self) {
-        // One worker request can be in flight. Refill as replies arrive so decode
-        // runs ahead of presentation without queuing extra full-size decoder surfaces.
+        // Credits cover queued and outstanding pictures together.
         if self.clock.is_some()
             && !self.ended
-            && !self.requested
-            && self.queue.len() < QUEUE_DEPTH
             && let Some(worker) = &self.worker
         {
-            self.requested = true;
-            worker.request(Action::Next, self.bounds);
+            self.outstanding += worker.prefetch(QUEUE_DEPTH.saturating_sub(self.queue.len() + self.outstanding));
         }
     }
 
     fn refresh(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(previous) = self.next_tick else {
+        if self.next_tick.take().is_none() {
             return;
-        };
+        }
         let now = cx.now();
         let wanted = self.media_time_now(now);
         if let Some(frame) = latest_due(&mut self.queue, wanted, |frame| frame.pts) {
@@ -366,20 +468,55 @@ impl Transport {
             cx.request_redraw_all();
         } else {
             self.refill();
-            let next = refresh_after(previous, now, self.refresh);
+            self.schedule(cx);
+        }
+    }
+
+    /// The monitor the editor is on, by position and size in device pixels. Cheap enough
+    /// to ask at every tick, unlike its rate.
+    fn monitor(cx: &Cx<'_, Msg>) -> Option<Monitor> {
+        cx.window().current_monitor().map(|monitor| {
+            let position = monitor.position();
+            let size = monitor.size();
+            (position.x, position.y, size.width, size.height)
+        })
+    }
+
+    fn schedule(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(clock) = self.clock else { return };
+        let now = cx.now();
+        let compositor = composition_timing();
+        let period = compositor.map(|(_, period)| period);
+        let monitor = Self::monitor(cx);
+        if self
+            .cadence
+            .is_none_or(|cadence| cadence.stale(monitor, period))
+        {
+            // The monitor's rate is the dearer read, so it is made only here: when
+            // playback starts, the window has moved to another monitor, or the display
+            // mode changed (which shows in the compositor's period).
+            let rate = cx
+                .window()
+                .current_monitor()
+                .and_then(|monitor| monitor.refresh_rate_millihertz())
+                .filter(|rate| *rate >= 1000)
+                .map(|rate| Duration::from_secs_f64(1000. / f64::from(rate)));
+            self.cadence = Some(Cadence::read(now, monitor.map(|at| (at, rate)), compositor));
+            if let Some(worker) = &self.worker {
+                worker.set_clock(Some((clock, self.cadence.expect("read above").period)));
+            }
+        }
+        let cadence = self.cadence.expect("the cadence was just read");
+        let due = self.queue.front().map_or_else(
+            || clock.due(self.duration),
+            |frame| clock.due(frame.pts),
+        );
+        let next = next_tick(now, cadence, due.min(clock.due(self.duration)));
+        if self.next_tick != Some(next) {
             self.next_tick = Some(next);
             cx.timer_at(PRESENT, next);
         }
     }
-}
-
-fn refresh_after(previous: Instant, now: Instant, period: Duration) -> Instant {
-    if now < previous {
-        return previous;
-    }
-    let elapsed = now.saturating_duration_since(previous).as_nanos();
-    let until = period.as_nanos() - elapsed % period.as_nanos();
-    now + Duration::from_nanos(until as u64)
 }
 
 impl State {
@@ -414,7 +551,8 @@ impl Shell {
         transport.position = transport.media_time_now(cx.now());
         transport.play = false;
         transport.seeking = false;
-        transport.requested = false;
+        transport.pending_seek = None;
+        transport.outstanding = 0;
         transport.queue.clear();
         transport.stop_clock(cx);
     }
@@ -428,27 +566,47 @@ impl Shell {
         {
             return;
         }
-        match (reply.action, reply.result) {
+        let redraw = match (reply.action, reply.result) {
             (_, Err(error)) => {
                 self.playback_failed(cx, error);
-                cx.request_redraw_all();
+                true
             }
             (Action::Seek(_), Ok(frame)) => {
-                transport.seeking = false;
                 if let Some(frame) = frame {
                     transport.show(frame);
                 }
-                transport.start_clock(cx);
-                cx.request_redraw_all();
+                if let Some(target) = transport.answered() {
+                    transport.seek(cx, target);
+                } else {
+                    transport.start_clock(cx);
+                }
+                true
             }
             (Action::Next, Ok(frame)) => {
-                transport.requested = false;
+                transport.outstanding = transport.outstanding.saturating_sub(1);
                 transport.ended = frame.is_none();
-                if let Some(frame) = frame {
+                // One made for bounds that have since moved is not shown (see `dimensions`).
+                if let Some(frame) = frame.filter(|frame| frame.bounds == transport.bounds) {
                     transport.queue.push_back(frame);
                 }
                 transport.refill();
+                transport.schedule(cx);
+                false
             }
+            (Action::Reconvert(id), Ok(frame)) => {
+                // Another picture may have replaced the one this was asked for.
+                let shown = transport
+                    .displayed
+                    .as_ref()
+                    .is_some_and(|displayed| displayed.id == id);
+                if let (true, Some(frame)) = (shown, frame) {
+                    transport.show(frame);
+                }
+                shown
+            }
+        };
+        if redraw {
+            cx.request_redraw_all();
         }
     }
 }
@@ -1033,7 +1191,7 @@ mod tests {
                 .arg(&source),
         );
 
-        let bytes = fs::read(source).unwrap();
+        let bytes = fs::read(&source).unwrap();
         let mut movie = mdcap_mux::reader::read_index(&mut io::Cursor::new(&bytes)).unwrap();
         let video = movie.tracks.first_mut().unwrap();
         assert!(video.samples.iter().any(|s| !s.key));
@@ -1051,6 +1209,10 @@ mod tests {
             .unwrap()
             .assemble(&bytes)
             .unwrap();
+        // The first frame of the ordinary clip per backend, at 1:1 (the preview bounds
+        // are the aperture itself), so the GPU video processor and the CPU converter can
+        // be compared on colour alone.
+        let mut firsts: Vec<(Backend, Vec<u8>)> = Vec::new();
         for (id, bytes, size, fragmented) in [
             (CaptureId::new(50, 0), ordinary.as_slice(), (161, 89), false),
             (
@@ -1130,6 +1292,9 @@ mod tests {
                     assert_eq!(first.backend, backend);
                 }
                 eprintln!("Media Foundation {:?} for {size:?}", first.backend);
+                if !fragmented {
+                    firsts.push((first.backend, first.picture.pixels.clone()));
+                }
                 let (w, h) = size;
                 let mut bitmap = mdshared_text::bitmap::Bitmap::new(w + 4, h + 4);
                 let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -1178,6 +1343,74 @@ mod tests {
                     reference.len()
                 );
             }
+            // Both paths converted the same first frame at 1:1 (the preview bounds are
+            // the aperture), so ffmpeg's own BT.709 limited conversion is the
+            // reference: neither path may carry a systematic shift, and both stay
+            // close to it. The absolute part is looser than rounding because the video
+            // processor's chroma filter differs from swscale's on hard colour edges.
+            if firsts.len() == 2 {
+                let reference = media_tool("ffmpeg.exe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-y",
+                        "-i",
+                        source.to_str().unwrap(),
+                        "-frames:v",
+                        "1",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "rgb24",
+                        "-",
+                    ])
+                    .output()
+                    .unwrap()
+                    .stdout;
+                // This ffmpeg build applies the container's clean aperture and rounds
+                // the result to even sizes, so the 162 x 90 raster is taken whole from
+                // the source before assembly and the aperture is cut here.
+                let (raster, crop) = ((162usize, 90usize), (161usize, 89usize));
+                assert_eq!(reference.len(), raster.0 * raster.1 * 3);
+                for (backend, pixels) in &firsts {
+                    assert_eq!(pixels.len(), crop.0 * crop.1 * 4);
+                    let (mut abs, mut signed) = ([0f64; 3], [0f64; 3]);
+                    for y in 0..crop.1 {
+                        for x in 0..crop.0 {
+                            for (c, channel) in (0..3).enumerate() {
+                                // The frame is BGRA, ffmpeg's reference is RGB.
+                                let ours = f64::from(pixels[(y * crop.0 + x) * 4 + 2 - c]);
+                                let theirs = f64::from(reference[(y * raster.0 + x) * 3 + c]);
+                                abs[channel] += (ours - theirs).abs();
+                                signed[channel] += ours - theirs;
+                            }
+                        }
+                    }
+                    let per = (crop.0 * crop.1) as f64;
+                    eprintln!(
+                        "{backend:?} against ffmpeg, mean channel difference: abs [{:.2} {:.2} {:.2}], signed [{:.2} {:.2} {:.2}]",
+                        abs[0] / per,
+                        abs[1] / per,
+                        abs[2] / per,
+                        signed[0] / per,
+                        signed[1] / per,
+                        signed[2] / per
+                    );
+                    for c in 0..3 {
+                        assert!(
+                            signed[c].abs() / per <= 3.,
+                            "{backend:?} carries a systematic shift of {:.2} levels on channel {c}",
+                            signed[c].abs() / per
+                        );
+                        assert!(
+                            abs[c] / per <= 15.,
+                            "{backend:?} strays {:.2} levels from the reference on channel {c}",
+                            abs[c] / per
+                        );
+                    }
+                }
+            }
+            firsts.clear();
             if !fragmented {
                 use std::io::Write;
                 let corrupt = fixture.0.join("corrupt-sample.mp4");
@@ -1210,6 +1443,12 @@ mod tests {
             pts: 500_000,
         };
         let period = Duration::from_millis(16);
+        let cadence = Cadence {
+            monitor: Some((0, 0, 1280, 720)),
+            phase: start,
+            period,
+            compositor: Some(period),
+        };
         let mut queue = VecDeque::from([660_000, 820_000, 980_000]);
         let stalled = start + Duration::from_millis(51);
         assert_eq!(
@@ -1217,9 +1456,13 @@ mod tests {
             Some(980_000)
         );
         assert!(queue.is_empty());
-        let next = refresh_after(start + period, stalled, period);
-        assert_eq!(next, start + Duration::from_millis(64));
         queue.extend([1_140_000, 1_300_000, 1_460_000]);
+        // The first of these is due 14 ms after the stall: its tick is that picture's
+        // own time (64 ms, a blank here), not one refresh after the late tick.
+        let due = clock.due(1_140_000);
+        assert_eq!(due, start + Duration::from_millis(64));
+        let next = next_tick(stalled, cadence, due);
+        assert_eq!(next, start + Duration::from_millis(64));
         assert_eq!(
             latest_due(&mut queue, clock.media_time_now(next), |pts| *pts),
             Some(1_140_000)
@@ -1227,9 +1470,126 @@ mod tests {
         assert_eq!(queue.len(), 2);
     }
 
+    fn grid(phase: Instant, period: Duration) -> Cadence {
+        Cadence {
+            monitor: Some((0, 0, 3440, 1440)),
+            phase,
+            period,
+            compositor: Some(period),
+        }
+    }
+
+    #[test]
+    fn present_ticks_wait_for_the_picture_and_land_on_a_vertical_blank() {
+        let start = Instant::now();
+        // 144 Hz blanks that do not share a phase with the pictures.
+        let period = Duration::from_nanos(1_000_000_000 / 144);
+        let cadence = grid(start + Duration::from_millis(3), period);
+        let frame = Duration::from_nanos(1_000_000_000 / 60);
+        for n in 0..240u32 {
+            let due = start + frame * n;
+            let tick = next_tick(start, cadence, due);
+            assert!(tick >= due, "tick before picture {n}");
+            assert!(tick - due < period, "tick {n} skipped a blank");
+            assert_eq!((tick - cadence.phase).as_nanos() % period.as_nanos(), 0);
+        }
+        // A picture that is late already waits for the next blank rather than waking at once.
+        let now = start + Duration::from_secs(10);
+        let tick = next_tick(now, cadence, now - Duration::from_millis(50));
+        assert!(tick >= now);
+        assert!(tick - now < period);
+        // One that is not due yet is not shown early, however near the blank is.
+        let due = now + Duration::from_millis(20);
+        assert!(next_tick(now, cadence, due) >= due);
+    }
+
+    #[test]
+    fn thirty_pictures_a_second_wake_thirty_times_on_a_144_hz_display() {
+        let start = Instant::now();
+        let period = Duration::from_nanos(1_000_000_000 / 144);
+        let cadence = grid(start + Duration::from_millis(3), period);
+        let frame = Duration::from_nanos(1_000_000_000 / 30);
+        let (mut wakes, mut last) = (0, start);
+        for n in 0..300u32 {
+            let tick = next_tick(last, cadence, start + frame * n);
+            if tick > last {
+                wakes += 1;
+                last = tick;
+            }
+        }
+        assert!((300..=301).contains(&wakes), "{wakes} wakes in ten seconds");
+        // And 144 pictures a second still get every blank.
+        let (mut wakes, mut last) = (0, start);
+        for n in 0..1440u32 {
+            let tick = next_tick(last, cadence, start + period * n);
+            if tick > last {
+                wakes += 1;
+                last = tick;
+            }
+        }
+        assert!((1439..=1440).contains(&wakes), "{wakes} wakes in ten seconds");
+    }
+
+    #[test]
+    fn cadence_follows_the_monitor_and_the_display_mode() {
+        let start = Instant::now();
+        let period = Duration::from_nanos(6_944_445);
+        let cadence = grid(start, period);
+        assert!(!cadence.stale(Some((0, 0, 3440, 1440)), Some(period)));
+        // The window moved to another monitor, or the desktop was rearranged.
+        assert!(cadence.stale(Some((3440, 0, 1920, 1080)), Some(period)));
+        assert!(cadence.stale(None, Some(period)));
+        // The same monitor changed its refresh rate.
+        assert!(cadence.stale(Some((0, 0, 3440, 1440)), Some(DEFAULT_REFRESH)));
+        assert!(cadence.stale(Some((0, 0, 3440, 1440)), None));
+    }
+
+    #[test]
+    fn composition_grid_trusts_the_compositor_only_on_the_monitors_rate() {
+        let start = Instant::now();
+        let period = Duration::from_nanos(6_944_445);
+        let blank = start + Duration::from_millis(3);
+        // Agrees with the monitor within half a millisecond: its phase is used.
+        assert_eq!(
+            composition_grid(start, Some(period + Duration::from_micros(400)), Some((blank, period))),
+            (blank, period)
+        );
+        // The compositor times another monitor: the monitor's rate, counted from now.
+        let slow = Duration::from_nanos(16_666_667);
+        assert_eq!(composition_grid(start, Some(slow), Some((blank, period))), (start, slow));
+        // No monitor and no compositor.
+        assert_eq!(composition_grid(start, None, None), (start, DEFAULT_REFRESH));
+        assert_eq!(
+            composition_grid(start, None, Some((blank, Duration::ZERO))),
+            (start, DEFAULT_REFRESH)
+        );
+        // No monitor: the compositor's own grid.
+        assert_eq!(composition_grid(start, None, Some((blank, period))), (blank, period));
+    }
+
+    #[test]
+    fn a_drag_keeps_only_its_latest_target_until_the_seek_has_answered() {
+        let mut transport = Transport {
+            seeking: true,
+            ..Transport::default()
+        };
+        transport.pending_seek = Some(1_000_000);
+        // Pointer moves during the drag keep the last one only.
+        transport.pending_seek = Some(2_000_000);
+        // The in-flight seek is answered: its picture is shown and the target goes out.
+        assert_eq!(transport.answered(), Some(2_000_000));
+        assert!(!transport.seeking);
+        assert_eq!(transport.answered(), None);
+        // Released with nothing held back: the clock simply resumes.
+        transport.seeking = true;
+        assert_eq!(transport.answered(), None);
+        assert!(!transport.seeking);
+    }
+
     #[test]
     #[ignore = "release timing uses the Windows decoder and ffmpeg"]
     fn measure_3440x1440_preview_playback() {
+        use mdcap_media::decoder::PicturePath;
         let fixture = Fixture::new();
         let path = fixture.0.join("wide-60.mp4");
         media_output(
@@ -1284,6 +1644,7 @@ mod tests {
             .unwrap();
         let image_size = (first.picture.width, first.picture.height);
         let backend = first.backend;
+        let mut video_processor = usize::from(first.path == PicturePath::VideoProcessor);
         let mut bitmap = mdshared_text::bitmap::Bitmap::new(bounds.0, bounds.1);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let viewport = Rect::new(0., 0., bounds.0 as f32, bounds.1 as f32);
@@ -1301,14 +1662,15 @@ mod tests {
         let mut skipped = 0;
         let mut displayed = first.pts;
         let mut queue: VecDeque<Frame> = VecDeque::new();
-        let mut ended = false;
-        let mut in_flight = true;
+        let (mut ended, mut outstanding) = (false, 0usize);
+        // The editor runs the worker ahead on credits (see `Transport::refill`); the
+        // measurement replays that, not one request per frame.
+        outstanding += worker.prefetch(QUEUE_DEPTH);
         let clock = PreviewClock {
             started: Instant::now(),
             pts: first.pts,
         };
         worker.set_clock(Some((clock, DEFAULT_REFRESH)));
-        worker.request(Action::Next, bounds);
         let mut tick = clock.started + DEFAULT_REFRESH;
         let elapsed = loop {
             let now = Instant::now();
@@ -1320,25 +1682,27 @@ mod tests {
                     let paint_time = draw(&frame);
                     paint.push(paint_time);
                     combined.push(frame.conversion + paint_time);
+                    video_processor += usize::from(frame.path == PicturePath::VideoProcessor);
                 }
                 if wanted >= duration {
                     break now.duration_since(clock.started);
                 }
-                tick = refresh_after(tick, now, DEFAULT_REFRESH);
+                tick += DEFAULT_REFRESH;
             }
-            if !ended && !in_flight && queue.len() < QUEUE_DEPTH {
-                worker.request(Action::Next, bounds);
-                in_flight = true;
+            if !ended {
+                outstanding +=
+                    worker.prefetch(QUEUE_DEPTH.saturating_sub(queue.len() + outstanding));
             }
             match recv.recv_timeout(tick.saturating_duration_since(Instant::now())) {
                 Ok(reply) => {
-                    in_flight = false;
-                    if let Some(frame) = reply.result.unwrap() {
-                        convert.push(frame.conversion);
-                        skipped += frame.skipped;
-                        queue.push_back(frame);
-                    } else {
-                        ended = true;
+                    outstanding = outstanding.saturating_sub(1);
+                    match reply.result.unwrap() {
+                        Some(frame) => {
+                            convert.push(frame.conversion);
+                            skipped += frame.skipped;
+                            queue.push_back(frame);
+                        }
+                        None => ended = true,
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1358,7 +1722,7 @@ mod tests {
         lag.sort_unstable();
         let p95_lag_ms = lag[lag.len() * 95 / 100] as f64 / 10_000.;
         eprintln!(
-            "{backend:?} 3440×1440 → {image_size:?}, median/p95 ms readback+convert {:?}, toolkit paint {:?}, combined {:?}",
+            "{backend:?} 3440×1440 → {image_size:?}, {video_processor}/{frames} via the video processor, median/p95 ms readback+convert {:?}, toolkit paint {:?}, combined {:?}",
             stats(convert),
             stats(paint),
             stats(combined)
@@ -1380,6 +1744,9 @@ mod tests {
         let mut bitmap = mdshared_text::bitmap::Bitmap::new(native.0, native.1);
         let viewport = Rect::new(0., 0., native.0 as f32, native.1 as f32);
         let mut native_combined = Vec::new();
+        let mut native_convert = Vec::new();
+        let mut native_paint = Vec::new();
+        let mut native_path = None;
         for i in 0..30 {
             let action = if i == 0 {
                 Action::Seek(0)
@@ -1387,24 +1754,31 @@ mod tests {
                 Action::Next
             };
             worker.request(action, native);
-            let reply = recv.recv_timeout(Duration::from_secs(15)).unwrap();
-            let reply = if worker.is_current(&reply) {
-                reply
-            } else {
-                recv.recv_timeout(Duration::from_secs(15)).unwrap()
+            // Playback credits may still be answering; only the current run counts.
+            let reply = loop {
+                let reply = recv.recv_timeout(Duration::from_secs(15)).unwrap();
+                if worker.is_current(&reply) {
+                    break reply;
+                }
             };
             let frame = reply.result.unwrap().unwrap();
             assert_eq!((frame.picture.width, frame.picture.height), native);
+            native_path = Some(frame.path);
             let start = Instant::now();
             let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
             paint_picture(&mut painter, &DARK, viewport, &frame.picture);
             std::hint::black_box(&bitmap.pixels);
             if i > 0 {
+                native_convert.push(frame.conversion);
+                native_paint.push(start.elapsed());
                 native_combined.push(frame.conversion + start.elapsed());
             }
         }
         eprintln!(
-            "3440×1440 native output, median/p95 combined ms {:?}",
+            "3440×1440 native output via {:?}, median/p95 ms convert {:?}, toolkit paint {:?}, combined {:?}",
+            native_path,
+            stats(native_convert),
+            stats(native_paint),
             stats(native_combined)
         );
     }
