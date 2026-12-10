@@ -112,13 +112,18 @@ impl RecordingView {
                     detail: Some(diagnostic(operation, detail, *code)),
                 },
             )),
-            (Phase::Failed, _, None) => Some((
-                3,
-                Notice {
-                    text: "Recording failed. Details are in the log.".into(),
-                    detail: Some(format!("{:?}", status.reason)),
-                },
-            )),
+            (Phase::Failed, reason, None) => {
+                let text = reason.as_ref().and_then(Reason::window_start_notice);
+                Some((
+                    3,
+                    Notice {
+                        text: text
+                            .unwrap_or("Recording failed. Details are in the log.")
+                            .into(),
+                        detail: text.is_none().then(|| format!("{reason:?}")),
+                    },
+                ))
+            }
             (_, Some(Reason::DiskLow { .. }), _) => Some((
                 1,
                 Notice {
@@ -361,6 +366,27 @@ mod tests {
             view.update(s, 0).unwrap().text,
             "The capture target changed or closed."
         );
+    }
+
+    #[test]
+    fn a_window_unavailable_at_start_gets_a_plain_notice() {
+        for (reason, expected) in [
+            (
+                Reason::TargetClosed,
+                "The window closed before recording started.",
+            ),
+            (
+                Reason::TargetMinimized,
+                "The window is minimized or hidden. Restore it to start recording.",
+            ),
+        ] {
+            let mut view = RecordingView::default();
+            let mut failed = status(Phase::Failed);
+            failed.reason = Some(reason);
+            let notice = view.update(failed, 0).unwrap();
+            assert_eq!(notice.text, expected);
+            assert_eq!(notice.detail, None);
+        }
     }
     #[test]
     fn terminal_status_clears_old_recording_tooltip() {
