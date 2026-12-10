@@ -396,4 +396,8 @@ try {
     }
 }
 
+$manual = @(Get-BatchStagePlan @('regression', 'r26') $inventory @('*repeated-open'))
+Assert-Equal $manual.Count 1 'Manual evidence does not enter the ignored Rust test runner'
+Assert-Equal $manual[0].Phase 'r26' 'Only selects the main window hand check'
+
 "Live batch unit checks passed in PowerShell $($PSVersionTable.PSVersion)."

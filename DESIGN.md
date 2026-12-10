@@ -8,7 +8,7 @@ the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit (
 this document adds beyond those choices were accepted as a whole on 2026-12-04; what was not
 selected is under [Future, maybe](#future-maybe) and is not designed here.
 
-**Status: draft 3, 2026-12-04, brought up to date with M1. The spikes have been run, and M1 is
+**M1 snapshot, draft 3, 2026-12-04. The spikes have been run, and M1 is
 built and works end to end:** the tray program `mdcap.exe` (icon, native menu, hotkeys, the
 standby child) and the `mdcap-app shot` capture child (GDI copy on the key, frozen overlay,
 rectangle, window with rounded corners and full screen, the loupe with `C` to copy the colour,
@@ -25,6 +25,12 @@ spikes measured on the owner's PC say so and give the number; the others are sti
 documentation and experience. The spikes' results and what is left of them are under
 [Spikes](#spikes-what-must-be-proved-first). Pictures of the screens are in `mockups/out/`
 (drawn with the toolkit; stills, nothing takes input).
+
+**Main window status.** The tray opens one window per library and instance. The recent strip
+opens screenshots and recordings. The screenshot viewer supports zoom, pan, fit, Copy and Save
+As PNG, and opens from the quiet thumbnail and capture Edit actions. The recording pane plays
+with sound, seeks, saves one kept range (`cuts.txt`), and exports MP4. Annotation objects remain
+pending.
 
 **What the spikes changed.** The decisions below were taken on 2026-12-04 from the spike
 measurements; each is the owner's to overturn, and each says what it costs where it is described.
@@ -836,6 +842,13 @@ picture can be had as well.
 
 ### Main window
 
+The first slice ships the recent strip, screenshot viewer and recording trim pane. The library
+starts on the newest capture or an empty state. Open preserves the active selection in a running
+window. Explicit capture IDs select their row after a pending trim save succeeds. The screenshot
+viewer reads the committed SDR image or crops the durable original using the saved selection.
+Its image-space transform is shared by the raster and future annotation objects. The grid, settings,
+annotation objects and crop-edit controls below describe later work.
+
 ```
 +--------------------------------------------------------------+
 | mdcap   [tools ........................]   [text][pin][save][copy] |
@@ -1383,7 +1396,7 @@ All five were run on 2026-12-04; their reports are `spikes\s1-overlay\REPORT.md`
 |---|---|---|
 | M0 | The five spikes. **Done** apart from the hand checks listed in the Status column under [Spikes](#spikes-what-must-be-proved-first) | Deciding what stays in the design |
 | M1 | First, as its first proof: the HDR-original check behind the overlay (a float frame arrives on a still desktop, the overlay stays out of it, and what it costs). Then: the lean resident `mdcap.exe` with the standby `shot` child, tray with the native menu, hotkeys, the GDI-first frozen overlay, rectangle, window and full screen, copy and save, the library's journal, pictures on the clipboard, the notice pill. Built in M1 ahead of plan: the folder copy, the loupe, rounded window corners, `Shift+Esc`, last region, the quiet thumbnail and live mode | Daily screenshots instead of Snipping Tool |
-| M2 | Annotation on the overlay (baseline tools), the main window with strip and editor, re-editing, the folder copy, drag out, copy as file, path and link | Bug reports with arrows |
+| M2 | Main window, recent strip, screenshot viewer and recording trim/export are implemented. Baseline annotation, object re-editing and the remaining sharing actions follow. | Bug reports with arrows |
 | M3 | Recording of regions, windows and screens in H.264, with system sound, the bar, crash-safe files, and start/end trim and MP4 export. AV1 and HEVC are post-v1. | Bug clips |
 | M4 | Elements, freeform, presets, delay, pins, the pointer layer; redaction, steps, callouts, spotlight, magnifier, measure | The full overlay |
 | M5 | The helper: WebP, AVIF, JPEG XL, animated WebP. Text recognition, QR, sensitive text. HDR originals and HDR export. Scrolling capture | Everything decided so far |

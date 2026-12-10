@@ -190,6 +190,7 @@ try {
                     Invoke-BatchCommand $cargo (@('test', '--workspace') + $cargoFlags) -Cargo -TimeoutSeconds 1200
                 } -Timing)
                 foreach ($entry in $regression) {
+                    if ($entry.Scope -eq 'main-window-hand') { continue }
                     if ($entry.Scope -eq 'gpu-held') {
                         if (Test-BatchStageSelected 'regression' $entry.Test $Only) {
                             Add-BatchRow 'regression' $entry.Test SKIPPED 'Covered by the gpu-held phase, this PC only' 0

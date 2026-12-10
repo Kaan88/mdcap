@@ -349,3 +349,19 @@ on the machine.
 - [ ] Exercise hide-to-tray with Teams, Slack, Discord and Steam.
 - [ ] On mixed-DPI monitors, move the capture or target between displays
   and check geometry, text, pause and resume.
+
+### Main window hand checks
+
+The `main-window-*` stages in R26 write REVIEW rows and leave desktop interaction to the operator.
+Use a disposable Windows profile or disposable test libraries. Record PASS for each matching
+outcome, or REVIEW with the observed behavior and capture ID. Use
+`-Phase r26 -Only 'r26/main-window-repeated-open' -DryRun` to list one row.
+
+| Stage | What to verify on the laptop |
+| --- | --- |
+| `main-window-empty-library` | Open mdcap from the tray with an empty library. The recent strip and the empty message appear. Take a screenshot and use Open again. The screenshot appears in the same window. |
+| `main-window-populated-library` | Include an old unused screenshot, a committed exact PNG, an original-only screenshot with an offset selection and a recovered MP4. Verify newest-first order, thumbnails or appropriate placeholders, selection after scrolling, and the recording duration badge. Compare Copy and Save As PNG to the selected pixels, including transparent gaps, and compare the original file hash before and after viewing. In the disposable library, remove or damage an asset and verify the pane reports it while other items still open. |
+| `main-window-repeated-open` | Open twice quickly, then select a different item, minimize, and choose Open again. Verify one main window for the library and instance, restored with its selection intact. Repeat with a direct open-by-ID and verify the requested item is selected in that window. |
+| `main-window-thumbnail-and-key-edit` | Click a quiet screenshot thumbnail after it appears. Verify the viewer opens the matching capture. Repeat using Ctrl+E after selecting a region and with a per-key Open editor action. Verify wheel zoom, drag pan, Fit and PNG output. |
+| `main-window-foreground-and-deferral` | With another app active, verify an ordinary capture keeps that app in front. Use tray Open and verify the window comes forward. Finish a recording or request Edit while a later capture is active, and verify the editor waits for capture to finish. Verify a recovered clip from the tray selects the same window once capture is idle. |
+| `main-window-trim-switch-reopen-export` | Play a recording with audio, change an edge, and immediately select a screenshot. Reopen the recording and verify the saved range and clean playback state. Export the range and play it in Windows Media Player and Edge. In a disposable copy, force the trim save to fail and verify the recording stays selected with an error when requesting another item. |
