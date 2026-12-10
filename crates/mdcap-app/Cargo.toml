@@ -18,3 +18,7 @@ mdcap-mux = { path = "../mdcap-mux" }
 mdshared-text.workspace = true
 mdshared-ui = { workspace = true, features = ["host"] }
 mdshared-app.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }

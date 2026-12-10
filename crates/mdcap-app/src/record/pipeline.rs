@@ -29,9 +29,9 @@ pub(super) struct Pipeline {
     latest: Option<Nv12Frame>,
     converter: Converter,
     encoder: Encoder,
-    source: WgcSource,
+    source: Box<dyn CaptureSource>,
     white: SdrWhite,
-    display: DisplayWatch,
+    display: Option<DisplayWatch>,
     pacer: Pacer,
     output: Output,
     clock: Clock,
@@ -58,8 +58,34 @@ impl Pipeline {
         recording: &StartedRecording,
         hooks: &fail::Hooks,
     ) -> Result<Self, Reason> {
-        let (refresh, white, display) = mdcap_capture::recording_display_mode(target.display)
-            .map_err(|e| diagnostic("display mode", e))?;
+        let source: Box<dyn CaptureSource>;
+        let (refresh, white, display) = match &target.source {
+            PreparedSource::Display { display, capture } => {
+                let (refresh, white, watched) = mdcap_capture::recording_display_mode(*display)
+                    .map_err(|e| diagnostic("display mode", e))?;
+                source = Box::new(
+                    WgcSource::prepare(SourceOptions {
+                        target: *capture,
+                        pointer: options.cursor,
+                        pixel: Pixel::Fp16,
+                        hide_border: true,
+                    })
+                    .map_err(|e| diagnostic("prepare capture", e))?,
+                );
+                (refresh, white, Some(watched))
+            }
+            PreparedSource::Window(window) => {
+                source = Box::new(window.prepare(options.cursor)?);
+                let refresh = if options.frame_rate == FrameRate::Display {
+                    let (refresh, _, _) = mdcap_capture::recording_display_mode(window.bounds()?)
+                        .map_err(|e| diagnostic("display mode", e))?;
+                    refresh
+                } else {
+                    0
+                };
+                (refresh, 1.0, None)
+            }
+        };
         let white = SdrWhite::from_scrgb(white as f32).map_err(|e| diagnostic("SDR white", e))?;
         let (ceiling, fps) = match options.frame_rate {
             FrameRate::Fps30 => (Ceiling::Fps(30), 30),
@@ -68,13 +94,6 @@ impl Pipeline {
             FrameRate::Display if refresh > 1 => (Ceiling::Display, refresh),
             FrameRate::Display => return Err(diagnostic("display mode", "Unknown refresh rate")),
         };
-        let source = WgcSource::prepare(SourceOptions {
-            target: target.source,
-            pointer: options.cursor,
-            pixel: Pixel::Fp16,
-            hide_border: true,
-        })
-        .map_err(|e| diagnostic("prepare capture", e))?;
         let (w, h) = source.size();
         let visible = source.visible_size();
         let converter = Converter::new(source.device(), source.context(), w, h, 2)
@@ -103,8 +122,10 @@ impl Pipeline {
         .map_err(|e| diagnostic("prepare MP4", e))?
         .with_visible_size(visible.0, visible.1);
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
-        let display =
-            DisplayWatch::start(display).map_err(|e| io_diagnostic("watch display", e))?;
+        let display = display
+            .map(DisplayWatch::start)
+            .transpose()
+            .map_err(|e| io_diagnostic("watch display", e))?;
         let (file, events) = hooks
             .start_file(recording)
             .map_err(|e| io_diagnostic("prepare file", e))?;
@@ -139,10 +160,15 @@ impl Pipeline {
 impl CapturePipeline for Pipeline {
     fn start(&mut self) -> Result<(), Reason> {
         // The common QPC origin, ready for another track to share.
-        self.gate = Some(self.clock.now());
-        self.source
-            .start()
-            .map_err(|e| diagnostic("start capture", e))?;
+        let gate = self.clock.now();
+        self.source.start().map_err(|error| {
+            if capture_closed(&error, self.display.is_some()) {
+                Reason::TargetClosed
+            } else {
+                diagnostic("start capture", error)
+            }
+        })?;
+        self.gate = Some(gate);
         self.encoder_pending = true;
         Ok(())
     }
@@ -169,7 +195,7 @@ impl CapturePipeline for Pipeline {
         self.mux_outputs()?;
         result.map_err(|e| diagnostic("poll encoder", e))?;
         let now = self.clock.hundred_ns(gate, self.clock.now());
-        match self.display.change() {
+        match self.display.as_ref().and_then(DisplayWatch::change) {
             Some(Change::White(white)) => self.white = white,
             Some(Change::Closed) => {
                 notify(WorkerEvent::TargetClosed);
@@ -180,9 +206,11 @@ impl CapturePipeline for Pipeline {
         if let Some(retry) = self.pacer.retry_key(now) {
             self.submit(retry, INPUT_CREDIT_WAIT)?;
         }
+        // Window availability events are handled in R16b. Until then a missing picture
+        // follows the normal pacer tick path.
         let frame = match self.source.next_frame(CAPTURE_WAIT) {
             Ok(frame) => frame,
-            Err(SourceError::ItemClosed | SourceError::GeometryChanged) => {
+            Err(error) if capture_closed(&error, self.display.is_some()) => {
                 notify(WorkerEvent::TargetClosed);
                 return Ok(false);
             }
@@ -373,6 +401,11 @@ impl Pipeline {
     }
 }
 
+fn capture_closed(error: &SourceError, watches_display: bool) -> bool {
+    matches!(error, SourceError::ItemClosed)
+        || (watches_display && matches!(error, SourceError::GeometryChanged))
+}
+
 fn capture_time(clock: Clock, gate: u64, qpc: i64, first: bool) -> Option<u64> {
     let qpc = u64::try_from(qpc).unwrap_or(0);
     (first || qpc >= gate).then(|| clock.hundred_ns(gate, qpc))
@@ -397,6 +430,40 @@ fn border_warning(border: &BorderOutcome) -> Option<Reason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_display_geometry_changes_are_treated_as_target_closed() {
+        for watches_display in [false, true] {
+            assert!(capture_closed(&SourceError::ItemClosed, watches_display));
+            assert!(!capture_closed(&SourceError::DeviceLost, watches_display));
+            assert!(!capture_closed(
+                &SourceError::Fp16ScalingUnsupported,
+                watches_display
+            ));
+            assert_eq!(
+                capture_closed(&SourceError::GeometryChanged, watches_display),
+                watches_display
+            );
+        }
+    }
+
+    #[test]
+    fn closure_during_media_setup_or_admission_requests_a_normal_stop() {
+        for effect in [
+            Effect::PrepareMedia(Options::default()),
+            Effect::StartAdmission,
+        ] {
+            assert_eq!(
+                fail::effect_failure(effect, Reason::TargetClosed),
+                WorkerEvent::TargetClosed
+            );
+            let fault = diagnostic("capture", SourceError::DeviceLost);
+            assert_eq!(
+                fail::effect_failure(effect, fault.clone()),
+                WorkerEvent::Failed(fault)
+            );
+        }
+    }
 
     #[test]
     fn the_first_capture_is_clamped_to_the_gate() {

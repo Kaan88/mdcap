@@ -965,6 +965,26 @@ pub(crate) fn identify(hwnd: HWND) -> Source {
     }
 }
 
+/// The physical bounds of the window selected for recording.
+pub fn recording_window_bounds(handle: usize) -> Result<Rect> {
+    let hwnd = HWND(handle as *mut c_void);
+    let mut bounds = RECT::default();
+    // SAFETY: DWM writes physical screen coordinates into the supplied RECT.
+    let extended = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut bounds as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if extended.is_err() {
+        // SAFETY: GetWindowRect writes a RECT and accepts stale handles.
+        with_physical_display_coordinates(|| unsafe { GetWindowRect(hwnd, &mut bounds) })?;
+    }
+    Ok(physical(bounds))
+}
+
 /// The creation time (FILETIME ticks) of the process owning a window, or `None` when the window
 /// no longer exists, belongs to another process than `pid`, or the process cannot be queried.
 pub fn window_process_created(hwnd: usize, pid: u32) -> Option<u64> {

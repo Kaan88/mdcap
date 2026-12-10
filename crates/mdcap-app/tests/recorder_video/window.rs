@@ -1,0 +1,248 @@
+use super::*;
+use mdcap_model::recording::ProcessIdentity;
+use windows::{
+    Win32::{
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{
+            BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::*,
+    },
+    core::w,
+};
+
+const WIDTH: usize = 400;
+const HEIGHT: usize = 300;
+
+struct TestWindow {
+    handle: usize,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl TestWindow {
+    fn spawn() -> Self {
+        let (send, ready) = mpsc::sync_channel(1);
+        let thread = thread::spawn(move || {
+            // SAFETY: This thread owns the test window and pumps its messages.
+            unsafe {
+                let instance = GetModuleHandleW(None).unwrap().into();
+                let class = w!("mdcap R14d recorder test");
+                RegisterClassW(&WNDCLASSW {
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(paint),
+                    hInstance: instance,
+                    lpszClassName: class,
+                    ..Default::default()
+                });
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    class,
+                    class,
+                    WS_POPUP,
+                    100,
+                    100,
+                    WIDTH as i32,
+                    HEIGHT as i32,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                )
+                .unwrap();
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                send.send(hwnd.0 as usize).unwrap();
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        Self {
+            handle: ready.recv_timeout(TIMEOUT).unwrap(),
+            thread: Some(thread),
+        }
+    }
+
+    fn hwnd(&self) -> HWND {
+        HWND(self.handle as *mut _)
+    }
+
+    fn arm(&self, recorder: &mut Recorder) -> Selection {
+        let pid = std::process::id();
+        let mut selection = recorder.arm(display_id(), None);
+        selection.generation += 1;
+        let status = recorder.request(Command::Retarget {
+            selection,
+            target: Target::Window {
+                handle: self.handle as u64,
+                process: ProcessIdentity {
+                    pid,
+                    created_at: mdcap_capture::window_process_created(self.handle, pid).unwrap(),
+                },
+            },
+        });
+        if status.phase != Phase::Armed {
+            recorder.until(|s| s.selection == Some(selection) && s.phase == Phase::Armed);
+        }
+        selection
+    }
+
+    fn resize(&self, width: i32, height: i32) {
+        // SAFETY: The owner thread is pumping and the window lives until Drop.
+        unsafe {
+            SetWindowPos(
+                self.hwnd(),
+                None,
+                0,
+                0,
+                width,
+                height,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: Runs on the test window thread, and pairs GDI paint and brush calls.
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                let mut bounds = RECT::default();
+                let _ = GetClientRect(hwnd, &mut bounds);
+                for (i, rgb) in [0x0000ff, 0x00ff00, 0xff0000].into_iter().enumerate() {
+                    let rect = RECT {
+                        left: bounds.right * i as i32 / 3,
+                        right: bounds.right * (i as i32 + 1) / 3,
+                        ..bounds
+                    };
+                    let brush = CreateSolidBrush(COLORREF(rgb));
+                    FillRect(dc, &rect, brush);
+                    let _ = DeleteObject(brush.into());
+                }
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a hardware H.264 MFT"]
+fn live_window_accept_resize_and_close_keeps_the_clip() {
+    let window = TestWindow::spawn();
+    let mut recorder = Recorder::spawn();
+    let selection = window.arm(&mut recorder);
+    recorder.accept(selection);
+    let initial = recorder.until(|s| s.durable.fragments >= 2);
+    window.resize(800, 300);
+    let grown = recorder.until(|s| s.durable.end_100ns >= initial.elapsed_100ns + 15_000_000);
+    window.resize(200, 100);
+    let shrunk = recorder.until(|s| s.durable.end_100ns >= grown.elapsed_100ns + 15_000_000);
+    drop(window);
+
+    let done = recorder.until(|s| s.phase == Phase::Finished);
+    assert_eq!(done.reason, Some(Reason::TargetClosed));
+    assert_eq!(done.capture_id, initial.capture_id);
+    assert!(done.durable.end_100ns >= shrunk.durable.end_100ns);
+    assert!(find_file(&recorder.root, PART_FILE).is_none());
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let index = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    let track = index.video().unwrap();
+    assert_eq!((track.width, track.height), (WIDTH as u32, HEIGHT as u32));
+    assert_eq!(done.durable.end_100ns, track.end_100ns() as u64);
+    assert!(
+        recorder
+            .records()
+            .iter()
+            .any(|r| matches!(r, Record::Finished { id, .. } if Some(*id) == done.capture_id))
+    );
+    if Path::new(media_tool("ffprobe.exe").get_program()).is_file() {
+        check_packets(&clip, track);
+    } else {
+        println!("ffprobe unavailable; verified the clip with the MP4 index reader");
+    }
+    if Path::new(media_tool("ffmpeg.exe").get_program()).is_file() {
+        let grown_frame = frame_at(&clip, initial.elapsed_100ns + 9_000_000);
+        let shrunk_frame = frame_at(&clip, grown.elapsed_100ns + 9_000_000);
+        // The left and right source edges survive downscaling, and the bars are black.
+        assert_pixel(&grown_frame, 10, 150, [255, 0, 0]);
+        assert_pixel(&grown_frame, 390, 150, [0, 0, 255]);
+        assert_pixel(&grown_frame, 200, 10, [0, 0, 0]);
+        assert_pixel(&grown_frame, 200, 290, [0, 0, 0]);
+        // Shrink keeps the native pixels within a centered 200x100 rectangle.
+        assert_pixel(&shrunk_frame, 110, 150, [255, 0, 0]);
+        assert_pixel(&shrunk_frame, 290, 150, [0, 0, 255]);
+        assert_pixel(&shrunk_frame, 90, 150, [0, 0, 0]);
+        assert_pixel(&shrunk_frame, 310, 150, [0, 0, 0]);
+    } else {
+        println!("ffmpeg unavailable; decoded resize pixels were not checked");
+    }
+    println!(
+        "closed window: {}x{}, {:.3} s, {} frames, {} durable fragments",
+        track.width,
+        track.height,
+        track.end_100ns() as f64 / 10_000_000.0,
+        track.samples.len(),
+        done.durable.fragments,
+    );
+    recorder.disconnect_and_wait();
+}
+
+fn frame_at(clip: &Path, time_100ns: u64) -> Vec<u8> {
+    let time = format!("{:.6}", time_100ns as f64 / 10_000_000.0);
+    let output = media_tool("ffmpeg.exe")
+        .args(["-v", "error", "-ss", &time, "-i"])
+        .arg(clip)
+        .args(["-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.len(), WIDTH * HEIGHT * 3, "frame at {time} s");
+    output.stdout
+}
+
+fn assert_pixel(frame: &[u8], x: usize, y: usize, expected: [u8; 3]) {
+    let offset = (WIDTH * y + x) * 3;
+    let actual = &frame[offset..offset + 3];
+    assert!(
+        actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 45),
+        "pixel ({x}, {y}) is {actual:?}, expected {expected:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Windows desktop"]
+fn live_window_closed_before_accept_discards_empty() {
+    let window = TestWindow::spawn();
+    let mut recorder = Recorder::spawn();
+    let selection = window.arm(&mut recorder);
+    drop(window);
+    recorder.accept(selection);
+    let done = recorder.until(|s| s.phase == Phase::Discarded);
+    assert_eq!(done.reason, Some(Reason::TargetClosed));
+    assert!(find_file(&recorder.root, CLIP_FILE).is_none());
+    assert!(find_file(&recorder.root, PART_FILE).is_none());
+    assert!(unfinished_recordings(&recorder.root).unwrap().is_empty());
+    recorder.disconnect_and_wait();
+}

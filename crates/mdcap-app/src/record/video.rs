@@ -22,6 +22,8 @@ mod fixture;
 mod output;
 #[path = "pipeline.rs"]
 mod pipeline;
+#[path = "window.rs"]
+mod window;
 #[cfg(test)]
 pub(super) use fail::InjectedFault;
 use output::Output;
@@ -133,11 +135,7 @@ impl Effects for Worker {
 
     fn validate(&self, command: &Command, status: &Status) -> Result<(), ControlError> {
         match command {
-            Command::Retarget {
-                target: Target::Window { .. },
-                ..
-            }
-            | Command::SetDesired {
+            Command::SetDesired {
                 desired: DesiredState::Paused,
                 ..
             } => Err(ControlError::Unsupported),
@@ -433,9 +431,16 @@ fn io_diagnostic(operation: &str, error: io::Error) -> Reason {
 
 struct PreparedTarget {
     request: Target,
-    display: Rect,
-    source: mdcap_media::Target,
+    source: PreparedSource,
     bounds: Rect,
+}
+
+enum PreparedSource {
+    Display {
+        display: Rect,
+        capture: mdcap_media::Target,
+    },
+    Window(window::WindowTarget),
 }
 
 impl PreparedTarget {
@@ -443,8 +448,13 @@ impl PreparedTarget {
         let (id, region) = match request {
             Target::Display(id) => (id, None),
             Target::Region { display, rect } => (display, Some(rect)),
-            Target::Window { .. } => {
-                return Err(diagnostic("target", "Window recording is unavailable"));
+            Target::Window { handle, process } => {
+                let (window, bounds) = window::WindowTarget::resolve(handle, process)?;
+                return Ok(Self {
+                    request,
+                    source: PreparedSource::Window(window),
+                    bounds,
+                });
             }
         };
         let display = mdcap_capture::displays()
@@ -462,7 +472,7 @@ impl PreparedTarget {
             ));
         }
         let bounds = local_region.map_or(display, |r| r.translate(display.x, display.y));
-        let source = if local_region.is_some() {
+        let capture = if local_region.is_some() {
             mdcap_media::Target::DisplayRegion {
                 display,
                 region: bounds,
@@ -472,8 +482,7 @@ impl PreparedTarget {
         };
         Ok(Self {
             request,
-            display,
-            source,
+            source: PreparedSource::Display { display, capture },
             bounds,
         })
     }

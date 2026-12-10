@@ -11,7 +11,8 @@
 //!   even. When the window is resized, its content is fitted into the canvas keeping its aspect:
 //!   scaled down when it is larger in either direction, never scaled up, centered, with black
 //!   bars. Scaling is done by the D3D11 video processor; if the processor refuses (for example
-//!   for half-float pictures) the content is copied unscaled, centered and cropped.
+//!   for half-float pictures), a prepared recording source returns an error. The original
+//!   `open` API permits an unscaled, centered crop as a fallback.
 //!   The frame pool covers the physical virtual desktop and the initial window, capped at the
 //!   D3D11 texture limit. A larger frame is discarded and the existing pool is recreated before
 //!   accepting a replacement; content beyond the limit returns [`SourceError::GeometryChanged`].
@@ -287,11 +288,13 @@ pub struct WindowSource {
     /// Whether the most recent scaling attempt failed.
     scaler_failed: bool,
     scaling_error: Option<SourceError>,
+    allow_crop: bool,
     minimized: bool,
     events: Vec<WindowEvent>,
     frequency: i64,
     border: BorderOutcome,
     pending: Option<Pending>,
+    hide_border: bool,
     stats: SourceStats,
     _thread: ThreadState,
 }
@@ -301,6 +304,15 @@ impl WindowSource {
     /// `pid`, and not be minimized. The canvas is its content size rounded up to even; the
     /// visible size is the content size. Nothing is activated or brought to the front.
     pub fn open(options: WindowOptions) -> Result<Self, SourceError> {
+        let mut source = Self::prepare(options)?;
+        source.allow_crop = true;
+        source.start()?;
+        Ok(source)
+    }
+
+    /// Prepares a recording source without admitting frames. If scaling fails, returns the
+    /// scaling error instead of delivering a cropped frame.
+    pub fn prepare(options: WindowOptions) -> Result<Self, SourceError> {
         let thread = ThreadState::enter();
         if !same_window(options.hwnd, options.pid) {
             return Err(SourceError::ItemClosed);
@@ -326,7 +338,13 @@ impl WindowSource {
                 .map_err(stage("Capture factory"))?;
             let item: GraphicsCaptureItem = interop
                 .CreateForWindow(options.hwnd)
-                .map_err(|_| SourceError::ItemClosed)?;
+                .map_err(|error| {
+                    if same_window(options.hwnd, options.pid) {
+                        stage("Capture window")(error)
+                    } else {
+                        SourceError::ItemClosed
+                    }
+                })?;
             let size = item.Size().map_err(stage("Capture size"))?;
             if size.Width <= 0 || size.Height <= 0 {
                 return Err(other("The window has no content"));
@@ -402,11 +420,6 @@ impl WindowSource {
                 .collect::<Result<Vec<_>, SourceError>>()?;
             let mut frequency = 0;
             QueryPerformanceFrequency(&mut frequency).map_err(stage("Counter frequency"))?;
-            guard
-                .session
-                .StartCapture()
-                .map_err(stage("Start capture"))?;
-            let (border, pending) = request_border(options.hide_border);
             Ok(Self {
                 session: guard,
                 device,
@@ -425,11 +438,13 @@ impl WindowSource {
                 scaler: None,
                 scaler_failed: false,
                 scaling_error: None,
+                allow_crop: false,
                 minimized: false,
                 events: Vec::new(),
                 frequency,
-                border,
-                pending,
+                border: BorderOutcome::default(),
+                pending: None,
+                hide_border: options.hide_border,
                 stats: SourceStats::default(),
                 _thread: thread,
             })
@@ -457,7 +472,7 @@ impl WindowSource {
     }
 
     fn check_alive(&mut self) -> Result<(), SourceError> {
-        if self.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid) {
+        if self.is_closed() {
             return Err(SourceError::ItemClosed);
         }
         // SAFETY: A plain query on the device this source owns.
@@ -476,17 +491,21 @@ impl WindowSource {
         Ok(())
     }
 
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || !same_window(self.hwnd, self.pid)
+    }
+
     fn try_next(&self) -> Result<Option<Direct3D11CaptureFrame>, SourceError> {
         match self.session.pool.TryGetNextFrame() {
             Ok(frame) => Ok(Some(frame)),
             // WGC reports "no frame yet" as a null result with a success code.
             Err(e) if e.code().is_ok() => Ok(None),
+            Err(_) if self.is_closed() => Err(SourceError::ItemClosed),
             Err(e) => Err(stage("Read frame")(e)),
         }
     }
 
-    /// Builds (or reuses) the video processor into the canvas; `None` when the
-    /// processor refuses, for which this frame uses the unscaled fallback.
+    /// Builds or reuses the video processor for the current capture-pool capacity.
     fn scaler(&mut self) -> Option<&Scaler> {
         if self.scaler.is_none() {
             match self.build_scaler() {
@@ -595,8 +614,9 @@ impl WindowSource {
         }
         let slot = self.next % self.ring.len();
         self.next += 1;
-        self.draw(&whole, used, slot);
+        let drawn = self.draw(&whole, used, slot);
         let _ = frame.Close();
+        drawn?;
         self.stats.frames += 1;
         let (texture, _) = &self.ring[slot];
         let mut out = D3D11_TEXTURE2D_DESC::default();
@@ -617,7 +637,12 @@ impl WindowSource {
     }
 
     /// Puts `used` pixels of `whole` into ring slot `slot` and submits the work.
-    fn draw(&mut self, whole: &ID3D11Texture2D, used: (u32, u32), slot: usize) {
+    fn draw(
+        &mut self,
+        whole: &ID3D11Texture2D,
+        used: (u32, u32),
+        slot: usize,
+    ) -> Result<(), SourceError> {
         let canvas = self.canvas;
         // Fit within the visible region; encoder padding is filled from its last row/column.
         let scaled = plan_fit(self.visible, used);
@@ -650,6 +675,10 @@ impl WindowSource {
                 }
             }
             if !scaled_ok {
+                if !scaled.unscaled() && !self.allow_crop {
+                    context.Flush();
+                    return Err(self.scaling_error.clone().expect("scaling failure"));
+                }
                 if !fit.covers(canvas) {
                     context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
                 }
@@ -681,6 +710,7 @@ impl WindowSource {
             // Submit the copy before the capture buffer goes back to the pool.
             context.Flush();
         }
+        Ok(())
     }
 }
 
@@ -747,6 +777,16 @@ unsafe fn blit(
 }
 
 impl CaptureSource for WindowSource {
+    fn start(&mut self) -> Result<(), SourceError> {
+        self.check_alive()?;
+        if let Err(error) = self.session.session.StartCapture() {
+            self.check_alive()?;
+            return Err(stage("Start capture")(error));
+        }
+        (self.border, self.pending) = request_border(self.hide_border);
+        Ok(())
+    }
+
     fn device(&self) -> &ID3D11Device {
         &self.device
     }
