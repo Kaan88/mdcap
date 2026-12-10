@@ -696,9 +696,6 @@ fn serve_with<W: Effects>(
             return exit::FAILED;
         }
     };
-    if let Some(completion) = completion {
-        completion.retry(library);
-    }
     let mut server = match mdcap_capture::PipeServer::bind(&pipe) {
         Ok(server) => server,
         Err(error) => {
@@ -718,6 +715,14 @@ fn serve_with<W: Effects>(
             None
         }
     };
+    // Off the start path: the pipe serves and the start is signalled first, and the process
+    // is started from a thread of its own.
+    if let Some(completion) = completion {
+        let (completion, library) = (completion.clone(), library.to_owned());
+        let _ = thread::Builder::new()
+            .name("completion-retry".into())
+            .spawn(move || completion.retry(&library));
+    }
     let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
     let worker = match make_worker(library, inputs.clone()) {
         Ok(worker) => worker,

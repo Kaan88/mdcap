@@ -78,6 +78,8 @@ const WM_SHOW_MENU: u32 = WM_APP + 2;
 const WM_SERVE: u32 = WM_APP + 3;
 const WM_RECORDING: u32 = WM_APP + 4;
 const RECORDING_TIMER: usize = 78;
+/// One-shot, armed only while a completion notice waits behind an unconfirmed balloon.
+const HELD_BALLOON_TIMER: usize = 79;
 /// The timer that closes the menu in a test.
 const MENU_CLOSE_TIMER: usize = 77;
 /// `PBT_APMSUSPEND`, `PBT_APMRESUMESUSPEND` and `PBT_APMRESUMEAUTOMATIC`.
@@ -837,6 +839,24 @@ impl App {
             self.balloons
                 .present(now_ms(), |notice| Self::show_balloon(hwnd, notice));
         }
+        // Explorer may never confirm a balloon (Focus Assist): a held notice then takes its
+        // turn when the grace ends, with no other event needed.
+        // SAFETY: the timer belongs to our own window.
+        unsafe {
+            match self.balloons.held_wait(now_ms()) {
+                Some(ms) => {
+                    SetTimer(
+                        Some(self.hwnd),
+                        HELD_BALLOON_TIMER,
+                        u32::try_from(ms).unwrap_or(u32::MAX),
+                        None,
+                    );
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), HELD_BALLOON_TIMER);
+                }
+            }
+        }
     }
 
     fn show_balloon(hwnd: HWND, notice: &Balloon) -> bool {
@@ -1033,6 +1053,10 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
+        Request::Foreground(pid) => {
+            super::single::allow_foreground(pid);
+            true
+        }
         Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
             if let Some(text) = crate::recording::completion_text(&request) {
                 app.completion_notice(text);
@@ -1286,7 +1310,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             | WM_RECORDING
             | WM_CLOSE
             | WM_DPICHANGED
-    ) || (msg == WM_TIMER && wp.0 == RECORDING_TIMER)
+    ) || (msg == WM_TIMER && matches!(wp.0, RECORDING_TIMER | HELD_BALLOON_TIMER))
         || (msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed));
     if handled && !app_free() {
         // A message sent to us while the app is busy inside a system call: handle it shortly.
@@ -1350,6 +1374,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| a.recorder_events());
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == HELD_BALLOON_TIMER => {
+            // SAFETY: the timer is ours; presenting re-arms it while a notice is still held.
+            let _ = unsafe { KillTimer(Some(hwnd), HELD_BALLOON_TIMER) };
+            with_app(|a| a.present_balloon());
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == RECORDING_TIMER => {
             with_app(|a| {
                 if a.recording.refresh_tip(now_ms()) {
@@ -1403,6 +1433,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Accepted now, served from the queue when the resident is free: a request that
             // arrives during a nested wait is never refused for it.
             let ok = match request {
+                // Answered at once: the editor waits, suspended, until this returns, so the
+                // right to come to the front is handed on before its window exists.
+                Some(Request::Foreground(pid)) => {
+                    super::single::allow_foreground(pid);
+                    true
+                }
                 Some(r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.

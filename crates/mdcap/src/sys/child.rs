@@ -467,23 +467,139 @@ pub fn start_role(app: &Path, args: &[String]) -> Result<u32, String> {
     Err(windows::core::Error::from_thread().message().to_string())
 }
 
-/// Waits up to `limit` for a process to end: `true` when it has ended by then. One wait on
-/// the process handle, with no polling.
-pub fn wait_exit(
-    process: &std::process::Child,
-    limit: std::time::Duration,
-) -> std::io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::WAIT_TIMEOUT;
-    let milliseconds = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
-    // SAFETY: the caller's live process handle is only borrowed for the duration of the wait.
-    let result = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), milliseconds) };
-    if result == WAIT_OBJECT_0 {
-        Ok(true)
-    } else if result == WAIT_TIMEOUT {
-        Ok(false)
-    } else {
-        Err(std::io::Error::last_os_error())
+/// How [`Process::start`] runs a background role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    /// Below normal: work that must never slow a recording.
+    Background,
+    /// Normal, whatever the starting process runs at: a window the user is waiting for.
+    Normal,
+}
+
+/// A process started detached: no console, outside the starter's job where that job allows it
+/// (a kill-on-close job would otherwise end it with its starter), and with no inherited handle,
+/// so a pipe the starter's own parent reads is never held open by it.
+pub struct Process {
+    /// The process id.
+    pub pid: u32,
+    process: Owned,
+    thread: Option<Owned>,
+}
+
+impl Process {
+    /// Starts `app` with `args`. A `suspended` process runs only after [`Process::resume`], so
+    /// its id can be handed on (for example the right to come to the front) before it starts.
+    pub fn start(
+        app: &Path,
+        args: &[String],
+        priority: Priority,
+        suspended: bool,
+    ) -> std::io::Result<Process> {
+        use windows::Win32::System::Threading::{DETACHED_PROCESS, NORMAL_PRIORITY_CLASS};
+        let app_text = app.to_string_lossy();
+        let mut line = quote(&app_text);
+        for a in args {
+            line.push(' ');
+            line.push_str(&quote(a));
+        }
+        let wapp = wide(&app_text);
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut base = DETACHED_PROCESS
+            | match priority {
+                Priority::Background => BELOW_NORMAL_PRIORITY_CLASS,
+                Priority::Normal => NORMAL_PRIORITY_CLASS,
+            };
+        if suspended {
+            base |= CREATE_SUSPENDED;
+        }
+        let mut error = None;
+        for flags in [base | CREATE_BREAKAWAY_FROM_JOB, base] {
+            let mut command = wide(&line);
+            let mut info = PROCESS_INFORMATION::default();
+            // SAFETY: plain creation with no inherited handles; both returned handles are owned
+            // by the result and closed once.
+            let created = unsafe {
+                CreateProcessW(
+                    PCWSTR(wapp.as_ptr()),
+                    Some(PWSTR(command.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    flags,
+                    None,
+                    PCWSTR::null(),
+                    &startup,
+                    &mut info,
+                )
+            };
+            match created {
+                Ok(()) => {
+                    return Ok(Process {
+                        pid: info.dwProcessId,
+                        process: Owned(info.hProcess),
+                        thread: Some(Owned(info.hThread)),
+                    });
+                }
+                Err(e) => error = Some(e),
+            }
+        }
+        Err(std::io::Error::other(
+            error.map_or_else(String::new, |e| e.message().to_string()),
+        ))
+    }
+
+    /// Lets a suspended process run.
+    pub fn resume(&mut self) -> std::io::Result<()> {
+        if let Some(thread) = self.thread.take() {
+            // SAFETY: the thread handle is the process's first thread, owned here.
+            if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits up to `limit` for the process to end: `true` when it has ended by then. One wait
+    /// on the process handle, with no polling.
+    pub fn wait(&self, limit: std::time::Duration) -> std::io::Result<bool> {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        let milliseconds = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: the process handle is owned by `self` for the whole wait.
+        let result = unsafe { WaitForSingleObject(self.process.raw(), milliseconds) };
+        if result == WAIT_OBJECT_0 {
+            Ok(true)
+        } else if result == WAIT_TIMEOUT {
+            Ok(false)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// The exit code, once the process has ended.
+    pub fn exit_code(&self) -> std::io::Result<u32> {
+        let mut code = 0;
+        // SAFETY: the process handle is owned by `self`; `code` is a valid output.
+        unsafe { GetExitCodeProcess(self.process.raw(), &mut code) }
+            .map_err(std::io::Error::other)?;
+        Ok(code)
+    }
+
+    /// Ends the process.
+    pub fn kill(&self) {
+        // SAFETY: the process handle is owned by `self`.
+        let _ = unsafe { TerminateProcess(self.process.raw(), 1) };
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // A process never resumed would wait suspended for ever.
+        if self.thread.is_some() {
+            self.kill();
+        }
     }
 }
 
@@ -571,31 +687,80 @@ mod tests {
     }
 
     #[test]
-    fn waiting_on_a_process_reports_whether_it_ended_in_time() {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
+    fn a_detached_process_holds_none_of_its_starters_handles() {
+        use std::time::Duration;
+        // An inheritable pipe, as a caller's output pipe is in its child: the read end sees
+        // its end only once no process holds the write end.
+        let inherit = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: true.into(),
+        };
+        let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+        // SAFETY: both outputs and the attributes are valid for the call.
+        unsafe { CreatePipe(&mut read, &mut write, Some(&inherit), 0) }.unwrap();
+        let read = Owned(read);
+        let write = Owned(write);
+        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let args: Vec<String> = ["/D", "/Q", "/C", "ping", "-n", "30", "127.0.0.1"]
+            .iter()
+            .map(|a| String::from(*a))
+            .collect();
+        let slow = Process::start(&shell, &args, Priority::Background, false).unwrap();
+        drop(write);
+        let raw = read.raw().0 as usize;
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut byte = [0u8; 1];
+            let mut got = 0u32;
+            // SAFETY: the handle stays open until the test ends; the buffer is ours.
+            let result =
+                unsafe { ReadFile(HANDLE(raw as *mut _), Some(&mut byte), Some(&mut got), None) };
+            let _ = done.send((result.is_ok(), got));
+        });
+        let outcome = ended.recv_timeout(Duration::from_secs(5));
+        slow.kill();
+        assert!(slow.wait(Duration::from_secs(10)).unwrap());
+        // A broken pipe (or an empty read): nobody else held the write end.
+        assert_eq!(outcome.map(|(_, got)| got), Ok(0), "the child inherited the pipe");
+        drop(read);
+    }
+
+    #[test]
+    fn a_detached_process_reports_whether_it_ended_in_time() {
         use std::time::Duration;
         let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32")
             .join("cmd.exe");
-        let mut quick = Command::new(&shell);
-        quick
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .args(["/D", "/Q", "/C", "exit", "0"]);
-        let mut quick = quick.spawn().unwrap();
-        assert!(wait_exit(&quick, Duration::from_secs(10)).unwrap());
-        assert!(quick.wait().unwrap().success());
+        let args = |list: &[&str]| list.iter().map(|a| String::from(*a)).collect::<Vec<_>>();
+        let quick =
+            Process::start(&shell, &args(&["/D", "/Q", "/C", "exit", "3"]), Priority::Background, false)
+                .unwrap();
+        assert!(quick.wait(Duration::from_secs(10)).unwrap());
+        assert_eq!(quick.exit_code().unwrap(), 3);
 
-        // `/K` keeps the shell reading its (silent) input for ever.
-        let mut slow = Command::new(&shell);
-        slow.creation_flags(CREATE_NO_WINDOW.0)
-            .args(["/D", "/Q", "/K"])
-            .stdin(Stdio::piped());
-        let mut slow = slow.spawn().unwrap();
-        assert!(!wait_exit(&slow, Duration::from_millis(100)).unwrap());
-        slow.kill().unwrap();
-        slow.wait().unwrap();
-        assert!(wait_exit(&slow, Duration::ZERO).unwrap());
+        // A suspended process does nothing until it is resumed.
+        let mut held =
+            Process::start(&shell, &args(&["/D", "/Q", "/C", "exit", "0"]), Priority::Normal, true)
+                .unwrap();
+        assert!(!held.wait(Duration::from_millis(200)).unwrap());
+        held.resume().unwrap();
+        assert!(held.wait(Duration::from_secs(10)).unwrap());
+        assert_eq!(held.exit_code().unwrap(), 0);
+
+        // Thirty pings take half a minute: the process runs until it is ended.
+        let slow = Process::start(
+            &shell,
+            &args(&["/D", "/Q", "/C", "ping", "-n", "30", "127.0.0.1"]),
+            Priority::Background,
+            false,
+        )
+        .unwrap();
+        assert!(!slow.wait(Duration::from_millis(100)).unwrap());
+        slow.kill();
+        assert!(slow.wait(Duration::from_secs(10)).unwrap());
     }
 
     #[test]

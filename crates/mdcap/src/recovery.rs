@@ -89,6 +89,7 @@ pub(crate) fn recent(
         .collect()
 }
 
+#[derive(Clone)]
 pub(crate) struct Balloon {
     pub text: String,
     pub warning: bool,
@@ -102,7 +103,11 @@ const SHOW_GRACE_MS: u64 = 2_000;
 #[derive(Default)]
 pub(crate) struct Balloons {
     pending: Option<Balloon>,
+    /// Whether `pending` yields to other notices (a completion notice).
+    pending_behind: bool,
     current: Option<Balloon>,
+    /// Whether `current` yields to other notices.
+    current_behind: bool,
     shown: bool,
     /// When the current balloon was submitted, in monotonic milliseconds.
     since: Option<u64>,
@@ -111,9 +116,18 @@ pub(crate) struct Balloons {
 }
 
 impl Balloons {
-    /// Queues a notice to show next; it replaces whatever balloon is up.
+    /// Queues a notice to show next; it replaces whatever balloon is up. A completion notice
+    /// it displaces, waiting or on screen, is not lost: it is held and shown after this one.
     pub fn notify(&mut self, notice: Balloon) {
+        if self.held.is_none() {
+            if self.pending_behind {
+                self.held = self.pending.take();
+            } else if self.current_behind {
+                self.held = self.current.clone();
+            }
+        }
         self.pending = Some(notice);
+        self.pending_behind = false;
     }
 
     /// Queues a notice that yields to the balloon on screen, as a completion notice does to
@@ -126,6 +140,7 @@ impl Balloons {
             self.held = Some(notice);
         } else {
             self.pending = Some(notice);
+            self.pending_behind = true;
         }
     }
 
@@ -138,13 +153,26 @@ impl Balloons {
                     .is_some_and(|since| now.saturating_sub(since) < SHOW_GRACE_MS))
     }
 
+    /// How long until a held notice may take its turn without any further event: while the
+    /// balloon in its way is unconfirmed, the rest of the grace. `None` when nothing is held
+    /// or a confirmed balloon is up (its dismissal or timeout is an event of its own).
+    pub fn held_wait(&self, now: u64) -> Option<u64> {
+        if self.held.is_none() || self.pending.is_some() || self.shown {
+            return None;
+        }
+        let since = self.since.filter(|_| self.current.is_some())?;
+        Some(SHOW_GRACE_MS.saturating_sub(now.saturating_sub(since)).max(1))
+    }
+
     pub fn present(&mut self, now: u64, submit: impl FnOnce(&Balloon) -> bool) {
         // A balloon Explorer never confirmed gives way once the grace is over.
         if self.pending.is_none() && self.held.is_some() && !self.on_screen(now) {
             self.pending = self.held.take();
+            self.pending_behind = true;
         }
         if self.pending.as_ref().is_some_and(submit) {
             self.current = self.pending.take();
+            self.current_behind = std::mem::take(&mut self.pending_behind);
             self.shown = false;
             self.since = Some(now);
         }
@@ -157,11 +185,13 @@ impl Balloons {
     pub fn dismiss(&mut self) {
         if std::mem::take(&mut self.shown) {
             self.current = None;
+            self.current_behind = false;
         }
     }
 
     pub fn click(&mut self) -> Option<CaptureId> {
         if std::mem::take(&mut self.shown) {
+            self.current_behind = false;
             self.current.take().and_then(|notice| notice.open)
         } else {
             None
@@ -170,8 +200,10 @@ impl Balloons {
 
     pub fn explorer_restarted(&mut self) {
         let current = self.current.take();
+        let behind = std::mem::take(&mut self.current_behind);
         if self.pending.is_none() {
             self.pending = current;
+            self.pending_behind = behind;
         }
         self.shown = false;
     }
@@ -353,6 +385,56 @@ mod tests {
         assert_eq!(submitted(&mut balloons, 20), None);
         balloons.dismiss();
         assert_eq!(submitted(&mut balloons, 30).as_deref(), Some("Saved in mdcap. Not copied."));
+    }
+
+    #[test]
+    fn a_completion_notice_displaced_by_a_stop_notice_follows_it() {
+        // Waiting to be shown when the stop notice arrives.
+        let mut balloons = Balloons::default();
+        balloons.notify_behind(completion_notice(), 0);
+        balloons.notify(stop_notice());
+        assert_eq!(
+            submitted(&mut balloons, 10).as_deref(),
+            Some("Recording stopped: disk space is low.")
+        );
+        balloons.shown();
+        balloons.dismiss();
+        assert_eq!(submitted(&mut balloons, 20).as_deref(), Some("Saved in mdcap. Not copied."));
+
+        // Already on screen when the stop notice arrives.
+        let mut balloons = Balloons::default();
+        balloons.notify_behind(completion_notice(), 0);
+        submitted(&mut balloons, 0);
+        balloons.shown();
+        balloons.notify(stop_notice());
+        assert_eq!(
+            submitted(&mut balloons, 10).as_deref(),
+            Some("Recording stopped: disk space is low.")
+        );
+        balloons.shown();
+        balloons.dismiss();
+        assert_eq!(submitted(&mut balloons, 20).as_deref(), Some("Saved in mdcap. Not copied."));
+        balloons.shown();
+        balloons.dismiss();
+        assert_eq!(submitted(&mut balloons, 30), None, "shown again once, not for ever");
+    }
+
+    #[test]
+    fn a_held_notice_says_when_it_may_take_its_turn() {
+        let mut balloons = Balloons::default();
+        assert_eq!(balloons.held_wait(0), None);
+        balloons.notify(stop_notice());
+        submitted(&mut balloons, 1_000);
+        balloons.notify_behind(completion_notice(), 1_500);
+        // Unconfirmed: the rest of the grace, so a timer can present it with no event.
+        assert_eq!(balloons.held_wait(1_500), Some(SHOW_GRACE_MS - 500));
+        assert_eq!(balloons.held_wait(9_000), Some(1));
+        // Confirmed: its dismissal is the event to wait for.
+        balloons.shown();
+        assert_eq!(balloons.held_wait(1_600), None);
+        balloons.dismiss();
+        assert_eq!(submitted(&mut balloons, 1_700).as_deref(), Some("Saved in mdcap. Not copied."));
+        assert_eq!(balloons.held_wait(1_700), None);
     }
 
     #[test]

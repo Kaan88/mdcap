@@ -70,6 +70,9 @@ pub enum Request {
     CompletionLowSpace,
     /// A recording is safe in the library but something in its completion failed.
     CompletionFailed,
+    /// Let this process (a just-started editor) come to the front. The resident holds that
+    /// right after the stop hotkey; the completion process that starts the editor does not.
+    Foreground(u32),
 }
 
 impl Request {
@@ -83,6 +86,7 @@ impl Request {
             Request::Status(path) => format!("status\t{path}"),
             Request::CompletionLowSpace => String::from("completion-low-space"),
             Request::CompletionFailed => String::from("completion-failed"),
+            Request::Foreground(pid) => format!("foreground\t{pid}"),
         }
     }
 
@@ -99,6 +103,11 @@ impl Request {
             ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
             ("completion-low-space", None) => Some(Request::CompletionLowSpace),
             ("completion-failed", None) => Some(Request::CompletionFailed),
+            ("foreground", Some(pid)) => pid
+                .parse()
+                .ok()
+                .filter(|&pid| pid != 0)
+                .map(Request::Foreground),
             _ => None,
         }
     }
@@ -278,6 +287,7 @@ mod tests {
             Request::Status(String::from("C:\\t\\s.txt")),
             Request::CompletionLowSpace,
             Request::CompletionFailed,
+            Request::Foreground(4242),
         ] {
             assert_eq!(Request::decode(&r.encode()), Some(r));
         }
@@ -291,6 +301,10 @@ mod tests {
             "hello",
             "completion-low-space\tnow",
             "completion-failed\tx",
+            "foreground",
+            "foreground\t0",
+            "foreground\t-1",
+            "foreground\tme",
         ] {
             assert_eq!(Request::decode(bad), None, "{bad:?}");
         }

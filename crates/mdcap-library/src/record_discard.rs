@@ -264,14 +264,17 @@ fn complete(
     }
     checkpoint(Step::Deleted)?;
     if safe_capture_directory(root, directory)? {
+        // The folder copy's stage, if an export was under way, goes with the recording.
+        crate::completion::remove_export_stage(directory);
         for name in [
             PART_FILE,
             crate::CLIP_FILE,
             "meta.txt",
-            "export.pending",
-            "thumb.png",
-            "thumb.pending.png",
-            "thumb.unavailable",
+            crate::completion::PENDING,
+            crate::completion::THUMBNAIL,
+            crate::completion::THUMBNAIL_TEMP,
+            crate::completion::THUMBNAIL_FAILURES,
+            crate::completion::LEGACY_THUMBNAIL_MARKER,
             crate::verified_rewrite::RECEIPT,
         ] {
             let file = directory.join(name);

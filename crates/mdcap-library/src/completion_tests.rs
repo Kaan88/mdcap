@@ -106,6 +106,7 @@ impl Fixture {
 
     fn run(&self, free: u64) -> io::Result<ExportOutcome> {
         export_recording(
+            &ExportLock::acquire(&self.root)?,
             &self.root,
             &self.dir,
             self.id,
@@ -133,6 +134,7 @@ impl Fixture {
         checkpoint: impl FnMut(Step) -> io::Result<()>,
     ) -> io::Result<ExportOutcome> {
         export_with(
+            &ExportLock::acquire(&self.root)?,
             &self.root,
             &self.dir,
             self.id,
@@ -201,7 +203,7 @@ impl Fixture {
         let intent = Intent {
             target: target.into(),
             identity,
-            ..Intent::staging(self.id)
+            ..Intent::staging(self.id, &self.dest)
         };
         fs::write(self.pending(), intent.encode()).unwrap();
     }
@@ -337,7 +339,7 @@ fn an_incomplete_stage_is_removed_and_made_again() {
         fs::create_dir_all(&f.dest).unwrap();
         fs::write(f.stage(), b"interrupted copy").unwrap();
         if named {
-            fs::write(f.pending(), Intent::staging(f.id).encode()).unwrap();
+            fs::write(f.pending(), Intent::staging(f.id, &f.dest).encode()).unwrap();
         }
         assert!(matches!(f.run(PLENTY).unwrap(), ExportOutcome::Exported(_)));
         assert_eq!(f.files(), ["clip.mp4"]);
@@ -370,7 +372,7 @@ fn the_intent_names_the_stage_before_the_stage_exists() {
             let written = Intent::parse(&fs::read_to_string(f.pending())?)
                 .unwrap()
                 .expect("the intent is written before the copy");
-            assert_eq!(written, Intent::staging(f.id));
+            assert_eq!(written, Intent::staging(f.id, &f.dest));
             assert!(!f.stage().exists(), "the stage must not exist yet");
         }
         Ok(())
@@ -598,24 +600,13 @@ fn two_exports_of_one_clip_wait_for_each_other_and_copy_once() {
 }
 
 #[test]
-fn a_busy_export_lock_or_journal_times_out_and_changes_nothing() {
+fn a_busy_export_lock_is_reported_and_a_busy_journal_times_out_changing_nothing() {
     let f = Fixture::new();
-    let lease = f.root.join("tmp").join(format!("{}.export.lock", f.id));
-    let held = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lease)
-        .unwrap();
-    held.lock().unwrap();
-    let brief = Duration::from_millis(50);
-    let error = f
-        .export_waiting(&Space(PLENTY, true), no_identity, brief, |_| Ok(()))
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let held = ExportLock::try_acquire(&f.root).unwrap().unwrap();
+    assert!(ExportLock::try_acquire(&f.root).unwrap().is_none());
     drop(held);
 
+    let brief = Duration::from_millis(50);
     let journal = crate::open_journal_lock(&f.root).unwrap();
     journal.lock().unwrap();
     let error = f
@@ -629,6 +620,125 @@ fn a_busy_export_lock_or_journal_times_out_and_changes_nothing() {
     assert_eq!(f.files(), Vec::<String>::new());
     assert!(matches!(f.run(PLENTY).unwrap(), ExportOutcome::Exported(_)));
     assert_eq!(f.files(), ["clip.mp4"]);
+}
+
+#[test]
+fn exports_of_two_recordings_run_one_at_a_time() {
+    let f = Fixture::new();
+    let other_id = finished(&f.root, Fields::default());
+    let other_dir = crate::recording_clip(&f.root, other_id)
+        .unwrap()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let (space, entered, release) = blocking();
+    let f = &f;
+    std::thread::scope(|scope| {
+        let first = scope.spawn(move || f.export(&space, no_identity, |_| Ok(())));
+        // The first export is in its space check and holds the library's export lock.
+        entered.wait();
+        let second = scope.spawn(|| {
+            export_recording(
+                &ExportLock::acquire(&f.root)?,
+                &f.root,
+                &other_dir,
+                other_id,
+                &f.dest,
+                "other",
+                &Space(PLENTY, true),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!second.is_finished(), "two copies never count on the same space");
+        release.wait();
+        assert!(matches!(first.join().unwrap().unwrap(), ExportOutcome::Exported(_)));
+        assert!(matches!(second.join().unwrap().unwrap(), ExportOutcome::Exported(_)));
+    });
+    assert_eq!(f.files(), ["clip.mp4", "other.mp4"]);
+}
+
+#[test]
+fn space_taken_during_the_copy_drops_the_stage_and_stays_pending() {
+    /// Room at the start, none once the copy has begun.
+    struct Shrinking(AtomicU32);
+    impl FreeSpace for Shrinking {
+        fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+            Ok(if self.0.fetch_add(1, Ordering::SeqCst) == 0 { PLENTY } else { 0 })
+        }
+    }
+    let f = Fixture::new();
+    let space = Shrinking(AtomicU32::new(0));
+    assert_eq!(
+        f.export(&space, no_identity, |_| Ok(())).unwrap(),
+        ExportOutcome::Pending
+    );
+    assert!(space.0.load(Ordering::SeqCst) >= 2, "the copy checked the space again");
+    assert!(f.files().is_empty(), "{:?}", f.files());
+    assert!(f.pending().is_file());
+    assert_eq!(f.exported(), 0);
+    assert!(matches!(f.run(PLENTY).unwrap(), ExportOutcome::Exported(_)));
+}
+
+#[test]
+fn a_discard_removes_the_stage_of_an_export_under_way() {
+    let f = Fixture::new();
+    // Interrupted with the whole stage kept: the intent names it and its folder.
+    let _ = f.export(&Space(PLENTY, true), no_identity, crash_at(Step::Target));
+    assert_eq!(f.files(), [stage_name(&f)]);
+    {
+        let _lock = crate::recording::lock_journal(&f.root).unwrap();
+        remove_export_stage(&f.dir);
+    }
+    assert!(f.files().is_empty(), "{:?}", f.files());
+}
+
+#[test]
+fn the_sweep_removes_only_stages_no_intent_owns() {
+    let f = Fixture::new();
+    let _ = f.export(&Space(PLENTY, true), no_identity, crash_at(Step::Target));
+    // A stage whose recording is gone, and one of a recording that owes nothing.
+    let gone = format!(".mdcap-export-{}.tmp", CaptureId::new(5, 0));
+    fs::write(f.dest.join(&gone), b"left").unwrap();
+    let done = finished(&f.root, Fields::default());
+    let done_stage = format!(".mdcap-export-{done}.tmp");
+    fs::write(f.dest.join(&done_stage), b"left").unwrap();
+    fs::remove_file(
+        crate::recording_clip(&f.root, done)
+            .unwrap()
+            .unwrap()
+            .with_file_name(PENDING),
+    )
+    .unwrap();
+    fs::write(f.dest.join("mine.mp4"), b"user file").unwrap();
+    let lock = ExportLock::acquire(&f.root).unwrap();
+    assert_eq!(sweep_export_stages(&lock, &f.root, &f.dest).unwrap(), 2);
+    drop(lock);
+    let mut expected = vec![stage_name(&f), String::from("mine.mp4")];
+    expected.sort();
+    assert_eq!(f.files(), expected);
+    // The owned stage is still renamed by the next export.
+    assert!(matches!(f.run(PLENTY).unwrap(), ExportOutcome::Exported(_)));
+    assert_eq!(f.files(), ["clip.mp4", "mine.mp4"]);
+}
+
+#[test]
+fn the_intent_is_marked_again_only_for_a_recording_still_owed() {
+    let f = Fixture::new();
+    fs::remove_file(f.pending()).unwrap();
+    ensure_export_pending(&f.root, &f.dir, f.id).unwrap();
+    assert!(f.pending().is_file());
+    assert!(matches!(f.run(PLENTY).unwrap(), ExportOutcome::Exported(_)));
+    // Exported: a second chance writes nothing.
+    ensure_export_pending(&f.root, &f.dir, f.id).unwrap();
+    assert!(!f.pending().exists());
+    // Discarded: neither.
+    let g = Fixture::new();
+    fs::remove_file(g.pending()).unwrap();
+    fs::create_dir_all(g.root.join("tmp")).unwrap();
+    fs::write(crate::recording::discard_intent_path(&g.root, g.id), b"").unwrap();
+    ensure_export_pending(&g.root, &g.dir, g.id).unwrap();
+    assert!(!g.pending().exists());
 }
 
 // ---- Retry passes ----
@@ -659,7 +769,7 @@ fn pending_work_lists_thumbnails_and_copies_apart() {
     assert_eq!(f.owed(), [(true, true)]);
     fs::write(f.dir.join(THUMBNAIL), b"frame").unwrap();
     assert_eq!(f.owed(), [(true, false)]);
-    mark_thumbnail_unavailable(&f.dir).unwrap();
+    note_thumbnail_failure(&f.root, &f.dir, f.id).unwrap();
     assert_eq!(f.owed(), [(true, false)]);
 
     let folder = |id| {
@@ -674,8 +784,15 @@ fn pending_work_lists_thumbnails_and_copies_apart() {
     let old = finished(&f.root, Fields::default());
     fs::remove_file(folder(old).join(PENDING)).unwrap();
     assert_eq!(owed(&f.root, old), [(false, true)]);
-    // Once a retry has failed to get its thumbnail too, nothing is owed.
-    mark_thumbnail_unavailable(&folder(old)).unwrap();
+    // A marker of an earlier build, written after one failure, is ignored.
+    fs::write(folder(old).join(LEGACY_THUMBNAIL_MARKER), b"").unwrap();
+    assert_eq!(owed(&f.root, old), [(false, true)]);
+    // The thumbnail is asked for again until it has failed three times.
+    for _ in 1..THUMBNAIL_ATTEMPTS {
+        note_thumbnail_failure(&f.root, &folder(old), old).unwrap();
+        assert_eq!(owed(&f.root, old), [(false, true)]);
+    }
+    note_thumbnail_failure(&f.root, &folder(old), old).unwrap();
     assert_eq!(owed(&f.root, old), Vec::<(bool, bool)>::new());
 
     // A recording still in progress is left alone, whatever lies in its folder.
@@ -729,7 +846,16 @@ fn export_reaches_a_folder_past_max_path() {
     let deep = f.root.join("a".repeat(120)).join("b".repeat(120));
     assert!(deep.as_os_str().len() > 260, "{}", deep.display());
     let outcome =
-        export_recording(&f.root, &f.dir, f.id, &deep, "clip", &Space(PLENTY, true)).unwrap();
+        export_recording(
+            &ExportLock::acquire(&f.root).unwrap(),
+            &f.root,
+            &f.dir,
+            f.id,
+            &deep,
+            "clip",
+            &Space(PLENTY, true),
+        )
+        .unwrap();
     let ExportOutcome::Exported(path) = outcome else {
         panic!("not exported: {outcome:?}")
     };
@@ -760,8 +886,11 @@ fn an_intent_round_trips_and_refuses_anything_but_plain_file_names() {
     let id = CaptureId::new(1733311333000, 7);
     assert_eq!(Intent::parse("pending\n").unwrap(), None);
     assert_eq!(Intent::parse("").unwrap(), None);
-    let staging = Intent::staging(id);
+    let staging = Intent::staging(id, Path::new(r"C:\Users\me\Videos\Screen Recordings"));
     assert_eq!(Intent::parse(&staging.encode()).unwrap(), Some(staging.clone()));
+    // An intent of an earlier build names no folder; it still reads.
+    let older = Intent::parse(".mdcap-export-x.tmp\n\n0\n0\n").unwrap().unwrap();
+    assert_eq!(older.destination, None);
     let named = Intent {
         target: String::from("clip (2).mp4"),
         identity: (7, 9),
@@ -782,6 +911,7 @@ fn an_intent_round_trips_and_refuses_anything_but_plain_file_names() {
         "stage\n\n0\n0\n",
         ".mdcap-a.tmp\nb\nx\n0\n",
         ".mdcap-a.tmp\nb\n0\n",
+        ".mdcap-a.tmp\n\n0\n0\nC:\\v\nmore\n",
     ] {
         assert!(Intent::parse(bad).is_err(), "{bad:?}");
     }
@@ -846,4 +976,38 @@ fn a_name_taken_before_the_rename_is_skipped() {
     assert_eq!(fs::read(path).unwrap(), CLIP);
     assert_eq!(f.files(), ["clip (2).mp4", "clip.mp4"]);
     assert_eq!(f.exported(), 1);
+}
+
+// ---- Thumbnails ----
+
+#[test]
+fn the_shell_is_given_paths_without_the_verbatim_prefix() {
+    let text = |path: &str| {
+        let wide = crate::thumbnail::shell_path(Path::new(path)).unwrap();
+        String::from_utf16(&wide[..wide.len() - 1]).unwrap()
+    };
+    assert_eq!(text(r"\\?\C:\lib\clip.mp4"), r"C:\lib\clip.mp4");
+    assert_eq!(text(r"\\?\UNC\server\share\clip.mp4"), r"\\server\share\clip.mp4");
+    assert_eq!(text(r"C:\lib\clip.mp4"), r"C:\lib\clip.mp4");
+    assert_eq!(text(r"\\server\share\clip.mp4"), r"\\server\share\clip.mp4");
+    // A relative path is made absolute, never verbatim.
+    let relative = text("clip.mp4");
+    assert!(Path::new(&relative).is_absolute() && !relative.starts_with(r"\\?\"), "{relative}");
+}
+
+#[test]
+fn a_real_clip_gets_a_real_frame_through_a_verbatim_library_path() {
+    let f = Fixture::new();
+    let movie = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4");
+    fs::copy(&movie, f.dir.join(CLIP_FILE)).unwrap();
+    // `canonicalize` gives `\\?\C:\...`, the form the shell's parser refuses.
+    let root = f.root.canonicalize().unwrap();
+    let dir = f.dir.canonicalize().unwrap();
+    assert!(dir.to_string_lossy().starts_with(r"\\?\"));
+    crate::recording_thumbnail(&root, &dir, f.id).unwrap();
+    let png = fs::read(f.dir.join(THUMBNAIL)).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 100, "{}", png.len());
+    assert!(!f.dir.join(THUMBNAIL_TEMP).exists());
+    assert_eq!(f.owed(), [(true, false)]);
 }

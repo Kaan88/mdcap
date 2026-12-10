@@ -90,15 +90,16 @@ fn one_completion_runs_the_frame_the_copy_and_the_editor_in_order() {
         true,
         false,
         || ran.step("frame", Ok(())),
+        || ran.step("editor", Ok(())),
         || {
             ran.step(
                 "copy",
                 Ok(ExportOutcome::Exported(PathBuf::from("copy"))),
             )
         },
-        || ran.step("editor", Ok(())),
     );
-    assert_eq!(ran.0.borrow().as_slice(), ["frame", "copy", "editor"]);
+    // The editor never waits for a copy that can take minutes.
+    assert_eq!(ran.0.borrow().as_slice(), ["frame", "editor", "copy"]);
     assert!(notices.is_empty());
     assert!(lines.borrow().is_empty(), "nothing failed, nothing is logged");
 }
@@ -111,8 +112,8 @@ fn a_frame_that_cannot_be_made_is_logged_and_never_shown() {
         true,
         false,
         || Err(io::Error::other("no thumbnail handler")),
-        || Ok(ExportOutcome::Exported(PathBuf::from("copy"))),
         || Ok(()),
+        || Ok(ExportOutcome::Exported(PathBuf::from("copy"))),
     );
     assert!(notices.is_empty(), "a thumbnail is not worth a notice");
     assert_eq!(*lines.borrow(), ["thumbnail: no thumbnail handler"]);
@@ -125,8 +126,8 @@ fn an_existing_frame_is_not_made_again() {
         false,
         true,
         || panic!("the clip already has a frame"),
-        || Ok(ExportOutcome::Exported(PathBuf::from("copy"))),
         || panic!("no editor was wanted"),
+        || Ok(ExportOutcome::Exported(PathBuf::from("copy"))),
     );
     assert!(notices.is_empty());
 }
@@ -140,8 +141,8 @@ fn low_space_is_pending_with_one_notice_and_the_editor_still_opens() {
         true,
         true,
         || Ok(()),
-        || Ok(ExportOutcome::Pending),
         || ran.step("editor", Ok(())),
+        || Ok(ExportOutcome::Pending),
     );
     assert_eq!(notices, [Notice::LowSpace]);
     assert_eq!(ran.0.borrow().as_slice(), ["editor"]);
@@ -156,8 +157,8 @@ fn a_failed_copy_is_logged_with_one_plain_notice() {
         false,
         true,
         || Ok(()),
-        || Err(io::Error::other("folder denied")),
         || Ok(()),
+        || Err(io::Error::other("folder denied")),
     );
     assert_eq!(notices, [Notice::Failed]);
     assert_eq!(*lines.borrow(), ["folder copy: folder denied"]);
@@ -171,8 +172,8 @@ fn low_space_and_a_failed_editor_still_raise_one_notice() {
         true,
         true,
         || Ok(()),
-        || Ok(ExportOutcome::Pending),
         || Err(io::Error::other("no editor")),
+        || Ok(ExportOutcome::Pending),
     );
     assert_eq!(notices, [Notice::LowSpace], "one plain notice, never two");
     assert_eq!(lines.borrow().len(), 2);
@@ -186,8 +187,8 @@ fn a_recording_that_needs_no_copy_is_not_a_failure() {
         false,
         true,
         || Ok(()),
-        || Ok(ExportOutcome::NotPending),
         || Ok(()),
+        || Ok(ExportOutcome::NotPending),
     );
     assert!(notices.is_empty());
     assert!(lines.borrow().is_empty());
@@ -202,8 +203,8 @@ fn an_editor_that_cannot_open_is_only_logged() {
         true,
         true,
         || Ok(()),
-        || Ok(ExportOutcome::Exported(PathBuf::from("copy"))),
         || Err(io::Error::other("no editor")),
+        || Ok(ExportOutcome::Exported(PathBuf::from("copy"))),
     );
     assert!(notices.is_empty());
     assert_eq!(*lines.borrow(), ["editor: no editor"]);

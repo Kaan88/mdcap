@@ -2,10 +2,14 @@
 //!
 //! The recorder journals `Finished` with the intent `export.pending`, reports the recording as
 //! published and exits. On the way it starts this process detached and never waits for it, so
-//! the next recording can start at once. The process makes the clip's thumbnail, copies the
-//! clip to the user's Videos folder and opens the editor. Each step is independent: a frame
-//! that cannot be made is only logged, a copy that cannot be made now stays pending for the
-//! next time a recording starts, and the editor opens whatever the copy did.
+//! the next recording can start at once. The process makes the clip's thumbnail, opens the
+//! editor and then copies the clip to the user's Videos folder, so the editor never waits for
+//! a long copy. Each step is independent: a frame that cannot be made is only logged, a copy
+//! that cannot be made now stays pending for the next time a recording starts.
+//!
+//! Every process here is started outside the starter's job where the job allows it, with no
+//! inherited handle: a recovery pass started by the tray would otherwise have its completions
+//! killed with it, and a caller reading the recovery's output would wait for them.
 //!
 //! Usage: `mdcap-app complete --library <dir> (--id <id> | --retry) [--instance <name>]`
 //!
@@ -19,21 +23,17 @@
 //! Failures are appended to `<library>/completion.log`: a detached process has no standard
 //! output to write to.
 
-use mdcap_library::{ExportOutcome, SystemFreeSpace, THUMBNAIL};
+use mdcap::sys::child::{Priority, Process};
+use mdcap_library::{ExportLock, ExportOutcome, SystemFreeSpace, THUMBNAIL};
 use mdcap_model::ids::CaptureId;
 use mdcap_proto::{args, exit};
 use std::{
     ffi::OsString,
     io,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     time::Duration,
 };
 
-/// No console, and below normal priority: completion must not slow a recording.
-const DETACHED: u32 = 0x0000_0008;
-const BELOW_NORMAL: u32 = 0x0000_4000;
 /// How long the shell has to give a frame before its process is ended.
 const FRAME_LIMIT: Duration = Duration::from_secs(3);
 /// Frames one retry pass asks for at most, so a library of clips without one (recorded
@@ -98,7 +98,7 @@ pub(crate) fn spawn(
     id: CaptureId,
     instance: Option<&str>,
     editor: bool,
-) -> io::Result<Child> {
+) -> io::Result<Process> {
     let mut job = vec![String::from("--id"), id.to_text()];
     if !editor {
         job.push(String::from("--no-editor"));
@@ -107,23 +107,25 @@ pub(crate) fn spawn(
 }
 
 /// Starts one retry pass, each time a recorder starts.
-pub(crate) fn spawn_retry(root: &Path, instance: Option<&str>) -> io::Result<Child> {
+pub(crate) fn spawn_retry(root: &Path, instance: Option<&str>) -> io::Result<Process> {
     start(root, instance, &[String::from("--retry")])
 }
 
-fn start(root: &Path, instance: Option<&str>, job: &[String]) -> io::Result<Child> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.arg(args::COMPLETE).arg("--library").arg(root);
+/// A completion child, at below normal priority: completion must not slow a recording.
+fn start(root: &Path, instance: Option<&str>, job: &[String]) -> io::Result<Process> {
+    let mut arguments = vec![String::from(args::COMPLETE), String::from("--library"), text(root)?];
     if let Some(instance) = instance {
-        command.arg("--instance").arg(instance);
+        arguments.extend([String::from("--instance"), String::from(instance)]);
     }
-    command
-        .args(job)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(DETACHED | BELOW_NORMAL)
-        .spawn()
+    arguments.extend_from_slice(job);
+    Process::start(&std::env::current_exe()?, &arguments, Priority::Background, false)
+}
+
+/// A path as a command-line argument.
+fn text(path: &Path) -> io::Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "The path is not Unicode"))
 }
 
 /// What the recorder calls once a recording is published: start the completion process, which
@@ -157,8 +159,13 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = OsString>) -> i32 {
             .and_then(|directory| mdcap_library::recording_thumbnail(&root, &directory, id)),
         Job::One(id) => Settings::new(&root, instance, opens_editor).and_then(|settings| {
             let directory = folder(&root, id)?;
-            let make_frame = |id| frame(&root, id, settings.instance.as_deref());
-            let open_editor = |id| editor(&root, id);
+            let make_frame = |id| {
+                frame(&root, id, settings.instance.as_deref()).inspect_err(|_| {
+                    // Counted like a retry's failure, so the attempts stay bounded.
+                    let _ = mdcap_library::note_thumbnail_failure(&root, &directory, id);
+                })
+            };
+            let open_editor = |id| editor(&root, id, settings.instance.as_deref());
             complete(&root, &directory, id, &settings, &make_frame, &open_editor)
         }),
         Job::Retry => {
@@ -219,7 +226,7 @@ fn folder(root: &Path, id: CaptureId) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other(format!("Recording {id} is not in the library")))
 }
 
-/// Completes one recording in order: the frame, the folder copy, then the editor.
+/// Completes one recording in order: the frame, the editor, then the folder copy.
 fn complete(
     root: &Path,
     directory: &Path,
@@ -233,9 +240,16 @@ fn complete(
         settings.editor,
         directory.join(THUMBNAIL).is_file(),
         || frame(id),
-        // The finish writes the intent; this is a second chance when that write failed.
-        || mdcap_library::mark_export_pending(directory).and_then(|()| export(root, directory, id, settings)),
         || editor(id),
+        || {
+            // The finish writes the intent; this is a second chance when that write failed,
+            // taken under the journal lock and only for a recording still owed its copy.
+            mdcap_library::ensure_export_pending(root, directory, id)?;
+            // Waits while another export runs: that one is working, not stuck, and a false
+            // "could not copy" would be worse than a late copy.
+            let lock = ExportLock::acquire(root)?;
+            export(&lock, root, directory, id, settings)
+        },
     );
     for notice in notices.drain(..) {
         notify(settings.instance.as_deref(), notice);
@@ -244,18 +258,22 @@ fn complete(
 }
 
 /// The order of one completion, with each step given as a function so the order can be
-/// tested: the frame, the copy, then the editor. Returns at most one notice, and only for the
-/// copy: a frame or an editor that cannot be made is only logged.
+/// tested: the frame (at most a few seconds), the editor, then the copy, which may take
+/// minutes at background priority. Returns at most one notice, and only for the copy: a frame
+/// or an editor that cannot be made is only logged.
 fn coordinate(
     log: &impl Fn(&str),
     editor_wanted: bool,
     thumbnail_exists: bool,
     frame: impl FnOnce() -> io::Result<()>,
-    export: impl FnOnce() -> io::Result<ExportOutcome>,
     editor: impl FnOnce() -> io::Result<()>,
+    export: impl FnOnce() -> io::Result<ExportOutcome>,
 ) -> Vec<Notice> {
     if !thumbnail_exists && let Err(error) = frame() {
         log(&format!("thumbnail: {error}"));
+    }
+    if editor_wanted && let Err(error) = editor() {
+        log(&format!("editor: {error}"));
     }
     let notice = match export() {
         Ok(ExportOutcome::Exported(_) | ExportOutcome::NotPending) => None,
@@ -268,17 +286,21 @@ fn coordinate(
             Some(Notice::Failed)
         }
     };
-    if editor_wanted && let Err(error) = editor() {
-        log(&format!("editor: {error}"));
-    }
     notice.into_iter().collect()
 }
 
-fn export(root: &Path, directory: &Path, id: CaptureId, settings: &Settings) -> io::Result<ExportOutcome> {
+fn export(
+    lock: &ExportLock,
+    root: &Path,
+    directory: &Path,
+    id: CaptureId,
+    settings: &Settings,
+) -> io::Result<ExportOutcome> {
     let capture = mdcap_library::capture_by_id(root, id)?
         .ok_or_else(|| io::Error::other("Recording missing from the journal"))?;
     let stem = mdcap_library::recording_export_stem(&capture)?;
     mdcap_library::export_recording(
+        lock,
         root,
         directory,
         id,
@@ -291,84 +313,110 @@ fn export(root: &Path, directory: &Path, id: CaptureId, settings: &Settings) -> 
 /// One pass over what earlier completions left undone. A failure with one recording is logged
 /// and the pass goes on.
 fn retry(root: &Path, settings: &Settings) -> io::Result<()> {
-    let mut frames = 0;
-    for pending in mdcap_library::pending_completions(root)? {
-        // A pass asks the shell for a few frames only; the rest wait for a later pass.
-        if pending.thumbnail && frames < RETRY_FRAMES {
-            frames += 1;
-            // One attempt under a time limit. A second failure is recorded, so a clip the
-            // shell can never frame is not asked for at every start.
-            if let Err(error) = frame(root, pending.id, settings.instance.as_deref()) {
-                log(root, &format!("{}: thumbnail: {error}", pending.id));
-                if let Err(error) = mdcap_library::mark_thumbnail_unavailable(&pending.directory) {
-                    log(root, &format!("{}: thumbnail marker: {error}", pending.id));
-                }
+    let pending = mdcap_library::pending_completions(root)?;
+    // A pass asks the shell for a few frames only; the rest wait for a later pass.
+    for pending in pending
+        .iter()
+        .filter(|pending| pending.thumbnail)
+        .take(RETRY_FRAMES)
+    {
+        if let Err(error) = frame(root, pending.id, settings.instance.as_deref()) {
+            log(root, &format!("{}: thumbnail: {error}", pending.id));
+            // Counted, so a clip the shell can never frame is not asked for at every start.
+            if let Err(error) =
+                mdcap_library::note_thumbnail_failure(root, &pending.directory, pending.id)
+            {
+                log(root, &format!("{}: thumbnail count: {error}", pending.id));
             }
         }
-        // Only an intent that already exists is carried out; none is written here.
-        if pending.export
-            && let Err(error) = export(root, &pending.directory, pending.id, settings)
-        {
-            log(root, &format!("{}: pending folder copy: {error}", pending.id));
+    }
+    // Copies wait while another export runs (it does the work) and while a recording is
+    // being made (it needs the space and the disk).
+    let Some(lock) = ExportLock::try_acquire(root)? else {
+        return Ok(());
+    };
+    if mdcap_library::recording_in_progress(root)? {
+        return Ok(());
+    }
+    // Only an intent that already exists is carried out; none is written here.
+    for pending in pending.iter().filter(|pending| pending.export) {
+        if mdcap_library::recording_in_progress(root)? {
+            break;
         }
+        match export(&lock, root, &pending.directory, pending.id, settings) {
+            Ok(ExportOutcome::Pending) => {
+                log(root, &format!("{}: pending folder copy: still not enough space", pending.id));
+            }
+            Ok(_) => {}
+            Err(error) => log(root, &format!("{}: pending folder copy: {error}", pending.id)),
+        }
+    }
+    if let Err(error) = mdcap_library::sweep_export_stages(&lock, root, &settings.destination) {
+        log(root, &format!("leftover copies: {error}"));
     }
     Ok(())
 }
 
 /// Asks for one frame in a child process and ends that process when the shell takes too long.
+/// A failure is counted against the clip, so its retries are bounded.
 fn frame(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> {
     let job = [
         String::from("--thumbnail"),
         String::from("--id"),
         id.to_text(),
     ];
-    let mut child = start(root, instance, &job)?;
-    let finished = mdcap::sys::child::wait_exit(&child, FRAME_LIMIT)?;
-    if !finished {
-        let _ = child.kill();
-        let _ = child.wait();
+    let child = start(root, instance, &job)?;
+    if !child.wait(FRAME_LIMIT)? {
+        child.kill();
+        let _ = child.wait(FRAME_LIMIT);
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "the shell gave no frame in time",
         ));
     }
-    match child.wait()?.success() {
-        true => Ok(()),
-        false => Err(io::Error::other("no frame; see the completion log")),
+    match child.exit_code()? {
+        0 => Ok(()),
+        _ => Err(io::Error::other("no frame; see the completion log")),
     }
 }
 
-/// Opens the recording in the editor, in a process of its own that inherits no handles.
-fn editor(root: &Path, id: CaptureId) -> io::Result<()> {
-    let child = Command::new(std::env::current_exe()?)
-        .arg(args::UI)
-        .arg("--open")
-        .arg(id.to_text())
-        .arg("--library")
-        .arg(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(DETACHED)
-        .spawn()?;
-    // Let the editor come to the front, when this process may hand that right on.
-    mdcap::sys::single::allow_foreground(child.id());
-    Ok(())
+/// Opens the recording in the editor at normal priority (this process runs below it), in a
+/// process of its own that inherits no handle. It is started suspended so the resident, which
+/// holds the right to bring a window to the front after the stop hotkey, can hand that right
+/// to it before its window exists; this process, started in the background, has none to give.
+fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> {
+    let arguments = [
+        String::from(args::UI),
+        String::from("--open"),
+        id.to_text(),
+        String::from("--library"),
+        text(root)?,
+    ];
+    let mut child =
+        Process::start(&std::env::current_exe()?, &arguments, Priority::Normal, true)?;
+    request(instance, &mdcap::args::Request::Foreground(child.pid));
+    mdcap::sys::single::allow_foreground(child.pid);
+    child.resume()
 }
 
-/// Asks the resident to show a completion notice. A test instance has no resident to ask.
+/// Asks the resident to show a completion notice.
 fn notify(instance: Option<&str>, notice: Notice) {
-    use mdcap::{
-        args::{self, Request},
-        sys::single,
-    };
+    use mdcap::args::Request;
+    request(
+        instance,
+        &match notice {
+            Notice::LowSpace => Request::CompletionLowSpace,
+            Notice::Failed => Request::CompletionFailed,
+        },
+    );
+}
+
+/// Sends a request to the resident of this instance, when it runs. A test instance has none.
+fn request(instance: Option<&str>, request: &mdcap::args::Request) {
+    use mdcap::{args, sys::single};
     let (_, title) = args::names(instance);
-    let request = match notice {
-        Notice::LowSpace => Request::CompletionLowSpace,
-        Notice::Failed => Request::CompletionFailed,
-    };
     if let Some(window) = single::find(&title, 0) {
-        let _ = single::send(window, &request);
+        let _ = single::send(window, request);
     }
 }
 

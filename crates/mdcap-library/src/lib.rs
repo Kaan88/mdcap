@@ -2111,15 +2111,14 @@ fn publish(temp: &Path, path: &Path, replace: bool) -> io::Result<()> {
         },
         core::PCWSTR,
     };
-    let temp = temp.canonicalize()?;
+    // Absolute `\\?\` forms reach past `MAX_PATH`. Where one cannot be made (a folder that
+    // denies the walk) the paths are used as given, which is what the rename always did.
+    let temp = temp.canonicalize().unwrap_or_else(|_| temp.to_path_buf());
     let path = path
         .parent()
-        .ok_or_else(|| io::Error::other("Destination has no parent"))?
-        .canonicalize()?
-        .join(
-            path.file_name()
-                .ok_or_else(|| io::Error::other("Destination has no name"))?,
-        );
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(path.file_name())
+        .map_or_else(|| path.to_path_buf(), |(parent, name)| parent.join(name));
     let temp: Vec<_> = temp.as_os_str().encode_wide().chain([0]).collect();
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     if temp[..temp.len() - 1].contains(&0) || path[..path.len() - 1].contains(&0) {
@@ -2180,8 +2179,10 @@ mod recovery;
 pub use recovery::{RecordingRecovery, RecoveredRecording, recover_recordings};
 mod completion;
 pub use completion::{
-    ExportOutcome, PENDING, PendingCompletion, THUMBNAIL, THUMBNAIL_UNAVAILABLE, completion_log,
-    export_recording, mark_export_pending, mark_thumbnail_unavailable, pending_completions,
+    ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,
+    THUMBNAIL_ATTEMPTS, THUMBNAIL_FAILURES, completion_log, ensure_export_pending,
+    export_recording, mark_export_pending, note_thumbnail_failure, pending_completions,
+    recording_in_progress, sweep_export_stages,
 };
 mod recording;
 mod verified_rewrite;

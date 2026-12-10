@@ -17,9 +17,16 @@
 //! again. File IDs are compared only on volumes that keep them across a rename.
 //!
 //! The journal lock is never held across the copy, its sync or the space check, so a
-//! screenshot never waits on an export. A lock of the recording's own (`tmp/<id>.export.lock`)
-//! serializes the exporters of one clip. A copy is attempted only while `export.pending`
+//! screenshot never waits on an export. One library-wide lock (`tmp/export.lock`, an
+//! [`ExportLock`]) runs exports one at a time, so two copies never count on the same free
+//! space; the copy also checks the space again as it goes and gives up to `Pending` when a
+//! recording or anything else takes it. A copy is attempted only while `export.pending`
 //! exists, so a recording finished before this step existed is never copied.
+//!
+//! Where a volume gives no file ID that survives a rename (FAT, exFAT), a final file is taken
+//! for this export's copy by its name and its length alone. A file of exactly the clip's
+//! length put at that name by someone else between the rename and an interruption would be
+//! taken for the copy; the window is the few milliseconds before `Exported` is journaled.
 //!
 //! Completion failures are appended to `<library>/completion.log`: completion runs where
 //! nothing reads a standard error.
@@ -47,15 +54,23 @@ pub const PENDING: &str = "export.pending";
 pub const THUMBNAIL: &str = "thumb.png";
 /// The thumbnail's temporary while it is written.
 pub const THUMBNAIL_TEMP: &str = "thumb.pending.png";
-/// Written when a retry could not get a thumbnail, so no later pass asks again.
-pub const THUMBNAIL_UNAVAILABLE: &str = "thumb.unavailable";
+/// How many times getting a clip's thumbnail has failed; after [`THUMBNAIL_ATTEMPTS`] no pass
+/// asks again.
+pub const THUMBNAIL_FAILURES: &str = "thumb.attempts";
+/// The marker an earlier build wrote after one failure. It is ignored, so those clips are asked
+/// for a frame again; a discard still removes it.
+pub const LEGACY_THUMBNAIL_MARKER: &str = "thumb.unavailable";
+/// Failed attempts at a thumbnail before a clip is left without one.
+pub const THUMBNAIL_ATTEMPTS: u32 = 3;
 /// Where completion writes what went wrong.
 const LOG: &str = "completion.log";
-/// The extension of a recording's export lock in `tmp`.
-const LEASE: &str = "export.lock";
+/// The library's export lock in `tmp`.
+const EXPORT_LOCK: &str = "export.lock";
 
-/// How long an export waits for the journal lock, and for another export of its recording.
+/// How long an export waits for the journal lock.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// The copy checks the free space again after this many chunks, and once at its end.
+const SPACE_CHECK_CHUNKS: u64 = 64;
 /// Left free on another volume after the copy, so the folder is not filled to its last byte.
 const OTHER_VOLUME_MARGIN: u64 = 64 << 20;
 /// Final names tried before the copy is given up.
@@ -72,7 +87,7 @@ const _: () = assert!(START_FREE_BYTES >= crate::LOW_DISK_BYTES);
 pub enum ExportOutcome {
     /// The copy is complete and journaled: this is the file in the folder.
     Exported(PathBuf),
-    /// Still pending: the folder's volume has not room for the copy.
+    /// Still pending: the folder's volume has not room for the copy, or lost it during it.
     Pending,
     /// The recording has no `export.pending`: nothing asked for a copy.
     NotPending,
@@ -85,7 +100,7 @@ pub struct PendingCompletion {
     pub directory: PathBuf,
     /// `export.pending` is there: the folder copy is still owed.
     pub export: bool,
-    /// No thumbnail yet, and no retry has failed to get one.
+    /// No thumbnail yet, and fewer than [`THUMBNAIL_ATTEMPTS`] attempts have failed.
     pub thumbnail: bool,
 }
 
@@ -143,18 +158,47 @@ pub fn mark_export_pending(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Records that a retry could not get a clip's thumbnail, so no later pass asks again.
-pub fn mark_thumbnail_unavailable(directory: &Path) -> io::Result<()> {
-    match write_through(
-        directory,
-        &directory.join(THUMBNAIL_UNAVAILABLE),
-        b"",
-        false,
-        false,
-    ) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        written => written,
+/// Counts one failed attempt at a clip's thumbnail. Written under the journal lock and only
+/// while the recording is still finished and not discarded, so nothing is written into a
+/// capture that a discard is removing.
+pub fn note_thumbnail_failure(root: &Path, directory: &Path, id: CaptureId) -> io::Result<()> {
+    let _lock = lock(root, LOCK_WAIT)?;
+    if !matches!(standing(root, id)?, Standing::Owed | Standing::Exported(_)) {
+        return Ok(());
     }
+    let failures = thumbnail_failures(directory).saturating_add(1);
+    write_through(
+        directory,
+        &directory.join(THUMBNAIL_FAILURES),
+        format!("{failures}\n").as_bytes(),
+        true,
+        false,
+    )
+}
+
+/// Failed thumbnail attempts so far; an unreadable count is taken as none.
+fn thumbnail_failures(directory: &Path) -> u32 {
+    fs::read_to_string(directory.join(THUMBNAIL_FAILURES))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The second chance for the intent a finish failed to write: under the journal lock, and only
+/// for a recording that is finished, not discarded and not yet exported.
+pub fn ensure_export_pending(root: &Path, directory: &Path, id: CaptureId) -> io::Result<()> {
+    let _lock = lock(root, LOCK_WAIT)?;
+    if matches!(standing(root, id)?, Standing::Owed) {
+        mark_export_pending(directory)?;
+    }
+    Ok(())
+}
+
+/// Whether a recording is being made in this library now (its recorder holds its lease).
+pub fn recording_in_progress(root: &Path) -> io::Result<bool> {
+    Ok(crate::unfinished_recordings(root)?
+        .iter()
+        .any(|recording| recording.leased))
 }
 
 /// One pass over the journal and the capture folders: the finished recordings whose
@@ -216,8 +260,8 @@ fn collect_pending(
                 continue;
             }
             let export = path.join(PENDING).is_file() && path.join(CLIP_FILE).is_file();
-            let thumbnail =
-                !path.join(THUMBNAIL).is_file() && !path.join(THUMBNAIL_UNAVAILABLE).is_file();
+            let thumbnail = !path.join(THUMBNAIL).is_file()
+                && thumbnail_failures(&path) < THUMBNAIL_ATTEMPTS;
             if export || thumbnail {
                 out.push(PendingCompletion {
                     id,
@@ -234,8 +278,10 @@ fn collect_pending(
 
 /// Copy a finished recording to `destination`. Call on a worker; nothing here waits on the
 /// recorder. `stem` is the file name without `.mp4`, and nothing in the folder is replaced.
-/// A copy is attempted only while `export.pending` is in the recording's folder.
+/// A copy is attempted only while `export.pending` is in the recording's folder, and only by
+/// the holder of the library's [`ExportLock`].
 pub fn export_recording(
+    lock: &ExportLock,
     root: &Path,
     directory: &Path,
     id: CaptureId,
@@ -244,6 +290,7 @@ pub fn export_recording(
     space: &dyn FreeSpace,
 ) -> io::Result<ExportOutcome> {
     export_with(
+        lock,
         root,
         directory,
         id,
@@ -259,6 +306,7 @@ pub fn export_recording(
 // The test seams (identity, wait, checkpoint) are what take this past seven arguments.
 #[allow(clippy::too_many_arguments)]
 fn export_with(
+    _exporting: &ExportLock,
     root: &Path,
     directory: &Path,
     id: CaptureId,
@@ -275,7 +323,6 @@ fn export_with(
             "Invalid recording name",
         ));
     }
-    let _lease = Lease::acquire(root, id, wait)?;
     let clip = directory.join(CLIP_FILE);
     let pending = directory.join(PENDING);
     let (length, mut intent) = {
@@ -294,7 +341,7 @@ fn export_with(
             None => {
                 // The stage is named before it can exist, so a later attempt always knows
                 // which file in the folder is this export's.
-                let intent = Intent::staging(id);
+                let intent = Intent::staging(id, destination);
                 write_intent(directory, &pending, &intent)?;
                 intent
             }
@@ -320,7 +367,12 @@ fn export_with(
                 return Ok(ExportOutcome::Pending);
             }
             stage_guard.arm(&stage);
-            stage_copy(&clip, &stage, length)?;
+            if !stage_copy(&clip, &stage, length, |left| {
+                Ok(space.free_bytes(destination)? >= left.saturating_add(margin))
+            })? {
+                // Something else took the space while the copy ran: the stage goes.
+                return Ok(ExportOutcome::Pending);
+            }
             intent.identity = identity(&File::open(&stage)?).unwrap_or(UNAVAILABLE);
         }
         checkpoint(Step::Staged)?;
@@ -352,11 +404,7 @@ fn export_with(
             if !matches!(standing, Standing::Owed) {
                 return Ok(finished_with(standing, destination, directory));
             }
-            intent = Intent {
-                target: String::new(),
-                identity: INCOMPLETE,
-                stage: intent.stage,
-            };
+            intent = Intent::staging(id, destination);
             write_intent(directory, &pending, &intent)?;
             taken.clear();
             continue;
@@ -460,20 +508,33 @@ fn journal_exported(root: &Path, id: CaptureId, target: &Path) -> io::Result<()>
 }
 
 /// Copies exactly `length` bytes into a new hidden stage and syncs it, in bounded pieces and
-/// at background I/O priority. No journal lock is held.
-fn stage_copy(clip: &Path, stage: &Path, length: u64) -> io::Result<()> {
+/// at background I/O priority. No journal lock is held. Every [`SPACE_CHECK_CHUNKS`] chunks and
+/// at the end, `room` is asked whether the volume still has room for the bytes left (and the
+/// margin); `false` when it had not and the copy stopped.
+fn stage_copy(
+    clip: &Path,
+    stage: &Path,
+    length: u64,
+    room: impl Fn(u64) -> io::Result<bool>,
+) -> io::Result<bool> {
     let _background = crate::recovery::BackgroundScan::enter();
     let mut input = File::open(clip)?;
     let mut output = crate::create_temp(stage, true)?;
     let mut buffer = vec![0u8; CHUNK as usize];
     let mut left = length;
+    let mut chunks = 0u64;
     while left > 0 {
         let piece = &mut buffer[..left.min(CHUNK) as usize];
         input.read_exact(piece)?;
         output.write_all(piece)?;
         left -= piece.len() as u64;
+        chunks += 1;
+        if (chunks.is_multiple_of(SPACE_CHECK_CHUNKS) || left == 0) && !room(left)? {
+            return Ok(false);
+        }
     }
-    output.sync_all()
+    output.sync_all()?;
+    Ok(true)
 }
 
 /// The first `stem.mp4`, `stem (2).mp4` ... that the folder does not hold. Names found taken
@@ -534,25 +595,88 @@ fn is_our_copy(
     Ok(file.metadata()?.len() == length && same_file(expected, identity(&file)))
 }
 
-/// The recording's own lock (`tmp/<id>.export.lock`), held for one export attempt so that two
-/// completions of one clip never copy, delete or rename the same stage.
-struct Lease {
-    /// Held only for its lock: closing it releases the lease.
+/// The library's export lock (`tmp/export.lock`): exports run one at a time, so no two copies
+/// count on the same free space and no two completions of one clip touch the same stage.
+pub struct ExportLock {
+    /// Held only for its lock: closing it releases the lock.
     _held: File,
 }
 
-impl Lease {
-    fn acquire(root: &Path, id: CaptureId, wait: Duration) -> io::Result<Self> {
-        let path = root.join("tmp").join(format!("{id}.{LEASE}"));
+impl ExportLock {
+    fn open(root: &Path) -> io::Result<File> {
+        let path = root.join("tmp").join(EXPORT_LOCK);
         fs::create_dir_all(path.parent().expect("a lock has a parent"))?;
-        let file = fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)?;
-        lock_within(&file, wait, "another export of this recording")?;
+            .open(path)
+    }
+
+    /// Waits for as long as another export runs: that one is doing the work, not stuck.
+    pub fn acquire(root: &Path) -> io::Result<Self> {
+        let file = Self::open(root)?;
+        file.lock()?;
         Ok(Self { _held: file })
+    }
+
+    /// The lock, or `None` while another export holds it.
+    pub fn try_acquire(root: &Path) -> io::Result<Option<Self>> {
+        let file = Self::open(root)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _held: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+/// Removes the hidden stages in `destination` that no recording's intent still owns: left by
+/// an export whose recording was deleted, or by an earlier build. Run by the holder of the
+/// export lock, so no export is writing one.
+pub fn sweep_export_stages(
+    _exporting: &ExportLock,
+    root: &Path,
+    destination: &Path,
+) -> io::Result<usize> {
+    let entries = match fs::read_dir(destination) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(id) = name
+            .strip_prefix(STAGE_PREFIX)
+            .and_then(|rest| rest.strip_suffix(STAGE_SUFFIX))
+            .and_then(CaptureId::parse)
+        else {
+            continue;
+        };
+        let owned = crate::recording_clip(root, id)?
+            .and_then(|clip| clip.parent().map(|directory| directory.join(PENDING)))
+            .and_then(|pending| read_intent(&pending).ok().flatten())
+            .is_some_and(|intent| intent.stage == name);
+        if !owned && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            crate::remove(&entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Removes the stage an intent in `directory` names, wherever its export put it. Called by a
+/// discard under the journal lock; an export still writing the stage keeps it open, and that
+/// export drops it itself when it finds the recording gone.
+pub(crate) fn remove_export_stage(directory: &Path) {
+    if let Ok(Some(intent)) = read_intent(&directory.join(PENDING))
+        && let Some(destination) = &intent.destination
+    {
+        let _ = crate::remove(&destination.join(&intent.stage));
     }
 }
 
@@ -617,10 +741,17 @@ type Identity = (u64, u128);
 const INCOMPLETE: Identity = (u64::MAX, u128::MAX);
 const UNAVAILABLE: Identity = (0, 0);
 
+/// A stage's name: `.mdcap-export-<id>.tmp`.
+const STAGE_PREFIX: &str = ".mdcap-export-";
+const STAGE_SUFFIX: &str = ".tmp";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Intent {
     /// The hidden temporary in the destination, named before it exists.
     stage: String,
+    /// The folder the stage is in, so a discard can find it. An intent of an earlier build
+    /// does not name it.
+    destination: Option<PathBuf>,
     /// The final name, once chosen and written here.
     target: String,
     /// The stage's identity once it is whole, `INCOMPLETE` before.
@@ -628,19 +759,25 @@ struct Intent {
 }
 
 impl Intent {
-    fn staging(id: CaptureId) -> Self {
+    fn staging(id: CaptureId, destination: &Path) -> Self {
         Self {
-            stage: format!(".mdcap-export-{id}.tmp"),
+            stage: format!("{STAGE_PREFIX}{id}{STAGE_SUFFIX}"),
+            destination: Some(destination.to_path_buf()),
             target: String::new(),
             identity: INCOMPLETE,
         }
     }
 
     fn encode(&self) -> String {
-        format!(
+        let mut text = format!(
             "{}\n{}\n{}\n{}\n",
             self.stage, self.target, self.identity.0, self.identity.1
-        )
+        );
+        if let Some(destination) = self.destination.as_ref().and_then(|d| d.to_str()) {
+            text.push_str(destination);
+            text.push('\n');
+        }
+        text
     }
 
     /// Reads an intent; `None` for the first form of the file, which only says `pending`.
@@ -653,7 +790,11 @@ impl Intent {
         let (stage, target) = (lines.next().ok_or_else(bad)?, lines.next().ok_or_else(bad)?);
         let volume = lines.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
         let file = lines.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+        let destination = lines.next().map(PathBuf::from);
         if lines.next().is_some()
+            || destination
+                .as_ref()
+                .is_some_and(|d| !d.is_absolute() || d.as_os_str().is_empty())
             || !is_leaf(stage)
             || !(target.is_empty() || is_leaf(target))
             || !stage.starts_with(".mdcap-")
@@ -662,6 +803,7 @@ impl Intent {
         }
         Ok(Some(Self {
             stage: stage.to_owned(),
+            destination,
             target: target.to_owned(),
             identity: (volume, file),
         }))

@@ -28,8 +28,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// journal lock, and only while the recording is still finished and not discarded, so a
 /// frame that arrives after a discard is dropped rather than written into a deleted capture.
 pub fn recording_thumbnail(root: &Path, directory: &Path, id: CaptureId) -> io::Result<()> {
-    let path = directory.join(crate::CLIP_FILE).canonicalize()?;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let wide = shell_path(&directory.join(crate::CLIP_FILE))?;
     // SAFETY: this thread initializes the apartment and closes it after every COM call it
     // makes here has returned, so it owns all the apartment's objects and handles.
     unsafe {
@@ -40,6 +39,30 @@ pub fn recording_thumbnail(root: &Path, directory: &Path, id: CaptureId) -> io::
         CoUninitialize();
         result
     }
+}
+
+/// A terminated absolute path the shell accepts. The shell's parser rejects the verbatim
+/// `\\?\` form (`E_INVALIDARG`) that `canonicalize` gives, so that prefix is taken off again:
+/// `\\?\C:\x` becomes `C:\x` and `\\?\UNC\server\share` becomes `\\server\share`.
+pub(crate) fn shell_path(path: &Path) -> io::Result<Vec<u16>> {
+    let absolute: Vec<u16> = std::path::absolute(path)?
+        .as_os_str()
+        .encode_wide()
+        .collect();
+    let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let mut plain = if absolute.starts_with(&unc) {
+        r"\\".encode_utf16().chain(absolute[unc.len()..].iter().copied()).collect()
+    } else if absolute.starts_with(&verbatim) {
+        absolute[verbatim.len()..].to_vec()
+    } else {
+        absolute
+    };
+    if plain.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
+    }
+    plain.push(0);
+    Ok(plain)
 }
 
 /// Asks the shell for one frame of the clip (a terminated wide path), as PNG bytes.

@@ -69,7 +69,9 @@ impl FreeSpace for SystemFreeSpace {
     fn free_bytes(&self, path: &Path) -> io::Result<u64> {
         use std::os::windows::ffi::OsStrExt;
         use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
-        let canonical = path.canonicalize()?;
+        // The `\\?\` form reaches past `MAX_PATH`; a path that cannot be resolved is asked
+        // about as given.
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut wide: Vec<u16> = canonical.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));

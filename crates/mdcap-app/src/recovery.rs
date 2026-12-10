@@ -34,10 +34,14 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
     if instance.is_some() && library.is_none() {
         return exit::BAD_ARGUMENTS;
     }
+    // Recovered clips are copied to the user's Videos folder only for the user's own library
+    // (or, for a test instance, into its own library). Another library named without an
+    // instance is recovered but not completed.
+    let complete = instance.is_some() || library.is_none();
     let mut out = io::stdout().lock();
     let result = library
         .map_or_else(mdcap_library::default_root, Ok)
-        .and_then(|root| recover(&root, instance.as_deref(), &mut out));
+        .and_then(|root| recover(&root, instance.as_deref(), complete, &mut out));
     match result {
         Ok(()) => exit::OK,
         Err(error) => {
@@ -47,7 +51,12 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
     }
 }
 
-fn recover(root: &Path, instance: Option<&str>, out: &mut impl Write) -> io::Result<()> {
+fn recover(
+    root: &Path,
+    instance: Option<&str>,
+    complete: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let (mutex, pipe) = mdcap_capture::recorder_names(instance)?;
     if mdcap_capture::recorder_exists(&mutex)? {
         return emit(
@@ -84,7 +93,9 @@ fn recover(root: &Path, instance: Option<&str>, out: &mut impl Write) -> io::Res
     // A recovered clip is completed like any other, in the process of its own and at low
     // priority. Nobody asked to see it, so no editor opens; the tray offers it instead.
     for item in report.recovered {
-        if let Err(error) = crate::completion::spawn(root, item.id, instance, false) {
+        if complete
+            && let Err(error) = crate::completion::spawn(root, item.id, instance, false)
+        {
             emit(
                 out,
                 Event::Diagnostic(format!("{}: cannot start completion: {error}", item.id)),
