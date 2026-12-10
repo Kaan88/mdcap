@@ -53,6 +53,10 @@ try {
     if (-not $dumpbin) { throw 'MSVC dumpbin.exe was not found. Use an x64 Visual Studio Developer PowerShell.' }
 
     $artifactPaths = @{}
+    # Both executables carry the commit in their protocol version token, so a resident and an
+    # app executable from different builds refuse each other and ask for a restart.
+    $env:MDCAP_BUILD_ID = (& git rev-parse --short=12 HEAD).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $env:MDCAP_BUILD_ID) { throw 'Cannot read the commit for MDCAP_BUILD_ID.' }
     & cargo build --release --locked -p mdcap -p mdcap-app --message-format=json-render-diagnostics |
         ForEach-Object {
             $message = ConvertFrom-Json -InputObject $_

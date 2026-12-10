@@ -497,7 +497,9 @@ keeping a reference in view.
    Stop and Discard can interrupt checkpoint preparation. WGC holds its frame pool
    (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
    **Discard** asks once.
-5. The tray icon is red with the time while recording.
+5. The tray icon is red with the time while recording. It stays red, with "recording status
+   unknown", for as long as the take may be alive, including after the tray was restarted or
+   lost contact with the recorder; the key and the tray item are then Stop for that take.
    If system sound is lost, the capture-excluded bar shows the warning. The tray reports it
    after capture admission closes.
 
@@ -927,6 +929,42 @@ single process for all pins, started with the first pin and gone with the last (
 They talk over named pipes with a small framed protocol and shared memory for pixels, as the
 toolkit's `mdshared-md-engine` and its proto crate do. Every request has a time limit; a helper
 that does not answer is ended and started again.
+
+**One build, one protocol.** Decision of 2026-12-11: mixed versions are not supported. The two
+executables are installed and updated together (the installer holds a lock), so no role carries
+code for an older or newer peer. Every line between the resident, the capture helper and the
+recorder starts with one version token (`mdcap_proto::VERSION`: the wire revision, the package
+version and, in a release build, the commit the release script passes as `MDCAP_BUILD_ID`), and
+the window requests the app executable sends the resident end with it. A role that meets another
+build refuses the line and the user is told "mdcap was updated; restart it": by a tray notice
+from the resident (once per run), as the picker's failure, or in the main window's title bar.
+Nothing waits on a peer of another build: Record stays available (the capture helper is retried
+on the next key), a main window that cannot ask the resident is shown anyway, and a recorder of
+another build is left alone until it exits. The requests a second `mdcap.exe` sends (`--quit`,
+`--capture`, the menu) are not versioned, so a new copy can still ask an old resident to quit.
+
+**The outstanding take.** The resident keeps one value, `mdcap::take::Take`, for whatever recording
+may be alive, and every decision about the Record key, the tray's Record or Stop item and an
+editor that wants to open is made from it:
+
+| State | Meaning | Left by |
+|---|---|---|
+| `Idle` | Nothing is outstanding | A press that may start; a snapshot showing a take |
+| `Probing` | A press found a recorder process the resident has no snapshot of | The recorder's answer (the press becomes Stop or Start), or six seconds (a notice) |
+| `Picking` | The resident's picker is open; the recorder holds nothing durable for it | The picker's "accepting" line or a snapshot of its take; the picker ending |
+| `Live` | A take is, or may be, alive in a known recorder process | The take's terminal snapshot, a newer snapshot without it, or the recorder process ending |
+
+Record starts only from `Idle`, with no capture pending, and with either a current snapshot that
+shows the recorder at rest or no recorder process. Losing contact with the recorder does not leave
+`Live`: the tray stays red with "recording status unknown", the key and the menu still offer Stop
+for that take, and the resident asks the watcher to find the recorder again every five seconds and
+probes the recorder process every second. A Stop is addressed to its take (the key to the
+attempt, the menu to the exact selection it displayed) and handed to the watcher, which delivers
+it, proves it obsolete from a snapshot, or reports failure; a Stop pressed before the take can be
+named waits inside `Picking` or `Live`, cannot outlive that state, and becomes a notice after
+twelve seconds. An editor may open exactly when Record would start. The model reads no clock and
+does no I/O; it is tested against a simulated recorder whose snapshots and picker lines arrive
+late, reordered across the two channels, or never.
 
 ### Crates
 
