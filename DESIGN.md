@@ -846,6 +846,7 @@ The first slice ships the recent strip, screenshot viewer and recording trim pan
 starts on the newest capture or an empty state. Open preserves the active selection in a running
 window. Explicit capture IDs select their row after a pending trim save succeeds. The screenshot
 viewer reads the committed SDR image or crops the durable original using the saved selection.
+Copy and Save As require a confirmed selection with current journal and geometry records.
 Its image-space transform is shared by the raster and future annotation objects. The grid, settings,
 annotation objects and crop-edit controls below describe later work.
 
