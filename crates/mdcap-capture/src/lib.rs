@@ -42,5 +42,5 @@ pub use overlay::{
     Modifiers, Notice, Overlay, Tile, Wake, Witness, activation_count, close_requested, drag_file,
     next_event, work_area,
 };
-pub use rebuild::{Counts, Distortion, Rebuilt, rebuild};
-pub use warm::{KeyFrame, KeyFrameError, Warm, fp16_fixture};
+pub use rebuild::{Counts, Distortion, Rebuilt, TileHashes, rebuild, tile_hashes};
+pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};

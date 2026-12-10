@@ -188,7 +188,7 @@ fn acquire_desktop(
     desktop::check_input_desktop().map_err(context("GPU input desktop"))?;
     let clock = Clock::new().map_err(context("QPC"))?;
     let whites = white_levels();
-    let mut pointer_frames = 0;
+    let mut skipped = Skipped::default();
     // SAFETY: COM interfaces are owned and used only on this worker. All out pointers are local.
     unsafe {
         time.remaining()?;
@@ -215,7 +215,8 @@ fn acquire_desktop(
                             float: None,
                         }],
                         elapsed_ms: time.start.elapsed().as_millis(),
-                        pointer_frames,
+                        pointer_frames: skipped.pointer,
+                        unclear_frames: skipped.unclear,
                         sampled_at: Instant::now(),
                     });
                 }
@@ -238,8 +239,11 @@ fn acquire_desktop(
                     )
                     .map_err(context("DuplicateOutput1 refused"))?;
                 let opened = time.start.elapsed().as_millis();
-                let acquired = image(&dup, &time, &mut pointer_frames).map_err(|e| {
-                    format!("{e} acquiring desktop image (opened at {opened} ms, {pointer_frames} pointer-only)")
+                let acquired = image(&dup, &time, &mut skipped).map_err(|e| {
+                    format!(
+                        "{e} acquiring desktop image (opened at {opened} ms, {} pointer-only, {} unclear)",
+                        skipped.pointer, skipped.unclear
+                    )
                 })?;
                 let acquired_qpc = Some(clock.now());
                 time.remaining()?;
@@ -262,7 +266,8 @@ fn acquire_desktop(
                         float: Some(Float { rgba, white }),
                     }],
                     elapsed_ms: time.start.elapsed().as_millis(),
-                    pointer_frames,
+                    pointer_frames: skipped.pointer,
+                    unclear_frames: skipped.unclear,
                     sampled_at,
                 });
             }
@@ -327,9 +332,16 @@ impl Drop for Acquired {
     }
 }
 
-pub(crate) enum ImageStatus {
-    Image(Acquired, u64),
+/// One `AcquireNextFrame` result. `Image` carries the frame and its `LastPresentTime`.
+pub(crate) enum ImageStatus<F = Acquired> {
+    Image(F, u64),
+    /// A frame with neither a present time nor accumulated frames: only the pointer changed.
     PointerOnly,
+    /// A frame without an image whose metadata disagrees: a present time with no accumulated
+    /// frames, or accumulated frames with no present time. It is not an image, and it is not
+    /// proof that nothing was presented either.
+    Unclear,
+    /// The wait timed out: nothing new since the last acquisition.
     Empty,
 }
 
@@ -338,21 +350,32 @@ pub(crate) fn carries_image(last_present: i64, accumulated: u32) -> bool {
     last_present != 0 && accumulated > 0
 }
 
+/// Classifies a frame that does not [carry an image](carries_image). Only a frame with neither a
+/// present time nor accumulated frames is pointer-only; the mixed pairs are [`ImageStatus::Unclear`].
+pub(crate) fn without_image<F>(last_present: i64, accumulated: u32) -> ImageStatus<F> {
+    if last_present == 0 && accumulated == 0 {
+        ImageStatus::PointerOnly
+    } else {
+        ImageStatus::Unclear
+    }
+}
+
 pub(crate) fn image_once(
     dup: &IDXGIOutputDuplication,
     timeout: u32,
 ) -> windows::core::Result<ImageStatus> {
-    image_once_as(dup, timeout, false)
+    image_once_phased(dup, timeout, &mut |_| {})
 }
 
-/// Like [`image_once`], for the first acquisition after the duplication opened.
-pub(crate) fn image_once_as(
+/// Like [`image_once`], naming each native step for the standby crash marker first.
+pub(crate) fn image_once_phased(
     dup: &IDXGIOutputDuplication,
     timeout: u32,
-    _first: bool,
+    phase: &mut dyn FnMut(&str),
 ) -> windows::core::Result<ImageStatus> {
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut resource = None;
+    phase("acquire");
     // SAFETY: The caller serializes acquisition and release. The output buffers are writable.
     unsafe {
         match dup.AcquireNextFrame(timeout, &mut info, &mut resource) {
@@ -361,8 +384,9 @@ pub(crate) fn image_once_as(
             Ok(()) => {}
         }
         if !carries_image(info.LastPresentTime, info.AccumulatedFrames) {
+            phase("release");
             dup.ReleaseFrame()?;
-            return Ok(ImageStatus::PointerOnly);
+            return Ok(without_image(info.LastPresentTime, info.AccumulatedFrames));
         }
         let texture = resource
             .ok_or_else(|| {
@@ -378,6 +402,7 @@ pub(crate) fn image_once_as(
                 info.LastPresentTime as u64,
             )),
             Err(error) => {
+                phase("release");
                 let _ = dup.ReleaseFrame();
                 Err(error)
             }
@@ -385,10 +410,29 @@ pub(crate) fn image_once_as(
     }
 }
 
+/// Frames without an image that an acquisition loop skipped, counted by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Skipped {
+    /// True pointer-only frames.
+    pub pointer: u32,
+    /// Frames with mixed metadata ([`ImageStatus::Unclear`]).
+    pub unclear: u32,
+}
+
+impl Skipped {
+    fn note<F>(&mut self, status: &ImageStatus<F>) {
+        match status {
+            ImageStatus::PointerOnly => self.pointer += 1,
+            ImageStatus::Unclear => self.unclear += 1,
+            ImageStatus::Empty | ImageStatus::Image(..) => {}
+        }
+    }
+}
+
 pub(crate) fn image(
     dup: &IDXGIOutputDuplication,
     deadline: &Deadline<'_>,
-    pointers: &mut u32,
+    skipped: &mut Skipped,
 ) -> Result<Acquired, String> {
     let mut first = true;
     loop {
@@ -399,9 +443,10 @@ pub(crate) fn image(
             remaining.as_millis().min(20) as u32
         };
         first = false;
-        match image_once(dup, timeout).map_err(context("AcquireNextFrame"))? {
-            ImageStatus::Empty => {}
-            ImageStatus::PointerOnly => *pointers += 1,
+        let status = image_once(dup, timeout).map_err(context("AcquireNextFrame"))?;
+        skipped.note(&status);
+        match status {
+            ImageStatus::Empty | ImageStatus::PointerOnly | ImageStatus::Unclear => {}
             ImageStatus::Image(frame, _) => {
                 deadline.remaining()?;
                 return Ok(frame);
@@ -801,6 +846,28 @@ mod tests {
         assert_eq!(
             display.sample_paths(&[path], &[mode(0, 0, 1920, 1080)], lookup, white),
             GeometryChanged,
+        );
+    }
+
+    #[test]
+    fn skipped_frames_count_pointer_only_and_unclear_apart() {
+        let mut skipped = Skipped::default();
+        for status in [
+            ImageStatus::PointerOnly,
+            without_image(0, 0),
+            without_image(42, 0),
+            without_image(0, 1),
+            ImageStatus::Empty,
+            ImageStatus::Image((), 5),
+        ] {
+            skipped.note(&status);
+        }
+        assert_eq!(
+            skipped,
+            Skipped {
+                pointer: 2,
+                unclear: 2
+            }
         );
     }
 

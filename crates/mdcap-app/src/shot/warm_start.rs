@@ -332,10 +332,14 @@ impl<T> Background<T> {
 
 impl<T: Send + 'static> WarmStart<Option<Background<T>>> {
     /// Classifies before creating a crash marker, then assesses and builds on this worker.
+    /// `build` names each native step it takes (`acquire`, `read`, `release`, `build`) through
+    /// its phase callback before taking it, so a crash there is counted like one at the key.
     pub(super) fn spawn_classified(
         markers: Option<&Path>,
         classify: impl FnOnce() -> Result<bool, String> + Send + 'static,
-        build: impl FnOnce(&AtomicBool) -> Result<Option<T>, String> + Send + 'static,
+        build: impl FnOnce(&AtomicBool, &mut dyn FnMut(&str)) -> Result<Option<T>, String>
+        + Send
+        + 'static,
     ) -> Self {
         let dir = markers.map(Path::to_path_buf);
         let abandoned = Arc::new(AtomicBool::new(false));
@@ -367,7 +371,12 @@ impl<T: Send + 'static> WarmStart<Option<Background<T>>> {
                 if let Some(marker) = &mut marker {
                     marker.phase("build");
                 }
-                let Some(value) = build(&flag)? else {
+                let built = build(&flag, &mut |phase| {
+                    if let Some(marker) = &mut marker {
+                        marker.phase(phase);
+                    }
+                })?;
+                let Some(value) = built else {
                     drop(marker);
                     return Ok(Some((None, None)));
                 };
@@ -613,17 +622,25 @@ mod tests {
         let start = WarmStart::<Option<Background<()>>>::spawn_classified(
             Some(&dir),
             || Ok(true),
-            move |_| {
+            move |_, report: &mut dyn FnMut(&str)| {
                 built.send(phase(&path)).unwrap();
+                // The standby start's image copy names its native steps like the key does.
+                for step in ["acquire", "release", "acquire", "read", "release", "build"] {
+                    gate.recv().unwrap();
+                    report(step);
+                    built.send(phase(&path)).unwrap();
+                }
                 gate.recv().unwrap();
                 Ok(Some(()))
             },
         );
-        assert_eq!(
-            seen_build.recv_timeout(Duration::from_secs(2)).unwrap(),
-            b'B'
-        );
-        resume.send(()).unwrap();
+        for expected in *b"BADARDB" {
+            assert_eq!(
+                seen_build.recv_timeout(Duration::from_secs(2)).unwrap(),
+                expected
+            );
+            resume.send(()).unwrap();
+        }
         let (handle, _) = wait_for(&start).unwrap();
         assert_eq!(phase(&dir), b'I');
         let (states, receive) = mpsc::channel();
@@ -682,7 +699,7 @@ mod tests {
         let start = WarmStart::<Option<Background<()>>>::spawn_classified(
             None,
             || Ok(true),
-            |_| Err(String::new()),
+            |_, _| Err(String::new()),
         );
         assert_eq!(wait_for(&start).err().unwrap(), "");
     }
@@ -918,7 +935,7 @@ mod tests {
         let start = WarmStart::<Option<Background<()>>>::spawn_classified(
             Some(&dir),
             || Ok(false),
-            |_| panic!("SDR must not build GPU resources"),
+            |_, _| panic!("SDR must not build GPU resources"),
         );
         assert!(wait_for(&start).unwrap().0.is_none());
         assert_eq!(markers(&dir), 0);
@@ -951,7 +968,7 @@ mod tests {
                 send.send(phase[0]).unwrap();
                 Ok(false)
             },
-            |_| panic!("SDR must not build"),
+            |_, _| panic!("SDR must not build"),
         );
         assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), b'C');
         assert!(wait_for(&start).unwrap().0.is_none());
@@ -971,7 +988,7 @@ mod tests {
         let start = WarmStart::<Option<Background<Native>>>::spawn_classified(
             None,
             || Ok(true),
-            move |_| Ok(Some(Native(send))),
+            move |_, _| Ok(Some(Native(send))),
         );
         let (value, _) = wait_for(&start).unwrap();
         drop(value);
@@ -1008,7 +1025,7 @@ mod tests {
         let start = WarmStart::<Option<Background<Native>>>::spawn_classified(
             Some(&dir),
             || Ok(true),
-            move |_| Ok(Some(Native(path, send))),
+            move |_, _| Ok(Some(Native(path, send))),
         );
         let (value, _) = wait_for(&start).unwrap();
         drop(value);
@@ -1021,7 +1038,7 @@ mod tests {
         let start = WarmStart::<Option<Background<()>>>::spawn_classified(
             Some(&dir),
             || Ok(true),
-            |_| Ok(Some(())),
+            |_, _| Ok(Some(())),
         );
         let (handle, marker) = wait_for(&start).unwrap();
         assert!(marker.is_none());
@@ -1037,7 +1054,7 @@ mod tests {
         let start = WarmStart::<Option<Background<()>>>::spawn_classified(
             Some(&dir),
             || Ok(true),
-            |_| panic!("degraded build must not run"),
+            |_, _| panic!("degraded build must not run"),
         );
         assert!(wait_for(&start).err().unwrap().contains("degraded"));
     }

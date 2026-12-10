@@ -445,7 +445,7 @@ fn choose(
         .iter()
         .filter_map(|sample| sample.result.as_ref().ok());
     let diagnostic = format!(
-        "worker_ms={} pointer_only={} sampled_before_confirm={}",
+        "worker_ms={} pointer_only={} unclear={} sampled_before_confirm={}",
         successful
             .clone()
             .map(|late| late.elapsed_ms)
@@ -454,6 +454,10 @@ fn choose(
         successful
             .clone()
             .map(|late| late.pointer_frames)
+            .sum::<u32>(),
+        successful
+            .clone()
+            .map(|late| late.unclear_frames)
             .sum::<u32>(),
         successful.clone().all(|late| late.sampled_at <= confirmed)
     );
