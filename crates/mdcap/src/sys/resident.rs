@@ -1,7 +1,7 @@
 //! The resident program: a hidden window, the tray icon, the hotkeys, the notifications, the
 //! standby child, and the one loop that waits for all of them.
 //!
-//! **One thread, asleep while idle.** The loop waits in `MsgWaitForMultipleObjectsEx` on the
+//! **The main thread sleeps while idle.** The loop waits in `MsgWaitForMultipleObjectsEx` on the
 //! message queue plus, while a child exists, the event of the outstanding read on its output and
 //! its process handle (see [`super::child`]). The wait has no time limit unless the standby
 //! machine has a deadline, which it has only while a child is starting (its five-second ready
@@ -11,7 +11,8 @@
 //! (A timer exists for one moment only when a test
 //! asks the menu to close itself, `MDCAP_MENU_CLOSE_MS`; it is killed with the menu.)
 //!
-//! The watcher thread blocks without timeouts while idle and while awaiting recorder data.
+//! The recorder watcher uses bounded deadlines for outstanding requests and blocks indefinitely
+//! while idle or registered without a pending command. Shutdown wakes its wait.
 //! The owner approved a one-second tooltip timer only while a recording is active (2026-12-10).
 //!
 //! **The window** is a zero-sized `WS_OVERLAPPED` top-level window that is never shown: a
