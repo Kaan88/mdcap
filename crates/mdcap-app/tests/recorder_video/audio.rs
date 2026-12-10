@@ -490,6 +490,7 @@ fn check_av(
     movie: &Movie,
     xy: i32,
     early: Option<bool>,
+    first_click_sample: u64,
     reference: &Reference,
     label: &str,
 ) {
@@ -536,7 +537,12 @@ fn check_av(
             "late playback should start with quiet PCM"
         );
     }
-    let click = click_onset(&pcm).expect("click onset");
+    let start = first_click_sample as usize;
+    let click = pcm
+        .get(start..)
+        .and_then(click_onset)
+        .map(|onset| start + onset)
+        .unwrap_or_else(|| panic!("{label}: no decoded click energy at or after sample {start}"));
     let flash = to_100ns(video.samples[flash].time, video.timescale);
     let click = to_100ns(click as u64, RATE);
     let offset = (click - flash) as f64 / 10_000.0;
@@ -588,6 +594,7 @@ fn live_sound(region: bool) {
             &index.movie,
             x,
             Some(early),
+            0,
             &reference,
             &format!("{label}, {timing}, live"),
         );
@@ -613,6 +620,7 @@ fn live_sound(region: bool) {
             &movie,
             x,
             Some(early),
+            0,
             &reference,
             &format!("{label}, {timing}, {form}"),
         );
@@ -682,6 +690,30 @@ fn live_r15_silent_system_and_sound_off() {
 #[test]
 #[ignore = "requires a Windows desktop, default render endpoint and hardware H.264"]
 fn live_r16_flash_and_click_after_resume() {
+    live_r16_flash_and_click(Duration::from_millis(320), &[true, false]);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop, default render endpoint, hardware H.264 and FFmpeg"]
+fn live_r16_five_second_pause_with_playback_before_gate() {
+    live_r16_long_pause(true);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop, default render endpoint, hardware H.264 and FFmpeg"]
+fn live_r16_five_second_pause_with_playback_after_resume() {
+    live_r16_long_pause(false);
+}
+
+fn live_r16_long_pause(early: bool) {
+    assert!(
+        Path::new(media_tool("ffmpeg.exe").get_program()).is_file(),
+        "FFmpeg is required to verify the resumed click"
+    );
+    live_r16_flash_and_click(Duration::from_secs(5), &[early]);
+}
+
+fn live_r16_flash_and_click(pause: Duration, playback_before_gate: &[bool]) {
     let display = mdcap_capture::displays()
         .unwrap()
         .into_iter()
@@ -690,7 +722,11 @@ fn live_r16_flash_and_click_after_resume() {
     let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
     for (take, region, early) in (1..=3)
         .flat_map(|take| [None, Some(Rect::new(20, 20, 640, 480))].map(|region| (take, region)))
-        .flat_map(|(take, region)| [true, false].map(|early| (take, region, early)))
+        .flat_map(|(take, region)| {
+            playback_before_gate
+                .iter()
+                .map(move |&early| (take, region, early))
+        })
     {
         let mut recorder = Recorder::spawn_logged();
         let selection = recorder.arm(display.id, region);
@@ -700,10 +736,11 @@ fn live_r16_flash_and_click_after_resume() {
         accept_at_rate(&mut recorder, selection, Sound::System, FrameRate::Display);
         let before = recorder.until(|s| s.durable.fragments > 1 && s.sound_level.is_some());
         let paused = pause_checkpoint(&mut recorder, selection, &before);
+        let pause_started = Instant::now();
         window.flash(true);
         thread::sleep(Duration::from_millis(220));
         window.flash(false);
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(pause.saturating_sub(pause_started.elapsed()));
         desire(&mut recorder, selection, DesiredState::Running);
         recorder.until(|s| {
             s.phase == Phase::Running && s.elapsed_100ns >= paused.elapsed_100ns + 3_000_000
@@ -715,7 +752,6 @@ fn live_r16_flash_and_click_after_resume() {
         thread::sleep(Duration::from_millis(300));
         desire(&mut recorder, selection, DesiredState::Stopped);
         let done = recorder.until(|s| s.phase == Phase::Finished);
-        assert_eq!(done.sound_warning, None);
         let target = if region.is_some() {
             "region"
         } else {
@@ -723,6 +759,7 @@ fn live_r16_flash_and_click_after_resume() {
         };
         let gate = if early { "before gate" } else { "after gate" };
         let label = format!("R16 {target} {gate} take {take}");
+        assert_eq!(done.sound_warning, None, "{label}");
         println!("{label}");
         recorder.assert_pause_counters(1, true);
         let log = recorder.log();
@@ -748,7 +785,17 @@ fn live_r16_flash_and_click_after_resume() {
         if Path::new(media_tool("ffmpeg.exe").get_program()).is_file() {
             let xy = if region.is_some() { 120 } else { 140 };
             // Other desktop audio can be present before our late stream opens.
-            check_av(&clip, &movie, xy, early.then_some(true), &reference, &label);
+            let first_click_sample =
+                mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, RATE);
+            check_av(
+                &clip,
+                &movie,
+                xy,
+                early.then_some(true),
+                first_click_sample,
+                &reference,
+                &label,
+            );
         } else {
             println!("FFmpeg unavailable; skipped decoded flash/click offset");
         }
