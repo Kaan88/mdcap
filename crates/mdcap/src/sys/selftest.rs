@@ -179,7 +179,9 @@ pub fn run() -> i32 {
     println!("selftest: folder {}", dir.display());
     let menu = std::env::var("MDCAP_SELFTEST_MENU").is_ok_and(|v| v == "1");
     let mut resident = match Command::new(&exe)
-        .args(["--instance", &run.instance, "--keys"])
+        .args(["--instance", &run.instance, "--library"])
+        .arg(dir.join("library"))
+        .arg("--keys")
         .arg(&keys)
         .arg("--app")
         .arg(&fake)

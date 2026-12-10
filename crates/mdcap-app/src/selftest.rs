@@ -380,8 +380,18 @@ pub(crate) fn gdi_bench() -> i32 {
     }
 }
 
-pub(crate) fn run() -> i32 {
-    match check() {
+pub(crate) fn run(case: Option<&std::ffi::OsStr>) -> i32 {
+    let result = match case {
+        None => check(),
+        Some(case) if case == "record_picker" => {
+            selftest_folder().and_then(|root| record_picker(&root))
+        }
+        Some(_) => {
+            eprintln!("usage: mdcap-app --selftest [record_picker]");
+            return mdcap_proto::exit::BAD_ARGUMENTS;
+        }
+    };
+    match result {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("selftest: {error}");
@@ -390,7 +400,7 @@ pub(crate) fn run() -> i32 {
     }
 }
 
-fn check() -> ResultBox<()> {
+fn selftest_folder() -> ResultBox<PathBuf> {
     let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
@@ -398,6 +408,11 @@ fn check() -> ResultBox<()> {
         .join(id.to_string());
     fs::create_dir_all(&folder)?;
     println!("Test files: {}", folder.display());
+    Ok(folder)
+}
+
+fn check() -> ResultBox<()> {
+    let folder = selftest_folder()?;
     if std::env::var_os("MDCAP_PRECREATE_AB").is_some() {
         return standby_windows_ab(&folder);
     }

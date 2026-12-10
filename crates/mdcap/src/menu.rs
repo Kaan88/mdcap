@@ -88,9 +88,7 @@ impl Command {
             Command::CaptureWindow => Some((Mode::Window, After::AsSetting)),
             Command::CaptureScreen => Some((Mode::Display, After::AsSetting)),
             Command::CaptureDelayed => Some((Mode::SelectAfterDelay(5), After::AsSetting)),
-            Command::Record if crate::recording::RECORD_START_ENABLED => {
-                Some((Mode::Record, After::AsSetting))
-            }
+            Command::Record => Some((Mode::Record, After::AsSetting)),
             _ => None,
         }
     }
@@ -194,12 +192,10 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
             if state.recording_can_stop { Command::StopRecording } else { Command::Record },
             if state.recording_can_stop {
                 "Stop recording"
-            } else if crate::recording::RECORD_START_ENABLED {
-                "Record"
             } else {
-                "Record\tnot built yet"
+                "Record"
             },
-            state.recording_can_stop || crate::recording::RECORD_START_ENABLED,
+            true,
             false,
         ),
         entry(Command::Open, "Open mdcap\tnot built yet", false, false),
@@ -296,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_has_the_designs_order_with_record_and_open_disabled() {
+    fn the_menu_has_the_designs_order_with_record_enabled() {
         let (rows, _) = plan(&KeyTable::defaults());
         let items = build(&MenuState { recording_toggle: None,
             recording_can_stop: false,
@@ -311,8 +307,12 @@ mod tests {
         );
         assert!(matches!(
             find(&items, Command::Record),
-            Item::Entry { enabled: false, .. }
+            Item::Entry { text, enabled: true, .. } if text == "Record"
         ));
+        assert_eq!(
+            Command::Record.capture(After::Quiet),
+            Some((Mode::Record, After::AsSetting))
+        );
         assert!(matches!(
             find(&items, Command::Open),
             Item::Entry { enabled: false, .. }
@@ -324,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn active_recording_exposes_stop_when_start_is_disabled() {
+    fn active_recording_exposes_stop() {
         let items = build(&MenuState { recording_toggle: None,
             recording_can_stop: true,
             rows: &[],

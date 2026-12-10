@@ -3,9 +3,6 @@ use crate::args::Request;
 use mdcap_model::recording::DEVICE_SOUND_WARNING;
 use mdcap_proto::recording::{DesiredState, Phase, Reason, Selection, SessionToken, Status};
 
-/// Flip only when the complete recording start pipeline is wired.
-pub const RECORD_START_ENABLED: bool = false;
-
 /// The balloon for a request from the completion process, which has no window of its own to
 /// show one. Each recording's completion asks at most once.
 pub fn completion_text(request: &Request) -> Option<&'static str> {
@@ -30,7 +27,6 @@ pub enum KeyAction {
     Stop(SessionToken, Selection),
     Ignore,
     Start,
-    Unavailable,
 }
 
 #[derive(Default)]
@@ -49,6 +45,32 @@ fn kept_duration(end_100ns: u64) -> String {
 }
 
 impl RecordingView {
+    pub fn stop_action(&self) -> Option<(SessionToken, Selection)> {
+        let status = self.status.as_ref()?;
+        if matches!(
+            status.phase,
+            Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused
+        ) && status.desired != Some(DesiredState::Stopped)
+        {
+            Some((status.session, status.selection?))
+        } else {
+            None
+        }
+    }
+
+    /// A native popup can remain open while the watcher reports a different take.
+    pub fn dispatch_displayed_stop(
+        &self,
+        displayed: Option<(SessionToken, Selection)>,
+        send: impl FnOnce(SessionToken, Selection),
+    ) {
+        if let Some((session, selection)) = displayed
+            && self.stop_action() == displayed
+        {
+            send(session, selection);
+        }
+    }
+
     /// Dispatch only the take and direction represented by the menu that was shown.
     pub fn dispatch_displayed_toggle(&self, displayed: Option<(SessionToken, Selection, DesiredState)>, send: impl FnOnce(SessionToken, Selection, DesiredState)) {
         if let Some((session, selection, desired)) = displayed
@@ -358,7 +380,7 @@ impl RecordingView {
             status.capture_id
         }
     }
-    pub fn key_action(&self, connecting: bool, start_enabled: bool) -> KeyAction {
+    pub fn key_action(&self, connecting: bool) -> KeyAction {
         if connecting {
             return KeyAction::Ignore;
         }
@@ -368,21 +390,13 @@ impl RecordingView {
                 Phase::Idle | Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
             )
         {
-            if matches!(
-                s.phase,
-                Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused
-            ) && s.desired != Some(DesiredState::Stopped)
-                && let Some(selection) = s.selection
-            {
-                return KeyAction::Stop(s.session, selection);
-            }
-            return KeyAction::Ignore;
+            return self
+                .stop_action()
+                .map_or(KeyAction::Ignore, |(session, selection)| {
+                    KeyAction::Stop(session, selection)
+                });
         }
-        if start_enabled {
-            KeyAction::Start
-        } else {
-            KeyAction::Unavailable
-        }
+        KeyAction::Start
     }
     /// Called only from the one-second timer, using monotonic milliseconds.
     pub fn refresh_tip(&mut self, now_ms: u64) -> bool {
@@ -541,7 +555,7 @@ mod tests {
         view.contact_lost();
         assert!(!view.active());
         assert!(!view.timer_needed());
-        assert_eq!(view.key_action(false, false), KeyAction::Unavailable);
+        assert_eq!(view.key_action(false), KeyAction::Start);
     }
     #[test]
     fn active_disconnect_marks_recording_status_unknown_until_reattached() {
@@ -592,24 +606,56 @@ mod tests {
     #[test]
     fn record_key_blocks_start_for_armed_and_connecting() {
         let mut view = RecordingView::default();
-        assert_eq!(view.key_action(false, true), KeyAction::Start);
-        assert_eq!(view.key_action(false, false), KeyAction::Unavailable);
-        assert_eq!(view.key_action(true, true), KeyAction::Ignore);
+        assert_eq!(view.key_action(false), KeyAction::Start);
+        assert_eq!(view.key_action(true), KeyAction::Ignore);
         let s = status(Phase::Armed);
         view.update(s.clone(), 0);
         assert_eq!(
-            view.key_action(false, true),
+            view.key_action(false),
             KeyAction::Stop(s.session, s.selection.unwrap())
         );
         let mut idle = status(Phase::Idle);
         idle.sequence = 1;
         view.update(idle, 0);
-        assert_eq!(view.key_action(false, true), KeyAction::Start);
-        assert_eq!(view.key_action(false, false), KeyAction::Unavailable);
+        assert_eq!(view.key_action(false), KeyAction::Start);
         let mut finish = status(Phase::Finalizing);
         finish.sequence = 2;
         view.update(finish, 0);
-        assert_eq!(view.key_action(false, true), KeyAction::Ignore);
+        assert_eq!(view.key_action(false), KeyAction::Ignore);
+        let mut finished = status(Phase::Finished);
+        finished.sequence = 3;
+        view.update(finished, 0);
+        assert_eq!(view.key_action(false), KeyAction::Start);
+    }
+
+    #[test]
+    fn displayed_stop_only_targets_the_displayed_session_and_selection() {
+        let mut view = RecordingView::default();
+        let mut current = status(Phase::Running);
+        view.update(current.clone(), 0);
+        let shown = view.stop_action();
+        let mut sent = None;
+        view.dispatch_displayed_stop(shown, |session, selection| {
+            sent = Some((session, selection))
+        });
+        assert_eq!(sent, shown);
+        assert!(sent.is_some());
+
+        current.sequence += 1;
+        current.selection.as_mut().unwrap().attempt = AttemptId(2);
+        view.update(current.clone(), 1);
+        view.dispatch_displayed_stop(shown, |_, _| panic!("stopped another selection"));
+
+        current.session = SessionToken(2);
+        current.selection = shown.map(|(_, selection)| selection);
+        view.update(current.clone(), 2);
+        view.dispatch_displayed_stop(shown, |_, _| panic!("stopped another session"));
+
+        let shown = view.stop_action();
+        current.sequence += 1;
+        current.phase = Phase::Finalizing;
+        view.update(current, 3);
+        view.dispatch_displayed_stop(shown, |_, _| panic!("stopped a finalizing take"));
     }
     #[test]
     fn recoverable_device_warning_uses_the_less_severe_notice() {

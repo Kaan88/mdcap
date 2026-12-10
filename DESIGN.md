@@ -17,8 +17,14 @@ the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, las
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
 and the picture rebuild described below. **Not built yet:** every annotation tool, size
 presets, freeform, scrolling, "window alone", the pointer layer, Save as, pin, text
-recognition, Record, the main window and screenshot editor (the thumbnail click remains a stub).
-The recording editor plays with sound (the output device's clock leads the picture), seeks and trims one kept range (`cuts.txt`); export is not built yet. Unbuilt keys and menu items say
+recognition, the main library window and screenshot editor (the thumbnail click remains a stub).
+Tray **Record** and the configured recording hotkeys open the standby recording picker for
+region, window and display targets. Stop from the controls, tray or recording key publishes to
+the per-user library. Completion copies the clip to Videos and opens it in the trim editor.
+The recording editor plays with sound (the output device's clock leads the picture), seeks,
+saves one kept range (`cuts.txt`) and exports MP4. The default-instance route has a laptop
+acceptance stage in [Live batch](docs/live-batch.md#product-recording-route).
+Unbuilt keys and menu items say
 "not built yet". The pure crates are listed under
 [Crates](#crates). Statements about how Windows behaves that the
 spikes measured on the owner's PC say so and give the number; the others are still from

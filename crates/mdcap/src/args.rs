@@ -15,7 +15,7 @@
 //!   --app <file>       the capture child instead of mdcap-app.exe beside mdcap.exe
 //!   --log <file>       the log instead of %LOCALAPPDATA%\mdcap\log\resident.log
 //!   --instance <name>  a separate resident (its own mutex and window), for tests
-//!   --library <dir>   an isolated recovery library, requires --instance
+//!   --library <dir>   library for a named resident; required when starting one
 //! ```
 //!
 //! A request travels to the running instance as the text of a `WM_COPYDATA` message
@@ -37,7 +37,7 @@ pub struct Options {
     pub log: Option<String>,
     /// `--instance`: a name that keeps a test resident apart from the real one.
     pub instance: Option<String>,
-    /// `--library`: an explicit recovery library for a named test instance.
+    /// `--library`: an explicit capture and recovery library for a named test instance.
     pub library: Option<String>,
     /// `--wait`: use the setup shutdown and process check.
     pub wait: bool,
@@ -208,6 +208,9 @@ where
     if options.library.is_some() && options.instance.is_none() {
         return Err("--library requires an isolated --instance".into());
     }
+    if command.is_none() && options.instance.is_some() && options.library.is_none() {
+        return Err("Starting an isolated --instance requires --library".into());
+    }
     if options.wait && (command != Some(Command::Send(Request::Quit)) || options.instance.is_some()) {
         return Err("--wait requires --quit on the default instance".into());
     }
@@ -265,6 +268,15 @@ mod tests {
         assert_eq!(command, Command::Run);
         assert_eq!(options.instance.as_deref(), Some("r14e"));
         assert_eq!(options.library.as_deref(), Some("test library"));
+    }
+
+    #[test]
+    fn named_resident_requires_an_explicit_library_only_at_startup() {
+        assert!(parse(["--instance", "test"]).is_err());
+        assert_eq!(
+            parse(["--instance", "test", "--quit"]).unwrap().0,
+            Command::Send(Request::Quit)
+        );
     }
 
     #[test]

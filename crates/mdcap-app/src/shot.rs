@@ -189,7 +189,7 @@ fn send_line(line: &str) -> io::Result<()> {
 
 pub(crate) fn run(args: Vec<OsString>) -> i32 {
     if args == [OsString::from("--selftest")] {
-        return crate::selftest::run();
+        return crate::selftest::run(None);
     }
     let options = match std::env::var("MDCAP_TEST_ARGS") {
         Ok(env) => test_args(&env).and_then(|prefix| {
@@ -766,10 +766,11 @@ struct Frozen {
 
 /// The recording picker hands the accepted take to the independent recorder.
 fn record_library(options: &Options) -> ResultBox<PathBuf> {
-    Ok(options
-        .library
-        .clone()
-        .ok_or("Recording requires an explicit --library path until tray integration is ready")?)
+    match (&options.library, &options.recorder_instance) {
+        (Some(root), Some(_)) => Ok(root.clone()),
+        (None, None) if !options.no_clipboard => Ok(mdcap_library::default_root()?),
+        _ => Err("Isolated recording requires both --library and --recorder-instance".into()),
+    }
 }
 
 fn recording_output(
@@ -787,12 +788,15 @@ fn recording_output(
 fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     let root = record_library(options)?;
     let (output, written) = recording_output(send);
-    let mut recorder =
-        recorder_client::Client::new(root, options.recorder_instance.clone(), output.clone());
+    let mut recorder = recorder_client::Client::new(
+        root.clone(),
+        options.recorder_instance.clone(),
+        output.clone(),
+    );
     let outcome = pick::run(
         pick::RunOptions {
             mode: options.mode.clone().unwrap_or(Mode::Record),
-            library: options.library.clone(),
+            library: root,
             light: options.light,
             script: options.script.clone(),
             stamp,
@@ -3760,9 +3764,30 @@ mod tests {
     }
 
     #[test]
-    fn recording_without_an_explicit_library_stops_before_capture() {
-        let error = record_library(&Options::default()).unwrap_err();
-        assert!(error.to_string().contains("explicit --library"));
+    fn production_recording_uses_the_per_user_library() {
+        let options = parse(vec!["--standby".into()]).unwrap();
+        assert_eq!(
+            record_library(&options).unwrap(),
+            mdcap_library::default_root().unwrap()
+        );
+    }
+
+    #[test]
+    fn isolated_recording_requires_a_library_and_recorder_instance() {
+        let mut options = Options {
+            no_clipboard: true,
+            ..Options::default()
+        };
+        assert!(record_library(&options).is_err());
+        options.library = Some(PathBuf::from("test library"));
+        assert!(record_library(&options).is_err());
+        options.recorder_instance = Some("isolated".into());
+        assert_eq!(
+            record_library(&options).unwrap(),
+            PathBuf::from("test library")
+        );
+        options.library = None;
+        assert!(record_library(&options).is_err());
     }
 
     #[test]

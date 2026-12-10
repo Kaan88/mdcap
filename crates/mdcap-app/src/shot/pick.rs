@@ -417,7 +417,7 @@ fn event_needs_repaint(event: Event, digit: Option<u32>, last_digit: Option<u32>
 /// What `run` needs from the command line.
 pub(super) struct RunOptions {
     pub mode: Mode,
-    pub library: Option<PathBuf>,
+    pub library: PathBuf,
     pub light: bool,
     pub script: Option<PathBuf>,
     /// The hotkey's counter value, when started from the standby child.
@@ -455,10 +455,7 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     let clock = Clock::new()?;
     let start = options.stamp.unwrap_or_else(|| clock.now());
     let scripted = options.script.is_some();
-    let root = options
-        .library
-        .clone()
-        .map_or_else(mdcap_library::default_root, Ok)?;
+    let root = &options.library;
     let mut script = match &options.script {
         Some(path) => Some(script::parse(&std::fs::read_to_string(path)?)?),
         None => None,
@@ -527,7 +524,7 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                 wake.post();
             });
             aim.wants_last = options.mode == Mode::RecordLastRegion;
-            let mut session = Session::new(load_choices(&root));
+            let mut session = Session::new(load_choices(root));
             // From here every exit, error or panic reaches the recorder as a cancel unless accepted.
             let mut guarded = Guarded {
                 inner: link,
@@ -663,7 +660,7 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             };
             overlay.hide();
             if let Outcome::Decision(decision) = &outcome {
-                save_choices(&root, &decision.options);
+                save_choices(root, &decision.options);
             }
             Ok(outcome)
         },

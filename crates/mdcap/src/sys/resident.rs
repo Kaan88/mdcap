@@ -1007,10 +1007,7 @@ impl App {
             mdcap_model::keytable::Mode::Record | mdcap_model::keytable::Mode::RecordLastRegion
         ) {
             let connecting = self.watcher.as_ref().is_some_and(|w| w.connecting());
-            match self
-                .recording
-                .key_action(connecting, crate::recording::RECORD_START_ENABLED)
-            {
+            match self.recording.key_action(connecting) {
                 crate::recording::KeyAction::Stop(session, selection) => {
                     if let Some(watcher) = &self.watcher {
                         watcher.stop(super::recording::Stop { session, selection });
@@ -1018,11 +1015,6 @@ impl App {
                     return;
                 }
                 crate::recording::KeyAction::Ignore => return,
-                crate::recording::KeyAction::Unavailable => {
-                    self.log
-                        .line(&format!("{source}: recording is not built yet; ignored"));
-                    return;
-                }
                 crate::recording::KeyAction::Start => {}
             }
         }
@@ -1201,23 +1193,31 @@ impl Resident {
     /// capture itself never does this: the hotkey path below writes one line to the child and
     /// takes no focus at all (rule 2).
     fn show_menu(hwnd: HWND) {
-        let Some((mut items, close_ms, recovered, displayed_toggle)) = with_app(|a| {
-            let taken = super::backup_path().exists();
-            let displayed_toggle = a.recording.pause_action();
-            let items = menu::build(&MenuState {
-                recording_toggle: displayed_toggle.as_ref().map(|(_, _, desired)| desired.clone()),
-                recording_can_stop: matches!(
-                    a.recording.key_action(false, false),
-                    crate::recording::KeyAction::Stop(..)
-                ),
-                rows: &a.rows,
-                paused: a.paused,
-                windows_keys_taken: taken,
-                standby: a.standby.word(),
-            });
-            let recovered = crate::recovery::recent(&a.recovered, a.recording.live_capture());
-            (items, a.menu_close_ms, recovered, displayed_toggle)
-        }) else {
+        let Some((mut items, close_ms, recovered, displayed_stop, displayed_toggle)) =
+            with_app(|a| {
+                let taken = super::backup_path().exists();
+                let displayed_stop = a.recording.stop_action();
+                let displayed_toggle = a.recording.pause_action();
+                let items = menu::build(&MenuState {
+                    recording_toggle: displayed_toggle
+                        .as_ref()
+                        .map(|(_, _, desired)| desired.clone()),
+                    recording_can_stop: displayed_stop.is_some(),
+                    rows: &a.rows,
+                    paused: a.paused,
+                    windows_keys_taken: taken,
+                    standby: a.standby.word(),
+                });
+                let recovered = crate::recovery::recent(&a.recovered, a.recording.live_capture());
+                (
+                    items,
+                    a.menu_close_ms,
+                    recovered,
+                    displayed_stop,
+                    displayed_toggle,
+                )
+            })
+        else {
             return;
         };
         if !recovered.is_empty() {
@@ -1285,17 +1285,12 @@ impl Resident {
         };
         if command == Command::StopRecording {
             with_app(|a| {
-                let connecting = a.watcher.as_ref().is_some_and(|w| w.connecting());
-                if let crate::recording::KeyAction::Stop(session, selection) =
-                    a.recording.key_action(connecting, false)
-                {
-                    if let Some(watcher) = &a.watcher {
-                        watcher.stop(super::recording::Stop { session, selection });
-                    }
-                    true
-                } else {
-                    false
-                }
+                a.recording
+                    .dispatch_displayed_stop(displayed_stop, |session, selection| {
+                        if let Some(watcher) = &a.watcher {
+                            watcher.stop(super::recording::Stop { session, selection });
+                        }
+                    });
             });
             return;
         }
@@ -1309,7 +1304,12 @@ impl Resident {
         }
         let select_after = with_app(|a| a.select_after()).unwrap_or(After::AsSetting);
         if let Some((mode, after)) = command.capture(select_after) {
-            with_app(|a| a.capture(Shot { mode, after, qpc }, "menu"));
+            with_app(|a| {
+                if command == Command::Record && a.recording.stop_action().is_some() {
+                    return;
+                }
+                a.capture(Shot { mode, after, qpc }, "menu");
+            });
             return;
         }
         match command {

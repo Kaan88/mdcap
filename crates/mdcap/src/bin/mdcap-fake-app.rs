@@ -85,7 +85,21 @@ fn main() {
         }
         _ => {}
     }
-    if args != [mdcap_proto::args::SHOT, mdcap_proto::args::STANDBY] {
+    if !matches!(
+        words.as_slice(),
+        [mdcap_proto::args::SHOT, mdcap_proto::args::STANDBY]
+            | [
+                mdcap_proto::args::SHOT,
+                mdcap_proto::args::STANDBY,
+                "--library",
+                _,
+                "--folder",
+                _,
+                "--recorder-instance",
+                _,
+                "--no-clipboard"
+            ]
+    ) {
         std::process::exit(exit::BAD_ARGUMENTS);
     }
     if let Some(control) = std::env::var_os("MDCAP_FAKE_CONTROL") {
