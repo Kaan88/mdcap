@@ -322,6 +322,67 @@ pub fn rebuild(
     Some(rebuilt)
 }
 
+/// How a converted held image compares with the key-time GDI copy, tile by tile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TileCheck {
+    /// Display-aligned tiles compared.
+    pub tiles: usize,
+    /// Tiles with a pixel further than the rebuild's tolerance from the GDI copy.
+    pub differing: usize,
+    /// The largest channel difference seen, in levels.
+    pub worst: u8,
+}
+
+impl TileCheck {
+    /// Whether every tile agrees with the GDI copy.
+    pub fn matches(&self) -> bool {
+        self.differing == 0
+    }
+}
+
+/// Compares `bgra` (top-down BGRA over `display`, converted from FP16 as the rebuild converts
+/// the GPU frame) with the GDI copy `gdi` (XRGB over `desktop`), in the rebuild's
+/// display-aligned 64-pixel tiles. A tile differs when any channel of any pixel is more than
+/// the rebuild's tolerance from the GDI copy: the rebuild takes a GPU tile only when the whole
+/// tile is unchanged, and this asks the same of an image that was not taken at the key. `None`
+/// when the sizes disagree or the GDI copy does not cover the display.
+pub fn compare_tiles(display: Rect, bgra: &[u8], desktop: Rect, gdi: &[u32]) -> Option<TileCheck> {
+    let (width, height) = (display.w as usize, display.h as usize);
+    if display.is_empty()
+        || desktop.intersect(display) != Some(display)
+        || bgra.len() != width.checked_mul(height)?.checked_mul(4)?
+        || gdi.len() != (desktop.w as usize).checked_mul(desktop.h as usize)?
+    {
+        return None;
+    }
+    let columns = width.div_ceil(TILE);
+    let mut differs = vec![false; columns * height.div_ceil(TILE)];
+    let mut worst = 0;
+    let left = (display.x - desktop.x) as usize;
+    for y in 0..height {
+        let start = ((display.y - desktop.y) as usize + y) * desktop.w as usize + left;
+        let image = bgra[y * width * 4..(y + 1) * width * 4].as_chunks::<4>().0;
+        for (x, (&key, pixel)) in gdi[start..start + width].iter().zip(image).enumerate() {
+            let held = rgb(u32::from_le_bytes(*pixel));
+            let difference = rgb(key)
+                .into_iter()
+                .zip(held)
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap_or_default();
+            worst = worst.max(difference);
+            if difference > TOLERANCE {
+                differs[y / TILE * columns + x / TILE] = true;
+            }
+        }
+    }
+    Some(TileCheck {
+        tiles: differs.len(),
+        differing: differs.iter().filter(|&&differs| differs).count(),
+        worst,
+    })
+}
+
 fn next(successors: &mut [u32], mut i: usize) -> usize {
     while i != successors[i] as usize {
         let p = successors[i] as usize;
@@ -349,6 +410,88 @@ mod tests {
     }
     fn lift(v: u8) -> u32 {
         grey(srgb(linear(v) * 3.0))
+    }
+
+    /// The BGRA bytes of packed pixels, as a converted held frame carries them.
+    fn bgra(words: &[u32]) -> Vec<u8> {
+        words
+            .iter()
+            .flat_map(|word| (word | 0xff00_0000).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_held_image_matches_the_gdi_copy_only_within_the_rebuild_tolerance_in_every_tile() {
+        // A display right of the desktop's origin, three tiles wide and two high.
+        let desktop = Rect::new(-10, -5, 150, 75);
+        let display = Rect::new(-10 + 8, -5 + 4, 130, 70);
+        let gdi: Vec<u32> = (0..desktop.w * desktop.h)
+            .map(|i| pack([(i % 251) as u8, (i % 13) as u8 * 19, 200]))
+            .collect();
+        let held = |change: &dyn Fn(usize, usize, [u8; 3]) -> [u8; 3]| {
+            let mut words = Vec::new();
+            for y in 0..display.h as usize {
+                for x in 0..display.w as usize {
+                    let i = (y + 4) * desktop.w as usize + x + 8;
+                    words.push(pack(change(x, y, rgb(gdi[i]))));
+                }
+            }
+            bgra(&words)
+        };
+        let same = compare_tiles(display, &held(&|_, _, c| c), desktop, &gdi).unwrap();
+        assert_eq!(
+            same,
+            TileCheck {
+                tiles: 6,
+                differing: 0,
+                worst: 0
+            }
+        );
+        assert!(same.matches());
+        // Off by the rebuild's tolerance everywhere: still the same picture.
+        let near = held(&|_, _, [r, g, b]| [r.saturating_add(TOLERANCE), g, b.saturating_sub(2)]);
+        assert!(
+            compare_tiles(display, &near, desktop, &gdi)
+                .unwrap()
+                .matches()
+        );
+        // One pixel one level past the tolerance in the last tile.
+        let changed = held(&|x, y, [r, g, b]| {
+            if (x, y) == (129, 69) {
+                [r, g, b - TOLERANCE - 1]
+            } else {
+                [r, g, b]
+            }
+        });
+        let check = compare_tiles(display, &changed, desktop, &gdi).unwrap();
+        assert_eq!((check.differing, check.worst), (1, TOLERANCE + 1));
+        assert!(!check.matches());
+        // A changed clock-sized patch straddling tiles marks each tile it touches.
+        let patch = held(&|x, y, c| {
+            if (60..70).contains(&x) && (60..66).contains(&y) {
+                [255 - c[0], c[1], c[2]]
+            } else {
+                c
+            }
+        });
+        assert_eq!(
+            compare_tiles(display, &patch, desktop, &gdi)
+                .unwrap()
+                .differing,
+            4
+        );
+    }
+
+    #[test]
+    fn a_held_image_the_gdi_copy_does_not_cover_cannot_be_checked() {
+        let desktop = Rect::new(0, 0, 4, 2);
+        let gdi = vec![0; 8];
+        let image = vec![0; 4 * 4 * 2];
+        assert!(compare_tiles(Rect::new(0, 0, 4, 2), &image, desktop, &gdi).is_some());
+        assert!(compare_tiles(Rect::new(1, 0, 4, 2), &image, desktop, &gdi).is_none());
+        assert!(compare_tiles(Rect::new(0, 0, 4, 2), &image[4..], desktop, &gdi).is_none());
+        assert!(compare_tiles(Rect::new(0, 0, 4, 2), &image, desktop, &gdi[1..]).is_none());
+        assert!(compare_tiles(Rect::new(0, 0, 0, 2), &[], desktop, &gdi).is_none());
     }
 
     #[test]

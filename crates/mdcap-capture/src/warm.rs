@@ -424,6 +424,7 @@ impl Warm {
                 let rotation = output.rotation;
                 let hdr_name = output.float.then_some(output.name);
                 let mut source = "none";
+                let mut copy = false;
                 let staged = (|| {
                     let duplication = output
                         .duplication
@@ -442,6 +443,7 @@ impl Warm {
                     let status = image_once(&duplication, 0).map_err(KeyFrameError::from_native)?;
                     let pick = at_key(status, output.primed, key);
                     source = pick.label();
+                    copy = matches!(pick, KeyPick::Copy(_));
                     let format = if output.float {
                         DXGI_FORMAT_R16G16B16A16_FLOAT
                     } else {
@@ -478,6 +480,7 @@ impl Warm {
                     Err(error) => (None, Some(error)),
                 };
                 outputs.push(KeyOutput {
+                    copy: copy && staging.is_some(),
                     staging,
                     error,
                     context: adapter.context.clone(),
@@ -567,6 +570,8 @@ pub struct KeyFrame {
 
 struct KeyOutput {
     staging: Option<ID3D11Texture2D>,
+    /// The staged image is the standby start's copy, not a frame acquired at the key.
+    copy: bool,
     error: Option<KeyFrameError>,
     context: ID3D11DeviceContext,
     rect: Rect,
@@ -665,6 +670,14 @@ fn at_key<F, C>(arrived: ImageStatus<F>, copy: Option<(C, u64)>, key: u64) -> Ke
     }
 }
 
+/// A DXGI output's device name without the `\\.\` prefix, for the picture log.
+fn display_name(name: &[u16; 32]) -> String {
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let name = String::from_utf16_lossy(&name[..end]);
+    name.strip_prefix(r"\\.\")
+        .map_or_else(|| name.clone(), str::to_owned)
+}
+
 /// The source label of one staged output, or why it has none.
 fn source_label<T>(staged: &Result<T, KeyFrameError>, decided: &'static str) -> &'static str {
     match staged {
@@ -699,6 +712,23 @@ impl KeyFrame {
             }
         }
         words
+    }
+
+    /// The outputs whose key image is the standby start's copy, with their display names. The
+    /// caller compares each with the key-time GDI copy before using it.
+    pub fn copies(&self) -> Vec<(Rect, String)> {
+        self.outputs
+            .iter()
+            .filter(|output| output.copy)
+            .map(|output| {
+                (
+                    output.rect,
+                    output
+                        .hdr_name
+                        .map_or_else(String::new, |name| display_name(&name)),
+                )
+            })
+            .collect()
     }
 
     /// Display bounds represented by this staged frame.
@@ -768,6 +798,7 @@ impl KeyFrame {
                 rotation,
                 hdr_name,
                 error: _,
+                copy: _,
             } = output;
             if hdr_name.is_none() {
                 frames.push(LiveFrame {
