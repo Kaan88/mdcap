@@ -1045,7 +1045,7 @@ impl Shell {
             Event::Theme { dark } => {
                 self.pal = if dark { DARK } else { LIGHT };
                 cx.set_dark(dark);
-                cx.set_backdrop(Backdrop::Mica, &self.pal);
+                cx.set_backdrop(Backdrop::Acrylic, &self.pal);
                 cx.request_redraw_all();
             }
             Event::PointerMove { x, y } => {
@@ -1192,7 +1192,7 @@ impl Shell {
 impl App for Shell {
     type Message = Msg;
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        cx.set_backdrop(Backdrop::Mica, &self.pal);
+        cx.set_backdrop(Backdrop::Acrylic, &self.pal);
         let proxy = cx.proxy();
         let id = self.id;
         let root = self

@@ -783,7 +783,7 @@ picture can be had as well.
 - A recording opens in the trim editor instead.
 - Settings is a page of the same window (the toolkit's inline settings form), reached from the
   gear in the title row: Keys, Screenshots, Recording, Library, Appearance, About.
-- The window follows the toolkit's look: its own title row, Mica behind the chrome, light, dark
+- The window follows the toolkit's look: its own title row, acrylic behind the chrome (flat colours when unfocused, under high contrast or with transparency off), light, dark
   or the system's.
 
 ## Architecture
