@@ -209,16 +209,20 @@ fn connect_or_start(
         args.extend(["--instance".into(), instance.into()]);
     }
     let began = Instant::now();
+    let deadline = began + Duration::from_secs(8);
     acquire(
         cancelled,
         || match connect_recorder(&name, 100) {
             Ok(pipe) => {
-                let Some((mut protocol, phase)) =
-                    discover(Protocol::new(PipeTransport::named(pipe, name.clone())))?
+                let Some((mut protocol, phase)) = discover_until(
+                    Protocol::new(PipeTransport::named(pipe, name.clone())),
+                    deadline,
+                )?
                 else {
                     return Ok(None);
                 };
-                let phase = verify_library(&mut protocol, phase, &library_identity)?;
+                let phase =
+                    verify_library_until(&mut protocol, phase, &library_identity, deadline)?;
                 Ok(Some((protocol, phase)))
             }
             Err(error) if retryable(&error) => Ok(None),
@@ -247,26 +251,43 @@ fn connect_or_start(
     )
 }
 
+#[cfg(test)]
 fn verify_library<T: Transport>(
     protocol: &mut Protocol<T>,
     phase: Phase,
     identity: &str,
 ) -> Result<Phase, String> {
+    verify_library_until(protocol, phase, identity, Instant::now() + WAIT)
+}
+fn verify_library_until<T: Transport>(
+    protocol: &mut Protocol<T>,
+    phase: Phase,
+    identity: &str,
+    deadline: Instant,
+) -> Result<Phase, String> {
     if phase != Phase::Idle {
         return Ok(phase);
     }
     protocol
-        .command(Command::CheckLibrary {
-            identity: identity.to_owned(),
-        })
+        .command_until(
+            Command::CheckLibrary {
+                identity: identity.to_owned(),
+            },
+            deadline,
+        )
         .map(|status| status.phase)
         .map_err(|_| "Recorder library could not be verified".to_owned())
 }
 
-fn discover<T: Transport>(
+#[cfg(test)]
+fn discover<T: Transport>(protocol: Protocol<T>) -> Result<Option<(Protocol<T>, Phase)>, String> {
+    discover_until(protocol, Instant::now() + WAIT)
+}
+fn discover_until<T: Transport>(
     mut protocol: Protocol<T>,
+    deadline: Instant,
 ) -> Result<Option<(Protocol<T>, Phase)>, String> {
-    let snapshot = match protocol.command(Command::Snapshot) {
+    let snapshot = match protocol.command_until(Command::Snapshot, deadline) {
         Ok(snapshot) => snapshot,
         Err(error) if error.starts_with("Recorder disconnected") => return Ok(None),
         Err(error) => return Err(error),
@@ -290,6 +311,9 @@ fn acquire<T, P>(
     loop {
         if cancelled.load(Ordering::SeqCst) {
             return Ok(None);
+        }
+        if now() >= Duration::from_secs(8) {
+            return Err("Recorder did not become available".into());
         }
         match connect()? {
             Some((connection, Phase::Idle)) => return Ok(Some(connection)),
@@ -318,17 +342,25 @@ fn acquire<T, P>(
 fn retryable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    ) || error.raw_os_error() == Some(231) // ERROR_PIPE_BUSY
+        io::ErrorKind::NotFound
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected
+    ) || matches!(error.raw_os_error(), Some(109 | 231 | 232 | 233))
 }
 
 trait Transport {
     fn send(&mut self, request: &Request) -> Result<(), String>;
-    fn send_accept(&mut self, request: &Request) -> Result<(), String> {
+    fn send_until(&mut self, request: &Request, deadline: Instant) -> Result<(), String> {
+        if Instant::now() >= deadline {
+            return Err("Recorder request deadline expired".into());
+        }
         self.send(request)
     }
     fn receive(&mut self, timeout: Duration) -> Result<Option<FromRecorder>, String>;
-    fn reconcile(&mut self, _: SessionToken, _: Selection) -> Result<(), String> {
+    fn reconcile(&mut self, _: SessionToken, _: Selection, _: Instant) -> Result<(), String> {
         Err("Recorder state is unknown".into())
     }
 }
@@ -399,13 +431,20 @@ impl Drop for PipeTransport {
 
 impl Transport for PipeTransport {
     fn send(&mut self, request: &Request) -> Result<(), String> {
+        self.send_until(request, Instant::now() + WAIT)
+    }
+    fn send_until(&mut self, request: &Request, deadline: Instant) -> Result<(), String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Recorder request deadline expired".into());
+        }
         let line = encode_request(request).map_err(|e| e.to_string())?;
         let pipe = self.pipe.clone();
         let (done, result) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let _ = done.send(pipe.write_all(line.as_bytes()));
         });
-        match result.recv_timeout(WAIT) {
+        match result.recv_timeout(remaining) {
             Ok(result) => result.map_err(|e| format!("Recorder disconnected: {e}")),
             Err(_) => {
                 self.pipe.shutdown();
@@ -420,28 +459,44 @@ impl Transport for PipeTransport {
             Err(RecvTimeoutError::Disconnected) => Err("Recorder disconnected".into()),
         }
     }
-    fn reconcile(&mut self, session: SessionToken, selection: Selection) -> Result<(), String> {
+    fn reconcile(
+        &mut self,
+        session: SessionToken,
+        selection: Selection,
+        deadline: Instant,
+    ) -> Result<(), String> {
         let name = self.name.as_ref().ok_or("Recorder name unavailable")?;
-        let pipe = connect_recorder(name, 1000).map_err(|e| format!("Cannot reconnect: {e}"))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Recovery deadline expired".into());
+        }
+        let pipe = connect_recorder(name, remaining.as_millis().min(1000) as u32)
+            .map_err(|e| format!("Cannot reconnect: {e}"))?;
         let mut protocol = Protocol::new(PipeTransport::new(pipe));
-        let snapshot = protocol.command(Command::Snapshot)?;
+        let snapshot = protocol.command_until(Command::Snapshot, deadline)?;
         if snapshot.session != session || snapshot.selection != Some(selection) {
             return Err("Recorder session or selection changed".into());
         }
         protocol.session = Some(session);
         match snapshot.phase {
             Phase::Arming | Phase::Armed => {
-                protocol.command(Command::Cancel {
-                    attempt: selection.attempt,
-                })?;
+                protocol.command_until(
+                    Command::Cancel {
+                        attempt: selection.attempt,
+                    },
+                    deadline,
+                )?;
             }
             Phase::Starting | Phase::Running | Phase::Paused
                 if snapshot.desired != Some(mdcap_model::recording::DesiredState::Stopped) =>
             {
-                protocol.command(Command::SetDesired {
-                    selection,
-                    desired: mdcap_model::recording::DesiredState::Stopped,
-                })?;
+                protocol.command_until(
+                    Command::SetDesired {
+                        selection,
+                        desired: mdcap_model::recording::DesiredState::Stopped,
+                    },
+                    deadline,
+                )?;
             }
             Phase::Starting | Phase::Running | Phase::Paused => {}
             Phase::Stopping
@@ -503,14 +558,19 @@ impl<T: Transport> Protocol<T> {
     }
 
     fn command(&mut self, command: Command) -> Result<Status, String> {
+        self.command_until(command, Instant::now() + WAIT)
+    }
+    fn command_until(&mut self, command: Command, deadline: Instant) -> Result<Status, String> {
         self.id.sequence += 1;
         let id = self.id;
-        self.transport.send(&Request {
-            session: self.session,
-            id,
-            command,
-        })?;
-        let deadline = Instant::now() + WAIT;
+        self.transport.send_until(
+            &Request {
+                session: self.session,
+                id,
+                command,
+            },
+            deadline,
+        )?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -573,11 +633,14 @@ impl<T: Transport> Protocol<T> {
     ) -> Result<bool, String> {
         self.id.sequence += 1;
         let id = self.id;
-        self.transport.send_accept(&Request {
-            session: self.session,
-            id,
-            command: Command::Accept { selection, options },
-        })?;
+        self.transport.send_until(
+            &Request {
+                session: self.session,
+                id,
+                command: Command::Accept { selection, options },
+            },
+            deadline,
+        )?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -637,10 +700,6 @@ impl<T: Transport> Protocol<T> {
 
     /// Queue Stop after an Accept whose reservation is late. Keep the connection alive until
     /// the recorder acknowledges the stop, so the picker cannot report failure and orphan it.
-    fn stop_late_accept(&mut self, selection: Selection) -> Result<(), String> {
-        self.stop_late_accept_until(selection, Instant::now() + WAIT)
-    }
-
     fn stop_late_accept_until(
         &mut self,
         selection: Selection,
@@ -648,14 +707,17 @@ impl<T: Transport> Protocol<T> {
     ) -> Result<(), String> {
         self.id.sequence += 1;
         let id = self.id;
-        self.transport.send_accept(&Request {
-            session: self.session,
-            id,
-            command: Command::SetDesired {
-                selection,
-                desired: mdcap_model::recording::DesiredState::Stopped,
+        self.transport.send_until(
+            &Request {
+                session: self.session,
+                id,
+                command: Command::SetDesired {
+                    selection,
+                    desired: mdcap_model::recording::DesiredState::Stopped,
+                },
             },
-        })?;
+            deadline,
+        )?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -688,7 +750,7 @@ impl<T: Transport> Protocol<T> {
             {
                 return Ok(id);
             }
-            self.stop_late_accept(selection)?;
+            self.stop_late_accept_until(selection, deadline + Duration::from_secs(2))?;
             Err("Recorder took too long to reserve; the recording was stopped".into())
         })();
         match result {
@@ -709,7 +771,13 @@ impl<T: Transport> Protocol<T> {
                 let reconciled = self
                     .session
                     .ok_or_else(|| "Missing recorder session".to_owned())
-                    .and_then(|session| self.transport.reconcile(session, selection));
+                    .and_then(|session| {
+                        self.transport.reconcile(
+                            session,
+                            selection,
+                            deadline + Duration::from_secs(2),
+                        )
+                    });
                 match reconciled {
                     Ok(()) => Err(format!(
                         "Recorder communication failed; the take was stopped: {error}"
@@ -776,6 +844,9 @@ fn drive_with_heartbeat<T: Transport>(
                 heartbeat = Instant::now();
             }
             Ok(Input::Retarget(next)) if target.is_some() => {
+                if !ui_active() {
+                    continue;
+                }
                 if target != Some(next) {
                     selection.generation = selection
                         .generation
@@ -808,7 +879,6 @@ fn drive_with_heartbeat<T: Transport>(
                 }
                 let mut options = decision.options;
                 options.countdown = false;
-                let deadline = Instant::now() + Duration::from_secs(8);
                 return protocol
                     .finish_accept(selection, options, deadline)
                     .map(LinkEvent::Accepted);
@@ -1483,7 +1553,12 @@ mod tests {
             fn receive(&mut self, _: Duration) -> Result<Option<FromRecorder>, String> {
                 unreachable!()
             }
-            fn reconcile(&mut self, _: SessionToken, _: Selection) -> Result<(), String> {
+            fn reconcile(
+                &mut self,
+                _: SessionToken,
+                _: Selection,
+                _: Instant,
+            ) -> Result<(), String> {
                 self.attempted.store(true, Ordering::SeqCst);
                 if self.succeeds {
                     Ok(())
@@ -1537,6 +1612,66 @@ mod tests {
                 .wait_reservation(selection, Instant::now())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn stale_ui_retargets_do_not_renew_the_picker_lease() {
+        let shared = Shared::default();
+        let mut protocol = Protocol::new(FakeTransport::new(shared.clone()));
+        let snapshot = protocol.command(Command::Snapshot).unwrap();
+        protocol.session = Some(snapshot.session);
+        let (sender, inputs) = mpsc::channel();
+        sender.send(Input::Arm(8)).unwrap();
+        sender.send(Input::Retarget(Target::Display(9))).unwrap();
+        sender.send(Input::Cancel).unwrap();
+        let result = drive_with_heartbeat(
+            protocol,
+            inputs,
+            &AtomicBool::new(false),
+            &AtomicU8::new(0),
+            Duration::from_secs(10),
+            || false,
+        )
+        .unwrap();
+        assert!(matches!(result, LinkEvent::Cancelled));
+        assert!(
+            !shared
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "retarget")
+        );
+    }
+
+    #[test]
+    fn command_write_and_reply_share_one_deadline() {
+        struct SlowSend {
+            received: Arc<AtomicBool>,
+        }
+        impl Transport for SlowSend {
+            fn send(&mut self, _: &Request) -> Result<(), String> {
+                thread::sleep(Duration::from_millis(30));
+                Ok(())
+            }
+            fn receive(&mut self, _: Duration) -> Result<Option<FromRecorder>, String> {
+                self.received.store(true, Ordering::SeqCst);
+                Err("unexpected read".into())
+            }
+        }
+        let received = Arc::new(AtomicBool::new(false));
+        let mut protocol = Protocol::new(SlowSend {
+            received: received.clone(),
+        });
+        assert!(
+            protocol
+                .command_until(
+                    Command::Snapshot,
+                    Instant::now() + Duration::from_millis(10)
+                )
+                .is_err()
+        );
+        assert!(!received.load(Ordering::SeqCst));
     }
 
     #[test]

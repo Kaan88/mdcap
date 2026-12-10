@@ -447,6 +447,16 @@ fn with_copied<C, R>(
     present(&capture)
 }
 
+fn send_visible_async(
+    send: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> mpsc::Receiver<std::io::Result<()>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(send());
+    });
+    rx
+}
+
 /// Shows the frozen overlay and runs the picker until a decision or a cancel. Writes no library
 /// entry; only the saved choices file.
 pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox<Outcome> {
@@ -462,7 +472,8 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
         None => None,
     };
     let early = EarlyKeys::register(!scripted);
-    with_copied(
+    let mut visibility = None;
+    let result = with_copied(
         || Capture::take(clock).map_err(Into::into),
         |capture| {
             let bounds = capture.rect;
@@ -503,10 +514,11 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             if metadata.displays.is_empty() {
                 metadata.displays = super::fallback_metadata(bounds).displays;
             }
-            let _ = super::send(FromChild::Visible {
+            let message = FromChild::Visible {
                 pixels_ms: clock.ms(start, capture.held),
                 visible_ms: clock.ms(start, visible),
-            });
+            };
+            visibility = Some(send_visible_async(move || super::send(message)));
             let mut aim = Aim::new(
                 bounds,
                 metadata.pointer,
@@ -664,7 +676,11 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             }
             Ok(outcome)
         },
-    )
+    );
+    if let Some(visibility) = visibility {
+        let _ = visibility.recv_timeout(std::time::Duration::from_secs(2));
+    }
+    result
 }
 
 /// The hints the picker shows as they are; any other feature hint from the shared aiming state
@@ -1384,6 +1400,27 @@ mod tests {
             resolve_link(LinkEvent::Cancelled, None),
             Ok(Outcome::Cancelled)
         );
+    }
+
+    #[test]
+    fn blocked_visible_output_does_not_block_picker_thread() {
+        let (release, blocked) = mpsc::channel();
+        let (ready, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let written = send_visible_async(move || {
+                blocked.recv().unwrap();
+                Ok(())
+            });
+            ready.send(written).unwrap();
+        });
+        let queued = result.recv_timeout(std::time::Duration::from_millis(200));
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        let written = queued.expect("output blocked picker thread");
+        written
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
