@@ -119,6 +119,10 @@ pub enum Command {
     Snapshot,
     /// Discover and subscribe as a passive watcher.
     Watch,
+    /// Verify the picker and recorder use the same canonical library.
+    CheckLibrary {
+        identity: String,
+    },
     Arm {
         attempt: AttemptId,
         monitor: u64,
@@ -573,7 +577,7 @@ impl Recorder {
         match command {
             Unsupported => Err(ControlError::Unsupported),
             Malformed => Err(ControlError::MalformedRequest),
-            Snapshot | Watch => Ok(None),
+            Snapshot | Watch | CheckLibrary { .. } => Ok(None),
             Arm { attempt, monitor } => {
                 if self
                     .status

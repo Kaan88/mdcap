@@ -22,6 +22,8 @@
 //! Usage: `mdcap-app record --library <dir> [--instance <name>]`. Until the tray is wired,
 //! `--library` is required.
 
+use std::fmt::Write as _;
+use std::os::windows::ffi::OsStrExt;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
@@ -124,6 +126,7 @@ pub(crate) struct Host<W: Effects> {
     exit: bool,
     pushed: u64,
     local_sequence: u64,
+    pub(crate) library_identity: Option<String>,
 }
 
 impl<W: Effects> Host<W> {
@@ -141,6 +144,7 @@ impl<W: Effects> Host<W> {
             exit: false,
             pushed,
             local_sequence: 0,
+            library_identity: None,
         }
     }
 
@@ -188,6 +192,13 @@ impl<W: Effects> Host<W> {
             .and_then(|line| decode_request(line).ok());
         let (response, effect) =
             handle_request_with(&mut self.recorder, frame, |command, status| {
+                if let Command::CheckLibrary { identity } = command {
+                    return if self.library_identity.as_ref() == Some(identity) {
+                        Ok(())
+                    } else {
+                        Err(ControlError::Unsupported)
+                    };
+                }
                 self.worker.validate(command, status)
             });
         if let Some(request) = request
@@ -627,11 +638,28 @@ pub fn serve(library: &Path, instance: Option<&str>) -> i32 {
     serve_with(library, instance, video::Worker::spawn)
 }
 
+pub(crate) fn canonical_library(root: &Path) -> io::Result<(PathBuf, String)> {
+    std::fs::create_dir_all(root)?;
+    let path = std::fs::canonicalize(root)?;
+    let mut identity = String::new();
+    for unit in path.as_os_str().encode_wide() {
+        write!(&mut identity, "{unit:04x}").expect("writing to a string cannot fail");
+    }
+    Ok((path, identity))
+}
+
 fn serve_with<W: Effects>(
     library: &Path,
     instance: Option<&str>,
     make_worker: impl FnOnce(&Path, mpsc::SyncSender<Input>) -> io::Result<W>,
 ) -> i32 {
+    let (library, library_identity) = match canonical_library(library) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("record: cannot access library: {error}");
+            return exit::FAILED;
+        }
+    };
     let (mutex, pipe) = match mdcap_capture::recorder_names(instance) {
         Ok(names) => names,
         Err(error) => {
@@ -670,7 +698,7 @@ fn serve_with<W: Effects>(
         }
     };
     let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
-    let worker = match make_worker(library, inputs.clone()) {
+    let worker = match make_worker(&library, inputs.clone()) {
         Ok(worker) => worker,
         Err(error) => {
             eprintln!("record: cannot start the media worker: {error}");
@@ -703,6 +731,7 @@ fn serve_with<W: Effects>(
     };
 
     let mut host = Host::new(new_session(), worker, Instant::now());
+    host.library_identity = Some(library_identity);
     let mut clients: BTreeMap<ClientId, (Arc<Outbox>, mdcap_capture::PipeConn)> = BTreeMap::new();
     let drop_client = |clients: &mut BTreeMap<_, (Arc<Outbox>, mdcap_capture::PipeConn)>,
                        host: &mut Host<W>,

@@ -157,6 +157,10 @@ pub fn encode_request(request: &Request) -> Result<String, FrameError> {
         Command::Malformed => {}
         Command::Snapshot => line.field("snapshot"),
         Command::Watch => line.field("watch"),
+        Command::CheckLibrary { ref identity } => {
+            line.field("check-library");
+            line.token("library_identity", identity)?;
+        }
         Command::Arm { attempt, monitor } => {
             line.field("arm");
             line.field(attempt.0);
@@ -612,6 +616,9 @@ impl<'line> Fields<'_, 'line> {
         Ok(match self.required_word("command")? {
             "snapshot" => Command::Snapshot,
             "watch" => Command::Watch,
+            "check-library" => Command::CheckLibrary {
+                identity: self.required_word("library_identity")?.to_owned(),
+            },
             "arm" => Command::Arm {
                 attempt: AttemptId(self.number("attempt")?),
                 monitor: self.number("monitor")?,
