@@ -68,10 +68,15 @@ pub(super) struct Client {
     cancelled: Arc<AtomicBool>,
     pulse: Arc<UiPulse>,
     accept_gate: Arc<AtomicU8>,
+    output: Sender<mdcap_proto::FromChild>,
 }
 
 impl Client {
-    pub fn new(root: PathBuf, instance: Option<String>) -> Self {
+    pub fn new(
+        root: PathBuf,
+        instance: Option<String>,
+        output: Sender<mdcap_proto::FromChild>,
+    ) -> Self {
         let (notify, events) = mpsc::channel();
         Self {
             root,
@@ -83,6 +88,7 @@ impl Client {
             cancelled: Arc::new(AtomicBool::new(false)),
             pulse: Arc::new(UiPulse::new()),
             accept_gate: Arc::new(AtomicU8::new(0)),
+            output,
         }
     }
 
@@ -107,6 +113,9 @@ impl Client {
 }
 
 impl RecorderLink for Client {
+    fn visible(&mut self, message: mdcap_proto::FromChild) {
+        let _ = self.output.send(message);
+    }
     fn arm(&mut self, monitor: u64) {
         if monitor == 0 || self.sender.is_some() {
             return;
@@ -120,24 +129,23 @@ impl RecorderLink for Client {
         let cancelled = self.cancelled.clone();
         let pulse = self.pulse.clone();
         let accept_gate = self.accept_gate.clone();
+        let output = self.output.clone();
         thread::spawn(move || {
-            let result =
-                connect_or_start(&root, instance.as_deref(), &cancelled).and_then(|protocol| {
-                    match protocol {
-                        Some(protocol) => drive_with_heartbeat(
-                            protocol,
-                            inputs,
-                            &cancelled,
-                            &accept_gate,
-                            Duration::from_secs(10),
-                            || pulse.fresh(),
-                        ),
-                        None => Ok(LinkEvent::Cancelled),
-                    }
+            let result = connect_or_start(&root, instance.as_deref(), &cancelled, &output)
+                .and_then(|protocol| match protocol {
+                    Some(protocol) => drive_with_heartbeat(
+                        protocol,
+                        inputs,
+                        &cancelled,
+                        &accept_gate,
+                        Duration::from_secs(10),
+                        || pulse.fresh(),
+                    ),
+                    None => Ok(LinkEvent::Cancelled),
                 });
             let event = result.unwrap_or_else(|detail| {
                 eprintln!("record picker: {detail}");
-                let _ = super::send(mdcap_proto::FromChild::Diagnostic {
+                let _ = output.send(mdcap_proto::FromChild::Diagnostic {
                     detail: format!("record picker: {detail}"),
                 });
                 let message = if detail.contains("may still be active") {
@@ -195,6 +203,7 @@ fn connect_or_start(
     root: &Path,
     instance: Option<&str>,
     cancelled: &AtomicBool,
+    output: &Sender<mdcap_proto::FromChild>,
 ) -> Result<Option<Protocol<PipeTransport>>, String> {
     let (root, library_identity) = crate::record::canonical_library(root)
         .map_err(|e| format!("Cannot access recording library: {e}"))?;
@@ -238,7 +247,7 @@ fn connect_or_start(
                 let detail =
                     "Recorder breakaway was denied by an external job; started within that job";
                 eprintln!("{detail}");
-                let _ = super::send(mdcap_proto::FromChild::Diagnostic {
+                let _ = output.send(mdcap_proto::FromChild::Diagnostic {
                     detail: detail.into(),
                 });
             }
@@ -1783,7 +1792,8 @@ mod tests {
             *shared.events.lock().unwrap(),
             ["snapshot", "arm", "accept", "stop"]
         );
-        let mut client = Client::new(PathBuf::new(), None);
+        let (output, _) = mpsc::channel();
+        let mut client = Client::new(PathBuf::new(), None, output);
         client.accept_gate.store(1, Ordering::SeqCst);
         assert!(!client.abort_pending_accept());
     }
