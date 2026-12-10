@@ -72,6 +72,18 @@ function Get-BatchVhdPaths([string]$RunDirectory, [string]$Mode) {
     }
 }
 
+function Get-BatchVhdVolumeGuid($Entry) {
+    $image = Get-DiskImage -ImagePath $Entry.Image -ErrorAction Stop
+    if (!$image.Attached) { throw 'The journalled image is detached.' }
+    $volumes = @($image | Get-Disk -ErrorAction Stop | Get-Partition -ErrorAction Stop |
+        Where-Object { ([string]$_.GptType).Trim('{}') -eq 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7' } |
+        Get-Volume -ErrorAction Stop | Where-Object FileSystemLabel -eq $Entry.Label)
+    if ($volumes.Count -ne 1 -or $volumes[0].Path -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+        throw 'Could not identify a unique volume on the journalled image.'
+    }
+    return $volumes[0].Path
+}
+
 function Clear-BatchVhd([string]$RunDirectory, $Entry) {
     $paths = Get-BatchVhdPaths $RunDirectory $Entry.Mode
     $image = $paths.Image
@@ -84,21 +96,24 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
     $issues = [System.Collections.Generic.List[string]]::new()
     $logFile = Join-Path $RunDirectory 'vhd-cleanup.log'
     $mountvol = Join-Path $env:SystemRoot 'System32\mountvol.exe'
-    # A failure at one step must not prevent trying the other steps.
     try {
         Invoke-BatchRetry {
             $mountItem = Get-Item -LiteralPath $mount -Force -ErrorAction SilentlyContinue
             if (!$mountItem -or !($mountItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
             $identity = $Entry.PSObject.Properties['VolumeGuid']
+            $expected = if ($identity -and $identity.Value) { $identity.Value } else { Get-BatchVhdVolumeGuid $Entry }
             $mountedVolume = [LiveBatchDisk]::VolumeGuid("$mount\")
-            if (!$identity -or $identity.Value -ne $mountedVolume -or
+            if ($expected -ne $mountedVolume -or
                 [LiveBatchDisk]::VolumeLabel("$mount\") -ne $Entry.Label) {
                 throw "Could not establish the journalled VHD's identity at $mount"
             }
             [IO.File]::AppendAllLines($logFile, [string[]]@(& $mountvol "$mount\" /D))
             if ($LASTEXITCODE -ne 0) { throw "mountvol could not remove $mount" }
         }
-    } catch { $issues.Add("unmount: $($_.Exception.Message)") }
+    } catch {
+        [IO.File]::AppendAllText($logFile, "$($Entry.Mode): unmount failed; retaining image. $($_.Exception.Message)$([Environment]::NewLine)")
+        throw
+    }
     $detachIssue = $null
     try {
         Invoke-BatchRetry {

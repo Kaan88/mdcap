@@ -822,8 +822,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     fn test_root(label: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        std::env::temp_dir()
             .join(format!(
                 "test-rec-{label}-{}-{}",
                 std::process::id(),

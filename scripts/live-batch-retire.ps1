@@ -48,3 +48,48 @@ function Get-LegacyBatchRequests([string]$Directory, [string]$OriginalRoot) {
     if (!$ids.Count) { throw 'No matching legacy request records were found.' }
     $ids
 }
+
+function Get-LegacyAssociatedRun([string]$Directory, [string]$Request) {
+    $pointer = "runs\request-$Request\run-path.txt"
+    if (!(Test-Path -LiteralPath (Join-Path $Directory $pointer) -PathType Leaf)) { return }
+    $file = [LiveBatchTree]::ReadFile($Directory, $pointer)
+    try {
+        if ($file.Length -gt 1024) { throw 'Oversized legacy run pointer.' }
+        $reader = [IO.StreamReader]::new($file)
+        try { $path = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
+        if ((Split-Path -Parent $path) -eq (Join-Path $Directory 'runs') -and
+            (Split-Path -Leaf $path) -match '^\d{8}-\d{6}-\d{3}-\d+$') { "runs\$(Split-Path -Leaf $path)" }
+    } finally { $file.Dispose() }
+}
+
+function Get-LegacyBatchRetirementFiles([string]$Directory, [string[]]$Requests) {
+    $known = @('vendor-lock.sha256', 'src\target\CACHEDIR.TAG', 'src\target\.rustc_info.json', 'src\target\.cargo-lock')
+    foreach ($id in $Requests) {
+        $request = "runs\request-$id"
+        foreach ($name in 'source.tar.gz','logs.zip','logs.pending.zip','launcher.log','restore-task.log','restore-ssh.log',
+            'started.lock','complete.txt','restore-started.lock','restore-complete.txt') { $known += "$request\$name" }
+        $run = Get-LegacyAssociatedRun $Directory $id
+        if ($run) {
+            foreach ($name in 'summary.md','summary.csv','preflight.json','restore-status.log','vhd-cleanup.log') { $known += "$run\$name" }
+        }
+    }
+    foreach ($relative in $known | Sort-Object -Unique) {
+        if (Test-Path -LiteralPath (Join-Path $Directory $relative) -PathType Leaf) { $relative }
+    }
+}
+
+function Get-LegacyBatchRetained([string]$Directory) {
+    # Report all remaining entries. Preserve source, nested fixtures and old
+    # recordings because the legacy protocol did not record their ownership.
+    $prefix = $Directory.Length + 1
+    foreach ($name in 'src','runs') {
+        foreach ($entry in Get-ChildItem -LiteralPath (Join-Path $Directory $name) -Force) {
+            $entry.FullName.Substring($prefix)
+            if ($entry.PSIsContainer -and $name -eq 'runs') {
+                foreach ($child in Get-ChildItem -LiteralPath $entry.FullName -Force) {
+                    $child.FullName.Substring($prefix)
+                }
+            }
+        }
+    }
+}

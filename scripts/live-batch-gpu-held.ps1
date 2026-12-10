@@ -56,19 +56,19 @@ function Invoke-HeldMeasurement([string]$Arm, [int]$Count, [int[]]$Gaps, [switch
             throw "Incomplete held evidence. Expected $Count rows with held result and visible time, found $($shots.Count)."
         }
         if ($Arm -eq 'D') {
-            $stale = @($shots | Where-Object { $_.held -eq 'used' -and $_.held_source -match ':copy(;|$)' })
-            if ($stale.Count) { throw "Arm D selected a standby startup copy after the change ($($stale.Count) shot(s))." }
             $hdr = @([LiveBatchDesktop]::Displays() | Where-Object Hdr -eq 'on')
             $target = @($hdr | Where-Object { $_.X -eq 0 -and $_.Y -eq 0 -and $_.Width -eq 3440 -and $_.Height -eq 1440 })
             if ($target.Count -ne 1) {
                 Set-StageOutcome REVIEW 'Could not identify the target HDR output in the active topology.'
                 return
             }
-            $displayName = ($target[0].Device -replace '^.*\\', '') + ':fresh'
+            $displayName = $target[0].Device -replace '^.*\\', ''
+            $stale = @($shots | Where-Object { $_.held -eq 'used' -and "${displayName}:copy" -in ($_.held_source -split ';') })
+            if ($stale.Count) { throw "Arm D selected a standby startup copy on $displayName after the change ($($stale.Count) shot(s))." }
             $comparable = @($shots | Where-Object {
                 # All active HDR outputs must have kept a copy, including the target.
                 $_.primed -eq "$($hdr.Count)/$($hdr.Count)" -and $_.prime_mode -eq 'copy' -and
-                    $_.held -eq 'used' -and $displayName -in ($_.held_source -split ';') -and
+                    $_.held -eq 'used' -and "${displayName}:fresh" -in ($_.held_source -split ';') -and
                     $_.changed -eq '1' -and [long]$_.actual_gap_ms -ge (1000 * [int]$_.gap_s)
             })
             if ($comparable.Count -ne $Count) {

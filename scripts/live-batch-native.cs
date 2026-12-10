@@ -81,6 +81,39 @@ public static class LiveBatchTree {
         return ReadFile(root, relative.Split('\\'), 0);
     }
 
+    public static void RemoveFile(string directory, string relative) {
+        RemoveFile(directory, relative.Split('\\'), 0);
+    }
+
+    static void RemoveFile(string directory, string[] parts, int index) {
+        string leaf = parts[index];
+        if (leaf.Length == 0 || leaf == "." || leaf == ".." || leaf.IndexOfAny(new[]{':', '/'}) >= 0)
+            throw new IOException("Invalid cleanup component");
+        const uint ReadAttributes = 0x80, DeleteAndReadAttributes = 0x10080;
+        using (var parent = CreateFile(directory, ReadAttributes, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+            if (parent.IsInvalid) throw new Win32Exception();
+            AttributeTag info;
+            if (!GetFileInformationByHandleEx(parent, 9, out info, 8)) throw new Win32Exception();
+            if ((info.Attributes & 0x410) != 0x10) throw new IOException("Expected a plain directory");
+            string child = Path.Combine(directory, leaf);
+            if (index + 1 < parts.Length) {
+                RemoveFile(child, parts, index + 1);
+                return;
+            }
+            using (var file = CreateFile(child, DeleteAndReadAttributes, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+                if (file.IsInvalid) {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 2) return;
+                    throw new Win32Exception(error);
+                }
+                if (!GetFileInformationByHandleEx(file, 9, out info, 8)) throw new Win32Exception();
+                if ((info.Attributes & 0x410) != 0) throw new IOException("Expected a plain file");
+                int delete = 1;
+                if (!SetFileInformationByHandle(file, 4, ref delete, 4)) throw new Win32Exception();
+            }
+        }
+    }
+
     static FileStream ReadFile(string path, string[] parts, int index) {
         bool leaf = index == parts.Length;
         using (var handle = CreateFile(path, leaf ? 0x80000000u : 0x80u, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {

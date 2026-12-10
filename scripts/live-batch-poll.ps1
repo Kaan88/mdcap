@@ -6,6 +6,8 @@ function ConvertFrom-BatchPoll([string]$Reply) {
     if ($Reply -eq 'STARTING') {
         return [pscustomobject]@{ State = 'Starting' }
     }
+    if ($Reply -eq 'RUNNING') { return [pscustomobject]@{ State = 'Running' } }
+    if ($Reply -eq 'EXITED') { return [pscustomobject]@{ State = 'Exited' } }
     if ($Reply -match '^STARTED\s+(\d+)\s') {
         $taskPid = [regex]::Escape($Matches[1])
         if ($Reply -match ('(?im)^"powershell\.exe","' + $taskPid + '",')) {

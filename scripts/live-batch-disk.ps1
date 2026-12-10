@@ -18,16 +18,18 @@ function New-BatchDiskFixture([string]$RunDirectory, [string]$Mode, [scriptblock
         ('create vdisk file="{0}" maximum={1} type=fixed' -f $vhd, $capacityMiB),
         ('select vdisk file="{0}"' -f $vhd),
         'attach vdisk', 'convert gpt', 'create partition primary',
-        'gpt attributes=0x8000000000000000', "format fs=ntfs quick label=$label",
-        ('assign mount="{0}"' -f $mount), 'exit'
+        'gpt attributes=0x8000000000000000', "format fs=ntfs quick label=$label", 'exit'
     ))
     & $DiskPart $create
+    $entry.VolumeGuid = Get-BatchVhdVolumeGuid $entry
+    & $Save $entry
+    $mountvol = Join-Path $env:SystemRoot 'System32\mountvol.exe'
+    $messages = @(& $mountvol "$mount\" $entry.VolumeGuid)
+    if ($LASTEXITCODE -ne 0) { throw "Mounting the verified VHD failed: $($messages -join ' ')" }
     if (!((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        !(Test-Path -LiteralPath $vhd -PathType Leaf) -or [LiveBatchDisk]::VolumeLabel("$mount\") -ne $label) {
+        [LiveBatchDisk]::VolumeGuid("$mount\") -ne $entry.VolumeGuid -or [LiveBatchDisk]::VolumeLabel("$mount\") -ne $label) {
         throw 'The mount does not identify the dedicated batch VHD.'
     }
-    $entry.VolumeGuid = [LiveBatchDisk]::VolumeGuid("$mount\")
-    & $Save $entry
     [IO.File]::WriteAllText($entry.VolumeGuid + 'mdcap-volume-token', $token)
     return $entry
 }

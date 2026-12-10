@@ -113,8 +113,8 @@ deployments in this root. A live task, pending storage cleanup or pending
 desktop journal protects the request. Cleanup refuses reparse points.
 
 To retire the previous `C:\Users\kaank\mdcap-batch` tree, save any earlier
-logs, recordings or build artifacts you want to keep, then run the following
-from this PC. The second command permanently deletes the legacy tree.
+logs you want to keep, then run the following from this PC. The second
+command permanently removes the known batch files it can attribute.
 
 ```powershell
 .\scripts\live-batch-remote.ps1 -RetireOldRoot -DryRun
@@ -124,9 +124,9 @@ from this PC. The second command permanently deletes the legacy tree.
 Retirement checks for the old `src` build tree, `runs`, and matching
 `request-*` records. It refuses unfamiliar layout, reparse points, legacy tasks
 or a lease, leftover VHDs, or a pending restore journal. It never runs during
-regular deployment or `-Clean`. If deletion stops after the verified tree has
-moved to a protected request's `retiring-legacy` folder, the launcher reports
-that path for inspection. Ordinary cleanup leaves it in place.
+regular deployment or `-Clean`. It reports each removed file and leaves
+unclassified content in place, including source files, nested build products,
+recordings, and output folders that lack a verified request pointer.
 
 The launcher registers a triggerless, normal-priority, limited task over
 admin SSH for the exact interactive account and starts it with `schtasks /Run`.
@@ -136,8 +136,10 @@ worker builds, runs tests and restores desktop state with the interactive
 account's limited token. Selected remote VHDs are provisioned up front
 while preserving a 15 GiB reserve, so a full run may need about 26 GiB
 free on C: to provision every disk fixture.
-The task has a four-hour execution cap. A CMD-only probe polls once a minute
-and treats two minutes of confirmed missing start markers as failure. When
+The task has a four-hour execution cap and rejects elevated or unverifiable
+worker tokens. A host probe polls once a minute, reads only bounded numeric
+markers through no-follow handles, and treats two minutes of confirmed missing
+start markers as failure. When
 the launcher loses contact or reaches its own polling limit, it prints the
 exact `-Resume` command and leaves the remote task and its deployment lease
 alone. The worker attempts to unregister itself after recording its result.
@@ -178,9 +180,10 @@ settling, acquisition mode, memory and the D timing and display-off flags.
 The file in `docs` remains the previous baseline.
 
 When the launcher confirms a main-task failure, including during `-Resume`,
-it cleans up the task and attempts recovery. The restore performs VHD cleanup over SSH
-and uses a separate on-demand task in the original user's interactive
-session for audio and cursor recovery. Monitor an already-started restore
+it cleans up the task and attempts recovery. An on-demand task in the original
+user's interactive session restores audio and cursor independently of VHD
+cleanup over SSH. A failed VHD cleanup leaves the storage journal pending.
+Monitor an already-started restore
 with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
 
 ```powershell
@@ -197,8 +200,9 @@ run journal to `restored.json`. Standalone startup sweeps stale storage
 before refusing a pending desktop journal. Remote startup also refuses
 earlier requests with pending journals. Use `-Restore` from the original
 user's unlocked session. The keep-awake request expires with the process.
-Disk cleanup retries each step separately and removes a mount only when
-both its label and its volume GUID match the protected record.
+The storage journal records the image's volume GUID before mounting. If a
+mount cannot be verified and removed, cleanup retains its backing image for
+retry.
 
 ### Read the evidence
 

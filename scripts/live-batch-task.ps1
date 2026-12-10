@@ -1,5 +1,15 @@
 param([Parameter(Mandatory)][string]$Control, [switch]$Recovery)
 $ErrorActionPreference = 'Stop'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+$adminEnabled = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$groups = & (Join-Path $env:SystemRoot 'System32\whoami.exe') /groups /fo csv /nh
+$integrity = [regex]::Match(($groups -join "`n"), '"S-1-16-([0-9]+)"')
+$tokenMessage = "Worker SID $($identity.User.Value); administrator role enabled: $adminEnabled; integrity RID: $($integrity.Groups[1].Value)"
+if ($LASTEXITCODE -ne 0 -or !$integrity.Success -or $adminEnabled -or [int]$integrity.Groups[1].Value -ge 12288) {
+    [Console]::Error.WriteLine($tokenMessage + '. Refusing an elevated or unverifiable worker token.')
+    exit 1
+}
 . (Join-Path $PSScriptRoot 'live-batch-remote-acl.ps1')
 $request = Get-RemoteBatchRequest $Control
 if ((Split-Path -Parent $PSScriptRoot) -ne $request.Source) { throw 'Worker does not match its protected deployment.' }
@@ -13,6 +23,7 @@ $done = Join-Path $request.State "${kind}complete.txt"
 $logName = if ($Recovery) { 'restore-task.log' } else { 'launcher.log' }
 $log = Join-Path $request.State $logName
 try {
+    [IO.File]::WriteAllText((Join-Path $request.State "${kind}worker-token.txt"), $tokenMessage)
     $lock = [IO.File]::Open($claim, 'CreateNew', 'Write', 'Read')
     try {
         $pidBytes = [Text.Encoding]::ASCII.GetBytes([string]$PID)

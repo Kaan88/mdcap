@@ -40,6 +40,47 @@ Assert-Equal (Get-BatchReviewReason @('warning: REVIEW: fake', 'REVIEW without s
 $muxNoise = '[null @ 000001c3bda29980] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 73838 >= 73838'
 $decoderError = '[h264 @ 000001c3bda29980] Invalid NAL unit size'
 Assert-Equal (Get-FullDecodeErrors @($muxNoise, $decoderError)) $decoderError 'only the exact null-output DTS diagnostic is filtered'
+$backward = $muxNoise.Replace('73838 >= 73838','73838 >= 73837')
+Assert-Equal (Get-FullDecodeErrors @($muxNoise, $backward)) $backward 'backward DTS fails even if the process exited zero'
+Assert-Equal (Get-RemoteDiskFixture '[{"Mode":"enospc","VolumeGuid":"guid"}]' 'enospc').VolumeGuid 'guid' 'literal one-row fixture JSON'
+Assert-Equal (Get-RemoteDiskFixture '[{"Mode":"low-disk","VolumeGuid":"guid"},{"Mode":"enospc","VolumeGuid":"","Status":"ERROR","Reason":"VHD failed"}]' 'enospc').Status 'ERROR' 'literal multi-row fixture JSON preserves setup error'
+foreach ($json in '[]','[{"Mode":"low-disk"}]','[{"Mode":"enospc"},{"Mode":"enospc"}]') {
+    $rejected = $false
+    try { Get-RemoteDiskFixture $json 'enospc' | Out-Null } catch { $rejected = $_.Exception.Message -like '*Expected one*' }
+    Assert-Equal $rejected $true "no silent VHD skip for $json"
+}
+$mediaRows = @(ConvertFrom-Csv @'
+Phase,Item,Status
+r26,native-10min,PASS
+r26,paused,SKIPPED
+r26,long-take,REVIEW
+r26,first-flush,FAIL
+'@)
+Assert-Equal ((Get-PublishedMediaProducers $mediaRows) -join ',') 'native-10min,long-take' 'all successful producers expected independently of manifests'
+& {
+    $rows = $mediaRows
+    function Get-PublishedTake([string]$Stage) {
+        if ($Stage -eq 'native-10min') { [pscustomobject]@{ Stage = $Stage } }
+    }
+    function Get-BatchTool([string]$Tool) {}
+    $rejected = $false
+    try { Test-PublishedMedia } catch { $rejected = $_.Exception.Message -like '*long-take completed*missing*' }
+    Assert-Equal $rejected $true 'media coverage flags a missing clip even when another survives'
+}
+& {
+    $guid = '\\?\Volume{12345678-1234-1234-1234-1234567890ab}\'
+    function Get-DiskImage { [CmdletBinding()] param([string]$ImagePath) [pscustomobject]@{ Attached = $true } }
+    function Get-Disk { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject) process { $InputObject } }
+    function Get-Partition {
+        [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject)
+        process { [pscustomobject]@{ GptType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' } }
+    }
+    function Get-Volume {
+        [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject)
+        process { [pscustomobject]@{ FileSystemLabel = 'MD12345678'; Path = $guid } }
+    }
+    Assert-Equal (Get-BatchVhdVolumeGuid @{ Image = 'fixture'; Label = 'MD12345678' }) $guid 'VHD identity can be derived without a mount'
+}
 
 $firstCommit = '1' * 40
 $secondCommit = '2' * 40
@@ -126,6 +167,18 @@ try {
         $record = @{ Control = "$legacyPath\runs\request-$oldId"; Source = "$legacyPath\src"; Runs = "$legacyPath\runs" }
         $record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $oldRequest 'config.json')
         Assert-Equal (Get-LegacyBatchRequests $legacy $legacyPath) $oldId 'verified legacy layout'
+        $oldRun = 'runs\20261210-170439-123-42'
+        $foreignRun = 'runs\20261210-170439-321-99'
+        foreach ($dir in $oldRun, $foreignRun) { [void][IO.Directory]::CreateDirectory((Join-Path $legacy $dir)) }
+        [IO.File]::WriteAllText((Join-Path $oldRequest 'run-path.txt'), (Join-Path $legacy $oldRun))
+        foreach ($file in "$oldRun\summary.md","$foreignRun\summary.md",'src\personal.txt',"runs\request-$oldId\personal.txt","runs\request-$oldId\logs.zip") {
+            [IO.File]::WriteAllText((Join-Path $legacy $file), '')
+        }
+        $retire = @(Get-LegacyBatchRetirementFiles $legacy @($oldId))
+        Assert-Equal (Compare-Object @("runs\request-$oldId\logs.zip", "$oldRun\summary.md") $retire) $null 'retire only identified outputs'
+        foreach ($file in $retire) { [LiveBatchTree]::RemoveFile($legacy, $file) }
+        Assert-Equal ([IO.File]::Exists((Join-Path $legacy "$foreignRun\summary.md"))) $true 'unassociated run survives'
+        Assert-Equal ([IO.File]::Exists((Join-Path $legacy 'src\personal.txt'))) $true 'unrelated nested source file survives'
         foreach ($extra in 'personal.txt','deployment.lock','runs\request-20261210-170439-0b23c528\restore.json') {
             $path = Join-Path $legacy $extra
             [IO.File]::WriteAllText($path, '')
@@ -175,6 +228,9 @@ try {
         $rejected = $false
         try { [LiveBatchTree]::ReadFile($tree, 'junction\keep.txt').Dispose() } catch { $rejected = $_.Exception.Message -like '*reparse point*' }
         Assert-Equal $rejected $true 'archive reader refuses a junction'
+        $rejected = $false
+        try { [LiveBatchTree]::RemoveFile($tree, 'junction\keep.txt') } catch { $rejected = $_.Exception.Message -like '*plain directory*' }
+        Assert-Equal $rejected $true 'marker cleanup refuses intermediate junctions'
         Assert-Equal ([IO.File]::ReadAllText((Join-Path $sibling 'keep.txt'))) 'keep' 'junction target remains intact'
     } finally {
         if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link, $false) }

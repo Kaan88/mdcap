@@ -200,6 +200,9 @@ function Word($line, $key) {
     return ""
 }
 $measurement = [guid]::NewGuid().ToString('N').Substring(0, 12)
+$markerOutput = if ($Arm -eq 'D') {
+    [Windows.Forms.Screen]::FromPoint([Drawing.Point]::new(200, 200)).DeviceName -replace '^.*\\', ''
+}
 for ($n = 1; $n -le $Count; $n++) {
     [Held]::KeepDisplayOn()
     $dir = Join-Path $Work "$Arm-$n"
@@ -287,7 +290,7 @@ for ($n = 1; $n -le $Count; $n++) {
         (Word $picture "prime_gdi_us"), (Word $picture "prime_unsettled"), $gap, $changed, [int][bool]$DisplayOff,
         $reason, $ack, $key, $actualGap) -join ","
     Add-Content -Encoding ascii $Csv $row
-    if ($Arm -eq "D" -and (Word $picture "held") -eq "used" -and (Word $picture "held_source") -match ':copy(;|$)') {
+    if ($Arm -eq "D" -and (Word $picture "held") -eq "used" -and "${markerOutput}:copy" -in ((Word $picture "held_source") -split ';')) {
         Write-Warning "FAIL: shot $n used the startup copy after the screen changed"
     }
     Start-Sleep -Milliseconds 500

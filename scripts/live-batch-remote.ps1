@@ -28,7 +28,7 @@ if (@(@($Resume, $Restore, $Clean, $RetireOldRoot) | Where-Object { $_ }).Count 
 if ($DryRun) {
     "Remote $SshUser@$ComputerName, interactive user $RunAs, root $RemoteRoot"
     if ($Resume -or $Restore -or $Clean -or $RetireOldRoot) { & (Join-Path $PSScriptRoot 'live-batch-parse.ps1') }
-    if ($RetireOldRoot) { 'Check the legacy layout at C:\Users\kaank\mdcap-batch and permanently remove that tree if verified and inactive.'; return }
+    if ($RetireOldRoot) { 'Verify the inactive C:\Users\kaank\mdcap-batch layout, then remove only allowlisted batch files and report what remains.'; return }
     if ($Resume) { "Resume polling request $Resume at $RemoteRoot and retrieve its logs archive."; return }
     if ($Restore) { "Delete the request task, restore request $Restore, and retrieve recovery logs."; return }
     if ($Clean) { "Remove expired batch runs and obsolete source deployments older than $OlderThanDays days."; return }
@@ -67,7 +67,9 @@ $remoteTar = "$control\source.tar.gz"
 $localOutput = [IO.Path]::GetFullPath($Out)
 $destination = Join-Path $localOutput "$ComputerName-$id"
 [IO.Directory]::CreateDirectory($destination) | Out-Null
-$sshLog = Join-Path $destination 'launcher-local.log'
+$invocation = Join-Path $destination ('launcher-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $invocation | Out-Null
+$sshLog = Join-Path $invocation 'launcher-local.log'
 $script:commandIndex = 0
 $data = [ordered]@{
     Request = $id
@@ -114,7 +116,7 @@ function ConvertTo-NativeArgument([string]$Argument) {
     return '"' + ($Argument -replace '(\\+)$', '$1$1' -replace '(\\*)"', '$1$1\"') + '"'
 }
 
-function Invoke-Ssh([string]$Command, [switch]$StartupPoll) {
+function Invoke-Ssh([string]$Command) {
     $launch = [Diagnostics.ProcessStartInfo]::new($ssh)
     $launch.Arguments = ((@('-n') + $sshOptions + @($peer, $Command)) | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
     $launch.UseShellExecute = $false
@@ -138,9 +140,6 @@ function Invoke-Ssh([string]$Command, [switch]$StartupPoll) {
         if ($detail) { Write-ConnectionLog $detail }
         if ($process.ExitCode -ne 0) {
             Write-ConnectionLog "SSH exit $($process.ExitCode) $output"
-            # cmd can race the creation of started.lock and exit with a sharing
-            # violation. Wait for the usual deadline rather than losing observation.
-            if ($StartupPoll -and $process.ExitCode -eq 32) { return 'STARTING' }
             $message = "SSH exit $($process.ExitCode) for $id. $detail $output"
             if ($process.ExitCode -eq 255) { Stop-ForConnectionLoss $message }
             throw $message
@@ -211,7 +210,7 @@ function Invoke-LauncherProcess([string]$Exe, [string[]]$Arguments, [DateTime]$D
     if ($seconds -lt 1) { throw 'Local packaging/transfer deadline expired.' }
     $repo = $Directory
     $runTemp = [IO.Path]::GetTempPath()
-    $itemPath = Join-Path $destination 'packaging'
+    $itemPath = $invocation
     [IO.Directory]::CreateDirectory($itemPath) | Out-Null
     Invoke-BatchCommand $Exe $Arguments -Cargo:$Cargo -TimeoutSeconds $seconds
     Get-Content -LiteralPath $script:lastCommandStdout -Raw
@@ -232,25 +231,17 @@ function Invoke-RemoteCleanup([string]$Action) {
 }
 
 function Wait-Request([string]$Kind, [int]$Minutes) {
-    $started = "$state\${Kind}started.lock"
-    $done = "$state\${Kind}complete.txt"
+    $action = if ($Kind) { 'PollRestore' } else { 'PollMain' }
     $startDeadline = [DateTime]::UtcNow.AddMinutes(2)
     $endDeadline = [DateTime]::UtcNow.AddMinutes($Minutes)
     $observedStart = $false
     do {
-        # The default SSH shell is cmd. The PID check detects a killed task
-        # without waiting for the scheduler's overall execution deadline.
-        $reply = Invoke-Ssh ('if exist {0} (echo DONE&type {0}) else (if exist {1} (echo STARTED&type {1}&echo.&for /f %p in ({1}) do @"%SystemRoot%\System32\tasklist.exe" /FI "PID eq %p" /FO CSV /NH) else (echo STARTING))' -f $done, $started) -StartupPoll:(!$observedStart)
+        $reply = Invoke-HostAction $action
         $poll = ConvertFrom-BatchPoll $reply
         switch ($poll.State) {
             Done { return [pscustomobject]@{ ExitCode = $poll.ExitCode; Failure = $null } }
             Running { $observedStart = $true }
             Exited {
-                # Recheck the marker if the worker exited between the two observations.
-                $result = Invoke-Ssh "if exist $done (echo DONE&type $done) else (echo KILLED)"
-                $end = ConvertFrom-BatchPoll $result
-                if ($end.State -eq 'Done') { return [pscustomobject]@{ ExitCode = $end.ExitCode; Failure = $null } }
-                if ($result -ne 'KILLED') { throw "Could not confirm the ${Kind}task exit." }
                 return [pscustomobject]@{ ExitCode = 1; Failure = "The ${Kind}task process exited without a completion marker." }
             }
             Starting {
@@ -268,6 +259,7 @@ function Wait-Request([string]$Kind, [int]$Minutes) {
 }
 
 function Publish-Request {
+    $incoming = "$RemoteRoot\runs\.incoming-$id"
     $hashes = [ordered]@{}
     foreach ($name in $hostInputs.Keys) {
         $hashes[$name] = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $hostInputs[$name])).Hash
@@ -280,23 +272,27 @@ Initialize-RemoteBatchRoot '$RemoteRoot' `$reader
 if (![IO.Directory]::Exists('$RemoteRoot\runs')) { New-RemoteProtectedDirectory '$RemoteRoot\runs' `$reader }
 Assert-RemoteDirectoryAcl '$RemoteRoot\runs' `$reader
 if (Test-Path -LiteralPath '$control') { throw 'Request directory already exists.' }
-New-RemoteProtectedDirectory '$control' `$reader
-New-RemoteProtectedDirectory '$control\host-temp' `$reader
+New-RemoteProtectedDirectory '$incoming' `$reader
+New-RemoteProtectedDirectory '$incoming\host-temp' `$reader
 `$json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payload'))
-Write-RemoteProtectedText '$control\config.json' `$json
-Write-RemoteProtectedText '$control\request.v2' 'request-$id'
+Write-RemoteProtectedText '$incoming\config.json' `$json
+Write-RemoteProtectedText '$incoming\request.v2' 'request-$id'
 "@ -Acl | Out-Null
     $deadline = [DateTime]::UtcNow.AddMinutes(5)
     foreach ($name in $hostInputs.Keys) {
-        Invoke-Scp @((Join-Path $PSScriptRoot $hostInputs[$name]), (Get-ScpPath "$control\$name")) $deadline
+        Invoke-Scp @((Join-Path $PSScriptRoot $hostInputs[$name]), (Get-ScpPath "$incoming\$name")) $deadline
     }
     Invoke-Remote @"
 Assert-RemoteBatchRoot '$RemoteRoot'
 Assert-RemoteProtected '$RemoteRoot\runs'
-Assert-RemoteProtected '$control'
+Assert-RemoteProtected '$incoming'
+`$expected = ([IO.File]::ReadAllText('$incoming\config.json') | ConvertFrom-Json).HostHashes
 foreach (`$name in 'host.ps1', 'host-native.cs', 'host-restore.ps1', 'host-disk.ps1', 'host-stages.ps1', 'host-retire.ps1') {
-    Set-RemoteTrustedOwner (Join-Path '$control' `$name)
+    `$file = Join-Path '$incoming' `$name
+    Set-RemoteTrustedOwner `$file
+    if ((Get-FileHash -LiteralPath `$file).Hash -cne `$expected.`$name) { throw "Host input failed verification: `$name" }
 }
+[IO.Directory]::Move('$incoming', '$control')
 "@ -Acl | Out-Null
 }
 
@@ -421,6 +417,7 @@ try {
                         throw "Interactive restore failed; see the recovery logs. $($recovery.Failure)"
                     }
                 } elseif ($answer -notmatch '(?m)^RESTORED\s*$') { throw 'No restore result was returned.' }
+                Write-Host 'Desktop recovery complete or no desktop journal was pending.'
                 if ($Restore) { $code = 0 }
             }
         } catch {
@@ -435,10 +432,20 @@ try {
             if (!$leavePending) {
                 try { Invoke-RemoteCleanup Finish }
                 catch {
-                    $leavePending = $true
+                    $leavePending = Test-ConnectionLoss $_.Exception
                     Write-ConnectionLog $_.Exception.Message
                     $code = 1
                     Write-Warning "Task deletion could not be verified. See $sshLog."
+                }
+                if (!$leavePending) {
+                    try {
+                        Invoke-RemoteCleanup StorageCleanup
+                        Write-Host 'Storage cleanup complete.'
+                    } catch {
+                        $leavePending = Test-ConnectionLoss $_.Exception
+                        $code = 1
+                        Write-Warning "Storage cleanup is pending. $($_.Exception.Message)"
+                    }
                 }
             }
         }
@@ -450,10 +457,12 @@ try {
                     Write-Warning "For pending desktop recovery, run $(Format-RequestCommand 'Restore')"
                 }
                 Invoke-HostAction Retrieve | Out-Null
-                Invoke-Scp @((Get-ScpPath "$control\logs.zip"), $destination)
-                if ((Get-Item -LiteralPath (Join-Path $destination 'logs.zip')).Length -gt 128MB) {
+                $download = Join-Path $invocation 'logs.zip'
+                Invoke-Scp @((Get-ScpPath "$control\logs.zip"), $download)
+                if ((Get-Item -LiteralPath $download).Length -gt 128MB) {
                     throw 'The retrieved archive exceeded 128 MiB.'
                 }
+                Copy-Item -LiteralPath $download -Destination (Join-Path $destination 'logs.zip') -Force
             }
         } catch {
             $leavePending = Test-ConnectionLoss $_.Exception
@@ -473,7 +482,7 @@ try {
     }
 }
 if ($leavePending -and $RetireOldRoot) {
-    Write-Warning "Retirement result is unknown. Inspect the fixed legacy root and $control\retiring-legacy before retrying."
+    Write-Warning 'Retirement result is unknown. Inspect the legacy root before retrying.'
 } elseif ($leavePending) {
     Write-Warning 'Remote observation stopped. Resume with the command below.'
     Write-Host (Format-RequestCommand 'Resume')

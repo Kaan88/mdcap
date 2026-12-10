@@ -52,16 +52,25 @@ function Invoke-DiskEvidence($Entry, [string]$Mode) {
     }
 }
 
+function Get-RemoteDiskFixture([string]$Json, [string]$Mode) {
+    # Windows PowerShell 5.1 emits the decoded array as one pipeline object.
+    $decoded = ConvertFrom-Json -InputObject $Json
+    $matches = @(foreach ($row in $decoded) {
+        if ($row.Mode -eq $Mode) { $row }
+    })
+    if ($matches.Count -ne 1) {
+        throw "Expected one remote VHD fixture for $Mode; found $($matches.Count)."
+    }
+    return $matches[0]
+}
+
 function Invoke-LimitedDisk([string]$Mode) {
     if ($RequestControl) {
         $fixtures = Join-Path $RequestControl 'storage\ready.json'
-        $entry = if ([IO.File]::Exists($fixtures)) {
-            [IO.File]::ReadAllText($fixtures) | ConvertFrom-Json | Where-Object Mode -eq $Mode
-        }
-        if (!$entry -or !$entry.VolumeGuid) {
-            $reason = if ($entry) { $entry.Reason } else { 'No dedicated VHD provisioned by the admin SSH host' }
-            $status = if ($entry) { $entry.Status } else { 'SKIPPED' }
-            Set-StageOutcome $status $reason
+        $entry = Get-RemoteDiskFixture ([IO.File]::ReadAllText($fixtures)) $Mode
+        if (!$entry.VolumeGuid) {
+            if ($entry.Status -notin 'ERROR','SKIPPED' -or !$entry.Reason) { throw "Invalid remote VHD setup result for $Mode." }
+            Set-StageOutcome $entry.Status $entry.Reason
             return
         }
         Invoke-DiskEvidence $entry $Mode
@@ -383,26 +392,36 @@ function Compare-PublishedMedia($Take, $Probe) {
 
 function Get-FullDecodeErrors([string[]]$Log) {
     foreach ($line in $Log) {
-        if ($line.Trim() -and $line -notmatch '^\[null @ [0-9a-fx]+\] Application provided invalid, non monotonically increasing dts to muxer in stream \d+: -?\d+ >= -?\d+\s*$') {
+        if ($line.Trim() -and $line -notmatch '^\[null @ [0-9a-fx]+\] Application provided invalid, non monotonically increasing dts to muxer in stream 0: (-?\d+) >= \1\s*$') {
             $line
         }
     }
 }
 
+function Get-PublishedMediaProducers($Completed) {
+    $producers = 'native-10min', 'long-take', 'first-flush', 'second-flush', 'steady', 'paused', 'hdr-display'
+    foreach ($row in $Completed) {
+        if ($row.Phase -eq 'r26' -and $row.Item -in $producers -and $row.Status -in 'PASS','REVIEW') { $row.Item }
+    }
+}
+
 function Test-PublishedMedia {
+    $report = [System.Collections.Generic.List[string]]::new()
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $producers = @(Get-PublishedMediaProducers $rows)
+    if (!$producers.Count) { Set-StageOutcome SKIPPED 'No successful media producer in this run'; return }
+    $takes = @(foreach ($stage in $producers) {
+        $take = Get-PublishedTake $stage
+        if (!$take) { $errors.Add("$stage completed but its clip or manifest is missing.") }
+        else { $take }
+    })
     $ffmpeg = Get-BatchTool 'ffmpeg'
     $ffprobe = Get-BatchTool 'ffprobe'
     if (!$ffmpeg -or !$ffprobe) {
+        if ($errors.Count) { throw ($errors -join ' | ') }
         Set-StageOutcome SKIPPED 'Full media verification requires ffmpeg and ffprobe'
         return
     }
-    $takes = @(foreach ($stage in 'native-10min', 'long-take', 'first-flush', 'second-flush', 'steady', 'paused') {
-        Get-PublishedTake $stage
-    })
-    if (!$takes.Count) { Set-StageOutcome SKIPPED 'No published clip in this run'; return }
-
-    $report = [System.Collections.Generic.List[string]]::new()
-    $errors = [System.Collections.Generic.List[string]]::new()
     foreach ($take in $takes) {
         $timeout = if ($take.Stage -eq 'long-take') { 2700 } else { 1200 }
         $script:lastCommandStderr = $null

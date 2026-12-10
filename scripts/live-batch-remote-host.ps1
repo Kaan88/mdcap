@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Request,
-    [Parameter(Mandatory)][ValidateSet('Claim','Deploy','Start','Finish','CancelMain','Restore','Retrieve','Clean','Release','Check','Pending','RetireOldRoot')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Claim','Deploy','Start','Finish','CancelMain','Restore','Retrieve','Clean','Release','Check','Pending','RetireOldRoot','PollMain','PollRestore','StorageCleanup')][string]$Action,
     [ValidateRange(1,365)][int]$OlderThanDays = 7,
     [switch]$RetryRecovery
 )
@@ -68,6 +68,7 @@ function Get-RunPath([string]$Directory = $control) {
     Assert-PlainPath $pointer
     $text = [IO.StreamReader]::new([LiveBatchTree]::ReadFile($Directory, 'state\run-path.txt'))
     try {
+        if ($text.BaseStream.Length -gt 1024) { throw 'Oversized run pointer.' }
         $line = $text.ReadLine()
         if (!$line -or $line.Length -gt 1024 -or !$text.EndOfStream) { throw 'Invalid run pointer.' }
         $path = [IO.Path]::GetFullPath($line)
@@ -77,6 +78,37 @@ function Get-RunPath([string]$Directory = $control) {
     }
     Assert-PlainPath $path
     return $path
+}
+
+function Read-RequestNumber([string]$Leaf) {
+    if (!(Test-Path -LiteralPath (Join-Path $state $Leaf))) { return }
+    try { $file = [LiveBatchTree]::ReadFile($control, "state\$Leaf") }
+    catch {
+        $native = $_.Exception.InnerException
+        if ($native -is [ComponentModel.Win32Exception] -and $native.NativeErrorCode -in 2, 3, 32) { return }
+        throw
+    }
+    try {
+        if (!$file.Length) { return }
+        if ($file.Length -gt 10) { throw 'Oversized task marker.' }
+        $reader = [IO.StreamReader]::new($file)
+        try { $value = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        $number = 0
+        if ($value -cnotmatch '^[0-9]{1,10}\z' -or ![int]::TryParse($value, [ref]$number)) { throw 'Invalid numeric task marker.' }
+        return $number
+    } finally { $file.Dispose() }
+}
+
+function Get-RequestPoll([string]$Kind) {
+    $exitCode = Read-RequestNumber "${Kind}complete.txt"
+    if ($null -ne $exitCode) { return "DONE $exitCode" }
+    $workerPid = Read-RequestNumber "${Kind}started.lock"
+    if (!$workerPid) { return 'STARTING' }
+    $process = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
+    if ($process -and $process.ProcessName -eq 'powershell') { return 'RUNNING' }
+    $exitCode = Read-RequestNumber "${Kind}complete.txt"
+    if ($null -ne $exitCode) { return "DONE $exitCode" }
+    return 'EXITED'
 }
 
 function Get-RequestTask([string]$Name) {
@@ -214,7 +246,7 @@ function New-LogsArchive {
         if ($runDirectory) {
             foreach ($name in 'summary.md', 'summary.csv') { [void](Add-FrozenLog (Join-Path $runDirectory $name) "run/$name") }
         }
-        foreach ($name in 'launcher.log', 'restore-task.log', 'complete.txt', 'restore-complete.txt') {
+        foreach ($name in 'launcher.log', 'restore-task.log', 'complete.txt', 'restore-complete.txt','worker-token.txt','restore-worker-token.txt') {
             [void](Add-FrozenLog (Join-Path $state $name) $name)
         }
         [void](Add-FrozenLog (Join-Path $storage 'vhd-cleanup.log') 'vhd-cleanup.log')
@@ -315,10 +347,10 @@ try {
                             }
                         }
                         Set-RemoteTrustedOwner $staging -Tree
-                        [IO.Directory]::Move($staging, $source)
-                        $target = Join-Path $source 'target'
+                        $target = Join-Path $staging 'target'
                         New-RemoteProtectedDirectory $target $runSid.Value -Output
-                        Write-RemoteProtectedText (Join-Path $source 'deployment.v2') "$($config.Commit)/$runSid"
+                        Write-RemoteProtectedText (Join-Path $staging 'deployment.v2') "$($config.Commit)/$runSid"
+                        [IO.Directory]::Move($staging, $source)
                     } finally {
                         if ([IO.Directory]::Exists($staging)) { [LiveBatchTree]::Remove($staging) }
                     }
@@ -341,6 +373,8 @@ try {
                     'RESTORE'
                 } else { 'MAIN' }
             }
+            PollMain { Get-RequestPoll '' }
+            PollRestore { Get-RequestPoll 'restore-' }
             Pending {
                 $path = Get-RunPath
                 if ([IO.File]::Exists($diskJournal) -or ($path -and (Test-Path -LiteralPath (Join-Path $path 'restore.json')))) {
@@ -354,6 +388,9 @@ try {
             Finish {
                 Remove-RequestTask $mainTask
                 Remove-RequestTask $restoreTask
+            }
+            StorageCleanup {
+                if (Get-RequestTask $mainTask) { throw 'The main task must stop before storage cleanup.' }
                 Clear-RequestStorage
             }
             Restore {
@@ -361,7 +398,6 @@ try {
                 Remove-RequestTask $mainTask
                 $recovery = Get-RequestTask $restoreTask
                 if ($recovery -and $recovery.State -in @('Running', 'Queued')) { 'RESTORING'; break }
-                Clear-RequestStorage
                 $directory = Get-RunPath
                 if (!$directory -or ![IO.File]::Exists((Join-Path $directory 'restore.json'))) { 'RESTORED'; break }
                 if (!$RetryRecovery -and ((Test-Path -LiteralPath (Join-Path $state 'restore-started.lock')) -or
@@ -372,7 +408,7 @@ try {
                     Assert-PlainPath $state
                     Remove-RequestTask $restoreTask
                     foreach ($leaf in 'restore-started.lock', 'restore-complete.txt', 'restore-complete.txt.tmp') {
-                        [IO.File]::Delete((Join-Path $state $leaf))
+                        [LiveBatchTree]::RemoveFile($control, "state\$leaf")
                     }
                 }
                 Start-RequestTask $restoreTask -Recovery | Out-Host
@@ -395,27 +431,29 @@ try {
                 })
                 if ($tasks.Count) { throw 'Legacy batch tasks still exist. Finish or recover them with the original launcher.' }
 
-                # Move within C: into the protected request before revalidating and
-                # deleting. An old launcher can no longer write via its old paths.
-                $retiring = Join-Path $control 'retiring-legacy'
-                [IO.Directory]::Move($legacy, $retiring)
-                try {
-                    $verifiedIds = @(Get-LegacyBatchRequests $retiring $legacy)
-                    if (Compare-Object $oldIds $verifiedIds) { throw 'The legacy requests changed during retirement.' }
-                } catch {
-                    try { [IO.Directory]::Move($retiring, $legacy) }
-                    catch { throw "The legacy tree failed revalidation and could not be returned. Inspect $retiring. $($_.Exception.Message)" }
-                    throw
+                $inventory = @(Get-LegacyBatchRetirementFiles $legacy $oldIds)
+                $verifiedIds = @(Get-LegacyBatchRequests $legacy $legacy)
+                if (Compare-Object $oldIds $verifiedIds) { throw 'The legacy requests changed during retirement.' }
+                foreach ($relative in $inventory) {
+                    [LiveBatchTree]::RemoveFile('C:\Users\kaank', "mdcap-batch\$relative")
+                    "Removed $relative"
                 }
-                try { [LiveBatchTree]::Remove($retiring) }
-                catch { throw "Retirement was interrupted. Inspect $retiring. $($_.Exception.Message)" }
-                "Retired the verified legacy tree at $legacy."
+                Get-LegacyBatchRetained $legacy | ForEach-Object { "Retained $_" }
             }
             Clean {
                 Assert-Lease
                 $cutoff = (Get-Date).AddDays(-$OlderThanDays)
                 foreach ($entry in Get-ChildItem -LiteralPath $runs -Directory -Force) {
-                    if ($entry.Name -notmatch $requestPattern -or $entry.LastWriteTime -ge $cutoff) { continue }
+                    if ($entry.LastWriteTime -ge $cutoff) { continue }
+                    if ($entry.Name -match '^\.incoming-\d{8}-\d{6}-[a-f0-9]{8}$') {
+                        try {
+                            Assert-RemoteDirectoryAcl $entry.FullName $runSid.Value
+                            # Even with a concurrent slow publisher, never remove recent staging.
+                            if ($entry.LastWriteTime -lt (Get-Date).AddHours(-1)) { [LiveBatchTree]::Remove($entry.FullName) }
+                        } catch { Write-Warning $_.Exception.Message }
+                        continue
+                    }
+                    if ($entry.Name -notmatch $requestPattern) { continue }
                     try {
                         Assert-RequestOwner $entry.FullName
                         $old = $entry.Name.Substring(8)
