@@ -1,7 +1,9 @@
 using System;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 public sealed class LiveBatchJob : IDisposable {
     [StructLayout(LayoutKind.Sequential)]
@@ -43,6 +45,62 @@ public sealed class LiveBatchJob : IDisposable {
         if (handle == IntPtr.Zero) return;
         CloseHandle(handle);
         handle = IntPtr.Zero;
+    }
+}
+
+public static class LiveBatchTree {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr attrs,
+        uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, out AttributeTag data, uint size);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, ref int delete, uint size);
+    [StructLayout(LayoutKind.Sequential)]
+    struct AttributeTag { public uint Attributes, ReparseTag; }
+
+    public static void Remove(string path) {
+        // Hold each ancestor open without FILE_SHARE_DELETE while descending.
+        // The final component is always opened as a link, never followed.
+        const uint DeleteAndReadAttributes = 0x10080, ShareRead = 1;
+        const uint OpenExisting = 3, OpenDirectoryOrLink = 0x02200000;
+        using (var handle = CreateFile(path, DeleteAndReadAttributes, ShareRead, IntPtr.Zero,
+            OpenExisting, OpenDirectoryOrLink, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception();
+            AttributeTag info;
+            if (!GetFileInformationByHandleEx(handle, 9, out info, 8)) throw new Win32Exception();
+            if ((info.Attributes & 0x400) != 0) throw new IOException("Retained reparse point: " + path);
+            if ((info.Attributes & 0x10) != 0)
+                foreach (var child in Directory.EnumerateFileSystemEntries(path)) Remove(child);
+            int delete = 1;
+            if (!SetFileInformationByHandle(handle, 4, ref delete, 4)) throw new Win32Exception();
+        }
+    }
+
+    public static FileStream ReadFile(string root, string relative) {
+        return ReadFile(root, relative.Split('\\'), 0);
+    }
+
+    static FileStream ReadFile(string path, string[] parts, int index) {
+        bool leaf = index == parts.Length;
+        using (var handle = CreateFile(path, leaf ? 0x80000000u : 0x80u, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception();
+            AttributeTag info;
+            if (!GetFileInformationByHandleEx(handle, 9, out info, 8)) throw new Win32Exception();
+            if ((info.Attributes & 0x400) != 0 || ((info.Attributes & 0x10) == 0) != leaf)
+                throw new IOException("Unexpected file or reparse point: " + path);
+            if (!leaf) {
+                string part = parts[index];
+                if (part.Length == 0 || part == "." || part == ".." || part.IndexOfAny(new[]{':', '/'}) >= 0)
+                    throw new IOException("Invalid relative path");
+                return ReadFile(Path.Combine(path, part), parts, index + 1);
+            }
+            // Transfer the handle to the stream. The share mode remains in force.
+            var streamHandle = new SafeFileHandle(handle.DangerousGetHandle(), true);
+            handle.SetHandleAsInvalid();
+            try { return new FileStream(streamHandle, FileAccess.Read); }
+            catch { streamHandle.Dispose(); throw; }
+        }
     }
 }
 
@@ -125,6 +183,8 @@ public static class LiveBatchDesktop {
         public int Height { get; set; }
         public int Hertz { get; set; }
         public string Hdr { get; set; }
+        public int X { get; set; }
+        public int Y { get; set; }
     }
     static byte[] Packet(int kind, int size, byte[] path, int offset) {
         var packet = new byte[size];
@@ -165,7 +225,8 @@ public static class LiveBatchDesktop {
                 var settings = new byte[220]; // DEVMODEW
                 BitConverter.GetBytes((short)settings.Length).CopyTo(settings, 68);
                 if (!EnumDisplaySettings(name, -1, settings)) throw new Win32Exception();
-                output[i] = new Display { Device = name, Width = BitConverter.ToInt32(settings, 172),
+                output[i] = new Display { Device = name, X = BitConverter.ToInt32(settings, 76),
+                    Y = BitConverter.ToInt32(settings, 80), Width = BitConverter.ToInt32(settings, 172),
                     Height = BitConverter.ToInt32(settings, 176), Hertz = BitConverter.ToInt32(settings, 184), Hdr = hdr };
             }
             return output;
@@ -175,6 +236,15 @@ public static class LiveBatchDesktop {
 }
 
 public static class LiveBatchDisk {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool GetVolumeNameForVolumeMountPoint(string root, StringBuilder name, int size);
+
+    public static string VolumeGuid(string root) {
+        var name = new StringBuilder(64);
+        if (!GetVolumeNameForVolumeMountPoint(root, name, name.Capacity)) throw new Win32Exception();
+        return name.ToString();
+    }
+
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool GetVolumeInformation(string root, StringBuilder name, int size, IntPtr serial,
         IntPtr maxComponentLength, IntPtr filesystemFlags, IntPtr filesystemName, int filesystemSize);

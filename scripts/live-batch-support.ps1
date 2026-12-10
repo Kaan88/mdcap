@@ -143,6 +143,25 @@ function Set-StageOutcome($Status, $Message) {
     $script:stageReason = $Message
 }
 
+function Get-BatchReviewReason([string[]]$Log) {
+    foreach ($line in $Log) {
+        if ($line -cmatch '^REVIEW: (.*)$') { $Matches[1] }
+    }
+}
+
+function Get-VerifiedVirtualRenderEndpoint([string]$EndpointId) {
+    if ($EndpointId -notmatch '^\{0\.0\.0\.00000000\}\.\{[0-9a-f-]{36}\}$') { return }
+    $node = "SWD\MMDEVAPI\$EndpointId"
+    for ($depth = 0; $node -and $depth -lt 8; $depth++) {
+        $hardware = Get-PnpDeviceProperty -InstanceId $node -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue
+        if ($hardware -and @($hardware.Data) -contains 'VBAudioVACWDM') {
+            return [pscustomobject]@{ Endpoint = $EndpointId; PnpDevice = $node; HardwareId = 'VBAudioVACWDM' }
+        }
+        $parent = Get-PnpDeviceProperty -InstanceId $node -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue
+        $node = if ($parent) { [string]$parent.Data }
+    }
+}
+
 function Invoke-BatchStage($Stage, $Item, [double]$Estimated, [scriptblock]$Action, [switch]$Timing, [switch]$Prerequisite) {
     if (!$Prerequisite -and !(Test-BatchStageSelected $Stage $Item $Only)) { return }
     $itemPath = Join-Path $run (Join-Path $Stage $Item)
@@ -158,9 +177,18 @@ function Invoke-BatchStage($Stage, $Item, [double]$Estimated, [scriptblock]$Acti
             throw 'The interactive desktop is locked or inaccessible.'
         }
         & $Action
+        if ($script:stageStatus -in 'PASS', 'REVIEW') {
+            $reviews = @(Get-ChildItem -LiteralPath $itemPath -Filter 'command-*.stdout.log' -File |
+                ForEach-Object { Get-BatchReviewReason @(Get-Content -LiteralPath $_.FullName) })
+            if ($reviews.Count) {
+                Set-StageOutcome REVIEW ((@($script:stageReason) + $reviews | Where-Object { $_ }) -join '; ')
+            }
+        }
     } catch {
         $status = if ($_.Exception.Data['BatchStatus'] -eq 'ERROR') { 'ERROR' } else { 'FAIL' }
-        Set-StageOutcome $status $_.Exception.Message
+        $mode = $_.Exception.Data['BatchMode']
+        $message = if ($mode) { "$mode; $($_.Exception.Message)" } else { $_.Exception.Message }
+        Set-StageOutcome $status $message
         [IO.File]::WriteAllText((Join-Path $itemPath 'exception.txt'), ($_ | Out-String))
     } finally {
         $timer.Stop()
@@ -268,6 +296,7 @@ function Invoke-BatchTest($Test, [string]$Stage) {
         if ($Test.Scope -eq 'hdr' -and !$DesignHardware) { $reason = 'this PC only (requires the reference HDR desktop)' }
         $r17 = $Test.Test -match '::live_r17_'
         $endpoint = $null
+        $verified = $null
         if (!$reason -and $r17 -and $R17Endpoint) {
             $default = [LiveBatchAudio]::Defaults()[0]
             $endpoint = [LiveBatchAudio]::Endpoints() | Where-Object {
@@ -275,6 +304,10 @@ function Invoke-BatchTest($Test, [string]$Stage) {
             } | Select-Object -First 1
             if (!$endpoint) { $reason = "Requested alternate render endpoint '$R17Endpoint' is unavailable or already the console default." }
             elseif (!$default -or (Get-BatchEndpointName $default) -ne 'Speakers') { $reason = "R17 laptop pair requires Speakers as the console default." }
+            else {
+                $verified = Get-VerifiedVirtualRenderEndpoint $endpoint
+                if (!$verified) { $reason = "Alternate endpoint '$R17Endpoint' ($endpoint) did not resolve to the VB-CABLE hardware ID." }
+            }
         }
     } catch {
         Add-BatchRow $Stage "$($Test.Crate)-$($Test.Test)-setup" FAIL $_.Exception.Message 0
@@ -292,7 +325,10 @@ function Invoke-BatchTest($Test, [string]$Stage) {
                 $defaults = [LiveBatchAudio]::Defaults()
                 $previous = $env:MDCAP_R17_RENDER_ID
                 try {
-                    $env:MDCAP_R17_RENDER_ID = $endpoint
+                    $env:MDCAP_R17_RENDER_ID = if ($verified) { $verified.Endpoint }
+                    if ($verified) {
+                        $verified | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $itemPath 'r17-endpoint.json') -Encoding UTF8
+                    }
                     Invoke-BatchExactTest $argsList $Test.Test 600
                 } finally {
                     $env:MDCAP_R17_RENDER_ID = $previous
@@ -320,6 +356,17 @@ function Invoke-Evidence([string]$Mode, [int]$Seconds) {
         $log = Get-Content -LiteralPath $script:lastCommandStdout -Raw
         $marker = [regex]::Match($log, '(?m)^R26_RESULT=(SKIPPED|REVIEW) ([^\r\n]+)')
         if ($marker.Success) { Set-StageOutcome $marker.Groups[1].Value $marker.Groups[2].Value }
+        $modeEvidence = [regex]::Match($log, '(?m)^R26_MODE=([^\r\n]+)')
+        if ($modeEvidence.Success) {
+            $reason = @($modeEvidence.Groups[1].Value, $script:stageReason) | Where-Object { $_ }
+            Set-StageOutcome $script:stageStatus ($reason -join '; ')
+        }
+    } catch {
+        if ($script:lastCommandStdout -and (Test-Path -LiteralPath $script:lastCommandStdout -PathType Leaf)) {
+            $observedMode = [regex]::Match((Get-Content -LiteralPath $script:lastCommandStdout -Raw), '(?m)^R26_MODE=([^\r\n]+)')
+            if ($observedMode.Success) { $_.Exception.Data['BatchMode'] = $observedMode.Groups[1].Value }
+        }
+        throw
     } finally {
         Remove-Item Env:MDCAP_R26_STAGE, Env:MDCAP_R26_OUT, Env:MDCAP_R26_DESIGN_HARDWARE -ErrorAction SilentlyContinue
     }

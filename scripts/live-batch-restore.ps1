@@ -89,13 +89,11 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
         Invoke-BatchRetry {
             $mountItem = Get-Item -LiteralPath $mount -Force -ErrorAction SilentlyContinue
             if (!$mountItem -or !($mountItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
-            $mountedLabel = try { [LiveBatchDisk]::VolumeLabel($mount + '\') } catch { $null }
-            if ($mountedLabel -and $mountedLabel -ne $Entry.Label) {
-                throw "Unexpected volume label at $mount"
-            }
-            $mountedVolume = @(& $mountvol "$mount\" /L)
-            if ($LASTEXITCODE -ne 0 -or ($mountedVolume -join ' ') -notmatch 'Volume\{[0-9a-f-]{36}\}') {
-                throw "Could not identify the batch volume mount at $mount"
+            $identity = $Entry.PSObject.Properties['VolumeGuid']
+            $mountedVolume = [LiveBatchDisk]::VolumeGuid("$mount\")
+            if (!$identity -or $identity.Value -ne $mountedVolume -or
+                [LiveBatchDisk]::VolumeLabel("$mount\") -ne $Entry.Label) {
+                throw "Could not establish the journalled VHD's identity at $mount"
             }
             [IO.File]::AppendAllLines($logFile, [string[]]@(& $mountvol "$mount\" /D))
             if ($LASTEXITCODE -ne 0) { throw "mountvol could not remove $mount" }

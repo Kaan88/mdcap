@@ -1,110 +1,193 @@
 param(
-    [Parameter(Mandatory)][ValidatePattern('^C:\\[a-zA-Z0-9_.-]+(\\[a-zA-Z0-9_.-]+)*$')][string]$Root,
+    [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Request,
-    [Parameter(Mandatory)][ValidateSet('Claim','Deploy','Start','Finish','Restore','Retrieve','Clean','Release','Check')][string]$Action,
-    [ValidateRange(1,365)][int]$OlderThanDays = 7
+    [Parameter(Mandatory)][ValidateSet('Claim','Deploy','Start','Finish','CancelMain','Restore','Retrieve','Clean','Release','Check','Pending')][string]$Action,
+    [ValidateRange(1,365)][int]$OlderThanDays = 7,
+    [switch]$RetryRecovery
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if ($Root -match '(?:^|\\)\.\.?(?:\\|$)') { throw 'Unsafe batch root' }
 $runs = Join-Path $Root 'runs'
 $control = Join-Path $runs "request-$Request"
-$source = Join-Path $Root 'src'
+$state = Join-Path $control 'state'
 $lease = Join-Path $Root 'deployment.lock'
 $mainTask = "mdcap-live-batch-$Request"
 $restoreTask = "mdcap-live-batch-restore-$Request"
-$requestPattern = '^\d{8}-\d{6}-[a-f0-9]{8}$'
+$requestPattern = '^request-\d{8}-\d{6}-[a-f0-9]{8}$'
 $runPattern = '^\d{8}-\d{6}-\d{3}-\d+$'
+$storage = Join-Path $control 'storage'
+$diskJournal = Join-Path $storage 'restore.json'
 $configPath = Join-Path $control 'config.json'
+Assert-RemoteProtected $configPath
+$config = [IO.File]::ReadAllText($configPath) | ConvertFrom-Json
+if ($config.Request -ne $Request -or $config.RunAs -notmatch '^[a-zA-Z0-9_.-]+\[a-zA-Z0-9_.-]+$') { throw 'Invalid protected request configuration.' }
+$runSid = [Security.Principal.NTAccount]::new($config.RunAs).Translate([Security.Principal.SecurityIdentifier])
+$deployments = Join-Path $Root 'deployments'
+$source = if ($config.Commit) { Get-RemoteDeploymentPath $Root $config.Commit }
+$hostTemp = Join-Path $control 'host-temp'
+Assert-RemoteProtected $hostTemp
+$env:TEMP = $hostTemp
+$env:TMP = $hostTemp
+Add-Type -Path (Join-Path $control 'host-native.cs')
 
 function Assert-PlainPath([string]$Path) {
     $current = [IO.Path]::GetFullPath($Path)
     while ($current) {
         $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
-        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Reparse point on remote batch path: $current"
-        }
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Reparse point: $current" }
         $current = [IO.Path]::GetDirectoryName($current)
     }
 }
 
-function Assert-Lease {
-    if (![IO.File]::Exists($lease) -or [IO.File]::ReadAllText($lease) -ne $Request) {
-        throw "Request $Request does not own the shared deployment at $Root."
-    }
+function Assert-RequestOwner([string]$Directory) {
+    Assert-RemoteProtected $Directory
+    $marker = Join-Path $Directory 'request.v2'
+    Assert-RemoteProtected $marker
+    if ([IO.File]::ReadAllText($marker) -cne (Split-Path -Leaf $Directory)) { throw 'Unrecognized request marker.' }
 }
 
-function Get-RunPath {
-    $pointer = Join-Path $control 'run-path.txt'
+function Grant-RequestWrite([string]$Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $runSid, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Enter-DeploymentLease {
+    if ([IO.File]::Exists($lease)) {
+        Assert-RemoteProtected $lease
+        $holder = [IO.File]::ReadAllText($lease)
+        if ($holder -eq $Request) { return }
+        throw "Deployment held by request $holder. Use its -Resume or -Restore with -RemoteRoot $Root."
+    }
+    Write-RemoteProtectedText $lease $Request
+}
+
+function Assert-Lease {
+    Assert-RemoteProtected $lease
+    if ([IO.File]::ReadAllText($lease) -ne $Request) { throw "Request $Request does not own the deployment." }
+}
+
+function Get-RunPath([string]$Directory = $control) {
+    $output = Join-Path $Directory 'state'
+    $pointer = Join-Path $output 'run-path.txt'
     if (![IO.File]::Exists($pointer)) { return }
-    $path = [IO.Path]::GetFullPath([IO.File]::ReadAllText($pointer).Trim())
-    if ((Split-Path -Parent $path) -ne $runs -or (Split-Path -Leaf $path) -notmatch $runPattern) {
-        throw 'Run pointer is outside the requested root.'
+    Assert-PlainPath $pointer
+    $text = [IO.StreamReader]::new([LiveBatchTree]::ReadFile($Directory, 'state\run-path.txt'))
+    try {
+        $line = $text.ReadLine()
+        if (!$line -or $line.Length -gt 1024 -or !$text.EndOfStream) { throw 'Invalid run pointer.' }
+        $path = [IO.Path]::GetFullPath($line)
+    } finally { $text.Dispose() }
+    if ((Split-Path -Parent $path) -ne $output -or (Split-Path -Leaf $path) -notmatch $runPattern) {
+        throw 'Run pointer is outside the request output directory.'
     }
     Assert-PlainPath $path
     return $path
-}
-
-function Remove-PlainTree([string]$Path, [string]$Parent, [string]$Name) {
-    $full = [IO.Path]::GetFullPath($Path)
-    if ((Split-Path -Parent $full) -ne $Parent -or (Split-Path -Leaf $full) -ne $Name) {
-        throw "Unexpected cleanup path: $full"
-    }
-    if (![IO.Directory]::Exists($full)) { return }
-    Assert-PlainPath $full
-    # Do not recurse through a leftover volume, junction, or symlink in PS 5.1.
-    $pending = [System.Collections.Generic.Stack[string]]::new()
-    $pending.Push($full)
-    while ($pending.Count) {
-        foreach ($entry in Get-ChildItem -LiteralPath ($pending.Pop()) -Force -ErrorAction Stop) {
-            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw "Retained $full because it contains a reparse point: $($entry.FullName)"
-            }
-            if ($entry.PSIsContainer) { $pending.Push($entry.FullName) }
-        }
-    }
-    Remove-Item -LiteralPath $full -Recurse -Force
 }
 
 function Get-RequestTask([string]$Name) {
     Get-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction SilentlyContinue
 }
 
-function Remove-RequestTask([string]$Name) {
-    if ($Name -notin @($mainTask, $restoreTask)) { throw 'Refusing to touch any other scheduled task.' }
+function Remove-RequestTask([string]$Name, [switch]$StopMain) {
+    if ($Name -notin @($mainTask, $restoreTask) -or ($StopMain -and $Name -ne $mainTask)) {
+        throw 'Refusing to touch an unrelated task or to stop a recovery worker.'
+    }
     $current = Get-RequestTask $Name
     if (!$current) { return }
-    try {
-        if ($current.State -in @('Running', 'Queued')) {
-            Stop-ScheduledTask -TaskPath '\' -TaskName $Name
-            $deadline = [DateTime]::UtcNow.AddSeconds(25)
-            do {
-                $current = Get-RequestTask $Name
-                if (!$current -or $current.State -notin @('Running', 'Queued')) { return }
-                Start-Sleep -Milliseconds 300
-            } while ([DateTime]::UtcNow -lt $deadline)
-            throw "Task remained active after stop: $Name"
-        }
-    } finally {
-        if (Get-RequestTask $Name) { Unregister-ScheduledTask -TaskPath '\' -TaskName $Name -Confirm:$false }
+    if ($current.State -in @('Running', 'Queued')) {
+        if (!$StopMain) { throw "Task still active: $Name" }
+        Stop-ScheduledTask -TaskPath '\' -TaskName $Name
+        $deadline = [DateTime]::UtcNow.AddSeconds(25)
+        do {
+            $current = Get-RequestTask $Name
+            if (!$current -or $current.State -notin @('Running', 'Queued')) { break }
+            Start-Sleep -Milliseconds 300
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($current -and $current.State -in @('Running', 'Queued')) { throw "Task remained active after stop: $Name" }
     }
+    if ($current) { Unregister-ScheduledTask -TaskPath '\' -TaskName $Name -Confirm:$false }
+}
+
+function Assert-Deployment {
+    if (!$source) { throw 'Request does not specify a commit.' }
+    Assert-RemoteProtected $deployments
+    Assert-RemoteProtected $source
+    $stamp = Join-Path $source 'deployment.v2'
+    Assert-RemoteProtected $stamp
+    if ([IO.File]::ReadAllText($stamp) -cne "$($config.Commit)/$runSid") { throw 'Deployment commit or build account does not match.' }
+    Assert-RemoteProtected (Join-Path $source 'scripts')
 }
 
 function Start-RequestTask([string]$Name, [switch]$Recovery) {
-    $config = [IO.File]::ReadAllText($configPath) | ConvertFrom-Json
-    if ($config.RunAs -notmatch '^[a-zA-Z0-9_.-]+\\[a-zA-Z0-9_.-]+$') { throw 'Invalid interactive principal.' }
+    Assert-Deployment
     $worker = Join-Path $source 'scripts\live-batch-task.ps1'
+    Assert-RemoteProtected $worker
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $params = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File $worker -Control $control"
     if ($Recovery) { $params += ' -Recovery' }
-    $principal = New-ScheduledTaskPrincipal -UserId $config.RunAs -LogonType Interactive -RunLevel Highest
+    $principal = New-ScheduledTaskPrincipal -UserId $config.RunAs -LogonType Interactive -RunLevel Limited
     $limit = if ($Recovery) { New-TimeSpan -Minutes 10 } else { New-TimeSpan -Hours 4 }
     $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit $limit -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $taskAction = New-ScheduledTaskAction -Execute $ps -Argument $params
-    # No trigger. A request runs only after this explicit /Run.
     Register-ScheduledTask -TaskPath '\' -TaskName $Name -Action $taskAction -Principal $principal -Settings $settings | Out-Null
     & (Join-Path $env:SystemRoot 'System32\schtasks.exe') /Run /TN "\$Name"
     if ($LASTEXITCODE -ne 0) { throw "Could not start interactive task $Name. Verify that $($config.RunAs) is signed in." }
+}
+
+function Clear-RequestStorage {
+    if (![IO.File]::Exists($diskJournal)) { return }
+    . (Join-Path $control 'host-restore.ps1')
+    Assert-RemoteProtected $storage
+    Assert-RemoteProtected $diskJournal
+    $disk = [IO.File]::ReadAllText($diskJournal) | ConvertFrom-Json
+    $issues = @(foreach ($entry in @($disk.Vhds)) {
+        try { Clear-BatchVhd $storage $entry } catch { "$($entry.Mode): $($_.Exception.Message)" }
+    })
+    if ($issues.Count) { throw ($issues -join '; ') }
+    [IO.File]::Delete($diskJournal)
+}
+function New-RequestStorage {
+    if ('r26' -in $config.Skipped -or ($config.Phases.Count -and 'r26' -notin $config.Phases)) { return }
+    . (Join-Path $control 'host-restore.ps1')
+    . (Join-Path $control 'host-disk.ps1')
+    . (Join-Path $control 'host-stages.ps1')
+    if (Test-Path -LiteralPath $storage) { throw 'Request already has a storage directory.' }
+    New-RemoteProtectedDirectory $storage $runSid.Value
+    $disk = [pscustomobject]@{ Vhds = @() }
+    $results = @(foreach ($mode in 'disk-start-refused', 'low-disk', 'short-scratch', 'enospc') {
+        if (!(Test-BatchStageSelected 'r26' $mode $config.Only)) { continue }
+        if ([IO.DriveInfo]::new('C:\').AvailableFreeSpace -lt 18GB) {
+            [pscustomobject]@{ Mode = $mode; VolumeGuid = ''; Status = 'SKIPPED'; Reason = 'Need 18 GiB free on C: to retain the 15 GiB build reserve after VHD setup.' }
+            continue
+        }
+        try {
+            $entry = New-BatchDiskFixture $storage $mode {
+                param($Fixture)
+                if ($Fixture -notin $disk.Vhds) { $disk.Vhds = @($disk.Vhds) + $Fixture }
+                Write-BatchJournal $storage $disk
+                Set-RemoteTrustedOwner $diskJournal
+            } {
+                param($Spec)
+                $worker = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\diskpart.exe'))
+                $worker.Arguments = "/s $Spec"
+                $worker.UseShellExecute = $false
+                $worker.CreateNoWindow = $true
+                $process = [Diagnostics.Process]::Start($worker)
+                try {
+                    if (!$process.WaitForExit(120000)) { $process.Kill(); throw 'diskpart setup timed out.' }
+                    if ($process.ExitCode -ne 0) { throw "diskpart returned $($process.ExitCode)." }
+                } finally { $process.Dispose() }
+            }
+            # State under the host root remains protected. Only the new NTFS volume
+            # grants the interactive account write access via its volume GUID.
+            & (Join-Path $env:SystemRoot 'System32\icacls.exe') ($entry.Mount + '\.') /grant "*${runSid}:(OI)(CI)M" | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'Could not grant the limited worker access to its VHD.' }
+            $entry
+        } catch { [pscustomobject]@{ Mode = $mode; VolumeGuid = ''; Status = 'ERROR'; Reason = $_.Exception.Message } }
+    })
+    Write-RemoteProtectedText (Join-Path $storage 'ready.json') (ConvertTo-Json -InputObject $results -Depth 5)
 }
 
 function New-LogsArchive {
@@ -115,16 +198,32 @@ function New-LogsArchive {
     $pending = Join-Path $control 'logs.pending.zip'
     [IO.File]::Delete($pending)
     $manifest = [System.Collections.Generic.List[string]]::new()
-    $remaining = 128MB
     $manifest.Add('Bytes,Path on laptop,Disposition')
+    # Reserve space for an incompressible ZIP's headers, the manifest and summaries.
+    $budget = @{ Bytes = 122MB; Entries = 4096; ManifestBytes = 2MB }
     $archive = [IO.Compression.ZipFile]::Open($pending, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($name in @('launcher.log', 'restore-task.log', 'restore-ssh.log', 'complete.txt', 'restore-complete.txt')) {
-            $path = Join-Path $control $name
-            if ([IO.File]::Exists($path) -and (Get-Item -LiteralPath $path).Length -le 8MB) {
-                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $path, $name)
-            }
+        function Add-FrozenLog([string]$Path, [string]$Entry) {
+            if ($budget.Entries -le 0 -or ![IO.File]::Exists($Path)) { return $false }
+            Assert-PlainPath $Path
+            # Open with no write/delete sharing so length and contents stay consistent.
+            $input = [LiveBatchTree]::ReadFile($control, $Path.Substring($control.Length + 1))
+            try {
+                if ($input.Length -gt 8MB -or $input.Length -gt $budget.Bytes) { return $false }
+                $target = $archive.CreateEntry($Entry).Open()
+                try { $input.CopyTo($target) } finally { $target.Dispose() }
+                $budget.Entries--
+                $budget.Bytes -= $input.Length
+                return $true
+            } finally { $input.Dispose() }
         }
+        if ($runDirectory) {
+            foreach ($name in 'summary.md', 'summary.csv') { [void](Add-FrozenLog (Join-Path $runDirectory $name) "run/$name") }
+        }
+        foreach ($name in 'launcher.log', 'restore-task.log', 'complete.txt', 'restore-complete.txt') {
+            [void](Add-FrozenLog (Join-Path $state $name) $name)
+        }
+        [void](Add-FrozenLog (Join-Path $storage 'vhd-cleanup.log') 'vhd-cleanup.log')
         if ($runDirectory) {
             $directories = [System.Collections.Generic.Stack[string]]::new()
             $directories.Push($runDirectory)
@@ -136,144 +235,201 @@ function New-LogsArchive {
                         if ($file.Name -notin @('tmp','edge-profile','vhd-mounts')) { $directories.Push($file.FullName) }
                         continue
                     }
+                    if ($relative -in 'summary.md', 'summary.csv') { continue }
                     $allowedLog = $file.Extension -in @('.txt','.log','.csv','.md','.json') -and
                         $file.Name -notin @('restore.json','restored.json') -and
                         ($relative -notmatch '(?i)(^|/)library/' -or $file.Name -in @('recorder.log','completion.log'))
                     $allowedImage = $file.Extension -eq '.png' -and $relative -match '^r19c/bar-and-pill/[^/]+\.png$'
-                    if (($allowedLog -or $allowedImage) -and $file.Length -le 8MB -and $file.Length -le $remaining) {
-                        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, "run/$relative")
-                        $remaining -= $file.Length
-                    } elseif (($allowedLog -or $allowedImage) -or $file.Extension -in @('.mp4','.vhd','.vhdx','.png','.mkv')) {
-                        $manifest.Add(('{0},"{1}",left on laptop' -f $file.Length, $relative.Replace('"', '""')))
+                    if (($allowedLog -or $allowedImage) -and (Add-FrozenLog $file.FullName "run/$relative")) { continue }
+                    if (($allowedLog -or $allowedImage -or $file.Extension -in '.mp4','.vhd','.vhdx','.png','.mkv') -and $budget.ManifestBytes -gt 0) {
+                        $row = '{0},"{1}",left on laptop' -f $file.Length, $relative.Replace('"', '""')
+                        $budget.ManifestBytes -= [Text.Encoding]::UTF8.GetByteCount($row) + 2
+                        if ($budget.ManifestBytes -gt 0) { $manifest.Add($row) }
                     }
                 }
             }
         }
+        if ($budget.ManifestBytes -le 0) { $manifest.Add(',,manifest size limit reached') }
         $writer = [IO.StreamWriter]::new($archive.CreateEntry('retained-files.csv').Open())
         try { foreach ($line in $manifest) { $writer.WriteLine($line) } } finally { $writer.Dispose() }
     } finally { $archive.Dispose() }
+    if ((Get-Item -LiteralPath $pending).Length -gt 128MB) {
+        [IO.File]::Delete($pending)
+        throw 'Logs ZIP exceeded the 128 MiB retrieval ceiling.'
+    }
     if ([IO.File]::Exists($final)) { [IO.File]::Replace($pending, $final, [NullString]::Value) }
     else { [IO.File]::Move($pending, $final) }
 }
 
-Assert-PlainPath $control
-Assert-PlainPath $source
-Assert-PlainPath $lease
-switch ($Action) {
-    Claim {
-        if ([IO.DriveInfo]::new('C:\').AvailableFreeSpace -lt 15GB -and !(Test-Path -LiteralPath (Join-Path $control 'clean.request'))) {
-            throw 'At least 15 GiB free on laptop C: is required.'
-        }
-        try { $handle = [IO.File]::Open($lease, 'CreateNew', 'Write', 'None') } catch {
-            $holder = if ([IO.File]::Exists($lease)) { [IO.File]::ReadAllText($lease) } else { 'unknown' }
-            throw "Shared source held by request $holder. Use its -Resume or -Restore with -RemoteRoot $Root."
-        }
-        try {
-            $bytes = [Text.Encoding]::ASCII.GetBytes($Request)
-            $handle.Write($bytes, 0, $bytes.Length)
-            $handle.Flush($true)
-        } finally { $handle.Dispose() }
-    }
-    Deploy {
-        Assert-Lease
-        $staging = Join-Path $control 'staging'
-        $tar = Join-Path $control 'source.tar.gz'
-        [IO.Directory]::CreateDirectory($staging) | Out-Null
-        [IO.Directory]::CreateDirectory($source) | Out-Null
-        try {
-            & (Join-Path $env:SystemRoot 'System32\tar.exe') -xzf $tar -C $staging
-            if ($LASTEXITCODE -ne 0) { throw 'Vendored source extraction failed.' }
-            Assert-PlainPath (Join-Path $source 'target')
-            foreach ($required in 'live-batch-task.ps1', 'live-batch-restore.ps1', 'live-batch-parse.ps1') {
-                if (!(Test-Path -LiteralPath (Join-Path $staging "scripts\$required") -PathType Leaf)) {
-                    throw 'Archive missing the reviewed batch task or recovery scripts.'
+Assert-RemoteBatchRoot $Root
+Assert-RemoteProtected $runs
+Assert-RequestOwner $control
+$mutex = [Threading.Mutex]::new($false, 'Global\mdcap-remote-live-batch-host-v2')
+try {
+    try { $locked = $mutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (!$locked) { throw 'Another host operation is in progress. Resume this request after it completes.' }
+    try {
+        switch ($Action) {
+            Claim {
+                if (!$config.Clean -and [LiveBatchDesktop]::ACLine() -ne 'Online') { throw 'Laptop requires AC power.' }
+                if (!$config.Clean -and [IO.DriveInfo]::new('C:\').AvailableFreeSpace -lt 15GB) {
+                    throw 'At least 15 GiB free on laptop C: is required.'
                 }
-            }
-            # Reuse the complete vendor tree if the lockfile matches. Preserve repository
-            # timestamps on identical files so a new git archive does not dirty every crate.
-            $vendorStamp = Join-Path $Root 'vendor-lock.sha256'
-            $lockHash = (Get-FileHash -LiteralPath (Join-Path $staging 'Cargo.lock')).Hash
-            $vendorCached = [IO.File]::Exists($vendorStamp) -and [IO.File]::ReadAllText($vendorStamp) -eq $lockHash -and
-                [IO.Directory]::Exists((Join-Path $source 'vendor'))
-            if (!$vendorCached) { [IO.File]::Delete($vendorStamp) }
-            foreach ($rootFile in Get-ChildItem -LiteralPath $staging -Force | Where-Object Name -ne 'vendor') {
-                $files = if ($rootFile.PSIsContainer) { Get-ChildItem -LiteralPath $rootFile.FullName -File -Recurse -Force } else { $rootFile }
-                foreach ($file in $files) {
-                    $oldPath = Join-Path $source $file.FullName.Substring($staging.Length + 1)
-                    Assert-PlainPath $oldPath
-                    $old = Get-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue
-                    if ($old -and !$old.PSIsContainer -and $old.Length -eq $file.Length -and
-                        (Get-FileHash -LiteralPath $oldPath).Hash -eq (Get-FileHash -LiteralPath $file.FullName).Hash) {
-                        [IO.File]::SetLastWriteTimeUtc($file.FullName, $old.LastWriteTimeUtc)
+                Enter-DeploymentLease
+                if (!$config.Clean) {
+                    foreach ($old in Get-ChildItem -LiteralPath $runs -Directory) {
+                        if ($old.Name -notmatch $requestPattern -or $old.Name -eq "request-$Request") { continue }
+                        Assert-RequestOwner $old.FullName
+                        $prior = Get-RunPath $old.FullName
+                        if ((Test-Path -LiteralPath (Join-Path $old.FullName 'storage\restore.json')) -or
+                            ($prior -and (Test-Path -LiteralPath (Join-Path $prior 'restore.json')))) {
+                            throw "Pending recovery for $($old.Name.Substring(8)). Run -Restore with -RemoteRoot $Root."
+                        }
                     }
                 }
             }
-            $excluded = if ($vendorCached) { @('target', 'vendor') } else { @('target') }
-            & (Join-Path $env:SystemRoot 'System32\robocopy.exe') $staging $source /MIR /XJ /SL /XD @excluded /R:2 /W:1 /NFL /NDL /NJH /NJS
-            if ($LASTEXITCODE -ge 8) { throw "Source synchronization failed (robocopy $LASTEXITCODE)." }
-            [IO.File]::WriteAllText($vendorStamp, $lockHash)
-            [IO.File]::Delete($tar)
-            if ([IO.DriveInfo]::new('C:\').AvailableFreeSpace -lt 15GB) { throw 'Staging left less than 15 GiB free on C:.' }
-        } finally { Remove-PlainTree $staging $control 'staging' }
-    }
-    Start { Assert-Lease; Start-RequestTask $mainTask }
-    Check {
-        if (![IO.File]::Exists($configPath)) { throw "Request $Request was not found under $Root." }
-        if ([IO.File]::Exists((Join-Path $control 'restore-complete.txt')) -or
-            [IO.File]::Exists((Join-Path $control 'restore-started.lock')) -or (Get-RequestTask $restoreTask)) {
-            'RESTORE'
-        } else { 'MAIN' }
-    }
-    Finish {
-        try { Remove-RequestTask $mainTask }
-        finally { Remove-RequestTask $restoreTask }
-    }
-    Restore {
-        $runDirectory = Get-RunPath
-        if (!$runDirectory -or ![IO.File]::Exists((Join-Path $runDirectory 'restore.json'))) { 'RESTORED'; break }
-        if ([IO.File]::Exists($lease)) { Assert-Lease }
-        $batch = Join-Path $source 'scripts\live-batch.ps1'
-        try { & $batch -Restore $runDirectory -StorageOnly *> (Join-Path $control 'restore-ssh.log') }
-        catch { [IO.File]::AppendAllText((Join-Path $control 'restore-ssh.log'), ($_ | Out-String)) }
-        foreach ($name in 'restore-started.lock', 'restore-complete.txt', 'restore-complete.txt.tmp') {
-            [IO.File]::Delete((Join-Path $control $name))
-        }
-        Start-RequestTask $restoreTask -Recovery | Out-Host
-        'RESTORING'
-    }
-    Retrieve { New-LogsArchive }
-    Clean {
-        Assert-Lease
-        $cutoff = (Get-Date).AddDays(-$OlderThanDays)
-        foreach ($entry in Get-ChildItem -LiteralPath $runs -Directory -Force) {
-            if ($entry.LastWriteTime -ge $cutoff -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-            if ($entry.Name -match $runPattern) {
-                if (Test-Path -LiteralPath (Join-Path $entry.FullName 'restore.json')) { continue }
-            } elseif ($entry.Name.StartsWith('request-') -and $entry.Name.Substring(8) -match $requestPattern) {
-                $old = $entry.Name.Substring(8)
-                if ((Get-RequestTask "mdcap-live-batch-$old") -or (Get-RequestTask "mdcap-live-batch-restore-$old")) { continue }
-                $pointer = Join-Path $entry.FullName 'run-path.txt'
-                if ([IO.File]::Exists($pointer)) {
-                    $oldRun = [IO.Path]::GetFullPath([IO.File]::ReadAllText($pointer).Trim())
-                    if ((Split-Path -Parent $oldRun) -ne $runs -or (Split-Path -Leaf $oldRun) -notmatch $runPattern -or
-                        (Test-Path -LiteralPath (Join-Path $oldRun 'restore.json'))) { continue }
+            Deploy {
+                Assert-Lease
+                $tar = Join-Path $control 'source.tar.gz'
+                $stamp = Join-Path $control 'archive.sha256'
+                Assert-RemoteProtected $tar
+                Assert-RemoteProtected $stamp
+                if ((Get-FileHash -LiteralPath $tar).Hash -cne [IO.File]::ReadAllText($stamp)) { throw 'Source archive hash mismatch.' }
+                if (!$source) { throw 'Invalid source revision.' }
+                if (![IO.Directory]::Exists($deployments)) { New-RemoteProtectedDirectory $deployments }
+                Assert-RemoteProtected $deployments
+                if (![IO.Directory]::Exists($source)) {
+                    $staging = Join-Path $control 'staging'
+                    if (Test-Path -LiteralPath $staging) { throw 'Staging directory already exists.' }
+                    New-RemoteProtectedDirectory $staging $runSid.Value
+                    try {
+                        $bsdtar = Join-Path $env:SystemRoot 'System32\tar.exe'
+                        $entries = & $bsdtar -tf $tar
+                        if ($LASTEXITCODE -ne 0 -or !$entries -or @($entries | Where-Object {
+                            $_ -notmatch '^\./' -or $_ -match '[:\\]|(?:^|/)\.\.(?:/|$)|^\./target(?:/|$)|^\./deployment\.v2$'
+                        }).Count) { throw 'Unexpected path in source archive.' }
+                        $details = & $bsdtar -tvf $tar
+                        if ($LASTEXITCODE -ne 0 -or @($details | Where-Object { $_ -notmatch '^[-d]' }).Count) {
+                            throw 'Only regular files and directories are allowed in source archives.'
+                        }
+                        & $bsdtar -xzf $tar -C $staging --no-same-owner --no-same-permissions
+                        if ($LASTEXITCODE -ne 0) { throw 'Vendored source extraction failed.' }
+                        foreach ($required in 'live-batch-task.ps1', 'live-batch-remote-acl.ps1', 'live-batch-disk.ps1') {
+                            if (![IO.File]::Exists((Join-Path $staging "scripts\$required"))) {
+                                throw 'Source predates the protected deployment protocol.'
+                            }
+                        }
+                        Set-RemoteTrustedOwner $staging -Tree
+                        [IO.Directory]::Move($staging, $source)
+                        $target = Join-Path $source 'target'
+                        New-RemoteProtectedDirectory $target $runSid.Value
+                        Grant-RequestWrite $target
+                        Write-RemoteProtectedText (Join-Path $source 'deployment.v2') "$($config.Commit)/$runSid"
+                    } finally {
+                        if ([IO.Directory]::Exists($staging)) { [LiveBatchTree]::Remove($staging) }
+                    }
                 }
-            } else { continue }
-            try { Remove-PlainTree $entry.FullName $runs $entry.Name }
-            catch { Write-Warning $_.Exception.Message }
-        }
-        if ([IO.Directory]::Exists($source)) {
-            foreach ($entry in Get-ChildItem -LiteralPath $source -Directory -Force) {
-                if ($entry.Name -match $requestPattern -and $entry.LastWriteTime -lt $cutoff) {
-                    try { Remove-PlainTree $entry.FullName $source $entry.Name }
-                    catch { Write-Warning $_.Exception.Message }
+                Assert-Deployment
+                [IO.File]::Delete($tar)
+            }
+            Start {
+                Assert-Lease
+                Assert-Deployment
+                if ([LiveBatchDesktop]::ACLine() -ne 'Online') { throw 'Laptop requires AC power.' }
+                if ((Get-RequestTask $mainTask) -or (Test-Path -LiteralPath $state)) { throw 'Request has already started.' }
+                New-RemoteProtectedDirectory $state $runSid.Value
+                Grant-RequestWrite $state
+                New-RequestStorage
+                Start-RequestTask $mainTask
+            }
+            Check {
+                if ([IO.File]::Exists((Join-Path $state 'restore-complete.txt')) -or
+                    [IO.File]::Exists((Join-Path $state 'restore-started.lock')) -or (Get-RequestTask $restoreTask)) {
+                    'RESTORE'
+                } else { 'MAIN' }
+            }
+            Pending {
+                $path = Get-RunPath
+                if ([IO.File]::Exists($diskJournal) -or ($path -and (Test-Path -LiteralPath (Join-Path $path 'restore.json')))) {
+                    'PENDING'
+                } else { 'CLEAR' }
+            }
+            CancelMain {
+                if ([IO.File]::Exists($lease)) { Assert-Lease }
+                Remove-RequestTask $mainTask -StopMain
+            }
+            Finish {
+                Remove-RequestTask $mainTask
+                Remove-RequestTask $restoreTask
+                Clear-RequestStorage
+            }
+            Restore {
+                Enter-DeploymentLease
+                Remove-RequestTask $mainTask
+                $recovery = Get-RequestTask $restoreTask
+                if ($recovery -and $recovery.State -in @('Running', 'Queued')) { 'RESTORING'; break }
+                Clear-RequestStorage
+                $directory = Get-RunPath
+                if (!$directory -or ![IO.File]::Exists((Join-Path $directory 'restore.json'))) { 'RESTORED'; break }
+                if (!$RetryRecovery -and ((Test-Path -LiteralPath (Join-Path $state 'restore-started.lock')) -or
+                    (Test-Path -LiteralPath (Join-Path $state 'restore-complete.txt')))) {
+                    'RESTORING'; break
+                }
+                if ($RetryRecovery) {
+                    Assert-PlainPath $state
+                    Remove-RequestTask $restoreTask
+                    foreach ($leaf in 'restore-started.lock', 'restore-complete.txt', 'restore-complete.txt.tmp') {
+                        [IO.File]::Delete((Join-Path $state $leaf))
+                    }
+                }
+                Start-RequestTask $restoreTask -Recovery | Out-Host
+                'RESTORING'
+            }
+            Retrieve { New-LogsArchive }
+            Clean {
+                Assert-Lease
+                $cutoff = (Get-Date).AddDays(-$OlderThanDays)
+                foreach ($entry in Get-ChildItem -LiteralPath $runs -Directory -Force) {
+                    if ($entry.Name -notmatch $requestPattern -or $entry.LastWriteTime -ge $cutoff) { continue }
+                    try {
+                        Assert-RequestOwner $entry.FullName
+                        $old = $entry.Name.Substring(8)
+                        if ((Get-RequestTask "mdcap-live-batch-$old") -or (Get-RequestTask "mdcap-live-batch-restore-$old") -or
+                            (Test-Path -LiteralPath (Join-Path $entry.FullName 'storage\restore.json'))) { continue }
+                        $oldRun = Get-RunPath $entry.FullName
+                        if ($oldRun -and (Test-Path -LiteralPath (Join-Path $oldRun 'restore.json'))) { continue }
+                        [LiveBatchTree]::Remove($entry.FullName)
+                    } catch { Write-Warning $_.Exception.Message }
+                }
+                if (![IO.Directory]::Exists($deployments)) { break }
+                Assert-RemoteProtected $deployments
+                $references = @(foreach ($requestDir in Get-ChildItem -LiteralPath $runs -Directory) {
+                    if ($requestDir.Name -notmatch $requestPattern) { continue }
+                    Assert-RequestOwner $requestDir.FullName
+                    $record = Join-Path $requestDir.FullName 'config.json'
+                    Assert-RemoteProtected $record
+                    ([IO.File]::ReadAllText($record) | ConvertFrom-Json).Commit
+                })
+                foreach ($entry in Get-ChildItem -LiteralPath $deployments -Directory) {
+                    if ($entry.Name -notmatch '^[a-f0-9]{40}$' -or $entry.Name -in $references -or $entry.LastWriteTime -ge $cutoff) { continue }
+                    try {
+                        Assert-RemoteProtected $entry.FullName
+                        $identity = Join-Path $entry.FullName 'deployment.v2'
+                        Assert-RemoteProtected $identity
+                        if ([IO.File]::ReadAllText($identity) -notmatch ("^" + $entry.Name + '/S-1-')) { continue }
+                        [LiveBatchTree]::Remove($entry.FullName)
+                    } catch { Write-Warning $_.Exception.Message }
+                }
+            }
+            Release {
+                if ([IO.File]::Exists($lease) -and [IO.File]::ReadAllText($lease) -eq $Request) {
+                    Assert-Lease
+                    if ((Get-RequestTask $mainTask) -or (Get-RequestTask $restoreTask) -or [IO.File]::Exists($diskJournal)) {
+                        throw 'A task or storage cleanup is still pending. Keeping the deployment lease.'
+                    }
+                    [IO.File]::Delete($lease)
                 }
             }
         }
-    }
-    Release {
-        if ([IO.File]::Exists($lease) -and [IO.File]::ReadAllText($lease) -eq $Request) {
-            [IO.File]::Delete($lease)
-        }
-    }
-}
+    } finally { $mutex.ReleaseMutex() }
+} finally { $mutex.Dispose() }

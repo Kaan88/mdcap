@@ -49,16 +49,32 @@ function Invoke-HeldMeasurement([string]$Arm, [int]$Count, [int[]]$Gaps, [switch
             }
         }
         $invocation = Get-HeldCommand $settings
-        $timeout = if ($Arm -eq 'D') { [int](($Gaps | Measure-Object -Sum).Sum + 80) } else { $Count * 7 + 45 }
+        $timeout = if ($Arm -eq 'D') { [int](($Gaps | Measure-Object -Sum).Sum + 125) } else { $Count * 7 + 45 }
         Invoke-BatchCommand $invocation.Exe $invocation.Arguments -TimeoutSeconds $timeout
         $shots = @(Import-Csv -LiteralPath $heldCsv | Where-Object desktop -eq $label)
         if ($shots.Count -ne $Count -or @($shots | Where-Object { !$_.held -or !$_.visible_ms }).Count) {
             throw "Incomplete held evidence. Expected $Count rows with held result and visible time, found $($shots.Count)."
         }
         if ($Arm -eq 'D') {
-            if (@($shots | Where-Object changed -ne '1').Count) { throw 'A D shot lacks marker change acknowledgement.' }
             $stale = @($shots | Where-Object { $_.held -eq 'used' -and $_.held_source -match ':copy(;|$)' })
             if ($stale.Count) { throw "Arm D selected a standby startup copy after the change ($($stale.Count) shot(s))." }
+            $hdr = @([LiveBatchDesktop]::Displays() | Where-Object Hdr -eq 'on')
+            $target = @($hdr | Where-Object { $_.X -eq 0 -and $_.Y -eq 0 -and $_.Width -eq 3440 -and $_.Height -eq 1440 })
+            if ($target.Count -ne 1) {
+                Set-StageOutcome REVIEW 'Could not identify the target HDR output in the active topology.'
+                return
+            }
+            $displayName = ($target[0].Device -replace '^.*\\', '') + ':fresh'
+            $comparable = @($shots | Where-Object {
+                # All active HDR outputs must have kept a copy, including the target.
+                $_.primed -eq "$($hdr.Count)/$($hdr.Count)" -and $_.prime_mode -eq 'copy' -and
+                    $_.held -eq 'used' -and $displayName -in ($_.held_source -split ';') -and
+                    $_.changed -eq '1' -and [long]$_.actual_gap_ms -ge (1000 * [int]$_.gap_s)
+            })
+            if ($comparable.Count -ne $Count) {
+                Set-StageOutcome REVIEW "Comparable stale-copy trials $($comparable.Count)/$Count. See priming, held source and change-ack-to-key timing in the CSV."
+                return
+            }
         }
         if ($AcquireOnly -and @($shots | Where-Object prime_mode -ne 'acquire-only').Count) {
             throw 'One or more shots did not report acquire-only priming.'

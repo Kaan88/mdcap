@@ -571,7 +571,7 @@ impl App {
                             queue.push_back(Event::WriteFailed(id, e));
                         }
                     }
-                    Action::Start(id) => match Child::start(
+                    Action::Start(id) => match Child::start_with_isolation(
                         &self.app,
                         &self.job,
                         self.instance.as_deref().zip(self.recovery.library()),

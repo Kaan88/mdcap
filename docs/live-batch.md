@@ -27,9 +27,12 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   for tests whose required executable is missing. Optional external
   cross-checks built into a test may still fall back to its internal index.
 - [ ] Check the R17 pair on the laptop. Speakers should be the console
-  default, with **CABLE Input** active as the alternate. The batch resolves
-  the exact endpoint name and skips the switch if the pair is unavailable.
-  With no explicit pair, R17 chooses another active render endpoint.
+  default, with **CABLE Input** active as the alternate. The exact name
+  selects the candidate. Its PnP ancestry must identify hardware ID
+  `VBAudioVACWDM` before the runner supplies its exact endpoint ID and logs
+  the selection in `r17-endpoint.json`. An unavailable or unverified pair
+  skips the laptop switch. Any stage can emit `REVIEW: ` at the start of a
+  stdout line to flag qualified evidence.
 - [ ] On the reference PC, turn HDR on for the HDR display smoke and future
   GPU-held work. Confirm 3440 × 1440 at 143 Hz before interpreting the
   native recording evidence against DESIGN. On the laptop the run is
@@ -38,10 +41,10 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   output drive before starting. The batch prints Cargo's target and
   intermediate paths and refuses a missing or full drive. The laptop
   uses the repository's default target directory on C:.
-  The disk cases create and detach VHDs in sequence and require 5 GiB free on
-  the VHD host volume. The start-refusal case uses a 1.5 GiB VHD. The three
-  mid-take cases use 2.5 GiB each. Run with an already elevated token.
-  A non-elevated run logs a skip. No elevation prompt is issued by the batch.
+  For a standalone run, disk cases use one VHD at a time and require 5 GiB
+  free on the VHD host volume and an already elevated token. The start-refusal
+  case uses 1.5 GiB and the mid-take cases use 2.5 GiB each. Remote VHDs
+  are provisioned by the admin SSH host for the limited session.
 - [ ] Check that Edge and Windows Media Player are available for playback.
   WMP may require an initial setup or an installed media feature. Its
   playback appearance and sound belong in the hand-check.
@@ -69,7 +72,7 @@ leaves the 30-minute take off.
 |---|---:|---|
 | release build | 20 min local cold, 15 min laptop cold | One locked workspace release build before live stages, with a 90-minute limit. Individual Cargo test targets may still need their release harness compiled. |
 | regression | 28 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 44 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change and live controls repeat three times. Some tests also repeat takes internally. |
-| r26 | 27 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, start-gate refusal and three mid-take disk-pressure cases, five-minute idle and full media verification. |
+| r26 | 32 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, start-gate refusal and three mid-take disk-pressure cases, ten-minute idle and full media verification. |
 | r26 / long-take | Optional, 30 min plus publish and decode | Thirty-minute display take with private-byte and handle-count trends. |
 | gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |
 | r19c | 5 min | Three live controls runs, minimize/restore, four PNGs from the live layered-window painter at current DPI, and two deferred-editor scenarios. The first waits while a second display take runs and opens after that take is discarded. In the second case the newer take finishes and only its editor opens. |
@@ -92,25 +95,39 @@ on both machines and prefers Windows OpenSSH on the reference PC, even when
 launched from Git Bash. It archives the chosen commit, vendors the locked dependencies under `vendor`,
 writes Cargo's source replacements to the staged `.cargo/config.toml`, and
 uploads a tarball. The laptop builds and tests with `--offline --locked`.
-Source, target, logs and VHDs use C: under `C:\Users\kaank\mdcap-batch`.
-Deployments reuse `src` and `src\target`. Identical source contents keep their
-timestamps across deployments, and an unchanged lockfile reuses the complete
-vendored tree. Request records and live evidence are under `runs`.
+Source, targets, logs and VHDs stay on C: under the dedicated root
+`C:\Windows\mdcap-live-batch\laptop`. A custom `-RemoteRoot` must be a
+dedicated child of `%SystemRoot%\mdcap-live-batch`. Bootstrap verifies the
+ACL and creates an ownership marker in an empty root. Previous user-profile
+deployments and their logs are left there for inspection.
+Each resolved commit gets its own protected source and default Cargo target.
+Rerunning the same commit reuses its build. Launching another revision
+uses its own build and intermediate files. Packaging and upload share a
+35-minute deadline, and the launcher bounds log downloads separately.
 
-Use `-Clean -OlderThanDays 7` to remove old runs and obsolete pre-incremental
-source deployments. A pending restore journal or live task protects the run.
-The shared source and target stay available for the next build.
+Use `-Clean -OlderThanDays 7` to remove owned old requests and unreferenced
+deployments in this root. A live task, pending storage cleanup or pending
+desktop journal protects the request. Cleanup refuses reparse points.
 
-The launcher registers a triggerless, normal-priority task over admin SSH
-for the exact interactive account and starts it with `schtasks /Run`.
+The launcher registers a triggerless, normal-priority, limited task over
+admin SSH for the exact interactive account and starts it with `schtasks /Run`.
+It verifies the hashes and ACLs of the SSH-side code before using admin
+rights. SSH provisions and detaches the dedicated VHDs. The scheduled
+worker builds, runs tests and restores desktop state with the interactive
+account's limited token. Selected remote VHDs are provisioned up front
+while preserving a 15 GiB reserve, so a full run may need about 26 GiB
+free on C: to provision every disk fixture.
 The task has a four-hour execution cap. A CMD-only probe polls once a minute
 and treats two minutes of confirmed missing start markers as failure. When
 the launcher loses contact or reaches its own polling limit, it prints the
 exact `-Resume` command and leaves the remote task and its deployment lease
-alone. The worker deletes its own task on exit. Launcher cleanup applies
-after a confirmed outcome and uses the batch's exact task names.
+alone. The worker attempts to unregister itself after recording its result.
+Host cleanup removes only the request's inactive tasks, apart from stopping
+the main task for an explicit restore or confirmed startup failure. Recovery
+leases the deployment until storage cleanup and the interactive recovery
+task finish. A second observer can wait on the same recovery.
 
-The launcher retrieves one `logs.zip` with summaries, CSVs, logs and
+The launcher retrieves one `logs.zip` capped at 128 MiB with summaries, CSVs, logs and
 small permitted artefacts. The archive includes a manifest of recordings
 and other evidence left on the laptop. It excludes test temp data, VHDs,
 browser profiles and full libraries. The batch launches no playback apps.
@@ -123,10 +140,10 @@ New-Item -ItemType Directory -Force logs | Out-Null
 ```
 
 The laptop's verified mode is 1920 × 1080 at 100 Hz without HDR. The laptop
-plan takes **about 75 minutes**. R26 HDR, the real WGC HDR conversion check,
+plan takes **about 80 minutes**. R26 HDR, the real WGC HDR conversion check,
 and GPU-held work run on **this PC only**. Run the separate reference-PC
 invocation from its interactive desktop when authorized. Its plan takes
-**about 84 minutes**, including the local cold build estimate.
+**about 89 minutes**, including the local cold build estimate.
 
 ```powershell
 .\scripts\live-batch.ps1 -Phase r26,gpu-held -DesignHardware
@@ -141,29 +158,28 @@ the machine, case and commit. The new CSV records startup GDI timing and
 settling, acquisition mode, memory and the D timing and display-off flags.
 The file in `docs` remains the previous baseline.
 
-When the launcher confirms a failure during a new run, it cleans up the
-task and attempts recovery. The restore performs VHD cleanup over SSH
+When the launcher confirms a main-task failure, including during `-Resume`,
+it cleans up the task and attempts recovery. The restore performs VHD cleanup over SSH
 and uses a separate on-demand task in the original user's interactive
-session for audio and cursor recovery. A failed run found through
-`-Resume` requires an explicit `-Restore` if desktop recovery is pending.
-An already-started restore can be monitored with `-Resume`.
+session for audio and cursor recovery. Monitor an already-started restore
+with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
 
 ```powershell
-.\scripts\live-batch-remote.ps1 -Restore <request-id> -RemoteRoot C:\Users\kaank\mdcap-batch
-.\scripts\live-batch-remote.ps1 -Resume <request-id> -RemoteRoot C:\Users\kaank\mdcap-batch
+.\scripts\live-batch-remote.ps1 -Restore <request-id> -RemoteRoot C:\Windows\mdcap-live-batch\laptop
+.\scripts\live-batch-remote.ps1 -Resume <request-id> -RemoteRoot C:\Windows\mdcap-live-batch\laptop
 .\scripts\live-batch.ps1 -Restore <path-to-timestamped-run>
 ```
 
 The launcher rejects a missing request under the supplied remote root.
-A pending `restore.json` records audio roles, the physical cursor position
-and each batch VHD and mount before use. Successful recovery renames it to
-`restored.json`. A new batch cleans only VHDs from stale journals in its
-output directory, then refuses to start while an old audio/cursor journal
-is pending. It prints the explicit `-Restore` command for the original
-user's unlocked desktop. The per-thread keep-awake request expires with the
-task process, including after a forced stop. Disk cleanup retries unmount,
-detach, image removal and mount removal separately, and sweeps the run's
-VHD journal at exit and on restore.
+A pending `restore.json` records audio roles and the physical cursor.
+Standalone VHDs are recorded there too, while the remote host keeps a
+separate protected storage journal. Successful desktop recovery renames the
+run journal to `restored.json`. Standalone startup sweeps stale storage
+before refusing a pending desktop journal. Remote startup also refuses
+earlier requests with pending journals. Use `-Restore` from the original
+user's unlocked session. The keep-awake request expires with the process.
+Disk cleanup retries each step separately and removes a mount only when
+both its label and its volume GUID match the protected record.
 
 ### Read the evidence
 
@@ -185,41 +201,62 @@ on the machine.
   the age of the acknowledged media boundary sampled every 100 ms after a
   five-second ramp, with a nearest-rank p95 and an approximately 1.5 s
   recorder gate. CPU and private-memory slopes are based on elapsed time.
-- On the DESIGN reference resolution and refresh, a drop or WGC coalesce
+- On the DESIGN reference resolution, refresh and HDR mode, a drop or WGC coalesce
   is reported against the zero-drop budget. Recorder process CPU is an
   upper bound on non-encoder CPU. At or above 5% of one core, the row requests
   separate encoder attribution. The stage also requests review when fixture
   or recorded frame rate has not sustained the reference workload. Other
   machines report measured values without applying the reference
-  3440 × 1440 / 143 Hz budgets.
+  3440 × 1440 / 143 Hz HDR budgets. A requested reference run with a
+  different measured mode gets REVIEW and includes the measured mode.
 - The optional `long-take` runs the same native display workload for 30
   minutes. `recording-samples.csv` includes private bytes and process handles
   every ten seconds. `memory-trend.txt` reports least-squares slopes per
-  minute for the full take and its last ten minutes.
+  minute for the full take and its last ten minutes. Sound stays off for
+  continuity with the native-take baseline. The paused recovery covers audio.
 - Crash rows kill after acknowledged video flushes 1, 2 and 8, and after
-  a sealed pause. The paused take enables system sound to supply audio/video
-  evidence for the probe. The startup recovery command runs twice in each isolated
-  library, verifying the acknowledged prefix, a single Finished row and
-  an idempotent replay. The trim editor smoke checks the loaded clip title
+  a sealed pause. The paused take plays a fixture click and requires nonempty
+  AAC for the A/V comparison. The startup recovery command runs twice in each
+  isolated library. It compares the acknowledged audio and video packets to
+  a pre-kill snapshot, checks for a single Finished row, and compares the
+  published file's SHA-256 across both passes. The trim editor smoke checks the loaded clip title
   and clean close by window message.
 - The start-refusal VHD checks that Accept fails below 1.5 GiB free and creates
   no recording. Each 2.5 GiB VHD first passes that gate and reaches a durable
   checkpoint. The batch then fills the volume below 1 GiB for automatic stop,
-  down to 32 MiB to force fragmented publication, or to exhaustion while paused
-  to test an ENOSPC write on resume. HDR smoke checks the v1 SDR/BT.709
+  down to 32 MiB to force fragmented publication, or to exhaustion while
+  paused before resuming. The exhaustion stage passes on a confirmed
+  Windows disk-full write with preserved media. If the low-disk monitor
+  finishes first and preserves the acknowledged clip, the stage reports
+  REVIEW and leaves ENOSPC write handling unverified. HDR smoke checks the v1 SDR/BT.709
   recording from an actual HDR output.
-- Five-minute idle evidence contains resident/standby CPU, private bytes,
+- Ten-minute idle evidence contains resident/standby CPU, private bytes,
   working set and Windows raw thread context-switch deltas as a wakeup
   proxy. `idle-threads.csv` accounts for each thread observed at either
   boundary, identifies new and exited threads, and logs missing counters.
-  It cannot count short-lived threads absent from both snapshots or recover
-  final counters for exited threads. A zero-CPU sample covers half the
-  ten-minute DESIGN target. Allocation ownership for GPU devices, window
-  bitmaps and fonts needs separate inspection.
-- FFmpeg decodes every frame of the selected published clips. FFprobe
+  Thread turnover during idle can be normal, including worker-thread retirement.
+  The snapshots do not identify the cause and cannot count short-lived
+  threads absent from both snapshots or read final counters for exited threads.
+  The row requires zero measured CPU and
+  checks that each process's last-minute median private bytes exceeds its
+  first-minute median by at most 1 MiB. The median and 1 MiB allowance let
+  small page and sampling fluctuations pass while flagging sustained growth.
+  The no-GPU ceiling is DESIGN's decimal 10 MB for the resident and the SDR
+  standby, including the laptop. For an HDR or unknown standby state, peak
+  memory is reported separately with REVIEW because the held-copy trade-off
+  is around 91–93 MiB private on the reference PC and awaits acceptance.
+  Every idle row that clears the CPU and memory checks remains REVIEW for
+  wakeup coverage. Ownership of GPU devices, bitmaps and fonts needs separate inspection.
+- FFmpeg decodes every frame of the selected published clips with timestamp
+  passthrough and the demuxer's video time base. A zero exit with only the
+  known null-output DTS diagnostic is logged separately from a decode failure.
+  FFprobe
   independently counts stream packets and reads duration and A/V duration
   differences. The probe checks these against the Finished journal entry
-  and the recorder's media index in `media-expectation.csv`. See
+  and the recorder's media index in `media-expectation.csv`. The journal
+  includes a leading empty edit and rounds the last presentation end up
+  to the next millisecond. FFprobe's format duration can omit the leading
+  offset, so the probe checks per-stream presentation endpoints first. See
   `media-probe.txt` and the per-command logs for decode and metadata errors.
   A review row identifies the source clip for manual playback.
 - A/B and AcquireOnly report used, startup copy, fresh and copy-mismatch
@@ -227,6 +264,10 @@ on the machine.
   crop from a virtual-desktop capture. If successive per-output captures
   disagree, the changed pair needs review. Arm D verifies that the marker
   acknowledged each change and fails any shot that still used a startup copy.
+  A comparable trial requires priming all HDR outputs and a fresh held frame
+  from the target output. Other trials are REVIEW. The CSV records the
+  compositor acknowledgement and key clocks and the measured post-change
+  gap. A missing display-off acknowledgement is REVIEW.
 
 ### Regression exclusions
 

@@ -136,7 +136,11 @@ impl Drop for ProcessAttributes {
 
 impl Child {
     /// Start `app shot --standby` in `job`, with its output read by overlapped reads.
-    pub fn start(
+    pub fn start(app: &Path, job: &Job) -> Result<Child, String> {
+        Self::start_with_isolation(app, job, None)
+    }
+
+    pub(crate) fn start_with_isolation(
         app: &Path,
         job: &Job,
         isolation: Option<(&str, &Path)>,

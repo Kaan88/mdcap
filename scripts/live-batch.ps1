@@ -12,17 +12,17 @@ param(
     [switch]$StorageOnly,
     [switch]$DesignHardware,
     [string]$R17Endpoint,
-    [string]$SourceCommit
+    [string]$RequestControl
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$estimates = [ordered]@{ regression = 28; r26 = 27; 'gpu-held' = 37; r19c = 5 }
+$estimates = [ordered]@{ regression = 28; r26 = 32; 'gpu-held' = 37; r19c = 5 }
 $selected = @($estimates.Keys | Where-Object {
     (!$Phase -or $_ -in $Phase) -and $_ -notin $Skip
 })
-$hardware = if ($DesignHardware) { 'DESIGN reference hardware (owner-confirmed)' } else { 'other hardware' }
+$hardware = if ($DesignHardware) { 'DESIGN reference requested (see measured modes per stage)' } else { 'other hardware' }
 . (Join-Path $PSScriptRoot 'live-batch-stages.ps1')
 if (!$Restore -and !$Preflight) {
     $regression = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
@@ -80,6 +80,7 @@ if (!$Restore -and !$Preflight -and ($env:CARGO_TARGET_DIR -or $env:CARGO_BUILD_
 }
 
 . (Join-Path $PSScriptRoot 'live-batch-support.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-disk.ps1')
 Add-Type -Path (Join-Path $PSScriptRoot 'live-batch-native.cs')
 if ($Restore) {
     $restoreLock = Lock-BatchUserSession
@@ -105,17 +106,29 @@ if ($Preflight) {
     return
 }
 
+$SourceCommit = $null
+if ($RequestControl) {
+    if ($Out -or !$Offline -or !$OnAcOnly -or $DesignHardware) { throw 'Invalid options for a protected remote request.' }
+    . (Join-Path $PSScriptRoot 'live-batch-remote-acl.ps1')
+    $request = Get-RemoteBatchRequest $RequestControl
+    if ($request.Source -ne $repo) { throw 'The request is executing outside its verified commit deployment.' }
+    $Out = $request.State
+    $SourceCommit = $request.Config.Commit
+}
 if (!$Out) { $Out = Join-Path $env:LOCALAPPDATA 'mdcap\live-batch' }
 $outputRoot = [IO.Path]::GetFullPath($Out)
 Assert-PlainBatchPath $outputRoot
 $run = Join-Path $outputRoot ('{0:yyyyMMdd-HHmmss-fff}-{1}' -f [DateTime]::Now, $PID)
-[IO.Directory]::CreateDirectory($run) | Out-Null
+New-Item -ItemType Directory -Path $run | Out-Null
+Assert-PlainBatchPath $run
 $runTemp = Join-Path $run 'tmp'
 [IO.Directory]::CreateDirectory($runTemp) | Out-Null
-if ($env:MDCAP_BATCH_RUN_POINTER) { [IO.File]::WriteAllText($env:MDCAP_BATCH_RUN_POINTER, $run) }
 if (!$SourceCommit) {
     $git = Get-Command git.exe -ErrorAction SilentlyContinue
-    if ($git) { $SourceCommit = [string](& $git.Source -C $repo rev-parse HEAD 2>$null) }
+    if ($git) {
+        $SourceCommit = [string](& $git.Source -C $repo rev-parse HEAD 2>$null)
+        if ($SourceCommit -and @(& $git.Source -C $repo status --porcelain 2>$null).Count) { $SourceCommit += '+dirty' }
+    }
 }
 if (!$SourceCommit) { $SourceCommit = 'unknown' }
 
@@ -126,6 +139,7 @@ $sessionLock = $null
 $exitCode = 0
 try {
     $sessionLock = Lock-BatchUserSession
+    if ($RequestControl) { Publish-BatchRunPointer $outputRoot $run }
     $baseline = Get-LiveBatchPreflight
     $baseline | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $run 'preflight.json') -Encoding UTF8
     if (!$baseline.Interactive -or !$baseline.Unlocked) {
@@ -147,9 +161,8 @@ try {
     Assert-BatchDisk $outputRoot 'The output drive'
     Assert-BatchDisk $targetDir 'The Cargo target drive'
     Assert-BatchDisk $layout.Intermediate 'The Cargo intermediate drive'
-    if ($OnAcOnly -and ($targetDir -ne (Join-Path $repo 'target') -or
-        [IO.Path]::GetPathRoot($layout.Intermediate) -ne 'C:\')) {
-        throw 'The laptop needs the default target directory and its intermediate files on C:.'
+    if ($OnAcOnly -and ($targetDir -ne (Join-Path $repo 'target') -or $layout.Intermediate -ne $targetDir)) {
+        throw 'Laptop build and intermediate files must both use the default target directory for this commit.'
     }
     $journalState = New-BatchJournal $run
     [LiveBatchDesktop]::KeepAwake($true)

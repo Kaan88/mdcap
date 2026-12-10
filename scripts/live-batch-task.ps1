@@ -1,14 +1,17 @@
 param([Parameter(Mandatory)][string]$Control, [switch]$Recovery)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'live-batch-remote-acl.ps1')
+$request = Get-RemoteBatchRequest $Control
+if ((Split-Path -Parent $PSScriptRoot) -ne $request.Source) { throw 'Worker does not match its protected deployment.' }
 $leaf = Split-Path -Leaf $Control
 if ($leaf -notmatch '^request-(\d{8}-\d{6}-[a-f0-9]{8})$') { throw 'Invalid request directory.' }
 $requestId = $Matches[1]
 $kind = if ($Recovery) { 'restore-' } else { '' }
 $task = "mdcap-live-batch-$kind$requestId"
-$claim = Join-Path $Control "${kind}started.lock"
-$done = Join-Path $Control "${kind}complete.txt"
+$claim = Join-Path $request.State "${kind}started.lock"
+$done = Join-Path $request.State "${kind}complete.txt"
 $logName = if ($Recovery) { 'restore-task.log' } else { 'launcher.log' }
-$log = Join-Path $Control $logName
+$log = Join-Path $request.State $logName
 try {
     $lock = [IO.File]::Open($claim, 'CreateNew', 'Write', 'Read')
     try {
@@ -22,21 +25,20 @@ try {
 }
 $code = 1
 try {
-    $config = Get-Content -LiteralPath (Join-Path $Control 'config.json') -Raw | ConvertFrom-Json
+    $config = $request.Config
     $env:PATH += ";$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\Microsoft\WinGet\Links"
-    $jobScript = Join-Path $config.Source 'scripts\live-batch.ps1'
+    $jobScript = Join-Path $request.Source 'scripts\live-batch.ps1'
     $global:LASTEXITCODE = 0
     if ($Recovery) {
-        $path = [IO.Path]::GetFullPath([IO.File]::ReadAllText((Join-Path $Control 'run-path.txt')).Trim())
-        if ((Split-Path -Parent $path) -ne $config.Runs -or (Split-Path -Leaf $path) -notmatch '^\d{8}-\d{6}-\d{3}-\d+$') {
+        $path = [IO.Path]::GetFullPath([IO.File]::ReadAllText((Join-Path $request.State 'run-path.txt')).Trim())
+        if ((Split-Path -Parent $path) -ne $request.State -or (Split-Path -Leaf $path) -notmatch '^\d{8}-\d{6}-\d{3}-\d+$') {
             throw 'Invalid restore run path.'
         }
         & $jobScript -Restore $path *> $log
     } else {
-        $env:MDCAP_BATCH_RUN_POINTER = Join-Path $Control 'run-path.txt'
         $arguments = @{
-            Out = $config.Runs; Offline = $true; OnAcOnly = $true
-            SourceCommit = $config.Commit; R17Endpoint = $config.Endpoint
+            RequestControl = $Control; Offline = $true; OnAcOnly = $true
+            R17Endpoint = $config.Endpoint
         }
         if ($config.Phases) { $arguments.Phase = @($config.Phases) }
         if ($config.Skipped) { $arguments.Skip = @($config.Skipped) }

@@ -23,7 +23,7 @@ function Get-BatchStagePlan([string[]]$Phases, [object[]]$Inventory, [string[]]$
                 if (Test-BatchLongTakeRequested $Patterns) { 'long-take' }
                 'first-flush', 'second-flush', 'steady', 'paused',
                 'recovered-editor', 'hdr-display', 'disk-start-refused', 'low-disk', 'short-scratch', 'enospc',
-                'idle-5min', 'media-probe', 'manual-playback'
+                'idle-10min', 'media-probe', 'manual-playback'
             }
             'gpu-held' {
                 'hardware-gate', 'desktop-A', 'desktop-B', 'bitblt-determinism',

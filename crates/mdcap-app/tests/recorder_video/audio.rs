@@ -20,6 +20,10 @@ use windows::Win32::{
 
 const RATE: u32 = 48_000;
 
+pub(super) fn play_recovery_test_click() {
+    Click::start(false).play();
+}
+
 struct Click {
     trigger: mpsc::Sender<()>,
     due: mpsc::Receiver<i64>,

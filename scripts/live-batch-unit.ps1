@@ -1,10 +1,13 @@
-# Unit checks for the launcher parser and recovery decisions. No native desktop,
-# disk-image, registry, task-scheduler, or network operations are invoked.
+# Batch logic and filesystem fixtures. No desktop, disk-image, registry,
+# task-scheduler, or network operations are invoked.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'live-batch-poll.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-stages.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-support.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-remote-acl.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-r26.ps1')
+Add-Type -Path (Join-Path $PSScriptRoot 'live-batch-native.cs')
 
 function Assert-Equal($Actual, $Expected, [string]$Case) {
     if ($Actual -cne $Expected) { throw "Unit check failed for $Case. Expected '$Expected', got '$Actual'." }
@@ -29,6 +32,41 @@ try { Assert-BatchExactTest $zeroTests 'encoder::hardware_tests::example' }
 catch { $batchError = $_.Exception.Data['BatchStatus'] }
 Assert-Equal $batchError 'ERROR' 'zero selected tests are a batch error'
 Assert-BatchExactTest "running 1 test`r`ntest result: FAILED. 0 passed; 1 failed" 'example'
+
+$detail = 'virtual endpoint, render timing unverifiable (CABLE Input, +90.000 ms)'
+Assert-Equal (Get-BatchReviewReason @('prefix REVIEW: fake', "REVIEW: $detail")) $detail 'stable review marker'
+Assert-Equal (Get-BatchReviewReason @('warning: REVIEW: fake', 'REVIEW without separator')) $null 'ignores embedded markers'
+$muxNoise = '[null @ 000001c3bda29980] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 73838 >= 73838'
+$decoderError = '[h264 @ 000001c3bda29980] Invalid NAL unit size'
+Assert-Equal (Get-FullDecodeErrors @($muxNoise, $decoderError)) $decoderError 'only the exact null-output DTS diagnostic is filtered'
+
+$firstCommit = '1' * 40
+$secondCommit = '2' * 40
+$testRoot = Join-Path $env:SystemRoot 'mdcap-live-batch\test'
+$firstDeployment = Get-RemoteDeploymentPath $testRoot $firstCommit
+Assert-Equal ($firstDeployment -ne (Get-RemoteDeploymentPath $testRoot $secondCommit)) $true 'distinct target per revision'
+Assert-Equal (Get-RemoteDeploymentPath $testRoot $firstCommit) $firstDeployment 'switch back uses only the original target'
+$rejected = $false
+try { Assert-RemoteSeedPath (Join-Path $env:USERPROFILE 'mdcap-batch') } catch { $rejected = $true }
+Assert-Equal $rejected $true 'a populated user-profile root cannot be adopted'
+
+& {
+    $endpoint = '{0.0.0.00000000}.{00000000-0000-0000-0000-000000000001}'
+    $device = 'ROOT\MEDIA\0001'
+    function Get-PnpDeviceProperty {
+        [CmdletBinding()] param([string]$InstanceId, [string]$KeyName)
+        if ($InstanceId -eq "SWD\MMDEVAPI\$endpoint" -and $KeyName -eq 'DEVPKEY_Device_Parent') {
+            [pscustomobject]@{ Data = $device }
+        }
+        if ($InstanceId -eq $device -and $KeyName -eq 'DEVPKEY_Device_HardwareIds') {
+            [pscustomobject]@{ Data = @($fixtureHardware) }
+        }
+    }
+    $fixtureHardware = 'VBAudioVACWDM'
+    Assert-Equal (Get-VerifiedVirtualRenderEndpoint $endpoint).Endpoint $endpoint 'verified VB-CABLE PnP parent'
+    $fixtureHardware = 'HDAUDIO\PHYSICAL'
+    Assert-Equal (Get-VerifiedVirtualRenderEndpoint $endpoint) $null 'friendly name cannot grant the virtual exemption'
+}
 
 $inventory = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
 $picked = @(Get-BatchStagePlan @('regression', 'r26', 'r19c') $inventory @('r26/low-disk', 'regression/*live_r17*-2'))
@@ -61,6 +99,82 @@ $imagePaths = Get-BatchVhdPaths $fakeRun 'low-disk'
 $journal = Join-Path $fakeRun 'restore.json'
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $imagePaths.Image))
+    $state = Join-Path $scratch 'pointer-state'
+    [void][IO.Directory]::CreateDirectory($state)
+    $ownedRun = Join-Path $state '20261210-120000-000-123'
+    $rejected = $false
+    try { Publish-BatchRunPointer $state $fakeRun } catch { $rejected = $true }
+    Assert-Equal $rejected $true 'pointer rejects a run outside the request state'
+    Publish-BatchRunPointer $state $ownedRun
+    $rejected = $false
+    try { Publish-BatchRunPointer $state (Join-Path $state '20261210-120001-000-123') } catch { $rejected = $true }
+    Assert-Equal $rejected $true 'pointer will never overwrite an existing file'
+    $read = [IO.StreamReader]::new([LiveBatchTree]::ReadFile($scratch, 'pointer-state\run-path.txt'))
+    try { Assert-Equal ($read.ReadToEnd()) $ownedRun 'guarded read returns the original pointer' } finally { $read.Dispose() }
+    [LiveBatchTree]::Remove($state)
+    Assert-Equal ([IO.Directory]::Exists($state)) $false 'guarded deletion removes only the owned fixture'
+    $tree = Join-Path $scratch 'owned-tree'
+    $sibling = Join-Path $scratch 'unowned-sibling'
+    $link = Join-Path $tree 'junction'
+    try {
+        [void][IO.Directory]::CreateDirectory($tree)
+        [void][IO.Directory]::CreateDirectory($sibling)
+        [IO.File]::WriteAllText((Join-Path $sibling 'keep.txt'), 'keep')
+        New-Item -ItemType Junction -Path $link -Target $sibling | Out-Null
+        $rejected = $false
+        try { [LiveBatchTree]::Remove($tree) } catch { $rejected = $_.Exception.Message -like '*reparse point*' }
+        Assert-Equal $rejected $true 'recursive removal refuses a junction'
+        $rejected = $false
+        try { [LiveBatchTree]::ReadFile($tree, 'junction\keep.txt').Dispose() } catch { $rejected = $_.Exception.Message -like '*reparse point*' }
+        Assert-Equal $rejected $true 'archive reader refuses a junction'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $sibling 'keep.txt'))) 'keep' 'junction target remains intact'
+    } finally {
+        if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link, $false) }
+        if ([IO.Directory]::Exists($tree)) { [LiveBatchTree]::Remove($tree) }
+        if ([IO.Directory]::Exists($sibling)) { [LiveBatchTree]::Remove($sibling) }
+    }
+    $probeFixture = Join-Path $scratch 'probe-fixture'
+    [void][IO.Directory]::CreateDirectory($probeFixture)
+    try {
+        $clip = Join-Path $probeFixture 'sample.mp4'
+        [IO.File]::WriteAllBytes($clip, [byte[]]@(42))
+        $csv = Join-Path $probeFixture 'media.csv'
+        $header = 'capture_id,journal_duration_ms,journal_bytes,stream_kind,packets,start_100ns,end_100ns'
+        $fixtures = @(
+            @{ Stage = 'native-10min'; Csv = @('take,600028,1,video,59998,285111,6000271778')
+               Movie = '599.998667'; Start = '0.028511'; Duration = '599.998667'; Count = '59998' },
+            @{ Stage = 'long-take'; Csv = @('take,1800018,1,video,179997,296778,18000172556')
+               Movie = '1800.017256'; Start = '0.029678'; Duration = '1800.017256'; Count = '179997' },
+            @{ Stage = 'paused'; Csv = @('take,1366,1,video,7,180889,13653333','take,1366,1,audio,62,0,13226667')
+               Movie = '1.365333'; Start = '0.018089'; Duration = '1.347244'; Count = '7' }
+        )
+        foreach ($fixture in $fixtures) {
+            $streams = @([pscustomobject]@{
+                codec_type = 'video'; codec_name = 'h264'; start_time = $fixture.Start
+                duration = $fixture.Duration; nb_read_packets = $fixture.Count
+            })
+            if ($fixture.Stage -eq 'paused') {
+                $streams += [pscustomobject]@{
+                    codec_type = 'audio'; codec_name = 'aac'; start_time = '0.000000'
+                    duration = '1.322667'; nb_read_packets = '62'
+                }
+            }
+            [IO.File]::WriteAllLines($csv, [string[]](@($header) + $fixture.Csv))
+            $take = [pscustomobject]@{ Stage = $fixture.Stage; Clip = $clip; Expected = $csv }
+            $probe = [pscustomobject]@{ streams = $streams; format = [pscustomobject]@{ duration = $fixture.Movie } }
+            Assert-Equal ((Compare-PublishedMedia $take $probe) -match 'presentation end') $true "$($fixture.Stage) saved run-3 metadata"
+            $probe.format.duration = '1.000000'
+            $rejected = $false
+            try { Compare-PublishedMedia $take $probe | Out-Null } catch { $rejected = $true }
+            Assert-Equal $rejected $true "$($fixture.Stage) rejects an unrelated format duration"
+        }
+        [IO.File]::WriteAllLines($csv, [string[]]@($header, $fixtures[2].Csv[0]))
+        $probe.streams = @($probe.streams[0])
+        $probe.format.duration = $fixtures[2].Movie
+        $rejected = $false
+        try { Compare-PublishedMedia $take $probe | Out-Null } catch { $rejected = $_.Exception.Message -like '*no AAC*' }
+        Assert-Equal $rejected $true 'paused proof rejects an otherwise consistent video-only clip'
+    } finally { [LiveBatchTree]::Remove($probeFixture) }
     Write-BatchJournal $fakeRun @{ Vhds = @() }
     Write-BatchJournal $fakeRun @{ Vhds = @('fixture') }
     Assert-Equal ((Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json).Vhds[0]) 'fixture' 'atomic journal replacement in Windows PowerShell'
