@@ -1326,31 +1326,40 @@ fn telemetry_and_settlement_do_not_wait_for_a_full_input_pipe() {
     let (wake, inputs) = mpsc::sync_channel(1);
     wake.try_send(Input::Ui).unwrap();
     let mailbox = WorkerUpdates::new(wake);
-    for end_100ns in 1..=200 {
-        mailbox.send(WorkerUpdate {
+    let (sent, done) = mpsc::channel();
+    let sender = mailbox.clone();
+    let producer = thread::spawn(move || {
+        for end_100ns in 1..=200 {
+            sender.send(WorkerUpdate {
+                selection: SELECTION,
+                event: Some(WorkerEvent::Flushed(
+                    mdcap_model::recording::DurableProgress {
+                        end_100ns,
+                        bytes: end_100ns,
+                        fragments: end_100ns,
+                    },
+                )),
+                settled: false,
+            });
+        }
+        sender.send(WorkerUpdate {
             selection: SELECTION,
-            event: Some(WorkerEvent::Flushed(
-                mdcap_model::recording::DurableProgress {
-                    end_100ns,
-                    bytes: end_100ns,
-                    fragments: end_100ns,
-                },
-            )),
-            settled: false,
+            event: Some(WorkerEvent::Published),
+            settled: true,
         });
-    }
-    mailbox.send(WorkerUpdate {
-        selection: SELECTION,
-        event: Some(WorkerEvent::Published),
-        settled: true,
+        let _ = sent.send(());
     });
+    let result = done.recv_timeout(Duration::from_secs(2));
+    assert!(inputs.try_recv().is_ok());
+    drop(inputs);
+    producer.join().unwrap();
+    assert!(result.is_ok(), "worker delivery waited for pipe capacity");
     let pending = mailbox.take();
     assert_eq!(pending.len(), 2);
     assert!(
         matches!(&pending[0].event, Some(WorkerEvent::Flushed(progress)) if progress.end_100ns == 200)
     );
     assert!(pending[1].settled);
-    assert!(inputs.try_recv().is_ok());
 }
 
 impl MediaTake {
@@ -1836,6 +1845,8 @@ fn live_an_encoder_without_an_initial_idr_fails_instead_of_discarding() {
         matches!(done.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("initial IDR"))
     );
     assert_eq!(done.durable.end_100ns, 0);
+    drop(take.host);
+    std::fs::remove_dir_all(take.root).unwrap();
 }
 
 #[test]

@@ -58,6 +58,31 @@ fn a_rewrite_that_cannot_fit_the_budget_skips_scratch_work() {
 
 struct Root(PathBuf);
 
+#[test]
+fn a_live_rewrite_over_budget_publishes_the_original_fragments() {
+    struct NoScratch;
+    impl FreeSpace for NoScratch {
+        fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+            panic!("a rewrite over the live deadline must skip scratch work");
+        }
+    }
+
+    let root = Root::new();
+    let started = recorded(&root.0);
+    let part = started.part_path();
+    let bytes = fs::read(&part).unwrap();
+    let mut scanned = read_fragmented_index(&mut File::open(&part).unwrap()).unwrap();
+    // Model a large copy while keeping the fixture's actual bytes small.
+    scanned.movie.tracks.truncate(1);
+    scanned.movie.tracks[0].samples.truncate(1);
+    scanned.movie.tracks[0].samples[0].size = 512 << 20;
+    let finish =
+        finish_scanned(&root.0, &started, &scanned, &NoScratch, vec![], |_| Ok(())).unwrap();
+    assert_eq!(finish.published, Published::Fragmented);
+    assert!(finish.fallback.unwrap().contains("insufficient time"));
+    assert_eq!(fs::read(finish.path).unwrap(), bytes);
+}
+
 impl Root {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
