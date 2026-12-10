@@ -794,16 +794,43 @@ fn record_library(options: &Options) -> ResultBox<PathBuf> {
     }
 }
 
+#[derive(Clone)]
+struct RecordingOutput(mpsc::Sender<(FromChild, Option<mpsc::SyncSender<()>>)>);
+
+impl RecordingOutput {
+    fn send(&self, message: FromChild) -> io::Result<()> {
+        self.enqueue(message, None)
+    }
+
+    fn enqueue(&self, message: FromChild, flushed: Option<mpsc::SyncSender<()>>) -> io::Result<()> {
+        self.0.send((message, flushed)).map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn publish(&self, message: FromChild, deadline: std::time::Instant) -> io::Result<()> {
+        let (flushed, written) = mpsc::sync_channel(1);
+        self.enqueue(message, Some(flushed))?;
+        written.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+                mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
+            })
+    }
+}
+
 fn recording_output(
     mut write: impl FnMut(FromChild) -> io::Result<()> + Send + 'static,
-) -> (mpsc::Sender<FromChild>, mpsc::Receiver<io::Result<()>>) {
+) -> (RecordingOutput, mpsc::Receiver<io::Result<()>>) {
     let (sender, receiver) = mpsc::channel();
     let (finished, done) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let result = receiver.into_iter().try_for_each(&mut write);
+        let result = receiver.into_iter().try_for_each(|(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
+            write(message)?;
+            if let Some(flushed) = flushed { let _ = flushed.send(()); }
+            Ok(())
+        });
         let _ = finished.send(result);
     });
-    (sender, done)
+    (RecordingOutput(sender), done)
 }
 
 fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
@@ -841,8 +868,16 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     };
     drop(recorder);
     drop(output);
-    if let Ok(Err(error)) = written.recv_timeout(Duration::from_secs(2)) {
-        return Err(error.into());
+    match written.recv_timeout(Duration::from_secs(2)) {
+        Ok(Err(error)) => return Err(error.into()),
+        Ok(Ok(())) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        // The resident is not draining our output. Nothing more can be told to it through
+        // the pipe, so leave: the exit is what frees Record again. The recorder, if it took
+        // the Accept, owns its take and the resident already holds its identity.
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("record picker: output was not read; exiting");
+            std::process::exit(mdcap_proto::exit::FAILED);
+        }
     }
     result
 }
@@ -3602,6 +3637,42 @@ mod tests {
         done.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         assert!(started, "output writer was not started promptly");
         assert_eq!(*observed.lock().unwrap(), vec![visible, diagnostic]);
+    }
+
+    #[test]
+    fn a_published_line_is_confirmed_only_once_written_and_a_blocked_reader_times_it_out() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let (sender, done) = recording_output(move |message| {
+            if matches!(message, FromChild::Visible { .. }) {
+                // A reader that holds the pipe open without draining it.
+                let _ = blocked.recv();
+            }
+            Ok(())
+        });
+        let line = FromChild::Diagnostic {
+            detail: "accepting".into(),
+        };
+        // An unblocked writer confirms at once.
+        sender
+            .publish(line.clone(), std::time::Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        // Behind a blocked write the confirmation never comes: the caller gets its deadline
+        // back and has not been held past it.
+        sender
+            .send(FromChild::Visible {
+                pixels_ms: 1,
+                visible_ms: 2,
+            })
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = sender
+            .publish(line, started + Duration::from_millis(80))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        drop(sender);
+        done.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
     }
 
     #[test]

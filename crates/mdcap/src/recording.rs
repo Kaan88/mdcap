@@ -1,11 +1,23 @@
 //! Tray-side interpretation of recorder snapshots. No I/O or clocks are read here.
 use crate::args::Request;
-use crate::standby::ChildId;
-use mdcap_model::ids::CaptureId;
 use mdcap_model::recording::DEVICE_SOUND_WARNING;
 use mdcap_proto::recording::{
-    AttemptId, DesiredState, Phase, ProcessIdentity, Reason, Selection, SessionToken, Status,
+    DesiredState, Phase, ProcessIdentity, Reason, Selection, SessionToken, Status,
 };
+
+use crate::standby::Shot;
+use crate::take::{Effect, Env, RecordAction, ShownStop, Take};
+
+/// What the tray knows at the moment of a decision that the view does not hold.
+#[derive(Clone, Copy, Debug)]
+pub struct Edge {
+    /// A capture is between its key press and its `done`.
+    pub standby_busy: bool,
+    /// The watcher is attaching.
+    pub connecting: bool,
+    /// A recorder process holds the instance's singleton.
+    pub recorder_exists: bool,
+}
 
 /// The balloon for a request from the completion process, which has no window of its own to
 /// show one. Each recording's completion asks at most once.
@@ -26,47 +38,37 @@ pub struct Notice {
     pub text: String,
     pub detail: Option<String>,
 }
-#[derive(Debug, PartialEq, Eq)]
-pub enum KeyAction {
-    Stop(SessionToken, Selection, Phase),
-    Ignore,
-    Start,
-}
-
+/// The tray's view of the recorder: the outstanding [`Take`], and the latest snapshot for the
+/// tooltip, the notices and the pause item.
+///
+/// `status` is kept for display while the watch connection is interrupted, but only
+/// [`RecordingView::snapshot`] (the status of a connection that is up) is used for decisions.
 #[derive(Default)]
 pub struct RecordingView {
+    take: Take,
     status: Option<Status>,
+    /// The recorder process `status` was read from.
+    process: Option<ProcessIdentity>,
+    contact: Contact,
     elapsed_at: u64,
     last_draw_ms: Option<u64>,
     tip: Option<String>,
     notices: Vec<(u128, u8)>,
-    contact_unknown: bool,
-    launch: Option<Launch>,
 }
 
-#[derive(Default)]
-struct Launch {
-    picker: Option<ChildId>,
-    attempt: Option<(SessionToken, AttemptId)>,
-    stop_deadline: Option<u64>,
-    accepting: Option<ProcessIdentity>,
-    capture_id: Option<CaptureId>,
-    handed_off: bool,
+/// Whether `status` can be trusted as the recorder's present state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Contact {
+    /// No connection delivered a snapshot, or the watcher gave up reconnecting.
+    #[default]
+    Down,
+    /// The connection that delivered `status` is up.
+    Up,
+    /// The connection dropped and the watcher is reconnecting; `status` may be stale.
+    Interrupted,
 }
 
-impl Launch {
-    fn matches(&self, status: &Status) -> bool {
-        match self.attempt {
-            Some((session, attempt)) => {
-                status.session == session
-                    && status
-                        .selection
-                        .is_some_and(|selection| selection.attempt == attempt)
-            }
-            None => self.capture_id.is_some() && self.capture_id == status.capture_id,
-        }
-    }
-}
+const STATUS_UNKNOWN: &str = "mdcap: recording status unknown";
 
 fn terminal(phase: Phase) -> bool {
     matches!(
@@ -81,200 +83,89 @@ fn kept_duration(end_100ns: u64) -> String {
 }
 
 impl RecordingView {
-    pub fn begin_pick(&mut self) {
-        self.launch = Some(Launch::default());
+    /// The outstanding take.
+    pub fn take(&self) -> &Take {
+        &self.take
     }
 
-    pub fn picker_sent(&mut self, child: ChildId) {
-        if let Some(launch) = &mut self.launch {
-            launch.picker = Some(child);
-            launch.attempt = None;
-            launch.accepting = None;
+    /// The outstanding take, for the events that change it.
+    pub fn take_mut(&mut self) -> &mut Take {
+        &mut self.take
+    }
+
+    /// The recorder's present state, when a live connection vouches for it.
+    pub fn snapshot(&self) -> Option<&Status> {
+        self.status.as_ref().filter(|_| self.contact == Contact::Up)
+    }
+
+    /// What the edge knows, for [`Take::action`].
+    pub fn env(&self, standby_busy: bool, connecting: bool, recorder_exists: bool) -> Env<'_> {
+        Env {
+            snapshot: self.snapshot(),
+            standby_busy,
+            connecting,
+            recorder_exists,
         }
     }
 
-    pub fn picker_attempt(&mut self, child: ChildId, session: SessionToken, attempt: AttemptId) {
-        if let Some(launch) = &mut self.launch
-            && launch.picker == Some(child)
-            && launch.attempt.is_none()
-        {
-            launch.attempt = Some((session, attempt));
-        }
+    fn edge_env(&self, edge: Edge) -> Env<'_> {
+        self.env(edge.standby_busy, edge.connecting, edge.recorder_exists)
     }
 
-    pub fn picker_accepting(
-        &mut self,
-        child: ChildId,
-        session: SessionToken,
-        attempt: AttemptId,
-        process: ProcessIdentity,
-    ) {
-        if let Some(launch) = &mut self.launch
-            && launch.picker == Some(child)
-            && launch
-                .attempt
-                .is_none_or(|known| known == (session, attempt))
-        {
-            launch.attempt = Some((session, attempt));
-            launch.accepting = Some(process);
-        }
+    /// What Record does now.
+    pub fn action(&self, edge: Edge) -> RecordAction {
+        self.take.action(self.edge_env(edge))
     }
 
-    pub fn picker_handed_off(&mut self, child: ChildId, id: CaptureId) {
-        if let Some(launch) = &mut self.launch
-            && launch.picker == Some(child)
-        {
-            launch.handed_off = true;
-            launch.capture_id = Some(id);
-            self.bind_handoff();
-            self.retire_finished_pick();
-        }
+    /// What the menu's Stop item is bound to.
+    pub fn shown_stop(&self, action: RecordAction, edge: Edge) -> Option<ShownStop> {
+        self.take.shown_stop(action, self.edge_env(edge))
     }
 
-    pub fn picker_idle(&mut self) {
-        if let Some(launch) = &mut self.launch {
-            if launch.accepting.is_some() || launch.handed_off {
-                // A picker can fail after sending Accept, even if it never reports Done.
-                launch.handed_off = true;
-                self.retire_finished_pick();
-            } else {
-                self.launch = None;
-            }
-        }
-    }
-
-    pub fn picker_cancelled(&mut self, child: ChildId) {
-        if self
-            .launch
-            .as_ref()
-            .is_some_and(|launch| launch.picker == Some(child))
-        {
-            self.launch = None;
-        }
-    }
-
-    pub fn outstanding(&self) -> bool {
-        self.launch.is_some()
-    }
-
-    pub fn handoff_pending(&self) -> bool {
-        self.launch.as_ref().is_some_and(|launch| launch.handed_off)
-    }
-
-    fn bind_handoff(&mut self) {
-        if let (Some(launch), Some(status)) = (&mut self.launch, &self.status)
-            && launch.attempt.is_none()
-            && launch.matches(status)
-            && let Some(selection) = status.selection
-        {
-            launch.attempt = Some((status.session, selection.attempt));
-        }
-    }
-
-    fn retire_finished_pick(&mut self) {
-        if let (Some(launch), Some(status)) = (&self.launch, &self.status)
-            && launch.handed_off
-            && launch.matches(status)
-            && terminal(status.phase)
-        {
-            self.launch = None;
-        }
-    }
-
-    pub fn reconcile_recorder_exit(
-        &mut self,
-        process_alive: impl FnOnce(ProcessIdentity) -> bool,
-        singleton_stopped: impl FnOnce() -> bool,
-    ) -> bool {
-        let Some(launch) = self.launch.as_ref().filter(|launch| launch.handed_off) else {
-            return false;
+    /// Record was pressed.
+    pub fn press(&mut self, shot: Shot, edge: Edge, now_ms: u64) -> Vec<Effect> {
+        let env = Env {
+            snapshot: self.status.as_ref().filter(|_| self.contact == Contact::Up),
+            standby_busy: edge.standby_busy,
+            connecting: edge.connecting,
+            recorder_exists: edge.recorder_exists,
         };
-        if !launch
-            .accepting
-            .map_or_else(singleton_stopped, |process| !process_alive(process))
+        self.take.press(shot, env, now_ms)
+    }
+
+    /// A line from picker `child` changed the take. The snapshot already held is then read
+    /// again: it may have arrived before the line and already tell how the attempt ended.
+    pub fn picker(
+        &mut self,
+        change: impl FnOnce(&mut Take) -> Vec<Effect>,
+        standby_busy: bool,
+    ) -> Vec<Effect> {
+        let mut effects = change(&mut self.take);
+        if self.contact == Contact::Up
+            && let Some(status) = &self.status
         {
-            return false;
+            effects.extend(self.take.observe(status, self.process, standby_busy));
         }
-        let clear_status = self
-            .status
-            .as_ref()
-            .is_some_and(|status| launch.matches(status));
-        self.launch = None;
-        if clear_status {
-            self.contact_lost();
-        }
-        true
+        effects
     }
 
-    pub fn defer_stop(&mut self, now_ms: u64) -> bool {
-        if let Some(launch) = &mut self.launch {
-            launch
-                .stop_deadline
-                .get_or_insert(now_ms.saturating_add(12_000));
-            true
-        } else {
-            false
-        }
+    /// The menu's Stop item was chosen.
+    pub fn menu_stop(&mut self, shown: ShownStop, edge: Edge, now_ms: u64) -> Vec<Effect> {
+        let env = Env {
+            snapshot: self.status.as_ref().filter(|_| self.contact == Contact::Up),
+            standby_busy: edge.standby_busy,
+            connecting: edge.connecting,
+            recorder_exists: edge.recorder_exists,
+        };
+        self.take.menu_stop(shown, env, now_ms)
     }
 
-    pub fn stop_deadline(&self) -> Option<u64> {
-        self.launch.as_ref()?.stop_deadline
-    }
-
-    pub fn expire_stop(&mut self, now_ms: u64) -> bool {
-        if let Some(launch) = &mut self.launch
-            && launch
-                .stop_deadline
-                .is_some_and(|deadline| now_ms >= deadline)
-        {
-            launch.stop_deadline = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn take_deferred_stop(&mut self) -> Option<(SessionToken, Selection, Phase)> {
-        let stop = self.stop_action()?;
-        let launch = self.launch.as_mut()?;
-        launch.stop_deadline.take().map(|_| stop)
-    }
-
-    fn stop_action(&self) -> Option<(SessionToken, Selection, Phase)> {
-        let status = self.status.as_ref()?;
-        if self
-            .launch
-            .as_ref()
-            .is_some_and(|launch| !launch.matches(status))
-        {
-            return None;
-        }
-        if matches!(
-            status.phase,
-            Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused
-        ) && status.desired != Some(DesiredState::Stopped)
-        {
-            Some((status.session, status.selection?, status.phase))
-        } else {
-            None
-        }
-    }
-
-    /// A native popup can remain open while the watcher reports a different take.
-    pub fn dispatch_displayed_stop(
-        &self,
-        displayed: Option<(SessionToken, Selection, Phase)>,
-        send: impl FnOnce(SessionToken, Selection, Phase),
-    ) {
-        if let Some((session, selection, phase)) = displayed
-            && self
-                .stop_action()
-                .is_some_and(|(current_session, current_selection, _)| {
-                    (current_session, current_selection) == (session, selection)
-                })
-        {
-            send(session, selection, phase);
-        }
+    /// Whether a take or a pick is outstanding: no editor may open, and Record may not start.
+    pub fn outstanding(&self) -> bool {
+        self.take.outstanding()
+            || self
+                .snapshot()
+                .is_some_and(|status| !terminal(status.phase) && status.phase != Phase::Idle)
     }
 
     /// Dispatch only the take and direction represented by the menu that was shown.
@@ -287,8 +178,7 @@ impl RecordingView {
         self.pause_action().as_ref() == Some(displayed)
     }
     pub fn pause_action(&self) -> Option<(SessionToken, Selection, DesiredState)> {
-        if self.contact_unknown { return None; }
-        let status = self.status.as_ref()?;
+        let status = self.snapshot()?;
         if status.discard_confirmation.is_some() || status.desired == Some(DesiredState::Stopped) { return None; }
         let desired = match status.phase {
             Phase::Running => DesiredState::Paused,
@@ -297,13 +187,33 @@ impl RecordingView {
         };
         Some((status.session, status.selection?, desired))
     }
+    /// A snapshot without its process, as the tests feed it.
     pub fn update(&mut self, status: Status, now_ms: u64) -> Option<Notice> {
+        self.observe(status, None, false, now_ms).0
+    }
+
+    /// A snapshot from the recorder process `process`: the notice it calls for, and what the
+    /// take model wants done.
+    pub fn observe(
+        &mut self,
+        status: Status,
+        process: Option<ProcessIdentity>,
+        standby_busy: bool,
+        now_ms: u64,
+    ) -> (Option<Notice>, Vec<Effect>) {
         if let Some(old) = &self.status
             && old.session == status.session
             && status.sequence < old.sequence
         {
-            return None;
+            return (None, Vec::new());
         }
+        let was_active = self.active();
+        let effects = self.take.observe(&status, process, standby_busy);
+        self.process = process;
+        (self.display(status, was_active, now_ms), effects)
+    }
+
+    fn display(&mut self, status: Status, was_active: bool, now_ms: u64) -> Option<Notice> {
         let changed = self.status.as_ref().is_none_or(|old| {
             old.session != status.session
                 || old.elapsed_100ns != status.elapsed_100ns
@@ -529,12 +439,9 @@ impl RecordingView {
                 notice = Some(sound);
             }
         }
-        let was_active = self.active();
-        let was_unknown = self.contact_unknown;
-        self.contact_unknown = false;
+        let was_unknown = self.contact != Contact::Up;
+        self.contact = Contact::Up;
         self.status = Some(status);
-        self.bind_handoff();
-        self.retire_finished_pick();
         if !self.active() {
             self.tip = None;
             self.last_draw_ms = None;
@@ -544,37 +451,73 @@ impl RecordingView {
         }
         notice
     }
+
+    /// The watch connection dropped; the watcher is reconnecting.
     pub fn disconnect(&mut self) {
+        self.last_draw_ms = None;
         if self.active() {
-            self.contact_unknown = true;
-            self.tip = Some("mdcap: recording status unknown".into());
-            self.last_draw_ms = None;
-            return;
+            self.contact = Contact::Interrupted;
+            self.tip = Some(STATUS_UNKNOWN.into());
+        } else {
+            self.contact = Contact::Down;
+            self.status = None;
+            self.tip = None;
         }
-        self.status = None;
-        self.tip = None;
-        self.last_draw_ms = None;
     }
+
+    /// The watcher gave up reconnecting. The take, if one may be alive, stays outstanding:
+    /// losing contact is not evidence that it ended.
     pub fn contact_lost(&mut self) {
-        self.contact_unknown = false;
+        self.contact = Contact::Down;
         self.status = None;
-        self.tip = None;
         self.last_draw_ms = None;
+        self.sync_tip();
     }
+
+    /// The take model changed without a snapshot (a probe, a picker line): bring the tooltip
+    /// in line with it.
+    pub fn sync_tip(&mut self) {
+        if !self.active() {
+            self.tip = None;
+            self.last_draw_ms = None;
+        } else if self.snapshot().is_none() {
+            self.tip = Some(STATUS_UNKNOWN.into());
+        }
+    }
+
+    /// The recorder process is gone: whatever snapshot is held describes nothing.
+    pub fn recorder_gone(&mut self) {
+        self.contact = Contact::Down;
+        self.status = None;
+        self.sync_tip();
+    }
+
+    pub fn status_unknown(&self) -> bool {
+        self.tip.as_deref() == Some(STATUS_UNKNOWN)
+    }
+
     pub fn timer_needed(&self) -> bool {
-        self.active() && !self.contact_unknown && self.status.as_ref().is_none_or(|s| s.phase != Phase::Paused)
-    }
-    pub fn active(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| {
+        self.snapshot().is_some_and(|status| {
             matches!(
-                s.phase,
-                Phase::Starting
-                    | Phase::Running
-                    | Phase::Paused
-                    | Phase::Stopping
-                    | Phase::Finalizing
+                status.phase,
+                Phase::Starting | Phase::Running | Phase::Stopping | Phase::Finalizing
             )
         })
+    }
+
+    /// Whether the tray shows a recording: a take is or may be alive.
+    pub fn active(&self) -> bool {
+        self.take.is_live()
+            || self.status.as_ref().is_some_and(|s| {
+                matches!(
+                    s.phase,
+                    Phase::Starting
+                        | Phase::Running
+                        | Phase::Paused
+                        | Phase::Stopping
+                        | Phase::Finalizing
+                )
+            })
     }
 
     pub(crate) fn live_capture(&self) -> Option<mdcap_model::ids::CaptureId> {
@@ -588,39 +531,21 @@ impl RecordingView {
             status.capture_id
         }
     }
-    pub fn key_action(&self, connecting: bool, standby_busy: bool) -> KeyAction {
-        if let Some((session, selection, phase)) = self.stop_action() {
-            return KeyAction::Stop(session, selection, phase);
-        }
-        if connecting || standby_busy || self.outstanding() {
-            return KeyAction::Ignore;
-        }
-        if let Some(s) = &self.status
-            && !matches!(
-                s.phase,
-                Phase::Idle | Phase::Finished | Phase::Cancelled | Phase::Discarded | Phase::Failed
-            )
-        {
-            return KeyAction::Ignore;
-        }
-        KeyAction::Start
-    }
     /// Called only from the one-second timer, using monotonic milliseconds.
     pub fn refresh_tip(&mut self, now_ms: u64) -> bool {
         if !self.active() {
             let changed = self.tip.take().is_some();
             return changed;
         }
-        if self.contact_unknown {
+        let Some(s) = self.status.as_ref().filter(|_| self.contact == Contact::Up) else {
             return false;
-        }
+        };
         if self
             .last_draw_ms
             .is_some_and(|last| now_ms.saturating_sub(last) < 1000)
         {
             return false;
         }
-        let s = self.status.as_ref().unwrap();
         let extra_ms = if s.phase == Phase::Running {
             now_ms.saturating_sub(self.elapsed_at)
         } else {
@@ -753,16 +678,19 @@ mod tests {
     }
 
     #[test]
-    fn lost_contact_disables_timer_and_inactivates_view() {
+    fn lost_contact_stops_the_timer_and_a_dead_recorder_clears_the_view() {
         let mut view = RecordingView::default();
         view.update(status(Phase::Running), 0);
         assert!(view.timer_needed());
         view.disconnect();
         assert!(!view.timer_needed());
         view.contact_lost();
-        assert!(!view.active());
         assert!(!view.timer_needed());
-        assert_eq!(view.key_action(false, false), KeyAction::Start);
+        assert!(view.take_mut().probe(|_| false, || true));
+        view.recorder_gone();
+        assert!(!view.active());
+        assert_eq!(view.tip(), None);
+        assert_eq!(view.take().action(view.env(false, false, false)), RecordAction::Start);
     }
     #[test]
     fn active_disconnect_marks_recording_status_unknown_until_reattached() {
@@ -810,178 +738,50 @@ mod tests {
         view.dispatch_displayed_toggle(Some(shown), |_, _, _| sent.set(true));
         assert!(!sent.get());
     }
-    #[test]
-    fn record_key_blocks_start_for_armed_and_connecting() {
-        let mut view = RecordingView::default();
-        assert_eq!(view.key_action(false, false), KeyAction::Start);
-        assert_eq!(view.key_action(true, false), KeyAction::Ignore);
-        let s = status(Phase::Armed);
-        view.update(s.clone(), 0);
-        assert_eq!(
-            view.key_action(false, false),
-            KeyAction::Stop(s.session, s.selection.unwrap(), s.phase)
-        );
-        let mut idle = status(Phase::Idle);
-        idle.sequence = 1;
-        view.update(idle, 0);
-        assert_eq!(view.key_action(false, false), KeyAction::Start);
-        let mut finish = status(Phase::Finalizing);
-        finish.sequence = 2;
-        view.update(finish, 0);
-        assert_eq!(view.key_action(false, false), KeyAction::Ignore);
-        let mut finished = status(Phase::Finished);
-        finished.sequence = 3;
-        view.update(finished, 0);
-        assert_eq!(view.key_action(false, false), KeyAction::Start);
+    fn env(view: &RecordingView) -> Env<'_> {
+        view.env(false, false, true)
     }
 
     #[test]
-    fn displayed_stop_only_targets_the_displayed_session_and_selection() {
+    fn the_view_trusts_a_snapshot_only_while_its_connection_is_up() {
         let mut view = RecordingView::default();
-        let mut current = status(Phase::Running);
+        assert_eq!(view.take().action(view.env(false, false, false)), RecordAction::Start);
+        view.update(status(Phase::Running), 0);
+        assert!(view.snapshot().is_some());
+        assert!(view.take().is_live());
+        view.disconnect();
+        assert!(view.snapshot().is_none());
+        assert!(view.active());
+        view.contact_lost();
+        // Contact is gone, the take is not: the tray still shows a recording and offers Stop.
+        assert!(view.active());
+        assert!(view.outstanding());
+        assert!(view.status_unknown());
+        assert!(view.take().action(env(&view)).offers_stop());
+    }
+
+    #[test]
+    fn a_take_past_the_point_of_stopping_offers_neither_stop_nor_start() {
+        let mut view = RecordingView::default();
+        let mut current = status(Phase::Finalizing);
         view.update(current.clone(), 0);
-        let shown = view.stop_action();
-        let mut sent = None;
-        view.dispatch_displayed_stop(shown, |session, selection, phase| {
-            sent = Some((session, selection, phase))
-        });
-        assert_eq!(sent, shown);
-        assert!(sent.is_some());
-
+        assert_eq!(view.take().action(env(&view)), RecordAction::Wait);
+        current.phase = Phase::Finished;
         current.sequence += 1;
-        current.selection.as_mut().unwrap().attempt = AttemptId(2);
-        view.update(current.clone(), 1);
-        view.dispatch_displayed_stop(shown, |_, _, _| panic!("stopped another selection"));
-
-        current.session = SessionToken(2);
-        current.selection = shown.map(|(_, selection, _)| selection);
-        view.update(current.clone(), 2);
-        view.dispatch_displayed_stop(shown, |_, _, _| panic!("stopped another session"));
-
-        let shown = view.stop_action();
-        current.sequence += 1;
-        current.phase = Phase::Finalizing;
-        view.update(current, 3);
-        view.dispatch_displayed_stop(shown, |_, _, _| panic!("stopped a finalizing take"));
+        view.update(current, 1);
+        assert!(!view.outstanding());
+        assert_eq!(view.take().action(env(&view)), RecordAction::Start);
     }
 
     #[test]
-    fn second_key_before_watch_or_after_picker_done_stops_only_the_outstanding_take() {
-        for press_after_done in [false, true] {
-            let mut view = RecordingView::default();
-            view.begin_pick();
-            view.picker_sent(1);
-            let mut current = status(Phase::Running);
-            let id = CaptureId::new(8, 1);
-            current.capture_id = Some(id);
-            let attempt = current.selection.unwrap().attempt;
-            if press_after_done {
-                view.picker_attempt(1, current.session, attempt);
-                view.picker_handed_off(1, id);
-            }
-            assert_eq!(
-                view.key_action(!press_after_done, !press_after_done),
-                KeyAction::Ignore
-            );
-            assert!(view.defer_stop(0));
-            assert_eq!(view.take_deferred_stop(), None);
-
-            // An idle snapshot and an unrelated take must never consume the deferred key.
-            view.update(status(Phase::Idle), 0);
-            let mut unrelated = current.clone();
-            unrelated.session = SessionToken(7);
-            view.update(unrelated, 0);
-            assert_eq!(view.take_deferred_stop(), None);
-            view.update(current.clone(), 1);
-            if !press_after_done {
-                assert_eq!(view.take_deferred_stop(), None);
-                view.picker_attempt(2, current.session, attempt);
-                assert_eq!(view.take_deferred_stop(), None);
-                view.picker_attempt(1, current.session, attempt);
-                view.picker_handed_off(1, id);
-            }
-            assert_eq!(
-                view.take_deferred_stop(),
-                Some((current.session, current.selection.unwrap(), current.phase))
-            );
-            assert_eq!(view.take_deferred_stop(), None);
-
-            current.phase = Phase::Finished;
-            current.sequence += 1;
-            view.update(current, 2);
-            assert_eq!(view.key_action(false, false), KeyAction::Start);
-        }
-    }
-
-    #[test]
-    fn failed_or_cancelled_pick_does_not_pass_its_deferred_key_to_a_new_pick() {
+    fn an_armed_foreign_pick_blocks_editors_and_start_without_becoming_a_take() {
         let mut view = RecordingView::default();
-        view.begin_pick();
-        view.picker_sent(1);
-        view.picker_attempt(1, SessionToken(1), AttemptId(1));
-        assert!(view.defer_stop(0));
-        view.picker_idle();
-        assert_eq!(view.key_action(false, false), KeyAction::Start);
-        view.begin_pick();
-        view.picker_sent(2);
-        let running = status(Phase::Running);
-        view.picker_attempt(2, running.session, running.selection.unwrap().attempt);
-        view.update(running, 0);
-        assert_eq!(view.take_deferred_stop(), None);
+        view.update(status(Phase::Armed), 0);
+        assert!(!view.take().is_live());
+        assert!(view.outstanding());
+        assert!(view.take().action(env(&view)).offers_stop());
     }
 
-    #[test]
-    fn a_lost_picker_during_accept_blocks_start_until_that_recorder_exits() {
-        let mut view = RecordingView::default();
-        view.begin_pick();
-        view.picker_sent(1);
-        let recorder = ProcessIdentity {
-            pid: 5,
-            created_at: 100,
-        };
-        view.picker_accepting(1, SessionToken(1), AttemptId(1), recorder);
-        view.picker_idle();
-        assert_eq!(view.key_action(false, false), KeyAction::Ignore);
-        assert!(!view.reconcile_recorder_exit(|identity| identity == recorder, || false));
-        assert!(view.reconcile_recorder_exit(
-            |identity| {
-                assert_eq!(identity, recorder);
-                false
-            },
-            || false
-        ));
-        assert_eq!(view.key_action(false, false), KeyAction::Start);
-    }
-
-    #[test]
-    fn a_legacy_handoff_binds_only_the_reported_capture_and_expires_an_unanswered_stop() {
-        let mut view = RecordingView::default();
-        view.begin_pick();
-        view.picker_sent(1);
-        let id = CaptureId::new(8, 1);
-        view.picker_handed_off(1, id);
-        assert!(view.defer_stop(10));
-        let mut running = status(Phase::Running);
-        running.capture_id = Some(CaptureId::new(9, 1));
-        view.update(running.clone(), 11);
-        assert_eq!(view.take_deferred_stop(), None);
-        assert!(!view.expire_stop(12_009));
-        assert!(view.expire_stop(12_010));
-        assert!(!view.expire_stop(12_011));
-        assert!(view.defer_stop(12_012));
-        running.capture_id = Some(id);
-        running.sequence += 1;
-        view.update(running.clone(), 12_013);
-        assert_eq!(
-            view.take_deferred_stop(),
-            Some((running.session, running.selection.unwrap(), Phase::Running))
-        );
-        running.phase = Phase::Finished;
-        running.capture_id = None;
-        running.sequence += 1;
-        view.update(running, 12_014);
-        assert_eq!(view.key_action(false, false), KeyAction::Start);
-    }
     #[test]
     fn recoverable_device_warning_uses_the_less_severe_notice() {
         let mut view = RecordingView::default();

@@ -149,15 +149,19 @@ fn every_from_child_variant_round_trips() {
     assert_round_trips_from_child(&FromChild::Diagnostic {
         detail: "recorder\tfailed\nmore".into(),
     });
-    assert_round_trips_from_child(&FromChild::RecordingAttempt {
+    let attempt = crate::PickerAttempt {
         session: crate::recording::SessionToken(u128::MAX),
         attempt: crate::recording::AttemptId(u64::MAX),
-    });
-    assert_round_trips_from_child(&FromChild::RecordingAccepting {
-        session: crate::recording::SessionToken(u128::MAX),
-        attempt: crate::recording::AttemptId(u64::MAX),
-        process: crate::recording::ProcessIdentity { pid: u32::MAX, created_at: u64::MAX },
-    });
+        sequence: u64::MAX,
+        process: crate::recording::ProcessIdentity {
+            pid: u32::MAX,
+            created_at: u64::MAX,
+        },
+    };
+    assert_round_trips_from_child(&FromChild::RecordingAttempt(attempt));
+    assert_round_trips_from_child(&FromChild::RecordingAccepting(attempt));
+    // A line without the sequence and the process is another build's and is refused whole.
+    assert!(FromChild::decode(frame!("\trecording-attempt\t1\t2\n")).is_err());
     assert_round_trips_from_child(&FromChild::Visible {
         pixels_ms: 0,
         visible_ms: 0,

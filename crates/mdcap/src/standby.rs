@@ -147,18 +147,10 @@ pub enum Event {
     Failed(ChildId, String),
     /// The child provided diagnostic detail for the log only.
     Diagnostic(ChildId, String),
-    /// Identity of the recording attempt owned by this picker.
-    RecordingAttempt(
-        ChildId,
-        mdcap_proto::recording::SessionToken,
-        mdcap_proto::recording::AttemptId,
-    ),
-    RecordingAccepting(
-        ChildId,
-        mdcap_proto::recording::SessionToken,
-        mdcap_proto::recording::AttemptId,
-        mdcap_proto::recording::ProcessIdentity,
-    ),
+    /// The recorder acknowledged this picker's Arm.
+    RecordingArmed(ChildId, crate::take::Armed),
+    /// This picker is about to send Accept.
+    RecordingAccepting(ChildId, crate::take::Armed),
     /// The child printed a line the protocol could not read; the text says what was wrong.
     BadLine(ChildId, String),
     /// Writing the capture line to the child's standard input failed.
@@ -180,7 +172,7 @@ impl Event {
             | Event::Edit(c, _)
             | Event::Failed(c, _)
             | Event::Diagnostic(c, _)
-            | Event::RecordingAttempt(c, ..)
+            | Event::RecordingArmed(c, ..)
             | Event::RecordingAccepting(c, ..)
             | Event::BadLine(c, _)
             | Event::WriteFailed(c, _)

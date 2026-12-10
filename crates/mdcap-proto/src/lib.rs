@@ -124,17 +124,23 @@ pub enum FromChild {
     },
     /// Diagnostic detail for the resident log, without a user-facing failure notice.
     Diagnostic { detail: String },
-    /// The picker armed this attempt on the verified recorder session.
-    RecordingAttempt {
-        session: recording::SessionToken,
-        attempt: recording::AttemptId,
-    },
-    /// The picker is about to send Accept. It may lose the reply or exit.
-    RecordingAccepting {
-        session: recording::SessionToken,
-        attempt: recording::AttemptId,
-        process: recording::ProcessIdentity,
-    },
+    /// The recorder acknowledged the picker's Arm: this attempt exists in that recorder process.
+    RecordingAttempt(PickerAttempt),
+    /// The picker is about to send Accept. It may lose the reply or exit, and the recorder may
+    /// own a take from here on. The picker sends Accept only after this line was written.
+    RecordingAccepting(PickerAttempt),
+}
+
+/// The attempt a record picker holds in the recorder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickerAttempt {
+    pub session: recording::SessionToken,
+    pub attempt: recording::AttemptId,
+    /// The recorder's status sequence when it acknowledged Arm. A snapshot of this session
+    /// with a lower sequence is older than the attempt.
+    pub sequence: u64,
+    /// The recorder process, so its exit can be told from a lost connection.
+    pub process: recording::ProcessIdentity,
 }
 
 /// What happened to a finished capture.
@@ -259,16 +265,8 @@ impl FromChild {
             FromChild::Diagnostic { detail } => {
                 format!("{VERSION}\tdiagnostic\t{}\n", escape(detail))
             }
-            FromChild::RecordingAttempt { session, attempt } => {
-                format!(
-                    "{VERSION}\trecording-attempt\t{}\t{}\n",
-                    session.0, attempt.0
-                )
-            }
-            FromChild::RecordingAccepting { session, attempt, process } => format!(
-                "{VERSION}\trecording-accepting\t{}\t{}\t{}\t{}\n",
-                session.0, attempt.0, process.pid, process.created_at
-            ),
+            FromChild::RecordingAttempt(attempt) => attempt.encode("recording-attempt"),
+            FromChild::RecordingAccepting(attempt) => attempt.encode("recording-accepting"),
         }
     }
 
@@ -297,20 +295,33 @@ impl FromChild {
             "diagnostic" => Ok(FromChild::Diagnostic {
                 detail: unescape_field(&fields, 1, "detail")?,
             }),
-            "recording-attempt" => Ok(FromChild::RecordingAttempt {
-                session: recording::SessionToken(whole_number(&fields, 1, "session")?),
-                attempt: recording::AttemptId(whole_number(&fields, 2, "attempt")?),
-            }),
-            "recording-accepting" => Ok(FromChild::RecordingAccepting {
-                session: recording::SessionToken(whole_number(&fields, 1, "session")?),
-                attempt: recording::AttemptId(whole_number(&fields, 2, "attempt")?),
-                process: recording::ProcessIdentity {
-                    pid: whole_number(&fields, 3, "pid")?,
-                    created_at: whole_number(&fields, 4, "created_at")?,
-                },
-            }),
+            "recording-attempt" => Ok(FromChild::RecordingAttempt(PickerAttempt::decode(&fields)?)),
+            "recording-accepting" => {
+                Ok(FromChild::RecordingAccepting(PickerAttempt::decode(&fields)?))
+            }
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }
+    }
+}
+
+impl PickerAttempt {
+    fn encode(&self, word: &str) -> String {
+        format!(
+            "{VERSION}\t{word}\t{}\t{}\t{}\t{}\t{}\n",
+            self.session.0, self.attempt.0, self.sequence, self.process.pid, self.process.created_at
+        )
+    }
+
+    fn decode(fields: &[&str]) -> Result<Self, ProtoError> {
+        Ok(Self {
+            session: recording::SessionToken(whole_number(fields, 1, "session")?),
+            attempt: recording::AttemptId(whole_number(fields, 2, "attempt")?),
+            sequence: whole_number(fields, 3, "sequence")?,
+            process: recording::ProcessIdentity {
+                pid: whole_number(fields, 4, "pid")?,
+                created_at: whole_number(fields, 5, "created_at")?,
+            },
+        })
     }
 }
 
