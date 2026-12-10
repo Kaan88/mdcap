@@ -41,13 +41,19 @@ pub(crate) fn receipt(part: &File, clip: &File) -> io::Result<String> {
 }
 
 /// Best-effort evidence for recovery. Older or unsupported files can still be compared in full.
-pub(crate) fn save(directory: &Path, receipt: &str) -> io::Result<()> {
-    crate::write_new(&directory.join(RECEIPT), receipt.as_bytes())?;
+pub(crate) fn save(
+    directory: &Path,
+    receipt: &str,
+) -> io::Result<Option<crate::recording::OwnedFile>> {
+    let path = directory.join(RECEIPT);
+    let owned = crate::recording::write_owned(&path, receipt.as_bytes())?;
     if let Err(error) = crate::sync_dir(directory) {
-        let _ = remove(directory);
+        if let Some(owned) = owned {
+            let _ = crate::recording::remove_owned(&path, owned);
+        }
         return Err(error);
     }
-    Ok(())
+    Ok(owned)
 }
 
 pub(crate) fn matches(directory: &Path, part: &File, clip: &File) -> bool {

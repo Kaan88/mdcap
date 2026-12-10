@@ -83,8 +83,13 @@ pub fn read_fragmented_index<R: Read + Seek>(file: &mut R) -> io::Result<Fragmen
 
 /// Whether the whole file is a valid initialization segment with no media fragments.
 pub fn is_init_only<R: Read + Seek>(file: &mut R) -> io::Result<bool> {
-    let (scanned, len) = scan_recording_part(file)?;
-    Ok(scanned.problem.is_none()
+    let len = file.seek(SeekFrom::End(0))?;
+    let mut scan = Scan::recording(len);
+    drive(file, &mut scan)?;
+    let fragmented = scan.has_fragment_defaults();
+    let scanned = scan.into_result();
+    Ok(fragmented
+        && scanned.problem.is_none()
         && scanned.whole_end == len
         && scanned.fragments == 0
         && matches_recording_init(file, scanned.movie.as_ref(), len)?)

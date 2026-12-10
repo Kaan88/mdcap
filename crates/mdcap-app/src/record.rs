@@ -89,6 +89,69 @@ struct WorkerUpdate {
     settled: bool,
 }
 
+#[derive(Clone)]
+struct WorkerUpdates {
+    pending: Arc<Mutex<VecDeque<WorkerUpdate>>>,
+    wake: mpsc::SyncSender<Input>,
+}
+
+impl WorkerUpdates {
+    fn new(wake: mpsc::SyncSender<Input>) -> Self {
+        Self {
+            pending: Arc::default(),
+            wake,
+        }
+    }
+
+    fn send(&self, update: WorkerUpdate) {
+        // Keep the newest cumulative telemetry between state transitions. Control
+        // events and settlements stay in order even when the input pipe is full.
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let wake = pending.is_empty();
+        let kind = WorkerUpdates::telemetry(&update);
+        if let Some(kind) = kind
+            && let Some(previous) = pending
+                .iter_mut()
+                .rev()
+                .take_while(|old| {
+                    old.selection == update.selection && Self::telemetry(old).is_some()
+                })
+                .find(|old| Self::telemetry(old) == Some(kind))
+        {
+            *previous = update;
+        } else {
+            pending.push_back(update);
+        }
+        drop(pending);
+        if wake {
+            let _ = self.wake.try_send(Input::Ui);
+        }
+    }
+
+    fn telemetry(update: &WorkerUpdate) -> Option<std::mem::Discriminant<WorkerEvent>> {
+        match &update.event {
+            Some(
+                event @ (WorkerEvent::Flushed(_)
+                | WorkerEvent::Progress { .. }
+                | WorkerEvent::SoundLevel(_)),
+            ) if !update.settled => Some(std::mem::discriminant(event)),
+            _ => None,
+        }
+    }
+
+    fn take(&self) -> VecDeque<WorkerUpdate> {
+        std::mem::take(
+            &mut *self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+}
+
 /// A client connection's number in this process.
 pub type ClientId = u64;
 
@@ -587,7 +650,6 @@ enum Input {
     Connected(ClientId, Arc<Outbox>, mdcap_capture::PipeConn),
     Frame(ClientId, Vec<u8>),
     Gone(ClientId),
-    Worker(WorkerUpdate),
     Ui,
 }
 fn publish_controls_ready<T>(ready: &mpsc::SyncSender<T>, result: T, wake: &mpsc::SyncSender<Input>) {
@@ -780,7 +842,7 @@ fn library_key(path: &std::ffi::OsStr) -> String {
 fn serve_with<W: Effects>(
     library: &Path,
     instance: Option<&str>,
-    make_worker: impl FnOnce(&Path, mpsc::SyncSender<Input>) -> io::Result<W>,
+    make_worker: impl FnOnce(&Path, WorkerUpdates) -> io::Result<W>,
 ) -> i32 {
     serve_with_options(library, instance, false, make_worker)
 }
@@ -789,7 +851,7 @@ fn serve_with_options<W: Effects>(
     library: &Path,
     instance: Option<&str>,
     stop_on_picker_loss: bool,
-    make_worker: impl FnOnce(&Path, mpsc::SyncSender<Input>) -> io::Result<W>,
+    make_worker: impl FnOnce(&Path, WorkerUpdates) -> io::Result<W>,
 ) -> i32 {
     let (library, library_identity) = match canonical_library(library) {
         Ok(value) => value,
@@ -836,7 +898,9 @@ fn serve_with_options<W: Effects>(
         }
     };
     let (inputs, received) = mpsc::sync_channel(MAX_INPUTS);
-    let worker = match make_worker(&library, inputs.clone()) {
+    let worker_updates = WorkerUpdates::new(inputs.clone());
+    let worker = match make_worker(&library, worker_updates.clone()) {
+
         Ok(worker) => worker,
         Err(error) => {
             eprintln!("record: cannot start the media worker: {error}");
@@ -904,11 +968,13 @@ fn serve_with_options<W: Effects>(
                 let pid = conn.client_process_id().ok()?;
                 mdcap_capture::process_identity_of(pid).ok()
             }),
-            Ok(Input::Worker(update)) => host.worker_update(update),
             Ok(Input::Ui) => Vec::new(),
             Ok(Input::Gone(id)) => drop_client(&mut clients, &mut host, id),
             Err(_) => Vec::new(),
         });
+        for update in worker_updates.take() {
+            out.extend(host.worker_update(update));
+        }
         for action in local_actions.try_iter() {
             out.extend(host.local(action));
         }

@@ -635,7 +635,14 @@ impl<T: Transport> Protocol<T> {
             return Err(status
                 .reason
                 .as_ref()
-                .and_then(mdcap_model::recording::Reason::window_start_notice)
+                .and_then(|reason| match reason {
+                    mdcap_model::recording::Reason::Diagnostic { detail, .. }
+                        if detail == mdcap_model::recording::MEDIA_FEATURE_PACK_REQUIRED =>
+                    {
+                        Some(mdcap_model::recording::MEDIA_FEATURE_PACK_REQUIRED)
+                    }
+                    _ => reason.window_start_notice(),
+                })
                 .map_or_else(
                     || format!("Recorder stopped: {:?}", status.reason),
                     str::to_owned,

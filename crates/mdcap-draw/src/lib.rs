@@ -260,6 +260,7 @@ pub struct Sprite {
 
 /// Presentation state for the recording control bar.
 pub struct RecordingControls<'a> {
+    pub sound_level: Option<u8>,
     pub text: &'a str,
     pub confirm: bool,
     pub hover: Option<usize>,
@@ -704,6 +705,23 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                 pal.text,
                 (if compact { r.w } else { left } - 38.0).max(0.0),
             );
+            if !state.confirm
+                && left > 330.0
+                && let Some(level) = state.sound_level
+            {
+                for (i, h) in [5.0, 9.0, 13.0, 9.0, 5.0].into_iter().enumerate() {
+                    p.rbox(
+                        BoxRect::new(r.x + left - 32.0 + i as f32 * 5.0, r.cy() - h / 2.0, 3.0, h),
+                        1.0,
+                        if usize::from(level) > i * 20 {
+                            pal.accent
+                        } else {
+                            pal.faint
+                        },
+                    );
+                }
+            }
+
             for i in 0..2 {
                 let hit = recording_control_buttons(r.w as i32, r.h as i32)[i];
                 let slot = BoxRect::new(
@@ -973,6 +991,7 @@ mod tests {
                 96,
                 &RecordingControls {
                     text: "0:12",
+                    sound_level: Some(40),
                     confirm: false,
                     hover: None,
                     pressed: None,

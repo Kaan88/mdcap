@@ -846,6 +846,10 @@ impl WorkerIo for Parts<'_> {
 
 /// The worker: waits for commands, and while playing for the device's periods.
 fn run(shared: &Shared, path: PathBuf, movie: &Movie, stream: &Stream, status: &Status<'_>) {
+    if let Err(detail) = crate::mf::require() {
+        status(None, Err(detail.into()));
+        return;
+    }
     let _apartment = match Apartment::enter() {
         Ok(apartment) => apartment,
         Err(error) => {

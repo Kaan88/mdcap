@@ -40,6 +40,18 @@ fn same_index(a: &Movie, b: &Movie) {
 use crate::movie::Track;
 
 #[test]
+fn init_only_rejects_media_before_the_header() {
+    let fr = frames(Codec::H264, 4, 30, 30, false);
+    let (file, _, _) = record(Codec::H264, &fr, false, Cutting::Caller);
+    let moof = file.windows(4).position(|word| word == b"moof").unwrap() - 4;
+    let init = &file[..moof];
+    assert!(is_init_only(&mut Cursor::new(init)).unwrap());
+    let mut with_media = b"\0\0\0\x09mdatX".to_vec();
+    with_media.extend_from_slice(init);
+    assert!(!is_init_only(&mut Cursor::new(with_media)).unwrap());
+}
+
+#[test]
 fn a_fragmented_clip_reads_like_its_finished_version() {
     for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
         let dir = TestDir::new();

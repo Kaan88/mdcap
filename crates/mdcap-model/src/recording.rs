@@ -216,6 +216,8 @@ pub enum Reason {
     Unknown { kind: String, fields: Vec<String> },
 }
 
+pub const MEDIA_FEATURE_PACK_REQUIRED: &str = "Media Feature Pack required";
+
 impl Reason {
     /// Text for a window that became unavailable before capture started.
     pub fn window_start_notice(&self) -> Option<&'static str> {
@@ -269,6 +271,9 @@ pub struct Status {
     pub sound_level: Option<u8>,
     /// The recorder could not provide usable on-screen controls during this take.
     pub controls_unavailable: bool,
+    /// Why requested system sound is missing or incomplete.
+    pub sound_warning: Option<String>,
+
 }
 
 impl Status {
@@ -353,6 +358,10 @@ pub enum WorkerEvent {
     DrainedEmpty,
     /// A playable final file was verified and published.
     Published,
+    /// The clip is saved but its library index entry needs recovery.
+    PublishedPending {
+        end_100ns: u64,
+    },
     /// The discard transaction completed, including an empty take found during finalization.
     /// The `Reserved` notification might still be in transit.
     Discarded,
@@ -370,6 +379,8 @@ pub enum WorkerEvent {
     },
     /// The capture target changed or closed. Stops the recording and keeps the prefix.
     TargetClosed,
+    /// The window became unavailable before admission opened.
+    StartWindowUnavailable,
     /// The recorded window was minimized. Pauses until the user resumes explicitly.
     TargetMinimized,
     /// Stop and keep the take after the controls grace period expires.
@@ -377,6 +388,8 @@ pub enum WorkerEvent {
     /// Recent sound level in percent. Values above 100 are clamped. The worker rate-limits to a
     /// few updates per second and the owner coalesces pushes to clients.
     SoundLevel(u8),
+    /// System sound is unavailable or incomplete. Video can still be kept.
+    SoundWarning(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +438,8 @@ impl Recorder {
                 kept_100ns: None,
                 sound_level: None,
                 controls_unavailable: false,
+                sound_warning: None,
+
             },
             initial_monitor: None,
             target: None,
@@ -758,7 +773,6 @@ impl Recorder {
     fn begin_discard(&mut self, effect: Effect) -> Effect {
         self.pending_completion = None;
         self.status.discard_confirmation = None;
-        self.status.kept_100ns = None;
         self.status.phase = Phase::Discarding;
         self.status.desired = Some(DesiredState::Stopped);
         effect
@@ -862,7 +876,10 @@ impl Recorder {
                 self.status.kept_100ns = Some(end_100ns);
                 Ok(None)
             }
-            Published if phase == Phase::Finalizing => {
+            event @ (Published | PublishedPending { .. }) if phase == Phase::Finalizing => {
+                if let PublishedPending { end_100ns } = event {
+                    self.status.kept_100ns = Some(end_100ns);
+                }
                 self.status.phase = Phase::Finished;
                 self.status.discard_confirmation = None;
                 Ok(None)
@@ -895,6 +912,10 @@ impl Recorder {
             }
             TargetClosed if is_active(phase) => Ok(Some(self.stop_with(Reason::TargetClosed))),
             ControlsUnavailableStop if is_active(phase) => Ok(Some(self.stop_with(Reason::ControlsUnavailable))),
+            StartWindowUnavailable if matches!(phase, Phase::Starting | Phase::Running) => {
+                Ok(Some(self.stop_with(Reason::TargetMinimized)))
+            }
+
             TargetMinimized if matches!(phase, Phase::Starting | Phase::Running) => {
                 self.status.desired = Some(DesiredState::Paused);
                 // Replaces a diagnostic warning, but never a stop notice.
@@ -912,8 +933,14 @@ impl Recorder {
                 }
                 Ok(None)
             }
+            SoundWarning(detail) if self.options.is_some() => {
+                self.status.sound_level = None;
+                self.status.sound_warning = Some(detail);
+                Ok(None)
+            }
             SoundLevel(level)
                 if matches!(phase, Phase::Starting | Phase::Running | Phase::Paused)
+                    && self.status.sound_warning.is_none()
                     && self
                         .options
                         .is_some_and(|options| options.sound != Sound::Off) =>
@@ -951,6 +978,16 @@ impl Recorder {
                 };
                 if !keep {
                     self.status.reason = reason;
+                }
+                Ok(None)
+            }
+            Failed(Reason::Diagnostic {
+                operation, detail, ..
+            }) if phase == Phase::Failed && self.status.capture_id.is_some() => {
+                if let Some(Reason::Diagnostic { detail: first, .. }) = &mut self.status.reason
+                    && !first.contains(&detail)
+                {
+                    first.push_str(&format!("\n{operation}: {detail}"));
                 }
                 Ok(None)
             }

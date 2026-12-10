@@ -438,11 +438,20 @@ impl Line {
             (Some(level), None) => format!("\t{}", level.min(100)),
             (None, None) => String::new(),
         };
+        if let Some(warning) = &status.sound_warning {
+            use std::fmt::Write;
+            if tail.is_empty() {
+                tail.push_str("\t-");
+            }
+            let (warning, _) = escaped_prefix(warning, 512);
+            let _ = write!(tail, "\tsound-warning\t{}", escape(warning));
+        }
         if status.controls_unavailable {
             if tail.is_empty() {
                 tail.push_str("\t-");
             }
             tail.push_str("\tcontrols-unavailable");
+
         }
         self.field(status.session.0);
         self.field(status.sequence);
@@ -791,15 +800,20 @@ impl<'line> Fields<'_, 'line> {
                 .first()
                 .and_then(|field| field.parse::<u8>().ok())
                 .map(|level| level.min(100)),
+            sound_warning: match self.0 {
+                [_, "kept", _, "sound-warning", warning, ..]
+                | [_, "sound-warning", warning, ..] => super::unescape(warning),
+                _ => None,
+            },
             kept_100ns: match self.0 {
                 [_, "kept", duration, ..] => duration.parse().ok().filter(|&end| end > 0),
                 _ => None,
             },
-            controls_unavailable: self
-                .0
-                .iter()
-                .skip(1)
-                .any(|field| *field == "controls-unavailable"),
+            controls_unavailable: matches!(self.0,
+                [_, "controls-unavailable", ..]
+                | [_, "sound-warning", _, "controls-unavailable", ..]
+                | [_, "kept", _, "controls-unavailable", ..]
+                | [_, "kept", _, "sound-warning", _, "controls-unavailable", ..]),
         })
     }
 }

@@ -294,13 +294,30 @@ fn recover_entries(
             let replay = resume_recording_discard_with(root, id, Some(deadline), |step| {
                 checkpoint(Step::Discard(step))
             });
-            let recovered = replay.map(|outcome| {
-                if matches!(outcome, DiscardReplay::OrphanRetired) {
-                    report.diagnostics.push(format!(
+            let recovered = replay.and_then(|outcome| {
+                match outcome {
+                    DiscardReplay::OrphanRetired => report.diagnostics.push(format!(
                         "{id}: removed a discard intent with no recording marker"
-                    ));
+                    )),
+                    DiscardReplay::LegacyRetired => {
+                        report.diagnostics.push(format!(
+                            "{id}: retired a legacy discard intent without deleting files"
+                        ));
+                        if let Some(claim) = claim_recording_with(root, id, Some(deadline))? {
+                            return recover_one(
+                                root,
+                                &claim,
+                                space,
+                                deadline,
+                                startup_budget,
+                                checkpoint,
+                                &mut report.retry,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
-                None
+                Ok(None)
             });
             (id, recovered)
         } else if let Some(id) = marker_id(&path) {
@@ -592,7 +609,7 @@ fn recover_one(
             finish
         }
         Publication::Part(movie, prepared) => {
-            let finish = publish_part(&part, directory, &movie, prepared)?;
+            let finish = publish_part(&part, directory, &movie, prepared, None)?;
             in_finish(finish::Step::Published)?;
             finish
         }

@@ -213,6 +213,7 @@ fn format_size(bytes: u64) -> String {
     }
 }
 fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
+    let warning = if status.sound_warning.is_some() { "Sound lost  " } else { "" };
     let sound = if !sound_enabled {
         "off".into()
     } else {
@@ -221,10 +222,10 @@ fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
             .map_or_else(|| "--".into(), |level| format!("{level}%"))
     };
     if compact {
-        return format!("{} Sound {sound}", format_time(status.elapsed_100ns));
+        return format!("{warning}{} Sound {sound}", format_time(status.elapsed_100ns));
     }
     format!(
-        "{}  {}  Drops {}  Safe up to {}  Sound {}",
+        "{warning}{}  {}  Drops {}  Safe up to {}  Sound {}",
         format_time(status.elapsed_100ns),
         format_size(status.durable.bytes),
         status.dropped_frames,
@@ -870,6 +871,7 @@ unsafe fn paint(hwnd: HWND) {
                     "Discard recording?".to_string()
                 } else {
                     status_text(&status, s.sound_enabled, s.bar_rect.w * 96 / s.scale.max(1) < 360)
+
                 };
                 let index = |action| match action {
                     Some(Action::Stop | Action::Answer(true, _)) => Some(0),
@@ -878,7 +880,9 @@ unsafe fn paint(hwnd: HWND) {
                 };
                 let view = mdcap_draw::RecordingControls {
                     text: &text,
+                    sound_level: status.sound_level,
                     confirm: confirm.is_some(),
+
                     hover: index(s.hover),
                     pressed: index(s.pressed),
                 };

@@ -862,6 +862,7 @@ impl<'a> Preview<'a> {
 
     fn open_run(&mut self, cursor: usize) -> Result<(), Failure> {
         if self.factory.is_none() {
+            crate::mf::require().map_err(|detail| Failure::DecoderMissing(detail.into()))?;
             self.factory =
                 Some(Factory::new().map_err(|e| Failure::DecoderMissing(e.to_string()))?);
         }
