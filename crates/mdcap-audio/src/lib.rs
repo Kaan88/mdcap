@@ -1,4 +1,4 @@
-//! Whole-system sound for recordings (step R9).
+//! System and application sound for recordings.
 //!
 //! The default output device is captured through WASAPI loopback, event driven, in the
 //! endpoint's own mix format (no engine conversion). Each packet is turned into interleaved
@@ -11,7 +11,8 @@
 //! drift is left to the consumers: R11 fits it from the stamps, R10 resamples smoothly. The
 //! first packet's QPC against `Loopback::origin_qpc()` places the start.
 //!
-//! The AAC-LC encoder (R12) is in `aac`. Per-application sound is not part of this crate.
+//! Process loopback uses caller-selected PCM and the same QPC-stamped ring.
+//! The AAC-LC encoder (R12) is in `aac`.
 //!
 //! Manual check (not automated, because it would have to play sound): play any sound, record
 //! with sound on, and confirm the level meter moves and the packets carry non-zero samples.
@@ -22,6 +23,7 @@ mod aac_decode;
 mod convert;
 mod level;
 mod loopback;
+mod process;
 mod recovery;
 mod ring;
 mod segment;
@@ -32,6 +34,7 @@ pub use aac::{
 pub use convert::{MixFormat, to_stereo_f32};
 pub use level::Level;
 pub use loopback::{Loopback, Source, clients_created};
+pub use process::{application_identity, application_sound_candidates};
 pub use recovery::{FINAL_CAPTURE_WAIT, FinalCaptureIssue, FirstOpen, RecoveringLoopback};
 pub use ring::{Batch, Ring};
 pub use segment::{BreakReason, Counters, EndpointFormat, Entry, Packet, Segmenter, qpc_frames};

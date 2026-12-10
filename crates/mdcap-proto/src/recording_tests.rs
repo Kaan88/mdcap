@@ -36,6 +36,27 @@ fn request_round_trip(message: Request) {
     assert_eq!(decode_request(&line.replace('\n', "\r\n")), Ok(message));
 }
 
+#[test]
+fn application_path_survives_arm_and_accept_framing() {
+    let executable = "C:\\Users\\Player\\Müzik.exe".to_owned();
+    request_round_trip(request(Command::ArmApplication {
+        attempt: SELECTION.attempt,
+        monitor: 1,
+        application: ApplicationIdentity {
+            process: PROCESS,
+            executable: executable.clone(),
+        },
+    }));
+    request_round_trip(request(Command::AcceptApplication {
+        selection: SELECTION,
+        options: Options {
+            sound: Sound::Application(PROCESS),
+            ..Options::default()
+        },
+        executable,
+    }));
+}
+
 fn response_round_trip(message: FromRecorder) {
     let line = message.encode().unwrap();
     assert!(line.starts_with("v1\trecord-"));

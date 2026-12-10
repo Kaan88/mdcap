@@ -1247,6 +1247,7 @@ dependencies = [
 name = "mdcap-audio"
 version = "0.1.0"
 dependencies = [
+ "mdcap-model",
  "windows",
  "windows-core",
 ]

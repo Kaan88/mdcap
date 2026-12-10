@@ -22,18 +22,22 @@ use windows::{
     core::{BOOL, GUID, Owned, PCWSTR, implement},
 };
 
-struct Event(Owned<HANDLE>);
+pub(super) struct Event(Owned<HANDLE>);
 
 // SAFETY: The event remains owned for every wait and signal. Windows permits both across threads.
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
 impl Event {
-    fn new() -> windows::core::Result<Self> {
+    pub(super) fn new() -> windows::core::Result<Self> {
         unsafe { Ok(Self(Owned::new(CreateEventW(None, false, false, None)?))) }
     }
 
-    fn signal(&self) {
+    pub(super) fn handle(&self) -> HANDLE {
+        *self.0
+    }
+
+    pub(super) fn signal(&self) {
         unsafe {
             let _ = SetEvent(*self.0);
         }
@@ -45,6 +49,7 @@ impl Event {
 pub struct RecoveringLoopback {
     shared: Arc<Shared>,
     first_open: mpsc::Receiver<FirstOpen>,
+    application: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +76,7 @@ struct Shared {
     level: Arc<Level>,
     ring: Ring,
     failure: Arc<Mutex<Option<String>>>,
+    application_warning: Arc<Mutex<Option<String>>>,
     final_issue: Mutex<Option<FinalCaptureIssue>>,
     #[cfg(feature = "test-hooks")]
     fail_final_drain: AtomicBool,
@@ -87,6 +93,7 @@ impl Shared {
             level: Arc::default(),
             ring: Ring::new(crate::RATE as usize * 20),
             failure: Arc::default(),
+            application_warning: Arc::default(),
             final_issue: Mutex::default(),
             #[cfg(feature = "test-hooks")]
             fail_final_drain: AtomicBool::default(),
@@ -97,6 +104,20 @@ impl Shared {
         if !self.changed.swap(true, Ordering::AcqRel) {
             self.ring.notify_capture_change();
         }
+    }
+
+    fn silence_application(&self, detail: String) {
+        self.available.store(false, Ordering::Release);
+        self.level.take();
+        *self
+            .application_warning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(detail);
+        self.ring.push(Entry::Endpoint {
+            generation: 1,
+            format: None,
+        });
+        self.ring.notify_capture_change();
     }
 
     fn stopping(&self) -> bool {
@@ -128,10 +149,38 @@ impl RecoveringLoopback {
         })
     }
 
+    /// Capture only this verified process tree. Unavailable capture leaves the ring open
+    /// so the existing PCM worker writes silence on the recording clock.
+    pub fn start_application(
+        process: mdcap_model::recording::ProcessIdentity,
+        executable: Option<String>,
+    ) -> AudioResult<Self> {
+        let mut capture = Self::spawn(move |worker, ready| {
+            run_application(worker, ready, process, executable.as_deref())
+        })?;
+        capture.application = true;
+        Ok(capture)
+    }
+
+    pub fn application_warning(&self) -> Option<Arc<Mutex<Option<String>>>> {
+        self.application
+            .then(|| self.shared.application_warning.clone())
+    }
+
     /// Exercise the recorder's real AAC worker with a controllable ring and no audio device.
     #[cfg(feature = "test-hooks")]
     pub fn silent_test_capture() -> AudioResult<Self> {
         Self::test_capture(|| true, || {})
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn test_application_capture() -> AudioResult<(Self, impl FnOnce() + Send + 'static)> {
+        let mut capture = Self::silent_test_capture()?;
+        capture.application = true;
+        let shared = capture.shared.clone();
+        Ok((capture, move || {
+            shared.silence_application(application_silence(Ok(())))
+        }))
     }
 
     #[cfg(feature = "test-hooks")]
@@ -171,7 +220,11 @@ impl RecoveringLoopback {
                 };
                 worker.capture_ended(&capture(&worker, ready));
             })?;
-        Ok(Self { shared, first_open })
+        Ok(Self {
+            shared,
+            first_open,
+            application: false,
+        })
     }
 
     pub fn await_first_open(&self, timeout: Duration) -> FirstOpen {
@@ -239,6 +292,122 @@ impl RecoveringLoopback {
     pub fn request_stop(&self) {
         self.shared.stopping.store(true, Ordering::Release);
         self.shared.stop.signal();
+    }
+}
+
+fn run_application(
+    worker: &Shared,
+    ready: mpsc::Sender<FirstOpen>,
+    identity: mdcap_model::recording::ProcessIdentity,
+    executable: Option<&str>,
+) -> AudioResult<()> {
+    use crate::process::{Process, activate};
+
+    let setup = || -> AudioResult<_> {
+        let com = ComGuard::enter()?;
+        let process = Process::verified(identity, executable)?;
+        let client = activate(&process, identity.pid, worker.stop.handle())?;
+        let endpoint = client.map(Endpoint::open_process).transpose()?;
+        Ok((com, process, endpoint))
+    };
+    let detail = match setup() {
+        Ok((com, process, Some(mut endpoint))) if !worker.stopping() && process.alive()? => {
+            match endpoint.start(&worker.ring) {
+                Ok(_) => {
+                    worker.ring.push(Entry::Endpoint {
+                        generation: 0,
+                        format: Some(endpoint.format),
+                    });
+                    worker.mark_open();
+                    let _ = ready.send(FirstOpen::Ready);
+                    let result = application_packets(worker, &process, &mut endpoint);
+                    if worker.stopping() {
+                        let stopped = endpoint.stop();
+                        // Audio endpoints can invalidate during process shutdown.
+                        return if process.alive()? {
+                            result.and_then(|()| stopped.map_err(Into::into))
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    // Mark the end of usable packets before a native Stop can block.
+                    worker.silence_application(application_silence(result));
+                    let _ = endpoint.stop();
+                    drop(endpoint);
+                    drop(process);
+                    drop(com);
+                    return wait_for_stop(worker);
+                }
+                Err(error) => application_silence(Err(error)),
+            }
+        }
+        Ok(_) => application_silence(Ok(())),
+        Err(error) => application_silence(Err(error)),
+    };
+    if !worker.stopping() {
+        worker.silence_application(detail);
+    }
+    let _ = ready.send(FirstOpen::Unavailable);
+    wait_for_stop(worker)
+}
+
+fn application_silence(result: AudioResult<()>) -> String {
+    use mdcap_model::recording::{APPLICATION_SOUND_EXITED, APPLICATION_SOUND_UNAVAILABLE};
+
+    match result {
+        Ok(()) => format!("{APPLICATION_SOUND_EXITED} Its audio is silent."),
+        Err(error) => {
+            format!("{APPLICATION_SOUND_UNAVAILABLE} ({error}). The audio track is silent.")
+        }
+    }
+}
+
+fn wait_for_stop(worker: &Shared) -> AudioResult<()> {
+    // stopping is also checked because an earlier wait may have consumed the event.
+    if worker.stopping()
+        || unsafe { WaitForMultipleObjects(&[worker.stop.handle()], false, INFINITE) }
+            == WAIT_OBJECT_0
+    {
+        Ok(())
+    } else {
+        Err(windows::core::Error::from_thread().into())
+    }
+}
+
+fn application_packets(
+    worker: &Shared,
+    process: &crate::process::Process,
+    endpoint: &mut Endpoint,
+) -> AudioResult<()> {
+    let events = [process.handle(), worker.stop.handle(), *endpoint.event];
+    loop {
+        match unsafe { WaitForMultipleObjects(&events, false, INFINITE) } {
+            WAIT_OBJECT_0 => return Ok(()),
+            status if status.0 == WAIT_OBJECT_0.0 + 1 => {
+                let deadline = Instant::now() + FINAL_CAPTURE_WAIT;
+                while process.alive()? && !endpoint.drain(&worker.level, &worker.ring)? {
+                    if Instant::now() >= deadline {
+                        *worker
+                            .final_issue
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) =
+                            Some(FinalCaptureIssue::TimedOut);
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+            status if status.0 == WAIT_OBJECT_0.0 + 2 => {
+                if let Err(error) = endpoint.drain(&worker.level, &worker.ring) {
+                    return if process.alive()? {
+                        Err(error.into())
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+            _ => return Err(windows::core::Error::from_thread().into()),
+        }
     }
 }
 
@@ -680,6 +849,33 @@ mod tests {
     use super::*;
     use crate::{MixFormat, Packet, to_stereo_f32};
     use std::{collections::VecDeque, time::Duration};
+
+    #[test]
+    fn a_stale_process_identity_reports_silence_before_wasapi_activation() {
+        let mut identity = crate::application_identity(std::process::id()).unwrap();
+        identity.process.created_at += 1;
+        let capture =
+            RecoveringLoopback::start_application(identity.process, Some(identity.executable))
+                .unwrap();
+        assert_eq!(
+            capture.await_first_open(Duration::from_secs(2)),
+            FirstOpen::Unavailable
+        );
+        assert!(!capture.opened().load(Ordering::Acquire));
+        assert!(!capture.ring().is_closed());
+        let warning = capture.application_warning().unwrap();
+        assert!(
+            warning
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|detail| detail.contains("identity changed"))
+        );
+        let ring = capture.ring();
+        ring.take();
+        capture.request_stop();
+        assert!(ring.wait(Duration::from_secs(2)).closed);
+    }
 
     struct Fake<'a> {
         ring: &'a Ring,

@@ -451,7 +451,7 @@ keeping a reference in view.
 1. `Win+Shift+R`: the same frozen overlay, in recording colours. Select a region, click a window
    (the recording then follows that window, even when it moves or is covered) or press `F` for a
    display.
-2. A bar under the selection: sound (off or system), frame rate (30, 60, 120,
+2. A bar under the selection: sound (off, system or application), frame rate (30, 60, 120,
    display), pointer on or off, and **Record**. V1 records H.264. Codec choices come after v1.
    The last choices are kept.
    `Enter` starts.
@@ -486,7 +486,7 @@ keeping a reference in view.
    (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
    **Discard** asks once.
 5. The tray icon is red with the time while recording.
-   If system sound is lost, the capture-excluded bar shows the warning. The tray reports it
+   If requested sound is lost, the capture-excluded bar shows the warning. The tray reports it
    after capture admission closes.
 
 ### What is recorded
@@ -543,9 +543,12 @@ keeping a reference in view.
   decoders, which for these two come from the Windows AV1 and HEVC Video Extensions (Store
   packages; installed on the owner's PC, where both decoded fully). mdcap checks for them and says
   so when one is missing (rule 5); H.264 needs nothing extra.
-- **Sound:** the system's mix through WASAPI loopback in v1. Post-v1 adds one application's sound
-  (the recorded window's process and its children) through the per-process loopback Windows
-  offers since build 20348 (Microsoft's documentation also gives 20438 in one place; not tested). AAC in the MP4. A
+- **Sound:** WASAPI loopback captures the system mix or one application's process tree.
+  Application sound follows the selected window's process by default. The recorder also accepts
+  an explicit application selection by PID, creation time and executable path. Application sound
+  uses the Windows process loopback API. If it is unavailable or the selected audio process exits,
+  the recorder keeps the audio track with silence and shows the reason. Closing the recorded window
+  still follows the video target's Stop path. AAC in the MP4. A
   sound level mark on the bar shows that sound is arriving. Measured in S5 with two test tones:
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
   0.6 ms within a run; the fixed offset between the loopback stamps and the render clock was

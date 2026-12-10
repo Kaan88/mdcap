@@ -11,9 +11,9 @@ use mdcap_model::{
 };
 
 pub use mdcap_model::recording::{
-    AttemptId, Codec, Command, ControlError, DesiredState, DurableProgress, FrameRate, Options,
-    Phase, ProcessIdentity, Reason, Reply, Request, RequestId, Selection, SessionToken, Sound,
-    Status, Target,
+    ApplicationIdentity, AttemptId, Codec, Command, ControlError, DesiredState, DurableProgress,
+    FrameRate, Options, Phase, ProcessIdentity, Reason, Reply, Request, RequestId, Selection,
+    SessionToken, Sound, Status, Target,
 };
 
 use super::{
@@ -166,6 +166,17 @@ pub fn encode_request(request: &Request) -> Result<String, FrameError> {
             line.field(attempt.0);
             line.field(monitor);
         }
+        Command::ArmApplication {
+            attempt,
+            monitor,
+            ref application,
+        } => {
+            line.field("arm-application");
+            line.field(attempt.0);
+            line.field(monitor);
+            line.process(application.process);
+            line.field(escape(&application.executable));
+        }
         Command::Retarget { selection, target } => {
             line.field("retarget");
             line.selection(selection);
@@ -175,6 +186,16 @@ pub fn encode_request(request: &Request) -> Result<String, FrameError> {
             line.field("accept");
             line.selection(selection);
             line.options(options);
+        }
+        Command::AcceptApplication {
+            selection,
+            options,
+            ref executable,
+        } => {
+            line.field("accept-application");
+            line.selection(selection);
+            line.options(options);
+            line.field(escape(executable));
         }
         Command::Cancel { attempt } => {
             line.field("cancel");
@@ -641,6 +662,14 @@ impl<'line> Fields<'_, 'line> {
                 attempt: AttemptId(self.number("attempt")?),
                 monitor: self.number("monitor")?,
             },
+            "arm-application" => Command::ArmApplication {
+                attempt: AttemptId(self.number("attempt")?),
+                monitor: self.number("monitor")?,
+                application: ApplicationIdentity {
+                    process: self.process()?,
+                    executable: self.text("executable")?,
+                },
+            },
             "retarget" => {
                 let selection = self.selection()?;
                 self.target()?
@@ -656,6 +685,17 @@ impl<'line> Fields<'_, 'line> {
                         selection,
                         options,
                     })
+            }
+            "accept-application" => {
+                let selection = self.selection()?;
+                match self.options()? {
+                    Some(options) => Command::AcceptApplication {
+                        selection,
+                        options,
+                        executable: self.text("executable")?,
+                    },
+                    None => Command::Unsupported,
+                }
             }
             "cancel" => Command::Cancel {
                 attempt: AttemptId(self.number("attempt")?),

@@ -33,6 +33,14 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   the selection in `r17-endpoint.json`. An unavailable or unverified pair
   skips the laptop switch. Any stage can emit `REVIEW: ` at the start of a
   stdout line to flag qualified evidence.
+- [ ] For M3 application sound, use an audible hardware Console endpoint and
+  FFmpeg. `audio::live_m3_application_loopback_isolation_sync_and_exit` runs
+  three times in regression. It verifies that the system mix contains the
+  1,000 Hz interfering tone, that the saved track contains the selected
+  application's 250 Hz tone with at least 35 dB rejection of the interferer,
+  that the post-resume flash and click meet R15's ±20 ms limit, and that the
+  track continues with silence after the audio process exits. Its ignored
+  `audio::live_application_tone_helper` runs only as a child of that test.
 - [ ] On the reference PC, turn HDR on for the HDR display smoke and future
   GPU-held work. Confirm 3440 × 1440 at 143 Hz before interpreting the
   native recording evidence against DESIGN. On the laptop the run is
@@ -71,7 +79,7 @@ leaves the 30-minute take off.
 | Stage | Estimate | Evidence |
 |---|---:|---|
 | release build | 20 min local cold, 15 min laptop cold | One locked workspace release build before live stages, with a 90-minute limit. Individual Cargo test targets may still need their release harness compiled. |
-| regression | 28 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 44 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change and live controls repeat three times. Some tests also repeat takes internally. |
+| regression | 28 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 45 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change, M3 application loopback and live controls repeat three times. Some tests also repeat takes internally. |
 | r26 | 32 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, start-gate refusal and three mid-take disk-pressure cases, ten-minute idle and full media verification. |
 | r26 / long-take | Optional, 30 min plus publish and decode | Thirty-minute display take with private-byte and handle-count trends. |
 | gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |

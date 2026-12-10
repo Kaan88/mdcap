@@ -17,9 +17,10 @@ use windows::{
         Media::Audio::{
             AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
             AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient,
-            IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-            WAVEFORMATEXTENSIBLE, eConsole, eRender,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+            WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
         },
         System::{
             Com::{
@@ -304,6 +305,56 @@ impl Endpoint {
             let delivery_latency = Duration::from_secs_f64(
                 f64::from(client.GetBufferSize()?) / f64::from(fmt.sample_rate),
             ) + period;
+            Self::from_client(client, fmt, period, delivery_latency)
+        }
+    }
+
+    pub(super) fn open_process(client: IAudioClient) -> AudioResult<Self> {
+        let rate = crate::RATE;
+        let wf = WAVEFORMATEX {
+            wFormatTag: 1, // PCM
+            nChannels: 2,
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * 4,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let mix = MixFormat {
+            sample_rate: rate,
+            channels: 2,
+            bits: 16,
+            float: false,
+            channel_mask: 0,
+        };
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                0,
+                0,
+                &wf,
+                None,
+            )?;
+            // The virtual endpoint does not implement GetDevicePeriod.
+            let period = Duration::from_millis(10);
+            let delivery_latency =
+                Duration::from_secs_f64(f64::from(client.GetBufferSize()?) / f64::from(rate))
+                    + period;
+            Self::from_client(client, mix, period, delivery_latency)
+        }
+    }
+
+    fn from_client(
+        client: IAudioClient,
+        fmt: MixFormat,
+        period: Duration,
+        delivery_latency: Duration,
+    ) -> AudioResult<Self> {
+        unsafe {
             let event = Owned::new(CreateEventW(None, false, false, PCWSTR::null())?);
             client.SetEventHandle(*event)?;
             let cap: IAudioCaptureClient = client.GetService()?;

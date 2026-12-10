@@ -1,6 +1,6 @@
 # Recorder plan, first version
 
-Slim version of the 37-step plan. Scope of v1: H.264 only, whole-system sound only, WGC source for display, region and window (provisional for display/region until R5's gate passes), HDR display recorded as SDR (BT.709 limited NV12, 4:2:0), simple trim (cut start and end, sound in the preview, keyframe export), no length cap (auto-stop at about 1 GB free), crash-safe file and recovery in full.
+Slim version of the 37-step plan. Scope of v1: H.264 only, whole-system and application sound, WGC source for display, region and window (provisional for display/region until R5's gate passes), HDR display recorded as SDR (BT.709 limited NV12, 4:2:0), simple trim (cut start and end, sound in the preview, keyframe export), no length cap (auto-stop at about 1 GB free), crash-safe file and recovery in full.
 
 Done: step 0 (measurements; S6 report: WGC provisional for display/region, firm for windows), step 1 (state machine `mdcap-model/recording.rs`, protocol `mdcap-proto/recording.rs`), step 3a (muxer `mdcap-mux`: pause/checkpoint contract in its NOTES.md, `sink::FragmentFile`, scan, progressive rewrite, keyframe cut).
 
@@ -14,7 +14,7 @@ Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(
 
 ## Slim first version
 
-Record H.264 only. Export H.264 MP4 with a preceding-keyframe start and a decode-safe frame-boundary end. AV1, HEVC, middle cuts, other export formats and per-app sound are deferred until after v1.
+Record H.264 only. Export H.264 MP4 with a preceding-keyframe start and a decode-safe frame-boundary end. AV1, HEVC, middle cuts and other export formats are deferred until after v1.
 
 ## Steps
 
@@ -198,6 +198,39 @@ offset less the render-clock and WGC reference offset.
 The +17.636 ms take logged one coalesced capture. Native AAC and loopback setup
 took 14 to 35 ms across the two batches on this endpoint.
 
+### Application sound (M3)
+
+Process loopback requests the selected process tree with event-driven WASAPI.
+The virtual endpoint uses stereo 48 kHz PCM and can return zero device positions.
+The packet segmenter counts frames in that case and anchors them to the WASAPI QPC
+stamps. The recording uses the same gate, AAC encoder, pause cut and active
+timeline as system loopback. The audio supervisor holds a verified process handle
+across activation and waits on it alongside audio and Stop. It leaves the PCM ring
+open when the audio process exits or application loopback is unavailable, so the
+track continues with silence and a status warning. It never broadens capture to
+the system mix. See the [Microsoft process loopback sample](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/).
+
+Picker integration:
+
+- Call `mdcap_audio::application_sound_candidates()` off the UI thread for a
+  snapshot of identifiable processes with non-expired sessions on active render
+  endpoints. A quiet application may still have a session. The snapshot
+  deduplicates PIDs across endpoints.
+- For a window's owner, call `mdcap_audio::application_identity(pid)` and check
+  that the returned PID and creation time still match the window selection.
+  A window owner can have no session of its own and still render through a child.
+- When an explicit selection is available at Arm, send
+  `Command::ArmApplication { attempt, monitor, application }`, then
+  `Command::Accept` with `Options.sound = Sound::Application(application.process)`.
+  If the choice is made or changed after Arm, send `Command::AcceptApplication`
+  with the current selection, the same sound option and the executable path from
+  the hook. These are v1 wire commands `arm-application` and `accept-application`.
+  The ordinary Accept form can also follow the selected window's exact process
+  identity, in which case the recorder queries its executable from the process handle.
+  Process choices are scoped to a take.
+- The existing `Status.sound_warning` carries application fallback and exit
+  messages. The picker UI can use these hooks once its restructuring lands.
+
 ### Aiming and live controls
 
 | # | Goal | Touches | Deps | Test | Risk |
@@ -247,14 +280,13 @@ Critical path: R1, R2, R3a, R5, R7, R8, R14b, R14c, R14d, R15, R16, R26 (with R5
 v1 omits these items that DESIGN.md or FEATURES.md list for M3; each needs the owner's acceptance:
 - Codec choice UI (AV1, HEVC); v1 is H.264 only, and `Options` rejects others.
 - Middle cuts, exact (re-encoded) export, single-frame export and animated WebP (v1: one kept range, keyframe export).
-- Per-application sound (v1: whole system mix; `Sound::Application` rejected).
 - Keep-HDR (HDR10) recording.
 
 ## Later (deferred)
 
 - HEVC and AV1, codec choice UI, level-6.0 fallbacks.
 - HDR10 (P010, PQ/BT.2020 colour boxes).
-- Per-app sound (process loopback), app picker, browser isolation check.
+- Application sound picker UI and browser isolation check.
 - Preserve the AAC priming packet with edit-list timing across recording, recovery, rewrite,
   trim, export and editor playback.
 - Multi-range trim, exact export, exact audio splices, single-frame export, animated WebP.

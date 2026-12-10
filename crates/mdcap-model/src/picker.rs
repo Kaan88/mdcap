@@ -328,7 +328,7 @@ mod tests {
             Options {
                 sound: Sound::Application(ProcessIdentity {
                     pid: 1,
-                    created_at: 1,
+                    created_at: 0,
                 }),
                 ..base
             },

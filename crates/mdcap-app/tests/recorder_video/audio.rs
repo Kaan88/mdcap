@@ -44,11 +44,14 @@ impl Click {
     }
 
     fn start_on(early: bool, endpoint: Option<Vec<u16>>) -> Self {
+        Self::with_tone(early.then_some((250.0, 220.0)), endpoint)
+    }
+
+    fn with_tone(tone: Option<(f64, f64)>, endpoint: Option<Vec<u16>>) -> Self {
         let (ready, started) = mpsc::sync_channel(1);
         let (trigger, requested) = mpsc::channel();
         let (publish, due) = mpsc::sync_channel(1);
-        let render =
-            thread::spawn(move || render_click(early, endpoint, ready, requested, publish));
+        let render = thread::spawn(move || render_click(tone, endpoint, ready, requested, publish));
         started.recv_timeout(TIMEOUT).unwrap();
         Self {
             trigger,
@@ -67,32 +70,42 @@ impl Click {
     /// returns the reference A/V offset in 100 ns units: when the click was due on the render
     /// clock minus when the compositor first showed the flash (`probe`).
     fn flash(self, window: &TestWindow, probe: FlashProbe) -> Reference {
-        let clock = Clock::new().unwrap();
         self.trigger.send(()).unwrap();
         let due = self.due.recv_timeout(TIMEOUT).unwrap();
-        loop {
-            let remaining = due - clock.hundred_ns(0, clock.now()) as i64;
-            if remaining <= 0 {
-                break;
-            }
-            if remaining > 20_000 {
-                thread::sleep(Duration::from_millis(1));
-            } else {
-                std::hint::spin_loop();
-            }
+        flash_reference(window, probe, due, || {
+            self.render.join().unwrap().expect("render clock fit")
+        })
+    }
+}
+
+fn flash_reference(
+    window: &TestWindow,
+    probe: FlashProbe,
+    due: i64,
+    fitted: impl FnOnce() -> f64,
+) -> Reference {
+    let clock = Clock::new().unwrap();
+    loop {
+        let remaining = due - clock.hundred_ns(0, clock.now()) as i64;
+        if remaining <= 0 {
+            break;
         }
-        let requested = clock.hundred_ns(0, clock.now()) as i64;
-        window.flash(true);
-        let shown = probe.white();
-        thread::sleep(Duration::from_millis(350));
-        window.flash(false);
-        let fitted = self.render.join().unwrap().expect("render clock fit");
-        Reference {
-            click: fitted.round() as i64,
-            requested,
-            shown,
-            loopback_click: None,
+        if remaining > 20_000 {
+            thread::sleep(Duration::from_millis(1));
+        } else {
+            std::hint::spin_loop();
         }
+    }
+    let requested = clock.hundred_ns(0, clock.now()) as i64;
+    window.flash(true);
+    let shown = probe.white();
+    thread::sleep(Duration::from_millis(350));
+    window.flash(false);
+    Reference {
+        click: fitted().round() as i64,
+        requested,
+        shown,
+        loopback_click: None,
     }
 }
 
@@ -229,7 +242,7 @@ fn probe_flash(
 }
 
 fn render_click(
-    early: bool,
+    tone: Option<(f64, f64)>,
     endpoint_id: Option<Vec<u16>>,
     ready: mpsc::SyncSender<()>,
     trigger: mpsc::Receiver<()>,
@@ -289,8 +302,10 @@ fn render_click(
                         && delta < CLICK_FRAMES
                     {
                         10_000.0 * click_wave(delta as f64 / f64::from(RATE))
-                    } else if early {
-                        220.0 * (std::f64::consts::TAU * (frame % 192) as f64 / 192.0).sin()
+                    } else if let Some((frequency, amplitude)) = tone {
+                        amplitude
+                            * (std::f64::consts::TAU * frequency * frame as f64 / f64::from(RATE))
+                                .sin()
                     } else {
                         0.0
                     };
@@ -1597,4 +1612,162 @@ fn live_r17_switch(take: u32) {
         clip_error_against_loopback,
     )
     .unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+#[ignore = "child of the application loopback isolation test"]
+fn live_application_tone_helper() {
+    use std::io::Write;
+
+    let click = Click::start(true);
+    println!("application-tone ready");
+    io::stdout().flush().unwrap();
+    let mut command = String::new();
+    io::stdin().read_line(&mut command).unwrap();
+    assert_eq!(command.trim(), "click");
+    click.trigger.send(()).unwrap();
+    println!(
+        "application-tone {}",
+        click.due.recv_timeout(TIMEOUT).unwrap()
+    );
+    io::stdout().flush().unwrap();
+    println!("application-tone {}", click.render.join().unwrap().unwrap());
+}
+
+fn tone_amplitude(samples: impl IntoIterator<Item = f64>, rate: u32, frequency: f64) -> f64 {
+    let mut cosine = 0.0;
+    let mut sine = 0.0;
+    let mut count = 0;
+    for (index, sample) in samples.into_iter().enumerate() {
+        let phase = std::f64::consts::TAU * frequency * index as f64 / f64::from(rate);
+        cosine += sample * phase.cos();
+        sine += sample * phase.sin();
+        count += 1;
+    }
+    assert!(count > 0);
+    2.0 * cosine.hypot(sine) / f64::from(count)
+}
+
+#[test]
+#[ignore = "requires Windows desktop, process loopback, an audible render endpoint, hardware H.264 and FFmpeg"]
+fn live_m3_application_loopback_isolation_sync_and_exit() {
+    use std::{io::Write, process::Stdio};
+
+    let display = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id != 0)
+        .unwrap();
+    let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
+    let mut recorder = Recorder::spawn_logged();
+    // This test process plays the interfering tone, outside the selected child's tree.
+    let noise = Click::with_tone(Some((1_000.0, 2_500.0)), None);
+    let system = mdcap_audio::Loopback::start(mdcap_audio::Source::System)
+        .unwrap()
+        .unwrap();
+    let system_ring = system.ring();
+    let system_rate = system.sample_rate();
+    let mut helper = Process::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "audio::live_application_tone_helper",
+            "--nocapture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (send, signals) = mpsc::channel();
+    let stdout = helper.stdout.take().unwrap();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some((_, value)) = line.split_once("application-tone ")
+                && send.send(value.to_owned()).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let signal = || signals.recv_timeout(TIMEOUT).expect("audio helper signal");
+    assert_eq!(signal(), "ready");
+    let identity = mdcap_audio::application_identity(helper.id()).unwrap();
+    assert!(
+        mdcap_audio::application_sound_candidates()
+            .unwrap()
+            .contains(&identity)
+    );
+    let selection = recorder.arm(display.id, None);
+    recorder.request(Command::AcceptApplication {
+        selection,
+        options: Options {
+            frame_rate: FrameRate::Display,
+            sound: Sound::Application(identity.process),
+            countdown: false,
+            ..Options::default()
+        },
+        executable: identity.executable,
+    });
+    let before = recorder.until(|status| status.durable.fragments >= 2);
+    assert!(before.sound_warning.is_none(), "{:?}", before.sound_warning);
+    let control = system_ring
+        .take()
+        .into_iter()
+        .flat_map(|entry| match entry {
+            mdcap_audio::Entry::Packet(packet) => packet.samples,
+            _ => Vec::new(),
+        })
+        .step_by(2)
+        .take(system_rate as usize / 2)
+        .map(f64::from);
+    assert!(
+        tone_amplitude(control, system_rate, 1_000.0) > 0.02,
+        "interfering tone was absent from system mix"
+    );
+    system.stop().unwrap();
+
+    let paused = pause_checkpoint(&mut recorder, selection, &before);
+    assert_eq!(paused.phase, Phase::Paused);
+    thread::sleep(Duration::from_millis(600));
+    desire(&mut recorder, selection, DesiredState::Running);
+    recorder.until(|status| status.phase == Phase::Running);
+    let probe = FlashProbe::start(display.rect.x + 132, display.rect.y + 132);
+    writeln!(helper.stdin.as_mut().unwrap(), "click").unwrap();
+    let reference = flash_reference(&window, probe, signal().parse().unwrap(), || {
+        signal().parse().unwrap()
+    });
+    assert!(helper.wait().unwrap().success());
+    let exited = recorder.until(|status| status.sound_warning.is_some());
+    assert_eq!(exited.phase, Phase::Running);
+    assert!(exited.sound_warning.unwrap().contains("exited"));
+    recorder.until(|status| status.durable.end_100ns > exited.elapsed_100ns + 10_000_000);
+    desire(&mut recorder, selection, DesiredState::Stopped);
+    recorder.until(|status| status.phase == Phase::Finished);
+    drop(noise);
+
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    check_av(
+        &clip,
+        &movie,
+        140,
+        Some(true),
+        mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, RATE),
+        &reference,
+        "application loopback after pause",
+    );
+    let pcm = decoded_sound(&clip);
+    let segment = || pcm[4_800..28_800].iter().copied().map(f64::from);
+    let included = tone_amplitude(segment(), RATE, 250.0);
+    let excluded = tone_amplitude(segment(), RATE, 1_000.0);
+    assert!(
+        included > 40.0 && excluded < included / 56.0,
+        "included {included}, excluded {excluded}"
+    );
+    let tail = &pcm[pcm.len() - 12_000..];
+    assert!(
+        tail.iter().all(|sample| sample.unsigned_abs() <= 2),
+        "expected silence after exit"
+    );
+    recorder.assert_pause_counters(1, true);
 }

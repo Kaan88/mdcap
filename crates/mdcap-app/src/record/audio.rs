@@ -1,4 +1,4 @@
-//! System sound on the recorder's active QPC timeline.
+//! Recorder sound on the recorder's active QPC timeline.
 
 use super::*;
 use mdcap_audio::{
@@ -62,6 +62,7 @@ pub(super) struct Audio {
     device_changed: Arc<AtomicBool>,
     available: Arc<AtomicBool>,
     opened: Arc<AtomicBool>,
+    application_warning: Option<Arc<Mutex<Option<String>>>>,
 }
 
 struct PreparedAudio {
@@ -71,6 +72,7 @@ struct PreparedAudio {
     device_changed: Arc<AtomicBool>,
     available: Arc<AtomicBool>,
     opened: Arc<AtomicBool>,
+    application_warning: Option<Arc<Mutex<Option<String>>>>,
 }
 
 pub(super) struct AudioSetup {
@@ -83,11 +85,18 @@ pub(super) struct AudioSetup {
 impl AudioSetup {
     pub(super) fn begin(
         clock: Clock,
+        sound: mdcap_model::recording::Sound,
+        executable: Option<String>,
         #[cfg(test)] fail_final_capture: bool,
     ) -> Result<Self, Reason> {
         Self::begin_with_capture(
             clock,
-            RecoveringLoopback::start,
+            move || match sound {
+                mdcap_model::recording::Sound::Application(process) => {
+                    RecoveringLoopback::start_application(process, executable)
+                }
+                _ => RecoveringLoopback::start(),
+            },
             #[cfg(test)]
             fail_final_capture,
         )
@@ -119,6 +128,8 @@ impl AudioSetup {
                         "record: AAC ready, first loopback open {first_open:?} after {} ms",
                         started.elapsed().as_millis()
                     );
+                    let application_warning = capture.application_warning();
+                    let is_application = application_warning.is_some();
                     if ready
                         .send(Ok(PreparedAudio {
                             config: encoder.audio_specific_config().to_vec(),
@@ -127,6 +138,7 @@ impl AudioSetup {
                             device_changed: capture.changed(),
                             available: capture.available(),
                             opened: capture.opened(),
+                            application_warning,
                         }))
                         .is_err()
                     {
@@ -139,7 +151,9 @@ impl AudioSetup {
                     let mut process =
                         Pcm::new(RATE, gate, Duration::ZERO, Duration::from_millis(210));
                     if !available_at_gate {
-                        capture.warn();
+                        if !is_application {
+                            capture.warn();
+                        }
                         process.gap_start = Some(0);
                     }
                     let mut encoder = encoder;
@@ -315,6 +329,7 @@ impl AudioSetup {
             device_changed,
             available,
             opened,
+            application_warning,
         } = self
             .ready
             .recv_timeout(PREPARE_TIMEOUT)
@@ -329,6 +344,7 @@ impl AudioSetup {
             device_changed,
             available,
             opened,
+            application_warning,
         })
     }
 }
@@ -393,6 +409,20 @@ impl Audio {
                 ack: None,
             })
             .map_err(|e| diagnostic("resume sound", e))
+    }
+
+    pub(super) fn report_capture_loss(&self, loss: &mut SoundLoss) {
+        if let Some(warning) = &self.application_warning {
+            if let Some(detail) = warning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                loss.lose(diagnostic("Application sound", detail));
+            }
+        } else if self.device_changed() {
+            loss.device_changed(self.opened());
+        }
     }
 
     pub(super) fn device_changed(&self) -> bool {
@@ -553,6 +583,7 @@ pub(super) fn fake_audio() -> (Audio, mpsc::SyncSender<Message>, mpsc::Receiver<
         device_changed: Arc::default(),
         available: Arc::default(),
         opened: Arc::default(),
+        application_warning: None,
     };
     (audio, send, gated)
 }
@@ -1422,6 +1453,94 @@ mod tests {
     }
 
     #[test]
+    fn application_zero_positions_follow_qpc_and_fill_silence_after_exit() {
+        let mut segment = mdcap_audio::Segmenter::new(GATE as u64, RATE);
+        let mut pcm = Pcm::new(RATE, GATE, PERIOD, UPPER);
+        // The first 10 ms packet precedes the common gate. WASAPI's virtual device
+        // reports zero for the starting frame of every packet.
+        let mut entries = vec![endpoint(0, RATE)];
+        for i in 0..21 {
+            let Entry::Packet(mut packet) =
+                packet(0, (i - 1) * 100_000, if i == 0 { -0.25 } else { 0.25 })
+            else {
+                unreachable!()
+            };
+            assert_eq!(segment.classify(&mut packet, false), None);
+            assert_eq!(packet.device_frame, i as u64 * 480);
+            entries.push(Entry::Packet(packet));
+        }
+        entries.push(Entry::Endpoint {
+            generation: 1,
+            format: None,
+        });
+        let mut samples = Vec::new();
+        let mut sink = |chunk: &[f32]| {
+            samples.extend_from_slice(chunk);
+            Ok(())
+        };
+        pcm.captured(entries, GATE + 2_100_000, u64::MAX, &mut sink)
+            .unwrap();
+        pcm.fill_tail(12_288, &mut sink).unwrap();
+        assert_eq!(samples.len(), 12_288 * CHANNELS);
+        assert!(samples[128..18_000].iter().all(|sample| *sample > 0.2));
+        assert!(samples[19_264..].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn application_exit_while_paused_keeps_one_aac_track_and_resumes_in_silence() {
+        let clock = Clock::new().unwrap();
+        let (capture, exit) = RecoveringLoopback::test_application_capture().unwrap();
+        let mut audio = AudioSetup::begin_with_capture(clock, move || Ok(capture), false)
+            .unwrap()
+            .complete()
+            .unwrap();
+        audio.start(qpc(clock)).unwrap();
+        let cut = 3 * AAC_BLOCK as u64;
+        audio.begin_pause(cut).unwrap();
+        let mut media = Vec::new();
+        loop {
+            match audio.packets.recv_timeout(BOUNDARY_TIMEOUT).unwrap() {
+                Message::Packet(packet) => media.push(packet.start_sample),
+                Message::Paused(end) => {
+                    assert_eq!(end, cut);
+                    break;
+                }
+                _ => panic!("pause did not seal the AAC block"),
+            }
+        }
+        exit();
+        assert!(!audio.capture_ended());
+        assert_eq!(audio.take_level(), None);
+        let mut loss = SoundLoss::default();
+        audio.report_capture_loss(&mut loss);
+        assert!(
+            matches!(loss.report(), Some(Reason::Diagnostic { detail, .. }) if detail.contains("exited"))
+        );
+        audio.report_capture_loss(&mut loss);
+        assert_eq!(loss.report(), None);
+
+        let now = qpc(clock);
+        resume_and_acknowledge(&audio, now);
+        let end = cut + 4 * AAC_BLOCK as u64;
+        audio.begin_stop(end);
+        assert_eq!(
+            audio
+                .drain(|packet| {
+                    media.push(packet.start_sample);
+                    Ok(())
+                })
+                .unwrap(),
+            (end, None)
+        );
+        assert_eq!(
+            media,
+            (0..7)
+                .map(|block| block * AAC_BLOCK as i64)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn capture_closing_after_the_resume_check_finishes_aac_at_the_pause_cut() {
         let clock = Clock::new().unwrap();
         let (audio, mut media) = pause_silent_capture(clock);
@@ -1855,6 +1974,7 @@ mod tests {
             device_changed: Arc::default(),
             available: Arc::default(),
             opened: Arc::default(),
+            application_warning: None,
         };
         let setup = || {
             let (send, ready) = mpsc::sync_channel(1);

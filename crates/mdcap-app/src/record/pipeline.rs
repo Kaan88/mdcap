@@ -135,14 +135,17 @@ impl Pipeline {
     pub(super) fn prepare(
         target: &PreparedTarget,
         options: Options,
+        application: Option<&mdcap_model::recording::ApplicationIdentity>,
         recording: &StartedRecording,
         hooks: &fail::Hooks,
         prepared_window: Option<WindowSource>,
     ) -> Result<Self, Reason> {
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
-        let audio_setup = (options.sound == Sound::System).then(|| {
+        let audio_setup = (options.sound != Sound::Off).then(|| {
             AudioSetup::begin(
                 clock,
+                options.sound,
+                application.map(|app| app.executable.clone()),
                 #[cfg(test)]
                 hooks.has_fault(fail::InjectedFault::FinalAudioFailure),
             )
@@ -603,9 +606,7 @@ impl CapturePipeline for Pipeline {
                 }
                 Err(reason) => self.lose_sound(reason),
             }
-            if audio.device_changed() {
-                self.sound_lost.device_changed(audio.opened());
-            }
+            audio.report_capture_loss(&mut self.sound_lost);
         }
         self.report_audio_warning(notify);
         self.flush_reorder()?;
@@ -926,15 +927,18 @@ impl Pipeline {
     }
 
     pub(super) fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
-        if let Some(audio) = &self.audio
-            && audio.device_changed()
-        {
-            self.sound_lost.device_changed(audio.opened());
+        use mdcap_model::recording::{
+            APPLICATION_SOUND_EXITED, APPLICATION_SOUND_UNAVAILABLE, DEVICE_SOUND_WARNING,
+        };
+        if let Some(audio) = &self.audio {
+            audio.report_capture_loss(&mut self.sound_lost);
         }
         if let Some(reason) = self.sound_lost.report() {
             let detail = match reason {
                 Reason::Diagnostic { detail, .. }
-                    if detail == mdcap_model::recording::DEVICE_SOUND_WARNING =>
+                    if detail == DEVICE_SOUND_WARNING
+                        || detail.starts_with(APPLICATION_SOUND_EXITED)
+                        || detail.starts_with(APPLICATION_SOUND_UNAVAILABLE) =>
                 {
                     detail
                 }
