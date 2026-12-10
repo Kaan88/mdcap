@@ -465,6 +465,10 @@ keeping a reference in view.
 
 4. `Win+Shift+R` again, or **Stop**: the file is closed and the trim window opens (a setting can
    make stopping silent: saved, path copied, a notice shown). **Pause** stops frames and sound;
+   the recording bar and display pill label the control Pause or Resume according to the
+   presented recording state. During discard confirmation or transitions it is unavailable.
+   A resume requests Running even after an automatic pause; the recorder decides whether the
+   target is available. A double-click cannot immediately reverse the request.
    the file has no gap. The pause point follows the muxer's pause contract in
    `crates\mdcap-mux\NOTES.md`: sound stops at the end of a whole 1,024-sample block, which is
    also the video checkpoint and the resume time; the AAC encoder is not drained at a pause (it

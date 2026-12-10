@@ -263,25 +263,28 @@ pub struct RecordingControls<'a> {
     pub sound_level: Option<u8>,
     pub text: &'a str,
     pub confirm: bool,
+    pub pause_label: Option<&'static str>,
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
 }
 
 /// Logical size and button bounds shared by the painter and the window's hit testing.
 pub fn recording_controls_height(width: i32) -> i32 {
-    if width < 360 { 132 } else { 44 }
+    if width < 360 { 176 } else { 44 }
 }
-pub fn recording_control_buttons(width: i32, height: i32) -> [Rect; 2] {
+pub fn recording_control_buttons(width: i32, height: i32) -> [Rect; 3] {
     if width < 360 {
         [
             Rect::new(4, 48, width - 8, 36),
             Rect::new(4, 92, width - 8, 36),
+            Rect::new(4, 136, width - 8, 36),
         ]
     } else {
         let left = width - 200;
         [
             Rect::new(left, 4, 80, height - 8),
             Rect::new(left + 85, 4, 110, height - 8),
+            Rect::new(left - 85, 4, 80, height - 8),
         ]
     }
 }
@@ -686,7 +689,7 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
         }
         Art::RecordingControls(state) => {
             p.frame(r, 8.0, pal.popup, pal.popup_line);
-            let left = (r.w - 200.0).max(0.0);
+            let left = (r.w - 285.0).max(0.0);
             let compact = r.w < 360.0;
             let text_y = if compact { r.y + 22.0 } else { r.cy() };
             if !state.confirm {
@@ -722,7 +725,8 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                 }
             }
 
-            for i in 0..2 {
+            for i in 0..3 {
+                if i == 2 && (state.confirm || state.pause_label.is_none()) { continue; }
                 let hit = recording_control_buttons(r.w as i32, r.h as i32)[i];
                 let slot = BoxRect::new(
                     r.x + hit.x as f32,
@@ -743,12 +747,14 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                 }
                 let label = if state.confirm {
                     if i == 0 { "Discard" } else { "Keep recording" }
+                } else if i == 2 {
+                    state.pause_label.unwrap_or("")
                 } else if i == 0 {
                     "Stop"
                 } else {
                     "Discard"
                 };
-                if !state.confirm {
+                if !state.confirm && i != 2 {
                     p.icon(
                         if i == 0 { glyph::STOP } else { glyph::DELETE },
                         14.0,
@@ -761,9 +767,9 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                     Face::Semibold,
                     11.0,
                     BoxRect::new(
-                        slot.x + if state.confirm { 0.0 } else { 14.0 },
+                        slot.x + if state.confirm || i == 2 { 0.0 } else { 14.0 },
                         slot.y,
-                        slot.w - if state.confirm { 0.0 } else { 14.0 },
+                        slot.w - if state.confirm || i == 2 { 0.0 } else { 14.0 },
                         slot.h,
                     ),
                     label,
@@ -993,6 +999,7 @@ mod tests {
                     text: "0:12",
                     sound_level: Some(40),
                     confirm: false,
+                    pause_label: Some("Pause"),
                     hover: None,
                     pressed: None,
                 },

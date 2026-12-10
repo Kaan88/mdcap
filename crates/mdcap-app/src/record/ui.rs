@@ -24,7 +24,7 @@ use windows::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::{
-                ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             },
             Shell::{
                 QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE,
@@ -39,6 +39,8 @@ use windows::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Stop,
+    Pause,
+    Resume,
     Discard,
     Answer(bool, u64),
     Unavailable,
@@ -86,6 +88,8 @@ struct State {
     edges: Vec<HWND>,
     scale: i32,
     confirm_visible: Option<u64>,
+    pause_visible: Option<Action>,
+    last_pause_click: Option<Instant>,
     flipped: Instant,
     pressed: Option<Action>,
     hover: Option<Action>,
@@ -245,6 +249,7 @@ fn action_at(
     width: i32,
     height: i32,
     confirm: Option<u64>,
+    pause: Option<Action>,
 ) -> Option<Action> {
     let x = x * 96 / scale.max(1);
     let y = y * 96 / scale.max(1);
@@ -256,8 +261,18 @@ fn action_at(
         Some(confirm.map_or(Action::Stop, |id| Action::Answer(true, id)))
     } else if buttons[1].contains(Pt::new(x, y)) {
         Some(confirm.map_or(Action::Discard, |id| Action::Answer(false, id)))
+    } else if confirm.is_none() && buttons[2].contains(Pt::new(x, y)) {
+        pause
     } else {
         None
+    }
+}
+fn pause_action(status: &Status) -> Option<Action> {
+    if status.discard_confirmation.is_some() { return None; }
+    match status.phase {
+        mdcap_model::recording::Phase::Running => Some(Action::Pause),
+        mdcap_model::recording::Phase::Paused => Some(Action::Resume),
+        _ => None,
     }
 }
 fn accept_presented_confirmation(displayed: &mut Option<u64>, next: Option<u64>, presented: bool) -> bool {
@@ -459,6 +474,8 @@ unsafe fn run(
             edges,
             scale: 96,
             confirm_visible: None,
+            pause_visible: None,
+            last_pause_click: None,
             flipped: Instant::now()
                 .checked_sub(FLIP_GUARD)
                 .unwrap_or_else(Instant::now),
@@ -792,6 +809,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             s.bar_rect.w,
                             s.bar_rect.h,
                             s.confirm_visible,
+                            s.pause_visible,
                         );
                     }
                 });
@@ -829,6 +847,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             s.bar_rect.w,
                             s.bar_rect.h,
                             s.confirm_visible,
+                            s.pause_visible,
                         );
                         if s.pressed.is_some() {
                             let _ = SetCapture(hwnd);
@@ -848,15 +867,15 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             s.bar_rect.w,
                             s.bar_rect.h,
                             s.confirm_visible,
+                            s.pause_visible,
                         );
-                        let current = s
-                            .status
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .discard_confirmation;
-                        if let Some(action) = checked_click(s.pressed.take(), hit, s.confirm_visible, current, s.failed)
-                        {
-                            (s.callback)(action);
+                        let status = s.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(action) = checked_click(s.pressed.take(), hit, s.confirm_visible, status.discard_confirmation, s.failed) {
+                            let toggle = matches!(action, Action::Pause | Action::Resume);
+                            if !toggle || (pause_action(&status) == Some(action) && s.last_pause_click.is_none_or(|t| t.elapsed() >= Duration::from_millis(u64::from(GetDoubleClickTime())))) {
+                                if toggle { s.last_pause_click = Some(Instant::now()); }
+                                (s.callback)(action);
+                            }
                         }
                     }
                 });
@@ -897,12 +916,14 @@ unsafe fn paint(hwnd: HWND) {
                 let index = |action| match action {
                     Some(Action::Stop | Action::Answer(true, _)) => Some(0),
                     Some(Action::Discard | Action::Answer(false, _)) => Some(1),
+                    Some(Action::Pause | Action::Resume) => Some(2),
                     Some(Action::Unavailable) | None => None,
                 };
                 let view = mdcap_draw::RecordingControls {
                     text: &text,
                     sound_level: status.sound_level,
                     confirm: confirm.is_some(),
+                    pause_label: pause_action(&status).map(|a| if a == Action::Pause { "Pause" } else { "Resume" }),
 
                     hover: index(s.hover),
                     pressed: index(s.pressed),
@@ -912,6 +933,7 @@ unsafe fn paint(hwnd: HWND) {
                 let flipped = accept_presented_confirmation(&mut s.confirm_visible, confirm, presented);
                 if !presented { presentation_failed_at(s, Instant::now()); }
                 else { s.presentation_failure_since = None; }
+                if presented { s.pause_visible = pause_action(&status); }
                 if presented && flipped {
                     s.flipped = Instant::now();
                     s.pressed = None;
@@ -989,7 +1011,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let state = State {
             target: Target::Display(1), status: Arc::new(Mutex::new(status)), callback: Box::new(move |action| { let _ = tx.send(action); }),
-            bar: HWND::default(), edges: vec![], scale: 96, confirm_visible: None,
+            bar: HWND::default(), edges: vec![], scale: 96, confirm_visible: None, pause_visible: None, last_pause_click: None,
             flipped: Instant::now(), pressed: None, hover: None, draw: mdcap_draw::Draw::recording(true),
             bar_rect: Rect::new(0, 0, 650, 44), edge_rects: vec![], shown: true,
             closing: Arc::new(AtomicBool::new(false)), failed: false, presentation_failure_since: None, sound_enabled: false,
@@ -1094,13 +1116,13 @@ mod tests {
         assert!(usable_bar(Rect::new(0, 0, 480, 1000), 288));
         assert!(!usable_bar(Rect::new(0, 0, 300, 1000), 288));
         assert!(usable_bar(Rect::new(0, 0, 1080, 1000), 288));
-        assert_eq!(mdcap_draw::recording_controls_height(160), 132);
+        assert_eq!(mdcap_draw::recording_controls_height(160), 176);
         assert_eq!(
-            action_at(240, 180, 288, 480, 396, Some(9)),
+            action_at(240, 180, 288, 480, 396, Some(9), None),
             Some(Action::Answer(true, 9))
         );
         assert_eq!(
-            action_at(240, 312, 288, 480, 396, Some(9)),
+            action_at(240, 312, 288, 480, 396, Some(9), None),
             Some(Action::Answer(false, 9))
         );
     }
@@ -1155,30 +1177,78 @@ mod tests {
         }
     }
     #[test]
+    fn paused_elapsed_label_uses_the_frozen_recorder_time() {
+        let mut status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1)).status().clone();
+        status.phase = mdcap_model::recording::Phase::Paused;
+        status.elapsed_100ns = 120_000_000;
+        let before = status_text(&status, false, false);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(status_text(&status, false, false), before);
+    }
+    #[test]
     fn excludes_only_on_supported_windows_builds() {
         assert!(!exclusion_supported(19040));
         assert!(exclusion_supported(19041));
     }
     #[test]
     fn buttons_confirm_and_cancel() {
-        assert_eq!(action_at(460, 20, 96, 650, 44, None), Some(Action::Stop));
-        assert_eq!(action_at(532, 20, 96, 650, 44, None), None);
-        assert_eq!(action_at(460, 0, 96, 650, 44, None), None);
-        assert_eq!(action_at(550, 20, 96, 650, 44, None), Some(Action::Discard));
+        assert_eq!(action_at(460, 20, 96, 650, 44, None, None), Some(Action::Stop));
+        assert_eq!(action_at(532, 20, 96, 650, 44, None, None), None);
+        assert_eq!(action_at(460, 0, 96, 650, 44, None, None), None);
+        assert_eq!(action_at(550, 20, 96, 650, 44, None, None), Some(Action::Discard));
         assert_eq!(
-            action_at(690, 30, 144, 975, 66, Some(7)),
+            action_at(690, 30, 144, 975, 66, Some(7), None),
             Some(Action::Answer(true, 7))
         );
         assert_eq!(
-            action_at(550, 20, 96, 650, 44, Some(7)),
+            action_at(550, 20, 96, 650, 44, Some(7), None),
             Some(Action::Answer(false, 7))
         );
-        assert_eq!(action_at(100, 20, 96, 650, 44, Some(7)), None);
-        assert_eq!(action_at(160, 60, 96, 300, 132, None), Some(Action::Stop));
+        assert_eq!(action_at(100, 20, 96, 650, 44, Some(7), None), None);
+        assert_eq!(action_at(160, 60, 96, 300, 132, None, None), Some(Action::Stop));
         assert_eq!(
-            action_at(250, 100, 96, 300, 132, Some(7)),
+            action_at(250, 100, 96, 300, 132, Some(7), None),
             Some(Action::Answer(false, 7))
         );
+    }
+    #[test]
+    fn pause_state_and_shared_hit_bounds() {
+        use mdcap_model::recording::Phase;
+        let mut status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1)).status().clone();
+        for (phase, expected) in [(Phase::Starting, None), (Phase::Running, Some(Action::Pause)), (Phase::Paused, Some(Action::Resume)), (Phase::Stopping, None), (Phase::Discarding, None)] {
+            status.phase = phase;
+            assert_eq!(pause_action(&status), expected);
+        }
+        status.phase = Phase::Running;
+        status.discard_confirmation = Some(5);
+        assert_eq!(pause_action(&status), None);
+        for (x, y, dpi, width, height) in [(400, 20, 96, 650, 44), (240, 462, 288, 480, 528)] {
+            assert_eq!(action_at(x, y, dpi, width, height, None, Some(Action::Pause)), Some(Action::Pause));
+            assert_eq!(action_at(x, y, dpi, width, height, Some(5), Some(Action::Pause)), None);
+        }
+    }
+    #[test]
+    fn pause_click_is_single_and_debounced() {
+        let (mut state, rx) = test_state();
+        state.bar_rect = Rect::new(0, 0, 650, 44);
+        state.flipped = Instant::now() - FLIP_GUARD;
+        state.pause_visible = Some(Action::Pause);
+        state.status.lock().unwrap().phase = mdcap_model::recording::Phase::Running;
+        STATE.replace(Some(state));
+        let point = LPARAM((20 << 16) | 400);
+        unsafe {
+            bar_proc(HWND::default(), WM_LBUTTONDOWN, WPARAM(0), point);
+            bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point);
+            bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point);
+        }
+        assert_eq!(rx.try_recv().unwrap(), Action::Pause);
+        STATE.with_borrow_mut(|slot| { let s = slot.as_mut().unwrap(); s.pause_visible = Some(Action::Resume); s.status.lock().unwrap().phase = mdcap_model::recording::Phase::Paused; });
+        unsafe {
+            bar_proc(HWND::default(), WM_LBUTTONDOWN, WPARAM(0), point);
+            bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point);
+        }
+        assert!(rx.try_recv().is_err());
+        STATE.replace(None);
     }
     #[test]
     fn bar_uses_target_display_and_stays_on_screen() {

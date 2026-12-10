@@ -1059,6 +1059,7 @@ impl Resident {
         let Some((mut items, close_ms, recovered)) = with_app(|a| {
             let taken = super::backup_path().exists();
             let items = menu::build(&MenuState {
+                recording_toggle: a.recording.pause_action().map(|(_, _, desired)| desired),
                 recording_can_stop: matches!(
                     a.recording.key_action(false, false),
                     crate::recording::KeyAction::Stop(..)
@@ -1148,6 +1149,16 @@ impl Resident {
                     true
                 } else {
                     false
+                }
+            });
+            return;
+        }
+        if command == Command::ToggleRecording {
+            with_app(|a| {
+                if let Some((session, selection, desired)) = a.recording.pause_action()
+                    && let Some(watcher) = &a.watcher
+                {
+                    watcher.set_running(super::recording::Stop { session, selection }, desired);
                 }
             });
             return;

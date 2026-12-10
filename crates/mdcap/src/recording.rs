@@ -33,6 +33,17 @@ fn kept_duration(end_100ns: u64) -> String {
 }
 
 impl RecordingView {
+    pub fn pause_action(&self) -> Option<(SessionToken, Selection, DesiredState)> {
+        if self.contact_unknown { return None; }
+        let status = self.status.as_ref()?;
+        if status.discard_confirmation.is_some() { return None; }
+        let desired = match status.phase {
+            Phase::Running => DesiredState::Paused,
+            Phase::Paused => DesiredState::Running,
+            _ => return None,
+        };
+        Some((status.session, status.selection?, desired))
+    }
     pub fn update(&mut self, status: Status, now_ms: u64) -> Option<Notice> {
         if let Some(old) = &self.status
             && old.session == status.session

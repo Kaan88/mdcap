@@ -439,6 +439,10 @@ impl<W: Effects> Host<W> {
                 selection,
                 desired: DesiredState::Stopped,
             },
+            ui::Action::Pause | ui::Action::Resume => Command::SetDesired {
+                selection,
+                desired: if action == ui::Action::Pause { DesiredState::Paused } else { DesiredState::Running },
+            },
             ui::Action::Discard => Command::RequestDiscard { selection },
             ui::Action::Answer(confirm, confirmation) => Command::AnswerDiscard {
                 selection,

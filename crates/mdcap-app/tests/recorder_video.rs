@@ -994,6 +994,13 @@ fn live_controls_are_excluded_and_do_not_activate() {
             ),
             LRESULT(MA_NOACTIVATE as isize)
         );
+        click(region_bar, 400);
+        let paused = region_recorder.until(|s| s.phase == Phase::Paused);
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(region_recorder.request(Command::Snapshot).elapsed_100ns, paused.elapsed_100ns);
+        click(region_bar, 400);
+        region_recorder.until(|s| s.phase == Phase::Running);
+        assert_eq!(GetForegroundWindow(), foreground);
         click(region_bar, 550);
         let confirming = region_recorder.until(|s| s.discard_confirmation.is_some());
         assert_eq!(confirming.phase, Phase::Running);

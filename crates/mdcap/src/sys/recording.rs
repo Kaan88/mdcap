@@ -38,6 +38,7 @@ pub struct Stop {
 
 pub struct Watcher {
     tx: Sender<Stop>,
+    toggle: Sender<(Stop, DesiredState)>,
     command: Signal,
     alive: Arc<AtomicBool>,
     connecting: Arc<AtomicBool>,
@@ -62,6 +63,7 @@ impl Watcher {
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let (tx, commands) = mpsc::channel();
+        let (toggle, toggles) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let command = Signal::new()?;
         let worker_command = command.clone();
@@ -79,7 +81,7 @@ impl Watcher {
                     &name,
                     up,
                     worker_command,
-                    commands,
+                    (commands, toggles),
                     events,
                     WorkerState {
                         alive: worker_alive,
@@ -95,6 +97,7 @@ impl Watcher {
             })?;
         Ok(Self {
             tx,
+            toggle,
             command,
             alive,
             connecting,
@@ -105,6 +108,10 @@ impl Watcher {
     }
     pub fn stop(&self, stop: Stop) {
         let _ = self.tx.send(stop);
+        let _ = self.command.set();
+    }
+    pub fn set_running(&self, stop: Stop, desired: DesiredState) {
+        let _ = self.toggle.send((stop, desired));
         let _ = self.command.set();
     }
     pub fn connecting(&self) -> bool {
@@ -192,7 +199,7 @@ fn run(
     name: &str,
     up: Signal,
     command: Signal,
-    commands: Receiver<Stop>,
+    (commands, toggles): (Receiver<Stop>, Receiver<(Stop, DesiredState)>),
     events: Sender<Event>,
     state: WorkerState,
     wake: impl Fn(),
@@ -310,6 +317,7 @@ fn run(
         let mut retry_disconnect = true;
         let mut latest: Option<Status> = None;
         let mut in_flight: Option<(RequestId, Stop, bool)> = None;
+        let mut pending_toggle = None;
         let mut bytes = Vec::new();
         let mut legacy = false;
         'connected: loop {
@@ -336,6 +344,18 @@ fn run(
                         return;
                     }
                     Err(TryRecvError::Empty) => break,
+                }
+            }
+            while let Ok(toggle) = toggles.try_recv() { pending_toggle = Some(toggle); }
+            if let Some(status) = &latest && let Some((take, desired)) = pending_toggle.take() {
+                let allowed = matches!((status.phase, &desired),
+                    (Phase::Running, DesiredState::Paused) | (Phase::Paused, DesiredState::Running));
+                if stop_matches(status, take) && allowed && status.desired != Some(DesiredState::Stopped)
+                    && status.discard_confirmation.is_none() && pending.is_none() && in_flight.is_none() {
+                    id.sequence += 1;
+                    if send(&conn, Request { session: Some(take.session), id, command: Command::SetDesired { selection: take.selection, desired } }).is_err() {
+                        break;
+                    }
                 }
             }
             if in_flight.is_none()
