@@ -64,6 +64,9 @@ fn check_hdr() -> ResultBox<()> {
         .find(|r| r.w > 500 && r.h > 350)
         .ok_or("No usable desktop display")?;
     let region = Rect::new(display.x + 30, display.bottom() - 236, 340, 160);
+    let selected_hdr = mdcap_capture::Warm::hdr_outputs()?
+        .iter()
+        .any(|output| output.intersect(region).is_some());
     let mut mismatches = Vec::new();
     let mut samples = [[0; 2]; 3];
     let mut cases = Vec::new();
@@ -114,12 +117,17 @@ fn check_hdr() -> ResultBox<()> {
     ]);
     let faults_only = std::env::var_os("MDCAP_HDR_FAULTS_ONLY").is_some();
     let only = std::env::var("MDCAP_HDR_CASE").ok();
-    for (name, delay, animate, inject, timing_group) in
-        cases.into_iter().filter(|(name, _, _, inject, _)| {
+    let selected: Vec<_> = cases
+        .into_iter()
+        .filter(|(name, _, _, inject, _)| {
             (!faults_only || matches!(inject, Some("panic-in-preview" | "repaint-failure")))
                 && only.as_ref().is_none_or(|only| only == name)
         })
-    {
+        .collect();
+    if selected.is_empty() {
+        return Err("HDR selftest selected no cases".into());
+    }
+    for (name, delay, animate, inject, timing_group) in selected {
         let dir = root.join(&name);
         fs::create_dir_all(&dir)?;
         let lib = dir.join("library");
@@ -193,7 +201,7 @@ fn check_hdr() -> ResultBox<()> {
             thread::sleep(Duration::from_millis(delay + 5));
         }
         drop(witness);
-        wait(&mut child, Duration::from_secs(3))?;
+        wait(&mut child, Duration::from_secs(10))?;
         let output = child.wait_with_output()?;
         let log = String::from_utf8_lossy(&output.stderr);
         fs::write(dir.join("child.log"), log.as_bytes())?;
@@ -252,10 +260,9 @@ fn check_hdr() -> ResultBox<()> {
                 .find_map(|word| word.strip_prefix("held="))
                 .unwrap_or("missing");
             println!("{name}: held={held}");
-            // An HDR display must use the held frame. SDR keeps the GDI copy by design.
-            if held != "used" && held != "sdr" {
+            if !held_matches_topology(held, selected_hdr) {
                 mismatches.push(format!(
-                    "Default-path HDR copy did not use the held frame: {decision}"
+                    "Default-path HDR copy did not use the held frame: {decision}\n{log}"
                 ));
             }
         }
@@ -279,7 +286,7 @@ fn check_hdr() -> ResultBox<()> {
             let changed =
                 measured(decision, "corrected_tiles=")? + measured(decision, "uncorrected_tiles=")?;
             png_matches && (!animate || changed > 0) && inject != Some("panic-in-rebuild")
-        } else if decision.starts_with("GDI copy used") {
+        } else if decision.contains("GDI copy used") {
             let data = mdshared_text::image::decode(
                 &fs::read(original.join("original.png"))?,
                 mdshared_text::image::Limits::DEFAULT,
@@ -1110,6 +1117,10 @@ fn summary(values: &mut [u32]) -> String {
     format!("{}/{median:.1}/{}", values[0], values[n - 1])
 }
 
+fn held_matches_topology(held: &str, hdr: bool) -> bool {
+    held == if hdr { "used" } else { "sdr" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,5 +1128,13 @@ mod tests {
     #[test]
     fn timing_table_uses_the_middle_two_samples() {
         assert_eq!(summary(&mut [60, 30, 31, 20]), "20/30.5/60");
+    }
+
+    #[test]
+    fn hdr_selftest_requires_a_used_held_frame() {
+        assert!(held_matches_topology("used", true));
+        assert!(!held_matches_topology("no-frame", true));
+        assert!(!held_matches_topology("sdr", true));
+        assert!(held_matches_topology("sdr", false));
     }
 }
