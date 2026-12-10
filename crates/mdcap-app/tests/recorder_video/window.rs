@@ -478,12 +478,18 @@ fn live_window_dwm_cloak_auto_pauses_and_waits_for_resume() {
 
 #[test]
 #[ignore = "requires Windows Graphics Capture and a Windows desktop"]
-fn live_window_bound_item_closes_without_capture_admission() {
+fn live_window_destroyed_while_deferred_discards_empty() {
     let window = TestWindow::spawn();
-    let item = mdcap_media::WindowItem::bind(window.hwnd(), std::process::id()).unwrap();
-    let (wake, closed) = mpsc::channel();
-    item.wake_on_close(move || { let _ = wake.send(()); });
+    let mut recorder = Recorder::spawn();
+    let selection = window.arm(&mut recorder);
+    window.show(SW_HIDE);
+    recorder.accept(selection);
+    let paused = recorder.until(|s| s.phase == Phase::Paused);
+    assert_eq!(paused.reason, Some(Reason::TargetMinimized));
+    assert!(find_file(&recorder.root, PART_FILE).is_none());
     drop(window);
-    closed.recv_timeout(TIMEOUT).expect("WGC item closed callback");
-    assert!(matches!(item.check_available(), Err(mdcap_media::SourceError::ItemClosed)));
+    let terminal = recorder.until(|s| s.phase == Phase::Discarded);
+    assert_eq!(terminal.reason, Some(Reason::TargetClosed));
+    assert_eq!(terminal.durable.end_100ns, 0);
+    recorder.disconnect_and_wait();
 }

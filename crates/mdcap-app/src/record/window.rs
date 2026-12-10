@@ -18,7 +18,9 @@ use windows::Win32::{
     Foundation::{HANDLE, HWND, WAIT_OBJECT_0},
     System::{
         SystemInformation::GetTickCount64,
-        Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
+        Threading::{
+            CreateEventW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+        },
     },
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
@@ -186,9 +188,8 @@ impl WindowWatch {
                     let mut msg = MSG::default();
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                     let mut hooks = Vec::new();
-                    let result = hook_events(pid)
-                    .into_iter()
-                    .try_for_each(|(event, process)| {
+                    let mut hook_error = None;
+                    for (event, process) in hook_events(pid) {
                         let hook = SetWinEventHook(
                             event,
                             event,
@@ -199,20 +200,32 @@ impl WindowWatch {
                             WINEVENT_OUTOFCONTEXT,
                         );
                         if hook.is_invalid() {
-                            return Err(windows::core::Error::from_thread());
+                            hook_error.get_or_insert_with(windows::core::Error::from_thread);
+                        } else {
+                            hooks.push(hook);
                         }
-                        hooks.push(hook);
-                        Ok(())
-                    });
-                    let installed = result.is_ok();
-                    if ready.send(result).is_ok() && installed
-                        && let Err(reason) = pump(HANDLE(thread_stop.as_raw_handle()), &mut msg)
-                    {
-                        CALLBACK.with_borrow(|slot| {
-                            if let Some(callback) = slot {
-                                (callback.send)(Notification::MonitorFailed(reason));
-                            }
-                        });
+                    }
+                    // Some WGC items only signal Closed after a session starts. Waiting
+                    // on the target process handles exits even before any media exists.
+                    let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
+                        .ok()
+                        .map(|handle| OwnedHandle::from_raw_handle(handle.0));
+                    if ready.send(()).is_ok() {
+                        if let Some(error) = hook_error {
+                            publish(Notification::MonitorFailed(diagnostic(
+                                "hook window events",
+                                error,
+                            )));
+                        }
+                        let mut handles = vec![HANDLE(thread_stop.as_raw_handle())];
+                        if let Some(process) = &process {
+                            handles.push(HANDLE(process.as_raw_handle()));
+                        }
+                        match pump(&handles, &mut msg) {
+                            Ok(true) => publish(Notification::Closed),
+                            Ok(false) => {}
+                            Err(reason) => publish(Notification::MonitorFailed(reason)),
+                        }
                     }
                     for hook in hooks {
                         let _ = UnhookWinEvent(hook);
@@ -223,8 +236,7 @@ impl WindowWatch {
             .map_err(|e| io_diagnostic("start window monitor", e))?;
         started
             .recv_timeout(Duration::from_secs(1))
-            .map_err(|e| diagnostic("start window monitor", e))?
-            .map_err(|e| diagnostic("hook window events", e))?;
+            .map_err(|e| diagnostic("start window monitor", e))?;
         Ok(Self {
             stop,
             done,
@@ -241,7 +253,8 @@ impl Drop for WindowWatch {
     fn drop(&mut self) {
         // SAFETY: The event remains owned while the hook thread unwinds.
         if unsafe { SetEvent(HANDLE(self.stop.as_raw_handle())) }.is_ok()
-            && self.done.recv_timeout(Duration::from_millis(250)) != Err(mpsc::RecvTimeoutError::Timeout)
+            && self.done.recv_timeout(Duration::from_millis(250))
+                != Err(mpsc::RecvTimeoutError::Timeout)
         {
             return;
         }
@@ -254,34 +267,57 @@ fn hook_events(pid: u32) -> [(u32, u32); 4] {
         (EVENT_SYSTEM_MINIMIZESTART, 0),
         (EVENT_OBJECT_CLOAKED, 0),
         (EVENT_OBJECT_HIDE, pid),
-        (EVENT_OBJECT_DESTROY, pid),
+        (EVENT_OBJECT_DESTROY, 0),
     ]
 }
 
-fn pump(stop: HANDLE, msg: &mut MSG) -> Result<(), Reason> {
-    // SAFETY: This thread owns the message queue and stop is held by its OwnedHandle.
+fn pump(handles: &[HANDLE], msg: &mut MSG) -> Result<bool, Reason> {
+    // SAFETY: This thread owns the queue and keeps both event and process handles alive.
     unsafe {
         loop {
             let wait = MsgWaitForMultipleObjectsEx(
-                Some(&[stop]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE,
+                Some(handles),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
             );
             if wait == WAIT_OBJECT_0 {
-                return Ok(());
+                return Ok(false);
             }
-            if wait.0 != WAIT_OBJECT_0.0 + 1 {
-                return Err(diagnostic("wait for window events", windows::core::Error::from_thread()));
+            if handles.len() == 2 && wait.0 == WAIT_OBJECT_0.0 + 1 {
+                return Ok(true);
+            }
+            if wait.0 != WAIT_OBJECT_0.0 + handles.len() as u32 {
+                return Err(diagnostic(
+                    "wait for window events",
+                    windows::core::Error::from_thread(),
+                ));
             }
             while PeekMessageW(msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if WaitForSingleObject(stop, 0) == WAIT_OBJECT_0 {
-                    return Ok(());
+                if WaitForSingleObject(handles[0], 0) == WAIT_OBJECT_0 {
+                    return Ok(false);
+                }
+                if handles.len() == 2 && WaitForSingleObject(handles[1], 0) == WAIT_OBJECT_0 {
+                    return Ok(true);
                 }
                 if msg.message == WM_QUIT {
-                    return Err(diagnostic("wait for window events", "Monitor received WM_QUIT"));
+                    return Err(diagnostic(
+                        "wait for window events",
+                        "Monitor received WM_QUIT",
+                    ));
                 }
                 DispatchMessageW(msg);
             }
         }
     }
+}
+
+fn publish(event: Notification) {
+    CALLBACK.with_borrow(|slot| {
+        if let Some(callback) = slot {
+            (callback.send)(event);
+        }
+    });
 }
 
 fn classify(
@@ -336,12 +372,15 @@ mod tests {
 
     #[test]
     fn r16b_monitor_hooks_only_pause_and_close_edges() {
-        assert_eq!(hook_events(37), [
-            (EVENT_SYSTEM_MINIMIZESTART, 0),
-            (EVENT_OBJECT_CLOAKED, 0),
-            (EVENT_OBJECT_HIDE, 37),
-            (EVENT_OBJECT_DESTROY, 37),
-        ]);
+        assert_eq!(
+            hook_events(37),
+            [
+                (EVENT_SYSTEM_MINIMIZESTART, 0),
+                (EVENT_OBJECT_CLOAKED, 0),
+                (EVENT_OBJECT_HIDE, 37),
+                (EVENT_OBJECT_DESTROY, 0),
+            ]
+        );
         assert_eq!(event_ticks(u32::MAX, (1 << 32) + 2), u64::from(u32::MAX));
     }
 
@@ -351,6 +390,37 @@ mod tests {
         // SAFETY: The event is kept alive by the monitor.
         unsafe { SetEvent(HANDLE(watch.stop.as_raw_handle())) }.unwrap();
         assert!(watch.done.recv_timeout(Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn r16b_monitor_process_exit_wakes_without_any_matching_window() {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "pause"])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (send, received) = mpsc::channel();
+        let watch = WindowWatch::start(usize::MAX, child.id(), move |event| {
+            let _ = send.send(event);
+        });
+        let killed = child.kill();
+        let reaped = child.wait();
+        let _watch = watch.unwrap();
+        killed.unwrap();
+        reaped.unwrap();
+        match received.recv_timeout(Duration::from_secs(2)) {
+            Ok(Notification::Closed) => {}
+            Ok(Notification::MonitorFailed(reason)) => panic!("{reason:?}"),
+            Ok(Notification::MinimizedAt(_)) => panic!("no window matched"),
+            Err(error) => panic!("process exit did not wake the monitor: {error}"),
+        }
     }
 
     #[test]
