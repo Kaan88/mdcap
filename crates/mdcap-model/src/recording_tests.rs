@@ -13,6 +13,21 @@ const FLUSHED: DurableProgress = DurableProgress {
     fragments: 1,
 };
 
+#[test]
+fn recoverable_device_warning_keeps_history_when_the_meter_returns() {
+    let mut f = Fixture::new();
+    f.running();
+    f.recorder.options.as_mut().unwrap().sound = Sound::System;
+    let warning = "The system sound device changed. Some audio may be missing.";
+    f.worker(WorkerEvent::SoundWarning(warning.into())).unwrap();
+    assert_eq!(f.status().sound_level, None);
+    f.worker(WorkerEvent::SoundLevel(Some(74))).unwrap();
+    assert_eq!(f.status().sound_level, Some(74));
+    f.worker(WorkerEvent::SoundLevel(None)).unwrap();
+    assert_eq!(f.status().sound_level, None);
+    assert_eq!(f.status().sound_warning.as_deref(), Some(warning));
+}
+
 fn reason() -> Reason {
     Reason::Diagnostic {
         operation: "write".into(),
@@ -1368,7 +1383,7 @@ fn worker_requests_are_refused_when_no_recording_is_active() {
         WorkerEvent::DiskLow { free_bytes: 5 },
         WorkerEvent::TargetClosed,
         WorkerEvent::TargetMinimized,
-        WorkerEvent::SoundLevel(5),
+        WorkerEvent::SoundLevel(Some(5)),
     ] {
         let mut take = Fixture::new();
         take.arm();
@@ -1527,24 +1542,24 @@ fn running_with_sound() -> Fixture {
 fn sound_level_is_clamped_scoped_to_sound_and_cleared_on_stop() {
     let mut take = running_with_sound();
     // Accepted while starting.
-    assert_eq!(take.worker(WorkerEvent::SoundLevel(10)), Ok(None));
+    assert_eq!(take.worker(WorkerEvent::SoundLevel(Some(10))), Ok(None));
     assert_eq!(take.status().sound_level, Some(10));
     take.worker(WorkerEvent::StartReady).unwrap();
     let sequence = take.status().sequence;
-    take.worker(WorkerEvent::SoundLevel(40)).unwrap();
+    take.worker(WorkerEvent::SoundLevel(Some(40))).unwrap();
     assert_eq!(take.status().sound_level, Some(40));
     assert_eq!(take.status().sequence, sequence + 1);
-    take.worker(WorkerEvent::SoundLevel(250)).unwrap();
+    take.worker(WorkerEvent::SoundLevel(Some(250))).unwrap();
     assert_eq!(take.status().sound_level, Some(100));
     take.send(desire(DesiredState::Stopped)).unwrap();
     assert_eq!(take.status().sound_level, None);
-    assert_eq!(take.worker(WorkerEvent::SoundLevel(5)), Ok(None));
+    assert_eq!(take.worker(WorkerEvent::SoundLevel(Some(5))), Ok(None));
     assert_eq!(take.status().sound_level, None);
 
     // No level when sound is off.
     let mut silent = Fixture::new();
     silent.running();
-    assert_eq!(silent.worker(WorkerEvent::SoundLevel(40)), Ok(None));
+    assert_eq!(silent.worker(WorkerEvent::SoundLevel(Some(40))), Ok(None));
     assert_eq!(silent.status().sound_level, None);
 }
 
@@ -1610,7 +1625,7 @@ fn late_target_events_are_ignored_after_discard_or_failure() {
         WorkerEvent::DiskLow { free_bytes: 1 },
         WorkerEvent::TargetClosed,
         WorkerEvent::TargetMinimized,
-        WorkerEvent::SoundLevel(3),
+        WorkerEvent::SoundLevel(Some(3)),
     ] {
         let before = take.status().clone();
         assert_eq!(take.worker(event), Ok(None));

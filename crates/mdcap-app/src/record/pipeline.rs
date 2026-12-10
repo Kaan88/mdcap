@@ -123,8 +123,12 @@ pub(super) struct Pipeline {
 impl Pipeline {
     pub(super) fn set_paused_waker(&mut self, wake: impl Fn() + Clone + Send + 'static) {
         self.output.set_file_waker(wake.clone());
-        if let Some(audio) = &self.audio {
-            audio.wake_on_capture_end(wake);
+        Self::wake_on_paused_audio(self.audio.as_ref(), wake);
+    }
+
+    fn wake_on_paused_audio(audio: Option<&Audio>, wake: impl Fn() + Clone + Send + 'static) {
+        if let Some(audio) = audio {
+            audio.wake_on_capture_event(wake);
         }
     }
 
@@ -222,8 +226,8 @@ impl Pipeline {
         ) = visible;
         let encoder = Encoder::new(source.device(), &encoder_options)
             .map_err(|e| diagnostic("prepare H.264", e))?;
-        // A sound request the machine cannot honour (no endpoint, no AAC encoder, a hung
-        // audio stack) warns and continues as a video-only take instead of failing Accept.
+        // AAC setup failure leaves video only. An unavailable endpoint keeps the AAC track
+        // running with silence while the loopback supervisor waits for a usable device.
         let (mut audio, mut sound_lost) = match audio_setup
             .map(|setup| setup.and_then(AudioSetup::complete))
             .transpose()
@@ -592,14 +596,15 @@ impl CapturePipeline for Pipeline {
         {
             match audio.drain(|packet| self.output.push_audio(packet).map(|_| ())) {
                 Ok((block, warning)) => {
-                    // A loopback that ended at the pause cut can report an earlier end
-                    // when Stop arrives before the resume step consumes its final packets.
                     end = video_end.max(audio::block_time(block));
                     if let Some(reason) = warning {
                         self.sound_lost.lose(reason);
                     }
                 }
                 Err(reason) => self.lose_sound(reason),
+            }
+            if audio.device_changed() {
+                self.sound_lost.device_changed(audio.opened());
             }
         }
         self.report_audio_warning(notify);
@@ -719,8 +724,8 @@ impl Pipeline {
         eprintln!("record: pause source frames {}", self.source.stats().frames);
         self.report_audio_warning(notify);
         self.report(seal.end as u64, notify);
-        if self.audio.is_some() {
-            notify(WorkerEvent::SoundLevel(0));
+        if let Some(audio) = &self.audio {
+            notify(WorkerEvent::SoundLevel(audio.take_level().map(|_| 0)));
         }
         if seal.resume_requested {
             self.resume(notify)?;
@@ -744,10 +749,7 @@ impl Pipeline {
         if self.output.poll_paused(notify)? || !self.check_display(notify) {
             return Ok(false);
         }
-        if self.pause_seal.is_none()
-            && let Some(audio) = &self.audio
-            && audio.capture_ended()
-        {
+        if self.pause_seal.is_none() && self.audio.as_ref().is_some_and(Audio::capture_ended) {
             self.sound_lost.lose(audio::paused_endpoint_loss());
         }
         self.report_audio_warning(notify);
@@ -924,8 +926,18 @@ impl Pipeline {
     }
 
     pub(super) fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
+        if let Some(audio) = &self.audio
+            && audio.device_changed()
+        {
+            self.sound_lost.device_changed(audio.opened());
+        }
         if let Some(reason) = self.sound_lost.report() {
             let detail = match reason {
+                Reason::Diagnostic { detail, .. }
+                    if detail == mdcap_model::recording::DEVICE_SOUND_WARNING =>
+                {
+                    detail
+                }
                 Reason::Diagnostic {
                     operation, detail, ..
                 } => format!("{operation}: {detail}"),
@@ -944,9 +956,7 @@ impl Pipeline {
         if self.paused_end.is_none()
             && let Some(audio) = &self.audio
         {
-            notify(WorkerEvent::SoundLevel(
-                (audio.level.take().clamp(0.0, 1.0) * 100.0).round() as u8,
-            ));
+            notify(WorkerEvent::SoundLevel(audio.take_level()));
         }
     }
 }
@@ -1119,6 +1129,16 @@ fn border_warning(border: &BorderOutcome) -> Option<Reason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_window_audio_registration_wakes_on_device_change_without_closing() {
+        let (audio, _packets, _gate) = audio::fake_audio();
+        let (wake, woken) = std::sync::mpsc::channel();
+        Pipeline::wake_on_paused_audio(Some(&audio), move || wake.send(()).unwrap());
+        audio.notify_change();
+        assert_eq!(woken.try_recv(), Ok(()));
+        assert!(!audio.capture_ended());
+    }
 
     #[test]
     fn resume_restarts_audio_progress_timeout_after_a_long_pause() {

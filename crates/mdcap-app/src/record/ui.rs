@@ -163,16 +163,19 @@ impl Controls {
     }
     pub(super) fn update(&self, status: Status) {
         let mut old = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        let changed =
+        let controls_changed =
             old.discard_confirmation != status.discard_confirmation || old.phase != status.phase;
+        let repaint = old.sound_warning != status.sound_warning
+            || old.sound_level.is_some() != status.sound_level.is_some()
+            || (status.phase == mdcap_model::recording::Phase::Paused && old.reason != status.reason);
         *old = status;
         drop(old);
-        if changed {
+        if controls_changed || repaint {
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(self.hwnd as *mut _)),
                     STATUS_CHANGED,
-                    WPARAM(0),
+                    WPARAM(usize::from(controls_changed)),
                     LPARAM(0),
                 );
             }
@@ -225,7 +228,7 @@ fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
         (Phase::Paused, _) => "Paused  ",
         _ => "",
     };
-    let warning = if status.sound_warning.is_some() { "Sound lost  " } else { "" };
+    let warning = if status.sound_warning.is_some() { "Sound warning  " } else { "" };
     let sound = if !sound_enabled {
         "off".into()
     } else {
@@ -775,11 +778,13 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 return LRESULT(0);
             }
             STATUS_CHANGED => {
-                STATE.with_borrow_mut(|slot| {
-                    if let Some(s) = slot {
-                        s.pressed = None;
-                    }
-                });
+                if w.0 != 0 {
+                    STATE.with_borrow_mut(|slot| {
+                        if let Some(s) = slot {
+                            s.pressed = None;
+                        }
+                    });
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
@@ -898,8 +903,6 @@ unsafe fn paint(hwnd: HWND) {
                     "Discard recording?".to_string()
                 } else {
                     status_text(&status, s.sound_enabled, s.bar_rect.w * 96 / s.scale.max(1) < 360)
-
-
                 };
                 let index = |action| match action {
                     Some(Action::Stop | Action::Answer(true, _)) => Some(0),
@@ -1160,7 +1163,7 @@ mod tests {
         status.sound_warning = Some("lost".into());
         for compact in [false, true] {
             let text = status_text(&status, true, compact);
-            assert!(text.contains("Paused") && text.contains("Sound lost") && text.contains("0:12"));
+            assert!(text.contains("Paused") && text.contains("Sound warning") && text.contains("0:12"));
             status.reason = Some(mdcap_model::recording::Reason::TargetMinimized);
             assert!(status_text(&status, true, compact).starts_with("Paused – window hidden"));
             status.reason = None;

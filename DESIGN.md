@@ -559,10 +559,25 @@ keeping a reference in view.
   five-minute run on this PC's device (Sound BlasterX G6) drifted +0.016 ppm against QPC. Still
   unexplained: a 384-frame hole in the device position when a tone starts, and one step in the
   clock offset.
-- **What the recorder must still do** (the spike does not): correct the rate smoothly, by
-  resampling slowly towards QPC, since the spike's 2 ms jumps would be heard as clicks; restart
-  the stream after a device or format change (the spike only keeps what it had); use a container
-  that can grow past 4 GB; and write the sound as it records, as the spike's file already does.
+- **Audio endpoint changes:** the recorder follows the Windows default render endpoint for
+  the Console role, the same role used for initial capture. A dedicated MTA thread owns
+  the loopback stream and its MMDevice and WASAPI session notification registrations.
+  Default changes, session disconnects and invalidated streams reopen on the current default.
+  If no default exists, device notifications wake the thread for another attempt. A failed
+  open with a transient error retries with a 250 ms to 5 s backoff, including while paused.
+  An unsupported mix format waits for a device notification. Setup waits up to 500 ms for
+  the first open. The video gate decides whether unavailable capture needs a warning and silence.
+  The audio worker keeps one 48 kHz stereo AAC encoder. It remixes by the endpoint's channel
+  layout and starts a fresh resampler and clock fit at the replacement rate. The old packet
+  end and the first usable replacement stamp measure the dropout on the common QPC timeline.
+  Silence already fed during the outage covers part of that same interval and advances the
+  same sample cursor. The tray shows one sound notice per take and reports missing system sound
+  when no endpoint opened. The meter returns when capture recovers.
+  Pausing keeps the AAC block and video IDR boundary. The endpoint may reopen in the background
+  and the audio worker uses the new format at resume, with paused time excluded.
+  A terminal close while running drains buffered AAC before reporting failure. Stop allows up to
+  500 ms for the final capture drain and close. A timeout produces a warning if the tail needed
+  silence padding. A recoverable WASAPI failure at the final drain uses the device-change warning.
 - **HDR:** on an HDR display the recording is SDR by default (converted as in
   [Colour and HDR](#colour-and-hdr)); "keep HDR" records HDR10 (10 bits, PQ, BT.2020).
   Followed windows currently use WGC's BGRA8 output. Measure HDR test cards and moves
