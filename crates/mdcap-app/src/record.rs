@@ -461,6 +461,10 @@ impl<W: Effects> Host<W> {
                 selection,
                 desired: DesiredState::Stopped,
             },
+            ui::Action::Pause | ui::Action::Resume => Command::SetDesired {
+                selection,
+                desired: if action == ui::Action::Pause { DesiredState::Paused } else { DesiredState::Running },
+            },
             ui::Action::Discard => Command::RequestDiscard { selection },
             ui::Action::Answer(confirm, confirmation) => Command::AnswerDiscard {
                 selection,
@@ -468,11 +472,6 @@ impl<W: Effects> Host<W> {
                 confirm,
             },
             ui::Action::Unavailable => unreachable!(),
-            #[cfg(test)]
-            ui::Action::ResumeForTest => Command::SetDesired {
-                selection,
-                desired: DesiredState::Running,
-            },
         };
         self.local_sequence += 1;
         let request = Request {
@@ -869,7 +868,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         let value = args.next().and_then(Result::ok);
         match (arg.as_deref(), value) {
             (Ok("--library"), Some(value)) => library = Some(PathBuf::from(value)),
-            (Ok("--instance"), Some(value)) => instance = Some(value),
+            (Ok("--instance"), Some(value)) if instance.is_none() && mdcap::args::valid_instance(&value) => instance = Some(value),
             (Ok("--stop-on-picker-loss"), Some(value)) if value == "1" => {
                 stop_on_picker_loss = true
             }

@@ -101,6 +101,18 @@ thread_local! {
     /// Requests from second starts, with the counter reading at their arrival, waiting to be
     /// served by the loop (never answered "failed" because the resident was busy).
     static REQUESTS: RefCell<VecDeque<(Request, u64)>> = const { RefCell::new(VecDeque::new()) };
+    static EDITOR_WAITERS: RefCell<Vec<mdcap_recorder_ipc::Signal>> = const { RefCell::new(Vec::new()) };
+}
+
+fn wake_editor_waiters() {
+    EDITOR_WAITERS.with(|waiters| for signal in waiters.borrow_mut().drain(..) { let _ = signal.set(); });
+}
+
+fn editor_ready(queued: bool, active: bool, capture: bool, connecting: bool) -> bool {
+    !(queued || active || capture || connecting)
+}
+fn editor_reply(ready: Option<bool>, register: impl FnOnce() -> bool) -> usize {
+    if ready.unwrap_or(true) { 1 } else if register() { 2 } else { 0 }
 }
 
 /// What the resident is started with.
@@ -535,6 +547,7 @@ impl App {
     /// Give the machine an event and carry out what it says, including the events that carrying
     /// it out produces (a start that fails, a write that fails). Log lines are only queued here.
     fn feed(&mut self, event: Event) {
+        let was_busy = self.standby.capture_pending();
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
             let standby_ready = matches!(event, Event::Ready(id) if self.standby.current() == Some(id) && self.standby.word() == "starting");
@@ -587,6 +600,7 @@ impl App {
                 self.start_recovery();
             }
         }
+        if was_busy && !self.standby.capture_pending() { wake_editor_waiters(); }
     }
 
     fn start_role(&mut self, role: Role) {
@@ -815,8 +829,13 @@ impl App {
                     self.log.line(&format!("recording stop failed: {error}"));
                     self.recording_notice("Could not stop the recording.");
                 }
+                super::recording::Event::ToggleFailed(error) => {
+                    self.log.line(&format!("recording pause/resume failed: {error}"));
+                    self.recording_notice("Could not pause or resume the recording.");
+                }
             }
             let active = self.recording.active();
+            if !active && !self.watcher.as_ref().is_some_and(|watcher| watcher.connecting()) { wake_editor_waiters(); }
             let timer_needed = self.recording.timer_needed();
             if timer_needed != timer_was_needed {
                 // SAFETY: this timer belongs to our hidden window.
@@ -1092,7 +1111,7 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
-        Request::Foreground(_) => false, // Handled synchronously in WM_COPYDATA.
+        Request::Foreground(_) | Request::EditorReady(_) => false, // Handled synchronously in WM_COPYDATA.
         Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
             if let Some(text) = crate::recording::completion_text(&request) {
                 app.completion_notice(text);
@@ -1112,9 +1131,11 @@ impl Resident {
     /// capture itself never does this: the hotkey path below writes one line to the child and
     /// takes no focus at all (rule 2).
     fn show_menu(hwnd: HWND) {
-        let Some((mut items, close_ms, recovered)) = with_app(|a| {
+        let Some((mut items, close_ms, recovered, displayed_toggle)) = with_app(|a| {
             let taken = super::backup_path().exists();
+            let displayed_toggle = a.recording.pause_action();
             let items = menu::build(&MenuState {
+                recording_toggle: displayed_toggle.as_ref().map(|(_, _, desired)| desired.clone()),
                 recording_can_stop: matches!(
                     a.recording.key_action(false, false),
                     crate::recording::KeyAction::Stop(..)
@@ -1125,7 +1146,7 @@ impl Resident {
                 standby: a.standby.word(),
             });
             let recovered = crate::recovery::recent(&a.recovered, a.recording.live_capture());
-            (items, a.menu_close_ms, recovered)
+            (items, a.menu_close_ms, recovered, displayed_toggle)
         }) else {
             return;
         };
@@ -1205,6 +1226,14 @@ impl Resident {
                 } else {
                     false
                 }
+            });
+            return;
+        }
+        if command == Command::ToggleRecording {
+            with_app(|a| {
+                a.recording.dispatch_displayed_toggle(displayed_toggle, |session, selection, desired| {
+                    if let Some(watcher) = &a.watcher { watcher.set_running(super::recording::Stop { session, selection }, desired); }
+                });
             });
             return;
         }
@@ -1455,6 +1484,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 on_request(hwnd, r, at);
             }
+            if with_app(|a| !a.recording.active() && !a.standby.capture_pending() && !a.watcher.as_ref().is_some_and(|w| w.connecting())).unwrap_or(false) { wake_editor_waiters(); }
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -1491,18 +1521,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ok = match request {
                 // Answered at once: the editor waits, suspended, until this returns, so the
                 // right to come to the front is handed on before its window exists.
-                Some(Request::Foreground(pid)) => APP_IMAGE.with(|image| {
+                Some(Request::Foreground(pid)) => usize::from(APP_IMAGE.with(|image| {
                     image
                         .borrow()
                         .as_deref()
                         .is_some_and(|expected| super::single::allow_app_foreground(pid, expected))
-                }),
+                })),
+                Some(Request::EditorReady(pid)) => {
+                    let queued = REQUESTS.with(|q| !q.borrow().is_empty());
+                    let ready = with_app(|a| {
+                        editor_ready(queued, a.recording.active(), a.standby.capture_pending(), a.watcher.as_ref().is_some_and(|watcher| watcher.connecting()))
+                    });
+                    editor_reply(ready, || {
+                        if let Ok(signal) = mdcap_recorder_ipc::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}")) {
+                            EDITOR_WAITERS.with(|waiters| waiters.borrow_mut().push(signal));
+                            true
+                        } else { false }
+                    })
+                },
                 Some(r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.
-                    unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok()
+                    usize::from(unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok())
                 }
-                None => false,
+                None => 0,
             };
             LRESULT(ok as isize)
         }
@@ -1583,6 +1625,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod recording_tip_tests {
     use super::*;
+    #[test]
+    fn editor_ready_refuses_each_kind_of_pending_capture() {
+        assert!(editor_ready(false, false, false, false));
+        assert!(!editor_ready(true, false, false, false));
+        assert!(!editor_ready(false, true, false, false));
+        assert!(!editor_ready(false, false, true, false));
+        assert!(!editor_ready(false, false, false, true));
+        assert_eq!(editor_reply(Some(false), || true), 2);
+        assert_eq!(editor_reply(Some(false), || false), 0);
+        assert_eq!(editor_reply(None, || panic!("unknown tray state must not wait")), 1);
+        assert_eq!(editor_reply(Some(true), || panic!("ready tray must not register")), 1);
+    }
     #[test]
     fn timer_update_contains_only_tooltip_flags() {
         let data = recording_tip_data(HWND::default(), "00:00:01");

@@ -528,6 +528,19 @@ fn finalization_can_discard_a_take_found_empty_on_disk() {
 }
 
 #[test]
+fn discard_confirmation_blocks_pause_and_resume_but_not_stop() {
+    for initially_paused in [false, true] {
+        let mut take = Fixture::new();
+        take.running();
+        if initially_paused { take.send(desire(DesiredState::Paused)).unwrap(); }
+        take.send(Command::RequestDiscard { selection: INITIAL }).unwrap();
+        let direction = if initially_paused { DesiredState::Running } else { DesiredState::Paused };
+        assert_eq!(take.send(desire(direction)), Err(ControlError::IllegalTransition));
+        assert_eq!(take.send(desire(DesiredState::Stopped)), Ok(Some(Effect::Stop)));
+    }
+}
+
+#[test]
 fn discard_requires_a_live_confirmation_and_settles_pending_creation() {
     let mut take = Fixture::new();
     let ask = Command::RequestDiscard { selection: INITIAL };

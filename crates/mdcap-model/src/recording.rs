@@ -693,6 +693,11 @@ impl Recorder {
             }
             SetDesired { selection, desired } => {
                 self.check_selection(selection)?;
+                if self.status.discard_confirmation.is_some()
+                    && matches!(desired, DesiredState::Running | DesiredState::Paused)
+                {
+                    return Err(IllegalTransition);
+                }
                 self.set_desired(desired)
             }
             RequestDiscard { selection } => {

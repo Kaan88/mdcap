@@ -221,7 +221,11 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Options, ()> {
         let mut value = || arguments.next().and_then(|value| value.into_string().ok());
         match flag.to_str() {
             Some("--library") => options.root = PathBuf::from(value().ok_or(())?),
-            Some("--instance") => options.instance = value(),
+            Some("--instance") if options.instance.is_none() => {
+                let instance = value().ok_or(())?;
+                if !mdcap::args::valid_instance(&instance) { return Err(()); }
+                options.instance = Some(instance);
+            }
             Some("--thumbnail") if id.is_none() && !retry => frame = true,
             Some("--id") if id.is_none() && !retry => {
                 id = value().and_then(|text| CaptureId::parse(&text))
@@ -259,26 +263,30 @@ fn complete(
     id: CaptureId,
     settings: &Settings,
     frame: &impl Fn(CaptureId) -> io::Result<()>,
-    editor: &impl Fn(CaptureId) -> io::Result<()>,
+    editor: &(impl Fn(CaptureId) -> io::Result<()> + Sync),
 ) -> io::Result<()> {
+    if !directory.join(THUMBNAIL).is_file() && let Err(error) = frame(id) {
+        log(root, &format!("{id}: thumbnail: {error}"));
+    }
     let mut held = None;
-    let mut notices = coordinate(
+    std::thread::scope(|scope| {
+      let worker = settings.editor.then(|| scope.spawn(|| editor(id)));
+      let mut notices = coordinate(
         &|line| log(root, &format!("{id}: {line}")),
-        settings.editor,
-        directory.join(THUMBNAIL).is_file(),
-        || frame(id),
-        || editor(id),
+        false,
+        true,
+        || Ok(()),
+        || Ok(()),
         || {
             let lock = held.insert(ExportLock::acquire(root)?);
             export(lock, root, directory, id, &settings.destination(root)?)
         },
-    );
-    for notice in notices.drain(..) {
-        notify(settings.instance.as_deref(), notice);
-    }
-    if let Some(lock) = held {
-        drain_exports(&lock, root, settings, Some(id))?;
-    }
+      );
+      for notice in notices.drain(..) { notify(settings.instance.as_deref(), notice); }
+      let result = if let Some(lock) = held { drain_exports(&lock, root, settings, Some(id)) } else { Ok(()) };
+      if let Some(worker) = worker && let Ok(Err(error)) = worker.join() { log(root, &format!("{id}: editor: {error}")); }
+      result
+    })?;
     Ok(())
 }
 
@@ -486,6 +494,37 @@ fn frame(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> {
 /// process of its own that inherits no handle. It is started suspended so the resident, which
 /// or this process can hand it the right to come to the foreground before its window exists.
 fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> {
+    // A completion can outlive its recorder. Wait until the resident has finished any later
+    // capture before starting an editor that may take foreground or appear in captured pixels.
+    let (_, title) = mdcap::args::names(instance);
+    let pid = std::process::id();
+    let signal = mdcap_capture::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30 * 60);
+    let resident = std::cell::Cell::new(None);
+    let deferred = match wait_for_editor(|| {
+        let window = mdcap::sys::single::find(&title, 0);
+        resident.set(window);
+        window.and_then(|window| mdcap::sys::single::send_result(window, &mdcap::args::Request::EditorReady(pid)))
+    }, || {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let resident_pid = resident.get().map_or(0, mdcap::sys::single::window_pid);
+        if left.is_zero() { return Ok(Some(false)); }
+        signal.wait_timeout_or_process_exit(resident_pid, left.as_millis().min(u128::from(u32::MAX - 1)) as u32)
+    })? {
+        Some(deferred) => deferred,
+        None => {
+            log(root, &format!("{id}: skipped automatic editor after 30 minute deferral"));
+            return Ok(());
+        }
+    };
+    if deferred {
+        let journal = std::fs::read(root.join("journal.txt"))?;
+        let replay = mdcap_model::journal::replay(&String::from_utf8_lossy(&journal));
+        if newer_finished_recording(&replay.captures, id) {
+            log(root, &format!("{id}: skipped older deferred editor"));
+            return Ok(());
+        }
+    }
     let arguments = [
         String::from(args::UI),
         String::from("--open"),
@@ -504,6 +543,20 @@ fn editor(root: &Path, id: CaptureId, instance: Option<&str>) -> io::Result<()> 
     }
     child.resume()
 }
+
+fn editor_is_busy(answer: Option<usize>) -> bool { answer == Some(2) }
+fn newer_finished_recording(captures: &[mdcap_model::journal::Capture], id: CaptureId) -> bool {
+    captures.iter().any(|c| c.kind == mdcap_model::journal::CaptureKind::Recording && c.finished.is_some() && c.id > id)
+}
+fn wait_for_editor(mut answer: impl FnMut() -> Option<usize>, mut wait: impl FnMut() -> io::Result<Option<bool>>) -> io::Result<Option<bool>> {
+    let mut deferred = false;
+    while editor_is_busy(answer()) {
+        deferred = true;
+        match wait()? { Some(true) => {}, Some(false) => return Ok(None), None => return Ok(Some(deferred)) }
+    }
+    Ok(Some(deferred))
+}
+
 
 /// Asks the resident to show a completion notice.
 fn notify(instance: Option<&str>, notice: Notice) {
