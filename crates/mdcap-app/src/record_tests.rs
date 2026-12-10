@@ -1263,11 +1263,6 @@ fn pipe_end_to_end() {
     pipe_exchange(&first, &mut reader, &mut picker, Command::Snapshot);
     assert!(startup.take(), "recorder startup must signal discovery");
 
-    // Connect/close spam does not stop the accept loop.
-    for _ in 0..50 {
-        drop(connect());
-    }
-
     let reply = pipe_exchange(
         &first,
         &mut reader,
@@ -1278,6 +1273,10 @@ fn pipe_end_to_end() {
         },
     );
     assert_eq!(reply.result, Ok(()));
+    // Connect/close spam does not stop the accept loop.
+    for _ in 0..50 {
+        drop(connect());
+    }
     // A tray can attach during aiming and receive the cancellation when the picker leaves.
     let second = connect();
     let mut watched = BufReader::new(PipeReader(second.clone()));
@@ -1302,7 +1301,6 @@ fn pipe_end_to_end() {
     };
     assert_eq!(cancelled.phase, Phase::Cancelled);
     assert_eq!(server.join().unwrap(), exit::OK);
-    drop(second);
     assert!(files(&root).is_empty());
     // The name is free again.
     assert!(mdcap_capture::claim_recorder(&mutex).unwrap().is_some());
@@ -1317,6 +1315,7 @@ fn pipe_end_to_end() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    drop(second);
 }
 
 #[test]
