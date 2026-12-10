@@ -303,11 +303,18 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
         return Err(uncertain("the selection and use state disagree"));
     }
     let picture = committed("picture").unwrap_or_default();
-    // The old publisher emitted this suffix only after successfully publishing exact.png.
+    // The old publisher recorded this field before the HDR asset status.
+    // An "exact.png failed" diagnostic names the file but commits no pixels.
+    let enhancement = picture
+        .rsplit_once("enhancement=exact.png")
+        .filter(|(before, _)| before.is_empty() || before.ends_with(' '))
+        .map(|(_, after)| after);
     let exact = match committed("picture_file") {
         Some("exact.png") => true,
-        None if picture.contains(" enhancement=exact.png hdr=") => true,
-        None if picture.contains(" enhancement=exact.png failed (") => {
+        None if enhancement.is_some_and(|after| after.is_empty() || after.starts_with(" hdr=")) => {
+            true
+        }
+        None if enhancement.is_some_and(|after| after.starts_with(" failed (")) => {
             return Err(uncertain("the enhanced screenshot could not be published"));
         }
         None | Some("original.png") => false,
@@ -401,6 +408,16 @@ pub fn verify_screenshot_output(root: &Path, source: &ScreenshotSource) -> io::R
     }
     if !current.capture.used {
         return Err(uncertain("no selection was confirmed for this screenshot"));
+    }
+    if !geometry.exact {
+        let committed = |key| field(loaded.capture.extras.used.iter().map(String::as_str), key);
+        // Older writers only recorded explicit coverage for repeated regions,
+        // which have no window rounding. Older ordinary crops lack that evidence.
+        if committed("selection_rounding").is_none() && committed("selection_coverage").is_none() {
+            return Err(uncertain(
+                "the durable original lacks confirmed corner geometry",
+            ));
+        }
     }
     ordinary_asset(
         current.directory()?,
@@ -665,10 +682,28 @@ mod tests {
                 "selection_piece=0000000000000001,96,-100,0,1,0,1,1",
             ],
         );
-        assert_eq!(
-            screenshot_picture(&entry).unwrap().rgba,
-            [99, 10, 20, 255, 0, 0, 0, 0, 99, 10, 20, 255]
+        let (image, source) = load_screenshot(&entry).unwrap();
+        assert_eq!(image.rgba, [99, 10, 20, 255, 0, 0, 0, 0, 99, 10, 20, 255]);
+        assert!(
+            verify_screenshot_output(&root.0, &source)
+                .unwrap_err()
+                .to_string()
+                .contains("confirmed corner geometry")
         );
+
+        let confirmed = shot(
+            &root,
+            3,
+            &[
+                "selection=-1,0,3,1",
+                "selection_piece=0000000000000001,96,-100,0,-1,0,1,1",
+                "selection_piece=0000000000000001,96,-100,0,1,0,1,1",
+                "selection_rounding=none",
+            ],
+        );
+        let (image, source) = load_screenshot(&confirmed).unwrap();
+        assert_eq!(image.rgba, [99, 10, 20, 255, 0, 0, 0, 0, 99, 10, 20, 255]);
+        assert!(verify_screenshot_output(&root.0, &source).is_ok());
     }
 
     #[test]
