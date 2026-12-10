@@ -635,6 +635,49 @@ fn pause_inside_aac_packet_is_rejected_and_retry_keeps_whole_packets() {
 }
 
 #[test]
+fn index_tail_keeps_the_written_aac_packet_that_can_straddle_a_checkpoint() {
+    let key = h264_key();
+    let aac = include_bytes!("../tests/fixtures/aac-lc.raw");
+    let write = |mut w: FragmentWriter| {
+        let mut file = w.push_video(key_at(&key, 0)).unwrap();
+        for block in 0..3 {
+            assert_eq!(w.push_audio(aac, active_time(block)), AudioOutcome::Accepted);
+        }
+        file.extend(
+            w.push_video(VideoSample {
+                cut_here: true,
+                ..key_at(&key, movie::to_100ns(1536, 48_000))
+            })
+            .unwrap(),
+        );
+        if !w.keep_full_index {
+            assert_eq!(w.written_audio_requests, [1024]);
+        }
+        assert_eq!(
+            w.checkpoint(movie::to_100ns(1792, 48_000)),
+            Err(Error::CheckpointInsideAudioPacket {
+                checkpoint: 1792,
+                packet_start: 1024,
+                packet_end: 2048,
+                retry_time_100ns: active_time(2),
+            })
+        );
+        file.extend(w.checkpoint(active_time(2)).unwrap());
+        if !w.keep_full_index {
+            assert!(w.written_audio_requests.is_empty());
+        }
+        file.extend(w.push_video(key_at(&key, active_time(4))).unwrap());
+        assert_eq!(apply_duration_patches(&mut w, &mut file), 1);
+        file.extend(w.finish(Some(active_time(5))));
+        file
+    };
+    assert_eq!(
+        write(h264_writer(true).with_index_tail()),
+        write(h264_writer(true))
+    );
+}
+
+#[test]
 fn queued_duplicates_and_committed_overlaps_count_as_dropped_audio() {
     let key = h264_key();
     let aac = include_bytes!("../tests/fixtures/aac-lc.raw");
