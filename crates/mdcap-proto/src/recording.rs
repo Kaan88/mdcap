@@ -180,6 +180,10 @@ pub fn encode_request(request: &Request) -> Result<String, FrameError> {
             line.field("cancel");
             line.field(attempt.0);
         }
+        Command::StopSelection { selection } => {
+            line.field("stop-selection");
+            line.selection(selection);
+        }
         Command::SetDesired {
             selection,
             ref desired,
@@ -659,6 +663,9 @@ impl<'line> Fields<'_, 'line> {
             }
             "cancel" => Command::Cancel {
                 attempt: AttemptId(self.number("attempt")?),
+            },
+            "stop-selection" => Command::StopSelection {
+                selection: self.selection()?,
             },
             "set-desired" => {
                 let selection = self.selection()?;

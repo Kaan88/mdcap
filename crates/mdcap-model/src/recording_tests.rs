@@ -258,17 +258,26 @@ fn stop_while_armed_checks_generation_at_the_recorder() {
     })
     .unwrap();
     assert_eq!(
-        take.send(desire(DesiredState::Stopped)),
+        take.send(Command::StopSelection { selection: INITIAL }),
         Err(ControlError::StaleSelection)
     );
     assert_eq!(
-        take.send(Command::SetDesired {
-            selection: current,
-            desired: DesiredState::Stopped
-        }),
+        take.send(Command::StopSelection { selection: current }),
         Ok(Some(Effect::CancelTarget))
     );
     assert_eq!(take.status().phase, Phase::Cancelled);
+}
+
+#[test]
+fn a_selection_stop_crossing_accept_stops_without_discarding() {
+    let mut take = Fixture::new();
+    take.arm();
+    take.accept();
+    assert_eq!(
+        take.send(Command::StopSelection { selection: INITIAL }),
+        Ok(Some(Effect::Stop))
+    );
+    assert_eq!(take.status().phase, Phase::Stopping);
 }
 
 #[test]

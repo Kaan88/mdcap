@@ -141,6 +141,10 @@ pub enum Command {
     Cancel {
         attempt: AttemptId,
     },
+    /// Cancel an unaccepted selection or stop it if Accept has already crossed.
+    StopSelection {
+        selection: Selection,
+    },
     SetDesired {
         selection: Selection,
         desired: DesiredState,
@@ -691,6 +695,15 @@ impl Recorder {
                     _ => Err(IllegalTransition),
                 }
             }
+            StopSelection { selection } => {
+                self.check_selection(selection)?;
+                if matches!(self.status.phase, Arming | Armed) {
+                    self.status.phase = Cancelled;
+                    Ok(Some(Effect::CancelTarget))
+                } else {
+                    self.set_desired(DesiredState::Stopped)
+                }
+            }
             SetDesired { selection, desired } => {
                 self.check_selection(selection)?;
                 if self.status.discard_confirmation.is_some()
@@ -742,10 +755,6 @@ impl Recorder {
         use DesiredState::*;
 
         let effect = match (self.status.phase, &desired) {
-            (Phase::Arming | Phase::Armed, Stopped) => {
-                self.status.phase = Phase::Cancelled;
-                Some(Effect::CancelTarget)
-            }
             (_, Unknown(_)) => return Err(ControlError::Unsupported),
             (Phase::Starting | Phase::Running | Phase::Paused, Stopped) => {
                 self.status.phase = Phase::Stopping;

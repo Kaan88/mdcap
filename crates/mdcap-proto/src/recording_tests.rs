@@ -116,6 +116,9 @@ fn every_recorder_command_round_trips() {
         Command::Cancel {
             attempt: SELECTION.attempt,
         },
+        Command::StopSelection {
+            selection: SELECTION,
+        },
         Command::RequestDiscard {
             selection: SELECTION,
         },

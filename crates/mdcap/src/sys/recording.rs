@@ -185,12 +185,11 @@ impl StopRequest {
             Phase::Arming | Phase::Armed if follows_attempt => Some(Command::Cancel {
                 attempt: selection.attempt,
             }),
-            Phase::Arming | Phase::Armed | Phase::Starting | Phase::Running | Phase::Paused => {
-                Some(Command::SetDesired {
-                    selection,
-                    desired: DesiredState::Stopped,
-                })
-            }
+            Phase::Arming | Phase::Armed => Some(Command::StopSelection { selection }),
+            Phase::Starting | Phase::Running | Phase::Paused => Some(Command::SetDesired {
+                selection,
+                desired: DesiredState::Stopped,
+            }),
             _ => None,
         }
     }
@@ -630,9 +629,8 @@ mod tests {
         status.phase = Phase::Armed;
         assert_eq!(
             menu.command(&status),
-            Some(Command::SetDesired {
+            Some(Command::StopSelection {
                 selection: stop.selection,
-                desired: DesiredState::Stopped,
             })
         );
         status.selection.as_mut().unwrap().generation += 1;
