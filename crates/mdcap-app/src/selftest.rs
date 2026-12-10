@@ -384,7 +384,7 @@ pub(crate) fn run(case: Option<&std::ffi::OsStr>) -> i32 {
     let result = match case {
         None => check(),
         Some(case) if case == "record_picker" => {
-            selftest_folder().and_then(|root| record_picker(&root))
+            run_record_picker(&std::env::temp_dir(), record_picker)
         }
         Some(_) => {
             eprintln!("usage: mdcap-app --selftest [record_picker]");
@@ -398,6 +398,26 @@ pub(crate) fn run(case: Option<&std::ffi::OsStr>) -> i32 {
             1
         }
     }
+}
+
+fn run_record_picker(temp: &Path, check: impl FnOnce(&Path) -> ResultBox<()>) -> ResultBox<()> {
+    let tick = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let folder = temp.join(format!("mdcap-record-picker-{}-{tick}", std::process::id()));
+    fs::create_dir(&folder)?;
+    println!("Test files: {}", folder.display());
+    check(&folder)
+}
+
+#[test]
+fn standalone_record_picker_uses_the_supplied_temp_directory() {
+    let temp = std::env::temp_dir();
+    run_record_picker(&temp, |folder| {
+        assert_eq!(folder.parent(), Some(temp.as_path()));
+        assert!(folder.is_dir());
+        fs::remove_dir(folder)?;
+        Ok(())
+    })
+    .unwrap();
 }
 
 fn selftest_folder() -> ResultBox<PathBuf> {

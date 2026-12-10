@@ -15,6 +15,59 @@ function Get-ProductRecordStandby([string]$Resident, [string]$Name) {
     return [int]$standby.Groups[1].Value
 }
 
+function Stop-ProductRecordResident($Process, [string]$Resident, [string]$App, [string]$ResidentLog) {
+    while (!$Process.HasExited) {
+        try {
+            Invoke-BatchCommand $Resident @('--quit')
+            if ($Process.WaitForExit(5000)) { return }
+            throw "Resident PID $($Process.Id) has not exited."
+        } catch {
+            if ($Process.HasExited) { return }
+            Write-Warning $_.Exception.Message
+        }
+
+        $recorder = @(Get-CimInstance Win32_Process -Filter "Name='mdcap-app.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.SessionId -eq $Process.SessionId -and $_.ExecutablePath -eq $App -and
+                $_.CommandLine -match '\srecord\s+--library\s'
+            })
+        if ($recorder.Count -eq 1) {
+            Write-Host "Stop the take in recorder PID $($recorder[0].ProcessId) using its recording bar."
+        } else {
+            Write-Host "Cancel any open picker or wait for publishing in the mdcap session for resident PID $($Process.Id)."
+        }
+        if (Test-Path -LiteralPath $ResidentLog -PathType Leaf) {
+            $accepted = Get-Content -LiteralPath $ResidentLog -ErrorAction SilentlyContinue |
+                Select-String 'capture done: id=\S+ outcome=recording-started' |
+                Select-Object -Last 1
+            if ($accepted) { Write-Host "Last accepted take in the resident log $($accepted.Line)" }
+        }
+        if ((Read-Host 'Press Enter after stopping or cancelling to retry graceful quit, or type abort if cleanup is blocked') -eq 'abort') {
+            throw "Could not verify shutdown of resident PID $($Process.Id)."
+        }
+    }
+}
+
+function Confirm-ProductRecordCase([string]$Name) {
+    $observed = Read-Host 'Wait for rearm and any expected copy. Leave the automatic editor open. Type failed if the requested Stop failed, otherwise press Enter'
+    if ($observed -eq 'failed') { throw "$Name did not stop by the requested control." }
+}
+
+function Invoke-ProductRecordWithCleanup([scriptblock]$Action, [scriptblock]$Cleanup) {
+    $failed = $false
+    try { & $Action }
+    catch {
+        $failed = $true
+        throw
+    } finally {
+        try { & $Cleanup }
+        catch {
+            if (!$failed) { throw }
+            Write-Warning "Product recording cleanup failed after the first error. $($_.Exception.Message)"
+        }
+    }
+}
+
 function Invoke-ProductRecordRoute {
     if ($env:MDCAP_TEST_ARGS) { throw 'Clear MDCAP_TEST_ARGS for the product route.' }
     $root = Join-Path $env:LOCALAPPDATA 'mdcap\library'
@@ -42,7 +95,7 @@ function Invoke-ProductRecordRoute {
     )
 
     $process = Start-Process -FilePath $resident -PassThru -WindowStyle Hidden
-    try {
+    Invoke-ProductRecordWithCleanup {
         Write-Host 'Use the checklist in docs/live-batch.md. Start and stop from the tray or physical hotkeys as prompted.'
         [void](Read-Host 'Verify the configured keys are held and take the baseline region screenshot before continuing')
         $standby = Get-ProductRecordStandby $resident 'baseline'
@@ -53,7 +106,7 @@ function Invoke-ProductRecordRoute {
                 ForEach-Object FullName)
             $oldLogCount = @(Get-Content -LiteralPath $residentLog).Count
             Write-Host "[$name] $($case.Steps)"
-            [void](Read-Host 'Wait for the tray to rearm and the expected copy to finish. Leave the automatic editor open and press Enter')
+            Confirm-ProductRecordCase $name
 
             $nextStandby = Get-ProductRecordStandby $resident $name
             if ($nextStandby -eq $standby) { throw "$name did not start a fresh standby helper." }
@@ -136,10 +189,10 @@ function Invoke-ProductRecordRoute {
             $editor.CommandLine | Set-Content -LiteralPath (Join-Path $itemPath "$name-editor.txt") -Encoding UTF8
         }
         [void](Read-Host 'Take the post-recording screenshot, complete the remaining hand checks and close the editors')
-        Set-StageOutcome REVIEW 'Verified route logs, standby rearm, recording IDs, MP4 decode, Videos copies and editor command lines. Record the physical input, focus, controls, playback and lifecycle hand checks.'
-    } finally {
+        Set-StageOutcome REVIEW 'Verified start logs, standby rearm, recording IDs, MP4 decode, Videos copies and editor command lines. Stop effectiveness by source is an operator observation. Record focus, controls, playback and lifecycle hand checks.'
+    } {
         try {
-            if (!$process.HasExited) { Invoke-BatchCommand $resident @('--quit') }
+            Stop-ProductRecordResident $process $resident $app $residentLog
         } finally { $process.Dispose() }
     }
 }

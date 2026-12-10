@@ -203,6 +203,32 @@ Assert-Equal ($product.Phase -join ',') 'product-record,product-record' 'product
 Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product-route' 'scripted picker precedes the product route'
 
 & {
+    $WarningPreference = 'SilentlyContinue'
+    $steps = [Collections.Generic.List[string]]::new()
+    function Invoke-BatchCommand($Exe, $Arguments) {
+        $steps.Add(($Arguments -join ' '))
+        if ($steps.Count -eq 1) { throw 'Quit refused during recording' }
+    }
+    function Get-CimInstance {
+        [CmdletBinding()] param($ClassName, $Filter)
+        [pscustomobject]@{ SessionId = 3; ExecutablePath = 'fixturemdcap-app.exe'; CommandLine = 'mdcap-app.exe record --library fixture'; ProcessId = 24 }
+    }
+    function Read-Host($Prompt) { $steps.Add('operator stopped identified take') }
+    $resident = [pscustomobject]@{ HasExited = $false; SessionId = 3; Id = 22 }
+    $resident | Add-Member ScriptMethod WaitForExit { param($Timeout) $this.HasExited = $true; $true }
+    Stop-ProductRecordResident $resident 'fixturemdcap.exe' 'fixturemdcap-app.exe' 'missing-fixture.log'
+    Assert-Equal ($steps -join ',') '--quit,operator stopped identified take,--quit' 'busy resident retries quit after operator Stop'
+    Assert-Equal $resident.HasExited $true 'cleanup waits for the launched resident to exit'
+
+    function Read-Host($Prompt) { 'failed' }
+    $first = $null
+    try {
+        Invoke-ProductRecordWithCleanup { Confirm-ProductRecordCase 'key-window-key' } { throw 'cleanup failure' }
+    } catch { $first = $_.Exception.Message }
+    Assert-Equal $first 'key-window-key did not stop by the requested control.' 'failed Stop remains the first error when cleanup fails'
+}
+
+& {
     function Get-ItemProperty {
         [CmdletBinding()] param([string]$LiteralPath)
         switch -Wildcard ($LiteralPath) {

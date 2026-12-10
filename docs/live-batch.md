@@ -82,7 +82,8 @@ leaves the 30-minute take off.
 
 The `record_picker` stage runs `mdcap-app --selftest record_picker`, which
 uses a named recorder and scripted region acceptance and cancellation. It
-checks the Done outcome and focus. The existing regression, R19c and R26
+checks the Done outcome and focus and writes its artifacts under the task's
+temporary directory. The existing regression, R19c and R26
 stages cover recorder controls, deferred editors and failure paths.
 
 Run the product stage from a fresh disposable laptop Windows account with
@@ -123,24 +124,35 @@ library and Videos known folder. Keep test environment overrides cleared.
   baseline, and inspect the resident log's `pixels_ms` and `visible_ms` for
   standby timing before and after recording. Play the resulting MP4 in
   Windows Media Player and Edge and check picture and sound.
-- [ ] Check early Stop while the picker is arming and across Accept. Check
+- [ ] Press the Record key again before the watcher attaches, then repeat
+  across Accept as the picker closes and standby rearms. Confirm that the
+  same attempt cancels or stops and a second picker never opens. Check
   a Stop menu left open over a superseded take and confirm its command
   cannot stop the next one. Check watcher reconnect and tray/key Stop
   with controls unavailable, or the recorder's existing failsafe if both
   paths are lost. Cover recorder-busy refusal, missing media support and
   start refusal on low space using controlled laptop setups. Use the
   existing named R26 disk cases for deterministic disk coverage.
+- [ ] Exercise failed-stage cleanup in the disposable profile. At a case
+  prompt, report `failed` while the take is still running. Stop it with
+  the bar when cleanup identifies the recorder, then verify the batch
+  reports the original case failure and the launched resident has exited.
 
 The product harness saves resident log excerpts and standby status per
-case. It checks recorded start routes, the tray and hotkey Stop log entries,
+case. It checks recorded start routes, delivered tray and hotkey input,
 picker retirement, a fresh ready standby PID, one
 Created/Finished ID and one byte-identical journaled Videos copy per
 successful take, full MP4 decode, and the automatic editor command line
 for the matching ID. The back-to-back case verifies both clips and the
 newest editor. Cancel must report Done(Cancelled) with no new recording
-or Videos copy. Physical input, focus, control exclusion, player behavior,
-failure and shell lifecycle checks remain operator observations and the
-stage stays REVIEW. Record those observations alongside the stage results.
+or Videos copy. The input log shows delivery of the key or menu selection.
+The operator verifies whether the requested control actually stopped the take.
+If it failed, enter `failed` at the prompt before using another control. On
+failure the batch preserves the first error and checks that the launched
+resident exits, prompting the operator to stop any active take before retrying
+graceful quit. Physical input, focus, control exclusion, player behavior,
+failure and shell lifecycle checks remain operator observations. The stage
+stays REVIEW. Record those observations alongside the stage results.
 
 ### Laptop through SSH
 
