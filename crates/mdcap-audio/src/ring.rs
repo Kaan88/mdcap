@@ -194,6 +194,11 @@ impl Ring {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub fn notify_capture_change_for_test(&self) {
+        self.notify_capture_change();
+    }
+
     pub fn is_closed(&self) -> bool {
         self.lock().closed
     }

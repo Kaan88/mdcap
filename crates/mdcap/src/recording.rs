@@ -413,7 +413,7 @@ impl RecordingView {
 
 fn sound_notice(detail: &str) -> (u8, Notice) {
     if detail == DEVICE_SOUND_WARNING {
-        (10, Notice { text: detail.into(), detail: None })
+        (9, Notice { text: detail.into(), detail: None })
     } else {
         (9, Notice {
             text: "System sound is missing or incomplete in this recording.".into(),
@@ -424,6 +424,18 @@ fn sound_notice(detail: &str) -> (u8, Notice) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recoverable_and_permanent_sound_notices_share_one_key_per_take() {
+        let mut view = RecordingView::default();
+        let mut current = status(Phase::Finalizing);
+        current.sound_warning = Some(DEVICE_SOUND_WARNING.into());
+        assert_eq!(view.update(current.clone(), 0).unwrap().text, DEVICE_SOUND_WARNING);
+        current.phase = Phase::Finished;
+        current.sequence += 1;
+        current.sound_warning = Some("No system sound endpoint opened".into());
+        assert!(view.update(current, 1).is_none());
+    }
+
     #[test]
     fn r16b_window_pause_has_a_tip_and_one_notice() {
         let mut view = RecordingView::default();

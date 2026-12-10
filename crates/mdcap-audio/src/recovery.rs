@@ -1,6 +1,6 @@
 use crate::{
     AudioResult, EndpointFormat, Entry, Level, Ring,
-    loopback::{ComGuard, EndGuard, Endpoint},
+    loopback::{ComGuard, EndGuard, Endpoint, UnsupportedMixFormat},
 };
 use std::sync::{
     Arc, Mutex, PoisonError,
@@ -54,14 +54,24 @@ pub enum FirstOpen {
     TimedOut,
 }
 
+pub const FINAL_CAPTURE_WAIT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalCaptureIssue {
+    DeviceChanged,
+    TimedOut,
+}
+
 struct Shared {
     stop: Event,
     stopping: AtomicBool,
     changed: Arc<AtomicBool>,
     available: Arc<AtomicBool>,
+    opened: Arc<AtomicBool>,
     level: Arc<Level>,
     ring: Ring,
     failure: Arc<Mutex<Option<String>>>,
+    final_issue: Mutex<Option<FinalCaptureIssue>>,
     #[cfg(feature = "test-hooks")]
     fail_final_drain: AtomicBool,
 }
@@ -73,9 +83,11 @@ impl Shared {
             stopping: AtomicBool::default(),
             changed: Arc::default(),
             available: Arc::default(),
+            opened: Arc::default(),
             level: Arc::default(),
             ring: Ring::new(crate::RATE as usize * 20),
             failure: Arc::default(),
+            final_issue: Mutex::default(),
             #[cfg(feature = "test-hooks")]
             fail_final_drain: AtomicBool::default(),
         })
@@ -89,6 +101,11 @@ impl Shared {
 
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
+    }
+
+    fn mark_open(&self) {
+        self.opened.store(true, Ordering::Release);
+        self.available.store(true, Ordering::Release);
     }
 
     fn capture_ended(&self, result: &AudioResult<()>) {
@@ -114,13 +131,27 @@ impl RecoveringLoopback {
     /// Exercise the recorder's real AAC worker with a controllable ring and no audio device.
     #[cfg(feature = "test-hooks")]
     pub fn silent_test_capture() -> AudioResult<Self> {
-        Self::spawn(|worker, ready| {
-            worker.available.store(true, Ordering::Release);
-            let _ = ready.send(FirstOpen::Ready);
+        Self::test_capture(|| true, || {})
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn test_capture(
+        open: impl FnOnce() -> bool + Send + 'static,
+        close: impl FnOnce() + Send + 'static,
+    ) -> AudioResult<Self> {
+        Self::spawn(move |worker, ready| {
+            let outcome = if open() {
+                worker.mark_open();
+                FirstOpen::Ready
+            } else {
+                FirstOpen::Unavailable
+            };
+            let _ = ready.send(outcome);
             let result = unsafe { WaitForMultipleObjects(&[*worker.stop.0], false, INFINITE) };
             if result != WAIT_OBJECT_0 {
                 return Err(windows::core::Error::from_thread().into());
             }
+            close();
             Ok(())
         })
     }
@@ -146,14 +177,13 @@ impl RecoveringLoopback {
     pub fn await_first_open(&self, timeout: Duration) -> FirstOpen {
         match self.first_open.recv_timeout(timeout) {
             Ok(outcome) => outcome,
-            Err(error) => {
-                self.shared.warn();
-                match error {
-                    mpsc::RecvTimeoutError::Timeout => FirstOpen::TimedOut,
-                    mpsc::RecvTimeoutError::Disconnected => FirstOpen::Unavailable,
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => FirstOpen::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => FirstOpen::Unavailable,
         }
+    }
+
+    pub fn warn(&self) {
+        self.shared.warn();
     }
 
     pub fn level(&self) -> Arc<Level> {
@@ -171,6 +201,18 @@ impl RecoveringLoopback {
 
     pub fn available(&self) -> Arc<AtomicBool> {
         self.shared.available.clone()
+    }
+
+    pub fn opened(&self) -> Arc<AtomicBool> {
+        self.shared.opened.clone()
+    }
+
+    pub fn final_issue(&self) -> Option<FinalCaptureIssue> {
+        *self
+            .shared
+            .final_issue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(feature = "test-hooks")]
@@ -220,6 +262,22 @@ trait Capture {
 fn finish_capture(capture: &mut impl Capture, shared: &Shared) -> AudioResult<()> {
     let drain = capture.final_drain();
     let stop = capture.close();
+    let mut errors = drain.as_ref().err().into_iter().chain(stop.as_ref().err());
+    let issue = if stop.is_ok()
+        && drain
+            .as_ref()
+            .is_err_and(|e| e.code() == windows::core::HRESULT::from_win32(ERROR_TIMEOUT.0))
+    {
+        Some(FinalCaptureIssue::TimedOut)
+    } else if (drain.is_err() || stop.is_err()) && errors.all(recoverable) {
+        Some(FinalCaptureIssue::DeviceChanged)
+    } else {
+        None
+    };
+    *shared
+        .final_issue
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = issue;
     let result = match (drain, stop) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(drain), Ok(())) => Err(format!("final packet drain failed: {drain}").into()),
@@ -232,6 +290,22 @@ fn finish_capture(capture: &mut impl Capture, shared: &Shared) -> AudioResult<()
     // unregistering the take-wide MMDevice notification client.
     shared.capture_ended(&result);
     result
+}
+
+fn recoverable(error: &windows::core::Error) -> bool {
+    matches!(
+        error.code(),
+        AUDCLNT_E_DEVICE_INVALIDATED
+            | AUDCLNT_E_RESOURCES_INVALIDATED
+            | AUDCLNT_E_SERVICE_NOT_RUNNING
+    )
+}
+
+fn unsupported(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<UnsupportedMixFormat>()
+        || error
+            .downcast_ref::<windows::core::Error>()
+            .is_some_and(|error| error.code() == AUDCLNT_E_UNSUPPORTED_FORMAT)
 }
 
 fn recover(
@@ -259,7 +333,7 @@ fn recover(
                     generation,
                     format: Some(format),
                 });
-                shared.available.store(true, Ordering::Release);
+                shared.mark_open();
                 missing = false;
                 backoff = initial_backoff;
                 if let Some(ready) = ready.take() {
@@ -272,7 +346,9 @@ fn recover(
                     // A successful first retry can coalesce the missing marker, but
                     // its generation still identifies the initial outage.
                     generation += 1;
-                    shared.warn();
+                    if shared.opened.load(Ordering::Acquire) {
+                        shared.warn();
+                    }
                     shared.ring.push(Entry::Endpoint {
                         generation,
                         format: None,
@@ -282,7 +358,9 @@ fn recover(
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(FirstOpen::Unavailable);
                 }
-                if let Err(error) = unavailable {
+                if let Err(error) = unavailable.as_ref()
+                    && !unsupported(error.as_ref())
+                {
                     eprintln!("record: reopening loopback in {backoff:?} ({error})");
                     let delay = backoff;
                     backoff = (backoff * 2).min(max_backoff);
@@ -298,13 +376,7 @@ fn recover(
             match capture.wait(retry)? {
                 Wake::Packets => match capture.drain() {
                     Ok(()) => continue,
-                    Err(error)
-                        if matches!(
-                            error.code(),
-                            AUDCLNT_E_DEVICE_INVALIDATED
-                                | AUDCLNT_E_RESOURCES_INVALIDATED
-                                | AUDCLNT_E_SERVICE_NOT_RUNNING
-                        ) => {}
+                    Err(error) if recoverable(&error) => {}
                     Err(error) => return Err(error.into()),
                 },
                 Wake::Reopen => {
@@ -368,7 +440,12 @@ impl IMMNotificationClient_Impl for Notifications_Impl {
         Ok(())
     }
 
-    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, key: &PROPERTYKEY) -> windows::core::Result<()> {
+        if key.fmtid == PKEY_AudioEngine_DeviceFormat.fmtid
+            && key.pid == PKEY_AudioEngine_DeviceFormat.pid
+        {
+            self.0.signal();
+        }
         Ok(())
     }
 }
@@ -562,7 +639,7 @@ impl Capture for Wasapi<'_> {
             ));
         }
         if let Some(stream) = &mut self.stream {
-            let deadline = Instant::now() + Duration::from_millis(20);
+            let deadline = Instant::now() + FINAL_CAPTURE_WAIT;
             while !stream
                 .endpoint
                 .drain(&self.shared.level, &self.shared.ring)?
@@ -606,7 +683,7 @@ mod tests {
 
     struct Fake<'a> {
         ring: &'a Ring,
-        devices: VecDeque<Result<Option<MixFormat>, &'static str>>,
+        devices: VecDeque<AudioResult<Option<MixFormat>>>,
         wakes: VecDeque<Wake>,
         waits: Vec<Option<Duration>>,
         formats: VecDeque<u32>,
@@ -677,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn first_open_timeout_keeps_capture_alive_and_latches_a_warning() {
+    fn first_open_timeout_keeps_capture_alive_without_a_warning() {
         let (release, blocked) = mpsc::channel();
         let capture = RecoveringLoopback::spawn(move |worker, ready| {
             blocked.recv()?;
@@ -697,7 +774,7 @@ mod tests {
         let warned = capture.changed().load(Ordering::Acquire);
         release.send(()).unwrap();
         assert_eq!(readiness, FirstOpen::TimedOut);
-        assert!(warned);
+        assert!(!warned);
         assert_eq!(
             capture.await_first_open(Duration::from_secs(1)),
             FirstOpen::Ready
@@ -724,15 +801,15 @@ mod tests {
         let mut fake = Fake {
             ring: &shared.ring,
             devices: [
-                Err("device in use"),
-                Err("service starting"),
-                Err("service starting"),
-                Err("service starting"),
-                Err("service starting"),
-                Err("service starting"),
-                Err("service starting"),
+                Err("device in use".into()),
+                Err("service starting".into()),
+                Err("service starting".into()),
+                Err("service starting".into()),
+                Err("service starting".into()),
+                Err("service starting".into()),
+                Err("service starting".into()),
                 Ok(None),
-                Err("Initialize failed"),
+                Err("Initialize failed".into()),
                 Ok(Some(stereo)),
             ]
             .into(),
@@ -797,8 +874,72 @@ mod tests {
         assert!(failure.contains("final packet drain failed"), "{failure}");
         assert!(failure.contains("WASAPI Stop failed"), "{failure}");
         assert_eq!(
+            *shared.final_issue.lock().unwrap(),
+            Some(FinalCaptureIssue::DeviceChanged)
+        );
+        assert_eq!(
             fake.closed, 1,
             "stop must run even if the final drain fails"
+        );
+    }
+
+    #[test]
+    fn unsupported_format_disarms_retries_until_the_next_notification() {
+        let shared = Shared::new().unwrap();
+        let supported = MixFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: 32,
+            float: true,
+            channel_mask: 0,
+        };
+        let unsupported_mix = MixFormat {
+            bits: 8,
+            ..supported
+        };
+        let mut fake = Fake {
+            ring: &shared.ring,
+            devices: [
+                Err("service starting".into()),
+                Err(UnsupportedMixFormat(unsupported_mix).into()),
+                Err(windows::core::Error::from(AUDCLNT_E_UNSUPPORTED_FORMAT).into()),
+                Err("device in use".into()),
+                Ok(Some(supported)),
+            ]
+            .into(),
+            wakes: [
+                Wake::Reopen,
+                Wake::Reopen,
+                Wake::Reopen,
+                Wake::Reopen,
+                Wake::Stop,
+            ]
+            .into(),
+            waits: Vec::new(),
+            formats: VecDeque::new(),
+            open: None,
+            invalidated: false,
+            closed: 0,
+            stop_on_close: None,
+            stop_error: None,
+        };
+        let (ready, outcome) = mpsc::channel();
+        recover(&mut fake, &shared, Some(ready)).unwrap();
+        assert_eq!(outcome.try_recv(), Ok(FirstOpen::Unavailable));
+        assert_eq!(
+            fake.waits,
+            [
+                Some(Duration::from_millis(250)),
+                None,
+                None,
+                Some(Duration::from_millis(250)),
+                None,
+            ]
+        );
+        assert!(shared.opened.load(Ordering::Acquire));
+        assert!(
+            !shared.changed.load(Ordering::Acquire),
+            "recovered before the gate"
         );
     }
 

@@ -123,7 +123,11 @@ pub(super) struct Pipeline {
 impl Pipeline {
     pub(super) fn set_paused_waker(&mut self, wake: impl Fn() + Clone + Send + 'static) {
         self.output.set_file_waker(wake.clone());
-        if let Some(audio) = &self.audio {
+        Self::wake_on_paused_audio(self.audio.as_ref(), wake);
+    }
+
+    fn wake_on_paused_audio(audio: Option<&Audio>, wake: impl Fn() + Clone + Send + 'static) {
+        if let Some(audio) = audio {
             audio.wake_on_capture_event(wake);
         }
     }
@@ -600,7 +604,7 @@ impl CapturePipeline for Pipeline {
                 Err(reason) => self.lose_sound(reason),
             }
             if audio.device_changed() {
-                self.sound_lost.device_changed();
+                self.sound_lost.device_changed(audio.opened());
             }
         }
         self.report_audio_warning(notify);
@@ -922,8 +926,10 @@ impl Pipeline {
     }
 
     pub(super) fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
-        if self.audio.as_ref().is_some_and(Audio::device_changed) {
-            self.sound_lost.device_changed();
+        if let Some(audio) = &self.audio
+            && audio.device_changed()
+        {
+            self.sound_lost.device_changed(audio.opened());
         }
         if let Some(reason) = self.sound_lost.report() {
             let detail = match reason {
@@ -1123,6 +1129,16 @@ fn border_warning(border: &BorderOutcome) -> Option<Reason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_window_audio_registration_wakes_on_device_change_without_closing() {
+        let (audio, _packets, _gate) = audio::fake_audio();
+        let (wake, woken) = std::sync::mpsc::channel();
+        Pipeline::wake_on_paused_audio(Some(&audio), move || wake.send(()).unwrap());
+        audio.notify_change();
+        assert_eq!(woken.try_recv(), Ok(()));
+        assert!(!audio.capture_ended());
+    }
 
     #[test]
     fn resume_restarts_audio_progress_timeout_after_a_long_pause() {

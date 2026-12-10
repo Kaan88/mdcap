@@ -265,6 +265,17 @@ pub(super) struct Endpoint {
     last_delivery: Instant,
 }
 
+#[derive(Debug)]
+pub(super) struct UnsupportedMixFormat(pub MixFormat);
+
+impl std::fmt::Display for UnsupportedMixFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unsupported mix format {:?}", self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedMixFormat {}
+
 impl Endpoint {
     pub(super) fn open(device: &windows::Win32::Media::Audio::IMMDevice) -> AudioResult<Self> {
         unsafe {
@@ -273,6 +284,10 @@ impl Endpoint {
             // The mix format is used as it is: no conversion by the engine.
             let wf = client.GetMixFormat()?;
             let fmt = mix_format(wf);
+            if !fmt.supported() {
+                CoTaskMemFree(Some(wf.cast()));
+                return Err(UnsupportedMixFormat(fmt).into());
+            }
             let init = client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -283,9 +298,6 @@ impl Endpoint {
             );
             CoTaskMemFree(Some(wf.cast()));
             init?;
-            if !fmt.supported() {
-                return Err(format!("unsupported mix format {fmt:?}").into());
-            }
             let mut period = 0i64;
             client.GetDevicePeriod(Some(&mut period), None)?;
             let period = Duration::from_nanos(period.max(1) as u64 * 100);
