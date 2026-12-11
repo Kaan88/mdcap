@@ -126,6 +126,12 @@ impl Options {
             || matches!(self.sound, Sound::Application(process) if process.pid == 0 || process.created_at == 0))
     }
 
+    /// Whether the options ask only for what this release records: H.264 without HDR. The
+    /// recorder's wire parser refuses anything else.
+    pub fn is_release_format(&self) -> bool {
+        self.codec == Codec::H264 && !self.keep_hdr
+    }
+
     pub(crate) fn validate_for(&self, window: bool) -> Result<(), ControlError> {
         if self.keep_hdr && self.codec == Codec::H264 {
             Err(ControlError::HdrNeedsCodec)

@@ -838,7 +838,7 @@ impl<'line> Fields<'_, 'line> {
         let Some(frame_rate) = FrameRate::parse(self.required_word("frame_rate")?) else {
             return Ok(None);
         };
-        Ok(Some(Options {
+        let options = Options {
             codec,
             frame_rate,
             constant_frame_rate: self.boolean("constant_frame_rate")?,
@@ -852,7 +852,12 @@ impl<'line> Fields<'_, 'line> {
                 "region-application" => Sound::RegionApplication,
                 _ => return Ok(None),
             },
-        }))
+        };
+        // This release records H.264 without HDR only. Any sender (the picker never asks for
+        // more) gets the same answer as for a request this build does not know: `unsupported`.
+        // It is refused rather than downgraded, so nobody gets a file other than the one asked
+        // for. The AV1, HEVC and HDR10 code stays below this point for later releases.
+        Ok(options.is_release_format().then_some(options))
     }
 
     fn status(&mut self) -> Result<Status, ProtoError> {
