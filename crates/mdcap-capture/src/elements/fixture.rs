@@ -57,6 +57,8 @@ pub struct LiveFixture<'a> {
     pub cover: Rect,
     /// Whether the scan may offer controls at all in this scenario.
     pub controls: bool,
+    /// Which run this is, for the test's messages.
+    pub scenario: Scenario,
     /// Where the third button was at the freeze, and where it has been moved to since.
     pub moved: (Rect, Rect),
 }
@@ -214,9 +216,10 @@ pub fn with_live_fixture(scenario: Scenario, check: impl FnOnce(LiveFixture<'_>)
         repaint();
         let moved_to = clipped_rect(native_rect(moving), frame).unwrap();
         assert_ne!(moved_from, moved_to);
+        let mut newcomer = None;
         if scenario == Scenario::WindowInFront {
             // Owned by the fixture window, so it sits in front of it and dies with it.
-            let newcomer = CreateWindowExW(
+            let window = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 class,
                 w!("Element test newcomer"),
@@ -231,12 +234,29 @@ pub fn with_live_fixture(scenario: Scenario, check: impl FnOnce(LiveFixture<'_>)
                 None,
             )
             .unwrap();
-            SetWindowPos(newcomer, Some(HWND_TOP), 0, 0, 0, 0, top).unwrap();
+            SetWindowPos(window, Some(HWND_TOP), 0, 0, 0, 0, top).unwrap();
             DwmFlush().unwrap();
             let mut placed = RECT::default();
-            GetWindowRect(newcomer, &mut placed).unwrap();
+            GetWindowRect(window, &mut placed).unwrap();
             assert!(placed.left >= visible.right() && placed.right <= frame.right());
+            newcomer = Some(crate::desktop::physical(placed));
         }
+        // The facts every rule reads, so that a failed run says which one decided.
+        let record = metadata.stacking.windows[1];
+        eprintln!(
+            "element fixture {scenario:?}: window frame={frame:?} plain={} clip={:?} \
+             recorded_frame={:?} cover={cover:?} visible={visible:?} covered={hidden:?} \
+             moved={moved_from:?}->{moved_to:?} displays={:?} sdr_outputs={:?} newcomer={newcomer:?}",
+            record.plain,
+            record.clip,
+            record.frame,
+            metadata
+                .displays
+                .iter()
+                .map(|display| display.rect)
+                .collect::<Vec<_>>(),
+            crate::warm::Warm::sdr_outputs(|| true),
+        );
         check(LiveFixture {
             capture: &frozen,
             metadata: &metadata,
@@ -246,6 +266,7 @@ pub fn with_live_fixture(scenario: Scenario, check: impl FnOnce(LiveFixture<'_>)
             covered: hidden,
             cover,
             controls: scenario == Scenario::Still,
+            scenario,
             moved: (moved_from, moved_to),
         });
         if !old_dpi.0.is_null() {

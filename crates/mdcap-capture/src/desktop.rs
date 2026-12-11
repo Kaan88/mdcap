@@ -973,6 +973,14 @@ fn maximised_on(hwnd: HWND) -> Option<Rect> {
     }
 }
 
+/// Whether the window is left out of screen copies, as every overlay window is.
+fn capture_excluded(hwnd: HWND) -> bool {
+    let mut affinity = 0;
+    // SAFETY: The handle is borrowed and USER receives writable DWORD storage.
+    unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok()
+        && affinity == WDA_EXCLUDEFROMCAPTURE.0
+}
+
 /// The one alpha a layered window has for its whole surface, if it has one.
 fn uniform_alpha(hwnd: HWND) -> Option<u8> {
     let mut alpha = 255;
@@ -1050,7 +1058,9 @@ pub(crate) fn stack_unchanged(
                 Some((_, known)) if *known == rect => {}
                 Some(_) => return Some(false),
                 // The overlay itself is in front of everything and was never in the record.
-                None if pid == own => {}
+                // It is known by being left out of capture, not by being ours: any other
+                // window of this process is in the picture like anyone else's.
+                None if pid == own && capture_excluded(hwnd) => {}
                 None => return Some(false),
             }
         }
@@ -1684,11 +1694,16 @@ fn read_windows(
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let mut class = [0u16; 64];
             let count = GetClassNameW(hwnd, &mut class).max(0) as usize;
-            // Another mdcap process's window (a notice, the recording frame) is no pick, but
-            // it does cover what is behind it.
-            let ours = !fixture && mdcap_class(&class[..count]);
-            let foreign = if fixture { pid == own } else { pid != own };
-            if !foreign || ours && visual.is_none() {
+            // The overlay is not in the picture: it is left out of the copy. Any other
+            // window of ours, and another mdcap process's window (a notice, the recording
+            // frame), is no pick, but it does cover what is behind it.
+            let ours = !fixture && (pid == own || mdcap_class(&class[..count]));
+            let absent = if fixture {
+                pid != own
+            } else {
+                pid == own && capture_excluded(hwnd)
+            };
+            if absent || ours && visual.is_none() {
                 continue;
             }
             let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);

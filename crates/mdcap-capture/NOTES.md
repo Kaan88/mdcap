@@ -80,7 +80,10 @@ of the three metadata fields) and runs everything on a watchdog thread:
    to four provider threads process-wide. Before the walk and again after the
    fresh pixel copy the worker requires the same frame, a still plain surface,
    and that every window now in front of the target and touching it was
-   recorded there with the same rectangle (`desktop::stack_unchanged`).
+   recorded there with the same rectangle (`desktop::stack_unchanged`). The
+   only windows passed over are the overlay's own, known by belonging to this
+   process and being left out of capture; any other window of this process
+   counts like anyone else's, at the freeze and afterwards.
    Elevated targets and targets whose token cannot be read are skipped.
    One provider thread serves the whole scan, so COM and the UI Automation
    client are set up once; a thread that stalls in another program is left

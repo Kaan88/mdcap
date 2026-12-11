@@ -3522,7 +3522,12 @@ mod tests {
                     } else {
                         Some(whole)
                     };
-                    assert_eq!(aim.outline().map(|target| target.rect), expected, "{at:?}");
+                    assert_eq!(
+                        aim.outline().map(|target| target.rect),
+                        expected,
+                        "{:?} at {at:?}",
+                        fixture.scenario
+                    );
                 }
             }
             for elsewhere in [fixture.moved.0, fixture.moved.1] {
