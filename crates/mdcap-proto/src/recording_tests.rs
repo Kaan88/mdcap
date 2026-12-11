@@ -153,7 +153,8 @@ fn application_notice_uses_application_wording_and_keeps_the_source_name() {
 fn the_sound_notice_names_the_source_that_was_lost() {
     use mdcap_model::recording::{
         APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
-        APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED, DEVICE_SOUND_WARNING,
+        APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
+        DEVICE_SOUND_WARNING,
     };
 
     // The recorder's own texts for the two application reasons that end in silence.
@@ -178,6 +179,10 @@ fn the_sound_notice_names_the_source_that_was_lost() {
         (
             APPLICATION_SOUND_UNTIMED,
             "Application audio is incomplete in this recording.",
+        ),
+        (
+            APPLICATION_SOUND_INTERRUPTED,
+            "Application audio was interrupted. Some of it is silent.",
         ),
     ] {
         let notice = sound_notice(warning);

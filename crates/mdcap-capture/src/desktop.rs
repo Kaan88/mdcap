@@ -831,6 +831,11 @@ enum Paint {
     /// Per-pixel alpha or a colour key: this pixel may be a hole. Windows does not expose
     /// another process's alpha, only its own hit test.
     Unknown,
+    /// Nothing Windows offers says whether the window shows here: a topmost window
+    /// composed without a redirection surface (DirectComposition overlays are built this
+    /// way and are hit-opaque where they are see-through), or a packaged app's frame whose
+    /// content process cannot be found.
+    Undecidable,
 }
 
 /// One top-level window in the centre-point walk, front to back.
@@ -846,12 +851,20 @@ struct Surface {
     shown: bool,
     /// One of mdcap's windows (the recording frame and bar).
     own: bool,
-    /// The desktop itself.
-    desktop: bool,
+    /// The desktop, the taskbar or any other window of the shell process. Most programs
+    /// are started by the shell, so its process tree is no single application.
+    shell: bool,
     /// Its frame contains the point and, if it has a window region, so does the region.
     covers: bool,
     paint: Paint,
 }
+
+/// Why a region has no application. Each ends as a silent track with this reason.
+pub const REGION_CENTRE_EMPTY: &str = "nothing is under the centre of the region";
+pub const REGION_CENTRE_SHELL: &str =
+    "the centre of the region is on the desktop, the taskbar or an Explorer window";
+pub const REGION_CENTRE_UNDECIDED: &str =
+    "the window under the centre of the region may be transparent there";
 
 /// The owner of the frontmost window that shows at a point. `native_hit` is the top-level
 /// window Windows' own hit test finds there, asked only for a window whose transparency
@@ -860,28 +873,35 @@ struct Surface {
 fn centre_owner(
     surfaces: &[Surface],
     native_hit: impl FnOnce() -> Option<usize>,
-) -> Option<(usize, u32)> {
-    let surface = surfaces.iter().find(|surface| {
-        surface.shown && !surface.own && surface.covers && surface.paint != Paint::Clear
-    })?;
-    if surface.desktop {
-        return None;
+) -> std::result::Result<(usize, u32), &'static str> {
+    let surface = surfaces
+        .iter()
+        .find(|surface| {
+            surface.shown && !surface.own && surface.covers && surface.paint != Paint::Clear
+        })
+        .ok_or(REGION_CENTRE_EMPTY)?;
+    if surface.shell {
+        return Err(REGION_CENTRE_SHELL);
     }
     match surface.paint {
-        Paint::Opaque => Some(surface.owner),
-        _ => (native_hit() == Some(surface.window)).then_some(surface.owner),
+        Paint::Opaque => Ok(surface.owner),
+        Paint::Unknown if native_hit() == Some(surface.window) => Ok(surface.owner),
+        _ => Err(REGION_CENTRE_UNDECIDED),
     }
 }
 
-fn layered_paint(
+fn window_paint(
     ex: WINDOW_EX_STYLE,
     attributes: Option<(u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS)>,
 ) -> Paint {
+    if ex.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT) {
+        return Paint::Clear;
+    }
+    if ex.contains(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST) {
+        return Paint::Undecidable;
+    }
     if !ex.contains(WS_EX_LAYERED) {
         return Paint::Opaque;
-    }
-    if ex.contains(WS_EX_TRANSPARENT) {
-        return Paint::Clear;
     }
     match attributes {
         // Drawn with UpdateLayeredWindow: alpha per pixel.
@@ -892,26 +912,34 @@ fn layered_paint(
     }
 }
 
+/// A window of the shell: by its process (the taskbars, the desktop and, usually, the
+/// Explorer windows) or by a class only the shell uses.
+fn shell_window(pid: u32, shell_pid: u32, class: &[u16]) -> bool {
+    let is = |name: &str| class.iter().copied().eq(name.encode_utf16());
+    (shell_pid != 0 && pid == shell_pid)
+        || is("Shell_TrayWnd")
+        || is("Shell_SecondaryTrayWnd")
+        || is("Progman")
+        || is("WorkerW")
+}
+
 /// The window and process whose sound an "application" region recording takes: the owner
-/// of the frontmost window showing at the region's centre. `None` when that is the desktop
-/// or cannot be decided. The rule looks at one point, so its cost does not grow with the
-/// number or arrangement of windows. Call it off any thread that must not wait.
-pub fn recording_region_owner(bounds: Rect) -> Option<(usize, u32)> {
+/// of the frontmost window showing at the region's centre, or the reason there is none
+/// (the shell, or a window that cannot be decided). The rule looks at one point, so its
+/// cost does not grow with the number or arrangement of windows. Call it off any thread
+/// that must not wait.
+pub fn recording_region_owner(bounds: Rect) -> std::result::Result<(usize, u32), &'static str> {
     let centre = Pt::new(bounds.x + bounds.w / 2, bounds.y + bounds.h / 2);
     // Window geometry is compared in physical pixels; the caller's context is restored.
-    with_physical_display_coordinates(|| {
-        let surfaces = surfaces_at(centre);
-        centre_owner(&surfaces, || {
-            // SAFETY: Read-only hit test and ancestor lookup on borrowed handles.
-            unsafe {
-                let hit = WindowFromPoint(POINT {
-                    x: centre.x,
-                    y: centre.y,
-                });
-                (!hit.is_invalid()).then(|| GetAncestor(hit, GA_ROOT).0 as usize)
-            }
-        })
-    })
+    with_physical_display_coordinates(|| centre_owner(&surfaces_at(centre), || native_hit(centre)))
+}
+
+fn native_hit(at: Pt) -> Option<usize> {
+    // SAFETY: Read-only hit test and ancestor lookup on borrowed handles.
+    unsafe {
+        let hit = WindowFromPoint(POINT { x: at.x, y: at.y });
+        (!hit.is_invalid()).then(|| GetAncestor(hit, GA_ROOT).0 as usize)
+    }
 }
 
 /// Describes the top-level windows whose frame contains `at`, front to back.
@@ -922,6 +950,10 @@ fn surfaces_at(at: Pt) -> Vec<Surface> {
         let own = GetCurrentProcessId();
         let desktop = GetDesktopWindow();
         let shell = GetShellWindow();
+        let mut shell_pid = 0;
+        if !shell.is_invalid() {
+            GetWindowThreadProcessId(shell, Some(&mut shell_pid));
+        }
         let mut next = GetTopWindow(None);
         for _ in 0..4096 {
             let Ok(hwnd) = next else { break };
@@ -951,7 +983,6 @@ fn surfaces_at(at: Pt) -> Vec<Surface> {
             let mut class = [0u16; 64];
             let count = GetClassNameW(hwnd, &mut class).max(0) as usize;
             let class = &class[..count];
-            let is = |name: &str| class.iter().copied().eq(name.encode_utf16());
             let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
             let mut alpha = 255;
             let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
@@ -961,21 +992,29 @@ fn surfaces_at(at: Pt) -> Vec<Surface> {
                     .then_some((alpha, flags));
             let mut cloak = 0u32;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4);
-            // A packaged app is drawn by a core window of its own process inside a frame
-            // that belongs to the frame host: the sound is the app's.
             let mut owner = (hwnd.0 as usize, pid);
-            if is("ApplicationFrameWindow")
-                && let Ok(core) = FindWindowExW(
+            let mut paint = window_paint(ex, attributes);
+            // A packaged app is drawn by a core window of its own process inside a frame
+            // that belongs to the frame host: the sound is the app's. Without that
+            // window the frame host's name would be shown for sound it does not make.
+            if class
+                .iter()
+                .copied()
+                .eq("ApplicationFrameWindow".encode_utf16())
+            {
+                let mut core_pid = 0;
+                let core = FindWindowExW(
                     Some(hwnd),
                     None,
                     windows::core::w!("Windows.UI.Core.CoreWindow"),
                     PCWSTR::null(),
-                )
-            {
-                let mut core_pid = 0;
-                GetWindowThreadProcessId(core, Some(&mut core_pid));
-                if core_pid != 0 {
+                );
+                if let Ok(core) = core {
+                    GetWindowThreadProcessId(core, Some(&mut core_pid));
                     owner = (core.0 as usize, core_pid);
+                }
+                if core_pid == 0 || core_pid == pid {
+                    paint = Paint::Undecidable;
                 }
             }
             found.push(Surface {
@@ -983,9 +1022,9 @@ fn surfaces_at(at: Pt) -> Vec<Surface> {
                 owner,
                 shown: IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && cloak == 0,
                 own: pid == own || mdcap_class(class),
-                desktop: hwnd == desktop || hwnd == shell || is("Progman") || is("WorkerW"),
+                shell: hwnd == desktop || hwnd == shell || shell_window(pid, shell_pid, class),
                 covers: inside,
-                paint: layered_paint(ex, attributes),
+                paint,
             });
         }
     }
@@ -1002,7 +1041,7 @@ mod region_owner_tests {
             owner: (window, pid),
             shown: true,
             own: false,
-            desktop: false,
+            shell: false,
             covers: true,
             paint: Paint::Opaque,
         }
@@ -1016,7 +1055,7 @@ mod region_owner_tests {
     fn the_frontmost_window_showing_at_the_centre_owns_the_region() {
         let front = surface(1, 10);
         let behind = surface(2, 20);
-        assert_eq!(centre_owner(&[front, behind], no_hit), Some((1, 10)));
+        assert_eq!(centre_owner(&[front, behind], no_hit), Ok((1, 10)));
         // Windows that are hidden, minimized or cloaked, mdcap's own frame and bar, and
         // windows that do not reach the centre are passed over, whatever their size.
         let hidden = Surface {
@@ -1030,9 +1069,9 @@ mod region_owner_tests {
         };
         assert_eq!(
             centre_owner(&[hidden, ours, elsewhere, behind], no_hit),
-            Some((2, 20))
+            Ok((2, 20))
         );
-        assert_eq!(centre_owner(&[], no_hit), None);
+        assert_eq!(centre_owner(&[], no_hit), Err(REGION_CENTRE_EMPTY));
     }
 
     #[test]
@@ -1042,27 +1081,37 @@ mod region_owner_tests {
             covers: false,
             ..surface(1, 10)
         };
-        assert_eq!(centre_owner(&[ring, surface(2, 20)], no_hit), Some((2, 20)));
+        assert_eq!(centre_owner(&[ring, surface(2, 20)], no_hit), Ok((2, 20)));
     }
 
+    /// Review finding 1: the shell's process tree holds most running programs, so a
+    /// region over the taskbar, the desktop or an Explorer window has no application.
     #[test]
-    fn overlays_are_looked_through_and_the_desktop_has_no_application() {
+    fn overlays_are_looked_through_and_the_shell_is_no_application() {
         let overlay = Surface {
             paint: Paint::Clear,
             ..surface(1, 10)
         };
-        let desktop = Surface {
-            desktop: true,
+        let taskbar = Surface {
+            shell: true,
             ..surface(9, 90)
         };
         assert_eq!(
-            centre_owner(&[overlay, surface(2, 20), desktop], no_hit),
-            Some((2, 20))
+            centre_owner(&[overlay, surface(2, 20), taskbar], no_hit),
+            Ok((2, 20))
         );
         assert_eq!(
-            centre_owner(&[overlay, desktop, surface(2, 20)], no_hit),
-            None
+            centre_owner(&[overlay, taskbar, surface(2, 20)], no_hit),
+            Err(REGION_CENTRE_SHELL)
         );
+        let class = |name: &str| name.encode_utf16().collect::<Vec<_>>();
+        // Any window of the shell's process, and the shell's classes in any process.
+        assert!(shell_window(700, 700, &class("CabinetWClass")));
+        assert!(shell_window(701, 700, &class("Shell_TrayWnd")));
+        assert!(shell_window(701, 700, &class("Shell_SecondaryTrayWnd")));
+        assert!(shell_window(701, 0, &class("Progman")));
+        assert!(!shell_window(701, 700, &class("Chrome_WidgetWin_1")));
+        assert!(!shell_window(0, 0, &class("CabinetWClass")));
     }
 
     #[test]
@@ -1073,11 +1122,38 @@ mod region_owner_tests {
         };
         let behind = surface(2, 20);
         // Solid at the centre: Windows' hit test lands on it.
-        assert_eq!(centre_owner(&[glass, behind], || Some(1)), Some((1, 10)));
+        assert_eq!(centre_owner(&[glass, behind], || Some(1)), Ok((1, 10)));
         // A hole, or a window that takes no input: undecided. The window behind is
         // never chosen on a guess.
-        assert_eq!(centre_owner(&[glass, behind], || Some(2)), None);
-        assert_eq!(centre_owner(&[glass, behind], || None), None);
+        assert_eq!(
+            centre_owner(&[glass, behind], || Some(2)),
+            Err(REGION_CENTRE_UNDECIDED)
+        );
+        assert_eq!(
+            centre_owner(&[glass, behind], || None),
+            Err(REGION_CENTRE_UNDECIDED)
+        );
+    }
+
+    /// Review finding 8: a hit test proves nothing for these, so they are never an owner
+    /// and never looked through.
+    #[test]
+    fn composition_overlays_and_frames_without_content_are_undecidable() {
+        let overlay = Surface {
+            paint: Paint::Undecidable,
+            ..surface(1, 10)
+        };
+        assert_eq!(
+            centre_owner(&[overlay, surface(2, 20)], || Some(1)),
+            Err(REGION_CENTRE_UNDECIDED)
+        );
+        assert_eq!(
+            window_paint(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST, None),
+            Paint::Undecidable
+        );
+        // An ordinary application window composed the same way is not topmost.
+        assert_eq!(window_paint(WS_EX_NOREDIRECTIONBITMAP, None), Paint::Opaque);
+        assert_eq!(window_paint(WS_EX_TOPMOST, None), Paint::Opaque);
     }
 
     #[test]
@@ -1086,30 +1162,30 @@ mod region_owner_tests {
             owner: (77, 700),
             ..surface(1, 10)
         };
-        assert_eq!(centre_owner(&[frame], no_hit), Some((77, 700)));
+        assert_eq!(centre_owner(&[frame], no_hit), Ok((77, 700)));
     }
 
     #[test]
     fn paint_follows_the_layered_attributes() {
         let none = WINDOW_EX_STYLE(0);
-        assert_eq!(layered_paint(none, None), Paint::Opaque);
+        assert_eq!(window_paint(none, None), Paint::Opaque);
         // A disabled window (its modal dialog is open) is not a layered style: opaque.
-        assert_eq!(layered_paint(WS_EX_NOACTIVATE, None), Paint::Opaque);
-        assert_eq!(layered_paint(WS_EX_LAYERED, None), Paint::Unknown);
+        assert_eq!(window_paint(WS_EX_NOACTIVATE, None), Paint::Opaque);
+        assert_eq!(window_paint(WS_EX_LAYERED, None), Paint::Unknown);
         assert_eq!(
-            layered_paint(WS_EX_LAYERED, Some((255, LWA_COLORKEY))),
+            window_paint(WS_EX_LAYERED, Some((255, LWA_COLORKEY))),
             Paint::Unknown
         );
         assert_eq!(
-            layered_paint(WS_EX_LAYERED, Some((0, LWA_ALPHA))),
+            window_paint(WS_EX_LAYERED, Some((0, LWA_ALPHA))),
             Paint::Clear
         );
         assert_eq!(
-            layered_paint(WS_EX_LAYERED, Some((128, LWA_ALPHA))),
+            window_paint(WS_EX_LAYERED, Some((128, LWA_ALPHA))),
             Paint::Opaque
         );
         assert_eq!(
-            layered_paint(WS_EX_LAYERED | WS_EX_TRANSPARENT, Some((255, LWA_ALPHA))),
+            window_paint(WS_EX_LAYERED | WS_EX_TRANSPARENT, Some((255, LWA_ALPHA))),
             Paint::Clear
         );
     }
@@ -1123,6 +1199,81 @@ mod region_owner_tests {
             let before = GetThreadDpiAwarenessContext();
             let _ = recording_region_owner(Rect::new(0, 0, 200, 200));
             assert!(AreDpiAwarenessContextsEqual(before, GetThreadDpiAwarenessContext()).as_bool());
+        }
+    }
+
+    /// The rule against windows this test puts on the desktop: the description Windows
+    /// gives of an ordinary, a disabled, a shaped, a click-through and a composition
+    /// window, and the owner that follows from it.
+    #[test]
+    #[ignore = "shows windows on the desktop"]
+    fn live_surfaces_of_real_windows_follow_the_centre_rule() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows::core::w;
+
+        // SAFETY: The windows belong to this thread and are destroyed before it returns.
+        unsafe {
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let open = |ex: WINDOW_EX_STYLE, x: i32| {
+                CreateWindowExW(
+                    ex | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("M3 centre rule"),
+                    WS_POPUP | WS_VISIBLE,
+                    x,
+                    200,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let centre = Pt::new(400, 350);
+            // Only this test's windows are judged, as if another process owned them.
+            let owner = |mine: &[HWND], at: Pt| {
+                let surfaces: Vec<Surface> = surfaces_at(at)
+                    .into_iter()
+                    .filter(|surface| mine.iter().any(|w| w.0 as usize == surface.window))
+                    .map(|surface| Surface {
+                        own: false,
+                        ..surface
+                    })
+                    .collect();
+                centre_owner(&surfaces, || native_hit(at)).map(|(window, _)| window)
+            };
+            let id = |window: HWND| window.0 as usize;
+
+            let plain = open(WINDOW_EX_STYLE(0), 200);
+            assert_eq!(owner(&[plain], centre), Ok(id(plain)));
+            // Disabled, as by its own modal dialog: still the visible owner.
+            let _ = EnableWindow(plain, false);
+            assert_eq!(owner(&[plain], centre), Ok(id(plain)));
+
+            // In front of it, a window whose region is its left quarter only.
+            let shaped = open(WINDOW_EX_STYLE(0), 200);
+            SetWindowRgn(shaped, Some(CreateRectRgn(0, 0, 100, 300)), true);
+            assert_eq!(owner(&[plain, shaped], centre), Ok(id(plain)));
+            assert_eq!(owner(&[plain, shaped], Pt::new(250, 350)), Ok(id(shaped)));
+
+            // A click-through overlay in front is looked through.
+            let overlay = open(WS_EX_LAYERED | WS_EX_TRANSPARENT, 200);
+            SetLayeredWindowAttributes(overlay, Default::default(), 255, LWA_ALPHA).unwrap();
+            assert_eq!(owner(&[plain, shaped, overlay], centre), Ok(id(plain)));
+
+            // A topmost composition window in front cannot be decided either way.
+            let composed = open(WS_EX_NOREDIRECTIONBITMAP, 200);
+            assert_eq!(
+                owner(&[plain, shaped, overlay, composed], centre),
+                Err(REGION_CENTRE_UNDECIDED)
+            );
+
+            for window in [composed, overlay, shaped, plain] {
+                let _ = DestroyWindow(window);
+            }
+            SetThreadDpiAwarenessContext(previous);
         }
     }
 }

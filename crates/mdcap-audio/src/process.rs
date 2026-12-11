@@ -113,6 +113,10 @@ impl ExitTime for Process {
         let exited = self.times().ok().map(|(_, exited)| exited);
         Some(exit_cutoff(exited, system_time(), observed))
     }
+
+    fn now(&self) -> u64 {
+        qpc_100ns().unwrap_or(0)
+    }
 }
 
 fn ticks(time: FILETIME) -> u64 {
@@ -124,9 +128,11 @@ pub fn system_time() -> u64 {
     ticks(unsafe { GetSystemTimePreciseAsFileTime() })
 }
 
-/// The longest a supervisor is assumed to learn of an exit after it happened. A system
-/// clock step between the exit and its observation cannot move the cutoff further back.
-const MAX_EXIT_LAG: u64 = 20_000_000;
+/// The longest a supervisor is assumed to learn of an exit after it happened: it waits on
+/// the process handle, so this is thread wake latency. The exit time comes from the system
+/// clock, which can step; a step cannot move the cutoff further back than this, and the
+/// gate never moves it before the last QPC reading at which the process was seen running.
+const MAX_EXIT_LAG: u64 = 2_500_000;
 
 /// The exit time on the QPC timeline: `observed_qpc` and the system time `now` are read
 /// together after the exit, and the exit lies `now - exited` before them.
@@ -141,6 +147,8 @@ fn exit_cutoff(exited: Option<u64>, now: u64, observed_qpc: u64) -> u64 {
 /// When the selected root process exited, on the QPC timeline. `None` while it runs.
 pub(super) trait ExitTime {
     fn exit_qpc(&self) -> Option<u64>;
+    /// QPC now, 100 ns.
+    fn now(&self) -> u64;
 }
 
 /// Publishes sound stamped before the root process's exit and nothing after it, whichever
@@ -148,6 +156,8 @@ pub(super) trait ExitTime {
 /// is already running cannot publish a surviving child's sound.
 pub(super) struct ExitGate<'a, P: ExitTime> {
     process: &'a P,
+    /// QPC read just before the last check that found the process running.
+    alive_at: u64,
     cutoff: Option<u64>,
 }
 
@@ -155,13 +165,20 @@ impl<'a, P: ExitTime> ExitGate<'a, P> {
     pub(super) fn new(process: &'a P) -> Self {
         Self {
             process,
+            alive_at: 0,
             cutoff: None,
         }
     }
 
     pub(super) fn exited(&mut self) -> bool {
         if self.cutoff.is_none() {
-            self.cutoff = self.process.exit_qpc();
+            let before = self.process.now();
+            match self.process.exit_qpc() {
+                None => self.alive_at = before,
+                // The exit cannot precede a moment at which the process was running,
+                // whatever the system clock says.
+                Some(exit) => self.cutoff = Some(exit.max(self.alive_at)),
+            }
         }
         self.cutoff.is_some()
     }
@@ -552,19 +569,46 @@ mod tests {
             exit_cutoff(Some(2_000_000), 1_300_000, 9_000_000),
             9_000_000
         );
-        // A clock that stepped forward cannot move the cutoff back by more than the bound.
+        // A clock that stepped forward cannot move the cutoff back by more than the bound,
+        // which is wake latency, not seconds.
         assert_eq!(
             exit_cutoff(Some(1), u64::MAX, 90_000_000),
             90_000_000 - MAX_EXIT_LAG
         );
+        assert_eq!(MAX_EXIT_LAG, 2_500_000);
     }
 
-    struct Exits(std::cell::Cell<Option<u64>>);
+    struct Exits(std::cell::Cell<Option<u64>>, std::cell::Cell<u64>);
 
     impl ExitTime for Exits {
         fn exit_qpc(&self) -> Option<u64> {
             self.0.get()
         }
+        fn now(&self) -> u64 {
+            self.1.get()
+        }
+    }
+
+    /// Review finding 7: a system clock step must not cut sound that was captured while
+    /// the process was observed running.
+    #[test]
+    fn the_cutoff_never_precedes_the_last_moment_the_process_was_seen_running() {
+        let root = Exits(std::cell::Cell::new(None), std::cell::Cell::new(5_000_000));
+        let mut gate = ExitGate::new(&root);
+        assert_eq!(
+            gate.admit(&mut packet(Some(4_900_000)), crate::RATE),
+            Admit::Publish
+        );
+        // The exit time maps to QPC 3,000,000 because the wall clock stepped.
+        root.0.set(Some(3_000_000));
+        root.1.set(5_200_000);
+        let mut late = packet(Some(4_950_000));
+        assert_eq!(gate.admit(&mut late, crate::RATE), Admit::Publish);
+        assert_eq!(late.frames, 240, "kept up to the last running observation");
+        assert_eq!(
+            gate.admit(&mut packet(Some(5_000_000)), crate::RATE),
+            Admit::End
+        );
     }
 
     fn packet(qpc: Option<u64>) -> Packet {
@@ -580,7 +624,7 @@ mod tests {
 
     #[test]
     fn the_exit_gate_cuts_at_the_root_exit_even_inside_a_running_drain() {
-        let root = Exits(std::cell::Cell::new(None));
+        let root = Exits(std::cell::Cell::new(None), std::cell::Cell::new(0));
         let mut gate = ExitGate::new(&root);
         // While the root runs everything is published, a child's sound included.
         let mut first = packet(Some(900_000));

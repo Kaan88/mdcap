@@ -17,6 +17,7 @@ mod rebuild;
 mod warm;
 
 pub use clipboard::{ClipboardError, publish_clipboard};
+pub use desktop::{REGION_CENTRE_EMPTY, REGION_CENTRE_SHELL, REGION_CENTRE_UNDECIDED};
 pub use desktop::{
     BackgroundThread, Capture, Clock, Cursor, Display, FrozenPixels, Metadata, Snapshot, Source,
     Window, display_bounds, displays, foreground, foreground_source, pointer_position,

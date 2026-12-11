@@ -88,6 +88,8 @@ pub const APPLICATION_SOUND_PENDING: &str = "Application audio is still opening.
 pub const APPLICATION_SOUND_LATE: &str = "Application audio started late.";
 pub const APPLICATION_SOUND_EXITED: &str = "The selected application exited.";
 pub const APPLICATION_SOUND_UNAVAILABLE: &str = "Process loopback is unavailable";
+pub const APPLICATION_SOUND_INTERRUPTED: &str =
+    "Application audio was interrupted. Some of it is silent.";
 pub const APPLICATION_SOUND_UNTIMED: &str =
     "Application audio arrived without usable timestamps. Some of it is silent.";
 

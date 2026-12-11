@@ -458,7 +458,11 @@ impl Endpoint {
                     to_stereo_f32(bytes, &self.mix)
                 };
                 let release = cap.ReleaseBuffer(n);
-                release?;
+                if !self.process_loopback {
+                    // As on main: the meter and the ring get a packet that was read even
+                    // if releasing its buffer then fails.
+                    level.feed(&samples);
+                }
                 let now = Instant::now();
                 let late = now.duration_since(self.last_delivery) > 2 * self.format.period;
                 self.last_delivery = now;
@@ -472,15 +476,16 @@ impl Endpoint {
                     silent,
                     samples,
                 };
-                if let Some(gate) = gate.as_deref_mut() {
-                    match gate.admit(&mut packet, self.format.rate) {
-                        Admit::Publish => {}
-                        Admit::Drop => continue,
-                        Admit::End => return Ok(true),
-                    }
-                }
-                level.feed(&packet.samples);
                 if self.process_loopback {
+                    release?;
+                    if let Some(gate) = gate.as_deref_mut() {
+                        match gate.admit(&mut packet, self.format.rate) {
+                            Admit::Publish => {}
+                            Admit::Drop => continue,
+                            Admit::End => return Ok(true),
+                        }
+                    }
+                    level.feed(&packet.samples);
                     // The virtual device's positions are not used: the consumer places
                     // process sound by its stamps and frame count alone.
                     ring.push(Entry::Packet(packet));
@@ -496,6 +501,7 @@ impl Endpoint {
                     ring.push(Entry::Break(reason));
                 }
                 ring.push(Entry::Packet(packet));
+                release?;
             }
             // Keep draining even if the engine has not signaled again yet.
             windows::Win32::System::Threading::SetEvent(*self.event)?;

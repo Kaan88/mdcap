@@ -603,8 +603,13 @@ keeping a reference in view.
   the point. Overlays that pass input through and fully transparent windows are looked
   through. Where Windows cannot say whether a per-pixel-transparent window is solid at the
   point, its own hit test decides, and if that does not confirm the window the choice ends
-  with no application: the window behind is never taken on a guess. The centre on the
-  desktop also means no application. The choice runs off the recording's threads and has
+  with no application: the window behind is never taken on a guess. Two kinds of window
+  cannot be decided at all and also end the choice: a topmost window composed without a
+  redirection surface (DirectComposition overlays, which take hits where they are
+  see-through) and a packaged app's frame whose content process cannot be found. A window
+  of the shell process (the desktop, the taskbars and, usually, Explorer windows) means no
+  application either: most programs are started by the shell, so its process tree is not
+  one application. The choice runs on one lookup thread shared by all takes and has
   500 ms; no application, or no answer in time, records silence with the reason. The
   recording bar shows the chosen name. Application sound
   uses the Windows process loopback API and follows the selected process: the sound of its
@@ -612,7 +617,12 @@ keeping a reference in view.
   outlives it is not recorded afterwards. Nothing about the application can end, shorten or
   shift the audio track. If capture is unavailable, the process exits, or its packets cannot
   be placed, the track continues as silence on the recording's clock to the final video
-  boundary and the bar and tray show the reason. Closing the recorded window
+  boundary and the bar and tray show the reason. While the process runs, a capture error
+  or a slow activation is retried (after 250 ms, doubling to 5 s); the bar says so and,
+  once sound is back, that it was interrupted. Only the exit is final. A change of the
+  default output device is such a case if Windows invalidates the capture; the application
+  itself keeps playing on the device it opened. Whether Windows does invalidate it is not
+  yet measured (live batch). Closing the recorded window
   still follows the video target's Stop path. AAC in the MP4. A
   sound level mark on the bar shows that sound is arriving. Measured in S5 with two test tones:
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
@@ -648,10 +658,13 @@ keeping a reference in view.
   steering the resampler by at most 500 ppm, so one odd stamp never inserts or removes
   sound. A shift (silence for a hole, a trim for an overlap) needs three stamped packets in a
   row beyond 10 ms with the same sign, and the packets wait until it is decided, so sound
-  after a real hole is never written early. Independently of all packets, silence is written
-  up to the position the clock passed one delivery window (at least 200 ms) ago. Stale,
+  after a real hole is never written early. Stale stamps inside running sound take the same
+  vote. Independently of all packets, silence is written
+  up to the position the clock passed one delivery window (at least 200 ms) ago; a pause or
+  stop waits that same time for sound stamped before it. Stale,
   overlapping and unstamped packets therefore cannot hold the track back: it always has the
-  recording's duration.
+  recording's duration. If for a second more sound is dropped than placed, the recording
+  says that the application's sound is incomplete.
 - **Audio endpoint changes:** the recorder follows the Windows default render endpoint for
   the Console role, the same role used for initial capture. A dedicated MTA thread owns
   the loopback stream and its MMDevice and WASAPI session notification registrations.

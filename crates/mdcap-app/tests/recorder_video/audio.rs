@@ -1733,7 +1733,9 @@ fn post_exit_silence(
     audio_end >= video_end - video_tick
         && audio_end <= video_end + block
         && pcm
-            .get(exit + 9_600..exit + 21_600)
+            // From 50 ms after the exit: a cutoff more than that late must fail. An AAC
+            // block that contains the cut can ring for up to 43 ms.
+            .get(exit + 2_400..exit + 21_600)
             .is_some_and(|samples| samples.iter().all(|sample| sample.unsigned_abs() <= 2))
 }
 
@@ -1770,9 +1772,16 @@ fn a_quiet_but_shortened_aac_track_cannot_pass_exit_validation() {
         111,
         24_000
     ));
-    let mut contaminated = pcm;
+    let mut contaminated = pcm.clone();
     contaminated[35_000] = 500;
     assert!(!post_exit_silence(&contaminated, video, video, 111, 24_000));
+    // Sound 60 ms after the exit is a late cutoff; 40 ms after it is the cut's own block.
+    let mut late = pcm.clone();
+    late[24_000 + 2_880] = 500;
+    assert!(!post_exit_silence(&late, video, video, 111, 24_000));
+    let mut ringing = pcm;
+    ringing[24_000 + 1_920] = 500;
+    assert!(post_exit_silence(&ringing, video, video, 111, 24_000));
 }
 
 #[test]
@@ -1886,10 +1895,10 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     let after_exit = system_tone_window(
         tap,
         system_rate,
-        observed_exit + 2_000_000,
+        observed_exit + 500_000,
         observed_exit + 4_500_000,
     );
-    assert!(after_exit.len() >= system_rate as usize * 24 / 100);
+    assert!(after_exit.len() >= system_rate as usize * 39 / 100);
     let surviving = tone_amplitude(after_exit, system_rate, SURVIVOR_TONE.0);
     assert!(
         surviving > 0.02,
@@ -1938,7 +1947,8 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
         click + mdcap_mux::movie::from_100ns(observed_exit - reference.click, RATE) as usize;
     // Before the exit the renderer's second tone is part of the selected tree's sound.
     let before_exit = tone_amplitude(
-        pcm[exit_sample - 14_400..exit_sample - 4_800]
+        // Up to 50 ms before the exit: a cutoff more than that early must fail.
+        pcm[exit_sample - 12_000..exit_sample - 2_400]
             .iter()
             .copied()
             .map(f64::from),
@@ -1965,34 +1975,91 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     recorder.assert_pause_counters(1, true);
 }
 
+const REGION_WINDOW: &str = "MDCAP_M3_REGION_WINDOW";
+
+/// A process with one topmost window at `x,y` that plays a tone of `frequency` until its
+/// stdin closes. The region test starts two: the target and a decoy.
+#[test]
+#[ignore = "child of the region application sound test"]
+fn live_region_window_helper() {
+    use std::io::Write;
+
+    let Ok(setup) = std::env::var(REGION_WINDOW) else {
+        return;
+    };
+    let mut fields = setup.split(',');
+    let mut field = || fields.next().unwrap();
+    let (x, y): (i32, i32) = (field().parse().unwrap(), field().parse().unwrap());
+    let frequency: f64 = field().parse().unwrap();
+    let _window = TestWindow::open_as(x, y, true, windows::core::w!("M3 region sound target"));
+    let tone = Click::with_tone(Some((frequency, 2_500.0)), None);
+    println!("region-window ready");
+    io::stdout().flush().unwrap();
+    let mut line = String::new();
+    while io::stdin().read_line(&mut line).is_ok_and(|read| read > 0) {
+        line.clear();
+    }
+    drop(tone);
+}
+
 /// An application region take with no process named: the recorder chooses the owner of the
-/// window under the region's centre, shows its name and records its sound.
+/// window under the region's centre, shows its name and records its sound, and not the
+/// sound of a decoy whose window is in front of it elsewhere in the region.
 #[test]
 #[ignore = "requires Windows desktop, process loopback, an audible render endpoint, hardware H.264 and FFmpeg"]
 fn live_m3_region_sound_follows_the_window_under_the_centre() {
+    use std::process::Stdio;
+
     let display = mdcap_capture::displays()
         .unwrap()
         .into_iter()
         .find(|d| d.id != 0)
         .unwrap();
-    // A window of this process with an ordinary class, 40 px into the display, and a
-    // region exactly over it. Region rects are local to the display.
-    let _window = TestWindow::open_as(
-        display.rect.x + 40,
-        display.rect.y + 40,
-        true,
-        windows::core::w!("M3 region sound target"),
-    );
-    let own = mdcap_audio::application_identity(std::process::id()).unwrap();
-    let name = Path::new(&own.executable)
+    // The region is 1,000 px wide, 40 px into the display; region rects are local to it.
+    // Its centre is at local x 540. The target's 400 px window spans 340 to 740 and holds
+    // the centre. The decoy's window spans 740 to 1,140: inside the region, off its
+    // centre, and created last, so it is the frontmost of the two.
+    let region = Rect::new(40, 40, 1_000, 300);
+    let helper = |x: i32, frequency: u32| {
+        let mut child = Process::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "audio::live_region_window_helper",
+                "--nocapture",
+            ])
+            .env(
+                REGION_WINDOW,
+                format!("{},{},{frequency}", display.rect.x + x, display.rect.y + 40),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(
+            lines
+                .by_ref()
+                .map_while(Result::ok)
+                .any(|line| line.contains("region-window ready")),
+            "the region window helper did not start"
+        );
+        child
+    };
+    let mut target = helper(340, 250);
+    let mut decoy = helper(740, 1_000);
+    let chosen_identity = mdcap_audio::application_identity(target.id()).unwrap();
+    let name = Path::new(&chosen_identity.executable)
         .file_stem()
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    // This process makes the sound of the application under the region.
-    let tone = Click::with_tone(Some((250.0, 2_500.0)), None);
+    // Both tones are in the system mix for the whole take.
+    let system = mdcap_audio::Loopback::start(mdcap_audio::Source::System)
+        .unwrap()
+        .unwrap();
     let mut recorder = Recorder::spawn_logged();
-    let selection = recorder.arm(display.id, Some(Rect::new(40, 40, 400, 300)));
+    let selection = recorder.arm(display.id, Some(region));
     recorder.request(Command::Accept {
         selection,
         options: Options {
@@ -2019,7 +2086,38 @@ fn live_m3_region_sound_follows_the_window_under_the_centre() {
         "{:?}",
         finished.sound_warning
     );
-    drop(tone);
+    let system_rate = system.sample_rate();
+    let system_ring = system.ring();
+    system.stop().unwrap();
+    let mix: Vec<f64> = system_ring
+        .take()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            mdcap_audio::Entry::Packet(packet) => Some(packet),
+            _ => None,
+        })
+        .flat_map(|packet| {
+            packet
+                .samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|frame| f64::from(frame[0]))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(mix.len() >= system_rate as usize);
+    let half = &mix[mix.len() / 2 - system_rate as usize / 4..][..system_rate as usize / 2];
+    let mixed_target = tone_amplitude(half.iter().copied(), system_rate, 250.0);
+    let mixed_decoy = tone_amplitude(half.iter().copied(), system_rate, 1_000.0);
+    assert!(
+        mixed_target > 0.02 && mixed_decoy > 0.02,
+        "both helpers must be audible in the system mix: {mixed_target}, {mixed_decoy}"
+    );
+    for child in [&mut target, &mut decoy] {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
 
     let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
     let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
@@ -2034,8 +2132,96 @@ fn live_m3_region_sound_follows_the_window_under_the_centre() {
     let pcm = decoded_sound(&clip);
     // Half a second from the middle of the take.
     let middle = pcm.len() / 2;
-    let recorded = tone_amplitude(
+    let segment = || {
         pcm[middle - 12_000..middle + 12_000]
+            .iter()
+            .copied()
+            .map(f64::from)
+    };
+    let recorded = tone_amplitude(segment(), RATE, 250.0);
+    let rejected = tone_amplitude(segment(), RATE, 1_000.0);
+    assert!(
+        recorded > 400.0 && rejected < recorded / 56.0,
+        "the clip must hold the centre window's tone and not the decoy's: {recorded}, {rejected}"
+    );
+}
+
+/// The default render endpoint changes during an application take. The application keeps
+/// playing on its own endpoint and the track keeps its sound: either process loopback is
+/// unaffected, or the capture is reactivated and says it was interrupted.
+#[test]
+#[ignore = "requires Windows desktop, process loopback, two audible render endpoints, hardware H.264 and FFmpeg"]
+fn live_m3_application_sound_continues_across_a_default_render_change() {
+    use mdcap_model::recording::APPLICATION_SOUND_INTERRUPTED;
+
+    let _apartment = mdcap_media::sound::Apartment::enter().unwrap();
+    let (default, other) = unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let current = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .unwrap();
+        let original = endpoint_id(&current);
+        let endpoints = enumerator
+            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            .unwrap();
+        let other = (0..endpoints.GetCount().unwrap())
+            .map(|i| endpoint_id(&endpoints.Item(i).unwrap()))
+            .find(|id| *id != original)
+            .expect("a second active render endpoint");
+        let clsid = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+        let policy = CoCreateInstance(&clsid, None, CLSCTX_ALL).expect("IPolicyConfig");
+        (DefaultRender { policy, original }, other)
+    };
+    let display = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id != 0)
+        .unwrap();
+    // This process is the application. Its tone stays on the endpoint it opened.
+    let tone = Click::with_tone(Some((250.0, 2_500.0)), Some(default.original.clone()));
+    let identity = mdcap_audio::application_identity(std::process::id()).unwrap();
+    let mut recorder = Recorder::spawn_logged();
+    let selection = recorder.arm(display.id, None);
+    recorder.request(Command::AcceptApplication {
+        selection,
+        options: Options {
+            frame_rate: FrameRate::Display,
+            sound: Sound::Application(identity.process),
+            countdown: false,
+            ..Options::default()
+        },
+        executable: identity.executable,
+    });
+    let before = recorder.until(|status| status.durable.fragments >= 2);
+    assert!(before.sound_warning.is_none(), "{:?}", before.sound_warning);
+    default.select(&other).expect("switch the console default");
+    let after =
+        recorder.until(|status| status.durable.end_100ns > before.elapsed_100ns + 25_000_000);
+    assert_eq!(after.phase, Phase::Running);
+    desire(&mut recorder, selection, DesiredState::Stopped);
+    let finished = recorder.until(|status| status.phase == Phase::Finished);
+    drop(tone);
+    drop(default);
+    match finished.sound_warning.as_deref() {
+        None => {}
+        Some(warning) if warning.starts_with(APPLICATION_SOUND_INTERRUPTED) => {
+            println!("REVIEW: process loopback was reactivated after the default change");
+        }
+        Some(warning) => panic!("application sound did not survive the change: {warning}"),
+    }
+
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    let video = movie.video().unwrap();
+    assert!(
+        audio_track(&movie).end_100ns() >= video.end_100ns() - to_100ns(1, video.timescale),
+        "AAC must run to the final video boundary"
+    );
+    let pcm = decoded_sound(&clip);
+    // Half a second ending half a second before the end: well after the change.
+    let recorded = tone_amplitude(
+        pcm[pcm.len() - 48_000..pcm.len() - 24_000]
             .iter()
             .copied()
             .map(f64::from),
@@ -2044,6 +2230,6 @@ fn live_m3_region_sound_follows_the_window_under_the_centre() {
     );
     assert!(
         recorded > 400.0,
-        "the chosen application's tone must be in the clip: {recorded}"
+        "the application's tone must still be recorded after the change: {recorded}"
     );
 }

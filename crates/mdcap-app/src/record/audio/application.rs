@@ -16,8 +16,8 @@ use mdcap_audio::{
 };
 use mdcap_dsp::{Pushed, SampleTimeline};
 use mdcap_model::recording::{
-    APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING, APPLICATION_SOUND_UNTIMED,
-    ApplicationIdentity,
+    APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
+    APPLICATION_SOUND_UNTIMED, ApplicationIdentity,
 };
 
 /// Chooses a region's application when capture starts.
@@ -88,6 +88,8 @@ fn application_warning(
     match (&status.phase, gate) {
         (ApplicationPhase::Silent(reason), _) => Some(reason.clone()),
         (_, None) => None,
+        // Capture is being retried: the reason says so until it runs again.
+        (ApplicationPhase::Interrupted(reason), Some(_)) => Some(reason.clone()),
         (ApplicationPhase::Opening, Some(_)) if ended => Some(application_unavailable(
             "it did not open during the recording",
         )),
@@ -96,6 +98,9 @@ fn application_warning(
             "capture did not stop in time; the end may be silent",
         )),
         (ApplicationPhase::Capturing, Some(_)) if untimed => Some(APPLICATION_SOUND_UNTIMED.into()),
+        (ApplicationPhase::Capturing, Some(_)) if status.interruptions > 0 => {
+            Some(APPLICATION_SOUND_INTERRUPTED.into())
+        }
         (ApplicationPhase::Capturing, Some(false)) => Some(APPLICATION_SOUND_LATE.into()),
         (ApplicationPhase::Capturing, Some(true)) => None,
     }
@@ -116,7 +121,11 @@ pub(super) struct AppTrack {
     epoch: i64,
     /// How long after its stamp a packet can still arrive, 100 ns.
     window: i64,
-    unplaceable_since: Option<i64>,
+    /// Start of the current one-second tally, and the placed and dropped frame counts
+    /// when it began.
+    tally: (i64, u64, u64),
+    /// Frames stamped before the epoch that arrived after its delivery window had passed.
+    stale_before_epoch: u64,
     untimed: bool,
     /// Shortest and longest delay from a packet's stamped end to its processing, 100 ns.
     delay: Option<(i64, i64)>,
@@ -131,7 +140,8 @@ impl AppTrack {
             origin: gate,
             epoch: gate,
             window: hns(PROCESS_WINDOW),
-            unplaceable_since: None,
+            tally: (gate, 0, 0),
+            stale_before_epoch: 0,
             untimed: false,
             delay: None,
             before_epoch: 0,
@@ -154,8 +164,45 @@ impl AppTrack {
         self.origin + mdcap_mux::movie::to_100ns(sample, RATE)
     }
 
-    pub(super) fn window(&self) -> i64 {
+    #[cfg(test)]
+    fn window(&self) -> i64 {
         self.window
+    }
+
+    /// How far behind now the track is written when no sound arrives. A boundary waits
+    /// the same time, so sound that idle silence would still have admitted is not cut.
+    pub(super) fn lag(&self) -> i64 {
+        self.window.max(IDLE)
+    }
+
+    /// QPC at which everything stamped before the boundary `end` has had its time to
+    /// arrive.
+    pub(super) fn settled(&self, end: u64) -> i64 {
+        self.due(end) + self.lag()
+    }
+
+    /// Frames placed, and frames that arrived and could not be: stale, overlapping or
+    /// without a usable stamp. Sound from before the gate or from a pause is not counted
+    /// unless it arrives after that sound's delivery window.
+    fn counts(&self) -> (u64, u64) {
+        let stats = self.timeline.stats();
+        (
+            stats.placed_frames,
+            stats.trimmed_frames + stats.unplaceable_frames + self.stale_before_epoch,
+        )
+    }
+
+    /// Once a second: if more sound was dropped than placed, the track is mostly silence
+    /// while the application plays, and the recording says so.
+    fn tally(&mut self, now: i64) {
+        let (since, placed, dropped) = self.tally;
+        if now - since < UNUSABLE_STAMPS_TIMEOUT {
+            return;
+        }
+        let (placed_now, dropped_now) = self.counts();
+        let (placed, dropped) = (placed_now - placed, dropped_now - dropped);
+        self.untimed |= dropped > placed;
+        self.tally = (now, placed_now, dropped_now);
     }
 
     pub(super) fn untimed(&self) -> bool {
@@ -197,8 +244,12 @@ impl AppTrack {
             self.bad_stamps += u64::from(packet.qpc.is_some() && stamp.is_none());
             let (target, skip) = match stamp {
                 Some(stamp) if stamp + length <= self.epoch => {
-                    // Played before the gate or during the pause.
+                    // Played before the gate or during the pause. Long after either, a
+                    // stamp this old (zero, for one) is not that sound any more.
                     self.before_epoch += frames as u64;
+                    if now > self.epoch + self.lag() {
+                        self.stale_before_epoch += frames as u64;
+                    }
                     continue;
                 }
                 Some(stamp) => {
@@ -215,14 +266,9 @@ impl AppTrack {
                 None => (None, 0),
             };
             let samples = &packet.samples[skip * CHANNELS..];
-            match self.timeline.push(target, samples, limit, sink)? {
-                Pushed::Accepted => self.unplaceable_since = None,
-                Pushed::Unplaceable => {
-                    let since = *self.unplaceable_since.get_or_insert(now);
-                    self.untimed |= now - since >= UNUSABLE_STAMPS_TIMEOUT;
-                }
-            }
+            let _: Pushed = self.timeline.push(target, samples, limit, sink)?;
         }
+        self.tally(now);
         Ok(())
     }
 
@@ -234,7 +280,7 @@ impl AppTrack {
         limit: u64,
         sink: &mut PcmSink<'_>,
     ) -> Result<(), Reason> {
-        let floor = self.position_at(now - self.window.max(IDLE));
+        let floor = self.position_at(now - self.lag());
         self.timeline.advance(floor, limit, sink)
     }
 
@@ -258,7 +304,8 @@ impl AppTrack {
         self.origin = at - mdcap_mux::movie::to_100ns(cut, RATE);
         self.epoch = at;
         self.timeline.cut();
-        self.unplaceable_since = None;
+        let (placed, dropped) = self.counts();
+        self.tally = (at, placed, dropped);
     }
 
     pub(super) fn summary(&self) -> String {
@@ -505,7 +552,7 @@ impl Worker<'_> {
     /// window, so sound stamped before the boundary is in. Returns the boundary.
     fn reach(&mut self, requested: u64) -> Result<u64, Reason> {
         let end = self.track.boundary(requested);
-        let until = self.track.due(end) + self.track.window();
+        let until = self.track.settled(end);
         loop {
             let left = until - qpc(self.clock);
             if left <= 0 {
@@ -697,8 +744,64 @@ mod tests {
         }
     }
 
+    /// Review finding 4: with a 60 ms window idle silence still admits sound for 200 ms,
+    /// so a boundary must wait as long.
+    #[test]
+    fn a_boundary_waits_as_long_as_idle_silence_would() {
+        let mut pcm = Pcm::new();
+        pcm.captured(
+            vec![Entry::DeliveryLatency(Duration::from_millis(60))],
+            GATE,
+            u64::MAX,
+        );
+        assert_eq!(pcm.track.window(), 600_000);
+        assert_eq!(pcm.track.settled(4_800), GATE + 1_000_000 + IDLE);
+        // Sound stamped just before the boundary, delivered 150 ms late, is still in.
+        let end = 4_800;
+        let entries = (0..10)
+            .map(|i| packet(Some(GATE + i * 100_000), 0.5))
+            .collect();
+        let now = pcm.track.settled(end) - 400_000;
+        pcm.captured(entries, now, end);
+        pcm.seal(end);
+        let (first, last) = pcm.sounding(0.25);
+        assert!(first <= 2 && last >= 4_790, "{first}..{last}");
+    }
+
+    /// Review finding 2: stamps that are valid to Windows but useless (stale, or zero)
+    /// leave a silent track. Within about a second the recording says why.
+    #[test]
+    fn sound_that_is_mostly_dropped_raises_the_reason() {
+        for stamp in [|now: i64| now - 30_000_000, |_: i64| 0] {
+            let mut pcm = Pcm::new();
+            let mut now = GATE + 40_000_000;
+            pcm.captured(Vec::new(), now, u64::MAX);
+            for _ in 0..130 {
+                now += 100_000;
+                pcm.captured(vec![packet(Some(stamp(now)), 0.5)], now, u64::MAX);
+            }
+            assert!(pcm.track.untimed(), "no reason for a silent track");
+            assert!(pcm.samples.iter().all(|&s| s == 0.0));
+        }
+        // Healthy sound, a few trims and the sound staged before the gate raise nothing.
+        let mut pcm = Pcm::new();
+        let staged = (-40..0)
+            .map(|i| packet(Some(GATE + i * 100_000), 0.5))
+            .collect();
+        pcm.captured(staged, GATE + 50_000, u64::MAX);
+        for i in 0..400i64 {
+            let now = GATE + (i + 2) * 100_000;
+            pcm.captured(vec![packet(Some(GATE + i * 100_000), 0.5)], now, u64::MAX);
+        }
+        assert!(!pcm.track.untimed());
+    }
+
     fn status(phase: ApplicationPhase) -> ApplicationStatus {
-        ApplicationStatus { phase, name: None }
+        ApplicationStatus {
+            phase,
+            name: None,
+            interruptions: 0,
+        }
     }
 
     #[test]
@@ -741,6 +844,24 @@ mod tests {
             warn(Capturing, Some(true), true, true, true)
                 .unwrap()
                 .contains("did not stop in time")
+        );
+    }
+
+    #[test]
+    fn a_retried_capture_shows_its_reason_and_then_that_it_was_interrupted() {
+        use mdcap_audio::application_retrying;
+        let retrying = application_retrying("activation timed out");
+        let mut state = status(ApplicationPhase::Interrupted(retrying.clone()));
+        state.interruptions = 1;
+        assert_eq!(application_warning(&state, None, false, false, false), None);
+        assert_eq!(
+            application_warning(&state, Some(true), false, false, false),
+            Some(retrying)
+        );
+        state.phase = ApplicationPhase::Capturing;
+        assert_eq!(
+            application_warning(&state, Some(true), false, false, false).as_deref(),
+            Some(APPLICATION_SOUND_INTERRUPTED)
         );
     }
 
@@ -920,7 +1041,8 @@ mod tests {
         assert!(blocks >= 20, "{blocks} blocks while stale packets arrived");
         take.pause();
         take.resume();
-        assert_eq!(take.stop(), None);
+        // The track is silent while the application plays: the recording says why.
+        assert_eq!(take.stop().as_deref(), Some(APPLICATION_SOUND_UNTIMED));
     }
 
     #[test]

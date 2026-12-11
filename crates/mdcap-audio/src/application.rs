@@ -33,7 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HANDLE, WAIT_OBJECT_0},
+    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{INFINITE, WaitForMultipleObjects},
 };
 
@@ -51,7 +51,7 @@ pub enum ApplicationTarget {
     },
     /// Chosen when capture starts (the application under a recorded region). The choice
     /// runs on its own thread, bounded by [`APPLICATION_CHOICE_WAIT`].
-    Choose(Box<dyn FnOnce() -> Result<ApplicationIdentity, String> + Send>),
+    Choose(Choice),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +59,9 @@ pub enum ApplicationPhase {
     /// The target is being chosen, verified or activated.
     Opening,
     Capturing,
+    /// Capture failed while the target runs; the supervisor is trying again. The text
+    /// starts with the model's unavailable reason.
+    Interrupted(String),
     /// Terminal. The text starts with one of the model's application sound reasons.
     Silent(String),
 }
@@ -68,6 +71,8 @@ pub struct ApplicationStatus {
     pub phase: ApplicationPhase,
     /// The executable's name without its extension, once the process is verified.
     pub name: Option<String>,
+    /// How often capture failed and was retried.
+    pub interruptions: u32,
 }
 
 struct Shared {
@@ -90,7 +95,11 @@ impl Shared {
             supervised: AtomicBool::default(),
             ring: Ring::new(crate::RATE as usize * 20),
             level: Arc::default(),
-            status: Mutex::new(ApplicationStatus { phase, name: None }),
+            status: Mutex::new(ApplicationStatus {
+                phase,
+                name: None,
+                interruptions: 0,
+            }),
             settled: Condvar::new(),
             drain_timed_out: AtomicBool::default(),
         })
@@ -127,6 +136,14 @@ impl Shared {
         self.change(|status| status.phase = ApplicationPhase::Capturing);
     }
 
+    fn interrupted(&self, reason: String) {
+        self.change(|status| {
+            status.phase = ApplicationPhase::Interrupted(reason);
+            status.interruptions += 1;
+        });
+        self.level.take();
+    }
+
     fn silence(&self, reason: String) {
         self.change(|status| status.phase = ApplicationPhase::Silent(reason));
         self.level.take();
@@ -159,6 +176,11 @@ pub fn application_exited() -> String {
 /// The reason text for capture that could not start or stopped working.
 pub fn application_unavailable(detail: &str) -> String {
     format!("{APPLICATION_SOUND_UNAVAILABLE} ({detail}). The audio track is silent.")
+}
+
+/// The reason text while capture is being retried.
+pub fn application_retrying(detail: &str) -> String {
+    format!("{APPLICATION_SOUND_UNAVAILABLE} ({detail}). Retrying; the audio is silent meanwhile.")
 }
 
 /// A running application capture. Dropping it stops the supervisor.
@@ -344,24 +366,65 @@ fn wait_for_stop(shared: &Shared) -> windows::core::Result<()> {
     }
 }
 
-/// Resolves a chosen target on its own thread so a slow desktop walk can only cost the
-/// bounded wait, never the supervisor.
-fn choose(
-    choice: Box<dyn FnOnce() -> Result<ApplicationIdentity, String> + Send>,
-    wait: Duration,
-) -> AudioResult<ApplicationIdentity> {
-    let (send, chosen) = mpsc::channel();
+type Choice = Box<dyn FnOnce() -> Result<ApplicationIdentity, String> + Send>;
+type LookupJob = (Arc<AtomicBool>, Box<dyn FnOnce() + Send>);
+
+/// The one thread that runs region choices, for the life of the process. A choice that
+/// hangs in Windows holds this thread and nothing else: later choices queue behind it,
+/// time out, and are skipped when it returns. No take can add a thread.
+static LOOKUP: Mutex<Option<mpsc::Sender<LookupJob>>> = Mutex::new(None);
+
+fn submit(job: LookupJob) -> AudioResult<()> {
+    let mut lookup = LOOKUP.lock().unwrap_or_else(PoisonError::into_inner);
+    let job = match lookup.as_ref() {
+        Some(jobs) => match jobs.send(job) {
+            Ok(()) => return Ok(()),
+            // The thread is gone: start another for this job.
+            Err(mpsc::SendError(job)) => job,
+        },
+        None => job,
+    };
+    let (jobs, queued) = mpsc::channel::<LookupJob>();
     std::thread::Builder::new()
         .name("mdcap-app-choice".into())
         .spawn(move || {
-            let _ = send.send(choice());
+            for (abandoned, run) in queued {
+                if !abandoned.load(Ordering::Acquire) {
+                    // A panicking choice must not end the thread for later takes.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                }
+            }
         })?;
+    jobs.send(job)
+        .map_err(|_| "the choice thread ended at once")?;
+    *lookup = Some(jobs);
+    Ok(())
+}
+
+/// Resolves a chosen target off the supervisor, so a slow desktop walk can only cost the
+/// bounded wait.
+fn choose(choice: Choice, wait: Duration) -> AudioResult<ApplicationIdentity> {
+    let (send, chosen) = mpsc::channel();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    submit((
+        abandoned.clone(),
+        Box::new(move || {
+            let _ = send.send(choice());
+        }),
+    ))?;
     match chosen.recv_timeout(wait) {
         Ok(Ok(application)) => Ok(application),
         Ok(Err(reason)) => Err(reason.into()),
-        Err(_) => Err("choosing the region's application took too long".into()),
+        Err(_) => {
+            abandoned.store(true, Ordering::Release);
+            Err("choosing the region's application took too long".into())
+        }
     }
 }
+
+/// The first wait before capture is tried again, doubling up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(5);
 
 fn capture(shared: &Shared, target: ApplicationTarget) -> AudioResult<()> {
     let (identity, executable) = match target {
@@ -378,38 +441,106 @@ fn capture(shared: &Shared, target: ApplicationTarget) -> AudioResult<()> {
     // Declared first, so released last: every interface below is dropped inside COM.
     let _com = ComGuard::enter()?;
     // The handle is opened and its creation time and image compared before the PID is
-    // given to any PID-only API, and it is held until the capture ends.
+    // given to any PID-only API, and it is held until the capture ends. A process that is
+    // not the selected one is the only failure here, and it is final.
     let process = Process::verified(identity, executable.as_deref())?;
     shared.name(&process.identity(identity.pid)?.executable);
-    let Some(client) = activate(&process, identity.pid, stop)? else {
-        if !shared.stopping() {
-            shared.silence(application_exited());
+    retry(
+        shared,
+        |opened| attempt(shared, &process, identity.pid, stop, opened),
+        |delay| {
+            let events = [stop, process.handle()];
+            match unsafe { WaitForMultipleObjects(&events, false, delay.as_millis() as u32) } {
+                WAIT_OBJECT_0 => Pause::Stop,
+                WAIT_TIMEOUT => Pause::Again,
+                // The process handle, or a failed wait: the liveness check decides.
+                _ => Pause::Exited,
+            }
+        },
+        || process.alive().unwrap_or(false),
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pause {
+    Again,
+    Stop,
+    Exited,
+}
+
+/// Runs capture attempts until Stop or the target's exit. While the target runs, a failed
+/// activation, a slow one, and an error on the running stream are all transient: the state
+/// says so and the next attempt follows after a growing pause. The exit is the only end.
+fn retry(
+    shared: &Shared,
+    mut attempt: impl FnMut(&mut bool) -> AudioResult<End>,
+    mut pause: impl FnMut(Duration) -> Pause,
+    alive: impl Fn() -> bool,
+) {
+    let mut delay = RETRY_FIRST;
+    loop {
+        let mut opened = false;
+        let error = match attempt(&mut opened) {
+            Ok(End::Stopped) => return,
+            Ok(End::Exited) => break,
+            Err(error) => error,
+        };
+        if shared.stopping() {
+            return;
         }
-        return Ok(());
+        if !alive() {
+            break;
+        }
+        if opened {
+            delay = RETRY_FIRST;
+        }
+        eprintln!("record: process loopback failed ({error}); retrying in {delay:?}");
+        shared.interrupted(application_retrying(&error.to_string()));
+        match pause(delay) {
+            Pause::Stop => return,
+            Pause::Exited => break,
+            Pause::Again => {}
+        }
+        delay = (delay * 2).min(RETRY_MAX);
+    }
+    if !shared.stopping() {
+        shared.silence(application_exited());
+    }
+}
+
+/// One activation and its capture. Sets `opened` once sound can flow.
+fn attempt(
+    shared: &Shared,
+    process: &Process,
+    pid: u32,
+    stop: HANDLE,
+    opened: &mut bool,
+) -> AudioResult<End> {
+    let Some(client) = activate(process, pid, stop)? else {
+        return Ok(if shared.stopping() {
+            End::Stopped
+        } else {
+            End::Exited
+        });
     };
     let mut endpoint = Endpoint::open_process(client)?;
     if shared.stopping() {
-        return Ok(());
+        return Ok(End::Stopped);
     }
     if !process.alive()? {
-        shared.silence(application_exited());
-        return Ok(());
+        return Ok(End::Exited);
     }
     endpoint.start(&shared.ring)?;
+    *opened = true;
     shared.capturing();
-    let end = pump(shared, &process, &mut endpoint, stop);
-    let stopped = endpoint.stop();
-    match end {
-        Ok(End::Exited) => shared.silence(application_exited()),
-        Ok(End::Stopped) => {}
-        Err(error) => return Err(error),
-    }
-    if let Err(error) = stopped
+    let end = pump(shared, process, &mut endpoint, stop);
+    if let Err(error) = endpoint.stop()
         && !shared.stopping()
     {
         eprintln!("record: stopping process loopback ({error})");
     }
-    Ok(())
+    end
 }
 
 enum End {
@@ -509,6 +640,7 @@ mod tests {
             ApplicationStatus {
                 phase: ApplicationPhase::Silent(application_exited()),
                 name: Some("Player".into()),
+                interruptions: 0,
             }
         );
     }
@@ -550,28 +682,141 @@ mod tests {
         assert!(ring.wait(Duration::from_secs(5)).closed);
     }
 
+    /// The lookup thread is one per process: tests that occupy it take turns.
+    static LOOKUP_TESTS: Mutex<()> = Mutex::new(());
+
     #[test]
-    fn a_choice_that_fails_or_stalls_becomes_a_reason_within_the_wait() {
+    fn a_choice_that_fails_becomes_a_terminal_reason() {
+        let _turn = LOOKUP_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let capture = ApplicationLoopback::start(ApplicationTarget::Choose(Box::new(|| {
-            Err("No application window is under the centre of the region".into())
+            Err("no application window is under the centre of the region".into())
         })));
         let status = capture.wait_settled(Duration::from_secs(5));
         assert!(
             matches!(&status.phase, ApplicationPhase::Silent(reason) if reason.contains("centre"))
         );
+    }
+
+    /// Review finding 9: a lookup that hangs must not cost one thread per take.
+    #[test]
+    fn a_hung_choice_holds_one_thread_and_later_choices_time_out_without_running() {
+        let _turn = LOOKUP_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let identity = crate::application_identity(std::process::id()).unwrap();
+        let thread_of = |identity: ApplicationIdentity| {
+            let (send, id) = mpsc::channel();
+            let chosen = choose(
+                Box::new(move || {
+                    let _ = send.send(std::thread::current().id());
+                    Ok(identity)
+                }),
+                Duration::from_secs(5),
+            );
+            assert!(chosen.is_ok());
+            id.recv().unwrap()
+        };
+        let lookup = thread_of(identity.clone());
 
         let (release, blocked) = mpsc::channel::<()>();
         let started = Instant::now();
-        let stalled = choose(
+        let hung = choose(
             Box::new(move || {
                 let _ = blocked.recv();
                 Err("released".into())
             }),
             Duration::from_millis(30),
         );
-        assert!(stalled.unwrap_err().to_string().contains("too long"));
+        assert!(hung.unwrap_err().to_string().contains("too long"));
+        // Three more takes while the first lookup still hangs.
+        let ran = Arc::new(AtomicBool::new(false));
+        for _ in 0..3 {
+            let ran = ran.clone();
+            let queued = choose(
+                Box::new(move || {
+                    ran.store(true, Ordering::Release);
+                    Err("ran".into())
+                }),
+                Duration::from_millis(30),
+            );
+            assert!(queued.unwrap_err().to_string().contains("too long"));
+        }
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(release);
+        // The same thread serves the next take, and the abandoned choices never ran.
+        assert_eq!(thread_of(identity), lookup);
+        assert!(!ran.load(Ordering::Acquire));
+    }
+
+    /// Review finding 5: while the target runs, capture errors and slow activations are
+    /// retried with a growing pause. Only the exit is final.
+    #[test]
+    fn capture_failures_are_retried_until_the_target_exits() {
+        let shared = Shared::new(None, ApplicationPhase::Opening);
+        let mut attempts = 0;
+        let mut pauses = Vec::new();
+        let mut seen = Vec::new();
+        retry(
+            &shared,
+            |opened| {
+                attempts += 1;
+                seen.push(shared.status().phase);
+                match attempts {
+                    // A slow activation, then a failed one.
+                    1 | 2 => Err("activation timed out".into()),
+                    // Capture runs, then the virtual endpoint is invalidated.
+                    3 => {
+                        *opened = true;
+                        shared.capturing();
+                        Err("AUDCLNT_E_DEVICE_INVALIDATED".into())
+                    }
+                    4 => Err("activation failed".into()),
+                    5 => {
+                        *opened = true;
+                        shared.capturing();
+                        Ok(End::Exited)
+                    }
+                    _ => panic!("no attempt after the exit"),
+                }
+            },
+            |delay| {
+                pauses.push(delay.as_millis());
+                Pause::Again
+            },
+            || true,
+        );
+        // The pause grows, and starts over after capture had been running.
+        assert_eq!(pauses, [250, 500, 250, 500]);
+        assert!(matches!(seen[0], ApplicationPhase::Opening));
+        assert!(matches!(&seen[1], ApplicationPhase::Interrupted(reason)
+                if reason.starts_with(APPLICATION_SOUND_UNAVAILABLE) && reason.contains("timed out")));
+        assert_eq!(
+            shared.status(),
+            ApplicationStatus {
+                phase: ApplicationPhase::Silent(application_exited()),
+                name: None,
+                interruptions: 4,
+            }
+        );
+
+        // An error because the target went away is the exit, not a retry.
+        let shared = Shared::new(None, ApplicationPhase::Opening);
+        retry(
+            &shared,
+            |_| Err("the process is gone".into()),
+            |_| panic!("no pause after the exit"),
+            || false,
+        );
+        assert_eq!(
+            shared.status().phase,
+            ApplicationPhase::Silent(application_exited())
+        );
+
+        // Stop during a pause ends quietly, with the interruption as the last state.
+        let shared = Shared::new(None, ApplicationPhase::Opening);
+        retry(&shared, |_| Err("busy".into()), |_| Pause::Stop, || true);
+        assert!(matches!(
+            shared.status().phase,
+            ApplicationPhase::Interrupted(_)
+        ));
     }
 
     #[test]

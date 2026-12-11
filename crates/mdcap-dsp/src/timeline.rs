@@ -14,8 +14,8 @@
 //!    silence there is no run to be contiguous with, so the onset is anchored the same way
 //!    with a tolerance of zero.
 //!    Stamp jitter of up to half the tolerance on every packet, and isolated excursions,
-//!    therefore never splice. The one exception is a stamp more than [`Limits::hold`]
-//!    behind the cursor: that is stale input, and the packet is dropped.
+//!    therefore never splice. Stale stamps inside running sound take the same vote: one or
+//!    two are placed like any other jitter, three in a row are removed as an overlap.
 //! 3. **The floor is unconditional.** [`SampleTimeline::advance`] pads with silence to the
 //!    floor the caller derives from the clock alone. No packet, held or dropped, can stop it.
 //!    A decision still open when the floor passes it (or at a cut) is forced from the stamps
@@ -283,11 +283,6 @@ impl SampleTimeline {
                 self.release(limit, sink)?;
                 continue;
             };
-            if error < -(self.limits.hold as i64) {
-                // More than the hold behind the cursor is stale input, not jitter.
-                self.trim(frames);
-                continue;
-            }
             if !self.live && error < -tolerance {
                 // Silence already covers this stamp: the sound came too late.
                 // Nothing runs that it could be contiguous with, so it needs no vote.
@@ -323,9 +318,15 @@ impl SampleTimeline {
                 run.sort_unstable();
                 run[run.len() / 2]
             } else if forced && self.live && run.len() < 2 {
-                // One stamp against running sound is not evidence of a shift.
                 self.stats.forced += 1;
-                self.release(limit, sink)?;
+                if error < -(self.limits.hold as i64) {
+                    // The stream stalled on one stamp far behind the cursor. Nothing
+                    // follows that it could join, and it cannot belong here.
+                    self.trim_from(self.first_stamped(), u64::MAX, 1);
+                } else {
+                    // One stamp against running sound is not evidence of a shift.
+                    self.release(limit, sink)?;
+                }
                 continue;
             } else if forced {
                 self.stats.forced += 1;
@@ -345,7 +346,9 @@ impl SampleTimeline {
                 self.stats.gap_frames += offset as u64;
                 self.feed_zeros(offset as u64, limit, sink)?;
             } else if self.live {
-                self.trim(offset.unsigned_abs());
+                // The overlap starts at the first stamped packet: a stampless packet
+                // held before it stays contiguous with the running sound.
+                self.trim_from(self.first_stamped(), offset.unsigned_abs(), usize::MAX);
                 self.resampler.fade_at_splice(0, self.limits.fade);
             } else {
                 // The onset overlaps silence already written by at most the tolerance.
@@ -359,22 +362,38 @@ impl SampleTimeline {
         Ok(())
     }
 
+    /// Index of the first stamped packet held.
+    fn first_stamped(&self) -> usize {
+        self.held
+            .iter()
+            .position(|held| held.target.is_some())
+            .unwrap_or(0)
+    }
+
     /// Removes up to `frames` from the front of the held sound.
-    fn trim(&mut self, mut frames: u64) {
+    fn trim(&mut self, frames: u64) {
+        self.trim_from(0, frames, usize::MAX);
+    }
+
+    /// Removes up to `frames` frames, from at most `packets` packets, starting at the held
+    /// packet `index`.
+    fn trim_from(&mut self, index: usize, mut frames: u64, mut packets: usize) {
         while frames > 0
-            && let Some(front) = self.held.front_mut()
+            && packets > 0
+            && let Some(held) = self.held.get_mut(index)
         {
-            let held = (front.samples.len() / self.channels) as u64;
-            let drop = held.min(frames);
-            if drop == held {
-                self.held.pop_front();
+            let length = (held.samples.len() / self.channels) as u64;
+            let drop = length.min(frames);
+            if drop == length {
+                self.held.remove(index);
             } else {
-                front.samples.drain(..drop as usize * self.channels);
-                if let Some(target) = &mut front.target {
+                held.samples.drain(..drop as usize * self.channels);
+                if let Some(target) = &mut held.target {
                     *target += drop as i64;
                 }
             }
             frames -= drop;
+            packets -= 1;
             self.held_frames -= drop;
             self.stats.trimmed_frames += drop;
         }
@@ -615,7 +634,9 @@ mod tests {
     /// a 4 ms rule each excursion became a hole and the track grew by 36 ms.
     #[test]
     fn isolated_stamp_excursions_insert_and_remove_nothing() {
-        for excursion in [288i64, -288, 700, -700, 4_000, -4_000, 20_000] {
+        for excursion in [
+            288i64, -288, 700, -700, 4_000, -4_000, 20_000, -20_000, -144_000,
+        ] {
             let mut capture = Capture::new();
             capture.advance(1_000, NEVER);
             for i in 0..40i64 {
@@ -769,6 +790,35 @@ mod tests {
         capture.seal(41 * 480);
         assert_eq!(capture.timeline.stats().trimmed_frames, 6 * 480);
         assert!(capture.output.iter().all(|&s| s > -0.5));
+        assert!(capture.worst_error() <= EDGE, "{}", capture.worst_error());
+    }
+
+    /// A stampless packet held in front of a confirmed overlap is not what overlaps.
+    #[test]
+    fn an_overlap_is_trimmed_from_its_first_stamped_packet() {
+        let mut capture = Capture::new();
+        for i in 0..20i64 {
+            capture.push(Some(i * ONE_PACKET), &sound(i * ONE_PACKET, PACKET), NEVER);
+        }
+        // Fresh sound without a stamp, then three stale packets, then the stream goes on.
+        capture.push(None, &sound(20 * ONE_PACKET, PACKET), NEVER);
+        for i in 0..3i64 {
+            let old = i * ONE_PACKET - 48_000;
+            capture.push(Some(old), &vec![-1.0; PACKET * 2], NEVER);
+        }
+        for i in 21..40i64 {
+            capture.push(Some(i * ONE_PACKET), &sound(i * ONE_PACKET, PACKET), NEVER);
+        }
+        capture.seal(41 * 480);
+        let stats = capture.timeline.stats();
+        assert_eq!(
+            (stats.trimmed_frames, stats.placed_frames),
+            (3 * 480, 40 * 480)
+        );
+        assert!(
+            capture.output.iter().all(|&s| s > -0.5),
+            "stale sound placed"
+        );
         assert!(capture.worst_error() <= EDGE, "{}", capture.worst_error());
     }
 

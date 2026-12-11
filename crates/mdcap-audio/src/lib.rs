@@ -38,7 +38,8 @@ pub use aac::{
 pub use application::TestSource;
 pub use application::{
     APPLICATION_CHOICE_WAIT, ApplicationLoopback, ApplicationPhase, ApplicationState,
-    ApplicationStatus, ApplicationTarget, application_exited, application_unavailable,
+    ApplicationStatus, ApplicationTarget, application_exited, application_retrying,
+    application_unavailable,
 };
 pub use convert::{MixFormat, to_stereo_f32};
 pub use level::Level;

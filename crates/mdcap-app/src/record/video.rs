@@ -846,8 +846,7 @@ fn region_application(
 ) -> Result<mdcap_model::recording::ApplicationIdentity, String> {
     // Read before the desktop is looked at: a process created later only reuses a PID.
     let snapshot = mdcap_audio::system_time();
-    let (window, pid) = mdcap_capture::recording_region_owner(bounds)
-        .ok_or("no application window is under the centre of the region")?;
+    let (window, pid) = mdcap_capture::recording_region_owner(bounds)?;
     // The process handle is open while the window is asked again for its owner.
     mdcap_audio::bind_application(pid, snapshot, || {
         mdcap_capture::window_process_created(window, pid).is_some()
