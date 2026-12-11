@@ -1,4 +1,4 @@
-# Batch logic and filesystem fixtures. No desktop, disk-image, registry,
+# Batch logic and filesystem fixtures. No input is sent and no desktop, disk-image, registry,
 # task-scheduler, or network operations are invoked.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -227,11 +227,11 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
     Assert-Equal (@(Get-ProductRecorders 3 $app $library).ProcessId -join ',') 24 'quoted default recorder identity'
     $resident = [pscustomobject]@{ HasExited = $false; SessionId = 3; Id = 22 }
     $resident | Add-Member ScriptMethod WaitForExit { param($Timeout) $this.HasExited = $true; $true }
-    Stop-ProductRecordResident $resident 3 'fixture\mdcap.exe' $app $library 'missing-fixture.log'
+    Stop-ProductRecordResident $resident 3 'fixture\mdcap.exe' $app $library 'missing-fixture.log' -Interactive
     Assert-Equal ($steps -join ',') '--quit,operator stopped identified take,--quit' 'busy resident retries quit after operator Stop'
     Assert-Equal $resident.HasExited $true 'cleanup waits for the launched resident to exit'
     $steps.Clear()
-    Stop-ProductRecordResident $resident 3 'fixture\mdcap.exe' $app $library 'missing-fixture.log'
+    Stop-ProductRecordResident $resident 3 'fixture\mdcap.exe' $app $library 'missing-fixture.log' -Interactive
     Assert-Equal ($steps -join ',') 'operator stopped identified take' 'cleanup checks the recorder after the resident has already exited'
 
     function Read-Host($Prompt) { 'failed' }
@@ -240,6 +240,274 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
         Invoke-ProductRecordWithCleanup { Confirm-ProductRecordCase 'key-window-key' } { throw 'cleanup failure' }
     } catch { $first = $_.Exception.Message }
     Assert-Equal $first 'key-window-key did not stop by the requested control.' 'failed Stop remains the first error when cleanup fails'
+}
+
+& {
+    # Unattended cleanup: nobody is asked. An idle recorder is waited out; one that stays is
+    # ended by the identity it was found with; a resident that will not quit is ended last.
+    $WarningPreference = 'SilentlyContinue'
+    $steps = [Collections.Generic.List[string]]::new()
+    $library = $PSScriptRoot
+    $canonical = [LiveBatchTree]::CanonicalDirectory($library)
+    $app = 'fixture\mdcap-app.exe'
+    $commandLine = '"' + $app + '" "record" "--library" "' + $canonical + '"'
+    $script:recorderAlive = $true
+    function Read-Host($Prompt) { throw 'the unattended path asked an operator' }
+    function Start-Sleep { }
+    function Get-CimInstance {
+        [CmdletBinding()] param($ClassName, $Filter)
+        if ($script:recorderAlive) {
+            [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = $commandLine; ProcessId = 24 }
+        }
+        [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = "$commandLine --instance test"; ProcessId = 25 }
+    }
+    function Get-ProductProcessCreated($ProcessId) { 1000 + $ProcessId }
+    function Stop-ProductProcess($ProcessId, $Created) { $steps.Add("end $ProcessId@$Created"); $script:recorderAlive = $false }
+    function Resume-ProductProcess($ProcessId, $Created) { $steps.Add("resume $ProcessId@$Created") }
+    function New-FixtureResident {
+        $resident = [pscustomobject]@{ HasExited = $false; Id = 22; Killed = $false }
+        $resident | Add-Member ScriptMethod WaitForExit { param($Timeout) $this.HasExited }
+        $resident | Add-Member ScriptMethod Kill { $this.Killed = $true; $this.HasExited = $true }
+        $resident
+    }
+
+    # The recorder stays (a take is running): quit is refused until it is ended by identity.
+    function Invoke-BatchCommand($Exe, $Arguments) {
+        $steps.Add(($Arguments -join ' '))
+        if ($script:recorderAlive) { throw 'Quit refused during recording' }
+        $script:fixtureResident.HasExited = $true
+    }
+    $script:fixtureResident = New-FixtureResident
+    $suspended = [pscustomobject]@{ ProcessId = 24; Created = 1024 }
+    Stop-ProductRecordResident $script:fixtureResident 3 'fixture\mdcap.exe' $app $library 'missing-fixture.log' -Suspended $suspended
+    Assert-Equal $steps[0] 'resume 24@1024' 'a recorder the run suspended is resumed first'
+    Assert-Equal ($steps -contains 'end 24@1024') $true 'the surviving recorder is ended by pid and creation time'
+    Assert-Equal ($steps -contains 'end 25@1025') $false 'a recorder of another instance is never touched'
+    Assert-Equal $steps[-1] '--quit' 'quit is retried after the recorder is gone'
+    Assert-Equal $script:fixtureResident.Killed $false 'a resident that quits is not ended'
+
+    # An idle recorder leaves by itself during the wait: nothing is ended.
+    $steps.Clear()
+    $script:recorderAlive = $true
+    $script:quits = 0
+    function Invoke-BatchCommand($Exe, $Arguments) {
+        $script:quits++
+        if ($script:quits -ge 3) { $script:recorderAlive = $false; $script:fixtureResident.HasExited = $true }
+        else { throw 'Quit refused: recorder not stopped' }
+    }
+    $script:fixtureResident = New-FixtureResident
+    Stop-ProductRecordUnattended $script:fixtureResident 3 'fixture\mdcap.exe' $app $library $null 60000 0
+    Assert-Equal $steps.Count 0 'an idle recorder that leaves by itself is not ended'
+
+    # A resident that never quits is ended through its own handle, and the result is checked.
+    $script:recorderAlive = $false
+    function Invoke-BatchCommand($Exe, $Arguments) { throw 'no answer' }
+    $script:fixtureResident = New-FixtureResident
+    Stop-ProductRecordUnattended $script:fixtureResident 3 'fixture\mdcap.exe' $app $library $null 0 0
+    Assert-Equal $script:fixtureResident.Killed $true 'a resident that will not quit is ended'
+}
+
+& {
+    # Keys: the key table's text to virtual keys, and the chord's input sequence.
+    $key = ConvertFrom-ProductKeyText 'Win+Shift+R'
+    Assert-Equal ($key.Modifiers -join ',') '91,16' 'modifiers in the order written'
+    Assert-Equal $key.Key 82 'letter key'
+    Assert-Equal (ConvertFrom-ProductKeyText 'Ctrl+Alt+Shift+F10').Key 0x79 'function key'
+    Assert-Equal (ConvertFrom-ProductKeyText 'F24').Key 0x87 'last function key'
+    Assert-Equal (ConvertFrom-ProductKeyText 'PrintScreen').Key 0x2C 'named key'
+    Assert-Equal (ConvertFrom-ProductKeyText 'Ctrl+0').Key 0x30 'digit key'
+    foreach ($bad in 'Hyper+R', 'Ctrl+', 'Ctrl+F25', 'Ctrl+Nope', '') {
+        $failed = $false
+        try { [void](ConvertFrom-ProductKeyText $bad) } catch { $failed = $true }
+        Assert-Equal $failed $true "key '$bad' is refused"
+    }
+    $inputs = @(Get-ProductKeyInputs $key)
+    Assert-Equal (($inputs | ForEach-Object { if ($_.Kind -eq 'key') { "$($_.Vk)$(if ($_.Up) { 'u' } else { 'd' })" } else { 'w' } }) -join ' ') '91d 16d 82d w 82u 16u 91u' 'chord presses in order and releases in reverse'
+    $plain = @(Get-ProductKeyInputs (ConvertFrom-ProductKeyText 'Escape'))
+    Assert-Equal $plain.Count 3 'a plain key is down, hold, up'
+
+    # The resident's status rows pick the hotkey: only a registered row can be driven.
+    $status = @(
+        'pid=1', 'paused=no'
+        "row=PrintScreen = select`tregistered"
+        "row=Win+Shift+R = record`trefused: 0x80070581 Hot key is already registered"
+        "row=Ctrl+Alt+Shift+F10 = record`tregistered"
+        "row=Ctrl+Shift+PrintScreen = last-region, quiet`tregistered"
+        "row=Ctrl+Alt+Shift+F11 = record-last-region`tpaused"
+        'standby=ready', 'standby_pid=7'
+    ) -join "`n"
+    $rows = @(Get-ProductStatusRows $status)
+    Assert-Equal $rows.Count 5 'status rows'
+    Assert-Equal $rows[3].Mode 'last-region' 'the after-capture choice is not part of the mode'
+    Assert-Equal (Select-ProductHotkey $rows 'record').Text 'Ctrl+Alt+Shift+F10' 'a refused row is skipped for the next registered one'
+    Assert-Equal (Select-ProductHotkey $rows 'select').Text 'PrintScreen' 'select key'
+    $message = ''
+    try { [void](Select-ProductHotkey $rows 'record-last-region') } catch { $message = $_.Exception.Message }
+    Assert-Equal ($message -match "No registered hotkey for 'record-last-region'.*paused") $true 'a paused row is named, not driven'
+    $defaults = @(Get-ProductStatusRows (((Get-ProductDefaultKeys) -split "`r`n" | ForEach-Object { "row=$_`tregistered" }) -join "`n"))
+    foreach ($mode in 'select', 'record', 'record-last-region') {
+        [void](ConvertFrom-ProductKeyText (Select-ProductHotkey $defaults $mode).Text)
+    }
+    Assert-Equal (Select-ProductHotkey $defaults 'record').Text 'Ctrl+Alt+Shift+F10' 'the written table drives Record with a key Windows does not own'
+}
+
+& {
+    # Pointer: absolute coordinates over a virtual desktop with a display to the left.
+    $virtual = @(-1920, 0, 5360, 1440)
+    $origin = ConvertTo-ProductAbsolute -1920 0 $virtual
+    Assert-Equal "$($origin.X),$($origin.Y)" '0,0' 'the desktop corner'
+    $far = ConvertTo-ProductAbsolute 3439 1439 $virtual
+    Assert-Equal "$($far.X),$($far.Y)" '65535,65535' 'the opposite corner'
+    $zero = ConvertTo-ProductAbsolute 0 720 $virtual
+    Assert-Equal $zero.X ([int][Math]::Round(1920 * 65535.0 / 5359)) 'the primary origin on a desktop that starts left of it'
+    $outside = $false
+    try { [void](ConvertTo-ProductAbsolute 3440 0 $virtual) } catch { $outside = $true }
+    Assert-Equal $outside $true 'a point off the desktop is refused'
+
+    $click = @(Get-ProductClickInputs 100 200 @(0, 0, 1920, 1080) 1)
+    Assert-Equal (($click | ForEach-Object Kind) -join ',') 'move,wait,button,wait,button' 'a click is move, press, release'
+    Assert-Equal "$($click[2].Button)$($click[2].Up) $($click[4].Button)$($click[4].Up)" '1False 1True' 'right button down then up'
+
+    $region = Get-ProductRegion @(1920, 1080)
+    Assert-Equal "$($region.From -join ',') $($region.To -join ',')" '480,270 1440,810' 'the middle half of the primary display'
+    $small = $false
+    try { [void](Get-ProductRegion @(600, 400)) } catch { $small = $true }
+    Assert-Equal $small $true 'a display too small for a take is refused'
+    $drag = @(Get-ProductDragInputs $region.From $region.To @(0, 0, 1920, 1080) 4)
+    $buttons = @($drag | Where-Object Kind -eq 'button')
+    Assert-Equal "$($buttons.Count) $($buttons[0].Up) $($buttons[1].Up)" '2 False True' 'one press and one release'
+    $moves = @($drag | Where-Object Kind -eq 'move')
+    Assert-Equal $moves.Count 5 'the start and four moves'
+    $end = ConvertTo-ProductAbsolute 1440 810 @(0, 0, 1920, 1080)
+    Assert-Equal "$($moves[-1].X),$($moves[-1].Y)" "$($end.X),$($end.Y)" 'the drag ends on the far corner'
+    $pressAt = [Array]::IndexOf($drag, $buttons[0]); $releaseAt = [Array]::IndexOf($drag, $buttons[1])
+    Assert-Equal (@($drag[($pressAt + 1)..($releaseAt - 1)] | Where-Object Kind -eq 'move').Count) 4 'every move after the first is between press and release'
+
+    # The recording controls publish their button centres as window properties.
+    $point = ConvertFrom-ProductControlPoint (1 + 460 + (20 -shl 16))
+    Assert-Equal "$($point.X),$($point.Y)" '460,20' 'a published control point'
+    Assert-Equal (ConvertFrom-ProductControlPoint 0) $null 'a control that is not offered'
+    Assert-Equal (ConvertFrom-ProductControlPoint 1).X 0 'the client origin is a real point'
+}
+
+& {
+    # The tray menu as [LiveBatchInput]::MenuItems describes it.
+    function Item($Id, $Text, $Top, [switch]$Disabled, [switch]$Submenu, [switch]$Separator) {
+        [pscustomobject]@{ Id = $Id; Text = $Text; Enabled = !$Disabled; Submenu = [bool]$Submenu; Separator = [bool]$Separator
+            Left = 1000; Top = $Top; Right = 1200; Bottom = $Top + 24 }
+    }
+    $recording = @(
+        (Item 100 'Capture region' 100), (Item 0 '' 124 -Separator)
+        (Item 110 'Stop recording' 130), (Item 111 'Pause recording' 154), (Item 105 'Open mdcap' 178)
+        (Item 0 'Open recovered recording' 202 -Submenu), (Item 0 'Keys' 226 -Submenu), (Item 109 'Quit' 250)
+    )
+    $stop = Get-ProductMenuTarget $recording $script:ProductMenu.Stop 'Stop recording'
+    Assert-Equal "$($stop.X),$($stop.Y)" '1100,142' 'the item is clicked at its centre'
+    Assert-Equal (Find-ProductMenuItem $recording $script:ProductMenu.End) $null 'End recording is absent while the recorder answers'
+    Assert-Equal (Find-ProductMenuItem $recording 0) $null 'a submenu or separator is never taken for a command'
+    $message = ''
+    try { [void](Get-ProductMenuTarget $recording $script:ProductMenu.Record 'Record') } catch { $message = $_.Exception.Message }
+    Assert-Equal ($message -match "no 'Record' item.*Stop recording") $true 'a missing item names what the menu shows'
+    $finishing = @((Item 104 'Record' 130 -Disabled), (Item 112 ('End recording (not responding)' + [char]0x2026) 154))
+    $disabled = ''
+    try { [void](Get-ProductMenuTarget $finishing $script:ProductMenu.Record 'Record') } catch { $disabled = $_.Exception.Message }
+    Assert-Equal ($disabled -match 'disabled') $true 'a disabled item is not clicked'
+    Assert-Equal (Get-ProductMenuTarget $finishing $script:ProductMenu.End 'End recording').Y 166 'End recording when it is offered'
+    $empty = $false
+    try { [void](Get-ProductRectCenter 5 5 5 9) } catch { $empty = $true }
+    Assert-Equal $empty $true 'an item without a rectangle is not clicked'
+}
+
+& {
+    # Log checks of the new cases, on the resident's real lines.
+    $quick = @(
+        '2026-12-11 11:00:00.000 hotkey: record key: start'
+        '2026-12-11 11:00:00.001 record: pick dispatched (record)'
+        '2026-12-11 11:00:00.002 hotkey: Ctrl+Alt+Shift+F10'
+        '2026-12-11 11:00:00.160 hotkey: record key: stop once the take is known'
+        '2026-12-11 11:00:00.161 record: cancel the picker in child 3'
+        '2026-12-11 11:00:00.162 hotkey: Ctrl+Alt+Shift+F10'
+        '2026-12-11 11:00:00.400 capture done: id=- outcome=cancelled'
+    )
+    Assert-Equal @(Test-ProductQuickCancel $quick).Count 0 'two quick presses that closed the picker'
+    $armed = $quick | ForEach-Object { $_ -replace 'stop once the take is known', 'stop' }
+    Assert-Equal @(Test-ProductQuickCancel $armed).Count 0 'the second press may find the pick already armed'
+    $noticed = $quick + '2026-12-11 11:00:12.200 recording: Could not close the recording picker. Press Esc in the picker to cancel it.'
+    Assert-Equal (@(Test-ProductQuickCancel $noticed) -join ';' -match 'notices were shown') $true 'a late notice fails the case'
+    $started = $quick[0..2] + '2026-12-11 11:00:03.000 capture done: id=00000000000000000009-0000000000000000 outcome=recording-started'
+    Assert-Equal (@(Test-ProductQuickCancel $started).Count -ge 3) $true 'a take that started is not a cancel'
+    Assert-Equal (@(Get-ProductNotices $noticed) -join '|') 'Could not close the recording picker. Press Esc in the picker to cancel it.' 'notices are the recording: lines'
+    Assert-Equal @(Get-ProductNotices @('2026-12-11 11:00:00.000 recording stop failed: Timeout', '2026-12-11 11:00:00.000 recording recovery: started pid 9')).Count 0 'log-only lines are not notices'
+
+    $ended = @(
+        '2026-12-11 11:05:00.000 hotkey: record key: stop'
+        '2026-12-11 11:05:16.000 recording stop failed: Stop was not acknowledged after reconnecting'
+        '2026-12-11 11:05:16.001 recording: The recorder is not responding. To end it, choose End recording in the mdcap tray menu. What it recorded so far is kept.'
+        '2026-12-11 11:05:20.000 menu: shown for 800 ms, chose 112'
+        '2026-12-11 11:05:22.000 record: ended recorder pid 4242'
+        '2026-12-11 11:05:23.000 record: the recorder process is gone; the take is over'
+        '2026-12-11 11:05:23.100 recording recovery: started pid 4300'
+    )
+    Assert-Equal @(Test-ProductEndRecording $ended 4242).Count 0 'End recording with recovery started'
+    Assert-Equal (@(Test-ProductEndRecording $ended 4243) -join ';' -match 'did not log ending recorder 4243') $true 'another recorder is not the one that was ended'
+    Assert-Equal (@(Test-ProductEndRecording $ended[0..5] 4242) -join ';' -match 'recovery was not started') $true 'recovery must follow'
+    Assert-Equal (@(Test-ProductEndRecording $ended[3..6] 4242) -join ';' -match 'no "not responding" notice') $true 'the offer must follow the notice'
+}
+
+& {
+    # The plan: every case is driven, in an order that gives later cases what they need.
+    $cases = @(Get-ProductRecordCases)
+    $names = @($cases | ForEach-Object Name)
+    Assert-Equal ($names -join ',') 'baseline-screenshot,tray-region-bar,key-window-key,tray-display-tray,last-region,cancel,back-to-back,quick-double-press,nested-modal,open-mdcap,end-recording,post-screenshot' 'product route cases'
+    Assert-Equal ([Array]::IndexOf($names, 'baseline-screenshot') -lt [Array]::IndexOf($names, 'last-region')) $true 'a screenshot region exists before RecordLastRegion'
+    Assert-Equal ([Array]::IndexOf($names, 'nested-modal') -lt [Array]::IndexOf($names, 'open-mdcap')) $true 'a main window exists before Open mdcap reuses it'
+    Assert-Equal (@($cases | Where-Object { !$_.Drive -or !$_.Steps }).Count) 0 'every case says how it is driven and what an operator would do'
+    Assert-Equal (@($cases | Where-Object Kind -eq 'take' | ForEach-Object Stop | Sort-Object -Unique) -join ',') 'bar,key,menu' 'Stop is driven from the bar, the key and the tray'
+    Assert-Equal (@($cases | Where-Object { $_.PSObject.Properties['Target'] } | ForEach-Object Target | Sort-Object -Unique) -join ',') 'display,last,region,window' 'every picker target is driven'
+    Assert-Equal (@($cases | Where-Object { $_.PSObject.Properties['Route'] } | ForEach-Object Route | Sort-Object -Unique) -join ',') 'hotkey,menu' 'both start routes are driven'
+    $plan = @(Get-ProductRecordPlan)
+    Assert-Equal $plan.Count $cases.Count 'the dry run lists every case'
+    Assert-Equal ($plan[7] -match 'quick-double-press\s+SendInput the Record hotkey twice') $true 'the dry run says how a case is driven'
+    Assert-Equal (@(Get-ProductRecordPlan -Interactive)[7] -match 'Press the Record hotkey twice') $true 'the interactive plan keeps the operator steps'
+
+    # Route assertions by case, on real log lines.
+    $menuTake = @(
+        '2026-12-11 10:00:00.120 menu: shown for 1400 ms, chose 104'
+        '2026-12-11 10:00:00.121 menu: record key: start'
+        '2026-12-11 10:00:00.122 record: pick dispatched (record)'
+        '2026-12-11 10:00:09.000 menu: shown for 900 ms, chose 110'
+        '2026-12-11 10:00:09.001 menu: stop recording'
+    )
+    $trayCase = $cases | Where-Object Name -eq 'tray-display-tray'
+    Assert-ProductRoute $trayCase $menuTake
+    $failed = ''
+    try { Assert-ProductRoute $trayCase $menuTake[0..3] } catch { $failed = $_.Exception.Message }
+    Assert-Equal $failed 'The tray Stop was not dispatched.' 'a tray Stop that was only chosen, not dispatched'
+    $failed = ''
+    try { Assert-ProductRoute $trayCase $menuTake[1..4] } catch { $failed = $_.Exception.Message }
+    Assert-Equal ($failed -match 'did not report Record') $true 'a start that did not come from the native menu'
+    $keyCase = $cases | Where-Object Name -eq 'key-window-key'
+    $keyTake = @(
+        '2026-12-11 10:01:00.000 hotkey: record key: start'
+        '2026-12-11 10:01:00.001 record: pick dispatched (record)'
+        '2026-12-11 10:01:00.002 hotkey: Ctrl+Alt+Shift+F10'
+        '2026-12-11 10:01:08.000 hotkey: record key: stop'
+        '2026-12-11 10:01:08.002 hotkey: Ctrl+Alt+Shift+F10'
+    )
+    Assert-ProductRoute $keyCase $keyTake
+    $failed = ''
+    try { Assert-ProductRoute $keyCase $keyTake[0..2] } catch { $failed = $_.Exception.Message }
+    Assert-Equal $failed 'The second key press was not logged as a Stop.' 'a key Stop that never reached the resident'
+}
+
+& {
+    # Bounded waits name their step.
+    $message = ''
+    $script:waitTries = 0
+    try { [void](Wait-ProductStep 'cancel: the picker overlay' 30 { $script:waitTries++; $false } 5) } catch { $message = $_.Exception.Message }
+    Assert-Equal $message 'cancel: the picker overlay did not happen within 0 s.' 'a wait that runs out names its step'
+    Assert-Equal ($script:waitTries -ge 2) $true 'a wait polls until its time is up'
+    Assert-Equal (Wait-ProductStep 'value' 1000 { 'ready' }) 'ready' 'a wait returns what its test found'
 }
 
 & {
