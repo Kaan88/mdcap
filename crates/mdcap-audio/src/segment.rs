@@ -46,6 +46,8 @@ pub enum Entry {
     Packet(Packet),
     /// A new segment starts with the next packet.
     Break(BreakReason),
+    /// Validated delivery window from the virtual device after its first packet.
+    DeliveryLatency(std::time::Duration),
     /// A recorder endpoint changed. Packets that follow belong to this generation and rate.
     /// Absent format marks an outage, including while reopening.
     Endpoint {

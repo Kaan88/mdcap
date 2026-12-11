@@ -727,59 +727,62 @@ fn a_finished_report_cannot_override_an_outstanding_worker_lease() {
 fn finish_waits_for_the_recording_journal_lock() {
     let root = Root::new();
     let started = recorded(&root.0);
-    let root = &root.0;
-    let journal = crate::recording::lock_journal(root).unwrap();
-    let (published, after_publish) = mpsc::channel();
-    let (finished, after_finish) = mpsc::channel();
-
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let result = finish_with(root, started, &done(), &PLENTY, |step| {
-                if step == Step::Published {
-                    published.send(()).unwrap();
-                }
-                Ok(())
-            });
-            finished.send(result).unwrap();
-        });
-        let published = after_publish.recv_timeout(Duration::from_secs(10));
-        let early = published
-            .is_ok()
-            .then(|| after_finish.recv_timeout(Duration::from_millis(2250)));
-        drop(journal);
-        published.unwrap();
-        assert!(matches!(early, Some(Err(mpsc::RecvTimeoutError::Timeout))));
-        after_finish
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap()
-            .unwrap();
-    });
-    assert_eq!(finished_lines(root), 1);
+    let saved = finish_against_held_journal(&root.0, started, false);
+    assert!(!saved.journal_pending);
+    assert_eq!(finished_lines(&root.0), 1);
 }
 
 #[test]
 fn finish_leaves_a_published_clip_for_recovery_on_lock_timeout() {
-    use crate::recording::lock_journal;
     let root = Root::new();
     let started = recorded(&root.0);
     let marker = started.marker.clone();
     let clip = started.directory.join(CLIP_FILE);
-    let journal = lock_journal(&root.0).unwrap();
-    let (send, result) = mpsc::channel();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            send.send(finish_with(&root.0, started, &done(), &PLENTY, |_| Ok(())))
-                .unwrap();
-        });
-        let before_unlock = result.recv_timeout(Duration::from_secs(8));
-        drop(journal);
-        let saved = before_unlock.unwrap().unwrap().unwrap();
-        assert!(saved.journal_pending);
-        assert!(saved.duration_100ns > 0);
-    });
+    let saved = finish_against_held_journal(&root.0, started, true);
+    assert!(saved.journal_pending);
+    assert!(saved.duration_100ns > 0);
     assert!(clip.is_file());
     assert!(marker.is_file());
     assert_eq!(finished_lines(&root.0), 0);
+}
+
+fn finish_against_held_journal(root: &Path, started: StartedRecording, expire: bool) -> Finish {
+    use crate::recording::{lock_journal, test_deadline_clock};
+    const WATCHDOG: Duration = Duration::from_secs(60);
+    let journal = lock_journal(root).unwrap();
+    let clip = started.directory.join(CLIP_FILE);
+    std::thread::scope(|scope| {
+        let (contended, attempt) = mpsc::channel();
+        let (unlocked, resume) = mpsc::channel();
+        let (send, result) = mpsc::channel();
+        scope.spawn(move || {
+            let finish = test_deadline_clock::with_lock_retry(
+                move |deadline| {
+                    contended.send(()).unwrap();
+                    if expire {
+                        test_deadline_clock::advance_to(deadline);
+                    } else {
+                        resume.recv_timeout(WATCHDOG).unwrap();
+                    }
+                },
+                |_| finish_with(root, started, &done(), &PLENTY, |_| Ok(())),
+            );
+            let _ = send.send(finish);
+        });
+        let mut journal = Some(journal);
+        let attempted = attempt.recv_timeout(WATCHDOG);
+        let published_before_attempt = clip.is_file();
+        if !expire {
+            drop(journal.take());
+            let _ = unlocked.send(());
+        }
+        let finished = result.recv_timeout(WATCHDOG);
+        drop(journal);
+        let saved = finished.expect("finish did not return").unwrap().unwrap();
+        attempted.expect("finish did not try the held journal lock");
+        assert!(published_before_attempt);
+        saved
+    })
 }
 
 #[test]

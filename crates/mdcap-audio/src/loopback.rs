@@ -17,9 +17,10 @@ use windows::{
         Media::Audio::{
             AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
             AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient,
-            IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-            WAVEFORMATEXTENSIBLE, eConsole, eRender,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+            WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
         },
         System::{
             Com::{
@@ -205,7 +206,7 @@ impl Drop for Loopback {
     }
 }
 
-fn qpc_100ns() -> windows::core::Result<u64> {
+pub(super) fn qpc_100ns() -> windows::core::Result<u64> {
     unsafe {
         let (mut ticks, mut frequency) = (0i64, 0i64);
         QueryPerformanceFrequency(&mut frequency)?;
@@ -263,6 +264,8 @@ pub(super) struct Endpoint {
     mix: MixFormat,
     segmenter: Segmenter,
     last_delivery: Instant,
+    process_loopback: bool,
+    check_process_buffer: bool,
 }
 
 #[derive(Debug)]
@@ -275,6 +278,39 @@ impl std::fmt::Display for UnsupportedMixFormat {
 }
 
 impl std::error::Error for UnsupportedMixFormat {}
+
+const PROCESS_PERIOD: Duration = Duration::from_millis(10);
+/// The delivery window of process loopback until the virtual device reports a usable
+/// buffer size, and the largest window accepted from it.
+pub const PROCESS_WINDOW: Duration = Duration::from_millis(210);
+/// The smallest delivery window accepted from the virtual device.
+pub const PROCESS_WINDOW_MIN: Duration = Duration::from_millis(60);
+
+fn process_delivery_window(frames: u32, rate: u32) -> Option<Duration> {
+    let window = Duration::from_secs_f64(f64::from(frames) / f64::from(rate)) + PROCESS_PERIOD;
+    (PROCESS_WINDOW_MIN..=PROCESS_WINDOW)
+        .contains(&window)
+        .then_some(window)
+}
+
+/// Decides, packet by packet, what a capture may publish.
+pub(super) trait PacketGate {
+    fn admit(&mut self, packet: &mut Packet, rate: u32) -> Admit;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admit {
+    Publish,
+    Drop,
+    /// Nothing from here on is wanted: stop draining.
+    End,
+}
+
+pub(super) fn clip_at(packet: &mut Packet, stamp: u64, cutoff: u64, rate: u32) {
+    let frames = u128::from(cutoff.saturating_sub(stamp)) * u128::from(rate) / 10_000_000;
+    packet.frames = frames.min(u128::from(packet.frames)) as u32;
+    packet.samples.truncate(packet.frames as usize * CHANNELS);
+}
 
 impl Endpoint {
     pub(super) fn open(device: &windows::Win32::Media::Audio::IMMDevice) -> AudioResult<Self> {
@@ -304,6 +340,55 @@ impl Endpoint {
             let delivery_latency = Duration::from_secs_f64(
                 f64::from(client.GetBufferSize()?) / f64::from(fmt.sample_rate),
             ) + period;
+            Self::from_client(client, fmt, period, delivery_latency)
+        }
+    }
+
+    pub(super) fn open_process(client: IAudioClient) -> AudioResult<Self> {
+        let rate = crate::RATE;
+        let wf = WAVEFORMATEX {
+            wFormatTag: 1, // PCM
+            nChannels: 2,
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * 4,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let mix = MixFormat {
+            sample_rate: rate,
+            channels: 2,
+            bits: 16,
+            float: false,
+            channel_mask: 0,
+        };
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                0,
+                0,
+                &wf,
+                None,
+            )?;
+            // The virtual endpoint does not implement GetDevicePeriod.
+            let mut endpoint = Self::from_client(client, mix, PROCESS_PERIOD, PROCESS_WINDOW)?;
+            endpoint.process_loopback = true;
+            endpoint.check_process_buffer = true;
+            Ok(endpoint)
+        }
+    }
+
+    fn from_client(
+        client: IAudioClient,
+        fmt: MixFormat,
+        period: Duration,
+        delivery_latency: Duration,
+    ) -> AudioResult<Self> {
+        unsafe {
             let event = Owned::new(CreateEventW(None, false, false, PCWSTR::null())?);
             client.SetEventHandle(*event)?;
             let cap: IAudioCaptureClient = client.GetService()?;
@@ -319,6 +404,8 @@ impl Endpoint {
                 mix: fmt,
                 segmenter: Segmenter::new(0, fmt.sample_rate),
                 last_delivery: Instant::now(),
+                process_loopback: false,
+                check_process_buffer: false,
             })
         }
     }
@@ -333,6 +420,17 @@ impl Endpoint {
 
     /// Returns true once WASAPI has no queued packets.
     pub(super) fn drain(&mut self, level: &Level, ring: &Ring) -> windows::core::Result<bool> {
+        self.drain_gated(level, ring, None)
+    }
+
+    /// Drains through `gate`, which sees every packet after it leaves WASAPI and before it
+    /// is published. Returns true once nothing more is queued or the gate ended the capture.
+    pub(super) fn drain_gated(
+        &mut self,
+        level: &Level,
+        ring: &Ring,
+        mut gate: Option<&mut dyn PacketGate>,
+    ) -> windows::core::Result<bool> {
         let cap = &self.cap;
         unsafe {
             for _ in 0..64 {
@@ -360,7 +458,11 @@ impl Endpoint {
                     to_stereo_f32(bytes, &self.mix)
                 };
                 let release = cap.ReleaseBuffer(n);
-                level.feed(&samples);
+                if !self.process_loopback {
+                    // As on main: the meter and the ring get a packet that was read even
+                    // if releasing its buffer then fails.
+                    level.feed(&samples);
+                }
                 let now = Instant::now();
                 let late = now.duration_since(self.last_delivery) > 2 * self.format.period;
                 self.last_delivery = now;
@@ -374,6 +476,27 @@ impl Endpoint {
                     silent,
                     samples,
                 };
+                if self.process_loopback {
+                    release?;
+                    if let Some(gate) = gate.as_deref_mut() {
+                        match gate.admit(&mut packet, self.format.rate) {
+                            Admit::Publish => {}
+                            Admit::Drop => continue,
+                            Admit::End => return Ok(true),
+                        }
+                    }
+                    level.feed(&packet.samples);
+                    // The virtual device's positions are not used: the consumer places
+                    // process sound by its stamps and frame count alone.
+                    ring.push(Entry::Packet(packet));
+                    if std::mem::take(&mut self.check_process_buffer)
+                        && let Ok(frames) = self.client.GetBufferSize()
+                        && let Some(window) = process_delivery_window(frames, self.format.rate)
+                    {
+                        ring.push(Entry::DeliveryLatency(window));
+                    }
+                    continue;
+                }
                 if let Some(reason) = self.segmenter.classify(&mut packet, late) {
                     ring.push(Entry::Break(reason));
                 }
@@ -454,6 +577,17 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_delivery_uses_a_provisional_window_and_rejects_bad_buffer_sizes() {
+        assert_eq!(PROCESS_WINDOW, Duration::from_millis(210));
+        assert_eq!(process_delivery_window(0, crate::RATE), None);
+        assert_eq!(process_delivery_window(u32::MAX, crate::RATE), None);
+        assert_eq!(
+            process_delivery_window(crate::RATE / 10, crate::RATE),
+            Some(Duration::from_millis(110))
+        );
+    }
 
     #[test]
     fn off_creates_no_client_and_no_thread() {

@@ -11,14 +11,73 @@ use mdcap_model::{
 };
 
 pub use mdcap_model::recording::{
-    AttemptId, Codec, Command, ControlError, DesiredState, DurableProgress, FrameRate, Options,
-    Phase, ProcessIdentity, Reason, Reply, Request, RequestId, Selection, SessionToken, Sound,
-    Status, Target,
+    ApplicationIdentity, AttemptId, Codec, Command, ControlError, DesiredState, DurableProgress,
+    FrameRate, Options, Phase, ProcessIdentity, Reason, Reply, Request, RequestId, Selection,
+    SessionToken, Sound, Status, Target,
 };
 
 use super::{
     ProtoError, VERSION, escape, field_at, open, strip_ending, unescape_field, whole_number, word,
 };
+
+/// What a client shows for `Status.sound_warning`: a headline, and the recorder's own
+/// text when it adds something for the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundNotice {
+    pub text: String,
+    pub detail: Option<String>,
+}
+
+/// The notice for a sound warning, whatever the sound's source. The tray's sound-notice
+/// mapper should return exactly this, so its headline names the source that was lost.
+pub fn sound_notice(warning: &str) -> SoundNotice {
+    use mdcap_model::recording::DEVICE_SOUND_WARNING;
+    if warning == DEVICE_SOUND_WARNING {
+        return SoundNotice {
+            text: warning.into(),
+            detail: None,
+        };
+    }
+    SoundNotice {
+        text: application_sound_notice(warning)
+            .unwrap_or("System sound is missing or incomplete in this recording.")
+            .into(),
+        detail: Some(warning.into()),
+    }
+}
+
+/// The headline for an application sound warning, or `None` for any other warning.
+pub fn application_sound_notice(warning: &str) -> Option<&'static str> {
+    use mdcap_model::recording::{
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
+        APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
+    };
+    [
+        (
+            APPLICATION_SOUND_EXITED,
+            "The selected application exited. Its audio is silent.",
+        ),
+        (
+            APPLICATION_SOUND_UNAVAILABLE,
+            "Application audio is unavailable. Its track is silent.",
+        ),
+        (
+            APPLICATION_SOUND_PENDING,
+            "Application audio is still opening.",
+        ),
+        (APPLICATION_SOUND_LATE, "Application audio started late."),
+        (
+            APPLICATION_SOUND_INTERRUPTED,
+            "Application audio was interrupted. Some of it is silent.",
+        ),
+        (
+            APPLICATION_SOUND_UNTIMED,
+            "Application audio is incomplete in this recording.",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(prefix, text)| warning.starts_with(prefix).then_some(text))
+}
 
 /// Maximum UTF-8 byte length of a recorder frame, including its required line ending.
 /// The transport should apply the same bound while accumulating bytes.
@@ -166,6 +225,17 @@ pub fn encode_request(request: &Request) -> Result<String, FrameError> {
             line.field(attempt.0);
             line.field(monitor);
         }
+        Command::ArmApplication {
+            attempt,
+            monitor,
+            ref application,
+        } => {
+            line.field("arm-application");
+            line.field(attempt.0);
+            line.field(monitor);
+            line.process(application.process);
+            line.field(escape(&application.executable));
+        }
         Command::Retarget { selection, target } => {
             line.field("retarget");
             line.selection(selection);
@@ -175,6 +245,16 @@ pub fn encode_request(request: &Request) -> Result<String, FrameError> {
             line.field("accept");
             line.selection(selection);
             line.options(options);
+        }
+        Command::AcceptApplication {
+            selection,
+            options,
+            ref executable,
+        } => {
+            line.field("accept-application");
+            line.selection(selection);
+            line.options(options);
+            line.field(escape(executable));
         }
         Command::Cancel { attempt } => {
             line.field("cancel");
@@ -421,6 +501,7 @@ impl Line {
         match options.sound {
             Sound::Off => self.field("off"),
             Sound::System => self.field("system"),
+            Sound::RegionApplication => self.field("region-application"),
             Sound::Application(process) => {
                 self.field("application");
                 self.process(process);
@@ -451,6 +532,13 @@ impl Line {
                 tail.push_str("\t-");
             }
             tail.push_str("\tcontrols-unavailable");
+        }
+        if let Some(name) = &status.sound_application {
+            if tail.is_empty() {
+                tail.push_str("\t-");
+            }
+            let (name, _) = escaped_prefix(name, 256);
+            let _ = write!(tail, "\tsound-application\t{}", escape(name));
         }
         self.field(status.session.0);
         self.field(status.sequence);
@@ -641,6 +729,14 @@ impl<'line> Fields<'_, 'line> {
                 attempt: AttemptId(self.number("attempt")?),
                 monitor: self.number("monitor")?,
             },
+            "arm-application" => Command::ArmApplication {
+                attempt: AttemptId(self.number("attempt")?),
+                monitor: self.number("monitor")?,
+                application: ApplicationIdentity {
+                    process: self.process()?,
+                    executable: self.text("executable")?,
+                },
+            },
             "retarget" => {
                 let selection = self.selection()?;
                 self.target()?
@@ -656,6 +752,17 @@ impl<'line> Fields<'_, 'line> {
                         selection,
                         options,
                     })
+            }
+            "accept-application" => {
+                let selection = self.selection()?;
+                match self.options()? {
+                    Some(options) => Command::AcceptApplication {
+                        selection,
+                        options,
+                        executable: self.text("executable")?,
+                    },
+                    None => Command::Unsupported,
+                }
             }
             "cancel" => Command::Cancel {
                 attempt: AttemptId(self.number("attempt")?),
@@ -726,6 +833,7 @@ impl<'line> Fields<'_, 'line> {
                 "off" => Sound::Off,
                 "system" => Sound::System,
                 "application" => Sound::Application(self.process()?),
+                "region-application" => Sound::RegionApplication,
                 _ => return Ok(None),
             },
         }))
@@ -810,6 +918,22 @@ impl<'line> Fields<'_, 'line> {
                 [_, "kept", _, "sound-warning", warning, ..]
                 | [_, "sound-warning", warning, ..] => super::unescape(warning),
                 _ => None,
+            },
+            sound_application: {
+                let mut tail = self.0.get(1..).unwrap_or_default();
+                if let ["kept", _, rest @ ..] = tail {
+                    tail = rest;
+                }
+                if let ["sound-warning", _, rest @ ..] = tail {
+                    tail = rest;
+                }
+                if let ["controls-unavailable", rest @ ..] = tail {
+                    tail = rest;
+                }
+                match tail {
+                    ["sound-application", name, ..] => super::unescape(name),
+                    _ => None,
+                }
             },
             kept_100ns: match self.0 {
                 [_, "kept", duration, ..] => duration.parse().ok().filter(|&end| end > 0),

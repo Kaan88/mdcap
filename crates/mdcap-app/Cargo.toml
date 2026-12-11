@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 mdcap-model = { path = "../mdcap-model" }
+mdcap-settings = { path = "../mdcap-settings" }
 mdcap-proto = { path = "../mdcap-proto" }
 
 [target.'cfg(windows)'.dependencies]
@@ -25,6 +26,7 @@ mdshared-app.workspace = true
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dev-dependencies]
+mdcap = { path = "../mdcap", features = ["test-hooks"] }
 avif-decode = { version = "3.0.0", default-features = false }
 avif-parse = "2.1.0"
 image-webp = "0.2.5"

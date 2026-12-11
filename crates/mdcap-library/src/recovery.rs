@@ -26,9 +26,9 @@ use crate::{
     },
     recording::{
         ClaimedRecording, DiscardReplay, DiscardStep, MARKER_EXTENSION, PART_FILE, RecordingState,
-        append_deleted, check_deadline, claim_recording_with, is_deadline, lock_journal_until,
-        marker_id, reap_empty_directory, recording_discard_id, resume_recording_discard_with,
-        retire_marker,
+        append_deleted, check_deadline, claim_recording_with, deadline_now, is_deadline,
+        lock_journal_until, marker_id, reap_empty_directory, recording_discard_id,
+        resume_recording_discard_with, retire_marker,
     },
     verified_rewrite,
 };
@@ -86,7 +86,7 @@ pub fn recover_startup_recordings(
     space: &dyn FreeSpace,
     budget: Duration,
 ) -> io::Result<RecordingRecovery> {
-    recover_with_options(root, space, Instant::now() + budget, Some(budget), |_| {
+    recover_with_options(root, space, deadline_now() + budget, Some(budget), |_| {
         Ok(())
     })
 }
@@ -520,7 +520,7 @@ fn recover_one(
                     .map(|sample| u64::from(sample.size))
                     .sum::<u64>();
                 let estimate = finish::streaming_estimate(bytes.saturating_mul(2));
-                if lock_deadline.saturating_duration_since(Instant::now()) < estimate {
+                if lock_deadline.saturating_duration_since(deadline_now()) < estimate {
                     return Err(payload_budget_error());
                 }
                 budget
@@ -584,7 +584,7 @@ fn recover_one(
         crate::sync_dir(&root.join("tmp"))?;
     }
     if compared && let Some(startup_budget) = startup_budget {
-        let now = Instant::now();
+        let now = deadline_now();
         if lock_deadline.saturating_duration_since(now) < PUBLISH_MARGIN {
             // The final journal transaction still has a bounded lock wait.
             lock_deadline = now + startup_budget.max(PUBLISH_MARGIN);

@@ -182,8 +182,10 @@ impl Controls {
         let controls_changed =
             old.discard_confirmation != status.discard_confirmation || old.phase != status.phase;
         let repaint = old.sound_warning != status.sound_warning
+            || old.sound_application != status.sound_application
             || old.sound_level.is_some() != status.sound_level.is_some()
-            || (status.phase == mdcap_model::recording::Phase::Paused && old.reason != status.reason);
+            || (status.phase == mdcap_model::recording::Phase::Paused
+                && old.reason != status.reason);
         *old = status;
         drop(old);
         if controls_changed || repaint {
@@ -237,6 +239,48 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} GB", bytes as f64 / 1073741824.0)
     }
 }
+fn sound_warning_label(status: &Status) -> &'static str {
+    use mdcap_model::recording::{
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
+        APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
+    };
+
+    match status.sound_warning.as_deref() {
+        Some(detail) if detail.starts_with(APPLICATION_SOUND_UNTIMED) => "App audio incomplete  ",
+        Some(detail) if detail.starts_with(APPLICATION_SOUND_INTERRUPTED) => {
+            "App audio interrupted  "
+        }
+        Some(detail) if detail.starts_with(APPLICATION_SOUND_EXITED) => "App exited  ",
+        Some(detail) if detail.starts_with(APPLICATION_SOUND_UNAVAILABLE) => {
+            "App audio unavailable  "
+        }
+        Some(detail) if detail.starts_with(APPLICATION_SOUND_PENDING) => "App audio opening  ",
+        Some(detail) if detail.starts_with(APPLICATION_SOUND_LATE) => "App audio started late  ",
+        Some(_) => "Sound warning  ",
+        None => "",
+    }
+}
+
+fn sound_value(status: &Status, enabled: bool) -> String {
+    if enabled {
+        status
+            .sound_level
+            .map_or_else(|| "--".into(), |level| format!("{level}%"))
+    } else {
+        "off".into()
+    }
+}
+
+fn compact_sound_text(status: &Status, sound_enabled: bool, paused: &str) -> String {
+    let warning = sound_warning_label(status);
+    let source = status.sound_application.as_deref().unwrap_or("Sound");
+    let sound = sound_value(status, sound_enabled);
+    format!(
+        "{paused}{warning}{} {source} {sound}",
+        format_time(status.elapsed_100ns)
+    )
+}
+
 fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
     use mdcap_model::recording::{Phase, Reason};
     let paused = match (&status.phase, &status.reason) {
@@ -244,24 +288,18 @@ fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
         (Phase::Paused, _) => "Paused  ",
         _ => "",
     };
-    let warning = if status.sound_warning.is_some() { "Sound warning  " } else { "" };
-    let sound = if !sound_enabled {
-        "off".into()
-    } else {
-        status
-            .sound_level
-            .map_or_else(|| "--".into(), |level| format!("{level}%"))
-    };
     if compact {
-        return format!("{paused}{warning}{} Sound {sound}", format_time(status.elapsed_100ns));
+        return compact_sound_text(status, sound_enabled, paused);
     }
+    let warning = sound_warning_label(status);
+    let source = status.sound_application.as_deref().unwrap_or("Sound");
+    let sound = sound_value(status, sound_enabled);
     format!(
-        "{paused}{warning}{}  {}  Drops {}  Safe up to {}  Sound {}",
+        "{paused}{warning}{}  {}  Drops {}  Safe up to {}  {source} {sound}",
         format_time(status.elapsed_100ns),
         format_size(status.durable.bytes),
         status.dropped_frames,
         format_time(status.durable.end_100ns),
-        sound
     )
 }
 fn action_at(
@@ -950,7 +988,12 @@ unsafe fn paint(hwnd: HWND) {
                     status_text(&status, s.sound_enabled, false)
                 };
                 let short = if confirm.is_some() { text.clone() } else { status_text(&status, s.sound_enabled, true) };
-                let minimal = if confirm.is_some() { text.clone() } else { format!("{}{}{} Sound {}", if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" }, if status.sound_warning.is_some() { "Sound warning  " } else { "" }, format_time(status.elapsed_100ns), if !s.sound_enabled { "off".into() } else { status.sound_level.map_or_else(|| "--".into(), |v| format!("{v}%")) }) };
+                let minimal = if confirm.is_some() {
+                    text.clone()
+                } else {
+                    let paused = if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" };
+                    compact_sound_text(&status, s.sound_enabled, paused)
+                };
                 let index = |action| match action {
                     Some(Action::Stop | Action::Answer(true, _)) => Some(0),
                     Some(Action::Discard | Action::Answer(false, _)) => Some(1),
@@ -1277,8 +1320,27 @@ mod tests {
         }
     }
     #[test]
+    fn compact_status_shows_why_application_audio_is_silent() {
+        use mdcap_model::recording::{APPLICATION_SOUND_EXITED, APPLICATION_SOUND_UNAVAILABLE};
+
+        let mut status =
+            mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1))
+                .status()
+                .clone();
+        status.sound_warning = Some(format!(
+            "{APPLICATION_SOUND_UNAVAILABLE} (activation timed out)."
+        ));
+        assert!(status_text(&status, true, true).starts_with("App audio unavailable"));
+        status.sound_warning = Some(format!("{APPLICATION_SOUND_EXITED} Its audio is silent."));
+        assert!(status_text(&status, true, true).starts_with("App exited"));
+    }
+
+    #[test]
     fn paused_elapsed_label_uses_the_frozen_recorder_time() {
-        let mut status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1)).status().clone();
+        let mut status =
+            mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1))
+                .status()
+                .clone();
         status.phase = mdcap_model::recording::Phase::Paused;
         status.elapsed_100ns = 120_000_000;
         let before = status_text(&status, false, false);

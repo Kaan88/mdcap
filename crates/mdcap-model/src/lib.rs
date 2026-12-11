@@ -25,4 +25,5 @@ pub mod picker;
 pub mod recording;
 pub mod retention;
 pub mod select;
+pub mod settings;
 pub mod snap;

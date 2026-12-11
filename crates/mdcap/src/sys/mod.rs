@@ -15,8 +15,8 @@ pub mod recovery;
 pub mod registry;
 pub mod resident;
 pub mod selftest;
-pub mod single;
 mod shutdown;
+pub mod single;
 
 use std::path::{Path, PathBuf};
 
@@ -67,6 +67,13 @@ fn env_dir(name: &str) -> PathBuf {
 /// `%APPDATA%\mdcap\keys.txt`.
 pub fn default_keys() -> PathBuf {
     env_dir("APPDATA").join("mdcap").join("keys.txt")
+}
+
+/// Start a settings load on a worker so the message thread never waits on a writer's mutex.
+pub fn reload_settings_for_resident(
+    store: &mdcap_settings::Store,
+) -> std::io::Result<mdcap_settings::Reload> {
+    store.begin_reload()
 }
 
 /// `%LOCALAPPDATA%\mdcap\log\resident.log`.
@@ -210,7 +217,9 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
             let _gate = match gate {
                 Ok(gate) => gate,
                 Err(error) => {
-                    eprintln!("mdcap could not lock the Windows key settings for maintenance: {error}");
+                    eprintln!(
+                        "mdcap could not lock the Windows key settings for maintenance: {error}"
+                    );
                     return 1;
                 }
             };
@@ -238,7 +247,8 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
             if let Request::Status(path) = &request {
                 let _ = std::fs::remove_file(path);
             }
-            let answered = single::find(&title, 2_000).is_some_and(|hwnd| single::send(hwnd, &request));
+            let answered =
+                single::find(&title, 2_000).is_some_and(|hwnd| single::send(hwnd, &request));
             // The resident accepts a request at once and serves it from its loop; a status file
             // is waited for so that it exists when this command returns.
             let served = match &request {
@@ -250,7 +260,9 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
             } else {
                 console();
                 if matches!(request, Request::Quit) {
-                    eprintln!("mdcap: could not quit safely; finish any capture, recording or recovery and retry");
+                    eprintln!(
+                        "mdcap: could not quit safely; finish any capture, recording or recovery and retry"
+                    );
                 } else {
                     eprintln!("mdcap: the running mdcap did not answer");
                 }
@@ -263,7 +275,9 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
                     Ok(lock) => lock,
                     Err(error) => {
                         console();
-                        eprintln!("mdcap cannot start during setup or while its launch gate is unavailable: {error}");
+                        eprintln!(
+                            "mdcap cannot start during setup or while its launch gate is unavailable: {error}"
+                        );
                         return 1;
                     }
                 };
@@ -272,9 +286,18 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
                 }
                 resident::Resident::run(resident::Config {
                     keys_given: options.keys.is_some(),
-                    keys: options.keys.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_keys),
-                    app: options.app.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_app),
-                    log: options.log.map(|p| PathBuf::from(absolute(&p))).unwrap_or_else(default_log),
+                    keys: options
+                        .keys
+                        .map(|p| PathBuf::from(absolute(&p)))
+                        .unwrap_or_else(default_keys),
+                    app: options
+                        .app
+                        .map(|p| PathBuf::from(absolute(&p)))
+                        .unwrap_or_else(default_app),
+                    log: options
+                        .log
+                        .map(|p| PathBuf::from(absolute(&p)))
+                        .unwrap_or_else(default_log),
                     title,
                     instance: options.instance,
                     recovery_library: options.library.map(|path| PathBuf::from(absolute(&path))),

@@ -7,14 +7,23 @@
 
 use std::path::{Path, PathBuf};
 
-fn check(exe: &Path) {
+fn check(exe: &Path, require_user32: bool) {
     let bytes = std::fs::read(exe).unwrap_or_else(|e| panic!("cannot read {}: {e}", exe.display()));
     let imports = mdcap::pe::imports(&bytes).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
     assert!(
         imports
             .normal
             .iter()
-            .any(|n| n.eq_ignore_ascii_case("user32.dll")),
+            .any(|n| n.eq_ignore_ascii_case("kernel32.dll")),
+        "{}: import table was not read",
+        exe.display()
+    );
+    assert!(
+        !require_user32
+            || imports
+                .normal
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case("user32.dll")),
         "{}: the import table was not read (no user32.dll in {:?})",
         exe.display(),
         imports.normal
@@ -38,12 +47,17 @@ fn check(exe: &Path) {
 #[test]
 fn the_resident_executable_imports_no_graphics_library() {
     let built = PathBuf::from(env!("CARGO_BIN_EXE_mdcap"));
-    check(&built);
+    check(&built, true);
+    // This binary makes the currently unused settings paths reachable to the linker.
+    check(
+        &PathBuf::from(env!("CARGO_BIN_EXE_mdcap-settings-import-probe")),
+        false,
+    );
     // The release build beside it, when it exists, is the one that ships.
     if let Some(target) = built.parent().and_then(Path::parent) {
         let release = target.join("release").join("mdcap.exe");
         if release.exists() {
-            check(&release);
+            check(&release, true);
         }
     }
 }

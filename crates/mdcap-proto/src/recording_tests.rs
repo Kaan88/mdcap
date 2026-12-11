@@ -36,6 +36,27 @@ fn request_round_trip(message: Request) {
     assert_eq!(decode_request(&line.replace('\n', "\r\n")), Ok(message));
 }
 
+#[test]
+fn application_path_survives_arm_and_accept_framing() {
+    let executable = "C:\\Users\\Player\\Müzik.exe".to_owned();
+    request_round_trip(request(Command::ArmApplication {
+        attempt: SELECTION.attempt,
+        monitor: 1,
+        application: ApplicationIdentity {
+            process: PROCESS,
+            executable: executable.clone(),
+        },
+    }));
+    request_round_trip(request(Command::AcceptApplication {
+        selection: SELECTION,
+        options: Options {
+            sound: Sound::Application(PROCESS),
+            ..Options::default()
+        },
+        executable,
+    }));
+}
+
 fn response_round_trip(message: FromRecorder) {
     let line = message.encode().unwrap();
     assert!(line.starts_with("v1\trecord-"));
@@ -77,9 +98,113 @@ fn populated_status(phase: Phase) -> Status {
         sound_level: None,
         controls_unavailable: false,
         sound_warning: None,
+        sound_application: None,
 
         kept_100ns: None,
     }
+}
+
+#[test]
+fn application_notice_uses_application_wording_and_keeps_the_source_name() {
+    use mdcap_model::recording::{APPLICATION_SOUND_EXITED, APPLICATION_SOUND_UNAVAILABLE};
+
+    for (reason, expected) in [
+        (
+            APPLICATION_SOUND_EXITED,
+            "The selected application exited. Its audio is silent.",
+        ),
+        (
+            APPLICATION_SOUND_UNAVAILABLE,
+            "Application audio is unavailable. Its track is silent.",
+        ),
+    ] {
+        let mut status = populated_status(Phase::Finished);
+        status.sound_warning = Some(format!("{reason} Details"));
+        status.sound_application = Some("Müzik player".into());
+        status.kept_100ns = Some(90);
+        status.controls_unavailable = true;
+        let message = FromRecorder::Status(status);
+        let FromRecorder::Status(decoded) =
+            FromRecorder::decode(&message.encode().unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(decoded.sound_application.as_deref(), Some("Müzik player"));
+        assert_eq!(
+            application_sound_notice(decoded.sound_warning.as_deref().unwrap()),
+            Some(expected)
+        );
+        assert_eq!(FromRecorder::Status(decoded), message);
+    }
+    assert_eq!(
+        application_sound_notice("The default render device disconnected"),
+        None
+    );
+    request_round_trip(request(Command::Accept {
+        selection: SELECTION,
+        options: Options {
+            sound: Sound::RegionApplication,
+            ..Options::default()
+        },
+    }));
+}
+
+#[test]
+fn the_sound_notice_names_the_source_that_was_lost() {
+    use mdcap_model::recording::{
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
+        APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
+        DEVICE_SOUND_WARNING,
+    };
+
+    // The recorder's own texts for the two application reasons that end in silence.
+    let exited = format!("{APPLICATION_SOUND_EXITED} Its audio is silent.");
+    let unavailable = format!(
+        "{APPLICATION_SOUND_UNAVAILABLE} (activation timed out). The audio track is silent."
+    );
+    for (warning, headline) in [
+        (
+            exited.as_str(),
+            "The selected application exited. Its audio is silent.",
+        ),
+        (
+            unavailable.as_str(),
+            "Application audio is unavailable. Its track is silent.",
+        ),
+        (
+            APPLICATION_SOUND_PENDING,
+            "Application audio is still opening.",
+        ),
+        (APPLICATION_SOUND_LATE, "Application audio started late."),
+        (
+            APPLICATION_SOUND_UNTIMED,
+            "Application audio is incomplete in this recording.",
+        ),
+        (
+            APPLICATION_SOUND_INTERRUPTED,
+            "Application audio was interrupted. Some of it is silent.",
+        ),
+    ] {
+        let notice = sound_notice(warning);
+        assert_eq!(notice.text, headline);
+        assert!(!notice.text.contains("System sound"), "{warning}");
+        assert_eq!(notice.detail.as_deref(), Some(warning));
+    }
+    // System sound keeps the wording the tray already uses.
+    assert_eq!(
+        sound_notice(DEVICE_SOUND_WARNING),
+        SoundNotice {
+            text: DEVICE_SOUND_WARNING.into(),
+            detail: None,
+        }
+    );
+    assert_eq!(
+        sound_notice("capture loopback: Loopback ended"),
+        SoundNotice {
+            text: "System sound is missing or incomplete in this recording.".into(),
+            detail: Some("capture loopback: Loopback ended".into()),
+        }
+    );
 }
 
 #[test]
@@ -667,6 +792,7 @@ fn unknown_phases_preserve_identity_and_progress() {
 fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
     // Fixed v1 lines from a peer whose vocabulary is newer than this decoder's.
     let status = Status {
+        sound_application: None,
         session: SessionToken(12),
         sequence: 17,
         selection: Some(Selection {

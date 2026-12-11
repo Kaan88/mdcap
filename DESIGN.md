@@ -422,12 +422,62 @@ Rules:
   tokens) are marked. "Redact all" puts a redaction on each; each can be removed again.
 - **Engine.** Recognition is an interface with one implementation at first: the engine built into
   Windows (`Windows.Media.Ocr`), which runs offline and reads the languages installed on the PC.
-  It is fair on ordinary text and weak on small or stylised text; the helper program can later
-  hold a better model behind the same interface. The patterns for sensitive text and the QR
-  reader are written by hand (bounded jobs, the toolkit's house style).
+  It is fair on ordinary text and weak on small or stylised text. The helper program can later
+  host a better model behind the same interface. The barcode reader uses the pure-Rust rxing
+  decoders. Sensitive-text rules use format checks, checksums, entropy and optional user regexes.
 
 Recognition runs only when asked for (the owner did not want history searched by text), so no
 capture is read in the background.
+
+### Calling recognition from the overlay and editor
+
+- On Ctrl+T or **Select Text**, snapshot the current selection from the frozen image or the
+  editor preview. Use the same SDR appearance the user sees, composite any transparency and
+  convert the crop to top-down, tightly packed luminance. Prepare large images on a background
+  thread. Keep the source generation and crop origin with the job. At integration, send the
+  request and crop pixels to the restartable `mdcap-app codec` helper. The helper owns one
+  `Recognizer`, constructed with `WindowsOcr` and a `SensitiveDetector`. The current library
+  can be exercised in-process by headless tests.
+- Start a `Request` with the image, preferred BCP 47 tag and a wall-clock timeout. Query
+  `WindowsOcr::installed_languages` on a background thread when populating language choices.
+  Windows OCR tries the requested installed tag, then related tags, the Windows profile,
+  then another installed language. The result reports the language used. If Windows fails
+  while reading OCR lines, words, or rotation, surface the OCR error alongside any decoded
+  codes. If the image exceeds a stage's dimension limit, the UI can retry with a scaled crop
+  and apply the inverse scale. OCR, barcode decoding and redaction report their status
+  independently. Redaction requires OCR text.
+- Poll the helper reply from the UI's normal update loop and cancel the job when the crop
+  or source changes or the view closes. Accept only a result for the current source generation.
+  Inside the helper, `Job::poll` reports a timeout or cancellation promptly. The worker retains
+  its slot until the native operation reaches a terminal state. If `Recognizer::state` reports
+  `Stalled`, show that recognition stopped responding and stop retrying against that process.
+  End and restart the helper before issuing another recognition request.
+- Offset word and line rectangles and code quads by the crop origin, then apply the same
+  display transform as the image. Boxes are in original image pixels, including when Windows
+  reports rotated text. `Text::lines` is in reading order, using whitespace gutters and the
+  recognizer language's layout direction. A text-only line keeps its position in the
+  engine's sequence and separates runs of positioned lines. Use the logical word indices
+  for selection. `Text::copy_words` joins the selected range for Ctrl+C, including the
+  whole logical text of any interior lines. `Text::copy_all` preserves line breaks.
+- Show each code's decoded text and offer **Copy**. For an inspected link, show the full
+  canonical target, the destination host where present, and any flags before offering a
+  separate open action. Launch only `InspectedLink::target` after confirmation. Inspection
+  is offline. Shortener detection uses a local host list and look-alike detection uses
+  Unicode confusables and script information. Barcode outlines can be approximate or
+  unavailable depending on the decoder.
+- **Redact all** turns each suggested region into a regular redaction object in the source
+  image coordinate system. Use one undo transaction and allow individual removal. Keep the
+  normal export path that burns redactions into output pixels. A suggested rectangle covers
+  the full boxes of all words that could contain the match, including repeated words whose
+  boxes could be exchanged. The common recognizer clips word boxes to the request image.
+  A clipped box establishes no character coverage because OCR supplied whole-word geometry.
+  A match without verified pixel coverage is reported as
+  `IncompleteGeometry` with its line and text range. The report also identifies OCR lines
+  that could not be reconciled and detectors disabled after a panic in the helper session.
+  Treat Redact all as incomplete unless `SensitiveReport::is_complete()` succeeds and the
+  objects were applied. Show these reasons and offer manual redaction of the affected
+  content. OCR text remains available for copying when the alignment work limit is reached.
+  Report scan input or match limit errors alongside any successful OCR and code results.
 
 ## Pins
 
@@ -451,7 +501,7 @@ keeping a reference in view.
 1. `Win+Shift+R`: the same frozen overlay, in recording colours. Select a region, click a window
    (the recording then follows that window, even when it moves or is covered) or press `F` for a
    display.
-2. A bar under the selection: sound (off or system), frame rate (30, 60, 120,
+2. A bar under the selection: sound (off, system or application), frame rate (30, 60, 120,
    display), pointer on or off, and **Record**. V1 records H.264. Codec choices come after v1.
    The last choices are kept.
    `Enter` starts.
@@ -486,7 +536,7 @@ keeping a reference in view.
    (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
    **Discard** asks once.
 5. The tray icon is red with the time while recording.
-   If system sound is lost, the capture-excluded bar shows the warning. The tray reports it
+   If requested sound is lost, the capture-excluded bar shows the warning. The tray reports it
    after capture admission closes.
 
 ### What is recorded
@@ -543,9 +593,39 @@ keeping a reference in view.
   decoders, which for these two come from the Windows AV1 and HEVC Video Extensions (Store
   packages; installed on the owner's PC, where both decoded fully). mdcap checks for them and says
   so when one is missing (rule 5); H.264 needs nothing extra.
-- **Sound:** the system's mix through WASAPI loopback in v1. Post-v1 adds one application's sound
-  (the recorded window's process and its children) through the per-process loopback Windows
-  offers since build 20348 (Microsoft's documentation also gives 20438 in one place; not tested). AAC in the MP4. A
+- **Sound:** WASAPI loopback captures the system mix or one application's process tree.
+  Application sound follows the selected window's process by default. The recorder also accepts
+  an explicit application selection by PID, creation time and executable path.
+  For a region, the application is the owner of the frontmost window that shows at the
+  region's centre when capture starts. The rule looks at that one point, front to back. A
+  window counts when it is shown, whether or not it accepts input (a window disabled by its
+  own modal dialog counts). A window with a window region counts only if the region contains
+  the point. Overlays that pass input through and fully transparent windows are looked
+  through. Where Windows cannot say whether a per-pixel-transparent window is solid at the
+  point, its own hit test decides, and if that does not confirm the window the choice ends
+  with no application: the window behind is never taken on a guess. Two kinds of window
+  cannot be decided at all and also end the choice: a topmost window composed without a
+  redirection surface (DirectComposition overlays, which take hits where they are
+  see-through; an always-on-top application window built the same way, such as a
+  browser's picture-in-picture, counts as its application's when it has a caption, can be
+  activated, is not a tool or layered window and the point is in its client area) and a packaged app's frame whose content process cannot be found. A window
+  of the shell process (the desktop, the taskbars and, usually, Explorer windows) means no
+  application either: most programs are started by the shell, so its process tree is not
+  one application. The choice runs on one lookup thread shared by all takes and has
+  500 ms; no application, or no answer in time, records silence with the reason. The
+  recording bar shows the chosen name. Application sound
+  uses the Windows process loopback API and follows the selected process: the sound of its
+  process tree is recorded up to the instant that process exits, and a child process that
+  outlives it is not recorded afterwards. Nothing about the application can end, shorten or
+  shift the audio track. If capture is unavailable, the process exits, or its packets cannot
+  be placed, the track continues as silence on the recording's clock to the final video
+  boundary and the bar and tray show the reason. While the process runs, a capture error
+  or a slow activation is retried (after 250 ms, doubling to 5 s); the bar says so and,
+  once sound is back, that it was interrupted. Only the exit is final. A change of the
+  default output device is such a case if Windows invalidates the capture; the application
+  itself keeps playing on the device it opened. Whether Windows does invalidate it is not
+  yet measured (live batch). Closing the recorded window
+  still follows the video target's Stop path. AAC in the MP4. A
   sound level mark on the bar shows that sound is arriving. Measured in S5 with two test tones:
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
   0.6 ms within a run; the fixed offset between the loopback stamps and the render clock was
@@ -572,6 +652,21 @@ keeping a reference in view.
   five-minute run on this PC's device (Sound BlasterX G6) drifted +0.016 ppm against QPC. Still
   unexplained: a 384-frame hole in the device position when a tone starts, and one step in the
   clock offset.
+- **Placing application sound.** Process loopback delivers 48 kHz stereo with QPC stamps and
+  no usable device positions, so it has its own, simpler model: a sample-position clock.
+  Output sample `k` is due at `gate + k / 48,000` on the recording's active timeline (a pause
+  moves the origin). Packets follow one another by frame count. A packet's stamp only gives
+  an error against that count. Errors within 10 ms are jitter or drift and are removed by
+  steering the resampler by at most 500 ppm, so one odd stamp never inserts or removes
+  sound. A shift (silence for a hole, a trim for an overlap) needs three stamped packets in a
+  row beyond 10 ms with the same sign, and the packets wait until it is decided, so sound
+  after a real hole is never written early. Stale stamps inside running sound take the same
+  vote. Independently of all packets, silence is written
+  up to the position the clock passed one delivery window (at least 200 ms) ago; a pause or
+  stop waits that same time for sound stamped before it. Stale,
+  overlapping and unstamped packets therefore cannot hold the track back: it always has the
+  recording's duration. If for a second more sound is dropped than placed, the recording
+  says that the application's sound is incomplete.
 - **Audio endpoint changes:** the recorder follows the Windows default render endpoint for
   the Console role, the same role used for initial capture. A dedicated MTA thread owns
   the loopback stream and its MMDevice and WASAPI session notification registrations.
@@ -919,13 +1014,14 @@ mdcap/
   crates/
     mdcap-model      no system calls: selection geometry, snapping, annotation objects and their
                      text format, undo, the library's journal, limits, name templates, key table,
-                     the patterns for sensitive text, the QR reader, frame joining for scrolling
+                     frame joining for scrolling
     mdcap-draw       objects, overlay controls, strip, timeline drawn with the toolkit's Painter;
                      pixel tests as the toolkit does them
     mdcap-capture    the system's edge: GDI screen copy, DXGI duplication, Windows.Graphics.Capture, pointer,
                      window and element rectangles, HDR conversion
     mdcap-media      the system's edge: Media Foundation encoders and decoder, WASAPI loopback,
                      the fragmented MP4 muxer (the muxer itself is pure and tested without a GPU)
+    mdcap-recognize  on-demand Windows OCR, code decoding, link inspection and sensitive-text regions
     mdcap-codec      the helper's side: the third-party encoders, each behind a feature
     mdcap-proto      frames of the pipes
     mdcap-clip       the clipboard formats' bytes, built without the system
@@ -1451,8 +1547,11 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
 10. **Installer.** Assumed: a per-user installer and a portable zip, the toolkit's updater against
     GitHub releases.
 11. **Snipping Tool itself.** Assumed: left installed, its keys taken; an option restores them.
-12. **Sound in a region recording with "one application".** Which application: assumed, the one
-    owning most of the region when recording starts, shown on the bar and changeable there.
+12. **Sound in a region recording with "one application".** Decided: the owner of the window
+    under the region's centre when recording starts, shown on the bar (rule under "What is
+    recorded"). "Most of the region" was dropped: it needs the visible area of every window,
+    which Windows does not give for shaped and transparent windows. Changing it on the bar
+    comes with the application picker.
 13. **Pins across restarts.** Assumed: off.
 14. **Emoji or picture stickers** as an annotation. Assumed: no.
 15. **Copy as table** from recognised text. Assumed: later.
