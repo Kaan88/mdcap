@@ -158,7 +158,7 @@ impl Request {
             ("menu", None) => Some(Request::Menu),
             // Binaries built before safe shutdown used "quit", which could kill a capture.
             ("quit-idle", None) => Some(Request::Quit),
-            ("capture", Some(mode)) => Mode::parse(mode).ok().map(Request::Capture),
+            ("capture", Some(mode)) => Mode::parse_available(mode).ok().map(Request::Capture),
             ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
             ("completion-low-space", None) => Some(Request::CompletionLowSpace),
             ("completion-failed", None) => Some(Request::CompletionFailed),
@@ -412,8 +412,8 @@ mod tests {
         for r in [
             Request::Menu,
             Request::Quit,
-            Request::Capture(Mode::SelectAfterDelay(5)),
-            Request::Capture(Mode::Preset(String::from("Wide"))),
+            Request::Capture(Mode::Select),
+            Request::Capture(Mode::Record),
             Request::Status(String::from("C:\\t\\s.txt")),
             Request::CompletionLowSpace,
             Request::CompletionFailed,
@@ -437,6 +437,17 @@ mod tests {
             );
         }
         let zero = format!("editor-ready\t0\t{}", mdcap_proto::VERSION);
+        for refused in ["capture\tdelay:5", "capture\tpreset:x"] {
+            assert_eq!(
+                Request::decode_checked(refused),
+                Decoded::Unknown,
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            Request::decode_checked("capture\tselect"),
+            Decoded::Request(Request::Capture(Mode::Select))
+        );
         assert_eq!(Request::decode_checked(&zero), Decoded::Unknown);
         assert_eq!(
             Request::decode_checked("menu"),

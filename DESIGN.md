@@ -26,6 +26,10 @@ user can reach fails or says "Not built yet":
   `unsupported`. Existing HEVC and AV1 clips still play and recover.
 - `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
   as pinned.
+- `mdcap-app clean` prints "cleanup is not available in this version" and exits 1 without opening
+  the library: the first release deletes no capture, on its own or on command. `delay:` and
+  `preset:` are also refused in the resident's `capture` request and in the screenshot child's
+  `--mode`.
 
 **M1 snapshot, draft 3, 2026-12-04. The spikes have been run, and M1 is
 built and works end to end:** the tray program `mdcap.exe` (icon, native menu, hotkeys, the

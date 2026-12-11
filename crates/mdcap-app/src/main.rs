@@ -2,7 +2,9 @@
 
 #![deny(unsafe_code)]
 
+// Not reachable in this release (`clean_role` refuses); later releases dispatch it again.
 #[cfg(windows)]
+#[allow(dead_code)]
 mod cleanup;
 #[cfg(windows)]
 mod completion;
@@ -46,8 +48,7 @@ fn main() {
         Some(mdcap_proto::args::COMPLETE) => completion::run(args),
         #[cfg(windows)]
         Some(mdcap_proto::args::RECOVER_RECORDINGS) => recovery::run(args),
-        #[cfg(windows)]
-        Some(mdcap_proto::args::CLEAN) => cleanup::run(args),
+        Some(mdcap_proto::args::CLEAN) => clean_role(),
         #[cfg(windows)]
         Some("--selftest") => selftest::run(args.next().as_deref()),
         #[cfg(windows)]
@@ -78,7 +79,7 @@ fn main() {
             mdcap_codec::run_worker()
         }
         _ => {
-            eprintln!("usage: mdcap-app shot | record | ui --open ID | clean [--library DIR]");
+            eprintln!("usage: mdcap-app shot | record | ui --open ID");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
     };
@@ -89,6 +90,14 @@ fn main() {
 /// started by hand it says so and fails whatever its arguments.
 fn pin_role() -> i32 {
     eprintln!("pin is not available in this version");
+    mdcap_proto::exit::FAILED
+}
+
+/// The `clean` role is not part of this version: the first release deletes no capture, on its own
+/// or on command. Started by hand it says so and fails whatever its arguments, before the
+/// cleaner, the library or the settings are touched. `cleanup.rs` stays for later releases.
+fn clean_role() -> i32 {
+    eprintln!("cleanup is not available in this version");
     mdcap_proto::exit::FAILED
 }
 
@@ -109,6 +118,11 @@ mod pin_tests {
     #[test]
     fn the_pin_role_fails_as_not_available() {
         assert_eq!(super::pin_role(), mdcap_proto::exit::FAILED);
+    }
+
+    #[test]
+    fn the_clean_role_fails_as_not_available() {
+        assert_eq!(super::clean_role(), mdcap_proto::exit::FAILED);
     }
 }
 

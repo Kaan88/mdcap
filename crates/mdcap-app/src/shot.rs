@@ -115,7 +115,9 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
         match flag.to_str() {
             Some("--library") => options.library = Some(value()?.into()),
             Some("--folder") => options.folder = Some(value()?.into()),
-            Some("--mode") => options.mode = Some(Mode::parse(&value()?.to_string_lossy())?),
+            Some("--mode") => {
+                options.mode = Some(Mode::parse_available(&value()?.to_string_lossy())?)
+            }
             Some("--after") => options.after = Some(After::parse(&value()?.to_string_lossy())?),
             Some("--script") => options.script = Some(value()?.into()),
             Some("--recorder-instance") => {
@@ -3378,6 +3380,20 @@ fn remove_uncommitted_exact(directory: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_child_refuses_delay_and_preset_modes_and_reads_the_others() {
+        let args = |mode: &str| vec![OsString::from("--mode"), OsString::from(mode)];
+        for refused in ["delay:5", "preset:x"] {
+            assert!(
+                parse(args(refused))
+                    .err()
+                    .is_some_and(|e| e.contains("not available in this version")),
+                "{refused}"
+            );
+        }
+        assert_eq!(parse(args("select")).unwrap().mode, Some(Mode::Select));
+    }
 
     #[test]
     fn open_editor_confirms_with_enter_and_reserves_clipboard_for_explicit_copy() {
