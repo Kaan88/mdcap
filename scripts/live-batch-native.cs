@@ -470,3 +470,226 @@ public static class LiveBatchAudio {
         if (errors.Count != 0) throw new AggregateException(errors);
     }
 }
+
+// Synthetic input and window inspection for the unattended product-record stage. Every call
+// does one bounded thing; sequences, waits and decisions live in the PowerShell that calls them.
+public static class LiveBatchInput {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MouseInput { public int X, Y; public uint Data, Flags, Time; public IntPtr Extra; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct KeyInput { public ushort Vk, Scan; public uint Flags, Time; public IntPtr Extra; }
+    [StructLayout(LayoutKind.Explicit)]
+    struct InputUnion {
+        [FieldOffset(0)] public MouseInput Mouse;
+        [FieldOffset(0)] public KeyInput Key;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Input { public uint Kind; public InputUnion Data; }
+
+    [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint count, Input[] inputs, int size);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint kind);
+    delegate bool EnumProc(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr data);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int size);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int size);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool ClientToScreen(IntPtr hwnd, ref LiveBatchDesktop.Point point);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr GetProp(IntPtr hwnd, string name);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr menu, int index);
+    [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr menu, uint item, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr menu, int index);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern int GetMenuString(IntPtr menu, uint item, StringBuilder text, int size, uint flags);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetMenuItemRect(IntPtr hwnd, IntPtr menu, uint item, out Rect rect);
+    [StructLayout(LayoutKind.Sequential)]
+    struct IconId { public uint Size; public IntPtr Window; public uint Id; public Guid Guid; }
+    [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref IconId id, out Rect rect);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr process);
+    [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr process);
+
+    static void Send(Input input, string what) {
+        if (SendInput(1, new[] { input }, Marshal.SizeOf(typeof(Input))) != 1)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput refused " + what);
+    }
+
+    /// One key transition by virtual key. Navigation keys and the Windows keys are extended.
+    public static void Key(int vk, bool up) {
+        bool extended = vk == 0x5B || vk == 0x5C || (vk >= 0x21 && vk <= 0x2E) || vk == 0x2C;
+        var input = new Input { Kind = 1 };
+        input.Data.Key.Vk = (ushort)vk;
+        input.Data.Key.Scan = (ushort)MapVirtualKey((uint)vk, 0);
+        input.Data.Key.Flags = (up ? 2u : 0u) | (extended ? 1u : 0u);
+        Send(input, "key " + vk);
+    }
+
+    /// The virtual desktop: left, top, width, height in physical pixels.
+    public static int[] VirtualScreen() {
+        return new[] { GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79) };
+    }
+    /// The primary display's width and height.
+    public static int[] PrimaryScreen() { return new[] { GetSystemMetrics(0), GetSystemMetrics(1) }; }
+
+    /// Move the pointer to normalised virtual-desktop coordinates (0..65535).
+    public static void Move(int normalX, int normalY) {
+        var input = new Input { Kind = 0 };
+        input.Data.Mouse.X = normalX;
+        input.Data.Mouse.Y = normalY;
+        input.Data.Mouse.Flags = 0x0001 | 0x8000 | 0x4000; // move, absolute, virtual desktop
+        Send(input, "pointer move");
+    }
+    /// One button transition at the pointer: button 0 is left, 1 is right.
+    public static void Button(int button, bool up) {
+        var input = new Input { Kind = 0 };
+        input.Data.Mouse.Flags = button == 0 ? (up ? 0x0004u : 0x0002u) : (up ? 0x0010u : 0x0008u);
+        Send(input, "pointer button " + button);
+    }
+
+    /// Visible top-level windows of this class owned by this process (0 for any process).
+    public static IntPtr[] Windows(string className, uint processId) {
+        var found = new System.Collections.Generic.List<IntPtr>();
+        var name = new StringBuilder(256);
+        EnumWindows(delegate(IntPtr hwnd, IntPtr data) {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if ((processId == 0 || owner == processId) && IsWindowVisible(hwnd)) {
+                name.Length = 0;
+                GetClassName(hwnd, name, name.Capacity);
+                if (name.ToString() == className) found.Add(hwnd);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found.ToArray();
+    }
+    /// Top-level windows of this class and exact title, visible or not.
+    public static IntPtr[] WindowsTitled(string className, string title) {
+        var found = new System.Collections.Generic.List<IntPtr>();
+        var text = new StringBuilder(512);
+        EnumWindows(delegate(IntPtr hwnd, IntPtr data) {
+            text.Length = 0;
+            GetClassName(hwnd, text, text.Capacity);
+            if (text.ToString() == className) {
+                text.Length = 0;
+                GetWindowText(hwnd, text, text.Capacity);
+                if (text.ToString() == title) found.Add(hwnd);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found.ToArray();
+    }
+    public static uint WindowProcess(IntPtr hwnd) { uint owner; GetWindowThreadProcessId(hwnd, out owner); return owner; }
+    public static bool Exists(IntPtr hwnd) { return IsWindow(hwnd) && IsWindowVisible(hwnd); }
+    public static string Title(IntPtr hwnd) {
+        var text = new StringBuilder(512);
+        GetWindowText(hwnd, text, text.Capacity);
+        return text.ToString();
+    }
+    public static Rect WindowRect(IntPtr hwnd) {
+        Rect rect;
+        if (!GetWindowRect(hwnd, out rect)) throw new Win32Exception();
+        return rect;
+    }
+    /// A client point of a window in screen coordinates.
+    public static LiveBatchDesktop.Point ToScreen(IntPtr hwnd, int x, int y) {
+        var point = new LiveBatchDesktop.Point { X = x, Y = y };
+        if (!ClientToScreen(hwnd, ref point)) throw new Win32Exception();
+        return point;
+    }
+    /// A window property's value, 0 when it is absent.
+    public static long Property(IntPtr hwnd, string name) { return GetProp(hwnd, name).ToInt64(); }
+    /// A dialog's control by its id (6 Yes, 7 No, 2 Cancel, 1 OK); zero when absent.
+    public static IntPtr DialogControl(IntPtr dialog, int id) { return GetDlgItem(dialog, id); }
+
+    public sealed class MenuItem {
+        public uint Id; public string Text; public bool Enabled, Submenu, Separator;
+        public int Left, Top, Right, Bottom;
+    }
+    /// The items of an open popup menu window (class #32768), with their screen rectangles.
+    public static MenuItem[] MenuItems(IntPtr menuWindow) {
+        IntPtr menu;
+        if (SendMessageTimeout(menuWindow, 0x01E1, IntPtr.Zero, IntPtr.Zero, 2, 2000, out menu) == IntPtr.Zero ||
+            menu == IntPtr.Zero)
+            throw new InvalidOperationException("The popup window gave no menu handle.");
+        int count = GetMenuItemCount(menu);
+        if (count < 0) throw new InvalidOperationException("The popup menu could not be read.");
+        var items = new MenuItem[count];
+        var text = new StringBuilder(256);
+        for (int i = 0; i < count; i++) {
+            uint state = GetMenuState(menu, (uint)i, 0x400); // by position
+            var item = new MenuItem();
+            item.Submenu = GetSubMenu(menu, i) != IntPtr.Zero;
+            item.Separator = (state & 0x800) != 0 && !item.Submenu;
+            item.Enabled = (state & 0x3) == 0; // neither grayed nor disabled
+            item.Id = item.Submenu ? 0 : GetMenuItemID(menu, i);
+            text.Length = 0;
+            GetMenuString(menu, (uint)i, text, text.Capacity, 0x400);
+            item.Text = text.ToString();
+            Rect rect;
+            if (GetMenuItemRect(IntPtr.Zero, menu, (uint)i, out rect)) {
+                item.Left = rect.Left; item.Top = rect.Top; item.Right = rect.Right; item.Bottom = rect.Bottom;
+            }
+            items[i] = item;
+        }
+        return items;
+    }
+
+    /// The screen rectangle of a notification icon, or null when the shell does not show it
+    /// (the icon is in the overflow flyout, or the taskbar is hidden).
+    public static int[] TrayIcon(IntPtr window, uint id) {
+        var icon = new IconId { Window = window, Id = id };
+        icon.Size = (uint)Marshal.SizeOf(typeof(IconId));
+        Rect rect;
+        if (Shell_NotifyIconGetRect(ref icon, out rect) != 0 || rect.Right <= rect.Left || rect.Bottom <= rect.Top)
+            return null;
+        return new[] { rect.Left, rect.Top, rect.Right, rect.Bottom };
+    }
+
+    /// A process's creation time (FILETIME ticks), which with its id identifies it.
+    public static long Created(uint processId) {
+        IntPtr process = OpenProcess(0x1000, false, processId);
+        if (process == IntPtr.Zero) throw new Win32Exception();
+        try {
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) throw new Win32Exception();
+            return created;
+        } finally { CloseHandle(process); }
+    }
+    // Opens the process once and acts only when that handle's creation time is the expected one.
+    static void Identified(uint processId, long created, uint access, string what, Func<IntPtr, int> action) {
+        IntPtr process = OpenProcess(0x1000 | access, false, processId);
+        if (process == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot open process " + processId + " to " + what);
+        try {
+            long actual, exited, kernel, user;
+            if (!GetProcessTimes(process, out actual, out exited, out kernel, out user)) throw new Win32Exception();
+            if (actual != created)
+                throw new InvalidOperationException("Process " + processId + " is not the process that was identified; refusing to " + what + " it.");
+            int status = action(process);
+            if (status != 0) throw new InvalidOperationException("Could not " + what + " process " + processId + " (" + status + ").");
+        } finally { CloseHandle(process); }
+    }
+    public static void Suspend(uint processId, long created) {
+        Identified(processId, created, 0x0800, "suspend", NtSuspendProcess);
+    }
+    public static void Resume(uint processId, long created) {
+        Identified(processId, created, 0x0800, "resume", NtResumeProcess);
+    }
+    public static void Terminate(uint processId, long created) {
+        Identified(processId, created, 0x0001, "end", delegate(IntPtr process) {
+            return TerminateProcess(process, 1) ? 0 : Marshal.GetLastWin32Error();
+        });
+    }
+}

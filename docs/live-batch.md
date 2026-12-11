@@ -76,7 +76,7 @@ leaves the 30-minute take off.
 | r26 / long-take | Optional, 30 min plus publish and decode | Thirty-minute display take with private-byte and handle-count trends. |
 | gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |
 | r19c | 5 min | Three live controls runs, minimize/restore, four PNGs from the live layered-window painter at current DPI, and two deferred-editor scenarios. The first waits while a second display take runs and opens after that take is discarded. In the second case the newer take finishes and only its editor opens. |
-| product-record | 1 min plus operator time | Isolated `record_picker` selftest, then the default-instance tray and hotkey route. The product route reports REVIEW in unattended runs. |
+| product-record | 9 min | Isolated `record_picker` selftest, then the default-instance tray and hotkey route, driven by synthetic input with `-ProductRecordProfile` (twelve cases, nobody at the machine). Without that switch the route is not run and reports REVIEW. |
 
 ### Product recording route
 
@@ -86,121 +86,113 @@ checks the Done outcome and focus and writes its artifacts under the task's
 temporary directory. The existing regression, R19c and R26
 stages cover recorder controls, deferred editors and failure paths.
 
-Run the product stage from a fresh disposable laptop Windows account with
-its own Videos folder. Use a local PowerShell console in that account with
-the checkout, Rust and media tools available. The stage starts the built
-resident with ordinary startup arguments and uses the signed-in profile's
-library and Videos known folder. Keep test environment overrides cleared.
+The `product-route` stage starts the built resident with ordinary startup
+arguments in the signed-in profile and drives it without an operator. It
+needs a fresh disposable Windows account (no mdcap library and no
+`Videos\Screen Recordings` yet), an unlocked desktop, and ffmpeg and
+ffprobe. Keep test environment overrides cleared.
 
 ```powershell
 .\scripts\live-batch.ps1 -Phase product-record -DryRun
 .\scripts\live-batch.ps1 -Phase product-record -ProductRecordProfile
+.\scripts\live-batch-remote.ps1 -Commit <prepared-commit> -Phase product-record -ProductRecordProfile
+.\scripts\live-batch.ps1 -Phase product-record -ProductRecordProfile -Interactive
 ```
 
-- [ ] Configure a physically available Record hotkey and a separate
-  `record-last-region` row in `%APPDATA%\mdcap\keys.txt` before the run.
-  Keep a screenshot region key available. Include a physical **Win+Shift+R**
-  pass after approved Windows-key takeover and Explorer reload. Check that
-  the resident reports the key held and that the physical key opens mdcap.
-  Recheck after sign-out and sign-in, sleep and unlock, and Explorer restart.
-  Restore Windows keys afterward, reload Explorer and verify Windows owns
-  its shortcuts again. Run ownership and lifecycle checks separately if
-  they would interrupt the batch.
-- [ ] Take a baseline region screenshot. Run the prompts for tray → region
-  → bar Stop, physical record key → window → second key Stop, and tray →
-  display → tray Stop. Record for a few seconds with motion and sound in
-  each take. Confirm the picker closes while recording continues, and that
-  recording does not activate a capture window. The native tray popup can
-  take focus when the operator opens it. Confirm the frame, bar and display
-  pill are absent from the decoded clips.
-- [ ] Start with the physical RecordLastRegion key and confirm the previous
-  screenshot region is restored. Cancel the next picker before Accept and
-  confirm the picker and recorder controls close. Run two takes in quick
-  succession. Keep each expected automatic editor open at the prompt and
-  confirm it shows the take's timeline and can preview and trim. Where a
-  newer take defers the earlier editor, verify the earlier Videos copy
-  still completes and the older editor is skipped if the newer take finishes.
-- [ ] Take another comparable screenshot. Compare output and focus with the
-  baseline, and inspect the resident log's `pixels_ms` and `visible_ms` for
-  standby timing before and after recording. Play the resulting MP4 in
-  Windows Media Player and Edge and check picture and sound.
-- [ ] Press the Record key again before the watcher attaches, then repeat
-  across Accept as the picker closes and standby rearms. Confirm that the
-  same attempt cancels or stops and a second picker never opens. Check
-  a Stop menu left open over a superseded take and confirm its command
-  cannot stop the next one. Check watcher reconnect and tray/key Stop
-  with controls unavailable, or the recorder's existing failsafe if both
-  paths are lost. Cover recorder-busy refusal, missing media support and
-  start refusal on low space using controlled laptop setups. Use the
-  existing named R26 disk cases for deterministic disk coverage.
-- [ ] Take ownership across a tray restart. Start a take, end the resident
-  process in Task Manager and start `mdcap.exe` again. Confirm the tray icon
-  turns red, the menu offers **Stop recording** and not **Record**, and the
-  Record key stops that take. Repeat, and after the restart suspend the
-  recorder process (Resource Monitor, Suspend) for more than ten seconds so
-  the tray gives up reconnecting: the tooltip reads "recording status
-  unknown", the tray still offers Stop, and a press produces either the
-  stop (after Resume) or the "Could not stop the recording" notice. It must
-  never open a second picker while the recorder process is alive.
-- [ ] Keep the tray menu open across deadlines. Press Record, press it
-  again at once (before the picker is armed) and open the tray menu and
-  leave it open. The pick must be cancelled, or the stop notice must appear
-  within about twelve seconds, while the menu is still open. With a take
-  running, leave the menu open, stop the take from the bar and confirm the
-  automatic editor opens without the menu being closed first.
-- [ ] End the picker (`mdcap-app shot`) in Task Manager before Arm, and
-  again right after pressing Enter. Record must be offered again at once in
-  the first case, and in the second either the take runs with Stop offered
-  or Record returns within a few seconds. End the recorder process during
-  a take: the tray icon returns to normal within about a second and Record
-  is offered again.
-- [ ] Press Record twice quickly while the picker is open and nothing is
-  selected. The picker must close as if Escape was pressed, with no notice
-  now or twelve seconds later, and Record must start a new picker at once.
-- [ ] End a silent recorder. During a take, suspend the recorder process
-  (Resource Monitor, Suspend) and press the Record key. After the retries
-  the notice reads "The recorder is not responding…" and the tray menu shows
-  **End recording (not responding)…** under Stop. Before that notice, and
-  after resuming the recorder, the item must be absent. Choose it, answer
-  No: nothing happens. Choose it again, answer Yes: the recorder process
-  ends, the tray icon returns to normal, Record is offered, and within a
-  few seconds the "recovered recording" notice offers the clip, which plays
-  up to about the moment of suspension.
-- [ ] Open the tray menu, choose "Take the Windows screenshot keys…" and
-  leave its message box open while a take is running; stop the take from
-  the bar. The automatic editor must open behind the message box (the
-  service timer survives the nested modal loop), and after closing the
-  box the tray must be idle.
-- [ ] Mix two builds. Run a resident from one build with `--app` pointing
-  at an `mdcap-app.exe` whose `MDCAP_BUILD_ID` differs. The tray shows
-  "mdcap was updated; restart it" once, no capture is taken, Record and the
-  capture items stay enabled and work again after the matching executable
-  is restored. Open the main window from the mismatched app executable
-  while the resident runs: it appears with the notice in its title bar.
-- [ ] Exercise failed-stage cleanup in the disposable profile. At a case
-  prompt, report `failed` while the take is still running. Stop it with
-  the bar when cleanup identifies the recorder, then verify the batch
-  reports the original case failure and verifies both the launched resident
-  and its default recorder have exited, even if the resident exits first.
+The dry run lists the cases and how each is driven. `-Interactive` keeps the
+earlier operator flow: the same cases and assertions, with a prompt per case
+instead of synthetic input, and it always ends REVIEW.
 
-The product harness saves resident log excerpts and standby status per
-case. It checks recorded start routes, delivered tray and hotkey input,
-picker retirement, a fresh ready standby PID, one
-Created/Finished ID and one byte-identical journaled Videos copy per
-successful take, full MP4 decode, and that exactly one main window of
-the library publishes the matching ID as its selection (see
-[Querying the main window selection](#querying-the-main-window-selection)).
-The back-to-back case verifies both clips and that the window opened for
-the first take is reused for the second: its command line still names the
-first take, its status file the second. Cancel must report Done(Cancelled) with no new recording
-or Videos copy. The input log shows delivery of the key or menu selection.
-The operator verifies whether the requested control actually stopped the take.
-If it failed, enter `failed` at the prompt before using another control. On
-failure the batch preserves the first error and checks the launched resident
-and default recorder separately, prompting the operator to stop any active take before retrying
-graceful quit. Physical input, focus, control exclusion, player behavior,
-failure and shell lifecycle checks remain operator observations. The stage
-stays REVIEW. Record those observations alongside the stage results.
+**Keys.** When the profile has no `%APPDATA%\mdcap\keys.txt` the stage
+writes one (`Ctrl+Alt+Shift+F9` select, `F10` record, `F11`
+record-last-region, and `Win+Shift+R` record) and leaves it there. It then
+reads the resident's `--status` rows and drives the first *registered* row
+of each mode with `SendInput`, so the key travels the same way a physical
+key does and reaches `RegisterHotKey`. An existing key table is used as it
+is; a mode without a registered row fails the stage with the rows it found.
+
+**How the cases are driven.**
+
+| Case | Input | Checked |
+|---|---|---|
+| `baseline-screenshot`, `post-screenshot` | Select hotkey, a drag over the middle of the primary display, Enter | A finished screenshot in the resident log; its timing lines are saved for comparison |
+| `tray-region-bar` | Tray menu → Record; region drag, Enter; the bar's Pause, Resume, Stop | Menu id 104 and the start lines in the log; title of the controls follows Pause/Resume; one finished ID, decodable H.264, one byte-identical Videos copy; the editor shows the ID |
+| `key-window-key` | Record hotkey; click on a Notepad the stage starts and closes; Enter; the same hotkey | `hotkey: record key: start` then `stop`, the same key logged twice; take evidence as above |
+| `tray-display-tray` | Tray Record; pointer on the primary display, `F`, Enter; tray menu → Stop recording | Menu ids 104 and 110, `menu: stop recording`; take evidence |
+| `last-region` | RecordLastRegion hotkey; Enter without selecting; bar Stop | The pick is accepted only if the screenshot region was restored; take evidence |
+| `cancel` | Tray Record; Escape | `Done(Cancelled)`, no recording, no copy |
+| `back-to-back` | Two tray takes; the second starts as soon as the menu offers Record | Two IDs, two copies; the window opened for the first take shows the second (`selected=` status file) |
+| `quick-double-press` | Record hotkey twice, 150 ms apart; 14 s wait | One start, a Stop decision, `Done(Cancelled)`, no recording and no notice |
+| `nested-modal` | Hotkey take; tray menu → the Windows keys item, whose message box is left open; bar Stop; then Cancel in the box | The take finishes and the editor shows it while the box is still open |
+| `open-mdcap` | Tray menu → Open mdcap | Exactly one main window of the library |
+| `end-recording` | Hotkey take; the recorder is suspended (`NtSuspendProcess` on the process found by executable, arguments, library and session, and checked by creation time); Record hotkey; End recording → No; End recording → Yes | No End item before the notice; the "not responding" notice; No leaves the recorder alive; Yes ends it; `record: ended recorder pid`, `recording recovery: started`; the tray menu gains "Open recovered recording"; the take's clip decodes |
+
+After every case that used the capture helper the stage also requires a
+fresh ready standby helper and that the previous picker process has exited.
+
+**The pieces.** The tray icon is right-clicked where
+`Shell_NotifyIconGetRect` reports it. A new profile usually keeps the icon in
+the overflow flyout, where the shell reports no rectangle; the menu is then
+asked for the way a second start of `mdcap.exe` asks, which shows the same
+native menu at the pointer, and the stage ends REVIEW with that one reason
+(click the icon by hand once). Menu items are found in the open popup by
+command id (`MN_GETHMENU`, `GetMenuItemRect`) and clicked at their centre.
+The recording controls publish the centre of each offered button as window
+properties (`mdcap.control.stop`, `.discard`, `.pause`), so the bar and the
+display pill are clicked without knowing their layout. Message box buttons
+are found by control id. Every wait is bounded and fails with the name of
+the step.
+
+**Cleanup.** Whatever fails, the stage resumes a recorder it suspended,
+asks the resident to quit for as long as an idle recorder needs to leave by
+itself, ends a recorder that is still there by its process id and creation
+time (its take is recovered at the next start), and ends the resident it
+started if it still will not quit. The first error is the one reported. The
+batch's own restore puts the pointer and the default audio device back.
+
+The harness saves the resident log excerpt and standby status per case,
+`keys-driven.txt`, `menu-route.txt` and `verified-clips.txt`.
+
+#### Product route hand checks
+
+These need eyes, ears or a state the stage cannot produce, and are not part
+of the unattended run. Record them next to the stage results.
+
+- [ ] **Look and feel.** The picker closes while recording continues; the
+  frame, bar and display pill are absent from the decoded clips; recording
+  does not bring a capture window to the front (the native tray popup may
+  take focus when it is opened); the bar and pill look right at the
+  laptop's scale.
+- [ ] **Playback.** Play one of the verified MP4s in Windows Media Player
+  and in Edge and check picture and sound, with motion and sound on screen
+  during the take.
+- [ ] **The tray icon itself**, when the stage reported that the shell hid
+  it: left-click captures, right-click opens the menu.
+- [ ] **Win+Shift+R.** After the approved Windows-key takeover and Explorer
+  reload, check that the resident reports the key held and that the
+  physical key opens mdcap. Recheck after sign-out and sign-in, sleep and
+  unlock, and Explorer restart. Restore the Windows keys afterward, reload
+  Explorer and verify Windows owns its shortcuts again.
+- [ ] **Tray restart during a take.** Start a take, end the resident
+  process in Task Manager and start `mdcap.exe` again. The tray icon turns
+  red, the menu offers **Stop recording** and not **Record**, and the
+  Record key stops that take. It must never open a second picker while the
+  recorder process is alive.
+- [ ] **Deadlines with the menu open.** Press Record, press it again at once
+  and open the tray menu and leave it open: the pick is cancelled while the
+  menu is still open. With a take running, leave the menu open, stop from
+  the bar and confirm the automatic editor opens without closing the menu.
+- [ ] **Killed processes.** End the picker (`mdcap-app shot`) in Task
+  Manager before Arm, and again right after Enter; end the recorder during
+  a take. Record is offered again, and the tray icon returns to normal
+  within about a second.
+- [ ] **Two builds.** Run a resident with `--app` pointing at an
+  `mdcap-app.exe` whose `MDCAP_BUILD_ID` differs. The tray shows "mdcap was
+  updated; restart it" once, Record and the capture items stay enabled, and
+  the main window of the other build appears with the notice in its title.
+- [ ] **Start refusals.** Recorder-busy refusal, missing media support and
+  start refusal on low space, using controlled laptop setups; the named R26
+  disk cases give the deterministic disk coverage.
 
 ### Laptop through SSH
 

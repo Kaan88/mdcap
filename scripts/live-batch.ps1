@@ -13,21 +13,26 @@ param(
     [switch]$DesignHardware,
     [string]$R17Endpoint,
     [string]$RequestControl,
-    [switch]$ProductRecordProfile
+    [switch]$ProductRecordProfile,
+    [switch]$Interactive
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$estimates = [ordered]@{ regression = 28; r26 = 32; 'gpu-held' = 37; r19c = 5; 'product-record' = 1 }
+$estimates = [ordered]@{ regression = 28; r26 = 32; 'gpu-held' = 37; r19c = 5; 'product-record' = 9 }
 $selected = @($estimates.Keys | Where-Object {
     (!$Phase -or $_ -in $Phase) -and $_ -notin $Skip
 })
 $hardware = if ($DesignHardware) { 'DESIGN reference requested (see measured modes per stage)' } else { 'other hardware' }
-if ($ProductRecordProfile -and ($RequestControl -or 'product-record' -notin $Phase)) {
-    throw '-ProductRecordProfile requires a local interactive -Phase product-record run.'
+if ($ProductRecordProfile -and 'product-record' -notin $Phase) {
+    throw '-ProductRecordProfile requires -Phase product-record.'
+}
+if ($Interactive -and ($RequestControl -or !$ProductRecordProfile)) {
+    throw '-Interactive is for a local -Phase product-record -ProductRecordProfile run with an operator.'
 }
 . (Join-Path $PSScriptRoot 'live-batch-stages.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-product-record.ps1')
 if (!$Restore -and !$Preflight) {
     $inventory = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
     $regression = @($inventory | Where-Object Scope -ne 'product-record')
@@ -57,10 +62,19 @@ if ($DryRun) {
             r26 { 'native 10 min, four kill/recovery cases, editor, window, disk, idle, full decode; HDR this PC only' }
             'gpu-held' { 'THIS PC ONLY: A/B, BitBlt, D 2/60/600 s and display-off, AcquireOnly, warm tests' }
             r19c { 'controls x3, minimize, bar/pill screenshots at current scale, deferred editors' }
-            'product-record' { 'scripted picker selftest and operator-driven default tray/hotkey route' }
+            'product-record' { if ($Interactive) { 'scripted picker selftest and operator-driven default tray/hotkey route' } else { 'scripted picker selftest, then the default tray/hotkey route driven by synthetic input' } }
         }
         $minutes = if ($name -eq 'gpu-held' -and !$DesignHardware) { 0 } else { $estimates[$name] }
         '{0,-14} ~{1,2} min  {2}' -f $name, $minutes, $note
+        if ($name -eq 'product-record') {
+            if ($ProductRecordProfile) {
+                "  product-route cases ($(if ($Interactive) { 'operator' } else { 'unattended' })):"
+                Get-ProductRecordPlan -Interactive:$Interactive
+            } else {
+                '  product-route is skipped (REVIEW) without -ProductRecordProfile. Its unattended cases:'
+                Get-ProductRecordPlan
+            }
+        }
         $total += $minutes
     }
     if ($Only) {
@@ -87,7 +101,6 @@ if (!$Restore -and !$Preflight -and ($env:CARGO_TARGET_DIR -or $env:CARGO_BUILD_
 
 . (Join-Path $PSScriptRoot 'live-batch-support.ps1')
 . (Join-Path $PSScriptRoot 'live-batch-disk.ps1')
-. (Join-Path $PSScriptRoot 'live-batch-product-record.ps1')
 Add-Type -Path (Join-Path $PSScriptRoot 'live-batch-native.cs')
 if ($Restore) {
     $restoreLock = Lock-BatchUserSession
@@ -229,9 +242,9 @@ try {
                 }
                 [void](Invoke-BatchStage 'product-record' 'product-route' 0 {
                     if ($ProductRecordProfile) {
-                        Invoke-ProductRecordRoute
+                        Invoke-ProductRecordRoute -Interactive:$Interactive
                     } else {
-                        Set-StageOutcome REVIEW 'Run product-route interactively in a disposable Windows profile. See docs/live-batch.md.'
+                        Set-StageOutcome REVIEW 'product-route was not run: it needs -ProductRecordProfile in a disposable Windows profile. See docs/live-batch.md.'
                     }
                 })
             }

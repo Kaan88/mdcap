@@ -284,6 +284,43 @@ fn action_at(
         None
     }
 }
+/// The window properties that tell a test driver where the controls are, so it can click them
+/// without knowing the layout: `mdcap.control.stop`, `.discard` and `.pause` each hold the
+/// centre of that button as presented, in client pixels, packed by [`control_point`]. A
+/// property is zero while its button is not offered (Pause outside Running and Paused; Stop
+/// and Pause while the discard question is shown, when the first two buttons answer it).
+const CONTROL_PROPERTIES: [PCWSTR; 3] = [
+    w!("mdcap.control.stop"),
+    w!("mdcap.control.discard"),
+    w!("mdcap.control.pause"),
+];
+
+/// A client point as a property value: `1 + x + (y << 16)`, never zero for a real point.
+fn control_point(x: i32, y: i32) -> usize {
+    1 + (x.clamp(0, 0x7fff) as usize) + ((y.clamp(0, 0x7fff) as usize) << 16)
+}
+
+/// The three property values for the layout the hit test uses.
+fn control_points(width: i32, height: i32, scale: i32, confirm: bool, pause: bool) -> [usize; 3] {
+    let buttons = mdcap_draw::recording_control_buttons_px(width, height, scale.max(1) as u32);
+    let offered = [!confirm, !confirm, !confirm && pause];
+    std::array::from_fn(|i| {
+        let button = buttons[i];
+        if offered[i] && !button.is_empty() {
+            control_point(button.x + button.w / 2, button.y + button.h / 2)
+        } else {
+            0
+        }
+    })
+}
+
+unsafe fn publish_control_points(hwnd: HWND, width: i32, height: i32, scale: i32, confirm: bool, pause: bool) {
+    for (name, value) in CONTROL_PROPERTIES.into_iter().zip(control_points(width, height, scale, confirm, pause)) {
+        // SAFETY: a property on our own window; the value is a number, not a handle to free.
+        let _ = unsafe { SetPropW(hwnd, name, Some(HANDLE(value as *mut _))) };
+    }
+}
+
 fn pause_action(status: &Status) -> Option<Action> {
     if status.discard_confirmation.is_some() { return None; }
     match status.phase {
@@ -983,6 +1020,7 @@ unsafe fn paint(hwnd: HWND) {
                 let pause = if view.pause_label.is_some() { pause_action(&status) } else { None };
                 let changed = presented && (s.pause_visible != pause || s.displayed_rect.w != s.bar_rect.w || s.displayed_rect.h != s.bar_rect.h || s.displayed_scale != s.scale);
                 if presented { s.pause_visible = pause; s.displayed_rect = s.bar_rect; s.displayed_scale = s.scale; }
+                if presented { publish_control_points(hwnd, s.displayed_rect.w, s.displayed_rect.h, s.displayed_scale, confirm.is_some(), pause.is_some()); }
                 if presented && (flipped || changed) {
                     s.flipped = Instant::now();
                     s.pressed = None;
@@ -1290,6 +1328,27 @@ mod tests {
         assert!(!exclusion_supported(19040));
         assert!(exclusion_supported(19041));
     }
+    #[test]
+    fn published_control_points_hit_the_buttons_they_name() {
+        let unpack = |value: usize| (((value - 1) & 0xffff) as i32, ((value - 1) >> 16) as i32);
+        for (width, height, dpi) in [(650, 44, 96), (975, 66, 144), (300, 132, 96), (480, 396, 288)] {
+            let [stop, discard, pause] = control_points(width, height, dpi, false, true);
+            let (x, y) = unpack(stop);
+            assert_eq!(action_at(x, y, dpi, width, height, None, Some(Action::Pause)), Some(Action::Stop));
+            let (x, y) = unpack(discard);
+            assert_eq!(action_at(x, y, dpi, width, height, None, Some(Action::Pause)), Some(Action::Discard));
+            if pause != 0 {
+                let (x, y) = unpack(pause);
+                assert_eq!(action_at(x, y, dpi, width, height, None, Some(Action::Pause)), Some(Action::Pause));
+            }
+            // No Pause offered: nothing is published for it.
+            assert_eq!(control_points(width, height, dpi, false, false)[2], 0);
+            // While the discard question is shown a driver must not find Stop or Pause.
+            assert_eq!(control_points(width, height, dpi, true, true), [0, 0, 0]);
+        }
+        assert_eq!(control_point(0, 0), 1);
+    }
+
     #[test]
     fn buttons_confirm_and_cancel() {
         assert_eq!(action_at(460, 20, 96, 650, 44, None, None), Some(Action::Stop));

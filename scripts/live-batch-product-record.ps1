@@ -1,3 +1,7 @@
+# The product recording route: the default resident, its tray and hotkeys, driven without an
+# operator (live-batch-product-drive.ps1) or, with -Interactive, by one.
+. (Join-Path $PSScriptRoot 'live-batch-product-drive.ps1')
+
 function Get-ProductRecordJournal([string]$Path) {
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
         Get-Content -LiteralPath $Path -Encoding UTF8 | ForEach-Object { ,($_ -split "`t") }
@@ -93,7 +97,13 @@ function Wait-ProductMainWindowSelection([int]$SessionId, [string]$App, [string]
     }
 }
 
-function Stop-ProductRecordResident($Process, [int]$SessionId, [string]$Resident, [string]$App, [string]$Library, [string]$ResidentLog) {
+# Quit the resident and see its recorder gone. Unattended, nobody is asked: see
+# Stop-ProductRecordUnattended. With -Interactive an operator stops what is still running.
+function Stop-ProductRecordResident($Process, [int]$SessionId, [string]$Resident, [string]$App, [string]$Library, [string]$ResidentLog, [switch]$Interactive, $Suspended) {
+    if (!$Interactive) {
+        Stop-ProductRecordUnattended $Process $SessionId $Resident $App $Library $Suspended
+        return
+    }
     while ($true) {
         if (!$Process.HasExited) {
             try {
@@ -142,7 +152,80 @@ function Invoke-ProductRecordWithCleanup([scriptblock]$Action, [scriptblock]$Cle
     }
 }
 
-function Invoke-ProductRecordRoute {
+
+# The assertions on what a take-producing case left behind: the start route in the log, the
+# reserved IDs, one finished clip and one byte-identical Videos copy per take, a full decode,
+# and the main window showing the newest take.
+function Assert-ProductTakes($Case, [string[]]$Log, $Rows, $Created, $Copies, [string]$Root, [string]$App, [int]$SessionId, [string]$Ffprobe, [string]$Ffmpeg) {
+    $name = $Case.Name
+    $exportsSeen = @()
+    foreach ($entry in $Created) {
+        $id = $entry[1]
+        if ($id -notmatch '^\d{20}-[a-f0-9]{16}$' -or
+            !($Log -match "capture done: id=$id outcome=recording-started")) {
+            throw "$name did not report the reserved ID $id."
+        }
+        $take = @($Rows | Where-Object { $_[1] -eq $id })
+        $finished = @($take | Where-Object { $_[0] -eq 'finished' })
+        $exported = @($take | Where-Object { $_[0] -eq 'exported' })
+        $clips = @(Get-ChildItem -LiteralPath $Root -Recurse -Filter 'clip.mp4' -File |
+            Where-Object { $_.Directory.Name -match "^\d{6}-$id$" })
+        if ($finished.Count -ne 1 -or $exported.Count -ne 1 -or $clips.Count -ne 1 -or
+            @($take | Where-Object { $_[0] -eq 'deleted' }).Count) {
+            throw "$id did not have exactly one finished clip and one completed copy."
+        }
+        $clip = $clips[0].FullName
+        if ([int64]$finished[0][2] -le 0 -or [int64]$finished[0][3] -ne $clips[0].Length) {
+            throw "$id has a zero duration or a clip size that disagrees with Finished."
+        }
+        $copy = $exported[0][2].Replace('\\', '\')
+        if ($copy -in $exportsSeen -or $copy -notin $Copies.FullName -or
+            (Get-FileHash -LiteralPath $clip).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+            throw "The Videos copy for $id is missing, shared with another ID, or differs from the library clip."
+        }
+        $exportsSeen += $copy
+        Invoke-BatchCommand $Ffprobe @('-v', 'error', '-select_streams', 'v:0',
+            '-show_entries', 'stream=codec_name', '-of', 'default=nw=1', $clip)
+        if ((Get-Content -LiteralPath $script:lastCommandStdout -Raw) -notmatch '(?m)^codec_name=h264\r?$') {
+            throw "$id has no H.264 video stream."
+        }
+        Invoke-BatchCommand $Ffmpeg @('-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode', '-i', $clip,
+            '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-')
+        "$name $id $clip -> $copy" | Add-Content -LiteralPath (Join-Path $itemPath 'verified-clips.txt') -Encoding UTF8
+    }
+
+    # The window that already shows an earlier take is reused for a later one. Its
+    # command line still names the take it was opened with, so the selection is read
+    # from the status file the window publishes, not from its arguments.
+    $latestId = $Created[-1][1]
+    $editor = Wait-ProductMainWindowSelection $SessionId $App $Root $latestId
+    "pid=$($editor.ProcessId) selected=$latestId opened-with=$($editor.CommandLine)" |
+        Set-Content -LiteralPath (Join-Path $itemPath "$name-editor.txt") -Encoding UTF8
+}
+
+# The log lines a case's start and stop must have left, by the case's route.
+function Assert-ProductRoute($Case, [string[]]$Log) {
+    $name = $Case.Name
+    $starts = Get-ProductRecordStarts $Log $Case.Route $Case.Mode
+    if ($starts -ne [Math]::Max(1, $Case.Count)) {
+        throw "$name did not log the expected start route ($starts found)."
+    }
+    $stop = if ($Case.PSObject.Properties['Stop']) { $Case.Stop } else { '' }
+    if ($stop -eq 'key') {
+        if (!($Log -match 'hotkey: record key: stop$')) { throw 'The second key press was not logged as a Stop.' }
+        $keys = @($Log | Select-String 'hotkey: (\S+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+        if ($keys.Count -ne 2 -or $keys[0] -ne $keys[1]) { throw 'Expected the same record hotkey for Start and Stop.' }
+    }
+    if ($stop -eq 'menu') {
+        if (!($Log -match 'menu: stop recording$')) { throw 'The tray Stop was not dispatched.' }
+        if (!($Log -match 'menu: shown for \d+ ms, chose 110$')) { throw 'The native menu did not report Stop recording.' }
+    }
+    if ($Case.Route -eq 'menu' -and !($Log -match 'menu: shown for \d+ ms, chose 104$')) {
+        throw "$name`: the native menu did not report Record."
+    }
+}
+
+function Invoke-ProductRecordRoute([switch]$Interactive) {
     if ($env:MDCAP_TEST_ARGS) { throw 'Clear MDCAP_TEST_ARGS for the product route.' }
     $root = Join-Path $env:LOCALAPPDATA 'mdcap\library'
     $journal = Join-Path $root 'journal.txt'
@@ -159,121 +242,124 @@ function Invoke-ProductRecordRoute {
     $resident = Join-Path $targetDir 'release\mdcap.exe'
     $app = Join-Path $targetDir 'release\mdcap-app.exe'
     $residentLog = Join-Path $env:LOCALAPPDATA 'mdcap\log\resident.log'
-    $cases = @(
-        @{ Name = 'tray-region-bar'; Count = 1; Route = 'menu'; Mode = 'record'; Steps = 'Use tray Record, drag a region in the picker and accept. Stop with the bar.' }
-        @{ Name = 'key-window-key'; Count = 1; Route = 'hotkey'; Mode = 'record'; Steps = 'Press the configured Record hotkey, choose a window and accept. Stop by physically pressing the same key again.' }
-        @{ Name = 'tray-display-tray'; Count = 1; Route = 'menu'; Mode = 'record'; Steps = 'Use tray Record, choose a display and accept. Stop with the native tray menu.' }
-        @{ Name = 'last-region'; Count = 1; Route = 'hotkey'; Mode = 'record-last-region'; Steps = 'Press the configured RecordLastRegion hotkey, confirm the screenshot region was restored, then accept and stop.' }
-        @{ Name = 'cancel'; Count = 0; Route = 'menu'; Mode = 'record'; Steps = 'Use tray Record and press Escape before Accept.' }
-        @{ Name = 'back-to-back'; Count = 2; Route = 'menu'; Mode = 'record'; Steps = 'Use tray Record for two takes. As soon as the first Stop finishes, start the second without waiting for the first editor or copy. Leave the second editor open.' }
-    )
+    $keysFile = Join-Path $env:APPDATA 'mdcap\keys.txt'
+    if (!$Interactive -and !(Test-Path -LiteralPath $keysFile)) {
+        # A new profile has no record-last-region key, and Windows owns Win+Shift+R until the
+        # takeover: give every driven mode a key that registers.
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $keysFile))
+        [IO.File]::WriteAllText($keysFile, (Get-ProductDefaultKeys) + "`r`n")
+        "wrote $keysFile" | Set-Content -LiteralPath (Join-Path $itemPath 'keys-written.txt') -Encoding UTF8
+    }
+    $cases = @(Get-ProductRecordCases)
 
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $process = Start-Process -FilePath $resident -PassThru -WindowStyle Hidden
+    # The driver is made inside the action; the cleanup reads it from here.
+    $state = @{ Driver = $null }
     Invoke-ProductRecordWithCleanup {
-        Write-Host 'Use the checklist in docs/live-batch.md. Start and stop from the tray or physical hotkeys as prompted.'
-        [void](Read-Host 'Verify the configured keys are held and take the baseline region screenshot before continuing')
-        $standby = Get-ProductRecordStandby $resident 'baseline'
+        if ($Interactive) {
+            Write-Host 'Use the checklist in docs/live-batch.md. Start and stop from the tray or physical hotkeys as prompted.'
+            [void](Read-Host 'Verify the configured keys are held before continuing')
+            $standby = Get-ProductRecordStandby $resident 'baseline'
+        } else {
+            [void](Wait-ProductStep 'the resident window' 20000 {
+                @([LiveBatchInput]::WindowsTitled('mdcap-resident', 'mdcap resident') |
+                    Where-Object { [LiveBatchInput]::WindowProcess($_) -eq $process.Id }).Count
+            })
+            $driver = New-ProductDriver $process $resident $app $root $residentLog $sessionId
+            $state.Driver = $driver
+            $standby = Wait-ProductStandby $driver 'baseline' 0
+            $rows = @(Get-ProductStatusRows (Get-ProductStatusText $driver 'keys'))
+            foreach ($mode in 'record', 'record-last-region') { $driver.Keys[$mode] = Select-ProductHotkey $rows $mode }
+            try { $driver.Keys['select'] = Select-ProductHotkey $rows 'select' } catch { Write-Warning "$($_.Exception.Message) The tray's Capture region is used instead." }
+            ($driver.Keys.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value.Text)" }) |
+                Set-Content -LiteralPath (Join-Path $itemPath 'keys-driven.txt') -Encoding UTF8
+        }
         foreach ($case in $cases) {
             $name = $case.Name
             $before = @(Get-ProductRecordJournal $journal | ForEach-Object { $_[1] })
             $oldCopies = @(Get-ChildItem -LiteralPath $exports -Filter '*.mp4' -File -ErrorAction SilentlyContinue |
                 ForEach-Object FullName)
             $oldLogCount = @(Get-Content -LiteralPath $residentLog).Count
-            Write-Host "[$name] $($case.Steps)"
-            Confirm-ProductRecordCase $name
+            Write-Host "[$name] $(if ($Interactive) { $case.Steps } else { $case.Drive })"
+            if ($Interactive) {
+                Confirm-ProductRecordCase $name
+            } else {
+                switch ($case.Kind) {
+                    'screenshot' { [void](Invoke-ProductScreenshot $driver $case $standby) }
+                    'take' { Invoke-ProductTakeCase $driver $case $standby $journal $before }
+                    'cancel' { Invoke-ProductCancelCase $driver $case $standby }
+                    'quick-cancel' { Invoke-ProductQuickCancelCase $driver $case }
+                    'nested' { Invoke-ProductNestedCase $driver $case $standby $journal $before }
+                    'open' { Invoke-ProductOpenCase $driver $case }
+                    'end' { Invoke-ProductEndCase $driver $case $standby $journal $before }
+                    default { throw "Unknown case kind '$($case.Kind)'." }
+                }
+            }
 
-            $nextStandby = Get-ProductRecordStandby $resident $name
+            $log = @(Get-Content -LiteralPath $residentLog | Select-Object -Skip $oldLogCount)
+            $log | Set-Content -LiteralPath (Join-Path $itemPath "$name-resident.log") -Encoding UTF8
+            if ($case.Kind -eq 'open') { continue }
+
+            # Every case that used the capture helper must leave a fresh one ready.
+            $nextStandby = if ($Interactive) { Get-ProductRecordStandby $resident $name } else { Wait-ProductStandby $driver $name $standby 60000 }
             if ($nextStandby -eq $standby) { throw "$name did not start a fresh standby helper." }
             $oldPicker = Get-Process -Id $standby -ErrorAction SilentlyContinue
-            if ($oldPicker -and $oldPicker.ProcessName -eq 'mdcap-app' -and !$oldPicker.WaitForExit(2000)) {
+            if ($oldPicker -and $oldPicker.ProcessName -eq 'mdcap-app' -and !$oldPicker.WaitForExit(12000)) {
                 throw "$name left the previous picker running."
             }
             $standby = $nextStandby
-            $log = @(Get-Content -LiteralPath $residentLog | Select-Object -Skip $oldLogCount)
-            $log | Set-Content -LiteralPath (Join-Path $itemPath "$name-resident.log") -Encoding UTF8
-            $starts = Get-ProductRecordStarts $log $case.Route $case.Mode
-            if ($starts -ne [Math]::Max(1, $case.Count)) {
-                throw "$name did not log the expected start route ($starts found)."
-            }
-            if ($name -eq 'key-window-key' -and !($log -match 'hotkey: record key: stop$')) {
-                throw 'The second key press was not logged as a Stop.'
-            }
-            if ($name -eq 'tray-display-tray' -and !($log -match 'menu: stop recording$')) {
-                throw 'The tray Stop was not dispatched.'
-            }
-            if ($name -eq 'key-window-key') {
-                $keys = @($log | Select-String 'hotkey: (\S+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
-                if ($keys.Count -ne 2 -or $keys[0] -ne $keys[1]) {
-                    throw 'Expected the same record hotkey for Start and Stop.'
-                }
-            }
-            if ($name -eq 'tray-display-tray' -and !($log -match 'menu: shown for \d+ ms, chose 110$')) {
-                throw 'The native menu did not report Stop recording.'
-            }
+            if ($case.Kind -eq 'screenshot') { continue }
+
             $rows = @(Get-ProductRecordJournal $journal)
             $created = @($rows | Where-Object { $_[0] -eq 'created' -and $_[3] -eq 'recording' -and $_[1] -notin $before })
             $copies = @(Get-ChildItem -LiteralPath $exports -Filter '*.mp4' -File -ErrorAction SilentlyContinue |
                 Where-Object { $_.FullName -notin $oldCopies })
-            if ($created.Count -ne $case.Count -or $copies.Count -ne $case.Count) {
-                throw "$name expected $($case.Count) new recordings and Videos copies. Found $($created.Count) and $($copies.Count)."
+            switch ($case.Kind) {
+                'quick-cancel' {
+                    $problems = @(Test-ProductQuickCancel $log)
+                    if ($problems.Count) { throw "$name`: $($problems -join '; ')." }
+                    if ($created.Count -or $copies.Count) { throw "$name left a recording behind." }
+                }
+                'end' {
+                    # Driven: asserted in Invoke-ProductEndCase. Interactive: the log tells.
+                    if ($Interactive) {
+                        $ended = @($log | Select-String 'record: ended recorder pid (\d+)$' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+                        if ($ended.Count -ne 1) { throw "$name`: expected one ended recorder in the log, found $($ended.Count)." }
+                        $problems = @(Test-ProductEndRecording $log $ended[0])
+                        if ($problems.Count) { throw "$name`: $($problems -join '; ')." }
+                    }
+                }
+                'cancel' {
+                    Assert-ProductRoute $case $log
+                    if ($created.Count -or $copies.Count) { throw "$name left a recording behind." }
+                    if (!($log -match 'capture done: id=- outcome=cancelled')) {
+                        throw 'The cancelled picker did not report Done(Cancelled).'
+                    }
+                }
+                default {
+                    Assert-ProductRoute $case $log
+                    if ($created.Count -ne $case.Count -or $copies.Count -ne $case.Count) {
+                        throw "$name expected $($case.Count) new recordings and Videos copies. Found $($created.Count) and $($copies.Count)."
+                    }
+                    Assert-ProductTakes $case $log $rows $created $copies $root $app $sessionId $ffprobe $ffmpeg
+                }
             }
-            if (!$case.Count) {
-                if (!($log -match 'capture done: id=- outcome=cancelled')) {
-                    throw 'The cancelled picker did not report Done(Cancelled).'
-                }
-                continue
-            }
-
-            $exportsSeen = @()
-            foreach ($entry in $created) {
-                $id = $entry[1]
-                if ($id -notmatch '^\d{20}-[a-f0-9]{16}$' -or
-                    !($log -match "capture done: id=$id outcome=recording-started")) {
-                    throw "$name did not report the reserved ID $id."
-                }
-                $take = @($rows | Where-Object { $_[1] -eq $id })
-                $finished = @($take | Where-Object { $_[0] -eq 'finished' })
-                $exported = @($take | Where-Object { $_[0] -eq 'exported' })
-                $clips = @(Get-ChildItem -LiteralPath $root -Recurse -Filter 'clip.mp4' -File |
-                    Where-Object { $_.Directory.Name -match "^\d{6}-$id$" })
-                if ($finished.Count -ne 1 -or $exported.Count -ne 1 -or $clips.Count -ne 1 -or
-                    @($take | Where-Object { $_[0] -eq 'deleted' }).Count) {
-                    throw "$id did not have exactly one finished clip and one completed copy."
-                }
-                $clip = $clips[0].FullName
-                if ([int64]$finished[0][2] -le 0 -or [int64]$finished[0][3] -ne $clips[0].Length) {
-                    throw "$id has a zero duration or a clip size that disagrees with Finished."
-                }
-                $copy = $exported[0][2].Replace('\\', '\')
-                if ($copy -in $exportsSeen -or $copy -notin $copies.FullName -or
-                    (Get-FileHash -LiteralPath $clip).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
-                    throw "The Videos copy for $id is missing, shared with another ID, or differs from the library clip."
-                }
-                $exportsSeen += $copy
-                Invoke-BatchCommand $ffprobe @('-v', 'error', '-select_streams', 'v:0',
-                    '-show_entries', 'stream=codec_name', '-of', 'default=nw=1', $clip)
-                if ((Get-Content -LiteralPath $script:lastCommandStdout -Raw) -notmatch '(?m)^codec_name=h264\r?$') {
-                    throw "$id has no H.264 video stream."
-                }
-                Invoke-BatchCommand $ffmpeg @('-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode', '-i', $clip,
-                    '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-')
-                "$name $id $clip -> $copy" | Add-Content -LiteralPath (Join-Path $itemPath 'verified-clips.txt') -Encoding UTF8
-            }
-
-            # The window that already shows an earlier take is reused for a later one. Its
-            # command line still names the take it was opened with, so the selection is read
-            # from the status file the window publishes, not from its arguments.
-            $latestId = $created[-1][1]
-            $editor = Wait-ProductMainWindowSelection $sessionId $app $root $latestId
-            "pid=$($editor.ProcessId) selected=$latestId opened-with=$($editor.CommandLine)" |
-                Set-Content -LiteralPath (Join-Path $itemPath "$name-editor.txt") -Encoding UTF8
         }
-        [void](Read-Host 'Take the post-recording screenshot, complete the remaining hand checks and close the editors')
-        Set-StageOutcome REVIEW 'Verified start logs, standby rearm, recording IDs, MP4 decode, Videos copies and the selection published by the main window. Stop effectiveness by source is an operator observation. Record focus, controls, playback and lifecycle hand checks.'
+        if ($Interactive) {
+            [void](Read-Host 'Complete the remaining hand checks and close the editors')
+            Set-StageOutcome REVIEW 'Verified start logs, standby rearm, recording IDs, MP4 decode, Videos copies and the selection published by the main window. Stop effectiveness by source is an operator observation. Record focus, controls, playback and lifecycle hand checks.'
+        } else {
+            "tray menu opened by: $($driver.MenuRoute)" | Set-Content -LiteralPath (Join-Path $itemPath 'menu-route.txt') -Encoding UTF8
+            if ($driver.MenuRoute -ne 'tray icon') {
+                Set-StageOutcome REVIEW 'All driven cases passed. The shell hides the tray icon (overflow flyout), so the menu was opened through a second start of mdcap.exe: click the tray icon by hand once.'
+            }
+        }
     } {
         try {
-            Stop-ProductRecordResident $process $sessionId $resident $app $root $residentLog
+            $suspended = if ($state.Driver) { $state.Driver.Suspended } else { $null }
+            if ($state.Driver) { Stop-ProductHelperWindow $state.Driver }
+            Stop-ProductRecordResident $process $sessionId $resident $app $root $residentLog -Interactive:$Interactive -Suspended $suspended
         } finally { $process.Dispose() }
     }
 }
