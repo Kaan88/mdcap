@@ -1,3 +1,29 @@
+# The profile journal's functions. The remote host side loads this file alone, for disk
+# cleanup only, and never restores a profile.
+$productProfile = Join-Path $PSScriptRoot 'live-batch-product-profile.ps1'
+if ([IO.File]::Exists($productProfile)) { . $productProfile }
+
+# End what the run journalled as started and is still running, each by its process id and
+# creation time. The worker does this itself; the remote launcher's host side calls it again
+# with administrator rights when the run is finished, for anything the limited worker could
+# not end. Returns one line per process ended.
+function Stop-BatchJournalledProcesses([string]$RunDirectory) {
+    foreach ($name in 'restore.json', 'restored.json') {
+        $journal = Join-Path $RunDirectory $name
+        if (![IO.File]::Exists($journal)) { continue }
+        $state = [IO.File]::ReadAllText($journal) | ConvertFrom-Json
+        $product = $state.PSObject.Properties['Product']
+        if (!$product -or !$product.Value) { continue }
+        foreach ($process in @($product.Value.Processes)) {
+            $id = [uint32]$process.ProcessId
+            $created = [long]$process.Created
+            if (![LiveBatchInput]::IsProcess($id, $created)) { continue }
+            [LiveBatchInput]::Terminate($id, $created)
+            "Ended leftover $($process.Role) process $id."
+        }
+    }
+}
+
 function Assert-PlainBatchPath([string]$Path) {
     # A journal scopes cleanup by name. Reject any existing reparse point on that path.
     $cursorPath = [IO.Path]::GetFullPath($Path)
@@ -27,14 +53,50 @@ function Lock-BatchUserSession {
 function Write-BatchJournal([string]$RunDirectory, $State) {
     $path = Join-Path $RunDirectory 'restore.json'
     $pending = "$path.pending"
-    $bytes = [Text.Encoding]::UTF8.GetBytes(($State | ConvertTo-Json -Depth 6))
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($State | ConvertTo-Json -Depth 8))
     $file = [IO.File]::Open($pending, 'Create', 'Write', 'None')
     try {
         $file.Write($bytes, 0, $bytes.Length)
         $file.Flush($true)
     } finally { $file.Dispose() }
-    if ([IO.File]::Exists($path)) { [IO.File]::Replace($pending, $path, [NullString]::Value) }
-    else { [IO.File]::Move($pending, $path) }
+    [LiveBatchTree]::ReplaceFile($pending, $path)
+}
+
+# mdcap's per-user data folder. Any ordinary start of mdcap-app (a recorder in a regression
+# row, for one) creates it with an empty setup.lock, the installer's launch gate. In a
+# profile that had no such folder, the batch takes both away again.
+function Get-BatchMdcapData {
+    $path = Join-Path $env:LOCALAPPDATA 'mdcap'
+    [pscustomobject]@{ Path = $path; Existed = [IO.Directory]::Exists($path) }
+}
+
+# Remove the data folder a batch run caused, and nothing a user could have put there: only
+# when the journal says the folder did not exist, only an empty setup.lock, and the folder
+# itself only if it is then empty. Returns what was left in place, for the restore report.
+function Restore-BatchMdcapData($Entry) {
+    if (!$Entry -or $Entry.Existed -or ![IO.Directory]::Exists($Entry.Path)) { return }
+    Assert-PlainBatchPath $Entry.Path
+    $lock = Join-Path $Entry.Path 'setup.lock'
+    $item = Get-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
+    if ($item -and !$item.PSIsContainer -and $item.Length -eq 0 -and
+        !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        try { [IO.File]::Delete($lock) } catch { return "$lock is in use and was left" }
+    }
+    if (@([IO.Directory]::EnumerateFileSystemEntries($Entry.Path)).Count) {
+        return "$($Entry.Path) was created during the run and is not empty; it was left"
+    }
+    [IO.Directory]::Delete($Entry.Path, $false)
+}
+
+# The first thing a run does after writing its journal: write it again. The second write
+# replaces a file the worker owns in the run directory, which is what every later journal
+# update and the restore itself depend on. A worker that may create but not replace there
+# fails here, in the first second, and not after the stages.
+function Assert-BatchJournalRewrite([string]$RunDirectory, $State) {
+    try { Write-BatchJournal $RunDirectory $State }
+    catch {
+        throw "This account cannot replace its own journal in ${RunDirectory}: $($_.Exception.Message). Nothing was run."
+    }
 }
 
 function New-BatchJournal([string]$RunDirectory) {
@@ -48,6 +110,7 @@ function New-BatchJournal([string]$RunDirectory) {
         OwnerStartUtcTicks = [string]$process.StartTime.ToUniversalTime().Ticks
         AudioSwitch = $null
         Vhds = @()
+        MdcapData = Get-BatchMdcapData
     }
     Write-BatchJournal $RunDirectory $state
     return $state
@@ -183,12 +246,31 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
         try { Clear-BatchVhd $directory $entry } catch { $issues.Add("VHD $($entry.Mode): $($_.Exception.Message)") }
     }
     $audioSwitch = $null
-    if ($state.Version -eq 2) {
-        try { $audioSwitch = Read-BatchAudioSwitch $directory $state.AudioSwitch }
+    $switchEntry = $state.PSObject.Properties['AudioSwitch']
+    if ($switchEntry) {
+        try { $audioSwitch = Read-BatchAudioSwitch $directory $switchEntry.Value }
         catch { $issues.Add("audio switch journal: $($_.Exception.Message)") }
     }
-    $desktopPending = $null -ne $audioSwitch
-    if (!$StorageOnly -and $desktopPending) {
+    $product = $state.PSObject.Properties['Product']
+    $data = $state.PSObject.Properties['MdcapData']
+    $dataPending = $data -and $data.Value -and !$data.Value.Existed -and [IO.Directory]::Exists($data.Value.Path)
+    $desktopPending = ($null -ne $audioSwitch) -or ($product -and $product.Value -and !$product.Value.Done) -or $dataPending
+    if (!$StorageOnly) {
+        # What the product route created in this user's profile (see
+        # live-batch-product-profile.ps1). A stage that cleaned up itself marked it done.
+        if ($product -and $product.Value -and !$product.Value.Done) {
+            try {
+                foreach ($issue in @(Restore-ProductProfile $product.Value)) { $issues.Add("profile: $issue") }
+            } catch { $issues.Add("profile: $($_.Exception.Message)") }
+        }
+        if ($dataPending) {
+            try {
+                $left = Restore-BatchMdcapData $data.Value
+                if ($left) { $issues.Add("profile: $left") }
+            } catch { $issues.Add("profile: $($_.Exception.Message)") }
+        }
+    }
+    if (!$StorageOnly -and $audioSwitch) {
         $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
         if (![LiveBatchDesktop]::InteractiveSession($session) -or [LiveBatchDesktop]::InputDesktop() -ne 'Default') {
             $issues.Add('Audio restoration requires the original user on an unlocked interactive desktop')
@@ -198,7 +280,7 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
         }
     }
     $detail = if ($issues.Count) { $issues -join '; ' }
-        elseif ($StorageOnly -and $desktopPending) { 'disk cleanup complete; desktop restore is pending' }
+        elseif ($StorageOnly -and $desktopPending) { 'disk cleanup complete; desktop or profile restore is pending' }
         elseif ($state.Version -eq 1) { 'disk cleanup complete; legacy desktop values archived without a recorded stage change' }
         else { 'cleanup complete' }
     [IO.File]::AppendAllText((Join-Path $directory 'restore-status.log'), ([DateTime]::UtcNow.ToString('o') + " $detail" + [Environment]::NewLine))

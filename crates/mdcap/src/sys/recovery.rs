@@ -19,6 +19,8 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use super::child::{Child, Job};
 
 pub struct StartupRecovery {
+    /// The arguments of every run.
+    template: Option<Vec<String>>,
     args: Option<Vec<String>>,
     library: Option<PathBuf>,
     launch: Option<JoinHandle<Result<Child, String>>>,
@@ -55,6 +57,7 @@ impl StartupRecovery {
             _ => None,
         };
         Self {
+            template: args.clone(),
             args,
             library,
             launch: None,
@@ -73,6 +76,30 @@ impl StartupRecovery {
     #[cfg(test)]
     pub(super) fn track_test_worker(&mut self, child: Child) {
         self.worker = Some((child, crate::recovery::Batch::default()));
+    }
+
+    /// Arm one more run, for a recorder that was ended without closing its take. Whether a
+    /// run that has not started yet is armed afterwards. `false` while a run is under way
+    /// (it may already be past the take; ask again when it has ended) and for a
+    /// configuration that never runs recovery.
+    pub fn rearm(&mut self) -> bool {
+        if self.running() {
+            return false;
+        }
+        if self.args.is_none() {
+            self.args = self.template.clone();
+        }
+        self.args.is_some()
+    }
+
+    /// Whether this configuration runs recovery at all.
+    pub fn enabled(&self) -> bool {
+        self.template.is_some()
+    }
+
+    #[cfg(test)]
+    fn armed(&self) -> bool {
+        self.args.is_some()
     }
 
     pub fn standby_ready(&mut self, app: &Path, job: &Arc<Job>) -> Result<bool, String> {
@@ -163,5 +190,28 @@ impl StartupRecovery {
             self.worker = None;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod rearm_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_can_be_armed_again_only_when_it_is_neither_armed_nor_running() {
+        let mut recovery = StartupRecovery::new(None, None);
+        // The first run is still armed: it will run after the recorder ended, so it counts.
+        assert!(recovery.armed());
+        assert!(recovery.rearm());
+        // It ran and is over (its arguments were taken): one more run is armed.
+        recovery.args = None;
+        assert!(recovery.rearm());
+        assert!(recovery.armed());
+        assert!(recovery.enabled());
+        // A configuration that never runs recovery cannot be armed either.
+        let mut none = StartupRecovery::new(Some("only-instance".into()), None);
+        assert!(!none.armed());
+        assert!(!none.rearm());
+        assert!(!none.enabled());
     }
 }

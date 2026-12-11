@@ -30,15 +30,36 @@ fn request(command: Command) -> Request {
 
 fn request_round_trip(message: Request) {
     let line = encode_request(&message).unwrap();
-    assert!(line.starts_with("v1\trecord-command\t"));
+    assert!(line.starts_with(frame!("\trecord-command\t")));
     assert_eq!(line.matches('\n').count(), 1);
     assert_eq!(decode_request(&line), Ok(message.clone()));
     assert_eq!(decode_request(&line.replace('\n', "\r\n")), Ok(message));
 }
 
+#[test]
+fn application_path_survives_arm_and_accept_framing() {
+    let executable = "C:\\Users\\Player\\Müzik.exe".to_owned();
+    request_round_trip(request(Command::ArmApplication {
+        attempt: SELECTION.attempt,
+        monitor: 1,
+        application: ApplicationIdentity {
+            process: PROCESS,
+            executable: executable.clone(),
+        },
+    }));
+    request_round_trip(request(Command::AcceptApplication {
+        selection: SELECTION,
+        options: Options {
+            sound: Sound::Application(PROCESS),
+            ..Options::default()
+        },
+        executable,
+    }));
+}
+
 fn response_round_trip(message: FromRecorder) {
     let line = message.encode().unwrap();
-    assert!(line.starts_with("v1\trecord-"));
+    assert!(line.starts_with(frame!("\trecord-")));
     assert_eq!(line.matches('\n').count(), 1);
     assert_eq!(FromRecorder::decode(&line), Ok(message.clone()));
     assert_eq!(
@@ -77,9 +98,113 @@ fn populated_status(phase: Phase) -> Status {
         sound_level: None,
         controls_unavailable: false,
         sound_warning: None,
+        sound_application: None,
 
         kept_100ns: None,
     }
+}
+
+#[test]
+fn application_notice_uses_application_wording_and_keeps_the_source_name() {
+    use mdcap_model::recording::{APPLICATION_SOUND_EXITED, APPLICATION_SOUND_UNAVAILABLE};
+
+    for (reason, expected) in [
+        (
+            APPLICATION_SOUND_EXITED,
+            "The selected application exited. Its audio is silent.",
+        ),
+        (
+            APPLICATION_SOUND_UNAVAILABLE,
+            "Application audio is unavailable. Its track is silent.",
+        ),
+    ] {
+        let mut status = populated_status(Phase::Finished);
+        status.sound_warning = Some(format!("{reason} Details"));
+        status.sound_application = Some("Müzik player".into());
+        status.kept_100ns = Some(90);
+        status.controls_unavailable = true;
+        let message = FromRecorder::Status(status);
+        let FromRecorder::Status(decoded) =
+            FromRecorder::decode(&message.encode().unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(decoded.sound_application.as_deref(), Some("Müzik player"));
+        assert_eq!(
+            application_sound_notice(decoded.sound_warning.as_deref().unwrap()),
+            Some(expected)
+        );
+        assert_eq!(FromRecorder::Status(decoded), message);
+    }
+    assert_eq!(
+        application_sound_notice("The default render device disconnected"),
+        None
+    );
+    request_round_trip(request(Command::Accept {
+        selection: SELECTION,
+        options: Options {
+            sound: Sound::RegionApplication,
+            ..Options::default()
+        },
+    }));
+}
+
+#[test]
+fn the_sound_notice_names_the_source_that_was_lost() {
+    use mdcap_model::recording::{
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
+        APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
+        DEVICE_SOUND_WARNING,
+    };
+
+    // The recorder's own texts for the two application reasons that end in silence.
+    let exited = format!("{APPLICATION_SOUND_EXITED} Its audio is silent.");
+    let unavailable = format!(
+        "{APPLICATION_SOUND_UNAVAILABLE} (activation timed out). The audio track is silent."
+    );
+    for (warning, headline) in [
+        (
+            exited.as_str(),
+            "The selected application exited. Its audio is silent.",
+        ),
+        (
+            unavailable.as_str(),
+            "Application audio is unavailable. Its track is silent.",
+        ),
+        (
+            APPLICATION_SOUND_PENDING,
+            "Application audio is still opening.",
+        ),
+        (APPLICATION_SOUND_LATE, "Application audio started late."),
+        (
+            APPLICATION_SOUND_UNTIMED,
+            "Application audio is incomplete in this recording.",
+        ),
+        (
+            APPLICATION_SOUND_INTERRUPTED,
+            "Application audio was interrupted. Some of it is silent.",
+        ),
+    ] {
+        let notice = sound_notice(warning);
+        assert_eq!(notice.text, headline);
+        assert!(!notice.text.contains("System sound"), "{warning}");
+        assert_eq!(notice.detail.as_deref(), Some(warning));
+    }
+    // System sound keeps the wording the tray already uses.
+    assert_eq!(
+        sound_notice(DEVICE_SOUND_WARNING),
+        SoundNotice {
+            text: DEVICE_SOUND_WARNING.into(),
+            detail: None,
+        }
+    );
+    assert_eq!(
+        sound_notice("capture loopback: Loopback ended"),
+        SoundNotice {
+            text: "System sound is missing or incomplete in this recording.".into(),
+            detail: Some("capture loopback: Loopback ended".into()),
+        }
+    );
 }
 
 #[test]
@@ -115,6 +240,9 @@ fn every_recorder_command_round_trips() {
         },
         Command::Cancel {
             attempt: SELECTION.attempt,
+        },
+        Command::StopSelection {
+            selection: SELECTION,
         },
         Command::RequestDiscard {
             selection: SELECTION,
@@ -244,7 +372,7 @@ fn every_status_and_acknowledgement_round_trips() {
 }
 
 #[test]
-fn recording_v1_examples_have_stable_fields() {
+fn recording_examples_have_stable_fields() {
     let discovery = Request {
         session: None,
         id: RequestId {
@@ -256,7 +384,7 @@ fn recording_v1_examples_have_stable_fields() {
     };
     assert_eq!(
         encode_request(&discovery).unwrap(),
-        "v1\trecord-command\t-\t7\t9\t1\tsnapshot\n"
+        frame!("\trecord-command\t-\t7\t9\t1\tsnapshot\n")
     );
     let status = Recorder::new(SessionToken(12)).status().clone();
     let response = FromRecorder::Reply(Reply {
@@ -264,7 +392,7 @@ fn recording_v1_examples_have_stable_fields() {
         result: Ok(()),
         status,
     });
-    let line = "v1\trecord-reply\t7\t9\t1\tok\t12\t0\t-\tidle\t-\t-\t0\t0\t0\t0\t0\t-\t-\n";
+    let line = frame!("\trecord-reply\t7\t9\t1\tok\t12\t0\t-\tidle\t-\t-\t0\t0\t0\t0\t0\t-\t-\n");
     assert_eq!(response.encode().unwrap(), line);
     assert_eq!(FromRecorder::decode(line), Ok(response));
 }
@@ -331,7 +459,7 @@ fn recorder_frames_reject_bad_versions_fields_escapes_and_embedded_lines() {
         Err(wrong_version)
     );
     assert_eq!(
-        decode_request("v1\trecord-command\t-\t1\t9\t1\tsnapshot\ntrailing\n"),
+        decode_request(frame!("\trecord-command\t-\t1\t9\t1\tsnapshot\ntrailing\n")),
         Err(RequestDecodeError::Uncorrelated(FrameError::MultipleLines))
     );
     let status = FromRecorder::Status(populated_status(Phase::Failed))
@@ -355,7 +483,7 @@ fn recorder_frames_reject_bad_versions_fields_escapes_and_embedded_lines() {
 }
 
 #[test]
-fn mixed_version_screenshot_peers_keep_the_legacy_v1_wire_contract() {
+fn standby_frames_use_the_current_build_and_preserve_fields() {
     // Lines from the original resident and standby child, in both directions. Decode old bytes
     // with the current codec and also require the new encoder to emit exactly those old bytes.
     let requests = [
@@ -365,31 +493,31 @@ fn mixed_version_screenshot_peers_keep_the_legacy_v1_wire_contract() {
                 after: After::Quiet,
                 hotkey_qpc: 987,
             },
-            "v1\tshot\tpreset:Wide\\tTall\\\\\tquiet\t987\n",
+            frame!("\tshot\tpreset:Wide\\tTall\\\\\tquiet\t987\n"),
         ),
-        (ToChild::Quit, "v1\tquit\n"),
+        (ToChild::Quit, frame!("\tquit\n")),
     ];
     let responses = [
-        (FromChild::Ready, "v1\tready\n"),
+        (FromChild::Ready, frame!("\tready\n")),
         (
             FromChild::Visible {
                 pixels_ms: 29,
                 visible_ms: 54,
             },
-            "v1\tvisible\t29\t54\n",
+            frame!("\tvisible\t29\t54\n"),
         ),
         (
             FromChild::Done {
                 id: "c-1".into(),
                 outcome: Outcome::CopiedAndSaved,
             },
-            "v1\tdone\tc-1\tcopied-and-saved\n",
+            frame!("\tdone\tc-1\tcopied-and-saved\n"),
         ),
         (
             FromChild::Failed {
                 reason: "busy\nclipboard".into(),
             },
-            "v1\tfailed\tbusy\\nclipboard\n",
+            frame!("\tfailed\tbusy\\nclipboard\n"),
         ),
     ];
     for (message, original) in requests {
@@ -586,7 +714,7 @@ fn unsupported_requests_keep_their_correlation_ids() {
         ("12", "accept\t3\t4\tav1\tnew-rate"),
         ("12", "set-desired\t3\t4\tcheckpoint"),
     ] {
-        let line = format!("v1\trecord-command\t{session}\t1\t2\t3\t{payload}\n");
+        let line = format!("{VERSION}\trecord-command\t{session}\t1\t2\t3\t{payload}\n");
         let request = decode_request(&line).unwrap();
         assert_eq!(request.command, Command::Unsupported);
         let (reply, effect) = recorder.request(request);
@@ -609,7 +737,7 @@ fn unsupported_requests_keep_their_correlation_ids() {
 fn recorder_reply_words_round_trip_with_only_defined_none_markers() {
     let line = |result, desired, reason| {
         format!(
-            "v1\trecord-reply\t1\t2\t3\t{result}\t12\t0\t-\tidle\t{desired}\t-\t0\t0\t0\t0\t0\t-\t{reason}\n"
+            "{VERSION}\trecord-reply\t1\t2\t3\t{result}\t12\t0\t-\tidle\t{desired}\t-\t0\t0\t0\t0\t0\t-\t{reason}\n"
         )
     };
     for (result, desired, reason) in [
@@ -665,8 +793,9 @@ fn unknown_phases_preserve_identity_and_progress() {
 
 #[test]
 fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
-    // Fixed v1 lines from a peer whose vocabulary is newer than this decoder's.
+    // Frames with unrecognised option values.
     let status = Status {
+        sound_application: None,
         session: SessionToken(12),
         sequence: 17,
         selection: Some(Selection {
@@ -696,7 +825,7 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
     };
     for (line, expected) in [
         (
-            "v1\trecord-reply\t7\t9\t3\tretry-later\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n",
+            frame!("\trecord-reply\t7\t9\t3\tretry-later\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n"),
             FromRecorder::Reply(Reply {
                 request: RequestId {
                     client: 7,
@@ -708,14 +837,14 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
             }),
         ),
         (
-            "v1\trecord-status\t12\t17\t4\t2\trunning\tcheckpointing\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n",
+            frame!("\trecord-status\t12\t17\t4\t2\trunning\tcheckpointing\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n"),
             FromRecorder::Status(Status {
                 desired: Some(DesiredState::Unknown("checkpointing".into())),
                 ..status.clone()
             }),
         ),
         (
-            "v1\trecord-status\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\tretention-policy\tnew-payload\t42\n",
+            frame!("\trecord-status\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\tretention-policy\tnew-payload\t42\n"),
             FromRecorder::Status(Status {
                 reason: Some(Reason::Unknown {
                     kind: "retention-policy".into(),
@@ -845,7 +974,7 @@ fn unknown_reason_kinds_cannot_collide_with_known_or_reserved_words() {
 
 #[test]
 fn unknown_reason_payload_round_trips_raw_fields_within_the_frame_limit() {
-    let prefix = "v1\trecord-status\t12\t0\t-\tidle\t-\t-\t0\t0\t0\t0\t0\t-\tfuture-reason";
+    let prefix = frame!("\trecord-status\t12\t0\t-\tidle\t-\t-\t0\t0\t0\t0\t0\t-\tfuture-reason");
     let wire = format!("{prefix}\ta\\q\t\té\\t\t\n");
     let decoded = FromRecorder::decode(&wire).unwrap();
     let FromRecorder::Status(status) = &decoded else {
@@ -889,8 +1018,8 @@ fn running_recorder() -> Recorder {
         generation: 1,
     };
     for line in [
-        "v1\trecord-command\t12\t2\t9\t1\tarm\t4\t8\n",
-        "v1\trecord-command\t12\t2\t9\t2\taccept\t4\t1\th264\t60\t0\t0\t1\t0\toff\n",
+        frame!("\trecord-command\t12\t2\t9\t1\tarm\t4\t8\n"),
+        frame!("\trecord-command\t12\t2\t9\t2\taccept\t4\t1\th264\t60\t0\t0\t1\t0\toff\n"),
     ] {
         let (reply, _) = recorder.request(decode_request(line).unwrap());
         assert_eq!(reply.result, Ok(()));
@@ -914,7 +1043,7 @@ fn running_recorder() -> Recorder {
 #[test]
 fn malformed_discard_answers_get_correlated_errors_without_discarding() {
     let mut recorder = running_recorder();
-    let ask = "v1\trecord-command\t12\t2\t9\t3\trequest-discard\t4\t1\n";
+    let ask = frame!("\trecord-command\t12\t2\t9\t3\trequest-discard\t4\t1\n");
     let (reply, _) = recorder.request(decode_request(ask).unwrap());
     assert_eq!(reply.result, Ok(()));
     let before = reply.status;
@@ -928,7 +1057,7 @@ fn malformed_discard_answers_get_correlated_errors_without_discarding() {
         format!("\t4\t1\t{confirmation}"),
         format!("\t4\t1\t{confirmation}\t2"),
     ]) {
-        let line = format!("v1\trecord-command\t12\t2\t9\t{sequence}\tanswer-discard{payload}\n");
+        let line = format!("{VERSION}\trecord-command\t12\t2\t9\t{sequence}\tanswer-discard{payload}\n");
         let (response, effect) = exchange_request(&mut recorder, line.as_bytes());
         assert_eq!(effect, None);
         assert_eq!(
@@ -946,7 +1075,7 @@ fn malformed_discard_answers_get_correlated_errors_without_discarding() {
     }
     assert_eq!(recorder.status(), &before);
     let valid =
-        format!("v1\trecord-command\t12\t2\t9\t4\tanswer-discard\t4\t1\t{confirmation}\t1\n");
+        format!("{VERSION}\trecord-command\t12\t2\t9\t4\tanswer-discard\t4\t1\t{confirmation}\t1\n");
     let (reply, effect) = recorder.request(decode_request(&valid).unwrap());
     assert_eq!(reply.result, Ok(()));
     assert_eq!(effect, Some(Effect::Discard));
@@ -962,7 +1091,7 @@ fn bad_session_tokens_get_correlated_malformed_replies() {
     };
     let before = recorder.status().clone();
     for session in ["bad", "", "340282366920938463463374607431768211456"] {
-        let line = format!("v1\trecord-command\t{session}\t2\t9\t3\tarm\t4\t8\n");
+        let line = format!("{VERSION}\trecord-command\t{session}\t2\t9\t3\tarm\t4\t8\n");
         assert_eq!(
             decode_request(&line),
             Err(RequestDecodeError::InvalidSession(id))
@@ -997,7 +1126,7 @@ fn command_field_errors_get_correlated_malformed_replies() {
         "\taccept\t4\t5",
         "\taccept\t4\t5\tav1\t60\t0\t0\t1\t2\toff",
     ] {
-        let line = format!("v1\trecord-command\t12\t2\t9\t3{payload}\n");
+        let line = format!("{VERSION}\trecord-command\t12\t2\t9\t3{payload}\n");
         assert_eq!(
             exchange_request(&mut recorder, line.as_bytes()),
             (
@@ -1023,20 +1152,20 @@ fn unreadable_request_ids_get_protocol_errors_without_ids() {
     let before = recorder.status().clone();
     for (frame, field) in [
         (
-            "v1\trecord-command\tbad-session\tbad-client\t9\t3\tsnapshot\n",
+            frame!("\trecord-command\tbad-session\tbad-client\t9\t3\tsnapshot\n"),
             "client",
         ),
         (
-            "v1\trecord-command\t12\t2\tbad\t3\tsnapshot\n",
+            frame!("\trecord-command\t12\t2\tbad\t3\tsnapshot\n"),
             "client_session_nonce",
         ),
-        ("v1\trecord-command\t12\t2\t9\tbad\tsnapshot\n", "request"),
+        (frame!("\trecord-command\t12\t2\t9\tbad\tsnapshot\n"), "request"),
     ] {
         let detail = format!("the {field} field is not a whole number");
         let (response, effect) = handle_request(&mut recorder, frame.as_bytes());
         assert_eq!(effect, None);
         let encoded = response.encode().unwrap();
-        assert_eq!(encoded, format!("v1\trecord-protocol-error\t{detail}\n"));
+        assert_eq!(encoded, format!("{VERSION}\trecord-protocol-error\t{detail}\n"));
         assert_eq!(
             FromRecorder::decode(&encoded),
             Ok(FromRecorder::ProtocolError(detail))
@@ -1052,11 +1181,11 @@ fn unreadable_frames_get_protocol_errors_without_ids() {
     let too_long = "x".repeat(MAX_FRAME_BYTES + 1);
     for (frame, error) in [
         (
-            b"v1\trecord-command\t12\t2\t9\t3\tsnapshot".as_slice(),
+            frame!("\trecord-command\t12\t2\t9\t3\tsnapshot").as_bytes(),
             FrameError::MissingTerminator,
         ),
         (
-            b"v1\trecord-command\t12\t2\t9\t3\tsnapshot\nmore\n",
+            frame!("\trecord-command\t12\t2\t9\t3\tsnapshot\nmore\n").as_bytes(),
             FrameError::MultipleLines,
         ),
         (
@@ -1064,7 +1193,7 @@ fn unreadable_frames_get_protocol_errors_without_ids() {
             FrameError::Protocol(ProtoError::WrongVersion("v2".into())),
         ),
         (
-            b"v1\trecord-command\t12\t2\t9\t3\t\xff\n",
+            &[frame!("\trecord-command\t12\t2\t9\t3\t").as_bytes(), b"\xff\n"].concat(),
             FrameError::InvalidUtf8,
         ),
         (too_long.as_bytes(), FrameError::TooLong),
@@ -1091,7 +1220,7 @@ fn unreadable_frames_get_protocol_errors_without_ids() {
 fn unknown_desired_state_on_the_wire_leaves_a_running_recording_untouched() {
     let mut recorder = running_recorder();
     let before = recorder.status().clone();
-    let frame = b"v1\trecord-command\t12\t2\t9\t3\tset-desired\t4\t1\tcheckpointing\n";
+    let frame = frame!("\trecord-command\t12\t2\t9\t3\tset-desired\t4\t1\tcheckpointing\n").as_bytes();
     assert_eq!(
         exchange_request(&mut recorder, frame),
         (
@@ -1155,7 +1284,7 @@ fn sound_warning_round_trips_with_a_stop_reason_and_optional_kept_duration() {
 
 #[test]
 fn older_and_newer_peers_still_read_reasons_and_levels() {
-    let head = "v1\trecord-status\t12\t17\t-\tfinished\tstopped\t-\t1\t1\t1\t1\t0\t-\t";
+    let head = frame!("\trecord-status\t12\t17\t-\tfinished\tstopped\t-\t1\t1\t1\t1\t0\t-\t");
     let decode = |tail: &str| {
         let FromRecorder::Status(status) =
             FromRecorder::decode(&format!("{head}{tail}\n")).unwrap()
@@ -1288,7 +1417,7 @@ fn unsupported_options_are_rejected_through_the_codec() {
     let mut recorder = Recorder::new(SessionToken(12));
     let (reply, _) = exchange_request(
         &mut recorder,
-        b"v1\trecord-command\t12\t2\t9\t1\tarm\t4\t8\n",
+        frame!("\trecord-command\t12\t2\t9\t1\tarm\t4\t8\n").as_bytes(),
     );
     assert!(matches!(
         reply,
@@ -1296,7 +1425,7 @@ fn unsupported_options_are_rejected_through_the_codec() {
     ));
     let (reply, effect) = exchange_request(
         &mut recorder,
-        b"v1\trecord-command\t12\t2\t9\t2\taccept\t4\t1\tav1\t60\t0\t0\t1\t0\toff\n",
+        frame!("\trecord-command\t12\t2\t9\t2\taccept\t4\t1\tav1\t60\t0\t0\t1\t0\toff\n").as_bytes(),
     );
     assert!(matches!(
         reply,

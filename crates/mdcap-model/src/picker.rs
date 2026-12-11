@@ -142,7 +142,7 @@ pub fn frame_rate_label(rate: FrameRate) -> &'static str {
 /// Sound is Off or the system mix; per-application sound is not offered.
 pub fn toggle_sound(sound: Sound) -> Sound {
     match sound {
-        Sound::Off | Sound::Application(_) => Sound::System,
+        Sound::Off | Sound::Application(_) | Sound::RegionApplication => Sound::System,
         Sound::System => Sound::Off,
     }
 }
@@ -349,7 +349,7 @@ mod tests {
             Options {
                 sound: Sound::Application(ProcessIdentity {
                     pid: 1,
-                    created_at: 1,
+                    created_at: 0,
                 }),
                 ..base
             },

@@ -1,5 +1,7 @@
 # M1 capture child
 
+The M5 codec role and its Save As and trim integration are described in the [codec notes](../mdcap-codec/NOTES.md).
+
 The shot role serves one capture. In standby it prints Ready and waits on stdin before creating a window, a bitmap, a font, a painter or a device. The existing v1 protocol uses stdin and stdout. The resident can start it with no test flags, or supply them with MDCAP_TEST_ARGS. This variable accepts whitespace-separated flags and double-quoted paths and requires --no-clipboard plus explicit library and folder overrides. The direct --mode and --after entry point still works. Use `ui --open ID [--library DIR]` to open a recording. Valid `pin --add` requests print “not built yet” and exit successfully.
 
 ## Review fixes

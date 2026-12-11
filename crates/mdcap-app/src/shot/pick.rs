@@ -23,6 +23,7 @@ use mdcap_model::{
         countdown_wait_ms, decide, next_frame_rate, toggle_sound,
     },
     recording::{Options, ProcessIdentity, Sound, Target},
+    select::parse_size,
 };
 use mdcap_proto::FromChild;
 use std::{
@@ -313,7 +314,15 @@ impl Session {
                 self.options.countdown = !self.options.countdown;
                 None
             }
-            _ => match aim.event(event) {
+            _ => {
+                if matches!(
+                    event,
+                    Event::Down(..) | Event::Key(Key::Window | Key::Full | Key::Nudge(..))
+                ) || (matches!(event, Event::Key(Key::Enter)) && parse_size(&aim.size).is_some())
+                {
+                    aim.wants_last = false;
+                }
+                match aim.event(event) {
                 Some(Action::Copy) => self.try_accept(aim, now_ms, probe, link),
                 Some(Action::Cancel | Action::DisplaysChanged | Action::Discard) => {
                     self.cancel(link)
@@ -323,7 +332,8 @@ impl Session {
                     None
                 }
                 None => None,
-            },
+                }
+            }
         };
         if outcome.is_none() && !aim.dragging() && !matches!(event, Event::Move(..) | Event::Wake) {
             self.retarget(aim, probe, link);
@@ -417,11 +427,14 @@ fn event_needs_repaint(event: Event, digit: Option<u32>, last_digit: Option<u32>
 /// What `run` needs from the command line.
 pub(super) struct RunOptions {
     pub mode: Mode,
-    pub library: Option<PathBuf>,
+    pub library: PathBuf,
     pub light: bool,
     pub script: Option<PathBuf>,
     /// The hotkey's counter value, when started from the standby child.
     pub stamp: Option<u64>,
+    /// Receives one message when the resident asks for the picker to be cancelled (a second
+    /// press of Record before the picker armed). Handled as Escape would be.
+    pub cancel: Option<mpsc::Receiver<()>>,
 }
 
 const CHOICES_FILE: &str = "record-choices.txt";
@@ -455,10 +468,7 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     let clock = Clock::new()?;
     let start = options.stamp.unwrap_or_else(|| clock.now());
     let scripted = options.script.is_some();
-    let root = options
-        .library
-        .clone()
-        .map_or_else(mdcap_library::default_root, Ok)?;
+    let root = &options.library;
     let mut script = match &options.script {
         Some(path) => Some(script::parse(&std::fs::read_to_string(path)?)?),
         None => None,
@@ -526,8 +536,18 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                     history_tx.send(mdcap_library::last_region(&history_root, &history_displays));
                 wake.post();
             });
+            let cancel_asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Some(requests) = options.cancel {
+                let (asked, wake) = (cancel_asked.clone(), Wake::current());
+                std::thread::spawn(move || {
+                    if requests.recv().is_ok() {
+                        asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        wake.post();
+                    }
+                });
+            }
             aim.wants_last = options.mode == Mode::RecordLastRegion;
-            let mut session = Session::new(load_choices(&root));
+            let mut session = Session::new(load_choices(root));
             // From here every exit, error or panic reaches the recorder as a cancel unless accepted.
             let mut guarded = Guarded {
                 inner: link,
@@ -585,6 +605,13 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                         return Err(reason.into());
                     }
                     next_event(Some(50))?;
+                    continue;
+                }
+                // Not reached while an accept or a cancel is already pending (above).
+                if cancel_asked.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    && let Some(out) = session.cancel(link)
+                {
+                    (pending, pending_since) = begin_pending(out, || overlay.hide());
                     continue;
                 }
                 let mut repaint = false;
@@ -663,7 +690,7 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             };
             overlay.hide();
             if let Outcome::Decision(decision) = &outcome {
-                save_choices(&root, &decision.options);
+                save_choices(root, &decision.options);
             }
             Ok(outcome)
         },
@@ -1297,6 +1324,76 @@ mod tests {
         assert!(aim.last.is_some());
         assert_eq!(aim.selection.rect(), selection);
         assert_eq!(link.0.len(), sent);
+    }
+
+    #[test]
+    fn manual_drag_wins_over_delayed_last_region_before_accept() {
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options {
+            countdown: false,
+            ..Options::default()
+        });
+        aim.wants_last = true;
+        drag(
+            &mut aim,
+            &mut s,
+            Pt::new(10, 10),
+            Pt::new(300, 300),
+            &mut link,
+        );
+        let selected = aim.selection.rect().unwrap();
+        let old = Rect::new(500, 500, 200, 200);
+        assert!(!apply_history(
+            &mut aim,
+            &mut s,
+            Some(mdcap_model::overlay::RepeatRegion {
+                pieces: vec![old],
+                bounds: old,
+            }),
+            &alive,
+            &mut link
+        ));
+        let out = s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        assert!(
+            matches!(out, Some(Outcome::Decision(dec)) if matches!(dec.target, Target::Region { rect, .. } if rect == selected))
+        );
+    }
+
+    #[test]
+    fn window_key_wins_over_delayed_last_region_before_accept() {
+        let d = displays();
+        let windows = [Window {
+            identity: (77, 5),
+            rect: Rect::new(200, 200, 600, 400),
+            rounded: None,
+            pass_through: None,
+        }];
+        let mut aim = setup(&windows, &d);
+        aim.pointer = Pt::new(300, 300);
+        aim.wants_last = true;
+        let mut link = Fake::default();
+        let mut s = Session::new(Options {
+            countdown: false,
+            ..Options::default()
+        });
+        s.event(&mut aim, Event::Key(Key::Window), 0, &alive, &mut link);
+        let old = Rect::new(500, 500, 200, 200);
+        assert!(!apply_history(
+            &mut aim,
+            &mut s,
+            Some(mdcap_model::overlay::RepeatRegion {
+                pieces: vec![old],
+                bounds: old,
+            }),
+            &alive,
+            &mut link
+        ));
+        let out = s.event(&mut aim, Event::Key(Key::Enter), 0, &alive, &mut link);
+        assert!(
+            matches!(out, Some(Outcome::Decision(dec)) if matches!(dec.target, Target::Window { handle: 77, .. }))
+        );
     }
 
     #[test]

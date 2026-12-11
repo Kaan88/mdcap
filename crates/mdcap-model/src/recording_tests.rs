@@ -244,6 +244,43 @@ fn retarget_rejects_stale_commands_and_worker_replies() {
 }
 
 #[test]
+fn stop_while_armed_checks_generation_at_the_recorder() {
+    let mut take = Fixture::new();
+    take.arm();
+    take.worker(WorkerEvent::TargetReady).unwrap();
+    let current = Selection {
+        generation: 2,
+        ..INITIAL
+    };
+    take.send(Command::Retarget {
+        selection: current,
+        target: Target::Display(10),
+    })
+    .unwrap();
+    assert_eq!(
+        take.send(Command::StopSelection { selection: INITIAL }),
+        Err(ControlError::StaleSelection)
+    );
+    assert_eq!(
+        take.send(Command::StopSelection { selection: current }),
+        Ok(Some(Effect::CancelTarget))
+    );
+    assert_eq!(take.status().phase, Phase::Cancelled);
+}
+
+#[test]
+fn a_selection_stop_crossing_accept_stops_without_discarding() {
+    let mut take = Fixture::new();
+    take.arm();
+    take.accept();
+    assert_eq!(
+        take.send(Command::StopSelection { selection: INITIAL }),
+        Ok(Some(Effect::Stop))
+    );
+    assert_eq!(take.status().phase, Phase::Stopping);
+}
+
+#[test]
 fn cancel_and_picker_exit_release_an_unaccepted_target() {
     let cancel = Command::Cancel { attempt: ATTEMPT };
     for use_cancel in [true, false] {
@@ -1290,6 +1327,138 @@ fn verified_picker_loss_exits_only_a_failed_unaccepted_attempt() {
 }
 
 #[test]
+fn application_identity_can_be_bound_at_arm_or_accept() {
+    let process = ProcessIdentity {
+        pid: 42,
+        created_at: 100,
+    };
+    let application = ApplicationIdentity {
+        process,
+        executable: r"C:\Apps\Player.exe".into(),
+    };
+    let options = Options {
+        sound: Sound::Application(process),
+        ..Options::default()
+    };
+    for preselected in [true, false] {
+        let mut take = Fixture::new();
+        let command = if preselected {
+            take.send(Command::ArmApplication {
+                attempt: INITIAL.attempt,
+                monitor: 1,
+                application: application.clone(),
+            })
+            .unwrap();
+            let reused = Options {
+                sound: Sound::Application(ProcessIdentity {
+                    created_at: 101,
+                    ..process
+                }),
+                ..options
+            };
+            assert_eq!(
+                take.send(Command::Accept {
+                    selection: INITIAL,
+                    options: reused
+                }),
+                Err(ControlError::InvalidOptions)
+            );
+            Command::Accept {
+                selection: INITIAL,
+                options,
+            }
+        } else {
+            take.arm();
+            assert_eq!(
+                take.send(Command::AcceptApplication {
+                    selection: INITIAL,
+                    options,
+                    executable: String::new(),
+                }),
+                Err(ControlError::InvalidOptions)
+            );
+            Command::AcceptApplication {
+                selection: INITIAL,
+                options,
+                executable: application.executable.clone(),
+            }
+        };
+        assert!(matches!(
+            take.send(command.clone()),
+            Ok(Some(Effect::Reserve { .. }))
+        ));
+        assert_eq!(take.recorder.application(), Some(&application));
+        assert_eq!(take.send(command), Ok(None));
+        assert_eq!(
+            take.send(Command::AcceptApplication {
+                selection: INITIAL,
+                options,
+                executable: "different.exe".into(),
+            }),
+            Err(ControlError::IllegalTransition)
+        );
+    }
+}
+
+#[test]
+fn automatic_application_sound_requires_a_region() {
+    let mut take = Fixture::new();
+    take.arm();
+    let options = Options {
+        sound: Sound::RegionApplication,
+        ..Options::default()
+    };
+    assert_eq!(
+        take.send(Command::Accept {
+            selection: INITIAL,
+            options
+        }),
+        Err(ControlError::InvalidOptions)
+    );
+    let selection = Selection {
+        generation: 2,
+        ..INITIAL
+    };
+    let target = Target::Region {
+        display: 1,
+        rect: Rect::new(10, 20, 640, 480),
+    };
+    take.send(Command::Retarget { selection, target }).unwrap();
+    assert_eq!(
+        take.send(Command::Accept { selection, options }),
+        Ok(Some(Effect::Reserve { target, options }))
+    );
+    take.recorder
+        .worker(selection, WorkerEvent::SoundApplication("Player".into()))
+        .unwrap();
+    assert_eq!(take.status().sound_application.as_deref(), Some("Player"));
+}
+
+#[test]
+fn application_sound_can_follow_the_recorded_window_owner() {
+    let mut take = Fixture::new();
+    take.arm();
+    let selection = Selection {
+        generation: 2,
+        ..INITIAL
+    };
+    let process = ProcessIdentity {
+        pid: 10,
+        created_at: 100,
+    };
+    let target = Target::Window { handle: 5, process };
+    take.send(Command::Retarget { selection, target }).unwrap();
+    let options = Options {
+        sound: Sound::Application(process),
+        ..Options::default()
+    };
+    assert_eq!(
+        take.send(Command::Accept { selection, options }),
+        Ok(Some(Effect::Reserve { target, options }))
+    );
+}
+
+#[test]
 fn default_options_are_h264_and_v1_rejects_unsupported_choices() {
     assert_eq!(Options::default().codec, Codec::H264);
     assert!(Options::default().supported_by_v1());
@@ -1297,6 +1466,13 @@ fn default_options_are_h264_and_v1_rejects_unsupported_choices() {
         pid: 9,
         created_at: 1,
     };
+    assert!(
+        Options {
+            sound: Sound::Application(process),
+            ..Options::default()
+        }
+        .supported_by_v1()
+    );
     let rejected = [
         Options {
             codec: Codec::Av1,

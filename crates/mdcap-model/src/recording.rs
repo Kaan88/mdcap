@@ -26,6 +26,22 @@ pub struct ProcessIdentity {
     pub created_at: u64,
 }
 
+/// A picker-selected executable tied to one process lifetime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationIdentity {
+    pub process: ProcessIdentity,
+    pub executable: String,
+}
+
+impl ApplicationIdentity {
+    fn valid(&self) -> bool {
+        self.process.pid != 0
+            && self.process.created_at != 0
+            && !self.executable.is_empty()
+            && !self.executable.contains('\0')
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Display(u64),
@@ -63,10 +79,23 @@ pub enum Sound {
     Off,
     System,
     Application(ProcessIdentity),
+    /// The application whose window is under the centre of a recorded region, chosen when
+    /// capture starts.
+    RegionApplication,
 }
 
+pub const APPLICATION_SOUND_PENDING: &str = "Application audio is still opening.";
+pub const APPLICATION_SOUND_LATE: &str = "Application audio started late.";
+pub const APPLICATION_SOUND_EXITED: &str = "The selected application exited.";
+pub const APPLICATION_SOUND_UNAVAILABLE: &str = "Process loopback is unavailable";
+pub const APPLICATION_SOUND_INTERRUPTED: &str =
+    "Application audio was interrupted. Some of it is silent.";
+pub const APPLICATION_SOUND_UNTIMED: &str =
+    "Application audio arrived without usable timestamps. Some of it is silent.";
+
 /// Shared by recorder and tray so a recoverable device warning keeps its meaning on the wire.
-pub const DEVICE_SOUND_WARNING: &str = "The system sound device changed. Some audio may be missing.";
+pub const DEVICE_SOUND_WARNING: &str =
+    "The system sound device changed. Some audio may be missing.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -80,13 +109,13 @@ pub struct Options {
 }
 
 impl Options {
-    /// Version 1 records H.264 SDR with no sound or whole-system sound at a variable frame rate.
+    /// Version 1 records H.264 SDR at a variable frame rate.
     /// The other choices are part of the vocabulary but are not executable yet.
     pub fn supported_by_v1(&self) -> bool {
         self.codec == Codec::H264
             && !self.keep_hdr
             && !self.constant_frame_rate
-            && !matches!(self.sound, Sound::Application(_))
+            && !matches!(self.sound, Sound::Application(process) if process.pid == 0 || process.created_at == 0)
     }
 }
 
@@ -130,6 +159,11 @@ pub enum Command {
         attempt: AttemptId,
         monitor: u64,
     },
+    ArmApplication {
+        attempt: AttemptId,
+        monitor: u64,
+        application: ApplicationIdentity,
+    },
     Retarget {
         selection: Selection,
         target: Target,
@@ -138,8 +172,17 @@ pub enum Command {
         selection: Selection,
         options: Options,
     },
+    AcceptApplication {
+        selection: Selection,
+        options: Options,
+        executable: String,
+    },
     Cancel {
         attempt: AttemptId,
+    },
+    /// Cancel an unaccepted selection or stop it if Accept has already crossed.
+    StopSelection {
+        selection: Selection,
     },
     SetDesired {
         selection: Selection,
@@ -277,9 +320,10 @@ pub struct Status {
     pub sound_level: Option<u8>,
     /// The recorder could not provide usable on-screen controls during this take.
     pub controls_unavailable: bool,
-    /// Why requested system sound is missing or incomplete.
+    /// Why requested sound is missing or incomplete.
     pub sound_warning: Option<String>,
-
+    /// Display name of the application selected at media start.
+    pub sound_application: Option<String>,
 }
 
 impl Status {
@@ -392,8 +436,9 @@ pub enum WorkerEvent {
     /// Recent sound level in percent. Values above 100 are clamped. The worker rate-limits to a
     /// few updates per second and the owner coalesces pushes to clients.
     SoundLevel(Option<u8>),
-    /// System sound is unavailable or incomplete. Video can still be kept.
+    /// Requested sound is unavailable or incomplete. Video can still be kept.
     SoundWarning(String),
+    SoundApplication(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,6 +459,8 @@ enum Completion {
 pub struct Recorder {
     status: Status,
     initial_monitor: Option<u64>,
+    armed_application: Option<ApplicationIdentity>,
+    application: Option<ApplicationIdentity>,
     target: Option<Target>,
     options: Option<Options>,
     target_ready: bool,
@@ -443,9 +490,11 @@ impl Recorder {
                 sound_level: None,
                 controls_unavailable: false,
                 sound_warning: None,
-
+                sound_application: None,
             },
             initial_monitor: None,
+            armed_application: None,
+            application: None,
             target: None,
             options: None,
             target_ready: false,
@@ -464,6 +513,10 @@ impl Recorder {
     /// The accepted recording options, if a take has been accepted.
     pub fn options(&self) -> Option<Options> {
         self.options
+    }
+
+    pub fn application(&self) -> Option<&ApplicationIdentity> {
+        self.application.as_ref()
     }
 
     /// The current target, including retargets accepted by the state machine.
@@ -598,10 +651,109 @@ impl Recorder {
         }
     }
 
+    fn arm(
+        &mut self,
+        attempt: AttemptId,
+        monitor: u64,
+        application: Option<ApplicationIdentity>,
+    ) -> Result<Option<Effect>, ControlError> {
+        use ControlError::{IllegalTransition, InvalidOptions, InvalidTarget};
+        use Phase::Idle;
+        if self
+            .status
+            .selection
+            .is_some_and(|selection| selection.attempt == attempt)
+            && self.initial_monitor == Some(monitor)
+            && self.armed_application == application
+        {
+            return Ok(None);
+        }
+        if self.status.phase != Idle {
+            return Err(IllegalTransition);
+        }
+        if monitor == 0 {
+            return Err(InvalidTarget);
+        }
+        if application.as_ref().is_some_and(|app| !app.valid()) {
+            return Err(InvalidOptions);
+        }
+        self.armed_application = application;
+        self.initial_monitor = Some(monitor);
+        Ok(Some(self.select(
+            Selection {
+                attempt,
+                generation: 1,
+            },
+            Target::Display(monitor),
+        )))
+    }
+
+    fn accept(
+        &mut self,
+        selection: Selection,
+        options: Options,
+        executable: Option<String>,
+    ) -> Result<Option<Effect>, ControlError> {
+        use ControlError::{IllegalTransition, InvalidOptions};
+        use Phase::{Armed, Arming, Starting};
+        self.check_selection(selection)?;
+        let application = match (options.sound, executable) {
+            (Sound::Application(process), Some(executable)) => {
+                let application = ApplicationIdentity {
+                    process,
+                    executable,
+                };
+                if !application.valid() {
+                    return Err(InvalidOptions);
+                }
+                Some(application)
+            }
+            (Sound::Application(process), None) => {
+                if let Some(application) = self
+                    .armed_application
+                    .as_ref()
+                    .filter(|app| app.process == process)
+                {
+                    Some(application.clone())
+                } else if matches!(self.target, Some(Target::Window { process: owner, .. }) if owner == process)
+                {
+                    None // Resolve the executable from the verified window process handle.
+                } else {
+                    return Err(InvalidOptions);
+                }
+            }
+            (Sound::RegionApplication, None)
+                if matches!(self.target, Some(Target::Region { .. })) =>
+            {
+                None
+            }
+            (Sound::RegionApplication, _) | (_, Some(_)) => return Err(InvalidOptions),
+            (_, None) => None,
+        };
+        if self.options == Some(options) && self.application == application {
+            return Ok(None);
+        }
+        if !matches!(self.status.phase, Arming | Armed) {
+            return Err(IllegalTransition);
+        }
+        if !options.supported_by_v1() {
+            return Err(InvalidOptions);
+        }
+        self.options = Some(options);
+        self.application = application;
+        self.reservation_pending = true;
+        self.status.phase = Starting;
+        self.status.desired = Some(DesiredState::Running);
+        Ok(Some(Effect::Reserve {
+            target: self.target.expect("selected target"),
+            options,
+        }))
+    }
+
     fn command(&mut self, command: Command) -> Result<Option<Effect>, ControlError> {
         use Command::*;
         use ControlError::{
-            ConfirmationMismatch, IllegalTransition, InvalidOptions, InvalidTarget, StaleSelection,
+            ConfirmationMismatch, IllegalTransition, InvalidTarget, StaleSelection,
         };
         use Phase::*;
 
@@ -609,30 +761,12 @@ impl Recorder {
             Unsupported => Err(ControlError::Unsupported),
             Malformed => Err(ControlError::MalformedRequest),
             Snapshot | Watch | CheckLibrary { .. } => Ok(None),
-            Arm { attempt, monitor } => {
-                if self
-                    .status
-                    .selection
-                    .is_some_and(|selection| selection.attempt == attempt)
-                    && self.initial_monitor == Some(monitor)
-                {
-                    return Ok(None);
-                }
-                if self.status.phase != Idle {
-                    return Err(IllegalTransition);
-                }
-                if monitor == 0 {
-                    return Err(InvalidTarget);
-                }
-                self.initial_monitor = Some(monitor);
-                Ok(Some(self.select(
-                    Selection {
-                        attempt,
-                        generation: 1,
-                    },
-                    Target::Display(monitor),
-                )))
-            }
+            Arm { attempt, monitor } => self.arm(attempt, monitor, None),
+            ArmApplication {
+                attempt,
+                monitor,
+                application,
+            } => self.arm(attempt, monitor, Some(application)),
             Retarget { selection, target } => {
                 let current = self.status.selection.ok_or(IllegalTransition)?;
                 if selection.attempt != current.attempt || selection.generation < current.generation
@@ -655,26 +789,12 @@ impl Recorder {
                 }
                 Ok(Some(self.select(selection, target)))
             }
-            Accept { selection, options } => {
-                self.check_selection(selection)?;
-                if self.options == Some(options) {
-                    return Ok(None);
-                }
-                if !matches!(self.status.phase, Arming | Armed) {
-                    return Err(IllegalTransition);
-                }
-                if !options.supported_by_v1() {
-                    return Err(InvalidOptions);
-                }
-                self.options = Some(options);
-                self.reservation_pending = true;
-                self.status.phase = Starting;
-                self.status.desired = Some(DesiredState::Running);
-                Ok(Some(Effect::Reserve {
-                    target: self.target.expect("selected target"),
-                    options,
-                }))
-            }
+            Accept { selection, options } => self.accept(selection, options, None),
+            AcceptApplication {
+                selection,
+                options,
+                executable,
+            } => self.accept(selection, options, Some(executable)),
             Cancel { attempt } => {
                 if self.status.selection.map(|selection| selection.attempt) != Some(attempt) {
                     return Err(StaleSelection);
@@ -689,6 +809,15 @@ impl Recorder {
                     }
                     Cancelled => Ok(None),
                     _ => Err(IllegalTransition),
+                }
+            }
+            StopSelection { selection } => {
+                self.check_selection(selection)?;
+                if matches!(self.status.phase, Arming | Armed) {
+                    self.status.phase = Cancelled;
+                    Ok(Some(Effect::CancelTarget))
+                } else {
+                    self.set_desired(DesiredState::Stopped)
                 }
             }
             SetDesired { selection, desired } => {
@@ -944,6 +1073,10 @@ impl Recorder {
                     self.status.phase = Phase::Paused;
                     return Ok(Some(Effect::CloseAdmission));
                 }
+                Ok(None)
+            }
+            SoundApplication(name) if self.options.is_some() => {
+                self.status.sound_application = Some(name);
                 Ok(None)
             }
             SoundWarning(detail) if self.options.is_some() => {

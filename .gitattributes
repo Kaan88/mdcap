@@ -1,1 +1,3 @@
 packaging/logo/tray/*.bgra binary
+# The generated inventory preserves upstream license whitespace.
+THIRD-PARTY-NOTICES.txt text eol=lf whitespace=-blank-at-eol,-blank-at-eof

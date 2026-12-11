@@ -301,6 +301,27 @@ pub struct Replayed {
     pub highest_id: Option<CaptureId>,
     /// Lines of an unknown record kind, kept verbatim and in their original order.
     pub unknown_lines: Vec<String>,
+    /// The live captures whose present state a damaged line may have changed.
+    ///
+    /// A capture is listed only when a damaged line still shows, beyond doubt, that it was a
+    /// `used` or `deleted` record of that capture (the record word and the complete id are
+    /// readable) and no intact `created` or `used` record of the capture follows it. Those
+    /// are the only records that say which pixels a capture is or whether it exists.
+    ///
+    /// Everything else casts no doubt: a damaged `starred`, `annotated`, `exported` or
+    /// `finished` record cannot change pixels, and a line with no readable id is not held
+    /// against every capture before it. A reader that outputs pixels does not rely on this
+    /// set alone for that case; it also requires the capture's own metadata to agree with
+    /// the journal's selection record, which a lost `used` record cannot satisfy.
+    pub uncertain: HashSet<CaptureId>,
+    /// The live captures whose star a damaged line may have set.
+    ///
+    /// A damaged line that readably was a `starred` record of a capture, with no intact
+    /// `starred` record of it after, leaves it unknown whether the capture is starred. A
+    /// star is what protects a capture from being cleaned, so the doubt is resolved towards
+    /// keeping: such a capture is replayed with `starred` set, and listed here so a reader
+    /// can say that the star is assumed.
+    pub star_assumed: HashSet<CaptureId>,
 }
 
 impl Replayed {
@@ -545,7 +566,13 @@ pub fn replay(text: &str) -> Replayed {
     let mut replayed = Replayed::default();
     let mut fold = Fold::default();
     let mut first_line = true;
-    for raw in text.lines() {
+    // Where each capture's use was last settled by an intact record, and where damage fell.
+    let mut settled: HashMap<CaptureId, usize> = HashMap::new();
+    let mut damage_for: HashMap<CaptureId, usize> = HashMap::new();
+    // The same for the star: the last intact `starred` record, and a damaged one.
+    let mut star_settled: HashMap<CaptureId, usize> = HashMap::new();
+    let mut star_damage: HashMap<CaptureId, usize> = HashMap::new();
+    for (line_number, raw) in text.lines().enumerate() {
         if raw.trim().is_empty() {
             continue;
         }
@@ -564,6 +591,18 @@ pub fn replay(text: &str) -> Replayed {
                     Some(highest) => highest.max(id),
                     None => id,
                 });
+                match &record {
+                    Record::Created { .. } => {
+                        settled.entry(id).or_insert(line_number);
+                    }
+                    Record::Used { .. } => {
+                        settled.insert(id, line_number);
+                    }
+                    Record::Starred { .. } => {
+                        star_settled.insert(id, line_number);
+                    }
+                    _ => {}
+                }
                 fold.apply(record);
             }
             Err(LineError::UnknownKind(_)) => {
@@ -578,11 +617,39 @@ pub fn replay(text: &str) -> Replayed {
                     .unknown_lines
                     .push(String::from(raw.trim_end_matches('\r')));
             }
-            Err(_) => replayed.damaged += 1,
+            Err(_) => {
+                replayed.damaged += 1;
+                if let Some(id) = damaged_pixel_record(raw) {
+                    damage_for.insert(id, line_number);
+                }
+                if let Some(id) = damaged_star(raw) {
+                    star_damage.insert(id, line_number);
+                }
+            }
         }
     }
     replayed.duplicates = fold.duplicates;
     let mut captures = fold.finish();
+    replayed.uncertain = captures
+        .iter()
+        .map(|capture| capture.id)
+        .filter(|id| {
+            let settled = settled.get(id).copied();
+            damage_for
+                .get(id)
+                .is_some_and(|&damage| settled.is_none_or(|settled| damage > settled))
+        })
+        .collect();
+    for capture in &mut captures {
+        let settled = star_settled.get(&capture.id).copied();
+        if star_damage
+            .get(&capture.id)
+            .is_some_and(|&damage| settled.is_none_or(|settled| damage > settled))
+        {
+            capture.starred = true;
+            replayed.star_assumed.insert(capture.id);
+        }
+    }
     captures.sort_by_key(|capture| std::cmp::Reverse(capture.id));
     replayed.unfinished = captures
         .iter()
@@ -725,6 +792,136 @@ fn unknown_line_id(line: &str) -> Option<CaptureId> {
     let mut fields = payload.split('\t');
     fields.next()?;
     CaptureId::parse(fields.next()?)
+}
+
+/// The capture whose pixels or existence a damaged line was about, if that is beyond doubt.
+///
+/// A line torn by a crash is a prefix of a good record. When that prefix holds the word of a
+/// record that decides pixels (`used`) or existence (`deleted`) and a complete id field (the
+/// tab after the id is there), the record was about that capture and no other. A damaged
+/// record of any other kind cannot have changed what a capture's pixels are.
+fn damaged_pixel_record(line: &str) -> Option<CaptureId> {
+    let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
+    let known = matches!(fields.next()?, "used" | "deleted");
+    let id = fields.next()?;
+    // A third field proves the id was written whole.
+    fields.next()?;
+    CaptureId::parse(id).filter(|parsed| known && parsed.to_text() == id)
+}
+
+/// A damaged line that readably was a `starred` record of one capture: the word and a
+/// complete id field are there. Whether it set or cleared the star cannot be trusted.
+fn damaged_star(line: &str) -> Option<CaptureId> {
+    let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
+    let known = fields.next()? == "starred";
+    let id = fields.next()?;
+    fields.next()?;
+    CaptureId::parse(id).filter(|parsed| known && parsed.to_text() == id)
+}
+
+/// A damaged line that readably was the `deleted` record of one capture.
+fn damaged_deletion(line: &str) -> Option<CaptureId> {
+    damaged_pixel_record(line).filter(|_| line.starts_with("deleted\t"))
+}
+
+/// A journal with its unreadable lines taken out. See [`repair`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repaired {
+    /// The repaired journal text.
+    pub text: String,
+    /// How many unreadable lines were left out.
+    pub dropped: usize,
+    /// Captures whose `deleted` record was unreadable and was written again, oldest first.
+    /// They stay deleted.
+    pub deleted: Vec<CaptureId>,
+    /// Captures whose star was in doubt because a `starred` record was unreadable. A whole
+    /// `starred` record is written for each: they are kept starred.
+    pub starred: Vec<CaptureId>,
+}
+
+/// The repair for a damaged journal.
+///
+/// Every readable record and every line of an unknown kind is kept byte for byte and in
+/// order, deleted captures included, so ids are never reused and a newer version's data
+/// survives. Lines [`replay`] counts as damaged are left out, with one exception: a damaged
+/// line that readably was the `deleted` record of a capture is replaced by a whole `deleted`
+/// record for it. The user asked for that capture to be deleted; leaving the line out would
+/// bring the capture back, so it stays deleted and the caller says so. A missing or damaged
+/// version line is replaced by this version's.
+///
+/// A repair never turns doubt into a definite "not starred" either. A capture whose star is
+/// assumed because a `starred` record is unreadable ([`Replayed::star_assumed`]) gets a
+/// whole `starred` record at the end, so the cleaned journal says what the damaged one was
+/// read as, and the caller reports it.
+///
+/// Replaying the result gives the same captures as replaying `text`, minus the captures in
+/// `deleted`, with no damage.
+///
+/// It is deliberately not [`compact`]: compaction rewrites every record and forgets deleted
+/// ids, which is more than a repair needs to risk.
+pub fn repair(text: &str) -> Repaired {
+    let before = replay(text);
+    let alive: HashSet<CaptureId> = before.captures.iter().map(|capture| capture.id).collect();
+    let mut repaired = Repaired {
+        text: String::with_capacity(text.len()),
+        dropped: 0,
+        deleted: Vec::new(),
+        starred: Vec::new(),
+    };
+    let mut first_line = true;
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let line = raw.trim_end_matches('\r');
+        if std::mem::take(&mut first_line) {
+            if header_version(raw).is_some() {
+                repaired.text.push_str(line);
+                repaired.text.push('\n');
+                continue;
+            }
+            repaired.text.push_str(&header());
+        }
+        match decode_line(raw) {
+            Ok(_) | Err(LineError::UnknownKind(_)) => {
+                repaired.text.push_str(line);
+                repaired.text.push('\n');
+            }
+            Err(_) => {
+                repaired.dropped += 1;
+                if let Some(id) = damaged_deletion(raw)
+                    && alive.contains(&id)
+                    && !repaired.deleted.contains(&id)
+                {
+                    repaired
+                        .text
+                        .push_str(&encode(&Record::Deleted { id, extra: vec![] }));
+                    repaired.deleted.push(id);
+                }
+            }
+        }
+    }
+    let mut starred: Vec<CaptureId> = before
+        .star_assumed
+        .iter()
+        .copied()
+        .filter(|id| !repaired.deleted.contains(id))
+        .collect();
+    starred.sort();
+    for id in &starred {
+        repaired.text.push_str(&encode(&Record::Starred {
+            id: *id,
+            starred: true,
+            extra: vec![],
+        }));
+    }
+    repaired.starred = starred;
+    repaired
+}
+
+/// The text of [`repair`].
+pub fn without_damage(text: &str) -> String {
+    repair(text).text
 }
 
 /// The shortest journal that replays to the same captures, version line included.

@@ -1,8 +1,10 @@
 use super::{
     CaptureKind, Finished, LineError, Record, VERSION, compact, decode_line, encode, header,
-    header_version, needs_newline_before_append, replay, with_checksum,
+    header_version, needs_newline_before_append, repair, replay, with_checksum,
+    without_damage,
 };
 use crate::ids::CaptureId;
+use std::collections::HashSet;
 
 fn id(n: u64) -> CaptureId {
     CaptureId::new(1_733_311_333_000 + n, 0)
@@ -746,4 +748,261 @@ fn resuming_from_the_replayed_highest_id_stays_above_it() {
     let highest = replayed.highest_id.expect("an id");
     let mut ids = crate::ids::Ids::resume(highest);
     assert!(ids.next(0) > highest);
+}
+
+fn used(n: u64, extra: &[&str]) -> Record {
+    Record::Used {
+        id: id(n),
+        used: true,
+        extra: extra.iter().map(ToString::to_string).collect(),
+    }
+}
+
+#[test]
+fn repair_drops_only_the_unreadable_lines_and_keeps_deleted_ids() {
+    let deleted = encode(&Record::Deleted {
+        id: id(2),
+        extra: vec![],
+    });
+    let text = format!(
+        "{}{}garbage\n{}{}{}{}{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1"])),
+        encode(&created(2, CaptureKind::Screenshot)),
+        deleted,
+        // A record of a kind a newer mdcap writes: intact, so it is kept, not damage.
+        with_checksum("future-kind\t9\tx"),
+        &encode(&created(3, CaptureKind::Screenshot))[..9],
+    );
+    assert_eq!(replay(&text).unknown_lines.len(), 1);
+    let before = replay(&text);
+    assert_eq!(before.damaged, 2);
+    let repaired = without_damage(&text);
+    let after = replay(&repaired);
+    assert_eq!(after.damaged, 0);
+    assert_eq!(after.captures, before.captures);
+    assert_eq!(after.highest_id, before.highest_id);
+    assert_eq!(after.unknown_lines, before.unknown_lines);
+    // The deleted capture's records are still there, so its id cannot be handed out again.
+    assert!(repaired.contains(deleted.as_str()));
+    assert_eq!(after.highest_id, Some(id(2)));
+    // Every kept line is one of the original's, in order.
+    let mut original = text.lines();
+    assert!(repaired.lines().all(|kept| original.any(|line| line == kept)));
+    // A journal with no damage is returned as it was; one without a header gets one.
+    assert_eq!(without_damage(&repaired), repaired);
+    let headless = without_damage(&encode(&created(1, CaptureKind::Screenshot)));
+    assert_eq!(replay(&headless).version, Some(VERSION));
+    assert_eq!(replay(&headless).captures.len(), 1);
+}
+
+#[test]
+fn a_damaged_deletion_never_brings_the_capture_back() {
+    let deleted = encode(&Record::Deleted {
+        id: id(1),
+        extra: vec![],
+    });
+    // Torn after the id's tab: readably the deletion of capture 1.
+    let torn = after_id(&deleted);
+    let text = format!(
+        "{}{}{}{torn}\n{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&created(3, CaptureKind::Screenshot)),
+    );
+    // Before the repair the capture is still listed (and marked uncertain).
+    let before = replay(&text);
+    assert!(before.captures.iter().any(|capture| capture.id == id(1)));
+    assert!(before.uncertain.contains(&id(1)));
+    let fixed = repair(&text);
+    assert_eq!(fixed.dropped, 1);
+    assert_eq!(fixed.deleted, vec![id(1)]);
+    let after = replay(&fixed.text);
+    assert_eq!(after.damaged, 0);
+    // The repair must not resurrect it: it is deleted, its id stays used, the others stay.
+    let ids: Vec<_> = after.captures.iter().map(|capture| capture.id).collect();
+    assert_eq!(ids, vec![id(3), id(2)]);
+    assert_eq!(after.highest_id, Some(id(3)));
+    assert!(fixed.text.contains(deleted.as_str()));
+    // A torn deletion of a capture that is already gone, or of an id that never existed,
+    // adds nothing; a torn `used` record is only left out.
+    let used_line = encode(&used(2, &["selection=0,0,1,1"]));
+    let more = format!(
+        "{}{torn}\n{}\n{}\n",
+        fixed.text,
+        after_id(&encode(&Record::Deleted {
+            id: id(9),
+            extra: vec![],
+        })),
+        after_id(&used_line),
+    );
+    let again = repair(&more);
+    assert_eq!(again.dropped, 3);
+    assert!(again.deleted.is_empty());
+    assert_eq!(again.text, fixed.text);
+}
+
+#[test]
+fn a_damaged_star_is_read_as_starred_and_a_repair_keeps_it_so() {
+    let star = |n: u64, starred: bool| {
+        encode(&Record::Starred {
+            id: id(n),
+            starred,
+            extra: vec![],
+        })
+    };
+    // Capture 1's star record is torn; capture 2 was unstarred by an intact record after a
+    // torn one; capture 3 was never starred.
+    let text = format!(
+        "{}{}{}{}{}\n{}\n{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&created(3, CaptureKind::Screenshot)),
+        after_id(&star(1, true)),
+        after_id(&star(2, true)),
+        star(2, false),
+    );
+    let before = replay(&text);
+    assert_eq!(before.damaged, 2);
+    // Doubt is read towards keeping: starred, and named as assumed.
+    assert!(before.get(id(1)).unwrap().starred);
+    assert!(before.star_assumed.contains(&id(1)));
+    // A later intact record settles it; no doubt is left.
+    assert!(!before.get(id(2)).unwrap().starred);
+    assert!(!before.star_assumed.contains(&id(2)));
+    assert!(!before.get(id(3)).unwrap().starred);
+    // It casts no doubt on the pixels.
+    assert!(before.uncertain.is_empty());
+
+    let fixed = repair(&text);
+    assert_eq!(fixed.dropped, 2);
+    assert_eq!(fixed.starred, vec![id(1)]);
+    let after = replay(&fixed.text);
+    assert_eq!(after.damaged, 0);
+    assert!(after.star_assumed.is_empty());
+    // The clean journal must not read as "not starred".
+    assert!(
+        after.get(id(1)).unwrap().starred,
+        "the repair turned a damaged star into a definite unstarred capture"
+    );
+    assert!(!after.get(id(2)).unwrap().starred);
+    assert_eq!(after.captures, before.captures);
+    // Whatever the torn line would have said, even a readable "false" with a torn checksum.
+    let torn_false = &star(3, false)[..star(3, false).len() - 4];
+    let doubt = replay(&format!("{}{torn_false}\n", fixed.text));
+    assert!(doubt.get(id(3)).unwrap().starred);
+    assert_eq!(doubt.star_assumed.len(), 1);
+}
+
+/// A record torn right after its id's tab: the word and the whole id are readable.
+fn after_id(line: &str) -> &str {
+    let word = line.find('\t').unwrap();
+    &line[..word + 1 + line[word + 1..].find('\t').unwrap() + 1]
+}
+
+#[test]
+fn a_damaged_line_without_a_readable_id_locks_no_capture() {
+    // One unreadable line must not make every earlier capture view-only for good.
+    let text = format!(
+        "{}{}{}garbage without an id\n{}{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1"])),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&used(2, &["selection=0,0,2,2"])),
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert!(replayed.uncertain.is_empty());
+}
+
+#[test]
+fn damage_in_a_record_that_cannot_change_pixels_locks_no_capture() {
+    for record in [
+        Record::Starred {
+            id: id(1),
+            starred: true,
+            extra: vec![],
+        },
+        Record::Annotated {
+            id: id(1),
+            annotated: true,
+            extra: vec![],
+        },
+        Record::Exported {
+            id: id(1),
+            path: "C:\\out\\a.png".into(),
+            extra: vec![],
+        },
+    ] {
+        let whole = encode(&record);
+        // Torn after the id's tab: the word and the id are both readable.
+        let torn = after_id(&whole);
+        let text = format!(
+            "{}{}{}{torn}\n",
+            header(),
+            encode(&created(1, CaptureKind::Screenshot)),
+            encode(&used(1, &["selection=0,0,1,1"])),
+        );
+        let replayed = replay(&text);
+        assert_eq!(replayed.damaged, 1, "{torn:?}");
+        assert!(replayed.uncertain.is_empty(), "{torn:?}");
+    }
+}
+
+#[test]
+fn a_later_intact_use_record_settles_earlier_damage() {
+    let whole = encode(&used(1, &["selection=0,0,9,9"]));
+    let torn = after_id(&whole);
+    let text = format!(
+        "{}{}{torn}\n{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1"])),
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert!(replayed.uncertain.is_empty());
+}
+
+#[test]
+fn a_torn_record_that_still_names_its_capture_leaves_the_others_alone() {
+    let whole = encode(&used(1, &["selection=0,0,1,1"]));
+    // Torn after the id's tab: the id field is complete.
+    let torn = &whole[..whole.find("\t1\t").unwrap() + 3];
+    let text = format!(
+        "{}{}{}{}{torn}\n",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&used(2, &["selection=0,0,2,2"])),
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert_eq!(replayed.uncertain, HashSet::from([id(1)]));
+
+    // Torn inside the id: nothing names a capture, so none is locked.
+    let inside = &whole[..whole.find('\t').unwrap() + 5];
+    let text = format!(
+        "{}{}{}{}{inside}\n",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&used(2, &["selection=0,0,2,2"])),
+    );
+    assert!(replay(&text).uncertain.is_empty());
+}
+
+#[test]
+fn a_torn_header_casts_no_doubt_on_the_captures_after_it() {
+    let text = format!(
+        "#mdcap-jour\n{}",
+        encode(&created(1, CaptureKind::Screenshot))
+    );
+    let replayed = replay(&text);
+    assert_eq!(replayed.damaged, 1);
+    assert!(replayed.uncertain.is_empty());
 }

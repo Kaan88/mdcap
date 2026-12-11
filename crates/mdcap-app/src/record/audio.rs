@@ -1,6 +1,15 @@
-//! System sound on the recorder's active QPC timeline.
+//! Recorder sound on the recorder's active QPC timeline.
+//!
+//! Two workers share the control protocol, the AAC encoder and the boundaries. System
+//! sound follows the default endpoint through device changes (this file). Application
+//! sound has its own worker and timeline model (`application`), in which nothing about the
+//! target can end the track.
+
+#[path = "audio/application.rs"]
+mod application;
 
 use super::*;
+pub(super) use application::ApplicationAudio;
 use mdcap_audio::{
     AAC_BLOCK, AacEncoder, AacPacket, BreakReason, CHANNELS, EndpointFormat, Entry,
     FINAL_CAPTURE_WAIT, FinalCaptureIssue, Level, PauseBlock, RATE, RecoveringLoopback, Ring,
@@ -62,6 +71,19 @@ pub(super) struct Audio {
     device_changed: Arc<AtomicBool>,
     available: Arc<AtomicBool>,
     opened: Arc<AtomicBool>,
+    application: Option<ApplicationAudio>,
+}
+
+/// Where a recording's sound comes from.
+pub(super) enum SoundSource {
+    System,
+    /// One process tree, identified by the picker or by the recorded window.
+    Application {
+        process: mdcap_model::recording::ProcessIdentity,
+        executable: Option<String>,
+    },
+    /// The application chosen for a recorded region when capture starts.
+    Choose(application::Choice),
 }
 
 struct PreparedAudio {
@@ -71,6 +93,7 @@ struct PreparedAudio {
     device_changed: Arc<AtomicBool>,
     available: Arc<AtomicBool>,
     opened: Arc<AtomicBool>,
+    application: Option<ApplicationAudio>,
 }
 
 pub(super) struct AudioSetup {
@@ -83,14 +106,29 @@ pub(super) struct AudioSetup {
 impl AudioSetup {
     pub(super) fn begin(
         clock: Clock,
+        source: SoundSource,
         #[cfg(test)] fail_final_capture: bool,
     ) -> Result<Self, Reason> {
-        Self::begin_with_capture(
-            clock,
-            RecoveringLoopback::start,
-            #[cfg(test)]
-            fail_final_capture,
-        )
+        use mdcap_audio::{ApplicationLoopback, ApplicationTarget};
+        let target = match source {
+            SoundSource::System => {
+                return Self::begin_with_capture(
+                    clock,
+                    RecoveringLoopback::start,
+                    #[cfg(test)]
+                    fail_final_capture,
+                );
+            }
+            SoundSource::Application {
+                process,
+                executable,
+            } => ApplicationTarget::Process {
+                process,
+                executable,
+            },
+            SoundSource::Choose(choice) => ApplicationTarget::Choose(choice),
+        };
+        application::begin(clock, move || ApplicationLoopback::start(target))
     }
 
     fn begin_with_capture(
@@ -127,6 +165,7 @@ impl AudioSetup {
                             device_changed: capture.changed(),
                             available: capture.available(),
                             opened: capture.opened(),
+                            application: None,
                         }))
                         .is_err()
                     {
@@ -315,6 +354,7 @@ impl AudioSetup {
             device_changed,
             available,
             opened,
+            application,
         } = self
             .ready
             .recv_timeout(PREPARE_TIMEOUT)
@@ -329,6 +369,7 @@ impl AudioSetup {
             device_changed,
             available,
             opened,
+            application,
         })
     }
 }
@@ -344,16 +385,41 @@ impl Drop for Audio {
 
 impl Audio {
     pub(super) fn start(&mut self, gate: i64) -> Result<(), Reason> {
+        let available = match &mut self.application {
+            Some(application) => application.open_gate(),
+            None => self.available.load(Ordering::Acquire),
+        };
         self.gate
             .take()
             .expect("one recording gate")
-            .send((gate, self.available.load(Ordering::Acquire)))
+            .send((gate, available))
             .map_err(|e| diagnostic("start sound", e))
     }
 
     pub(super) fn begin_stop(&self, end: u64) {
+        if let Some(application) = &self.application {
+            application.end();
+        }
         let _ = self.control.send(Control::Stop(end));
         self.ring.wake();
+    }
+
+    /// Records why requested sound is missing or incomplete. The application warning is a
+    /// function of the capture's state, so calling this at any time, in any order and any
+    /// number of times reports each reason once.
+    pub(super) fn report_capture_loss(&self, loss: &mut SoundLoss) {
+        if let Some(application) = &self.application {
+            if let Some(detail) = application.warning() {
+                loss.lose(diagnostic("Application sound", detail));
+            }
+        } else if self.device_changed() {
+            loss.device_changed(self.opened());
+        }
+    }
+
+    /// The name of the application being recorded, once its process is verified.
+    pub(super) fn application_name(&self) -> Option<String> {
+        self.application.as_ref()?.name()
     }
 
     pub(super) fn begin_pause(&self, end: u64) -> Result<(), Reason> {
@@ -403,8 +469,9 @@ impl Audio {
         self.opened.load(Ordering::Acquire)
     }
 
+    /// The system endpoint supervisor ended. An application capture never ends the track.
     pub(super) fn capture_ended(&self) -> bool {
-        self.ring.is_closed()
+        self.application.is_none() && self.ring.is_closed()
     }
 
     pub(super) fn wake_on_capture_event(&self, wake: impl Fn() + Clone + Send + 'static) {
@@ -418,9 +485,11 @@ impl Audio {
 
     pub(super) fn take_level(&self) -> Option<u8> {
         let peak = self.level.take();
-        self.available
-            .load(Ordering::Acquire)
-            .then(|| (peak.clamp(0.0, 1.0) * 100.0).round() as u8)
+        let available = match &self.application {
+            Some(application) => application.capturing(),
+            None => self.available.load(Ordering::Acquire),
+        };
+        available.then(|| (peak.clamp(0.0, 1.0) * 100.0).round() as u8)
     }
 
     /// Submits the packets left at stop, up to the worker's `Done`. Bounded by
@@ -553,6 +622,7 @@ pub(super) fn fake_audio() -> (Audio, mpsc::SyncSender<Message>, mpsc::Receiver<
         device_changed: Arc::default(),
         available: Arc::default(),
         opened: Arc::default(),
+        application: None,
     };
     (audio, send, gated)
 }
@@ -830,6 +900,8 @@ impl Pcm {
                     Vec::new(),
                     None,
                 ),
+                // Only the process loopback device reports its window this way.
+                Entry::DeliveryLatency(_) => continue,
                 Entry::Endpoint { generation, format } => {
                     self.change_endpoint(generation, format, limit, sink)?;
                     continue;
@@ -1855,6 +1927,7 @@ mod tests {
             device_changed: Arc::default(),
             available: Arc::default(),
             opened: Arc::default(),
+            application: None,
         };
         let setup = || {
             let (send, ready) = mpsc::sync_channel(1);

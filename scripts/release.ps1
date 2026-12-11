@@ -13,6 +13,8 @@ if ((Test-Path Env:RUSTFLAGS) -or (Test-Path Env:CARGO_ENCODED_RUSTFLAGS)) {
     throw 'Unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS so Cargo uses the release CRT settings.'
 }
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'release-imports.ps1')
+. (Join-Path $PSScriptRoot 'release-build.ps1')
 Push-Location $root
 try {
     $cargo = Get-Content -LiteralPath Cargo.toml -Raw
@@ -52,16 +54,31 @@ try {
     }
     if (-not $dumpbin) { throw 'MSVC dumpbin.exe was not found. Use an x64 Visual Studio Developer PowerShell.' }
 
+    Clear-MdcapNativeCodecArtifacts
     $artifactPaths = @{}
-    & cargo build --release --locked -p mdcap -p mdcap-app --message-format=json-render-diagnostics |
-        ForEach-Object {
-            $message = ConvertFrom-Json -InputObject $_
-            if ($message.reason -eq 'compiler-artifact' -and $message.executable -and
-                $message.target.name -in @('mdcap', 'mdcap-app')) {
-                $artifactPaths[$message.target.name] = $message.executable
+    # Both executables carry the commit in their protocol version token, so a resident and an
+    # app executable from different builds refuse each other and ask for a restart.
+    # The variable is set for this build only: left in the caller's shell it would stamp a
+    # later ordinary build with a stale commit.
+    $buildId = (& git rev-parse --short=12 HEAD)
+    if ($LASTEXITCODE -ne 0 -or -not $buildId) { throw 'Cannot read the commit for MDCAP_BUILD_ID.' }
+    $previousBuildId = $env:MDCAP_BUILD_ID
+    try {
+        $env:MDCAP_BUILD_ID = "$buildId".Trim()
+        & cargo build --release --locked -p mdcap -p mdcap-app --message-format=json-render-diagnostics |
+            ForEach-Object {
+                $message = ConvertFrom-Json -InputObject $_
+                if ($message.reason -eq 'compiler-artifact' -and $message.executable -and
+                    $message.target.name -in @('mdcap', 'mdcap-app')) {
+                    $artifactPaths[$message.target.name] = $message.executable
+                }
             }
-        }
-    if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)." }
+        $cargoExit = $LASTEXITCODE
+    } finally {
+        $env:MDCAP_BUILD_ID = $previousBuildId
+    }
+    if ($cargoExit -ne 0) { throw "Cargo build failed ($cargoExit)." }
+    & (Join-Path $PSScriptRoot 'third-party-notices.ps1') -Check
 
     $executables = @(foreach ($name in 'mdcap', 'mdcap-app') {
         if (-not $artifactPaths.ContainsKey($name)) { throw "Cargo did not report $name.exe." }
@@ -89,10 +106,8 @@ try {
         $dlls = @($imports | ForEach-Object {
             if ($_ -match '^\s*([\w.-]+\.dll)\s*$') { $Matches[1] }
         })
-        if ($dlls.Count -eq 0) { throw "No PE imports were parsed for $exe." }
-        $crt = @($dlls -match '^(?:VCRUNTIME140.*|api-ms-win-crt-.*|ucrtbase|MSVCP140.*)\.dll$')
-        if ($crt.Count) { throw "$exe imports dynamic CRT DLLs ($($crt -join ', '))." }
-        Write-Host "$($file.Name) passed the static CRT import check ($($dlls.Count) DLLs)."
+        Assert-MdcapReleaseImports $file.Name $dlls
+        Write-Host "$($file.Name) passed the release import check ($($dlls.Count) Windows DLLs)."
     }
 
     $setupName = "mdcap-Setup-$Version.exe"
@@ -103,7 +118,7 @@ try {
         "/O$(Join-Path $root $stage)" $installerScript
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)." }
     Copy-Item -LiteralPath $notesSource -Destination "$stage/$notesName" -Force
-    Compress-Archive -LiteralPath ($executables + 'packaging/windows/portable/README.txt') `
+    Compress-Archive -LiteralPath ($executables + 'packaging/windows/portable/README.txt' + 'THIRD-PARTY-NOTICES.txt') `
         -DestinationPath "$stage/$zipName" -CompressionLevel Optimal -Force
 
     $files = @(@{

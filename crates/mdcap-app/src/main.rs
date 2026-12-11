@@ -24,7 +24,9 @@ fn main() {
     let _launch = match mdcap::sys::maintenance::launch() {
         Ok(lock) => lock,
         Err(error) => {
-            eprintln!("mdcap-app cannot start during setup or while its launch gate is unavailable: {error}");
+            eprintln!(
+                "mdcap-app cannot start during setup or while its launch gate is unavailable: {error}"
+            );
             std::process::exit(1);
         }
     };
@@ -43,7 +45,7 @@ fn main() {
         #[cfg(windows)]
         Some(mdcap_proto::args::RECOVER_RECORDINGS) => recovery::run(args),
         #[cfg(windows)]
-        Some("--selftest") => selftest::run(),
+        Some("--selftest") => selftest::run(args.next().as_deref()),
         #[cfg(windows)]
         Some("--gdi-bench") => selftest::gdi_bench(),
         #[cfg(windows)]
@@ -78,9 +80,12 @@ fn main() {
             eprintln!("not built yet");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
-        Some(mdcap_proto::args::CODEC) => {
-            eprintln!("not built yet");
-            mdcap_proto::exit::BAD_ARGUMENTS
+        #[cfg(windows)]
+        Some(mdcap_proto::args::CODEC)
+            if args.next().as_deref() == Some(std::ffi::OsStr::new("--worker"))
+                && args.next().is_none() =>
+        {
+            mdcap_codec::run_worker()
         }
         _ => {
             eprintln!("usage: mdcap-app shot | record | ui --open ID [--library DIR]");
