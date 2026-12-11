@@ -783,6 +783,17 @@ fn store_with(
     fast: bool,
     checkpoint: impl Fn(Stage) -> io::Result<()>,
 ) -> io::Result<Stored> {
+    store_with_lock(root, shot, pixels, fast, checkpoint, lock)
+}
+
+fn store_with_lock(
+    root: &Path,
+    shot: &Shot<'_>,
+    pixels: &[u32],
+    fast: bool,
+    checkpoint: impl Fn(Stage) -> io::Result<()>,
+    acquire_journal: impl Fn(&Path) -> io::Result<File>,
+) -> io::Result<Stored> {
     let started = Instant::now();
     fs::create_dir_all(root)?;
     let f = &shot.fields;
@@ -797,7 +808,7 @@ fn store_with(
         marker: reservation_path,
         file: reservation,
     } = {
-        let _lock = lock(root)?;
+        let _lock = acquire_journal(root)?;
         reserve(root, &day, shot.time_ms, f, "pending", || {
             checkpoint(Stage::HighWater)
         })?
@@ -833,7 +844,7 @@ fn store_with(
     checkpoint(Stage::Flushed)?;
     let flushed = Instant::now();
     {
-        let _lock = lock(root)?;
+        let _lock = acquire_journal(root)?;
         let (mut journal, bytes) = journal_tail(root)?;
         append(
             &mut journal,

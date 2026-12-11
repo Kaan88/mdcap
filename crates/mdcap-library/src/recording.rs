@@ -1082,7 +1082,12 @@ mod tests {
         barrier.wait();
         let bounds = [Rect::new(0, 0, 1, 1)];
         let shots: Vec<_> = (0..8)
-            .map(|_| store(&root, &shot(&bounds), &[0]).unwrap().id)
+            .map(|_| {
+                // Exercise overlapping journal transactions without the capture UI's lock wait.
+                crate::store_with_lock(&root, &shot(&bounds), &[0], false, |_| Ok(()), lock_journal)
+                    .unwrap()
+                    .id
+            })
             .collect();
         let recordings = recorder.join().unwrap();
         recover(&root, None).unwrap();
