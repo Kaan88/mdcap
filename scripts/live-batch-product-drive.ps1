@@ -5,6 +5,13 @@
 # from values, and is covered by scripts/live-batch-unit.ps1 without a desktop. The second half
 # sends input and reads windows through [LiveBatchInput]; every wait in it is bounded and
 # fails with the name of the step that did not happen.
+#
+# Nothing is clicked or typed blind. Every pointer press carries what it expects under the
+# pointer (process, and window or class where known) and every plain key carries who must
+# receive it. [LiveBatchInput] checks that in the same call that sends, so a window that
+# moved, closed or was covered in the meantime gets nothing. Hotkey chords need no such
+# check: Windows delivers them to whoever registered them. Whatever a sequence pressed is
+# released in a finally, and so is any modifier still down.
 
 # ---------------------------------------------------------------------------------------------
 # Pure: keys
@@ -39,23 +46,59 @@ function ConvertFrom-ProductKeyText([string]$Text) {
 }
 
 function New-ProductStep([string]$Kind, [hashtable]$Values = @{}) {
-    $step = [ordered]@{ Kind = $Kind; Vk = 0; Up = $false; X = 0; Y = 0; Button = 0; Ms = 0 }
+    # X and Y are SendInput's normalised coordinates; SX and SY the same point in screen pixels.
+    $step = [ordered]@{ Kind = $Kind; Vk = 0; Up = $false; X = 0; Y = 0; Button = 0; Ms = 0; SX = 0; SY = 0; Expect = $null }
     foreach ($name in $Values.Keys) { $step[$name] = $Values[$name] }
     [pscustomobject]$step
 }
 
 # The input sequence of one key chord: modifiers down in order, the key down and up, modifiers
-# up in reverse. Nothing is sent here.
-function Get-ProductKeyInputs($Key, [int]$HoldMs = 40) {
+# up in reverse. Nothing is sent here. With $Expect the key itself is a guarded press
+# ('keydown'): it is sent only if the expected process would receive it. Without it the chord
+# is a hotkey, which Windows routes to its registrant whatever is in the foreground.
+function Get-ProductKeyInputs($Key, [int]$HoldMs = 40, $Expect = $null) {
     $steps = @()
     foreach ($vk in $Key.Modifiers) { $steps += New-ProductStep 'key' @{ Vk = $vk } }
-    $steps += New-ProductStep 'key' @{ Vk = $Key.Key }
+    if ($Expect) { $steps += New-ProductStep 'keydown' @{ Vk = $Key.Key; Expect = $Expect } }
+    else { $steps += New-ProductStep 'key' @{ Vk = $Key.Key } }
     $steps += New-ProductStep 'wait' @{ Ms = $HoldMs }
     $steps += New-ProductStep 'key' @{ Vk = $Key.Key; Up = $true }
     for ($i = $Key.Modifiers.Count - 1; $i -ge 0; $i--) {
         $steps += New-ProductStep 'key' @{ Vk = $Key.Modifiers[$i]; Up = $true }
     }
     $steps
+}
+
+# What must be released after the first $Sent steps of a sequence ran: every key and button
+# they pressed and did not release, newest first, then every modifier in $Held (the ones the
+# system still reports down). Used in a finally after every sequence, so an exception between
+# a press and its release cannot leave Win, Ctrl, Alt, Shift or a button down.
+function Get-ProductReleaseInputs($Steps, [int]$Sent, [int[]]$Held = @()) {
+    $down = [Collections.Generic.List[string]]::new()
+    $all = @($Steps)
+    for ($i = 0; $i -lt $Sent -and $i -lt $all.Count; $i++) {
+        $one = $all[$i]
+        $name = switch ($one.Kind) {
+            'key' { "k$($one.Vk)" }
+            'keydown' { "k$($one.Vk)" }
+            'press' { "b$($one.Button)" }
+            'button' { "b$($one.Button)" }
+            default { $null }
+        }
+        if (!$name) { continue }
+        if ($one.Kind -in 'keydown', 'press' -or !$one.Up) { if (!$down.Contains($name)) { $down.Add($name) } }
+        else { [void]$down.Remove($name) }
+    }
+    $release = @()
+    for ($i = $down.Count - 1; $i -ge 0; $i--) {
+        $number = [int]$down[$i].Substring(1)
+        if ($down[$i][0] -eq 'k') { $release += New-ProductStep 'key' @{ Vk = $number; Up = $true } }
+        else { $release += New-ProductStep 'button' @{ Button = $number; Up = $true } }
+    }
+    foreach ($vk in @($Held | Where-Object { $_ })) {
+        if (!$down.Contains("k$vk")) { $release += New-ProductStep 'key' @{ Vk = $vk; Up = $true } }
+    }
+    $release
 }
 
 # The rows of a resident status file: "row=<key> = <mode>[, <after>]<TAB><state>".
@@ -77,7 +120,8 @@ function Select-ProductHotkey($Rows, [string]$Mode) {
     ConvertFrom-ProductKeyText $row.Key
 }
 
-# The key table an unattended run writes when the disposable profile has none. Each mode gets
+# The key table an unattended run writes when the profile has none (journalled, and removed
+# afterwards if unchanged). Each mode gets
 # a key Windows does not own, and Win+Shift+R stays as a second Record row so its
 # registration state is still reported.
 function Get-ProductDefaultKeys {
@@ -109,22 +153,34 @@ function Get-ProductMoveStep([int]$X, [int]$Y, [int[]]$Virtual) {
     New-ProductStep 'move' @{ X = $at.X; Y = $at.Y }
 }
 
-# A click: move, settle, press, release. Button 0 is left, 1 is right.
-function Get-ProductClickInputs([int]$X, [int]$Y, [int[]]$Virtual, [int]$Button = 0) {
+# A click: check, move, settle, press, release. Button 0 is left, 1 is right. The check
+# before the move keeps the pointer where it is when the target is not there; the press is
+# checked again at the moment it is sent.
+function Get-ProductClickInputs([int]$X, [int]$Y, [int[]]$Virtual, [int]$Button = 0, $Expect) {
+    if (!$Expect) { throw 'A click needs the window it expects under the pointer.' }
+    $at = @{ SX = $X; SY = $Y; Expect = $Expect }
     @(
+        (New-ProductStep 'check' $at)
         (Get-ProductMoveStep $X $Y $Virtual)
         (New-ProductStep 'wait' @{ Ms = 120 })
-        (New-ProductStep 'button' @{ Button = $Button })
+        (New-ProductStep 'press' ($at + @{ Button = $Button }))
         (New-ProductStep 'wait' @{ Ms = 60 })
         (New-ProductStep 'button' @{ Button = $Button; Up = $true })
     )
 }
 
 # A left drag from one point to another through intermediate points, so the picker sees
-# movement between press and release.
-function Get-ProductDragInputs([int[]]$From, [int[]]$To, [int[]]$Virtual, [int]$Moves = 6) {
+# movement between press and release. The press is guarded like a click's.
+function Get-ProductDragInputs([int[]]$From, [int[]]$To, [int[]]$Virtual, [int]$Moves = 6, $Expect) {
     if ($Moves -lt 1) { throw 'A drag needs at least one move.' }
-    $steps = @((Get-ProductMoveStep $From[0] $From[1] $Virtual), (New-ProductStep 'wait' @{ Ms = 150 }), (New-ProductStep 'button'))
+    if (!$Expect) { throw 'A drag needs the window it expects under the pointer.' }
+    $at = @{ SX = $From[0]; SY = $From[1]; Expect = $Expect }
+    $steps = @(
+        (New-ProductStep 'check' $at)
+        (Get-ProductMoveStep $From[0] $From[1] $Virtual)
+        (New-ProductStep 'wait' @{ Ms = 150 })
+        (New-ProductStep 'press' ($at + @{ Button = 0 }))
+    )
     for ($i = 1; $i -le $Moves; $i++) {
         $x = [int][Math]::Round($From[0] + ($To[0] - $From[0]) * $i / $Moves)
         $y = [int][Math]::Round($From[1] + ($To[1] - $From[1]) * $i / $Moves)
@@ -134,6 +190,28 @@ function Get-ProductDragInputs([int[]]$From, [int[]]$To, [int[]]$Virtual, [int]$
     $steps += New-ProductStep 'wait' @{ Ms = 120 }
     $steps += New-ProductStep 'button' @{ Up = $true }
     $steps
+}
+
+# The window a helper child shows for the window-target take: its script, and the handle it
+# reports on its first output line.
+function Get-ProductHelperScript([string]$Title) {
+    if ($Title -notmatch '^[A-Za-z0-9 -]+$') { throw "Not a helper window title: '$Title'." }
+    @(
+        'Add-Type -AssemblyName System.Windows.Forms'
+        'Add-Type -AssemblyName System.Drawing'
+        '$form = New-Object Windows.Forms.Form'
+        "`$form.Text = '$Title'"
+        "`$form.StartPosition = 'Manual'"
+        '$form.Location = New-Object Drawing.Point(160, 120)'
+        '$form.Size = New-Object Drawing.Size(720, 480)'
+        "`$form.Add_Shown({ [Console]::Out.WriteLine('window=' + `$form.Handle.ToInt64()); [Console]::Out.Flush() })"
+        '[Windows.Forms.Application]::Run($form)'
+    ) -join "`n"
+}
+
+function ConvertFrom-ProductHelperReport([string]$Line) {
+    if ($Line -notmatch '^window=([1-9]\d{0,18})$') { throw "The helper window child reported '$Line', not a window handle." }
+    [IntPtr][long]$Matches[1]
 }
 
 # The region a take records: the middle of the primary display, a quarter of each side from
@@ -285,26 +363,95 @@ function Wait-ProductStep([string]$Step, [int]$TimeoutMs, [scriptblock]$Test, [i
     }
 }
 
-function Send-ProductInputs($Steps, [string]$Step) {
-    try {
-        foreach ($one in $Steps) {
-            switch ($one.Kind) {
-                'key' { [LiveBatchInput]::Key($one.Vk, $one.Up) }
-                'move' { [LiveBatchInput]::Move($one.X, $one.Y) }
-                'button' { [LiveBatchInput]::Button($one.Button, $one.Up) }
-                'wait' { Start-Sleep -Milliseconds $one.Ms }
-                default { throw "Unknown input step '$($one.Kind)'." }
-            }
+function Invoke-ProductInputStep($One) {
+    switch ($One.Kind) {
+        'key' { [LiveBatchInput]::Key($One.Vk, $One.Up) }
+        'keydown' { [LiveBatchInput]::KeyDown($One.Vk, $One.Expect) }
+        'move' { [LiveBatchInput]::Move($One.X, $One.Y) }
+        'check' { [LiveBatchInput]::Check($One.SX, $One.SY, $One.Expect) }
+        'press' { [LiveBatchInput]::Press($One.Button, $One.SX, $One.SY, $One.Expect) }
+        'button' {
+            if (!$One.Up) { throw 'A button goes down only through a guarded press.' }
+            [LiveBatchInput]::Button($One.Button, $true)
         }
-    } catch { throw "$Step could not be sent. $($_.Exception.Message)" }
+        'wait' { Start-Sleep -Milliseconds $One.Ms }
+        default { throw "Unknown input step '$($One.Kind)'." }
+    }
 }
 
-function Send-ProductKey([string]$KeyText, [string]$Step) {
+function Get-ProductHeldModifiers { @([LiveBatchInput]::HeldModifiers()) }
+
+# Run a sequence. Whatever happens, everything it pressed is released, and then any modifier
+# the system still reports down.
+function Send-ProductInputs($Steps, [string]$Step) {
+    $stepsDone = 0
+    $failure = $null
+    try {
+        foreach ($one in @($Steps)) {
+            Invoke-ProductInputStep $one
+            $stepsDone++
+        }
+    } catch {
+        $failure = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+    } finally {
+        foreach ($up in @(Get-ProductReleaseInputs $Steps $stepsDone)) {
+            try { Invoke-ProductInputStep $up } catch { Write-Warning "$Step`: a release could not be sent. $($_.Exception.Message)" }
+        }
+        foreach ($up in @(Get-ProductReleaseInputs @() 0 (Get-ProductHeldModifiers))) {
+            try { Invoke-ProductInputStep $up } catch { Write-Warning "$Step`: a modifier could not be released. $($_.Exception.Message)" }
+        }
+    }
+    if ($failure) { throw "$Step could not be sent. $failure" }
+}
+
+# What a step expects to find: see [LiveBatchInput+Expect].
+function New-ProductExpect([string]$What, [uint32]$ProcessId, $Root = [IntPtr]::Zero, [string]$RootClass, [switch]$Hotkey) {
+    if (!$ProcessId) { throw "No process is known for $What." }
+    $expect = New-Object 'LiveBatchInput+Expect'
+    $expect.What = $What
+    $expect.ProcessId = $ProcessId
+    $expect.Root = [IntPtr]$Root
+    $expect.RootClass = if ($RootClass) { $RootClass } else { $null }
+    $expect.Hotkey = [bool]$Hotkey
+    $expect
+}
+
+# A hotkey chord. Windows delivers it to the thread that registered it.
+function Send-ProductHotkey([string]$KeyText, [string]$Step) {
     Send-ProductInputs (Get-ProductKeyInputs (ConvertFrom-ProductKeyText $KeyText)) $Step
 }
 
-function Send-ProductClick([int]$X, [int]$Y, [string]$Step, [int]$Button = 0) {
-    Send-ProductInputs (Get-ProductClickInputs $X $Y ([LiveBatchInput]::VirtualScreen()) $Button) $Step
+# A plain key, sent only if $Expect's process would receive it.
+function Send-ProductKey([string]$KeyText, [string]$Step, $Expect) {
+    if (!$Expect) { throw "$Step`: a plain key needs the process that must receive it." }
+    Send-ProductInputs (Get-ProductKeyInputs (ConvertFrom-ProductKeyText $KeyText) 40 $Expect) $Step
+}
+
+function Send-ProductClick([int]$X, [int]$Y, [string]$Step, $Expect, [int]$Button = 0) {
+    Send-ProductInputs (Get-ProductClickInputs $X $Y ([LiveBatchInput]::VirtualScreen()) $Button $Expect) $Step
+}
+
+# The picker never takes the foreground: its keys are hotkeys it registers while it shows.
+function Get-ProductPickerKeyExpect([int]$Standby) {
+    New-ProductExpect 'the picker' ([uint32]$Standby) ([IntPtr]::Zero) 'mdcap frozen display' -Hotkey
+}
+function Get-ProductPickerPointExpect([int]$Standby) {
+    New-ProductExpect 'the picker overlay' ([uint32]$Standby) ([IntPtr]::Zero) 'mdcap *'
+}
+
+# Remember a process of this run by id and creation time, read now, when it is first seen.
+# Cleanup and a later -Restore end leftovers only by that identity.
+function Register-ProductProcess($Driver, [string]$Role, [uint32]$ProcessId) {
+    $name = "$Role $ProcessId"
+    if (!$Driver.Known.ContainsKey($name)) {
+        $created = [long](Get-ProductProcessCreated $ProcessId)
+        $Driver.Known[$name] = [pscustomobject]@{ Role = $Role; ProcessId = $ProcessId; Created = $created }
+        if ($Driver.Profile) {
+            Add-ProductJournalProcess $Driver.Profile $Role $ProcessId $created
+            Save-ProductJournal $Driver.Profile
+        }
+    }
+    $Driver.Known[$name]
 }
 
 # The driver's view of one run: the resident, its files and the keys it holds.
@@ -315,7 +462,7 @@ function New-ProductDriver($Process, [string]$Resident, [string]$App, [string]$L
     [pscustomobject]@{
         Process = $Process; Resident = $Resident; App = $App; Library = $Library; Log = $ResidentLog
         SessionId = $SessionId; Window = $window[0]; Keys = @{}; MenuRoute = ''; Suspended = $null; Helper = $null
-        HelperWindow = [IntPtr]::Zero
+        HelperWindow = [IntPtr]::Zero; Known = @{}; Profile = $null
     }
 }
 
@@ -352,23 +499,47 @@ function Get-ProductMenuWindow($Driver) {
     @([LiveBatchInput]::Windows('#32768', [uint32]$Driver.Process.Id)) | Select-Object -First 1
 }
 
+# The second start of mdcap.exe that asks the running resident for its menu.
+function Start-ProductResidentCopy([string]$Resident) { Start-Process -FilePath $Resident -PassThru }
+
+# Ask the resident for its menu the way a second start does. Only while the resident this run
+# started is alive: without it the second start would become a resident of its own. A copy
+# that does not hand over and exit is remembered, so cleanup ends it.
+function Invoke-ProductSecondStart($Driver, [string]$Step) {
+    if ($Driver.Process.HasExited) { throw "$Step`: the resident (PID $($Driver.Process.Id)) is no longer running; a second start would become a new resident." }
+    $copy = Start-ProductResidentCopy $Driver.Resident
+    $handed = $copy.WaitForExit(10000)
+    if (!$handed -or $Driver.Process.HasExited) {
+        if (!$handed) {
+            try { [void](Register-ProductProcess $Driver 'resident-copy' ([uint32]$copy.Id)) }
+            catch { Write-Warning "The second start (PID $($copy.Id)) could not be identified. $($_.Exception.Message)" }
+        }
+        throw "$Step`: the second start of mdcap.exe did not hand the menu request to the resident (PID $($Driver.Process.Id))."
+    }
+}
+
 # Open the tray menu and return its items. The icon is right-clicked where the shell reports
-# it; when the shell hides it (the overflow flyout of a new profile) the menu is asked for the
-# way a second start of mdcap.exe does, which shows the same native menu at the pointer.
+# it, if the taskbar is what is there; when the shell hides the icon (the overflow flyout)
+# the menu is asked for the way a second start of mdcap.exe does, which shows the same native
+# menu at the pointer.
 function Open-ProductMenu($Driver, [string]$Step) {
     if (Get-ProductMenuWindow $Driver) { throw "$Step`: a tray menu is already open." }
     $menu = $null
     $icon = [LiveBatchInput]::TrayIcon($Driver.Window, 1)
-    if ($icon) {
+    $taskbar = @([LiveBatchInput]::Windows('Shell_TrayWnd', 0)) | Select-Object -First 1
+    if ($icon -and $taskbar) {
         $at = Get-ProductRectCenter $icon[0] $icon[1] $icon[2] $icon[3]
-        Send-ProductClick $at.X $at.Y "$Step`: right-click on the tray icon" 1
-        try { $menu = Wait-ProductStep 'menu' 3000 { Get-ProductMenuWindow $Driver } } catch { $menu = $null }
+        $expect = New-ProductExpect 'the tray icon on the taskbar' ([LiveBatchInput]::WindowProcess($taskbar)) $taskbar 'Shell_TrayWnd'
+        try {
+            Send-ProductClick $at.X $at.Y "$Step`: right-click on the tray icon" $expect 1
+            $menu = Wait-ProductStep 'menu' 3000 { Get-ProductMenuWindow $Driver }
+        } catch { $menu = $null }
         if ($menu) { $Driver.MenuRoute = 'tray icon' }
     }
     if (!$menu) {
         $primary = [LiveBatchInput]::PrimaryScreen()
         Send-ProductInputs @((Get-ProductMoveStep ([int]($primary[0] / 2)) ([int]($primary[1] / 2)) ([LiveBatchInput]::VirtualScreen()))) "$Step`: pointer to the display centre"
-        Invoke-BatchCommand $Driver.Resident @()
+        Invoke-ProductSecondStart $Driver $Step
         $menu = Wait-ProductStep "$Step`: the tray menu" 5000 { Get-ProductMenuWindow $Driver }
         $Driver.MenuRoute = 'second start'
     }
@@ -376,8 +547,21 @@ function Open-ProductMenu($Driver, [string]$Step) {
     [pscustomobject]@{ Window = $menu; Items = @([LiveBatchInput]::MenuItems($menu)) }
 }
 
+function Get-ProductMenuExpect($Driver, $MenuWindow, [string]$What) {
+    New-ProductExpect $What ([uint32]$Driver.Process.Id) $MenuWindow '#32768'
+}
+
+# Close the open tray menu. Escape is typed only if the resident holds the foreground (it
+# takes it to show the menu). Otherwise the resident's window is told to leave its menu loop,
+# which is a message to that window and not input.
 function Close-ProductMenu($Driver, [string]$Step) {
-    Send-ProductKey 'Escape' "$Step`: Escape to close the tray menu"
+    if (!(Get-ProductMenuWindow $Driver)) { return }
+    try {
+        Send-ProductKey 'Escape' "$Step`: Escape to close the tray menu" (New-ProductExpect 'the tray menu' ([uint32]$Driver.Process.Id))
+    } catch {
+        Write-Warning "$($_.Exception.Message) The menu is closed through the resident's window instead."
+        [LiveBatchInput]::Post($Driver.Window, 0x001F)
+    }
     [void](Wait-ProductStep "$Step`: the tray menu closing" 3000 { !(Get-ProductMenuWindow $Driver) })
 }
 
@@ -386,7 +570,7 @@ function Invoke-ProductMenu($Driver, [int]$Id, [string]$What, [string]$Step) {
     $menu = Open-ProductMenu $Driver $Step
     try { $target = Get-ProductMenuTarget $menu.Items $Id $What }
     catch { Close-ProductMenu $Driver $Step; throw "$Step`: $($_.Exception.Message)" }
-    Send-ProductClick $target.X $target.Y "$Step`: click on '$What'"
+    Send-ProductClick $target.X $target.Y "$Step`: click on '$What'" (Get-ProductMenuExpect $Driver $menu.Window "the tray menu's '$What'")
     [void](Wait-ProductStep "$Step`: the tray menu closing after '$What'" 3000 { !(Get-ProductMenuWindow $Driver) })
 }
 
@@ -398,7 +582,7 @@ function Invoke-ProductMenuRecord($Driver, [string]$Step, [int]$TimeoutMs = 3000
         $item = Find-ProductMenuItem $menu.Items $script:ProductMenu.Record
         if ($item -and $item.Enabled) {
             $at = Get-ProductRectCenter $item.Left $item.Top $item.Right $item.Bottom
-            Send-ProductClick $at.X $at.Y "$Step`: click on 'Record'"
+            Send-ProductClick $at.X $at.Y "$Step`: click on 'Record'" (Get-ProductMenuExpect $Driver $menu.Window "the tray menu's 'Record'")
             [void](Wait-ProductStep "$Step`: the tray menu closing after 'Record'" 3000 { !(Get-ProductMenuWindow $Driver) })
             return
         }
@@ -422,7 +606,8 @@ function Invoke-ProductDialogButton($Driver, $Dialog, [int]$ControlId, [string]$
     if ($button -eq [IntPtr]::Zero) { throw "$Step`: the message box has no button $ControlId." }
     $rect = [LiveBatchInput]::WindowRect($button)
     $at = Get-ProductRectCenter $rect.Left $rect.Top $rect.Right $rect.Bottom
-    Send-ProductClick $at.X $at.Y "$Step`: click on the message box button"
+    $expect = New-ProductExpect 'the mdcap message box' ([uint32]$Driver.Process.Id) $Dialog '#32770'
+    Send-ProductClick $at.X $at.Y "$Step`: click on the message box button" $expect
     [void](Wait-ProductStep "$Step`: the message box closing" 5000 { ![LiveBatchInput]::Exists($Dialog) })
 }
 
@@ -435,48 +620,87 @@ function Wait-ProductPicker($Driver, [int]$Standby, [string]$Step) {
     Start-Sleep -Milliseconds 400
 }
 
-# A window to pick in the picker: a Notepad the batch starts and later closes by its handle.
+# The powershell.exe that shows the helper window, with its output readable.
+function Start-ProductHelperChild([string]$Script) {
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script))
+    $info.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.CreateNoWindow = $true
+    [Diagnostics.Process]::Start($info)
+}
+
+# A window to pick in the picker, owned by the batch outright: a child PowerShell the batch
+# starts shows a small form with a title no other window has and reports its handle. The
+# window is the one with that handle, that title and that child's process id.
 function Start-ProductHelperWindow($Driver) {
-    $notepad = Join-Path $env:SystemRoot 'System32\notepad.exe'
-    $helper = Start-Process -FilePath $notepad -PassThru
-    $Driver.Helper = $helper
-    Wait-ProductStep 'the helper window' 15000 {
-        $helper.Refresh()
-        if ($helper.MainWindowHandle -ne [IntPtr]::Zero) { $helper.MainWindowHandle }
+    $title = 'mdcap batch target ' + [guid]::NewGuid().ToString('N')
+    $child = Start-ProductHelperChild (Get-ProductHelperScript $title)
+    $Driver.Helper = [pscustomobject]@{ Process = $child; Window = [IntPtr]::Zero; Title = $title }
+    [void](Register-ProductProcess $Driver 'helper-window' ([uint32]$child.Id))
+    $line = $child.StandardOutput.ReadLineAsync()
+    if (!$line.Wait(30000)) { throw 'The helper window child did not report its window within 30 s.' }
+    $window = ConvertFrom-ProductHelperReport $line.Result
+    if ([LiveBatchInput]::WindowProcess($window) -ne $child.Id -or [LiveBatchInput]::Title($window) -cne $title) {
+        throw 'The helper window child reported a window that is not its own.'
     }
+    $Driver.Helper.Window = $window
+    [void](Wait-ProductStep 'the helper window on screen' 10000 { [LiveBatchInput]::Exists($window) })
+    $window
 }
 
+# Close the helper window through its handle, then end its child through the process handle.
 function Stop-ProductHelperWindow($Driver) {
-    if ($Driver.Helper -and !$Driver.Helper.HasExited) {
-        try { $Driver.Helper.Kill() } catch { Write-Warning "The helper window could not be closed. $($_.Exception.Message)" }
-    }
+    $helper = $Driver.Helper
     $Driver.Helper = $null
+    $Driver.HelperWindow = [IntPtr]::Zero
+    if (!$helper) { return }
+    try {
+        if (!$helper.Process.HasExited) {
+            $window = $helper.Window
+            if ($window -ne [IntPtr]::Zero -and [LiveBatchInput]::Exists($window) -and
+                [LiveBatchInput]::WindowProcess($window) -eq $helper.Process.Id) {
+                [LiveBatchInput]::Post($window, 0x0010)
+            }
+            if (!$helper.Process.WaitForExit(5000)) {
+                $helper.Process.Kill()
+                [void]$helper.Process.WaitForExit(5000)
+            }
+        }
+    } catch { Write-Warning "The helper window could not be closed. $($_.Exception.Message)" }
+    finally { $helper.Process.Dispose() }
 }
 
-# Choose the target in the open picker and accept it.
-function Select-ProductTarget($Driver, [string]$Target, [string]$Step) {
+# Choose the target in the open picker and accept it. Pointer presses go to the picker's
+# overlay of this capture helper; keys go only while that picker holds them.
+function Select-ProductTarget($Driver, [string]$Target, [string]$Step, [int]$Standby) {
     $virtual = [LiveBatchInput]::VirtualScreen()
     $primary = [LiveBatchInput]::PrimaryScreen()
+    $overlay = Get-ProductPickerPointExpect $Standby
+    $keys = Get-ProductPickerKeyExpect $Standby
     switch ($Target) {
         'region' {
             $region = Get-ProductRegion $primary
-            Send-ProductInputs (Get-ProductDragInputs $region.From $region.To $virtual) "$Step`: region drag"
+            Send-ProductInputs (Get-ProductDragInputs $region.From $region.To $virtual 6 $overlay) "$Step`: region drag"
         }
         'window' {
+            # The helper window lies under the frozen overlay: the click is the overlay's.
             $rect = [LiveBatchInput]::WindowRect($Driver.HelperWindow)
             $at = Get-ProductRectCenter $rect.Left $rect.Top $rect.Right $rect.Bottom
-            Send-ProductClick $at.X $at.Y "$Step`: click on the helper window"
+            Send-ProductClick $at.X $at.Y "$Step`: click on the helper window" $overlay
         }
         'display' {
             Send-ProductInputs @((Get-ProductMoveStep ([int]($primary[0] / 2)) ([int]($primary[1] / 2)) $virtual)) "$Step`: pointer to the primary display"
             Start-Sleep -Milliseconds 200
-            Send-ProductKey 'F' "$Step`: F for the display"
+            Send-ProductKey 'F' "$Step`: F for the display" $keys
         }
         'last' { }
         default { throw "Unknown target '$Target'." }
     }
     Start-Sleep -Milliseconds 400
-    Send-ProductKey 'Enter' "$Step`: Enter to accept"
+    Send-ProductKey 'Enter' "$Step`: Enter to accept" $keys
 }
 
 # --- the recorder and its bar ---
@@ -495,13 +719,14 @@ function Wait-ProductBar($Driver, [int]$RecorderId, [string]$Step, [int]$Timeout
     } 200
 }
 
-function Invoke-ProductBarControl($Bar, [string]$Control, [string]$Step) {
+function Invoke-ProductBarControl($Bar, [uint32]$RecorderId, [string]$Control, [string]$Step) {
     $point = ConvertFrom-ProductControlPoint ([LiveBatchInput]::Property($Bar, "mdcap.control.$Control"))
     if (!$point) { throw "$Step`: the recording controls do not offer '$Control' (title: $([LiveBatchInput]::Title($Bar)))." }
     $screen = [LiveBatchInput]::ToScreen($Bar, $point.X, $point.Y)
     # The controls ignore a press right after their layout changed.
     Start-Sleep -Milliseconds 700
-    Send-ProductClick $screen.X $screen.Y "$Step`: click on the bar's $Control"
+    $expect = New-ProductExpect "the recording controls' $Control" $RecorderId $Bar 'mdcap record-bar'
+    Send-ProductClick $screen.X $screen.Y "$Step`: click on the bar's $Control" $expect
 }
 
 function Wait-ProductBarTitle($Bar, [string]$Word, [string]$Step) {
@@ -510,24 +735,34 @@ function Wait-ProductBarTitle($Bar, [string]$Word, [string]$Step) {
 
 # --- one take ---
 
-# Start a take by the case's route and target; returns the recorder and its bar.
+# Start a take by the case's route and target; returns the recorder, its identity as first
+# seen, and its bar.
 function Start-ProductTake($Driver, $Case, [int]$Standby, [string]$Step) {
     if ($Case.Route -eq 'menu') { Invoke-ProductMenuRecord $Driver "$Step start" }
-    else { Send-ProductKey $Driver.Keys[$Case.Mode].Text "$Step`: the $($Case.Mode) hotkey" }
+    else { Send-ProductHotkey $Driver.Keys[$Case.Mode].Text "$Step`: the $($Case.Mode) hotkey" }
     Wait-ProductPicker $Driver $Standby $Step
-    Select-ProductTarget $Driver $Case.Target $Step
+    Select-ProductTarget $Driver $Case.Target $Step $Standby
     $recorder = Wait-ProductRecorder $Driver $Step
+    $known = Register-ProductProcess $Driver 'recorder' ([uint32]$recorder.ProcessId)
     $bar = Wait-ProductBar $Driver $recorder.ProcessId $Step
-    [pscustomobject]@{ Recorder = $recorder; Bar = $bar }
+    [pscustomobject]@{ Recorder = $recorder; ProcessId = [uint32]$recorder.ProcessId; Created = $known.Created; Bar = $bar }
 }
 
 function Stop-ProductTake($Driver, $Case, $Take, [string]$Step) {
     switch ($Case.Stop) {
-        'bar' { Invoke-ProductBarControl $Take.Bar 'stop' "$Step stop" }
-        'key' { Send-ProductKey $Driver.Keys[$Case.Mode].Text "$Step`: the hotkey again to stop" }
+        'bar' { Invoke-ProductBarControl $Take.Bar $Take.ProcessId 'stop' "$Step stop" }
+        'key' { Send-ProductHotkey $Driver.Keys[$Case.Mode].Text "$Step`: the hotkey again to stop" }
         'menu' { Invoke-ProductMenu $Driver $script:ProductMenu.Stop 'Stop recording' "$Step stop" }
         default { throw "Unknown stop '$($Case.Stop)'." }
     }
+}
+
+# Suspend the recorder of a take, by the identity it was first seen with. The creation time
+# is compared again on the handle that is suspended, so a process that took the id since is
+# never touched.
+function Suspend-ProductRecorder($Driver, $Take) {
+    Suspend-ProductProcess $Take.ProcessId $Take.Created
+    $Driver.Suspended = [pscustomobject]@{ ProcessId = $Take.ProcessId; Created = $Take.Created }
 }
 
 # Wait until the journal holds $Count new finished recordings with their Videos copy.
@@ -548,13 +783,13 @@ function Wait-ProductFinished([string]$Journal, [string[]]$Before, [int]$Count, 
 
 function Invoke-ProductScreenshot($Driver, $Case, [int]$Standby) {
     $skip = @(Get-Content -LiteralPath $Driver.Log).Count
-    if ($Driver.Keys.ContainsKey('select')) { Send-ProductKey $Driver.Keys['select'].Text "$($Case.Name): the select hotkey" }
+    if ($Driver.Keys.ContainsKey('select')) { Send-ProductHotkey $Driver.Keys['select'].Text "$($Case.Name): the select hotkey" }
     else { Invoke-ProductMenu $Driver $script:ProductMenu.CaptureRegion 'Capture region' $Case.Name }
     Wait-ProductPicker $Driver $Standby $Case.Name
     $region = Get-ProductRegion ([LiveBatchInput]::PrimaryScreen())
-    Send-ProductInputs (Get-ProductDragInputs $region.From $region.To ([LiveBatchInput]::VirtualScreen())) "$($Case.Name): region drag"
+    Send-ProductInputs (Get-ProductDragInputs $region.From $region.To ([LiveBatchInput]::VirtualScreen()) 6 (Get-ProductPickerPointExpect $Standby)) "$($Case.Name): region drag"
     Start-Sleep -Milliseconds 400
-    Send-ProductKey 'Enter' "$($Case.Name): Enter"
+    Send-ProductKey 'Enter' "$($Case.Name): Enter" (Get-ProductPickerKeyExpect $Standby)
     $done = Wait-ProductLog $Driver $skip 'capture done: id=\d{20}-[a-f0-9]{16} outcome=(?!cancelled|discarded)' "$($Case.Name): a finished screenshot" 20000
     @(Get-ProductLogTail $Driver $skip) -match 'pixels_ms|visible' |
         Set-Content -LiteralPath (Join-Path $itemPath "$($Case.Name)-timing.txt") -Encoding UTF8
@@ -571,9 +806,9 @@ function Invoke-ProductTakeCase($Driver, $Case, [int]$Standby, [string]$Journal,
             Start-Sleep -Seconds 3
             if ($Case.PSObject.Properties['Pause'] -and $Case.Pause) {
                 Wait-ProductBarTitle $running.Bar 'Pause' $step
-                Invoke-ProductBarControl $running.Bar 'pause' "$step pause"
+                Invoke-ProductBarControl $running.Bar $running.ProcessId 'pause' "$step pause"
                 Wait-ProductBarTitle $running.Bar 'Resume' $step
-                Invoke-ProductBarControl $running.Bar 'pause' "$step resume"
+                Invoke-ProductBarControl $running.Bar $running.ProcessId 'pause' "$step resume"
                 Wait-ProductBarTitle $running.Bar 'Pause' $step
                 Start-Sleep -Seconds 1
             }
@@ -590,7 +825,7 @@ function Invoke-ProductCancelCase($Driver, $Case, [int]$Standby) {
     $skip = @(Get-Content -LiteralPath $Driver.Log).Count
     Invoke-ProductMenuRecord $Driver $Case.Name
     Wait-ProductPicker $Driver $Standby $Case.Name
-    Send-ProductKey 'Escape' "$($Case.Name): Escape in the picker"
+    Send-ProductKey 'Escape' "$($Case.Name): Escape in the picker" (Get-ProductPickerKeyExpect $Standby)
     [void](Wait-ProductLog $Driver $skip 'capture done: id=- outcome=cancelled' "$($Case.Name): Done(Cancelled)" 15000)
 }
 
@@ -611,10 +846,10 @@ function Invoke-ProductNestedCase($Driver, $Case, [int]$Standby, [string]$Journa
     if (!$keys) { $keys = Find-ProductMenuItem $menu.Items $script:ProductMenu.GiveWindowsKeysBack }
     if (!$keys) { Close-ProductMenu $Driver $Case.Name; throw "$($Case.Name): the tray menu has no Windows keys item." }
     $at = Get-ProductRectCenter $keys.Left $keys.Top $keys.Right $keys.Bottom
-    Send-ProductClick $at.X $at.Y "$($Case.Name): click on the Windows keys item"
+    Send-ProductClick $at.X $at.Y "$($Case.Name): click on the Windows keys item" (Get-ProductMenuExpect $Driver $menu.Window "the tray menu's Windows keys item")
     $dialog = Wait-ProductDialog $Driver $Case.Name
     try {
-        Invoke-ProductBarControl $running.Bar 'stop' "$($Case.Name) stop with the message box open"
+        Invoke-ProductBarControl $running.Bar $running.ProcessId 'stop' "$($Case.Name) stop with the message box open"
         Wait-ProductFinished $Journal $Before 1 $Case.Name
         $id = @(Get-ProductRecordJournal $Journal | Where-Object { $_[0] -eq 'created' -and $_[3] -eq 'recording' -and $_[1] -notin $Before })[-1][1]
         # The automatic editor opens while the box is still up: the resident's service step
@@ -631,6 +866,7 @@ function Invoke-ProductOpenCase($Driver, $Case) {
     [void](Wait-ProductStep "$($Case.Name): one main window of the library" 20000 {
         @(Get-ProductMainWindows $Driver.SessionId $Driver.App $Driver.Library).Count -eq 1
     } 500)
+    Register-ProductMainWindows $Driver
     Start-Sleep -Seconds 2
     if (@(Get-ProductMainWindows $Driver.SessionId $Driver.App $Driver.Library).Count -ne 1) {
         throw "$($Case.Name): Open mdcap did not leave exactly one main window."
@@ -647,14 +883,12 @@ function Invoke-ProductEndCase($Driver, $Case, [int]$Standby, [string]$Journal, 
     $skip = @(Get-Content -LiteralPath $Driver.Log).Count
     $running = Start-ProductTake $Driver $Case $Standby $name
     Start-Sleep -Seconds 4
-    $recorder = [uint32]$running.Recorder.ProcessId
-    $created = [LiveBatchInput]::Created($recorder)
-    [LiveBatchInput]::Suspend($recorder, $created)
-    $Driver.Suspended = [pscustomobject]@{ ProcessId = $recorder; Created = $created }
+    $recorder = $running.ProcessId
+    Suspend-ProductRecorder $Driver $running
     if (Test-ProductMenuHas $Driver $script:ProductMenu.End "$name before the notice") {
         throw "$name`: End recording was offered before any Stop went unanswered."
     }
-    Send-ProductKey $Driver.Keys['record'].Text "$name`: the Record hotkey to stop the suspended recorder"
+    Send-ProductHotkey $Driver.Keys['record'].Text "$name`: the Record hotkey to stop the suspended recorder"
     [void](Wait-ProductLog $Driver $skip 'recording: The recorder is not responding' "$name`: the not-responding notice" 90000)
 
     Invoke-ProductMenu $Driver $script:ProductMenu.End 'End recording' "$name first"
@@ -692,23 +926,81 @@ function Invoke-ProductEndCase($Driver, $Case, [int]$Standby, [string]$Journal, 
 # --- cleanup without an operator ---
 
 function Get-ProductProcessCreated([uint32]$ProcessId) { [LiveBatchInput]::Created($ProcessId) }
+function Test-ProductProcess([uint32]$ProcessId, [long]$Created) { [LiveBatchInput]::IsProcess($ProcessId, $Created) }
 function Stop-ProductProcess([uint32]$ProcessId, [long]$Created) { [LiveBatchInput]::Terminate($ProcessId, $Created) }
+function Suspend-ProductProcess([uint32]$ProcessId, [long]$Created) { [LiveBatchInput]::Suspend($ProcessId, $Created) }
 function Resume-ProductProcess([uint32]$ProcessId, [long]$Created) { [LiveBatchInput]::Resume($ProcessId, $Created) }
+function Get-ProductProcessWindows([uint32]$ProcessId) { @([LiveBatchInput]::ProcessWindows($ProcessId)) }
+function Close-ProductWindow($Window) { [LiveBatchInput]::Post($Window, 0x0010) }
 
-# Leave no resident, picker or recorder of this run behind, without asking anyone.
+# Remember the main windows of this library that are open now.
+function Register-ProductMainWindows($Driver) {
+    foreach ($window in @(Get-ProductMainWindows $Driver.SessionId $Driver.App $Driver.Library)) {
+        try { [void](Register-ProductProcess $Driver 'main-window' ([uint32]$window.ProcessId)) }
+        catch { Write-Warning "Main window PID $($window.ProcessId) could not be identified. $($_.Exception.Message)" }
+    }
+}
+
+# The identity a process of this run was first seen with; read now for one never seen.
+function Get-ProductKnownCreated($Known, [string]$Role, [uint32]$ProcessId) {
+    if ($Known -and $Known.ContainsKey("$Role $ProcessId")) { return [long]$Known["$Role $ProcessId"].Created }
+    [long](Get-ProductProcessCreated $ProcessId)
+}
+
+# Close the main windows the run opened: the live `ui` processes of this session, this exact
+# executable and this library. Each is asked to close through its own windows; one that is
+# still there after the wait is ended by its id and creation time.
+function Close-ProductMainWindows([int]$SessionId, [string]$App, [string]$Library, $Known, [int]$WaitMs = 10000, [int]$PollMs = 250) {
+    $open = @(Get-ProductMainWindows $SessionId $App $Library | ForEach-Object {
+        $id = [uint32]$_.ProcessId
+        [pscustomobject]@{ ProcessId = $id; Created = (Get-ProductKnownCreated $Known 'main-window' $id) }
+    })
+    if (!$open.Count) { return }
+    foreach ($one in $open) {
+        foreach ($window in @(Get-ProductProcessWindows $one.ProcessId)) {
+            try { Close-ProductWindow $window } catch { Write-Warning "A main window of PID $($one.ProcessId) refused the close request. $($_.Exception.Message)" }
+        }
+    }
+    $polls = [int][Math]::Min(1000, [Math]::Ceiling($WaitMs / [double][Math]::Max(1, $PollMs)))
+    for ($poll = 0; $poll -le $polls; $poll++) {
+        $left = @($open | Where-Object { Test-ProductProcess $_.ProcessId $_.Created })
+        if (!$left.Count) { return }
+        if ($poll -lt $polls) { Start-Sleep -Milliseconds $PollMs }
+    }
+    foreach ($one in $left) {
+        Write-Warning "Ending main window PID $($one.ProcessId): it did not close."
+        Stop-ProductProcess $one.ProcessId $one.Created
+    }
+}
+
+# End a second start of mdcap.exe that became a resident of its own, by its recorded identity.
+function Stop-ProductResidentCopies($Known) {
+    foreach ($stray in @(if ($Known) { $Known.Values | Where-Object { $_.Role -eq 'resident-copy' } })) {
+        if (Test-ProductProcess $stray.ProcessId $stray.Created) {
+            Write-Warning "Ending the second start PID $($stray.ProcessId) that became a resident."
+            Stop-ProductProcess $stray.ProcessId $stray.Created
+        }
+    }
+}
+
+# Leave no resident, picker, recorder or main window of this run behind, without asking anyone.
 #
 # 1. A recorder the run suspended is resumed.
-# 2. The resident is asked to quit, repeatedly, for as long as an idle recorder needs to
+# 2. The main windows the run opened are closed (Close-ProductMainWindows).
+# 3. The resident is asked to quit, repeatedly, for as long as an idle recorder needs to
 #    leave by itself (it does after a minute).
-# 3. A recorder that is still there is recording or stuck: it is ended, by the process id
-#    and creation time it was identified with (executable, arguments, library and session
+# 4. A recorder that is still there is recording or stuck: it is ended, by the process id
+#    and the creation time it was first seen with (executable, arguments, library and session
 #    were already checked by Get-ProductRecorders). Its take is recovered at the next start.
-# 4. A resident that still will not quit is ended through the handle the run started it with.
-function Stop-ProductRecordUnattended($Process, [int]$SessionId, [string]$Resident, [string]$App, [string]$Library, $Suspended, [int]$IdleWaitMs = 75000, [int]$PollMs = 5000) {
+# 5. A resident that still will not quit is ended through the handle the run started it with.
+# 6. A second start that became a resident of its own is ended by its recorded identity.
+function Stop-ProductRecordUnattended($Process, [int]$SessionId, [string]$Resident, [string]$App, [string]$Library, $Suspended, [int]$IdleWaitMs = 75000, [int]$PollMs = 5000, $Known = $null) {
     if ($Suspended) {
         try { Resume-ProductProcess $Suspended.ProcessId $Suspended.Created }
         catch { Write-Warning "Could not resume recorder $($Suspended.ProcessId). $($_.Exception.Message)" }
     }
+    try { Close-ProductMainWindows $SessionId $App $Library $Known 10000 ([Math]::Min(250, [Math]::Max(0, $PollMs))) }
+    catch { Write-Warning "The main windows could not all be closed. $($_.Exception.Message)" }
     $quit = {
         if (!$Process.HasExited) {
             try {
@@ -722,14 +1014,17 @@ function Stop-ProductRecordUnattended($Process, [int]$SessionId, [string]$Reside
     for ($poll = 0; ; $poll++) {
         & $quit
         $recorders = @(Get-ProductRecorders $SessionId $App $Library)
-        if ($Process.HasExited -and !$recorders.Count) { return }
+        if ($Process.HasExited -and !$recorders.Count) {
+            Stop-ProductResidentCopies $Known
+            return
+        }
         if ($poll -ge $polls) { break }
         Start-Sleep -Milliseconds $PollMs
     }
     foreach ($recorder in @(Get-ProductRecorders $SessionId $App $Library)) {
         $id = [uint32]$recorder.ProcessId
         Write-Warning "Ending recorder PID $id left by the product route; its take is recovered at the next start."
-        Stop-ProductProcess $id (Get-ProductProcessCreated $id)
+        Stop-ProductProcess $id (Get-ProductKnownCreated $Known 'recorder' $id)
     }
     for ($try = 0; $try -lt 6 -and !$Process.HasExited; $try++) {
         & $quit
@@ -740,8 +1035,10 @@ function Stop-ProductRecordUnattended($Process, [int]$SessionId, [string]$Reside
         $Process.Kill()
         [void]$Process.WaitForExit(5000)
     }
+    Stop-ProductResidentCopies $Known
     $left = @(Get-ProductRecorders $SessionId $App $Library)
-    if (!$Process.HasExited -or $left.Count) {
-        throw "Could not verify shutdown of resident PID $($Process.Id) and its default recorder."
+    $windows = @(Get-ProductMainWindows $SessionId $App $Library)
+    if (!$Process.HasExited -or $left.Count -or $windows.Count) {
+        throw "Could not verify shutdown of resident PID $($Process.Id), its default recorder and its main windows."
     }
 }

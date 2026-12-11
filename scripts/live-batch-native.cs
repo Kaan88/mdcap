@@ -521,6 +521,175 @@ public static class LiveBatchInput {
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr process, uint code);
     [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr process);
     [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr process);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(LiveBatchDesktop.Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", SetLastError=true)] static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd, int id);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    // ------------------------------------------------------------------------------------
+    // Guards. No button goes down and no plain key is pressed unless what is on screen at
+    // that moment is the window the step is meant for. The decision (Refusal) is pure; the
+    // senders observe, decide and send in one call, with nothing in between.
+    // ------------------------------------------------------------------------------------
+
+    /// What was found at a point, or in the foreground, or holding a key.
+    public sealed class Seen {
+        public IntPtr Window, Root;
+        public uint ProcessId;
+        public string ClassName = "", RootClass = "";
+        /// For a key that the target takes as a registered hotkey: whether the key is taken.
+        public bool HotkeyTaken;
+    }
+    /// What a step expects to find before it sends.
+    public sealed class Expect {
+        /// The target in words, for the error.
+        public string What = "";
+        /// The process that must own the window. Always required.
+        public uint ProcessId;
+        /// The top-level window it must be, when the step knows the handle.
+        public IntPtr Root;
+        /// The top-level window's class, when known. A trailing * makes it a prefix.
+        public string RootClass;
+        /// For keys: the target never takes the foreground and receives this key as a
+        /// registered hotkey (the picker). Then the key must be taken as a hotkey and a
+        /// visible window of RootClass owned by ProcessId must exist; the foreground window
+        /// is not asked, because by design it belongs to someone else.
+        public bool Hotkey;
+    }
+
+    static bool ClassMatches(string expected, string actual) {
+        if (expected == null) return true;
+        if (expected.EndsWith("*")) return actual.StartsWith(expected.Substring(0, expected.Length - 1), StringComparison.Ordinal);
+        return actual == expected;
+    }
+    public static string Describe(Seen seen) {
+        if (seen == null || seen.Window == IntPtr.Zero) return "no window";
+        return "process " + seen.ProcessId + ", window class '" + seen.ClassName + "', top-level class '" + seen.RootClass + "'";
+    }
+    /// Why a pointer press at a point must not be sent; null when it may.
+    public static string ClickRefusal(Seen seen, Expect expect) {
+        if (expect == null || expect.ProcessId == 0) return "the step names no process to click in";
+        if (seen == null || seen.Window == IntPtr.Zero) return "there is no window at the point";
+        if (seen.ProcessId != expect.ProcessId)
+            return "the window at the point belongs to another process (expected process " + expect.ProcessId + ", found " + Describe(seen) + ")";
+        if (expect.Root != IntPtr.Zero && seen.Root != expect.Root)
+            return "the window at the point is not the expected window (found " + Describe(seen) + ")";
+        if (!ClassMatches(expect.RootClass, seen.RootClass))
+            return "the window at the point is not of class '" + expect.RootClass + "' (found " + Describe(seen) + ")";
+        return null;
+    }
+    /// Why a plain key must not be sent; null when it may.
+    public static string KeyRefusal(Seen seen, Expect expect) {
+        if (expect == null || expect.ProcessId == 0) return "the step names no process to type to";
+        if (expect.Hotkey) {
+            if (seen == null || seen.Window == IntPtr.Zero || seen.ProcessId != expect.ProcessId)
+                return "process " + expect.ProcessId + " shows no '" + expect.RootClass + "' window to take the key";
+            if (!seen.HotkeyTaken)
+                return "nobody holds the key as a hotkey, so it would go to the foreground window";
+            return null;
+        }
+        if (seen == null || seen.Window == IntPtr.Zero) return "there is no foreground window";
+        if (seen.ProcessId != expect.ProcessId)
+            return "the foreground window belongs to another process (expected process " + expect.ProcessId + ", found " + Describe(seen) + ")";
+        if (expect.Root != IntPtr.Zero && seen.Root != expect.Root)
+            return "the foreground window is not the expected window (found " + Describe(seen) + ")";
+        return null;
+    }
+
+    static string ClassOf(IntPtr hwnd) {
+        var name = new StringBuilder(256);
+        GetClassName(hwnd, name, name.Capacity);
+        return name.ToString();
+    }
+    static Seen SeenWindow(IntPtr hwnd) {
+        var seen = new Seen();
+        if (hwnd == IntPtr.Zero) return seen;
+        seen.Window = hwnd;
+        seen.Root = GetAncestor(hwnd, 2);
+        if (seen.Root == IntPtr.Zero) seen.Root = hwnd;
+        GetWindowThreadProcessId(hwnd, out seen.ProcessId);
+        seen.ClassName = ClassOf(hwnd);
+        seen.RootClass = ClassOf(seen.Root);
+        return seen;
+    }
+    /// The window at a screen point.
+    public static Seen SeenAt(int x, int y) {
+        return SeenWindow(WindowFromPoint(new LiveBatchDesktop.Point { X = x, Y = y }));
+    }
+    public static Seen SeenForeground() { return SeenWindow(GetForegroundWindow()); }
+    /// Whether some thread holds this unmodified key as a registered hotkey.
+    public static bool HotkeyTaken(int vk) {
+        const int Probe = 0x7B17;
+        if (RegisterHotKey(IntPtr.Zero, Probe, 0x4000, (uint)vk)) {
+            UnregisterHotKey(IntPtr.Zero, Probe);
+            return false;
+        }
+        return Marshal.GetLastWin32Error() == 1409; // ERROR_HOTKEY_ALREADY_REGISTERED
+    }
+    static Seen SeenForKey(int vk, Expect expect) {
+        if (expect == null || !expect.Hotkey) return SeenForeground();
+        var windows = Windows(expect.RootClass, expect.ProcessId);
+        var seen = SeenWindow(windows.Length == 0 ? IntPtr.Zero : windows[0]);
+        seen.HotkeyTaken = HotkeyTaken(vk);
+        return seen;
+    }
+
+    /// Fail unless a press at this point would land in the expected window. Sends nothing.
+    public static void Check(int x, int y, Expect expect) {
+        string refusal = ClickRefusal(SeenAt(x, y), expect);
+        if (refusal != null) throw new InvalidOperationException("Nothing was sent to " + expect.What + ": " + refusal + ".");
+    }
+    /// Press a button at the pointer, only if the window at the point is the expected one.
+    public static void Press(int button, int x, int y, Expect expect) {
+        Check(x, y, expect);
+        Button(button, false);
+    }
+    /// Press a plain key, only if the expected process would receive it.
+    public static void KeyDown(int vk, Expect expect) {
+        string refusal = KeyRefusal(SeenForKey(vk, expect), expect);
+        if (refusal != null)
+            throw new InvalidOperationException("Nothing was sent to " + (expect == null ? "the target" : expect.What) + ": " + refusal + ".");
+        Key(vk, false);
+    }
+
+    /// The modifier keys that are down right now (left and right Win, Ctrl, Alt, Shift).
+    public static int[] HeldModifiers() {
+        var held = new System.Collections.Generic.List<int>();
+        foreach (int vk in new[] { 0x5B, 0x5C, 0xA2, 0xA3, 0xA4, 0xA5, 0xA0, 0xA1 })
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0) held.Add(vk);
+        return held.ToArray();
+    }
+
+    /// Ask a window to close (WM_CLOSE) or to leave a menu loop (WM_CANCELMODE). A message,
+    /// not input: it goes to that window only.
+    public static void Post(IntPtr hwnd, uint message) {
+        if (!PostMessage(hwnd, message, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+    }
+    /// The visible top-level windows of a process, whatever their class.
+    public static IntPtr[] ProcessWindows(uint processId) {
+        var found = new System.Collections.Generic.List<IntPtr>();
+        EnumWindows(delegate(IntPtr hwnd, IntPtr data) {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if (owner == processId && IsWindowVisible(hwnd)) found.Add(hwnd);
+            return true;
+        }, IntPtr.Zero);
+        return found.ToArray();
+    }
+    public static string ClassName(IntPtr hwnd) { return ClassOf(hwnd); }
+    /// Whether this id is still the process with this creation time.
+    public static bool IsProcess(uint processId, long created) {
+        IntPtr process = OpenProcess(0x1000, false, processId);
+        if (process == IntPtr.Zero) return false;
+        try {
+            long actual, exited, kernel, user;
+            if (!GetProcessTimes(process, out actual, out exited, out kernel, out user)) return false;
+            return actual == created;
+        } finally { CloseHandle(process); }
+    }
 
     static void Send(Input input, string what) {
         if (SendInput(1, new[] { input }, Marshal.SizeOf(typeof(Input))) != 1)

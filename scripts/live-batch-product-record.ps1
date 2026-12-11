@@ -99,9 +99,9 @@ function Wait-ProductMainWindowSelection([int]$SessionId, [string]$App, [string]
 
 # Quit the resident and see its recorder gone. Unattended, nobody is asked: see
 # Stop-ProductRecordUnattended. With -Interactive an operator stops what is still running.
-function Stop-ProductRecordResident($Process, [int]$SessionId, [string]$Resident, [string]$App, [string]$Library, [string]$ResidentLog, [switch]$Interactive, $Suspended) {
+function Stop-ProductRecordResident($Process, [int]$SessionId, [string]$Resident, [string]$App, [string]$Library, [string]$ResidentLog, [switch]$Interactive, $Suspended, $Known = $null) {
     if (!$Interactive) {
-        Stop-ProductRecordUnattended $Process $SessionId $Resident $App $Library $Suspended
+        Stop-ProductRecordUnattended $Process $SessionId $Resident $App $Library $Suspended -Known $Known
         return
     }
     while ($true) {
@@ -227,14 +227,22 @@ function Assert-ProductRoute($Case, [string[]]$Log) {
 
 function Invoke-ProductRecordRoute([switch]$Interactive) {
     if ($env:MDCAP_TEST_ARGS) { throw 'Clear MDCAP_TEST_ARGS for the product route.' }
-    $root = Join-Path $env:LOCALAPPDATA 'mdcap\library'
+    # The run is in a real profile. It starts only where mdcap has no library and no Videos
+    # copies yet, journals what it is about to create before creating it, and removes exactly
+    # that at the end (live-batch-product-profile.ps1). A killed run is cleaned by -Restore.
+    $local = Join-Path $env:LOCALAPPDATA 'mdcap'
+    $roaming = Join-Path $env:APPDATA 'mdcap'
+    $root = Join-Path $local 'library'
     $journal = Join-Path $root 'journal.txt'
     $videos = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyVideos, 'DoNotVerify')
-    if (!$videos) { throw 'The disposable profile has no Videos known folder.' }
+    if (!$videos) { throw 'The profile has no Videos known folder.' }
     $exports = Join-Path $videos 'Screen Recordings'
     if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $exports)) {
-        throw 'The product route requires a fresh disposable profile with no mdcap library or Screen Recordings directory.'
+        throw 'The product route starts only in a profile with no mdcap library and no Videos\Screen Recordings folder: it never mixes its takes with existing ones.'
     }
+    $pictures = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyPictures, 'DoNotVerify')
+    $screens = if ($pictures) { Join-Path $pictures 'Screenshots' } else { Join-Path $local 'no-pictures-folder' }
+    $screensBefore = @(if ([IO.Directory]::Exists($screens)) { [IO.Directory]::GetFiles($screens) | ForEach-Object { [IO.Path]::GetFileName($_) } })
     $ffmpeg = Get-BatchTool 'ffmpeg'
     $ffprobe = Get-BatchTool 'ffprobe'
     if (!$ffmpeg -or !$ffprobe) { throw 'The product route requires ffmpeg and ffprobe.' }
@@ -242,18 +250,37 @@ function Invoke-ProductRecordRoute([switch]$Interactive) {
     $resident = Join-Path $targetDir 'release\mdcap.exe'
     $app = Join-Path $targetDir 'release\mdcap-app.exe'
     $residentLog = Join-Path $env:LOCALAPPDATA 'mdcap\log\resident.log'
-    $keysFile = Join-Path $env:APPDATA 'mdcap\keys.txt'
+    $keysFile = Join-Path $roaming 'keys.txt'
+    $ledger = New-ProductProfileJournal $local $roaming $root $exports $screens
+    $iconsBefore = @(Get-ProductIconEntries | ForEach-Object Name)
+    $script:ProductJournalSink = {
+        param($product)
+        $state = Get-Variable -Name journalState -ValueOnly -ErrorAction SilentlyContinue
+        if ($state) {
+            $state | Add-Member -NotePropertyName Product -NotePropertyValue $product -Force
+            Write-BatchJournal $run $state
+        }
+    }
+    Save-ProductJournal $ledger
     if (!$Interactive -and !(Test-Path -LiteralPath $keysFile)) {
-        # A new profile has no record-last-region key, and Windows owns Win+Shift+R until the
-        # takeover: give every driven mode a key that registers.
-        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $keysFile))
-        [IO.File]::WriteAllText($keysFile, (Get-ProductDefaultKeys) + "`r`n")
+        # Without a key table there is no record-last-region key, and Windows owns Win+Shift+R
+        # until the takeover: give every driven mode a key that registers. The file is in the
+        # journal before it exists and is removed afterwards if its bytes are still these.
+        $keyBytes = [Text.Encoding]::UTF8.GetBytes((Get-ProductDefaultKeys) + "`r`n")
+        Add-ProductJournalFile $ledger 'keys' $keysFile ([string]$keyBytes.Length) (Get-ProductBytesHash $keyBytes)
+        Save-ProductJournal $ledger
+        [void][IO.Directory]::CreateDirectory($roaming)
+        [IO.File]::WriteAllBytes($keysFile, $keyBytes)
         "wrote $keysFile" | Set-Content -LiteralPath (Join-Path $itemPath 'keys-written.txt') -Encoding UTF8
     }
     $cases = @(Get-ProductRecordCases)
 
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $process = Start-Process -FilePath $resident -PassThru -WindowStyle Hidden
+    try {
+        Add-ProductJournalProcess $ledger 'resident' ([uint32]$process.Id) ([long](Get-ProductProcessCreated ([uint32]$process.Id)))
+        Save-ProductJournal $ledger
+    } catch { Write-Warning "The resident could not be journalled. $($_.Exception.Message)" }
     # The driver is made inside the action; the cleanup reads it from here.
     $state = @{ Driver = $null }
     Invoke-ProductRecordWithCleanup {
@@ -267,7 +294,14 @@ function Invoke-ProductRecordRoute([switch]$Interactive) {
                     Where-Object { [LiveBatchInput]::WindowProcess($_) -eq $process.Id }).Count
             })
             $driver = New-ProductDriver $process $resident $app $root $residentLog $sessionId
+            $driver.Profile = $ledger
             $state.Driver = $driver
+            # Explorer keeps settings per notification icon: a key it adds for this resident
+            # is journalled and removed with the rest.
+            foreach ($name in @(Select-ProductNewIconKeys $iconsBefore @(Get-ProductIconEntries) $resident)) {
+                $ledger.Registry = @($ledger.Registry) + [pscustomobject]@{ Name = $name; ExecutablePath = $resident }
+            }
+            Save-ProductJournal $ledger
             $standby = Wait-ProductStandby $driver 'baseline' 0
             $rows = @(Get-ProductStatusRows (Get-ProductStatusText $driver 'keys'))
             foreach ($mode in 'record', 'record-last-region') { $driver.Keys[$mode] = Select-ProductHotkey $rows $mode }
@@ -297,6 +331,10 @@ function Invoke-ProductRecordRoute([switch]$Interactive) {
                 }
             }
 
+            # What this case created is journalled before anything is asserted about it.
+            Update-ProductProfileJournal $ledger $screensBefore
+            Save-ProductJournal $ledger
+            if (!$Interactive) { Register-ProductMainWindows $driver }
             $log = @(Get-Content -LiteralPath $residentLog | Select-Object -Skip $oldLogCount)
             $log | Set-Content -LiteralPath (Join-Path $itemPath "$name-resident.log") -Encoding UTF8
             if ($case.Kind -eq 'open') { continue }
@@ -358,8 +396,36 @@ function Invoke-ProductRecordRoute([switch]$Interactive) {
     } {
         try {
             $suspended = if ($state.Driver) { $state.Driver.Suspended } else { $null }
-            if ($state.Driver) { Stop-ProductHelperWindow $state.Driver }
-            Stop-ProductRecordResident $process $sessionId $resident $app $root $residentLog -Interactive:$Interactive -Suspended $suspended
-        } finally { $process.Dispose() }
+            $known = if ($state.Driver) { $state.Driver.Known } else { $null }
+            if ($state.Driver) {
+                Stop-ProductHelperWindow $state.Driver
+                try { Register-ProductMainWindows $state.Driver } catch { Write-Warning $_.Exception.Message }
+            }
+            Stop-ProductRecordResident $process $sessionId $resident $app $root $residentLog -Interactive:$Interactive -Suspended $suspended -Known $known
+        } finally {
+            $process.Dispose()
+            # Whatever happened above, the profile is put back from the journal. What cannot
+            # be put back stays journalled for `live-batch.ps1 -Restore`.
+            try { Update-ProductProfileJournal $ledger $screensBefore } catch { Write-Warning "The profile journal could not be completed. $($_.Exception.Message)" }
+            foreach ($name in @(Select-ProductNewIconKeys $iconsBefore @(Get-ProductIconEntries) $resident)) {
+                if ($name -notin @($ledger.Registry | ForEach-Object Name)) {
+                    $ledger.Registry = @($ledger.Registry) + [pscustomobject]@{ Name = $name; ExecutablePath = $resident }
+                }
+            }
+            Save-ProductJournal $ledger
+            # The library's own journal is kept with the evidence before the library goes.
+            if ([IO.File]::Exists($journal)) {
+                try { [IO.File]::Copy($journal, (Join-Path $itemPath 'library-journal.txt'), $true) } catch { Write-Warning $_.Exception.Message }
+            }
+            $issues = @(Restore-ProductProfile $ledger)
+            $(if ($issues.Count) { $issues } else { 'the profile is as the run found it' }) |
+                Set-Content -LiteralPath (Join-Path $itemPath 'profile-restore.txt') -Encoding UTF8
+            if (!$issues.Count) {
+                $ledger.Done = $true
+                Save-ProductJournal $ledger
+            } else {
+                throw "The profile was not fully restored ($($issues.Count) item(s), see profile-restore.txt). Run live-batch.ps1 -Restore on this run after resolving them: $($issues[0])"
+            }
+        }
     }
 }
