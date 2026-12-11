@@ -21,9 +21,9 @@ pub enum Command {
     CaptureWindow,
     /// Capture the display under the pointer.
     CaptureScreen,
-    /// Capture a region after five seconds.
+    /// Capture a region after five seconds (hidden from the menu in this version).
     CaptureDelayed,
-    /// Record (not built yet; the item is disabled).
+    /// Start a recording.
     Record,
     /// Stop an existing recording; never starts a picker.
     StopRecording,
@@ -31,7 +31,7 @@ pub enum Command {
     ToggleRecording,
     /// End a recorder process that is alive but does not answer.
     EndRecording,
-    /// Open the main window (not built yet; the item is disabled).
+    /// Open the main window.
     Open,
     /// Let go of every hotkey, or take them again.
     PauseHotkeys,
@@ -144,8 +144,7 @@ pub struct MenuState<'a> {
 
 /// The tray menu for this state.
 ///
-/// The order is the design's: the four captures, Record and Open (both disabled until they are
-/// built), Pause hotkeys, the Keys submenu, the Windows keys command, Quit. A table with no rows
+/// The order is the design's: the three captures (the delayed capture is hidden in this version), Record and Open, Pause hotkeys, the Keys submenu, the Windows keys command, Quit. A table with no rows
 /// gives a Keys submenu with one disabled line that says so.
 pub fn build(state: &MenuState<'_>) -> Vec<Item> {
     let entry = |command: Command, text: &str, enabled: bool, checked: bool| Item::Entry {
@@ -185,12 +184,6 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
         entry(Command::CaptureRegion, "Capture region", true, false),
         entry(Command::CaptureWindow, "Capture window", true, false),
         entry(Command::CaptureScreen, "Capture screen", true, false),
-        entry(
-            Command::CaptureDelayed,
-            "Capture after 5 seconds",
-            true,
-            false,
-        ),
         Item::Separator,
         match state.recording_action {
             // One decision for the key and the menu: Stop whenever a take is outstanding and
@@ -364,8 +357,10 @@ mod tests {
         });
         assert_eq!(
             ids(&items),
-            vec![100, 101, 102, 103, 104, 105, 106, 107, 109]
+            vec![100, 101, 102, 104, 105, 106, 107, 109]
         );
+        assert!(!ids(&items).contains(&Command::CaptureDelayed.id()));
+        assert!(!format!("{items:?}").contains("seconds"));
         assert!(matches!(
             find(&items, Command::Record),
             Item::Entry { text, enabled: true, .. } if text == "Record"

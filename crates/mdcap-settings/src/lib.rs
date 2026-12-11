@@ -2000,7 +2000,7 @@ mod tests {
             .update(|s| {
                 s.keys.add(Row::new(
                     Key::new(KeyCode::F1),
-                    Mode::Preset("Work 2".into()),
+                    Mode::Window,
                     After::Quiet,
                 ));
             })

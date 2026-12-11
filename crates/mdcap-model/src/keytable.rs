@@ -476,6 +476,23 @@ impl Mode {
         }
     }
 
+    /// Like [`Mode::parse`], but only for modes this version can carry out.
+    ///
+    /// `preset:` and `delay:` capture are not available in this version: the key table and
+    /// `--capture` refuse them with a clear message, while [`Mode::parse`] still reads them so
+    /// the wire form and later releases keep working.
+    pub fn parse_available(text: &str) -> Result<Mode, String> {
+        match Mode::parse(text)? {
+            Mode::Preset(_) => Err(String::from(
+                "preset capture is not available in this version",
+            )),
+            Mode::SelectAfterDelay(_) => Err(String::from(
+                "delay capture is not available in this version",
+            )),
+            mode => Ok(mode),
+        }
+    }
+
     /// Whether this mode produces a recording rather than a still picture.
     fn is_recording(&self) -> bool {
         matches!(self, Mode::Record | Mode::RecordLastRegion)
@@ -571,7 +588,7 @@ impl Row {
         if mode_text.is_empty() {
             return Err(String::from("the mode is missing"));
         }
-        let mode = Mode::parse(mode_text)?;
+        let mode = Mode::parse_available(mode_text)?;
         let after = match fields.next() {
             None => After::AsSetting,
             Some(field) => {

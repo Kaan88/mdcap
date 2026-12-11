@@ -291,7 +291,7 @@ fn a_row_round_trips() {
         Row::new(win_shift(KeyCode::R), Mode::Record, After::AsSetting),
         Row::new(
             Key::with_mods(KeyCode::F12, true, true, false, false),
-            Mode::Preset(String::from("Portrait 9:16")),
+            Mode::Window,
             After::OpenEditor,
         ),
     ];
@@ -677,9 +677,6 @@ fn a_table_of_every_mode_and_after_round_trips() {
         Mode::Display,
         Mode::AllDisplays,
         Mode::LastRegion,
-        Mode::Preset(String::from("720p")),
-        Mode::Preset(String::from("Portrait 9:16")),
-        Mode::SelectAfterDelay(7),
         Mode::Record,
         Mode::RecordLastRegion,
     ];
@@ -772,4 +769,21 @@ fn every_unreadable_line_is_reported_in_line_order() {
     let lines: Vec<usize> = parsed.errors.iter().map(|error| error.line).collect();
     assert_eq!(lines, [1, 3]);
     assert_eq!(parsed.table.len(), 2);
+}
+
+#[test]
+fn preset_and_delay_rows_are_refused_in_this_version() {
+    for text in ["preset:Wide", "PRESET: 720p", "delay:5", "Delay:0"] {
+        let err = Mode::parse_available(text).unwrap_err();
+        assert!(err.contains("not available in this version"), "{text}: {err}");
+        let row = Row::parse(&format!("F5={text}"));
+        assert!(row.unwrap_err().contains("not available in this version"), "{text}");
+    }
+    // The wire form still reads them, and the real modes still parse.
+    assert_eq!(Mode::parse("delay:5"), Ok(Mode::SelectAfterDelay(5)));
+    assert_eq!(Mode::parse_available("select"), Ok(Mode::Select));
+    // A table with such a row reports it like any bad row and keeps the others.
+    let table = KeyTable::parse("F5=select\nF6=delay:5\nF7=window\n");
+    assert_eq!(table.errors.len(), 1);
+    assert_eq!(table.table.rows().len(), 2);
 }

@@ -239,7 +239,7 @@ where
             }
             "--capture" => {
                 let mode = value("--capture")?;
-                let mode = Mode::parse(&mode)?;
+                let mode = Mode::parse_available(&mode)?;
                 set(&mut command, Command::Send(Request::Capture(mode)))?;
             }
             "--status" => {
@@ -383,6 +383,14 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown mode")
         );
+        for refused in ["delay:5", "preset:Wide"] {
+            assert!(
+                parse(["--capture", refused])
+                    .unwrap_err()
+                    .contains("not available in this version"),
+                "{refused}"
+            );
+        }
         assert!(
             parse(["--frobnicate"])
                 .unwrap_err()
