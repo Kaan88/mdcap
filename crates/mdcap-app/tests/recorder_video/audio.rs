@@ -106,6 +106,7 @@ fn flash_reference(
         requested,
         shown,
         loopback_click: None,
+        limit_ms: AV_LIMIT_MS,
     }
 }
 
@@ -119,6 +120,8 @@ struct Reference {
     shown: i64,
     /// An independent WASAPI loopback timestamp, when the test measures one.
     loopback_click: Option<i64>,
+    /// How far the clip's A/V offset may be from this reference, in ms.
+    limit_ms: f64,
 }
 
 impl Reference {
@@ -638,6 +641,15 @@ fn click_signature_survives_aac_at_different_block_offsets() {
 
 /// Checks the clip against an independently captured flash and click. A render-clock
 /// reference also includes the endpoint's offset between the render and loopback stamps.
+/// The A/V limit against the render clock or a system loopback stamp.
+const AV_LIMIT_MS: f64 = 20.0;
+/// The limit when the reference is the test's own process-loopback stamp of the same
+/// click: the recorder places sound by those stamps, so only its own placement error is
+/// left: within 5.6 ms across laptop runs E and G (six takes). 10 ms keeps margin for
+/// that run-to-run spread and still fails a placement error half the size of the
+/// system-loopback limit.
+const TAP_LIMIT_MS: f64 = 10.0;
+
 fn check_av(
     path: &Path,
     movie: &Movie,
@@ -719,7 +731,11 @@ fn check_av(
         reference.offset_ms(),
         (reference.shown - reference.requested) as f64 / 10_000.0,
     );
-    assert!(error.abs() <= 20.0, "{label}: A/V error {error:+.3} ms");
+    assert!(
+        error.abs() <= reference.limit_ms,
+        "{label}: A/V error {error:+.3} ms, limit {} ms",
+        reference.limit_ms
+    );
     error
 }
 
@@ -1437,6 +1453,66 @@ fn live_r17_default_render_change_keeps_one_track() {
     }
 }
 
+/// The loopback stamp of the click in a tap's packets stamped within half a second of
+/// `near`, or `None` if the tap did not capture it.
+fn tapped_click(entries: &[mdcap_audio::Entry], rate: u32, near: i64) -> Option<i64> {
+    let mut pcm = Vec::new();
+    let mut stamps = Vec::new();
+    for entry in entries {
+        if let mdcap_audio::Entry::Packet(packet) = entry
+            && let Some(stamp) = packet.qpc
+            && (stamp as i64 - near).abs() <= 5_000_000
+        {
+            stamps.push((pcm.len(), stamp as i64));
+            pcm.extend(
+                packet
+                    .samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[l, r]| ((l + r) * 16_384.0) as i16),
+            );
+        }
+    }
+    let click = click_onset(&pcm, rate)?.sample;
+    let &(first, stamp) = stamps.iter().rev().find(|&&(first, _)| first <= click)?;
+    Some(stamp + to_100ns((click - first) as u64, rate))
+}
+
+#[test]
+fn a_tapped_click_is_found_only_near_its_time_and_by_its_own_stamp() {
+    let packet = |qpc, samples| {
+        mdcap_audio::Entry::Packet(mdcap_audio::Packet {
+            frames: 480,
+            device_frame: 0,
+            qpc: Some(qpc),
+            discontinuity: false,
+            silent: false,
+            samples,
+        })
+    };
+    let click: Vec<f32> = (0..480)
+        .flat_map(|i| {
+            let sample = if i >= 100 {
+                0.3 * click_wave(f64::from(i - 100) / f64::from(RATE)) as f32
+            } else {
+                0.0
+            };
+            [sample; 2]
+        })
+        .collect();
+    let entries = [
+        packet(50_000_000, vec![0.0; 960]),
+        packet(50_100_000, click),
+        packet(50_200_000, vec![0.0; 960]),
+    ];
+    assert_eq!(
+        tapped_click(&entries, RATE, 50_000_000),
+        Some(50_100_000 + to_100ns(100, RATE))
+    );
+    assert_eq!(tapped_click(&entries, RATE, 90_000_000), None);
+}
+
 fn loopback_click_qpc(entries: Vec<mdcap_audio::Entry>, rate: u32) -> i64 {
     let mut pcm = Vec::new();
     let mut stamps = Vec::new();
@@ -1734,6 +1810,28 @@ fn live_application_tone_helper() {
     drop(survivor);
 }
 
+/// The holes the recorder logged for its application sound: (start in seconds of the
+/// track, length in ms), from `… N holes (F frames) [1.234 s: 56.7 ms] [2.000 s: 8.0 ms], …`.
+fn logged_holes(line: &str) -> Vec<(f64, f64)> {
+    line.split('[')
+        .skip(1)
+        .filter_map(|hole| {
+            let (start, rest) = hole.split_once(" s: ")?;
+            let (length, _) = rest.split_once(" ms]")?;
+            Some((start.parse().ok()?, length.parse().ok()?))
+        })
+        .collect()
+}
+
+#[test]
+fn the_recorders_hole_log_is_read_back() {
+    let line = "record: application sound delivered -0.5 to +25.3 ms after the stamped \
+                packet end, window 210 ms; 480 frames placed, 2 holes (3233 frames) \
+                [1.234 s: 56.7 ms] [2.000 s: 10.6 ms], 0 frames trimmed";
+    assert_eq!(logged_holes(line), [(1.234, 56.7), (2.0, 10.6)]);
+    assert!(logged_holes("record: 0 holes (0 frames), 0 frames trimmed").is_empty());
+}
+
 fn tone_amplitude(samples: impl IntoIterator<Item = f64>, rate: u32, frequency: f64) -> f64 {
     let mut cosine = 0.0;
     let mut sine = 0.0;
@@ -1885,6 +1983,7 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
         "a descendant must render the selected signal"
     );
     let identity = mdcap_audio::application_identity(helper.id()).unwrap();
+    let tapped = identity.clone();
     let rendering_identity = mdcap_audio::application_identity(renderer).unwrap();
     assert!(
         mdcap_audio::application_sound_candidates()
@@ -1905,6 +2004,14 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     let before = recorder.until(|status| status.durable.fragments >= 2);
     assert!(before.sound_warning.is_none(), "{:?}", before.sound_warning);
     system_ring.take();
+    // The test's own process loopback on the same root. It is opened before the pause so
+    // the time from the resume to the click is what it was without it.
+    let own_tap =
+        mdcap_audio::ApplicationLoopback::start(mdcap_audio::ApplicationTarget::Process {
+            process: tapped.process,
+            executable: Some(tapped.executable.clone()),
+        });
+    let own_tap_status = own_tap.wait_settled(Duration::from_secs(2));
     let paused = pause_checkpoint(&mut recorder, selection, &before);
     assert_eq!(paused.phase, Phase::Paused);
     thread::sleep(Duration::from_millis(600));
@@ -1912,9 +2019,11 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     recorder.until(|status| status.phase == Phase::Running);
     let probe = FlashProbe::start(display.rect.x + 132, display.rect.y + 132);
     writeln!(helper.stdin.as_mut().unwrap(), "click").unwrap();
-    let reference = flash_reference(&window, probe, signal().parse().unwrap(), || {
+    let mut reference = flash_reference(&window, probe, signal().parse().unwrap(), || {
         signal().parse().unwrap()
     });
+    let process_click = tapped_click(&own_tap.ring().take(), RATE, reference.click);
+    drop(own_tap);
     // The renderer now plays its second tone. Record it for a while as part of the
     // selected tree, then make the root exit while the renderer keeps playing.
     assert_eq!(signal(), "survivor");
@@ -1927,6 +2036,53 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     thread::sleep(Duration::from_millis(700));
     system.stop().unwrap();
     let tap = system_ring.take();
+    // Three clocks saw the click: the renderer's own render clock, the system mix's
+    // loopback stamps and the process loopback's stamps. The recorder sees only the last.
+    // The first two differ by a constant of the endpoint (5 to 13 ms on the reference
+    // desktop, about 17 ms on the laptop's Realtek output, 95 ms on a virtual cable),
+    // and process loopback adds 2 to 9 ms that change from run to run. So the clip is
+    // held tightly to the test's own process-loopback stamp, which is what the recorder
+    // can follow. That tap runs the same capture code and reads the same Windows stamps
+    // as the recorder, so two limits that do not depend on it bound a fault they would
+    // share: the process stamp within 15 ms of the system mix's stamp, and the clip within
+    // 40 ms of the render clock. Between 20 and 40 ms from the render clock is reported
+    // for review: that much is the endpoint's and no recorder can remove it.
+    let system_click = tapped_click(&tap, system_rate, reference.click);
+    let ms = |stamp: Option<i64>| stamp.map(|stamp| (stamp - reference.click) as f64 / 10_000.0);
+    println!(
+        "application loopback: click against the render clock: system loopback {:+.3?} ms, \
+         process loopback {:+.3?} ms (independent tap {:?})",
+        ms(system_click),
+        ms(process_click),
+        own_tap_status.phase,
+    );
+    if let (Some(process), Some(system)) = (process_click, system_click) {
+        let apart = (process - system) as f64 / 10_000.0;
+        assert!(
+            apart.abs() <= 15.0,
+            "the process loopback stamp of the click is {apart:+.3} ms from the system mix's"
+        );
+    } else if system_click.is_none() {
+        println!(
+            "REVIEW: the system loopback tap did not capture the click; the process \
+             loopback stamp could not be checked against it"
+        );
+    }
+    let (loopback_click, tap_limit) = match (process_click, system_click) {
+        (Some(process), _) => (process, TAP_LIMIT_MS),
+        (None, Some(system)) => {
+            println!(
+                "REVIEW: the test's own process loopback ({:?}) did not capture the click; \
+                 the clip is checked against the system loopback stamp at {AV_LIMIT_MS} ms",
+                own_tap_status.phase
+            );
+            (system, AV_LIMIT_MS)
+        }
+        (None, None) => panic!("no independent loopback stamp of the click"),
+    };
+    let render_to_loopback = (loopback_click - reference.click) as f64 / 10_000.0;
+    reference.loopback_click = Some(loopback_click);
+    reference.limit_ms = tap_limit;
     // Compare the 200 ms between 300 and 100 ms before the same click.
     let control = system_tone_window(
         tap.clone(),
@@ -1970,7 +2126,15 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
 
     let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
     let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
-    check_av(
+    let mut holes = Vec::new();
+    for line in recorder.log().lines() {
+        if line.contains("application sound") {
+            println!("{line}");
+            holes.extend(logged_holes(line));
+        }
+    }
+    // Asserts the clip's click against the independent loopback stamp.
+    let against_loopback = check_av(
         &clip,
         &movie,
         140,
@@ -1979,6 +2143,21 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
         &reference,
         "application loopback after pause",
     );
+    let against_render = against_loopback + render_to_loopback;
+    println!(
+        "application loopback after pause: error against the render clock {against_render:+.3} ms \
+         (loopback stamps {render_to_loopback:+.3} ms from it)"
+    );
+    assert!(
+        against_render.abs() <= 40.0,
+        "application sound is {against_render:+.3} ms from the render clock"
+    );
+    if against_render.abs() > AV_LIMIT_MS {
+        println!(
+            "REVIEW: application sound is {against_render:+.3} ms from the render clock; \
+             {render_to_loopback:+.3} ms of it is the endpoint's loopback stamp offset"
+        );
+    }
     let pcm = decoded_sound(&clip);
     let checkpoint = mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, RATE) as usize;
     let click = checkpoint + click_onset(&pcm[checkpoint..], RATE).unwrap().sample;
@@ -1993,6 +2172,32 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     assert!(
         included > 40.0 && excluded < included / 56.0,
         "included {included}, excluded {excluded}"
+    );
+    // The tone played through the pause, so the resumed span starts with it. A hole at
+    // the resume (sound delivered while paused but stamped after the resume point, once
+    // discarded) would show as a weaker tone in the first eighth of a second.
+    let resumed = tone_amplitude(
+        pcm[checkpoint + 1_200..checkpoint + 6_000]
+            .iter()
+            .copied()
+            .map(f64::from),
+        RATE,
+        250.0,
+    );
+    assert!(
+        resumed > included * 0.7,
+        "the tone must continue from the resume: {resumed} against {included}"
+    );
+    // The level cannot show a short hole; the recorder's own log of its holes can. The
+    // helper's change of renderer after the click makes a hole of its own, later.
+    let resumed_at = paused.elapsed_100ns as f64 / 10_000_000.0;
+    let at_resume: Vec<_> = holes
+        .iter()
+        .filter(|&&(start, _)| start > resumed_at - 0.005 && start < resumed_at + 0.2)
+        .collect();
+    assert!(
+        at_resume.is_empty(),
+        "silence was written within 200 ms of the resume at {resumed_at:.3} s: {at_resume:?}"
     );
     let exit_sample =
         click + mdcap_mux::movie::from_100ns(observed_exit - reference.click, RATE) as usize;
@@ -2087,14 +2292,21 @@ fn live_m3_region_sound_follows_the_window_under_the_centre() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        assert!(
-            lines
-                .by_ref()
-                .map_while(Result::ok)
-                .any(|line| line.contains("region-window ready")),
-            "the region window helper did not start"
-        );
+        // The helper is a libtest process: it writes its result lines when it ends. Its
+        // stdout is read to the end, so the pipe stays open until then; a reader dropped
+        // after the ready line made the helper fail with a broken pipe.
+        let stdout = child.stdout.take().unwrap();
+        let (ready, started) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.contains("region-window ready") {
+                    let _ = ready.send(());
+                }
+            }
+        });
+        started
+            .recv_timeout(TIMEOUT)
+            .expect("the region window helper did not start");
         child
     };
     let mut target = helper(340, 250);
