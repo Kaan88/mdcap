@@ -1936,12 +1936,12 @@ fn paint(
     }
     let bar = toolbar(aim, quiet || live.transparent());
     let label_display = selected.or(proposed).and_then(|r| aim.control_display(r));
-    let hint = aim.hint.map(|hint| match hint {
-        "No previous region"
-        | "Live capture unavailable"
-        | "Colour copy failed"
-        | "Colour copied" => hint,
-        _ => "Not built yet",
+    // Any other hint shows nothing: the overlay never says "Not built yet".
+    let hint = aim.hint.filter(|hint| {
+        matches!(
+            *hint,
+            "No previous region" | "Live capture unavailable" | "Colour copy failed" | "Colour copied"
+        )
     });
     let mut sprites: Vec<_> = aim
         .displays

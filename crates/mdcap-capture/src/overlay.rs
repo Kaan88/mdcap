@@ -104,7 +104,8 @@ pub enum Key {
     Live,
     /// A registered key that is only used as a held modifier.
     Swallow,
-    /// A shortcut reserved for a future feature.
+    /// A shortcut reserved for a future feature. It is swallowed and does nothing in the
+    /// screenshot overlay; the recording picker reads S, R, P and T from it.
     Unavailable(&'static str),
     /// Confirm with Copy.
     Copy,

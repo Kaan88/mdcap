@@ -283,7 +283,9 @@ impl<'a> Aim<'a> {
             Event::Key(Key::Colour) => return Some(Action::Colour),
             Event::Key(Key::LastRegion) => self.pick_last(),
             Event::Key(Key::Swallow) => {}
-            Event::Key(Key::Unavailable(feature)) => self.hint = Some(feature),
+            // Keys reserved for features this version does not have do nothing in the
+            // screenshot overlay (the recording picker reads S, R, P and T before this point).
+            Event::Key(Key::Unavailable(_)) => {}
             Event::Key(Key::Window) => self.pick_window(),
             Event::Key(Key::Full) => self.pick_display(),
             Event::Key(Key::Nudge(dx, dy, resize)) => {
@@ -296,11 +298,10 @@ impl<'a> Aim<'a> {
                     self.selection.nudge(dx, dy);
                 }
             }
-            Event::Key(Key::Size('x')) if self.size.is_empty() => self.hint = Some("Redact"),
+            // "x" only separates the two numbers of a typed size; as the first character it
+            // would start a redaction, which this version does not have.
+            Event::Key(Key::Size('x')) if self.size.is_empty() => {}
             Event::Key(Key::Size(c)) if self.size.len() < 24 => {
-                if self.size.is_empty() && ('1'..='9').contains(&c) {
-                    self.hint = Some("Size presets");
-                }
                 self.size.push(c);
             }
             Event::Key(Key::Size(_)) => {}
@@ -555,6 +556,32 @@ mod tests {
     }
 
     #[test]
+    fn keys_of_features_this_version_lacks_do_nothing_in_the_screenshot_overlay() {
+        let bounds = Rect::new(0, 0, 400, 300);
+        let mut aim = Aim::new(bounds, Pt::new(40, 40), &[], &[], &Mode::Select);
+        for label in [
+            "Freeform", "Ellipse", "Pen", "Highlighter", "Step marker", "Callout", "Spotlight",
+            "Magnifier", "Measure", "Colour picker", "Crop tool", "Delete annotation", "Save as",
+            "Pin", "Recognise text", "Select text", "Undo", "Redo", "Line", "Redact",
+            "Window alone and arrow", "Full screen shortcut", "Set drawing colour",
+            mdcap_capture::HINT_SOUND, mdcap_capture::HINT_RATE, mdcap_capture::HINT_POINTER,
+            mdcap_capture::HINT_COUNTDOWN,
+        ] {
+            assert_eq!(aim.event(Event::Key(Key::Unavailable(label))), None, "{label}");
+            assert_eq!(aim.hint, None, "{label}");
+        }
+        // "x" cannot start a size; a digit starts one without any flash; "x" then separates.
+        aim.event(Event::Key(Key::Size('x')));
+        assert!(aim.size.is_empty());
+        assert_eq!(aim.hint, None);
+        for c in ['6', '4', '0', 'x', '4', '8', '0'] {
+            aim.event(Event::Key(Key::Size(c)));
+        }
+        assert_eq!(aim.size, "640x480");
+        assert_eq!(aim.hint, None);
+    }
+
+    #[test]
     fn modifiers_and_command_events_are_reduced_without_system_input() {
         let boundary = Rect::new(0, 0, 400, 300);
         let windows = [Window {
@@ -582,12 +609,10 @@ mod tests {
         assert_eq!(aim.selection.rect(), Some(Rect::new(41, 40, 27, 24)));
         assert_eq!(aim.event(Event::Key(Key::CopyFile)), Some(Action::CopyFile));
         assert_eq!(aim.event(Event::Key(Key::Save)), Some(Action::Save));
-        aim.event(Event::Key(Key::Unavailable("Live capture")));
-        assert_eq!(aim.hint, Some("Live capture"));
         aim.event(Event::Key(Key::Swallow));
-        assert_eq!(aim.hint, Some("Live capture"));
         aim.event(Event::Key(Key::Size('5')));
-        assert_eq!(aim.hint, Some("Size presets"));
+        assert_eq!(aim.size, "5");
+        assert_eq!(aim.hint, None);
         aim.event(Event::Key(Key::Backspace));
         assert!(aim.size.is_empty());
         assert_eq!(aim.event(Event::Close), Some(Action::DisplaysChanged));

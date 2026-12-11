@@ -697,9 +697,9 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     )
 }
 
-/// The hints the picker shows as they are; any other feature hint from the shared aiming state
-/// reads "Not built yet", as in the screenshot overlay.
-fn shown_hint(hint: &'static str) -> &'static str {
+/// The hints the picker shows as they are; any other hint from the shared aiming state shows
+/// nothing.
+fn shown_hint(hint: &'static str) -> Option<&'static str> {
     const OWN: [&str; 8] = [
         "No previous region",
         "Not for recording",
@@ -710,11 +710,7 @@ fn shown_hint(hint: &'static str) -> &'static str {
         "One display at a time",
         "Window is gone",
     ];
-    if OWN.contains(&hint) {
-        hint
-    } else {
-        "Not built yet"
-    }
+    OWN.contains(&hint).then_some(hint)
 }
 
 /// Forwards to the recorder link and cancels on drop (error exit or panic) unless the pick was
@@ -832,7 +828,9 @@ fn paint(
                 let r = bar.as_ref().map_or(d.rect, RecordBar::rect);
                 Pt::new(r.x + r.w / 2, r.y)
             };
-            sprites.extend(draw.notice(d.rect, anchor, d.dpi, shown_hint(hint)));
+            if let Some(hint) = shown_hint(hint) {
+                sprites.extend(draw.notice(d.rect, anchor, d.dpi, hint));
+            }
         }
         if owns {
             if let Some(bar) = &bar {
@@ -1195,12 +1193,13 @@ mod tests {
     }
 
     #[test]
-    fn feature_hints_of_the_shared_overlay_read_not_built_yet() {
-        assert_eq!(shown_hint("Freeform"), "Not built yet");
-        assert_eq!(shown_hint("Colour picker"), "Not built yet");
-        assert_eq!(shown_hint("Selection too small"), "Selection too small");
-        assert_eq!(shown_hint("Display not available"), "Display not available");
-        assert_eq!(shown_hint("No previous region"), "No previous region");
+    fn unknown_hints_of_the_shared_overlay_show_nothing() {
+        assert_eq!(shown_hint("Freeform"), None);
+        assert_eq!(shown_hint("Colour picker"), None);
+        assert_eq!(shown_hint("Not built yet"), None);
+        assert_eq!(shown_hint("Selection too small"), Some("Selection too small"));
+        assert_eq!(shown_hint("Display not available"), Some("Display not available"));
+        assert_eq!(shown_hint("No previous region"), Some("No previous region"));
     }
 
     #[test]
