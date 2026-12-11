@@ -398,13 +398,13 @@ fn old_queue_drops_frames_and_recovers() {
     let part = dir.0.join("clip.part.mp4");
     let aged = QueueLimits {
         max_bytes: usize::MAX,
-        max_age: Duration::from_millis(500),
+        max_age: Duration::from_secs(3600),
     };
     let (mut w, _rx, permit) = gated(&part, aged, None, plenty());
     let (b, end) = batches().remove(0);
     w.submit(b, end).unwrap();
     assert!(w.admit_frame());
-    thread::sleep(Duration::from_millis(800));
+    *lock(&w.shared).pending.front_mut().unwrap() = Instant::now() - Duration::from_secs(7200);
     assert!(!w.admit_frame());
     permit.send(()).unwrap();
     wait_acked(&w, 1);
@@ -418,7 +418,7 @@ fn a_very_old_queue_raises_stalled_once_and_clears_on_recovery() {
     let part = dir.0.join("clip.part.mp4");
     let aged = QueueLimits {
         max_bytes: usize::MAX,
-        max_age: Duration::from_millis(300),
+        max_age: Duration::from_secs(3600),
     };
     let (mut w, rx, permit) = gated(&part, aged, None, plenty());
     assert_eq!(w.stall_wait(), None);
@@ -426,17 +426,14 @@ fn a_very_old_queue_raises_stalled_once_and_clears_on_recovery() {
     let (b, end) = all.next().unwrap();
     w.submit(b, end).unwrap();
     assert!(w.stall_wait().is_some_and(|wait| !wait.is_zero()));
-    thread::sleep(Duration::from_millis(500));
-    assert!(!w.admit_frame(), "old, but well short of stalled (1.2 s)");
+    *lock(&w.shared).pending.front_mut().unwrap() = Instant::now() - Duration::from_secs(7200);
+    assert!(!w.admit_frame(), "old, but well short of stalled");
     assert!(rx.try_recv().is_err());
     // No frames arrive: a status poll alone raises the event.
-    let start = Instant::now();
-    while !w.status().stalled {
-        assert!(start.elapsed() < LONG, "never stalled");
-        thread::sleep(Duration::from_millis(50));
-    }
+    *lock(&w.shared).pending.front_mut().unwrap() = Instant::now() - Duration::from_secs(14401);
+    assert!(w.status().stalled);
     match rx.recv_timeout(LONG).unwrap() {
-        RecEvent::Stalled { age } => assert!(age >= Duration::from_millis(1200)),
+        RecEvent::Stalled { age } => assert!(age >= Duration::from_secs(14400)),
         other => panic!("unexpected {other:?}"),
     }
     assert_eq!(w.stall_wait(), None, "a latched stall has no repeat deadline");
