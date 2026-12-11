@@ -38,7 +38,7 @@
 //! use mdcap_proto::ToChild;
 //!
 //! let line = ToChild::Quit.encode();
-//! assert_eq!(line, "v1\tquit\n");
+//! assert_eq!(line, format!("{}\tquit\n", mdcap_proto::VERSION));
 //! assert_eq!(ToChild::decode(&line), Ok(ToChild::Quit));
 //! ```
 
@@ -49,16 +49,34 @@ use std::str::FromStr;
 
 use mdcap_model::keytable::{After, Mode};
 
+/// A line of this build's protocol: the version token followed by the literal tail.
+#[cfg(test)]
+macro_rules! frame {
+    ($tail:literal) => {
+        concat!(env!("MDCAP_WIRE_VERSION"), $tail)
+    };
+}
+
 pub mod codec;
 pub mod recording;
 pub mod recovery;
 
-/// The protocol version token that starts every line.
+/// The version token that starts every line: wire revision, package version and build id.
 ///
-/// It is raised only when a message's meaning changes, and then both programs are shipped
-/// together; a line written with any other token is refused with
-/// [`ProtoError::WrongVersion`].
-pub const VERSION: &str = "v1";
+/// The resident and the app executable are installed and updated together, so every role must
+/// carry exactly this token. A line written with any other token is refused with
+/// [`ProtoError::WrongVersion`], and the reader shows [`RESTART_NOTICE`] instead of guessing
+/// what an older or newer peer meant. The same token travels in the window messages between
+/// the resident and the main window.
+pub const VERSION: &str = env!("MDCAP_WIRE_VERSION");
+
+/// What the user is told when two roles of different builds meet.
+pub const RESTART_NOTICE: &str = "mdcap was updated; restart it";
+
+/// What the user is told when the recorder that is running is another build. Restarting the
+/// tray does not replace it: the recorder is a detached process that ends when its recording
+/// is stopped, or by itself about a minute after it went idle.
+pub const OTHER_BUILD_RECORDER: &str = "A recorder from another mdcap version is still running. If it is recording, stop it from its bar. Otherwise it closes by itself within a minute. Then record again.";
 
 /// A message from the resident to the standby child, written on the child's standard input.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +96,10 @@ pub enum ToChild {
     },
     /// Leave without doing anything: the resident is quitting, or replacing the standby child.
     Quit,
+    /// Cancel the recording picker this child is showing, as Escape would. Sent after a
+    /// `Shot` in a record mode; a picker that has already handed Accept to the recorder
+    /// ignores it.
+    Cancel,
 }
 
 /// A message from the standby child to the resident, written on the child's standard output.
@@ -102,6 +124,8 @@ pub enum FromChild {
         /// What happened to the capture.
         outcome: Outcome,
     },
+    /// The user asked to edit a screenshot from its post-capture thumbnail.
+    Edit { id: String },
     /// Something failed; `reason` is one line for the tray notice.
     Failed {
         /// Why it failed, in plain words; a line break inside it is escaped, so it still
@@ -110,6 +134,23 @@ pub enum FromChild {
     },
     /// Diagnostic detail for the resident log, without a user-facing failure notice.
     Diagnostic { detail: String },
+    /// The recorder acknowledged the picker's Arm: this attempt exists in that recorder process.
+    RecordingAttempt(PickerAttempt),
+    /// The picker is about to send Accept. It may lose the reply or exit, and the recorder may
+    /// own a take from here on. The picker sends Accept only after this line was written.
+    RecordingAccepting(PickerAttempt),
+}
+
+/// The attempt a record picker holds in the recorder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickerAttempt {
+    pub session: recording::SessionToken,
+    pub attempt: recording::AttemptId,
+    /// The recorder's status sequence when it acknowledged Arm. A snapshot of this session
+    /// with a lower sequence is older than the attempt.
+    pub sequence: u64,
+    /// The recorder process, so its exit can be told from a lost connection.
+    pub process: recording::ProcessIdentity,
 }
 
 /// What happened to a finished capture.
@@ -185,6 +226,7 @@ impl ToChild {
                 after.to_text()
             ),
             ToChild::Quit => format!("{VERSION}\tquit\n"),
+            ToChild::Cancel => format!("{VERSION}\tcancel\n"),
         }
     }
 
@@ -201,6 +243,7 @@ impl ToChild {
                 hotkey_qpc: whole_number(&fields, 3, "hotkey_qpc")?,
             }),
             "quit" => Ok(ToChild::Quit),
+            "cancel" => Ok(ToChild::Cancel),
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }
     }
@@ -229,10 +272,13 @@ impl FromChild {
             FromChild::Done { id, outcome } => {
                 format!("{VERSION}\tdone\t{}\t{}\n", escape(id), outcome.to_text())
             }
+            FromChild::Edit { id } => format!("{VERSION}\tedit\t{}\n", escape(id)),
             FromChild::Failed { reason } => format!("{VERSION}\tfailed\t{}\n", escape(reason)),
             FromChild::Diagnostic { detail } => {
                 format!("{VERSION}\tdiagnostic\t{}\n", escape(detail))
             }
+            FromChild::RecordingAttempt(attempt) => attempt.encode("recording-attempt"),
+            FromChild::RecordingAccepting(attempt) => attempt.encode("recording-accepting"),
         }
     }
 
@@ -252,14 +298,42 @@ impl FromChild {
                 id: unescape_field(&fields, 1, "id")?,
                 outcome: outcome_at(&fields, 2)?,
             }),
+            "edit" => Ok(FromChild::Edit {
+                id: unescape_field(&fields, 1, "id")?,
+            }),
             "failed" => Ok(FromChild::Failed {
                 reason: unescape_field(&fields, 1, "reason")?,
             }),
             "diagnostic" => Ok(FromChild::Diagnostic {
                 detail: unescape_field(&fields, 1, "detail")?,
             }),
+            "recording-attempt" => Ok(FromChild::RecordingAttempt(PickerAttempt::decode(&fields)?)),
+            "recording-accepting" => {
+                Ok(FromChild::RecordingAccepting(PickerAttempt::decode(&fields)?))
+            }
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }
+    }
+}
+
+impl PickerAttempt {
+    fn encode(&self, word: &str) -> String {
+        format!(
+            "{VERSION}\t{word}\t{}\t{}\t{}\t{}\t{}\n",
+            self.session.0, self.attempt.0, self.sequence, self.process.pid, self.process.created_at
+        )
+    }
+
+    fn decode(fields: &[&str]) -> Result<Self, ProtoError> {
+        Ok(Self {
+            session: recording::SessionToken(whole_number(fields, 1, "session")?),
+            attempt: recording::AttemptId(whole_number(fields, 2, "attempt")?),
+            sequence: whole_number(fields, 3, "sequence")?,
+            process: recording::ProcessIdentity {
+                pid: whole_number(fields, 4, "pid")?,
+                created_at: whole_number(fields, 5, "created_at")?,
+            },
+        })
     }
 }
 

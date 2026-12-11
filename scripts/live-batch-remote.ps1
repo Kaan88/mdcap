@@ -7,14 +7,15 @@ param(
     [ValidatePattern('^C:\\ProgramData\\mdcap-live-batch\\[a-zA-Z0-9][a-zA-Z0-9_-]*$')]
     [string]$RemoteRoot = 'C:\ProgramData\mdcap-live-batch\laptop',
     [string]$Out = (Join-Path $env:LOCALAPPDATA 'mdcap\live-batch-remote'),
-    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Phase,
-    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Skip,
+    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c', 'product-record')][string[]]$Phase,
+    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c', 'product-record')][string[]]$Skip,
     [ValidateNotNullOrEmpty()][string[]]$Only,
     [ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Resume,
     [ValidatePattern('^\d{8}-\d{6}-[a-f0-9]{8}$')][string]$Restore,
     [switch]$Clean,
     [switch]$RetireOldRoot,
     [switch]$PreflightRemote,
+    [switch]$ProductRecordProfile,
     [ValidateRange(1,365)][int]$OlderThanDays = 7,
     [ValidateRange(1, 245)][int]$TimeoutMinutes = 240,
     [switch]$DryRun
@@ -43,6 +44,7 @@ if ($DryRun) {
     if ($Phase) { $plan.Phase = $Phase }
     if ($Skip) { $plan.Skip = $Skip }
     if ($Only) { $plan.Only = $Only }
+    if ($ProductRecordProfile) { $plan.ProductRecordProfile = $true }
     & (Join-Path $PSScriptRoot 'live-batch.ps1') @plan
     return
 }
@@ -82,6 +84,7 @@ $data = [ordered]@{
     Only = @($Only | Where-Object { $_ })
     Commit = ''; Endpoint = 'CABLE Input'; Clean = [bool]$Clean; RetireOldRoot = [bool]$RetireOldRoot
     PreflightRemote = [bool]$PreflightRemote
+    ProductRecordProfile = [bool]$ProductRecordProfile
 }
 $hostInputs = [ordered]@{
     'host.ps1' = 'live-batch-remote-host.ps1'

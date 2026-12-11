@@ -56,15 +56,28 @@ try {
 
     Clear-MdcapNativeCodecArtifacts
     $artifactPaths = @{}
-    & cargo build --release --locked -p mdcap -p mdcap-app --message-format=json-render-diagnostics |
-        ForEach-Object {
-            $message = ConvertFrom-Json -InputObject $_
-            if ($message.reason -eq 'compiler-artifact' -and $message.executable -and
-                $message.target.name -in @('mdcap', 'mdcap-app')) {
-                $artifactPaths[$message.target.name] = $message.executable
+    # Both executables carry the commit in their protocol version token, so a resident and an
+    # app executable from different builds refuse each other and ask for a restart.
+    # The variable is set for this build only: left in the caller's shell it would stamp a
+    # later ordinary build with a stale commit.
+    $buildId = (& git rev-parse --short=12 HEAD)
+    if ($LASTEXITCODE -ne 0 -or -not $buildId) { throw 'Cannot read the commit for MDCAP_BUILD_ID.' }
+    $previousBuildId = $env:MDCAP_BUILD_ID
+    try {
+        $env:MDCAP_BUILD_ID = "$buildId".Trim()
+        & cargo build --release --locked -p mdcap -p mdcap-app --message-format=json-render-diagnostics |
+            ForEach-Object {
+                $message = ConvertFrom-Json -InputObject $_
+                if ($message.reason -eq 'compiler-artifact' -and $message.executable -and
+                    $message.target.name -in @('mdcap', 'mdcap-app')) {
+                    $artifactPaths[$message.target.name] = $message.executable
+                }
             }
-        }
-    if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)." }
+        $cargoExit = $LASTEXITCODE
+    } finally {
+        $env:MDCAP_BUILD_ID = $previousBuildId
+    }
+    if ($cargoExit -ne 0) { throw "Cargo build failed ($cargoExit)." }
     & (Join-Path $PSScriptRoot 'third-party-notices.ps1') -Check
 
     $executables = @(foreach ($name in 'mdcap', 'mdcap-app') {

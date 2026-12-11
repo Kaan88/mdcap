@@ -110,6 +110,7 @@ pub enum Key {
     Copy,
     /// Save the selection and put the resulting file path on the clipboard.
     CopyFile,
+    Edit,
     /// Confirm with Save.
     Save,
     /// Pick a display or the whole desktop.
@@ -1127,7 +1128,7 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     ),
     (VK_P.0, MOD_CONTROL.0, Key::Unavailable("Pin")),
     (VK_T.0, MOD_CONTROL.0, Key::Unavailable("Recognise text")),
-    (VK_E.0, MOD_CONTROL.0, Key::Unavailable("Edit")),
+    (VK_E.0, MOD_CONTROL.0, Key::Edit),
     (VK_A.0, MOD_CONTROL.0, Key::Unavailable("Select text")),
     (VK_Z.0, MOD_CONTROL.0, Key::Unavailable("Undo")),
     (VK_Y.0, MOD_CONTROL.0, Key::Unavailable("Redo")),
@@ -1266,7 +1267,8 @@ mod tests {
         for vk in [VK_O, VK_S, VK_P, VK_A, VK_DELETE] {
             assert!(matches!(key(vk, 0), Some(Key::Unavailable(_))));
         }
-        for vk in [VK_P, VK_T, VK_E, VK_Z, VK_Y] {
+        assert_eq!(key(VK_E, MOD_CONTROL.0), Some(Key::Edit));
+        for vk in [VK_P, VK_T, VK_Z, VK_Y] {
             assert!(matches!(key(vk, MOD_CONTROL.0), Some(Key::Unavailable(_))));
         }
         assert!(matches!(key(VK_F, MOD_SHIFT.0), Some(Key::Unavailable(_))));

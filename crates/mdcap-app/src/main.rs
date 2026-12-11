@@ -45,7 +45,7 @@ fn main() {
         #[cfg(windows)]
         Some(mdcap_proto::args::RECOVER_RECORDINGS) => recovery::run(args),
         #[cfg(windows)]
-        Some("--selftest") => selftest::run(),
+        Some("--selftest") => selftest::run(args.next().as_deref()),
         #[cfg(windows)]
         Some("--gdi-bench") => selftest::gdi_bench(),
         #[cfg(windows)]

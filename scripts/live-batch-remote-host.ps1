@@ -452,6 +452,13 @@ try {
             Finish {
                 Remove-RequestTask $mainTask
                 Remove-RequestTask $restoreTask
+                # The worker ends what it started. Anything it journalled and could not end
+                # is ended here, by process id and creation time, with this side's rights.
+                $finished = Get-RunPath
+                if ($finished) {
+                    . (Join-Path $control 'host-restore.ps1')
+                    Stop-BatchJournalledProcesses $finished
+                }
             }
             StorageCleanup {
                 if (Get-RequestTask $mainTask) { throw 'The main task must stop before storage cleanup.' }

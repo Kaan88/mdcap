@@ -1047,6 +1047,11 @@ fn serve_inner<W: Effects>(
             return exit::FAILED;
         }
     };
+    // Lets the tray name this process if the control pipe ever stops accepting. Recording
+    // does not depend on it.
+    let _identity = mdcap_capture::publish_recorder_identity(&mutex)
+        .inspect_err(|error| eprintln!("record: identity not published: {error}"))
+        .ok();
     let mut server = match mdcap_capture::PipeServer::bind(&pipe) {
         Ok(server) => server,
         Err(error) => {

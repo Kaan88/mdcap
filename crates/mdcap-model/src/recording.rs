@@ -200,6 +200,10 @@ pub enum Command {
     Cancel {
         attempt: AttemptId,
     },
+    /// Cancel an unaccepted selection or stop it if Accept has already crossed.
+    StopSelection {
+        selection: Selection,
+    },
     SetDesired {
         selection: Selection,
         desired: DesiredState,
@@ -846,6 +850,15 @@ impl Recorder {
                     }
                     Cancelled => Ok(None),
                     _ => Err(IllegalTransition),
+                }
+            }
+            StopSelection { selection } => {
+                self.check_selection(selection)?;
+                if matches!(self.status.phase, Arming | Armed) {
+                    self.status.phase = Cancelled;
+                    Ok(Some(Effect::CancelTarget))
+                } else {
+                    self.set_desired(DesiredState::Stopped)
                 }
             }
             SetDesired { selection, desired } => {

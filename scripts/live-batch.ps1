@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Phase,
-    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c')][string[]]$Skip,
+    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c', 'product-record')][string[]]$Phase,
+    [ValidateSet('regression', 'r26', 'gpu-held', 'r19c', 'product-record')][string[]]$Skip,
     [ValidateNotNullOrEmpty()][string[]]$Only,
     [string]$Out,
     [switch]$DryRun,
@@ -12,22 +12,32 @@ param(
     [switch]$StorageOnly,
     [switch]$DesignHardware,
     [string]$R17Endpoint,
-    [string]$RequestControl
+    [string]$RequestControl,
+    [switch]$ProductRecordProfile,
+    [switch]$Interactive
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$estimates = [ordered]@{ regression = 32; r26 = 32; 'gpu-held' = 37; r19c = 5 }
+$estimates = [ordered]@{ regression = 32; r26 = 32; 'gpu-held' = 37; r19c = 5; 'product-record' = 9 }
 $selected = @($estimates.Keys | Where-Object {
     (!$Phase -or $_ -in $Phase) -and $_ -notin $Skip
 })
 $hardware = if ($DesignHardware) { 'DESIGN reference requested (see measured modes per stage)' } else { 'other hardware' }
+if ($ProductRecordProfile -and 'product-record' -notin $Phase) {
+    throw '-ProductRecordProfile requires -Phase product-record.'
+}
+if ($Interactive -and ($RequestControl -or !$ProductRecordProfile)) {
+    throw '-Interactive is for a local -Phase product-record -ProductRecordProfile run with an operator.'
+}
 . (Join-Path $PSScriptRoot 'live-batch-stages.ps1')
+. (Join-Path $PSScriptRoot 'live-batch-product-record.ps1')
 if (!$Restore -and !$Preflight) {
-    $regression = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
+    $inventory = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'live-batch-tests.csv') | Where-Object { !$_.Exclude })
+    $regression = @($inventory | Where-Object Scope -ne 'product-record')
     if ($Only) {
-        $stagePlan = @(Get-BatchStagePlan $selected $regression $Only)
+        $stagePlan = @(Get-BatchStagePlan $selected $inventory $Only)
         if (!$stagePlan.Count) { throw "No stages matched -Only $($Only -join ', ') in the selected phases." }
         $selected = @($selected | Where-Object { $_ -in $stagePlan.Phase })
     }
@@ -52,9 +62,22 @@ if ($DryRun) {
             r26 { 'native 10 min, four kill/recovery cases, editor, window, disk, idle, full decode; HDR this PC only' }
             'gpu-held' { 'THIS PC ONLY: A/B, BitBlt, D 2/60/600 s and display-off, AcquireOnly, warm tests' }
             r19c { 'controls x3, minimize, bar/pill screenshots at current scale, deferred editors' }
+            'product-record' { if ($Interactive) { 'scripted picker selftest and operator-driven default tray/hotkey route' } else { 'scripted picker selftest, then the default tray/hotkey route driven by synthetic input' } }
         }
         $minutes = if ($name -eq 'gpu-held' -and !$DesignHardware) { 0 } else { $estimates[$name] }
         '{0,-14} ~{1,2} min  {2}' -f $name, $minutes, $note
+        if ($name -eq 'product-record') {
+            if ($ProductRecordProfile) {
+                "  product-route cases ($(if ($Interactive) { 'operator' } else { 'unattended' })):"
+                Get-ProductRecordPlan -Interactive:$Interactive
+                '  Runs in this Windows profile and leaves it as found: it starts only without an mdcap library and without'
+                '  Videos\Screen Recordings, journals what it creates before creating it, and removes exactly that. A killed'
+                '  run is cleaned by -Restore <run>. No click or plain key is sent unless the expected window would receive it.'
+            } else {
+                '  product-route is skipped (REVIEW) without -ProductRecordProfile. Its unattended cases:'
+                Get-ProductRecordPlan
+            }
+        }
         $total += $minutes
     }
     if ($Only) {
@@ -168,6 +191,7 @@ try {
         throw 'Laptop build and intermediate files must both use the default target directory for this commit.'
     }
     $journalState = New-BatchJournal $run
+    Assert-BatchJournalRewrite $run $journalState
     [LiveBatchDesktop]::KeepAwake($true)
     $awake = $true
     $cargo = (Get-Command cargo.exe -ErrorAction Stop | Select-Object -First 1).Source
@@ -182,6 +206,15 @@ try {
         Invoke-BatchCommand $cargo (@('build', '--workspace') + $cargoFlags) -Cargo -TimeoutSeconds 5400
     } -Prerequisite
     if (!$build) { throw 'Release build failed. See build-release logs.' }
+    if ('product-record' -in $selected) {
+        # The picker self-test and the product route both need this account, inside the
+        # batch's command job, to start a recorder. Asked now, it fails in a second instead
+        # of after the stages that run before product-record.
+        $launch = Invoke-BatchStage 'preflight' 'recorder-launch' 0.1 {
+            Invoke-BatchCommand (Join-Path $targetDir 'release\mdcap-app.exe') @('--selftest', 'recorder_launch') -TimeoutSeconds 30
+        } -Prerequisite
+        if (!$launch) { throw 'This account cannot start a recorder from the batch. See preflight-recorder-launch logs. No stage was run.' }
+    }
 
     foreach ($name in $selected) {
         try { switch ($name) {
@@ -190,6 +223,7 @@ try {
                     Invoke-BatchCommand $cargo (@('test', '--workspace') + $cargoFlags) -Cargo -TimeoutSeconds 1200
                 } -Timing)
                 foreach ($entry in $regression) {
+                    if ($entry.Scope -eq 'main-window-hand') { continue }
                     if ($entry.Scope -eq 'gpu-held') {
                         if (Test-BatchStageSelected 'regression' $entry.Test $Only) {
                             Add-BatchRow 'regression' $entry.Test SKIPPED 'Covered by the gpu-held phase, this PC only' 0
@@ -212,6 +246,20 @@ try {
                 [void](Invoke-BatchStage 'r19c' 'deferred-editor' 2 {
                     Invoke-Evidence 'r19c-deferred' 180
                 } -Timing)
+            }
+            'product-record' {
+                foreach ($entry in $inventory | Where-Object Scope -eq 'product-record') {
+                    [void](Invoke-BatchStage 'product-record' $entry.Test 1 {
+                        Invoke-BatchCommand (Join-Path $targetDir 'release\mdcap-app.exe') @('--selftest', $entry.Test)
+                    })
+                }
+                [void](Invoke-BatchStage 'product-record' 'product-route' 0 {
+                    if ($ProductRecordProfile) {
+                        Invoke-ProductRecordRoute -Interactive:$Interactive
+                    } else {
+                        Set-StageOutcome REVIEW 'product-route was not run: it needs -ProductRecordProfile, in a profile without an mdcap library. See docs/live-batch.md.'
+                    }
+                })
             }
         } } catch {
             Add-BatchRow $name 'phase-error' FAIL $_.Exception.Message 0

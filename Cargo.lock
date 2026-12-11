@@ -1961,6 +1961,7 @@ dependencies = [
  "mdshared-ui",
  "png",
  "rav1d",
+ "raw-window-handle",
  "windows",
  "zune-core",
  "zune-jpeg",

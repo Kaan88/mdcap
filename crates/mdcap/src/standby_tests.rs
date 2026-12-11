@@ -127,6 +127,27 @@ fn a_cancelled_recording_pick_ends_cleanly_without_a_failure() {
 }
 
 #[test]
+fn recording_picks_use_standby_and_rearm_without_launching_an_editor() {
+    let mut m = ready_machine();
+    for (child, mode) in [(1, Mode::Record), (2, Mode::RecordLastRegion)] {
+        let shot = Shot { mode, ..shot(777) };
+        let out = m.step(Event::Hotkey(shot.clone()), child * 100);
+        assert_eq!(out[0], Action::Send(child, shot));
+        visible(&mut m, child * 100 + 10);
+        let out = done(&mut m, Outcome::RecordingStarted, child * 100 + 20);
+        assert_eq!(starts(&out), vec![child + 1]);
+        assert!(
+            !out.iter()
+                .any(|action| matches!(action, Action::StartRole(_)))
+        );
+        m.step(Event::Exited(child, 0), child * 100 + 25);
+        ready(&mut m, child * 100 + 30);
+        assert_eq!(m.word(), "ready");
+        assert_eq!(m.failures(), 0);
+    }
+}
+
+#[test]
 fn diagnostic_details_are_logged_without_marking_the_pick_failed() {
     let mut m = busy_machine();
     let child = cur(&m);
@@ -401,6 +422,33 @@ fn done_with_editor_or_pin_starts_the_role_with_its_arguments() {
     m.step(Event::Hotkey(shot(3)), 200);
     let out = done(&mut m, Outcome::Copied, 210);
     assert!(!out.iter().any(|a| matches!(a, Action::StartRole(_))));
+}
+
+#[test]
+fn thumbnail_edit_routes_only_after_the_shot_finishes() {
+    let mut machine = busy_machine();
+    let child = cur(&machine);
+    let edit = Event::Edit(child, "1000-0".into());
+    assert!(
+        !machine
+            .step(edit.clone(), 149)
+            .iter()
+            .any(|action| matches!(action, Action::StartRole(_)))
+    );
+    done(&mut machine, Outcome::Saved, 150);
+    let current = machine.current();
+    assert_eq!(
+        machine.step(edit.clone(), 151),
+        vec![Action::StartRole(Role::Editor("1000-0".into()))]
+    );
+    assert_eq!(machine.current(), current);
+    machine.step(Event::Exited(child, 0), 152);
+    assert!(
+        !machine
+            .step(edit, 153)
+            .iter()
+            .any(|action| matches!(action, Action::StartRole(_)))
+    );
 }
 
 #[test]
