@@ -19,10 +19,14 @@ pub struct History {
     pub entries: Vec<HistoryEntry>,
     /// Damaged lines in the whole journal, for the partial-history warning.
     pub damaged: usize,
+    /// The journal's stamp taken before it was read. A journal that still has this stamp is
+    /// the one this snapshot describes.
+    pub stamp: Option<JournalStamp>,
 }
 
 /// Lists captures in journal order, including unused screenshots and missing assets.
 pub fn history(root: &Path) -> io::Result<History> {
+    let stamp = journal_stamp(root)?;
     let replay = read_captures(root)?;
     let damaged = replay.damaged;
     let uncertain = replay.uncertain;
@@ -36,6 +40,7 @@ pub fn history(root: &Path) -> io::Result<History> {
         return Ok(History {
             entries: Vec::new(),
             damaged,
+            stamp,
         });
     }
     let mut directories = BTreeMap::new();
@@ -55,7 +60,11 @@ pub fn history(root: &Path) -> io::Result<History> {
             capture,
         })
         .collect();
-    Ok(History { entries, damaged })
+    Ok(History {
+        entries,
+        damaged,
+        stamp,
+    })
 }
 
 /// Resolves a capture absent from the window's current snapshot.
@@ -241,7 +250,7 @@ pub enum Output {
 pub enum ViewOnly {
     /// The overlay was closed without confirming a selection: this is the whole desktop.
     Unused,
-    /// A damaged journal record may have changed this capture's selection.
+    /// A damaged journal line was a selection or delete record of this very capture.
     JournalDamaged,
     /// An older mdcap took it and did not commit the desktop's origin to the journal, so the
     /// place of the crop inside the original rests on a file without a checksum.
@@ -258,10 +267,10 @@ impl std::fmt::Display for ViewOnly {
                 "a damaged journal record may have changed this screenshot's selection"
             }
             ViewOnly::UnverifiedOrigin => {
-                "an older mdcap took it without recording the desktop origin in the journal"
+                "taken by an earlier mdcap version; its position can't be verified"
             }
             ViewOnly::UnverifiedCorners => {
-                "an older mdcap took it without recording the selection's corner geometry"
+                "taken by an earlier mdcap version; its corner shape can't be verified"
             }
         })
     }
@@ -477,6 +486,8 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
 pub struct ScreenshotSource {
     entry: HistoryEntry,
     geometry: Provenance,
+    /// The flat copy the journal records for this capture, when that file exists.
+    flat_copy: Option<PathBuf>,
 }
 
 impl ScreenshotSource {
@@ -493,6 +504,32 @@ impl ScreenshotSource {
     /// Whether Copy and Save As are offered for these pixels.
     pub fn output(&self) -> Output {
         self.geometry.output
+    }
+
+    /// Why the picture is view-only, in words for the status line; `None` when it is not.
+    ///
+    /// A capture from an earlier mdcap version stays view-only because the place of its crop
+    /// cannot be verified. Its flat copy was written from the confirmed pixels at the time,
+    /// so when the journal records one and the file is still there, the reason says so and
+    /// names its folder.
+    pub fn view_only_reason(&self) -> Option<String> {
+        let Output::ViewOnly(reason) = self.geometry.output else {
+            return None;
+        };
+        let legacy = matches!(
+            reason,
+            ViewOnly::UnverifiedOrigin | ViewOnly::UnverifiedCorners
+        );
+        Some(match self.flat_copy.as_deref().filter(|_| legacy) {
+            Some(copy) => format!(
+                "{reason} \u{2014} the copy in {} is unaffected",
+                copy.parent().map_or_else(
+                    || copy.display().to_string(),
+                    |folder| folder.display().to_string()
+                )
+            ),
+            None => reason.to_string(),
+        })
     }
 }
 
@@ -580,6 +617,12 @@ pub fn load_screenshot(
         ScreenshotSource {
             entry: entry.clone(),
             geometry: source,
+            flat_copy: entry
+                .capture
+                .copied_to
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|copy| copy.is_absolute() && copy.is_file()),
         },
     ))
 }
@@ -841,7 +884,25 @@ mod tests {
             source.output(),
             Output::ViewOnly(ViewOnly::UnverifiedOrigin)
         );
-        assert!(refusal(&root, &source).contains("desktop origin"));
+        assert!(refusal(&root, &source).contains("position can't be verified"));
+        // The reason names the flat copy only when the journal records one that exists.
+        let plain = "taken by an earlier mdcap version; its position can't be verified";
+        assert_eq!(source.view_only_reason().as_deref(), Some(plain));
+        let copy = root.0.join("Screenshots").join("shot.png");
+        let mut exported = entry.clone();
+        exported.capture.copied_to = Some(copy.to_string_lossy().into_owned());
+        let (_, source) = load_screenshot(&exported, &|| Ok(())).unwrap();
+        assert_eq!(source.view_only_reason().as_deref(), Some(plain));
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(&copy, b"png").unwrap();
+        let (_, source) = load_screenshot(&exported, &|| Ok(())).unwrap();
+        assert_eq!(
+            source.view_only_reason().unwrap(),
+            format!(
+                "{plain} \u{2014} the copy in {} is unaffected",
+                copy.parent().unwrap().display()
+            )
+        );
         // A legacy selection of the whole original fixes the origin by containment: a moved
         // metadata origin no longer contains it.
         let whole = ["selection=-1,0,100,1", "selection_rounding=none"];
@@ -885,7 +946,7 @@ mod tests {
         fs::write(
             root.0.join("journal.txt"),
             format!(
-                "{}torn line without an id\n{}",
+                "{}used\t{old}\ttorn\n{}",
                 text(&shot_records(old, 4, true, &extras)),
                 text(&shot_records(new, 4, true, &extras)),
             ),
@@ -918,7 +979,27 @@ mod tests {
             .open(root.0.join("journal.txt"))
             .unwrap();
         writeln!(file, "another torn line").unwrap();
+        // A line that names no capture locks none.
+        assert!(verify_screenshot_output(&root.0, &source).is_ok());
+        writeln!(file, "starred\t{new}\ttorn").unwrap();
+        assert!(verify_screenshot_output(&root.0, &source).is_ok());
+        // A torn selection record of this very capture does.
+        writeln!(file, "used\t{new}\ttorn").unwrap();
         assert!(verify_screenshot_output(&root.0, &source).is_err());
+        drop(file);
+        // The repair removes the torn lines; both captures are whole again afterwards.
+        assert!(matches!(
+            repair_journal(&root.0).unwrap(),
+            Repair::Repaired { dropped: 4, .. }
+        ));
+        let repaired = super::history(&root.0).unwrap();
+        assert_eq!(repaired.damaged, 0);
+        for entry in &repaired.entries {
+            assert!(!entry.journal_uncertain);
+            let (_, source) = load_screenshot(entry, &|| Ok(())).unwrap();
+            assert_eq!(source.output(), Output::Allowed);
+            assert!(verify_screenshot_output(&root.0, &source).is_ok());
+        }
     }
 
     #[test]
@@ -1053,7 +1134,7 @@ mod tests {
             source.output(),
             Output::ViewOnly(ViewOnly::UnverifiedCorners)
         );
-        assert!(refusal(&root, &source).contains("corner geometry"));
+        assert!(refusal(&root, &source).contains("corner shape"));
 
         let confirmed = legacy_shot(
             &root,
@@ -1150,6 +1231,48 @@ mod tests {
                 .to_string()
                 .contains("no final selection")
         );
+    }
+
+    #[test]
+    fn a_selection_record_lost_without_a_trace_still_cannot_yield_other_pixels() {
+        // The newest `used` record was torn so badly that no id survives. The journal names
+        // no capture as uncertain, so the metadata cross-check has to carry this alone.
+        let root = Fixture::new();
+        let entry = shot(
+            &root,
+            100,
+            &["selection=10,0,1,1", "selection_rounding=none"],
+        );
+        let id = entry.capture.id;
+        // The capture was then re-cropped: the metadata has the new selection, the journal's
+        // record of it is unreadable.
+        let mut recropped = entry.clone();
+        recropped.capture.extras.used[0] = "selection=50,0,1,1".into();
+        write_meta(&recropped, "region=-1,0,100,1");
+        let path = root.0.join("journal.txt");
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "us").unwrap();
+        drop(file);
+        let damaged = history(&root.0).unwrap();
+        assert_eq!(damaged.damaged, 1);
+        assert!(!damaged.entries[0].journal_uncertain);
+        let error = picture_of(&damaged.entries[0]).unwrap_err().to_string();
+        assert!(error.contains("disagree"), "{error}");
+        // The same when the only `used` record is the lost one.
+        root.journal(&[created(id, 20, CaptureKind::Screenshot)]);
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(root.0.join("journal.txt"))
+            .unwrap();
+        writeln!(file, "us").unwrap();
+        drop(file);
+        assert!(picture_of(&history(&root.0).unwrap().entries[0]).is_err());
+        // And a repair does not turn either into pixels.
+        assert!(matches!(
+            repair_journal(&root.0).unwrap(),
+            Repair::Repaired { dropped: 1, .. }
+        ));
+        assert!(picture_of(&history(&root.0).unwrap().entries[0]).is_err());
     }
 
     #[test]

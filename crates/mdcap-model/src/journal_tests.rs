@@ -1,6 +1,6 @@
 use super::{
     CaptureKind, Finished, LineError, Record, VERSION, compact, decode_line, encode, header,
-    header_version, needs_newline_before_append, replay, with_checksum,
+    header_version, needs_newline_before_append, replay, with_checksum, without_damage,
 };
 use crate::ids::CaptureId;
 use std::collections::HashSet;
@@ -758,9 +758,50 @@ fn used(n: u64, extra: &[&str]) -> Record {
 }
 
 #[test]
-fn a_damaged_line_casts_doubt_only_on_the_captures_it_could_have_changed() {
-    // An unreadable line between two captures: the one before it may have been changed by it,
-    // the one created after it cannot have been.
+fn repair_drops_only_the_unreadable_lines_and_keeps_deleted_ids() {
+    let deleted = encode(&Record::Deleted {
+        id: id(2),
+        extra: vec![],
+    });
+    let text = format!(
+        "{}{}garbage\n{}{}{}future-kind\t9\tx\n{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1"])),
+        encode(&created(2, CaptureKind::Screenshot)),
+        deleted,
+        &encode(&created(3, CaptureKind::Screenshot))[..9],
+    );
+    let before = replay(&text);
+    assert_eq!(before.damaged, 2);
+    let repaired = without_damage(&text);
+    let after = replay(&repaired);
+    assert_eq!(after.damaged, 0);
+    assert_eq!(after.captures, before.captures);
+    assert_eq!(after.highest_id, before.highest_id);
+    assert_eq!(after.unknown_lines, before.unknown_lines);
+    // The deleted capture's records are still there, so its id cannot be handed out again.
+    assert!(repaired.contains(deleted.as_str()));
+    assert_eq!(after.highest_id, Some(id(2)));
+    // Every kept line is one of the original's, in order.
+    let mut original = text.lines();
+    assert!(repaired.lines().all(|kept| original.any(|line| line == kept)));
+    // A journal with no damage is returned as it was; one without a header gets one.
+    assert_eq!(without_damage(&repaired), repaired);
+    let headless = without_damage(&encode(&created(1, CaptureKind::Screenshot)));
+    assert_eq!(replay(&headless).version, Some(VERSION));
+    assert_eq!(replay(&headless).captures.len(), 1);
+}
+
+/// A record torn right after its id's tab: the word and the whole id are readable.
+fn after_id(line: &str) -> &str {
+    let word = line.find('\t').unwrap();
+    &line[..word + 1 + line[word + 1..].find('\t').unwrap() + 1]
+}
+
+#[test]
+fn a_damaged_line_without_a_readable_id_locks_no_capture() {
+    // One unreadable line must not make every earlier capture view-only for good.
     let text = format!(
         "{}{}{}garbage without an id\n{}{}",
         header(),
@@ -771,13 +812,49 @@ fn a_damaged_line_casts_doubt_only_on_the_captures_it_could_have_changed() {
     );
     let replayed = replay(&text);
     assert_eq!(replayed.damaged, 1);
-    assert_eq!(replayed.uncertain, HashSet::from([id(1)]));
+    assert!(replayed.uncertain.is_empty());
+}
+
+#[test]
+fn damage_in_a_record_that_cannot_change_pixels_locks_no_capture() {
+    for record in [
+        Record::Starred {
+            id: id(1),
+            starred: true,
+            extra: vec![],
+        },
+        Record::Annotated {
+            id: id(1),
+            annotated: true,
+            extra: vec![],
+        },
+        Record::Exported {
+            id: id(1),
+            path: "C:\\out\\a.png".into(),
+            extra: vec![],
+        },
+    ] {
+        let whole = encode(&record);
+        // Torn after the id's tab: the word and the id are both readable.
+        let torn = after_id(&whole);
+        let text = format!(
+            "{}{}{}{torn}\n",
+            header(),
+            encode(&created(1, CaptureKind::Screenshot)),
+            encode(&used(1, &["selection=0,0,1,1"])),
+        );
+        let replayed = replay(&text);
+        assert_eq!(replayed.damaged, 1, "{torn:?}");
+        assert!(replayed.uncertain.is_empty(), "{torn:?}");
+    }
 }
 
 #[test]
 fn a_later_intact_use_record_settles_earlier_damage() {
+    let whole = encode(&used(1, &["selection=0,0,9,9"]));
+    let torn = after_id(&whole);
     let text = format!(
-        "{}{}garbage\n{}",
+        "{}{}{torn}\n{}",
         header(),
         encode(&created(1, CaptureKind::Screenshot)),
         encode(&used(1, &["selection=0,0,1,1"])),
@@ -803,7 +880,7 @@ fn a_torn_record_that_still_names_its_capture_leaves_the_others_alone() {
     assert_eq!(replayed.damaged, 1);
     assert_eq!(replayed.uncertain, HashSet::from([id(1)]));
 
-    // Torn inside the id: it could have been any capture's record.
+    // Torn inside the id: nothing names a capture, so none is locked.
     let inside = &whole[..whole.find('\t').unwrap() + 5];
     let text = format!(
         "{}{}{}{}{inside}\n",
@@ -812,7 +889,7 @@ fn a_torn_record_that_still_names_its_capture_leaves_the_others_alone() {
         encode(&created(2, CaptureKind::Screenshot)),
         encode(&used(2, &["selection=0,0,2,2"])),
     );
-    assert_eq!(replay(&text).uncertain, HashSet::from([id(1), id(2)]));
+    assert!(replay(&text).uncertain.is_empty());
 }
 
 #[test]
