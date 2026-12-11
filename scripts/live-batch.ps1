@@ -70,6 +70,9 @@ if ($DryRun) {
             if ($ProductRecordProfile) {
                 "  product-route cases ($(if ($Interactive) { 'operator' } else { 'unattended' })):"
                 Get-ProductRecordPlan -Interactive:$Interactive
+                '  Runs in this Windows profile and leaves it as found: it starts only without an mdcap library and without'
+                '  Videos\Screen Recordings, journals what it creates before creating it, and removes exactly that. A killed'
+                '  run is cleaned by -Restore <run>. No click or plain key is sent unless the expected window would receive it.'
             } else {
                 '  product-route is skipped (REVIEW) without -ProductRecordProfile. Its unattended cases:'
                 Get-ProductRecordPlan
@@ -244,7 +247,7 @@ try {
                     if ($ProductRecordProfile) {
                         Invoke-ProductRecordRoute -Interactive:$Interactive
                     } else {
-                        Set-StageOutcome REVIEW 'product-route was not run: it needs -ProductRecordProfile in a disposable Windows profile. See docs/live-batch.md.'
+                        Set-StageOutcome REVIEW 'product-route was not run: it needs -ProductRecordProfile, in a profile without an mdcap library. See docs/live-batch.md.'
                     }
                 })
             }

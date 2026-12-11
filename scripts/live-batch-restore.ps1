@@ -1,3 +1,5 @@
+. (Join-Path $PSScriptRoot 'live-batch-product-profile.ps1')
+
 function Assert-PlainBatchPath([string]$Path) {
     # A journal scopes cleanup by name. Reject any existing reparse point on that path.
     $cursorPath = [IO.Path]::GetFullPath($Path)
@@ -27,7 +29,7 @@ function Lock-BatchUserSession {
 function Write-BatchJournal([string]$RunDirectory, $State) {
     $path = Join-Path $RunDirectory 'restore.json'
     $pending = "$path.pending"
-    $bytes = [Text.Encoding]::UTF8.GetBytes(($State | ConvertTo-Json -Depth 6))
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($State | ConvertTo-Json -Depth 8))
     $file = [IO.File]::Open($pending, 'Create', 'Write', 'None')
     try {
         $file.Write($bytes, 0, $bytes.Length)
@@ -168,6 +170,14 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
         try { Clear-BatchVhd $directory $entry } catch { $issues.Add("VHD $($entry.Mode): $($_.Exception.Message)") }
     }
     if (!$StorageOnly) {
+        # What the product route created in this user's profile (see
+        # live-batch-product-profile.ps1). A stage that cleaned up itself marked it done.
+        $product = $state.PSObject.Properties['Product']
+        if ($product -and $product.Value -and !$product.Value.Done) {
+            try {
+                foreach ($issue in @(Restore-ProductProfile $product.Value)) { $issues.Add("profile: $issue") }
+            } catch { $issues.Add("profile: $($_.Exception.Message)") }
+        }
         $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
         if (![LiveBatchDesktop]::InteractiveSession($session) -or [LiveBatchDesktop]::InputDesktop() -ne 'Default') {
             $issues.Add('Audio and cursor restoration require the original user on an unlocked interactive desktop')
@@ -188,7 +198,7 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
             } catch { $issues.Add("cursor: $($_.Exception.Message)") }
         }
     }
-    $detail = if ($issues.Count) { $issues -join '; ' } elseif ($StorageOnly) { 'disk cleanup complete; desktop restore is pending' } else { 'disk, audio and cursor restored' }
+    $detail = if ($issues.Count) { $issues -join '; ' } elseif ($StorageOnly) { 'disk cleanup complete; desktop and profile restore are pending' } else { 'disk, audio, cursor and profile restored' }
     [IO.File]::AppendAllText((Join-Path $directory 'restore-status.log'), ([DateTime]::UtcNow.ToString('o') + " $detail" + [Environment]::NewLine))
     if ($issues.Count) { throw $detail }
     if (!$StorageOnly) { [IO.File]::Move($journal, (Join-Path $directory 'restored.json')) }

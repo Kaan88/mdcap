@@ -364,18 +364,25 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
     try { [void](ConvertTo-ProductAbsolute 3440 0 $virtual) } catch { $outside = $true }
     Assert-Equal $outside $true 'a point off the desktop is refused'
 
-    $click = @(Get-ProductClickInputs 100 200 @(0, 0, 1920, 1080) 1)
-    Assert-Equal (($click | ForEach-Object Kind) -join ',') 'move,wait,button,wait,button' 'a click is move, press, release'
-    Assert-Equal "$($click[2].Button)$($click[2].Up) $($click[4].Button)$($click[4].Up)" '1False 1True' 'right button down then up'
+    $target = New-ProductExpect 'a fixture window' 4242 ([IntPtr]77) '#32768'
+    $click = @(Get-ProductClickInputs 100 200 @(0, 0, 1920, 1080) 1 $target)
+    Assert-Equal (($click | ForEach-Object Kind) -join ',') 'check,move,wait,press,wait,button' 'a click checks, moves, checks again as it presses, releases'
+    Assert-Equal "$($click[3].Button) $($click[3].SX),$($click[3].SY) $($click[5].Button)$($click[5].Up)" '1 100,200 1True' 'right button down at the checked point, then up'
+    Assert-Equal ([object]::ReferenceEquals($click[0].Expect, $target) -and [object]::ReferenceEquals($click[3].Expect, $target)) $true 'the check and the press carry the same expectation'
+    Assert-Equal (@($click | Where-Object { $_.Kind -eq 'button' -and !$_.Up }).Count) 0 'no button goes down unguarded'
+    $blind = $false
+    try { [void](Get-ProductClickInputs 100 200 @(0, 0, 1920, 1080) 0 $null) } catch { $blind = $true }
+    Assert-Equal $blind $true 'a click without an expected window cannot be built'
 
     $region = Get-ProductRegion @(1920, 1080)
     Assert-Equal "$($region.From -join ',') $($region.To -join ',')" '480,270 1440,810' 'the middle half of the primary display'
     $small = $false
     try { [void](Get-ProductRegion @(600, 400)) } catch { $small = $true }
     Assert-Equal $small $true 'a display too small for a take is refused'
-    $drag = @(Get-ProductDragInputs $region.From $region.To @(0, 0, 1920, 1080) 4)
-    $buttons = @($drag | Where-Object Kind -eq 'button')
-    Assert-Equal "$($buttons.Count) $($buttons[0].Up) $($buttons[1].Up)" '2 False True' 'one press and one release'
+    $drag = @(Get-ProductDragInputs $region.From $region.To @(0, 0, 1920, 1080) 4 $target)
+    $buttons = @($drag | Where-Object { $_.Kind -in 'press', 'button' })
+    Assert-Equal "$($buttons.Count) $($buttons[0].Kind) $($buttons[1].Kind)$($buttons[1].Up)" '2 press buttonTrue' 'one guarded press and one release'
+    Assert-Equal "$($drag[0].Kind) $($buttons[0].SX),$($buttons[0].SY)" 'check 480,270' 'the drag is checked before the pointer moves and pressed at its start'
     $moves = @($drag | Where-Object Kind -eq 'move')
     Assert-Equal $moves.Count 5 'the start and four moves'
     $end = ConvertTo-ProductAbsolute 1440 810 @(0, 0, 1920, 1080)
@@ -818,5 +825,384 @@ try {
 $manual = @(Get-BatchStagePlan @('regression', 'r26') $inventory @('*repeated-open'))
 Assert-Equal $manual.Count 1 'Manual evidence does not enter the ignored Rust test runner'
 Assert-Equal $manual[0].Phase 'r26' 'Only selects the main window hand check'
+
+& {
+    # D1. Guards: the decision is pure. A press goes only to the expected process, window and
+    # class; a plain key only to the expected process, or (for the picker, which never takes
+    # the foreground) only while the picker shows and the key is held as a hotkey.
+    function New-Seen([uint32]$ProcessId, [int]$Window, [int]$Root, [string]$Class, [string]$RootClass, [bool]$Taken = $false) {
+        $seen = New-Object 'LiveBatchInput+Seen'
+        $seen.ProcessId = $ProcessId; $seen.Window = [IntPtr]$Window; $seen.Root = [IntPtr]$Root
+        $seen.ClassName = $Class; $seen.RootClass = $RootClass; $seen.HotkeyTaken = $Taken
+        $seen
+    }
+    $menu = New-ProductExpect "the tray menu's 'Record'" 500 ([IntPtr]77) '#32768'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 500 77 77 '#32768' '#32768'), $menu)) $null 'the resident menu under the pointer'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 501 77 77 '#32768' '#32768'), $menu) -match 'another process \(expected process 500, found process 501') $true 'a menu of another process is refused, naming both'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 500 78 78 '#32768' '#32768'), $menu) -match 'not the expected window') $true 'another menu window of the same process is refused'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 500 77 77 'Button' 'Chrome_WidgetWin_1'), $menu) -match "not of class '#32768'") $true 'the wrong class is refused'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Object 'LiveBatchInput+Seen'), $menu) -match 'no window at the point') $true 'nothing at the point is refused'
+    $box = New-ProductExpect 'the mdcap message box' 500 ([IntPtr]90) '#32770'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 500 91 90 'Button' '#32770'), $box)) $null 'a button inside the expected message box'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 500 91 92 'Button' '#32770'), $box) -match 'not the expected window') $true 'a button of another message box is refused'
+    $overlay = Get-ProductPickerPointExpect 600
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 600 5 5 'mdcap frozen display' 'mdcap frozen display'), $overlay)) $null 'the picker overlay of this capture helper'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 600 5 5 'Notepad' 'Notepad'), $overlay) -match "not of class 'mdcap \*'") $true 'another window of the helper is not the overlay'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 601 5 5 'mdcap frozen display' 'mdcap frozen display'), $overlay) -match 'another process') $true 'the overlay of an older helper is refused'
+    Assert-Equal ([LiveBatchInput]::ClickRefusal((New-Seen 600 5 5 'x' 'x'), (New-Object 'LiveBatchInput+Expect')) -match 'names no process') $true 'an expectation without a process allows nothing'
+
+    $resident = New-ProductExpect 'the tray menu' 500
+    Assert-Equal ([LiveBatchInput]::KeyRefusal((New-Seen 500 10 10 'mdcap-resident' 'mdcap-resident'), $resident)) $null 'Escape while the resident holds the foreground'
+    Assert-Equal ([LiveBatchInput]::KeyRefusal((New-Seen 777 10 10 'Chrome_WidgetWin_1' 'Chrome_WidgetWin_1'), $resident) -match 'foreground window belongs to another process \(expected process 500, found process 777') $true 'Escape is not typed into another application'
+    Assert-Equal ([LiveBatchInput]::KeyRefusal((New-Object 'LiveBatchInput+Seen'), $resident) -match 'no foreground window') $true 'no foreground window, no key'
+    $picker = Get-ProductPickerKeyExpect 600
+    Assert-Equal $picker.Hotkey $true 'picker keys are checked as hotkeys'
+    Assert-Equal ([LiveBatchInput]::KeyRefusal((New-Seen 600 5 5 'mdcap frozen display' 'mdcap frozen display' $true), $picker)) $null 'Enter while the picker shows and holds it'
+    Assert-Equal ([LiveBatchInput]::KeyRefusal((New-Seen 600 5 5 'mdcap frozen display' 'mdcap frozen display' $false), $picker) -match 'would go to the foreground window') $true 'Enter that nobody holds as a hotkey is not sent'
+    Assert-Equal ([LiveBatchInput]::KeyRefusal((New-Object 'LiveBatchInput+Seen'), $picker) -match "shows no 'mdcap frozen display' window") $true 'no picker window, no key'
+    Assert-Equal ([LiveBatchInput]::KeyRefusal((New-Seen 601 5 5 'mdcap frozen display' 'mdcap frozen display' $true), $picker) -match 'process 600 shows no') $true 'another helper holding the key is not this picker'
+    $none = $false
+    try { [void](New-ProductExpect 'nobody' 0) } catch { $none = $true }
+    Assert-Equal $none $true 'an expectation needs a process'
+
+    # A plain key carries its guard on the key itself; a hotkey chord has none.
+    $enter = @(Get-ProductKeyInputs (ConvertFrom-ProductKeyText 'Enter') 40 $picker)
+    Assert-Equal (($enter | ForEach-Object Kind) -join ',') 'keydown,wait,key' 'a guarded key: checked press, hold, release'
+    Assert-Equal ([object]::ReferenceEquals($enter[0].Expect, $picker)) $true 'the press carries the expectation'
+    Assert-Equal (@(Get-ProductKeyInputs (ConvertFrom-ProductKeyText 'Win+Shift+R') | Where-Object Kind -eq 'keydown').Count) 0 'a hotkey chord is not foreground-checked'
+    $blind = $false
+    try { Send-ProductKey 'Enter' 'a step' $null } catch { $blind = $_.Exception.Message -match 'needs the process' }
+    Assert-Equal $blind $true 'a plain key without a receiver is never sent'
+}
+
+& {
+    # D1 and D5. A refused guard sends nothing after it, and whatever was pressed before is
+    # released in the finally, with every modifier the system still reports down.
+    $sent = [Collections.Generic.List[string]]::new()
+    $script:refuseAt = ''
+    function Invoke-ProductInputStep($One) {
+        $name = "$($One.Kind)$(if ($One.Kind -in 'key', 'button') { if ($One.Up) { '^' } else { 'v' } })$(if ($One.Kind -in 'key', 'keydown') { $One.Vk } elseif ($One.Kind -in 'press', 'button') { $One.Button })"
+        if ($One.Kind -eq $script:refuseAt) { throw 'Nothing was sent to the fixture: the foreground window belongs to another process.' }
+        if ($One.Kind -ne 'wait') { $sent.Add($name) }
+    }
+    $script:held = @()
+    function Get-ProductHeldModifiers { $script:held }
+    $expect = New-ProductExpect 'the fixture' 9
+
+    Send-ProductInputs (Get-ProductKeyInputs (ConvertFrom-ProductKeyText 'Win+Shift+R')) 'chord'
+    Assert-Equal ($sent -join ' ') 'keyv91 keyv16 keyv82 key^82 key^16 key^91' 'a chord that ran needs no extra release'
+
+    # The key of a modified chord is refused: the modifiers already down come back up.
+    $sent.Clear(); $script:refuseAt = 'keydown'
+    $message = ''
+    try { Send-ProductInputs (Get-ProductKeyInputs (ConvertFrom-ProductKeyText 'Ctrl+Shift+S') 40 $expect) 'save: Ctrl+Shift+S' } catch { $message = $_.Exception.Message }
+    Assert-Equal ($sent -join ' ') 'keyv17 keyv16 key^16 key^17' 'the refused key is never pressed and the modifiers are released, newest first'
+    Assert-Equal ($message -match '^save: Ctrl\+Shift\+S could not be sent\. Nothing was sent to the fixture') $true 'the error names the step and the refusal'
+
+    # A refused click: the pointer does not even move.
+    $sent.Clear(); $script:refuseAt = 'check'
+    $message = ''
+    try { Send-ProductInputs (Get-ProductClickInputs 10 10 @(0, 0, 100, 100) 0 $expect) 'menu: click' } catch { $message = $_.Exception.Message }
+    Assert-Equal $sent.Count 0 'a click whose target is not there sends nothing at all'
+    Assert-Equal ($message -match '^menu: click could not be sent') $true 'the refused click names its step'
+    # The target vanishes between the move and the press: no button goes down or up.
+    $sent.Clear(); $script:refuseAt = 'press'
+    try { Send-ProductInputs (Get-ProductClickInputs 10 10 @(0, 0, 100, 100) 0 $expect) 'menu: click' } catch { }
+    Assert-Equal ($sent -join ' ') 'check move' 'a press refused at the last moment leaves no button event'
+
+    # An exception in the middle of a drag releases the button; a modifier the system still
+    # reports down is released whatever the sequence did.
+    $sent.Clear(); $script:refuseAt = 'move-after-press'
+    function Invoke-ProductInputStep($One) {
+        if ($One.Kind -eq 'move' -and ($sent -contains 'press0')) { throw 'the display went away' }
+        if ($One.Kind -ne 'wait') { $sent.Add("$($One.Kind)$(if ($One.Kind -in 'press') { $One.Button })$(if ($One.Kind -eq 'button') { "^$($One.Button)" })$(if ($One.Kind -eq 'key') { "^$($One.Vk)" })") }
+    }
+    $script:held = @(0x5B, 0xA0)
+    try { Send-ProductInputs (Get-ProductDragInputs @(10, 10) @(50, 50) @(0, 0, 100, 100) 2 $expect) 'drag' } catch { }
+    Assert-Equal ($sent -join ' ') 'check move press0 button^0 key^91 key^160' 'the button is released, then every held modifier'
+
+    # The release sequence on its own.
+    $chord = @(Get-ProductKeyInputs (ConvertFrom-ProductKeyText 'Ctrl+Alt+Shift+F10'))
+    $release = @(Get-ProductReleaseInputs $chord 3)
+    Assert-Equal (($release | ForEach-Object { "$($_.Vk)$($_.Up)" }) -join ' ') '16True 18True 17True' 'three modifiers down, released in reverse'
+    Assert-Equal @(Get-ProductReleaseInputs $chord $chord.Count).Count 0 'a completed chord leaves nothing down'
+    Assert-Equal @(Get-ProductReleaseInputs $chord 0).Count 0 'nothing sent, nothing to release'
+    $mixed = @(Get-ProductReleaseInputs $chord 4 @(0x5B, 0x11))
+    Assert-Equal (($mixed | ForEach-Object Vk) -join ',') '121,16,18,17,91' 'held modifiers are added once, after what the sequence pressed'
+    Assert-Equal (@($mixed | Where-Object { !$_.Up }).Count) 0 'a release sequence only releases'
+}
+
+& {
+    # D3. The helper window is a child of the batch with a title of its own.
+    $script = Get-ProductHelperScript 'mdcap batch target 0123abcd'
+    Assert-Equal ($script -match "\.Text = 'mdcap batch target 0123abcd'") $true 'the form carries the unique title'
+    Assert-Equal ($script -match "WriteLine\('window=' \+ \`$form\.Handle\.ToInt64\(\)\)") $true 'the child reports its window handle'
+    Assert-Equal ($script -match 'notepad') $false 'no borrowed application'
+    $injected = $false
+    try { [void](Get-ProductHelperScript "x'; Remove-Item C:\ -Recurse; '") } catch { $injected = $true }
+    Assert-Equal $injected $true 'a title cannot carry script'
+    Assert-Equal (ConvertFrom-ProductHelperReport 'window=197862').ToInt64() 197862 'the reported handle'
+    foreach ($bad in '', 'window=0', 'window=abc', 'hwnd=5', 'window=5 extra') {
+        $refused = $false
+        try { [void](ConvertFrom-ProductHelperReport $bad) } catch { $refused = $true }
+        Assert-Equal $refused $true "helper report '$bad' is refused"
+    }
+}
+
+& {
+    # D6 and D7, with the process functions replaced.
+    $WarningPreference = 'SilentlyContinue'
+    $calls = [Collections.Generic.List[string]]::new()
+    $script:createdNow = 5000
+    function Get-ProductProcessCreated($ProcessId) { $script:createdNow }
+    function Suspend-ProductProcess($ProcessId, $Created) {
+        if ($Created -ne 5000) { throw "Process $ProcessId is not the process that was identified; refusing to suspend it." }
+        $calls.Add("suspend $ProcessId@$Created")
+    }
+    $driver = [pscustomobject]@{ Known = @{}; Profile = $null; Suspended = $null; Resident = 'fixture\mdcap.exe'; Process = $null }
+
+    # The recorder's creation time is read once, when it is first seen.
+    $first = Register-ProductProcess $driver 'recorder' 24
+    $script:createdNow = 9999   # the id was reused since
+    Assert-Equal (Register-ProductProcess $driver 'recorder' 24).Created 5000 'a later look does not replace the first identity'
+    $take = [pscustomobject]@{ ProcessId = [uint32]24; Created = $first.Created }
+    Suspend-ProductRecorder $driver $take
+    Assert-Equal ($calls -join ',') 'suspend 24@5000' 'the suspend carries the identity first seen, not one read just before'
+    Assert-Equal "$($driver.Suspended.ProcessId)@$($driver.Suspended.Created)" '24@5000' 'what was suspended is remembered for the resume'
+    $driver.Suspended = $null
+    $stale = [pscustomobject]@{ ProcessId = [uint32]24; Created = [long]4999 }
+    $refused = ''
+    try { Suspend-ProductRecorder $driver $stale } catch { $refused = $_.Exception.Message }
+    Assert-Equal ($refused -match 'refusing to suspend') $true 'another process under the id is not suspended'
+    Assert-Equal $driver.Suspended $null 'and nothing is recorded as suspended'
+
+    # The second start: only while the original resident lives.
+    function New-FixtureProcess([int]$Id, [bool]$Exited, [bool]$HandsOver) {
+        $process = [pscustomobject]@{ Id = $Id; HasExited = $Exited; HandsOver = $HandsOver }
+        $process | Add-Member ScriptMethod WaitForExit { param($Timeout) $this.HandsOver } -PassThru
+    }
+    $script:copies = 0
+    $script:copy = New-FixtureProcess 71 $false $true
+    function Start-ProductResidentCopy($Resident) { $script:copies++; $script:copy }
+    $driver.Process = New-FixtureProcess 22 $true $true
+    $message = ''
+    try { Invoke-ProductSecondStart $driver 'menu' } catch { $message = $_.Exception.Message }
+    Assert-Equal "$($script:copies) $($message -match 'no longer running')" '0 True' 'no second start when the resident is gone'
+    $driver.Process = New-FixtureProcess 22 $false $true
+    Invoke-ProductSecondStart $driver 'menu'
+    Assert-Equal "$($script:copies) $($driver.Known.Count)" '1 1' 'a second start that hands over leaves nothing to clean'
+    # The copy does not exit: it became a resident. It is recorded for cleanup and the step fails.
+    $script:copy = New-FixtureProcess 72 $false $false
+    $script:createdNow = 7200
+    $message = ''
+    try { Invoke-ProductSecondStart $driver 'menu' } catch { $message = $_.Exception.Message }
+    Assert-Equal ($message -match 'did not hand the menu request') $true 'a second start that stays fails the step'
+    Assert-Equal "$($driver.Known['resident-copy 72'].ProcessId)@$($driver.Known['resident-copy 72'].Created)" '72@7200' 'and is remembered by id and creation time'
+}
+
+& {
+    # D2 and D7. Cleanup closes the main windows it opened, ends what will not close by its
+    # first-seen identity, and ends a second start that became a resident.
+    $WarningPreference = 'SilentlyContinue'
+    $steps = [Collections.Generic.List[string]]::new()
+    $library = $PSScriptRoot
+    $canonical = [LiveBatchTree]::CanonicalDirectory($library)
+    $app = 'fixture\mdcap-app.exe'
+    $script:alive = @{ 31 = $true; 32 = $true }
+    function Start-Sleep { }
+    function Read-Host($Prompt) { throw 'the unattended path asked an operator' }
+    function Get-CimInstance {
+        [CmdletBinding()] param($ClassName, $Filter)
+        foreach ($id in 31, 32) {
+            if ($script:alive[$id]) { [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = '"' + $app + '" "ui" "--library" "' + $canonical + '"'; ProcessId = $id } }
+        }
+        # Never this run's: another library, another executable, another session.
+        [pscustomobject]@{ SessionId = 3; ExecutablePath = $app; CommandLine = '"' + $app + '" "ui" "--library" "' + (Split-Path -Parent $canonical) + '"'; ProcessId = 41 }
+        [pscustomobject]@{ SessionId = 3; ExecutablePath = 'other\mdcap-app.exe'; CommandLine = '"x" "ui"'; ProcessId = 42 }
+        [pscustomobject]@{ SessionId = 4; ExecutablePath = $app; CommandLine = '"' + $app + '" "ui"'; ProcessId = 43 }
+    }
+    function Get-ProductProcessCreated($ProcessId) { 1000 + $ProcessId }
+    function Get-ProductProcessWindows($ProcessId) { @("w$ProcessId-a", "w$ProcessId-b") }
+    function Close-ProductWindow($Window) {
+        $steps.Add("close $Window")
+        if ($Window -eq 'w31-b') { $script:alive[31] = $false }   # 31 closes; 32 ignores the request
+    }
+    function Test-ProductProcess($ProcessId, $Created) { [bool]$script:alive[[int]$ProcessId] -and $Created -eq 1000 + $ProcessId -or ($ProcessId -eq 72 -and $Created -eq 7200) }
+    function Stop-ProductProcess($ProcessId, $Created) { $steps.Add("end $ProcessId@$Created"); $script:alive[[int]$ProcessId] = $false }
+    function Resume-ProductProcess($ProcessId, $Created) { }
+    function Invoke-BatchCommand($Exe, $Arguments) { $steps.Add('--quit'); $script:fixtureResident.HasExited = $true }
+    $script:fixtureResident = [pscustomobject]@{ HasExited = $false; Id = 22 }
+    $script:fixtureResident | Add-Member ScriptMethod WaitForExit { param($Timeout) $this.HasExited }
+    $known = @{
+        'main-window 31' = [pscustomobject]@{ Role = 'main-window'; ProcessId = [uint32]31; Created = [long]1031 }
+        'main-window 32' = [pscustomobject]@{ Role = 'main-window'; ProcessId = [uint32]32; Created = [long]1032 }
+        'resident-copy 72' = [pscustomobject]@{ Role = 'resident-copy'; ProcessId = [uint32]72; Created = [long]7200 }
+    }
+    Stop-ProductRecordUnattended $script:fixtureResident 3 'fixture\mdcap.exe' $app $library $null 0 0 -Known $known
+    Assert-Equal (($steps | Where-Object { $_ -like 'close *' }) -join ',') 'close w31-a,close w31-b,close w32-a,close w32-b' 'every window of the main windows of this run is asked to close'
+    Assert-Equal ($steps -contains 'end 32@1032') $true 'a main window that stays is ended by its first-seen identity'
+    Assert-Equal ($steps -contains 'end 31@1031') $false 'a main window that closed is not ended'
+    Assert-Equal (@($steps | Where-Object { $_ -match '^(close w4|end 4)' }).Count) 0 'main windows of another library, executable or session are never touched'
+    Assert-Equal ([Array]::IndexOf($steps.ToArray(), 'end 32@1032') -lt [Array]::IndexOf($steps.ToArray(), '--quit')) $true 'the windows are closed before the resident is asked to quit'
+    Assert-Equal $steps[-1] 'end 72@7200' 'a second start that became a resident is ended last, by identity'
+}
+
+& {
+    # D4. The profile journal: what the run created is removed, nothing else is, and a killed
+    # run is cleaned from the journal alone.
+    $WarningPreference = 'SilentlyContinue'
+    $base = Join-Path ([IO.Path]::GetTempPath()) ('mdcap-batch-profile-' + [guid]::NewGuid().ToString('N'))
+    $ended = [Collections.Generic.List[string]]::new()
+    function Test-ProductProcess($ProcessId, $Created) { $ProcessId -ne 99 }
+    function Stop-ProductProcess($ProcessId, $Created) { $ended.Add("$ProcessId@$Created") }
+    function Remove-ProductIconKey($Name, $Resident) { $ended.Add("key $Name") }
+    function New-Layout([string]$Name) {
+        $at = Join-Path $base $Name
+        [pscustomobject]@{
+            Local = Join-Path $at 'local\mdcap'; Roaming = Join-Path $at 'roaming\mdcap'
+            Library = Join-Path $at 'local\mdcap\library'; Exports = Join-Path $at 'videos\Screen Recordings'
+            Screens = Join-Path $at 'pictures\Screenshots'
+        }
+    }
+    function New-Journal($Layout) { New-ProductProfileJournal $Layout.Local $Layout.Roaming $Layout.Library $Layout.Exports $Layout.Screens }
+    function Write-Bytes([string]$Path, [string]$Text) {
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $Path))
+        [IO.File]::WriteAllBytes($Path, [Text.Encoding]::UTF8.GetBytes($Text))
+    }
+    # What a run leaves: a library with two captures, a log, keys, a Videos copy, a flat copy.
+    function Invoke-FixtureRun($Layout, $Journal) {
+        $keys = [Text.Encoding]::UTF8.GetBytes("Ctrl+Alt+Shift+F10 = record`r`n")
+        $keysFile = Join-Path $Layout.Roaming 'keys.txt'
+        Add-ProductJournalFile $Journal 'keys' $keysFile ([string]$keys.Length) (Get-ProductBytesHash $keys)
+        [void][IO.Directory]::CreateDirectory($Layout.Roaming)
+        [IO.File]::WriteAllBytes($keysFile, $keys)
+        Add-ProductJournalProcess $Journal 'resident' 22 1022
+        Add-ProductJournalProcess $Journal 'recorder' 24 1024
+        Add-ProductJournalProcess $Journal 'helper-window' 99 1099
+        Write-Bytes (Join-Path $Layout.Library 'journal.txt') "mdcap-journal 1`tx`ncreated`t0001`t1`tscreenshot`ncreated`t0002`t2`trecording`nfinished`t0002`t9`n"
+        Write-Bytes (Join-Path $Layout.Library '2026\12\11\000001-0002\clip.mp4') 'clip'
+        Write-Bytes (Join-Path $Layout.Library 'log\main-window-31.txt') 'selected=0002'
+        Write-Bytes (Join-Path $Layout.Local 'log\resident.log') 'start'
+        Write-Bytes (Join-Path $Layout.Exports 'take 1.mp4') 'clip'
+        Write-Bytes (Join-Path $Layout.Screens 'shot 1.png') 'png'
+    }
+    try {
+        # 1. A complete run in a profile that had none of mdcap's folders.
+        $layout = New-Layout 'fresh'
+        Write-Bytes (Join-Path $layout.Screens 'holiday.png') 'mine'
+        $journal = New-Journal $layout
+        Assert-Equal "$($journal.Library.Existed) $($journal.Exports.Existed) $($journal.Screenshots.Existed) $($journal.Roots[0].Existed)" 'False False True False' 'what existed is recorded before anything is created'
+        Invoke-FixtureRun $layout $journal
+        Update-ProductProfileJournal $journal @('holiday.png')
+        Assert-Equal (($journal.CaptureIds | Sort-Object) -join ',') '0001,0002' 'the library captures are journalled'
+        Assert-Equal ((@($journal.Files | ForEach-Object Kind) | Sort-Object) -join ',') 'keys,screenshot-copy,videos-copy' 'the keys file, the Videos copy and the flat screenshot copy are journalled'
+        Assert-Equal (Test-ProductJournalHasFile $journal (Join-Path $layout.Screens 'holiday.png')) $false 'a picture that was there before is never journalled'
+        # The journal survives the batch's restore.json: restore from the parsed copy alone.
+        $parsed = ($journal | ConvertTo-Json -Depth 8) | ConvertFrom-Json
+        $issues = @(Restore-ProductProfile $parsed)
+        Assert-Equal ($issues -join '; ') '' 'a killed run is cleaned from the journal alone'
+        Assert-Equal ($ended -join ',') '22@1022,24@1024' 'leftover processes are ended by id and creation time; one that is gone is not'
+        foreach ($gone in $layout.Local, $layout.Roaming, $layout.Exports, (Join-Path $layout.Screens 'shot 1.png')) {
+            Assert-Equal (Test-Path -LiteralPath $gone) $false "removed: $gone"
+        }
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $layout.Screens 'holiday.png'))) 'mine' 'the picture that was there before is untouched'
+        Assert-Equal (Test-Path -LiteralPath (Split-Path -Parent $layout.Local)) $true 'folders above mdcap''s own are never removed'
+        Assert-Equal @(Restore-ProductProfile $parsed).Count 0 'restoring twice changes nothing'
+
+        # 2. Bytes changed since the run wrote them: left in place and reported.
+        $layout = New-Layout 'changed'
+        $journal = New-Journal $layout
+        Invoke-FixtureRun $layout $journal
+        Update-ProductProfileJournal $journal @()
+        Write-Bytes (Join-Path $layout.Roaming 'keys.txt') "PrintScreen = select`r`n"          # the owner edited it
+        [IO.File]::AppendAllText((Join-Path $layout.Exports 'take 1.mp4'), 'more')
+        Write-Bytes (Join-Path $layout.Exports 'my own clip.mp4') 'not the run''s'               # appeared after the last journal update
+        $issues = @(Restore-ProductProfile (($journal | ConvertTo-Json -Depth 8) | ConvertFrom-Json))
+        Assert-Equal (@($issues | Where-Object { $_ -match 'keys\.txt changed since the run wrote it; left in place' }).Count) 1 'the edited keys file is reported'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $layout.Roaming 'keys.txt'))) "PrintScreen = select`r`n" 'and left exactly as edited'
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $layout.Exports 'take 1.mp4')) $true 'a changed copy is left'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $layout.Exports 'my own clip.mp4'))) 'not the run''s' 'a file the journal does not name is never removed'
+        Assert-Equal (@($issues | Where-Object { $_ -match 'Screen Recordings holds 2 item\(s\) the run did not record; left in place' }).Count) 1 'the folder that is not empty stays and is reported'
+        Assert-Equal (Test-Path -LiteralPath $layout.Library) $false 'the library the run created whole is still removed'
+
+        # 3. Folders that existed before: nothing of theirs is removed.
+        $layout = New-Layout 'existing'
+        Write-Bytes (Join-Path $layout.Local 'log\resident.log') "old line`r`n"
+        Write-Bytes (Join-Path $layout.Local 'settings.txt') 'theme=dark'
+        [void][IO.Directory]::CreateDirectory((Join-Path $layout.Local 'empty-before'))
+        Write-Bytes (Join-Path $layout.Roaming 'notes.txt') 'keep'
+        Write-Bytes (Join-Path $layout.Exports 'older take.mp4') 'older'
+        $journal = New-Journal $layout
+        Assert-Equal "$($journal.Roots[0].Existed) $($journal.Roots[0].Files.Count) $($journal.Exports.Existed)" 'True 2 True' 'the folders and files that exist are snapshotted'
+        $keys = [Text.Encoding]::UTF8.GetBytes('k')
+        Add-ProductJournalFile $journal 'keys' (Join-Path $layout.Roaming 'keys.txt') '1' (Get-ProductBytesHash $keys)
+        [IO.File]::WriteAllBytes((Join-Path $layout.Roaming 'keys.txt'), $keys)
+        [IO.File]::AppendAllText((Join-Path $layout.Local 'log\resident.log'), "run line`r`n")     # the resident appends
+        Write-Bytes (Join-Path $layout.Local 'log\shot-1.log') 'new'
+        Write-Bytes (Join-Path $layout.Local 'cache\warm\marker') 'new'
+        Write-Bytes (Join-Path $layout.Local 'settings.txt') 'theme=lite'                          # rewritten, not appended
+        Write-Bytes (Join-Path $layout.Library 'journal.txt') "created`t0007`t1`tscreenshot`n"
+        Write-Bytes (Join-Path $layout.Exports 'new take.mp4') 'new'
+        Update-ProductProfileJournal $journal @()
+        Assert-Equal (Test-ProductJournalHasFile $journal (Join-Path $layout.Exports 'new take.mp4')) $false 'copies in a Videos folder that existed before are not claimed'
+        $issues = @(Restore-ProductProfile (($journal | ConvertTo-Json -Depth 8) | ConvertFrom-Json))
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $layout.Local 'log\resident.log'))) "old line`r`n" 'a log that only grew is cut back to its old bytes'
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $layout.Local 'log\shot-1.log')) $false 'a file that was not there before is removed'
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $layout.Local 'cache')) $false 'folders the run made are removed when empty'
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $layout.Local 'empty-before')) $true 'an empty folder that was there before stays'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $layout.Local 'settings.txt'))) 'theme=lite' 'a pre-existing file that was rewritten is not touched'
+        Assert-Equal (@($issues | Where-Object { $_ -match 'settings\.txt existed before the run and its contents changed' }).Count) 1 'and is reported'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $layout.Roaming 'notes.txt'))) 'keep' 'the roaming folder keeps what it had'
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $layout.Roaming 'keys.txt')) $false 'the keys file the run wrote is removed from the folder that existed'
+        Assert-Equal (@([IO.Directory]::GetFiles($layout.Exports)).Count) 2 'a Videos folder that existed before is left entirely alone'
+        Assert-Equal (Test-Path -LiteralPath $layout.Library) $false 'the library the run created is removed'
+        # A library that existed before the run is never removed, whatever the journal lists.
+        Write-Bytes (Join-Path $layout.Library 'journal.txt') "created`t0007`t1`tscreenshot`n"
+        $old = New-Journal $layout
+        Assert-Equal $old.Library.Existed $true 'an existing library is recorded as existing'
+        $old.CaptureIds = @('0007')
+        [void](Restore-ProductProfile $old)
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $layout.Library 'journal.txt')) $true 'a library that existed before is never removed'
+
+        # 4. The library holds a capture the run did not record (mdcap was used after a
+        # killed run): the library and mdcap's folders are left whole.
+        $layout = New-Layout 'used'
+        $journal = New-Journal $layout
+        Invoke-FixtureRun $layout $journal
+        Update-ProductProfileJournal $journal @()
+        [IO.File]::AppendAllText((Join-Path $layout.Library 'journal.txt'), "created`t0003`t3`tscreenshot`n")
+        Write-Bytes (Join-Path $layout.Local 'log\later.log') 'later'
+        $issues = @(Restore-ProductProfile (($journal | ConvertTo-Json -Depth 8) | ConvertFrom-Json))
+        Assert-Equal (@($issues | Where-Object { $_ -match 'holds 1 capture\(s\) the run did not record \(first: 0003\)' }).Count) 1 'an unrecorded capture is reported'
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $layout.Library '2026\12\11\000001-0002\clip.mp4')) $true 'the library stays whole'
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $layout.Local 'log\later.log')) $true 'and so does everything around it'
+
+        # A changed keys file in a folder that existed is not swept as "new" by the folder pass.
+        $layout = New-Layout 'kept'
+        Write-Bytes (Join-Path $layout.Roaming 'notes.txt') 'keep'
+        $journal = New-Journal $layout
+        Add-ProductJournalFile $journal 'keys' (Join-Path $layout.Roaming 'keys.txt') '1' (Get-ProductBytesHash ([byte[]]@(107)))
+        Write-Bytes (Join-Path $layout.Roaming 'keys.txt') 'edited by the owner'
+        [void](Restore-ProductProfile $journal)
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $layout.Roaming 'keys.txt'))) 'edited by the owner' 'a journalled file that changed survives both passes'
+
+        # A journal of another version is not acted on.
+        $other = New-Journal (New-Layout 'version')
+        $other.Version = 2
+        Assert-Equal (@(Restore-ProductProfile $other) -join '') 'the profile journal has version 2' 'an unknown journal version changes nothing'
+    } finally {
+        if (Test-Path -LiteralPath $base) { [LiveBatchTree]::Remove($base) }
+    }
+
+    # The notification-icon settings key Explorer adds for this resident.
+    $after = @(
+        [pscustomobject]@{ Name = '100'; ExecutablePath = 'C:\Windows\explorer.exe' }
+        [pscustomobject]@{ Name = '200'; ExecutablePath = 'D:\repo\target\release\mdcap.exe' }
+        [pscustomobject]@{ Name = '300'; ExecutablePath = 'd:\repo\target\release\MDCAP.exe' }
+        [pscustomobject]@{ Name = '400'; ExecutablePath = 'C:\Program Files\mdcap\mdcap.exe' }
+    )
+    Assert-Equal ((Select-ProductNewIconKeys @('100', '200') $after 'D:\repo\target\release\mdcap.exe') -join ',') '300' 'only a key that is new and names this exact resident'
+    Assert-Equal @(Select-ProductNewIconKeys @('100', '200', '300') $after 'D:\repo\target\release\mdcap.exe').Count 0 'a key that was there before is never removed'
+}
 
 "Live batch unit checks passed in PowerShell $($PSVersionTable.PSVersion)."

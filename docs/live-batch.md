@@ -88,9 +88,11 @@ stages cover recorder controls, deferred editors and failure paths.
 
 The `product-route` stage starts the built resident with ordinary startup
 arguments in the signed-in profile and drives it without an operator. It
-needs a fresh disposable Windows account (no mdcap library and no
-`Videos\Screen Recordings` yet), an unlocked desktop, and ffmpeg and
-ffprobe. Keep test environment overrides cleared.
+runs in the owner's real profile and leaves it as it found it (see
+[The profile contract](#the-profile-contract)). It needs a profile with no
+mdcap library and no `Videos\Screen Recordings` folder yet, an unlocked
+desktop with nobody using it, and ffmpeg and ffprobe. Keep test environment
+overrides cleared.
 
 ```powershell
 .\scripts\live-batch.ps1 -Phase product-record -DryRun
@@ -103,9 +105,71 @@ The dry run lists the cases and how each is driven. `-Interactive` keeps the
 earlier operator flow: the same cases and assertions, with a prompt per case
 instead of synthetic input, and it always ends REVIEW.
 
+#### The profile contract
+
+The stage refuses to start when `%LOCALAPPDATA%\mdcap\library` or
+`Videos\Screen Recordings` exists, so its takes are never mixed with real
+ones. Before it creates anything it writes a journal into the run's
+`restore.json` (the `Product` object) and keeps it current after every case:
+
+| Journalled | When | Removed at the end |
+|---|---|---|
+| `%APPDATA%\mdcap\keys.txt`, if the stage writes it | Before it is written, with the length and SHA-256 it will have | Only while it still has those bytes |
+| The test library | Before the resident starts, as "did not exist"; its capture ids after every case | Whole, only if it did not exist before and holds no capture the run did not record |
+| Each `Videos\Screen Recordings` copy | After the case that made it, with length and SHA-256 | Only while unchanged; the folder only when the run created it and it is empty |
+| Each flat screenshot copy in `Pictures\Screenshots` | After the case, if it was not there at the start and was created during the run | Only while unchanged; nothing that was there before is listed |
+| `%LOCALAPPDATA%\mdcap` and `%APPDATA%\mdcap` | A snapshot of every file (length, SHA-256) and folder that exists at the start | New files are removed, a file that only grew (the resident log) is cut back to its old bytes, a file that changed otherwise is left and reported; a folder goes only if the run made it and it is empty |
+| The notification-icon settings key Explorer adds for this `mdcap.exe` (`HKCU\Control Panel\NotifyIconSettings`) | After the resident shows its icon, if the key is new and names this executable | Only while it still names it |
+| The resident, each recorder, main window, the helper-window child, a second start that stayed | When first seen, by process id and creation time | Ended only by that identity |
+
+Nothing is removed by pattern, and a folder or file that existed before the
+run is never removed. What cannot be put back (a file changed since, a
+library holding a capture the run did not record) is left in place, listed
+in `product-route\profile-restore.txt`, and fails the stage. The journal
+then stays in `restore.json`: `live-batch.ps1 -Restore <run>` reads it and
+does the same clean-up, which is also how a killed run is cleaned (the batch
+runs it at its own end too, and the next batch refuses to start while it is
+pending). The stage keeps the library's `journal.txt` with its evidence
+before removing the library.
+
+Not restored: the clipboard (a screenshot case copies to it) and the pointer
+position during the run (the batch restores the pointer at its end). The
+stage changes no other registry value: the Windows-keys message box is
+always answered Cancel.
+
+#### Guards on synthetic input
+
+No button is pressed and no plain key is typed blind. In the same native call
+that sends, `[LiveBatchInput]` checks:
+
+- **A click or drag press**: `WindowFromPoint` at the target must belong to
+  the expected process, and to the expected window or class where the step
+  knows it: the taskbar (`Shell_TrayWnd`) for the tray icon, the resident's
+  popup (`#32768`, by handle) for a menu item, the resident's message box
+  (`#32770`, by handle) for its buttons, the capture helper's overlay
+  (`mdcap *`, the standby process of `--status`) in the picker, and the
+  recorder's controls window (by handle) for Pause and Stop. The target is
+  checked before the pointer moves and again as the button goes down.
+- **A plain key to the tray menu or a message box**: the foreground window
+  must belong to the resident. If it does not, Escape is not typed; the menu
+  is closed by a message to the resident's window instead.
+- **Enter, Escape and F in the picker**: the picker never takes the
+  foreground (that is the product's rule), so the foreground window says
+  nothing about it. The picker receives these keys as hotkeys it registers
+  while it shows. The key is sent only if the capture helper shows its
+  overlay *and* the key is held as a registered hotkey at that moment; a key
+  nobody holds would go to the foreground application and is not sent.
+- **Hotkey chords** (Record, RecordLastRegion, Select) are not
+  foreground-checked: Windows delivers them to whoever registered them.
+
+A refused step fails with its name, what it expected and what it found, and
+sends nothing. Whatever a sequence pressed is released in a `finally`,
+followed by every modifier the system still reports down.
+
 **Keys.** When the profile has no `%APPDATA%\mdcap\keys.txt` the stage
 writes one (`Ctrl+Alt+Shift+F9` select, `F10` record, `F11`
-record-last-region, and `Win+Shift+R` record) and leaves it there. It then
+record-last-region, and `Win+Shift+R` record), journals it first, and
+removes it at the end if its bytes are still the ones it wrote. It then
 reads the resident's `--status` rows and drives the first *registered* row
 of each mode with `SendInput`, so the key travels the same way a physical
 key does and reaches `RegisterHotKey`. An existing key table is used as it
@@ -117,7 +181,7 @@ is; a mode without a registered row fails the stage with the rows it found.
 |---|---|---|
 | `baseline-screenshot`, `post-screenshot` | Select hotkey, a drag over the middle of the primary display, Enter | A finished screenshot in the resident log; its timing lines are saved for comparison |
 | `tray-region-bar` | Tray menu → Record; region drag, Enter; the bar's Pause, Resume, Stop | Menu id 104 and the start lines in the log; title of the controls follows Pause/Resume; one finished ID, decodable H.264, one byte-identical Videos copy; the editor shows the ID |
-| `key-window-key` | Record hotkey; click on a Notepad the stage starts and closes; Enter; the same hotkey | `hotkey: record key: start` then `stop`, the same key logged twice; take evidence as above |
+| `key-window-key` | Record hotkey; click on a window the batch owns (a small form shown by a child PowerShell it starts, closed through its handle); Enter; the same hotkey | `hotkey: record key: start` then `stop`, the same key logged twice; take evidence as above |
 | `tray-display-tray` | Tray Record; pointer on the primary display, `F`, Enter; tray menu → Stop recording | Menu ids 104 and 110, `menu: stop recording`; take evidence |
 | `last-region` | RecordLastRegion hotkey; Enter without selecting; bar Stop | The pick is accepted only if the screenshot region was restored; take evidence |
 | `cancel` | Tray Record; Escape | `Done(Cancelled)`, no recording, no copy |
@@ -133,7 +197,9 @@ fresh ready standby helper and that the previous picker process has exited.
 **The pieces.** The tray icon is right-clicked where
 `Shell_NotifyIconGetRect` reports it. A new profile usually keeps the icon in
 the overflow flyout, where the shell reports no rectangle; the menu is then
-asked for the way a second start of `mdcap.exe` asks, which shows the same
+asked for the way a second start of `mdcap.exe` asks (only while the
+resident the stage started is alive; a second start that does not hand over
+and exit is ended by cleanup), which shows the same
 native menu at the pointer, and the stage ends REVIEW with that one reason
 (click the icon by hand once). Menu items are found in the open popup by
 command id (`MN_GETHMENU`, `GetMenuItemRect`) and clicked at their centre.
@@ -144,11 +210,15 @@ are found by control id. Every wait is bounded and fails with the name of
 the step.
 
 **Cleanup.** Whatever fails, the stage resumes a recorder it suspended,
+closes the helper window through its handle and ends its child, and closes
+the main windows it opened (the `ui` processes of this session, this exact
+executable and this library: `WM_CLOSE` to their windows, ten seconds, then
+ended by process id and the creation time recorded when first seen). It then
 asks the resident to quit for as long as an idle recorder needs to leave by
-itself, ends a recorder that is still there by its process id and creation
-time (its take is recovered at the next start), and ends the resident it
-started if it still will not quit. The first error is the one reported. The
-batch's own restore puts the pointer and the default audio device back.
+itself, ends a recorder that stays by its first-seen identity, ends the
+resident through its own handle if it will not quit, and ends a second start
+of `mdcap.exe` that became a resident. No one is asked. Last, the profile is
+put back from the journal ([The profile contract](#the-profile-contract)).
 
 The harness saves the resident log excerpt and standby status per case,
 `keys-driven.txt`, `menu-route.txt` and `verified-clips.txt`.
