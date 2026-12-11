@@ -9,20 +9,23 @@ and all occurrences of unknown fields.
 
 `load` only reads. The first successful write creates a missing file or migrates version 0 to
 version 1. For these two cases the view includes `keys.txt` if a key table is absent, and the
-first write persists that import. An existing file must start with exactly one valid, supported
-version header after an optional UTF-8 BOM. Duplicate known fields and undecodable field names
+first write persists that import. The first nonblank, non-comment record after an optional
+UTF-8 BOM must be a valid, supported version header. Duplicate known fields and undecodable field names
 also make it read-only. The readable fields are still available and callers log the warnings.
 An invalid value warns independently and retains its original record. An edit to that field is
 refused unless the caller names it in `update_resetting`. Explicit resets save the named fields
-even when their typed values equal the current view.
+even when their typed values equal the current view. The packed key table retains the original
+legacy bytes, including unreadable rows. A damaged row gets a line-numbered warning while other
+readable bindings, including those with damaged inline comments, still load.
 
 Writers hold a per-directory named mutex across read-modify-write. A thread-local guard rejects
 recursive mutation of the same canonical store directory. Each writer creates and flushes an
-exclusive temporary file beside the target, then re-reads the target and compares its content hash
-and bytes with the original snapshot immediately before calling `MoveFileExW`. A mismatch returns
-`WouldBlock` so the caller can retry the edit against a fresh snapshot. An external editor that
-ignores the mutex can still write in the small window between the final read and replacement.
-The target read handle is closed before replacement. A filesystem change notification handle
+exclusive temporary file beside the target, then re-reads each legacy source it consulted and
+the target. The writer checks presence, content hashes and bytes against the original snapshot
+immediately before calling `MoveFileExW`. A mismatch returns `WouldBlock` so the caller can retry
+the edit against a fresh snapshot. An external editor that ignores the mutex can still write in
+the small window between each file's final read and replacement. The read handles are closed
+before replacement. A filesystem change notification handle
 permits event-driven reload without a timer or a persistent worker thread.
 
 The later DESIGN.md recording decision supersedes the earlier FEATURES.md AV1 default: H.264,

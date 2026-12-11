@@ -28,9 +28,13 @@ impl Document {
         &self.records
     }
 
-    /// Identify a unique, first-record schema header. An undecodable name or a duplicate
+    /// Identify a unique schema header after any preamble. An undecodable name or a duplicate
     /// known field makes the document ambiguous and therefore unsuitable for mutation.
     pub fn writable_version(&self, known: &[&str]) -> Result<u32, String> {
+        let first_content = self
+            .records
+            .iter()
+            .position(|record| !Self::is_comment_or_blank(Self::content(record)));
         let mut version = None;
         let mut seen = std::collections::BTreeSet::new();
         for (index, record) in self.records.iter().enumerate() {
@@ -44,8 +48,8 @@ impl Document {
                     return Err(format!("duplicate settings field {name}"));
                 }
                 if name == "version" {
-                    if index != 0 {
-                        return Err("version must be the first record".into());
+                    if Some(index) != first_content {
+                        return Err("version must be the first nonblank, non-comment record".into());
                     }
                     version = std::str::from_utf8(Self::value(record, name.len()))
                         .ok()
@@ -61,7 +65,7 @@ impl Document {
     pub fn name(record: &[u8]) -> Option<&[u8]> {
         let content = Self::content(record);
         let pos = content.iter().position(|b| *b == b'=')?;
-        if Self::is_comment_or_blank(content) {
+        if pos == 0 || Self::is_comment_or_blank(content) {
             return None;
         }
         Some(&content[..pos])
@@ -184,7 +188,7 @@ mod tests {
         );
         for bytes in [
             b"\xef\xbb\xbfversion=9\nversion=0\n".as_slice(),
-            b"# comment\nversion=1\n",
+            b"# comment\nmalformed\nversion=1\n",
             b"version=1\nkeys=x\nkeys=y\n",
             b"version=1\n\xff=value\n",
         ] {

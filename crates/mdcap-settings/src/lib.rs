@@ -50,12 +50,21 @@ struct View {
 }
 
 struct Snapshot {
-    original: Option<Vec<u8>>,
+    original: FileRevision,
+    sources: Vec<FileRevision>,
     document: Document,
     view: View,
 }
 
 impl Snapshot {
+    fn read_source(&mut self, path: PathBuf) -> io::Result<Option<&[u8]>> {
+        self.sources.push(FileRevision::read(path)?);
+        Ok(self
+            .sources
+            .last()
+            .and_then(|source| source.bytes.as_deref()))
+    }
+
     fn has(&self, name: &str) -> bool {
         self.document
             .records()
@@ -131,6 +140,34 @@ fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+struct FileRevision {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+    hash: Option<u64>,
+}
+
+impl FileRevision {
+    fn read(path: PathBuf) -> io::Result<Self> {
+        let bytes = read_optional(&path)?;
+        let hash = bytes.as_deref().map(content_hash);
+        Ok(Self { path, bytes, hash })
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        let current = read_optional(&self.path)?;
+        if current.as_deref().map(content_hash) != self.hash || current != self.bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "{} changed during the settings update; retry the edit",
+                    self.path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Store {
     dir: PathBuf,
@@ -174,9 +211,9 @@ impl Store {
             if snapshot.has(PICKER_IMPORTED) {
                 return Ok(());
             }
-            if let Some(bytes) = read_optional(&library.join("record-choices.txt"))? {
+            if let Some(bytes) = snapshot.read_source(library.join("record-choices.txt"))? {
                 let old =
-                    mdcap_model::picker::saved_choices_from_text(&String::from_utf8_lossy(&bytes));
+                    mdcap_model::picker::saved_choices_from_text(&String::from_utf8_lossy(bytes));
                 let mut settings = snapshot.view.loaded.settings.clone();
                 let mut explicit = Vec::new();
                 macro_rules! import {
@@ -257,8 +294,8 @@ impl Store {
             snapshot.replace("version", &VERSION.to_string())?;
         }
         let bytes = snapshot.document.bytes();
-        if snapshot.original.as_deref() != Some(&bytes) {
-            atomic_write(&self.path(), &bytes, snapshot.original.as_deref())?;
+        if snapshot.original.bytes.as_deref() != Some(&bytes) {
+            atomic_write(&snapshot.original, &snapshot.sources, &bytes)?;
         }
         let mut loaded = decode(&snapshot.document).loaded;
         if version < VERSION {
@@ -270,19 +307,21 @@ impl Store {
     }
 
     fn read_snapshot(&self) -> io::Result<Snapshot> {
-        let original = read_optional(&self.path())?;
-        let document = Document::parse(original.as_deref().unwrap_or(b"version=1\n"));
+        let original = FileRevision::read(self.path())?;
+        let document = Document::parse(original.bytes.as_deref().unwrap_or(b"version=1\n"));
         let view = decode(&document);
         let mut snapshot = Snapshot {
             original,
+            sources: Vec::new(),
             document,
             view,
         };
-        if (snapshot.original.is_none() || snapshot.view.version == Ok(0))
+        if (snapshot.original.bytes.is_none() || snapshot.view.version == Ok(0))
             && !snapshot.has("keys")
-            && let Some(bytes) = read_optional(&self.dir.join("keys.txt"))?
+            && let Some(bytes) = snapshot.read_source(self.dir.join("keys.txt"))?
         {
-            snapshot.replace("keys", &escape_bytes(&bytes))?;
+            let encoded = escape_bytes(bytes);
+            snapshot.replace("keys", &encoded)?;
             snapshot.view = decode(&snapshot.document);
         }
         Ok(snapshot)
@@ -350,12 +389,15 @@ fn escape_bytes(bytes: &[u8]) -> String {
     out
 }
 fn unescape(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
+    String::from_utf8(unescape_bytes(s.as_bytes())?).ok()
+}
+
+fn unescape_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = s.get(i + 1..i + 3)?;
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
             if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
@@ -366,7 +408,40 @@ fn unescape(s: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    Some(out)
+}
+
+fn parse_keys(bytes: &[u8], warnings: &mut Vec<String>) -> KeyTable {
+    let parsed = match std::str::from_utf8(bytes) {
+        Ok(text) => KeyTable::parse(text),
+        Err(_) => {
+            let mut readable = String::new();
+            for (index, row) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+                if let Ok(text) = std::str::from_utf8(row) {
+                    readable.push_str(text);
+                    continue;
+                }
+                // The document retains the unmodified payload. Feed only readable bindings
+                // to the text parser, with blank placeholders to preserve diagnostic line numbers.
+                let binding = row.split(|b| *b == b'#').next().unwrap_or(row);
+                let reason = match std::str::from_utf8(binding) {
+                    Ok(text) => {
+                        readable.push_str(text);
+                        "invalid UTF-8 in comment"
+                    }
+                    Err(_) => "binding skipped due to invalid UTF-8",
+                };
+                warnings.push(format!(
+                    "keys: line {}: {reason}; original bytes retained",
+                    index + 1
+                ));
+                readable.push('\n');
+            }
+            KeyTable::parse(&readable)
+        }
+    };
+    warnings.extend(parsed.errors.iter().map(|error| format!("keys: {error}")));
+    parsed.table
 }
 
 fn validate_edits(s: &Settings, changes: &BTreeMap<&str, String>) -> io::Result<()> {
@@ -623,8 +698,21 @@ fn decode(document: &Document) -> View {
         }
     }
     let mut known = PICKER_MARKERS.to_vec();
+    known.push("keys");
     let mut s = Settings::default();
     let mut invalid = BTreeSet::new();
+    if let Some(raw) = values.get("keys") {
+        if let Some(bytes) = unescape_bytes(raw) {
+            let warning_count = warnings.len();
+            s.keys = parse_keys(&bytes, &mut warnings);
+            if warnings.len() != warning_count {
+                invalid.insert("keys");
+            }
+        } else {
+            invalid.insert("keys");
+            warnings.push("keys: invalid value; using default".into());
+        }
+    }
     macro_rules! field {
         ($name:literal, $parse:expr, $target:expr) => {
             known.push($name);
@@ -652,18 +740,6 @@ fn decode(document: &Document) -> View {
             field!($name, |v: String| v.parse::<$ty>().ok(), $target);
         };
     }
-    field!(
-        "keys",
-        |v: String| {
-            let p = KeyTable::parse(&v);
-            if !p.errors.is_empty() {
-                invalid.insert("keys");
-                warnings.extend(p.errors.iter().map(|e| format!("keys: {e}")));
-            }
-            Some(p.table)
-        },
-        s.keys
-    );
     boolean!("windows_key_takeover", s.windows_key_takeover);
     field!(
         "screenshot_after",
@@ -860,8 +936,8 @@ fn content_hash(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], original: Option<&[u8]>) -> io::Result<()> {
-    let revision = original.map(content_hash);
+fn atomic_write(original: &FileRevision, sources: &[FileRevision], bytes: &[u8]) -> io::Result<()> {
+    let path = &original.path;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     for _ in 0..100 {
@@ -887,15 +963,12 @@ fn atomic_write(path: &Path, bytes: &[u8], original: Option<&[u8]>) -> io::Resul
                             std::thread::park();
                         }
                     }
-                    let current = read_optional(path)?;
-                    if current.as_deref().map(content_hash) != revision
-                        || current.as_deref() != original
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "settings changed during the update; retry the edit",
-                        ));
+                    #[cfg(all(test, windows))]
+                    tests::run_before_replace();
+                    for source in sources {
+                        source.verify()?;
                     }
+                    original.verify()?;
                     platform::replace(&tmp, path)
                 })();
                 if result.is_err() {
@@ -1057,6 +1130,16 @@ mod tests {
     use mdcap_model::keytable::{After, Key, KeyCode, Mode, Problem, Row};
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static BEFORE_REPLACE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn run_before_replace() {
+        if let Some(hook) = BEFORE_REPLACE.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -1397,8 +1480,10 @@ mod tests {
             b"\xef\xbb\xbfversion=9\nversion=0\ntheme=dark\n".as_slice(),
             b"\xef\xbb\xbfversion=9\ntheme=dark\n",
             b"\xef\xbb\xbfversion=0\r\nversion=9\r\ntheme=dark\r\n",
-            b"# before header\nversion=0\ntheme=dark\n",
-            b"\nversion=1\ntheme=dark\n",
+            b"# before header\nversion=0\n\n# second header follows\nversion=1\n",
+            b"\xef\xbb\xbf# before header\r\n\r\nversion=9\r\ntheme=dark\r\n",
+            b"\nmalformed\nversion=1\ntheme=dark\n",
+            b"# before header\n=value\nversion=0\ntheme=dark\n",
             b"version=+0\ntheme=dark\n",
             b"version=0\xff\ntheme=dark\n",
             b"version=1\nkeys=F1 = select\nkeys=F2 = select\n",
@@ -1408,6 +1493,107 @@ mod tests {
         ] {
             assert_read_only(&store, &f.0, input);
         }
+    }
+
+    #[test]
+    fn accepts_the_previous_writer_preamble_and_user_comments() {
+        let f = Fixture::new();
+        let store = f.store();
+        fs::write(f.0.join("record-choices.txt"), "sound=system\n").unwrap();
+        for (preamble, version) in [
+            (
+                b"# mdcap settings; UTF-8, percent escapes\n".as_slice(),
+                b"version=1\n".as_slice(),
+            ),
+            (
+                b"\xef\xbb\xbf\r\n # User notes = keep\r\n\t\n# \xff\r\n",
+                b"version=0\r\n",
+            ),
+        ] {
+            let input = [preamble, version, b"theme=dark\n"].concat();
+            fs::write(store.path(), &input).unwrap();
+            assert_eq!(store.load().unwrap().settings.theme, Theme::Dark);
+            assert_eq!(fs::read(store.path()).unwrap(), input);
+            store.update(|s| s.theme = Theme::Light).unwrap();
+            let migrated_version: &[u8] = if version.ends_with(b"\r\n") {
+                b"version=1\r\n"
+            } else {
+                b"version=1\n"
+            };
+            let updated = [preamble, migrated_version, b"theme=light\n"].concat();
+            assert_eq!(fs::read(store.path()).unwrap(), updated);
+            let imported = store.import_recording_choices_once(&f.0).unwrap();
+            assert_eq!(imported.settings.recording.sound, RecordingSound::System);
+            assert_eq!(
+                fs::read(store.path()).unwrap(),
+                [
+                    updated.as_slice(),
+                    b"record_sound=system\nlegacy_record_choices_imported=true\n"
+                ]
+                .concat()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_name_warns_and_survives_an_edit() {
+        let f = Fixture::new();
+        let store = f.store();
+        let input = b"version=1\r\n=value\r\ntheme=dark\n";
+        fs::write(store.path(), input).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.warnings, ["line 2: expected name=value"]);
+        assert_eq!(fs::read(store.path()).unwrap(), input);
+        let updated = store.update(|s| s.theme = Theme::Light).unwrap();
+        assert_eq!(updated.warnings, loaded.warnings);
+        assert_eq!(
+            fs::read(store.path()).unwrap(),
+            b"version=1\r\n=value\r\ntheme=light\n"
+        );
+    }
+
+    #[test]
+    fn undecodable_legacy_key_rows_keep_their_bytes_and_other_bindings_stay_active() {
+        let f = Fixture::new();
+        let store = f.store();
+        let legacy = b"F1 = select\r\n# \xff\r\nF2 = window # \xfe\r\nF\xfd = select\r\nnonsense\r\nF3 = select";
+        fs::write(f.0.join("keys.txt"), legacy).unwrap();
+        fs::write(store.path(), b"version=0\ntheme=dark\n").unwrap();
+
+        let preview = store.load().unwrap();
+        let saved = store.update(|s| s.theme = Theme::Light).unwrap();
+        let reloaded = store.load().unwrap();
+        for loaded in [preview, saved, reloaded] {
+            let bindings: Vec<_> = loaded
+                .settings
+                .keys
+                .rows()
+                .iter()
+                .map(|row| row.key.code)
+                .collect();
+            assert_eq!(bindings, [KeyCode::F1, KeyCode::F2, KeyCode::F3]);
+            for warning in [
+                "keys: line 2: invalid UTF-8 in comment; original bytes retained",
+                "keys: line 3: invalid UTF-8 in comment; original bytes retained",
+                "keys: line 4: binding skipped due to invalid UTF-8; original bytes retained",
+                "keys: line 5:",
+            ] {
+                assert!(
+                    loaded.warnings.iter().any(|w| w.starts_with(warning)),
+                    "{warning}"
+                );
+            }
+        }
+        let bytes = fs::read(store.path()).unwrap();
+        let payload = bytes
+            .strip_prefix(b"version=1\ntheme=light\nkeys=")
+            .unwrap()
+            .strip_suffix(b"\n")
+            .unwrap();
+        assert_eq!(unescape_bytes(payload).unwrap(), legacy);
+        let error = store.update(|s| s.keys = KeyTable::new()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(store.path()).unwrap(), bytes);
     }
 
     #[test]
@@ -1543,6 +1729,74 @@ mod tests {
             assert_eq!(fs::read(store.path()).unwrap(), newer);
             assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
             fs::remove_file(store.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn keys_migration_rechecks_content_and_presence_at_replace() {
+        for original in [None, Some(b"F1 = select\n".as_slice())] {
+            let f = Fixture::new();
+            let store = f.store();
+            let legacy = f.0.join("keys.txt");
+            if let Some(bytes) = original {
+                fs::write(&legacy, bytes).unwrap();
+                fs::write(store.path(), b"version=0\n").unwrap();
+            }
+            let before = fs::read(store.path()).ok();
+            let changed = legacy.clone();
+            BEFORE_REPLACE.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    fs::write(changed, b"F2 = select\n").unwrap()
+                })));
+            });
+            let error = store.update(|s| s.theme = Theme::Dark).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(error.to_string().contains("keys.txt"));
+            assert_eq!(fs::read(store.path()).ok(), before);
+            let retried = store.update(|s| s.theme = Theme::Dark).unwrap();
+            assert_eq!(retried.settings.keys.rows()[0].key.code, KeyCode::F2);
+        }
+    }
+
+    #[test]
+    fn picker_import_rechecks_content_and_presence_at_replace() {
+        for (original, replacement) in [
+            (None, Some(b"frame_rate=30\n".as_slice())),
+            (
+                Some(b"frame_rate=60\n".as_slice()),
+                Some(b"frame_rate=30\n"),
+            ),
+            (Some(b"frame_rate=60\n".as_slice()), None),
+        ] {
+            let f = Fixture::new();
+            let store = f.store();
+            let legacy = f.0.join("record-choices.txt");
+            fs::write(store.path(), b"version=0\n").unwrap();
+            fs::write(f.0.join("keys.txt"), b"F1 = select\n").unwrap();
+            if let Some(bytes) = original {
+                fs::write(&legacy, bytes).unwrap();
+            }
+            BEFORE_REPLACE.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    if let Some(bytes) = replacement {
+                        fs::write(legacy, bytes).unwrap();
+                    } else {
+                        fs::remove_file(legacy).unwrap();
+                    }
+                })));
+            });
+            let error = store.import_recording_choices_once(&f.0).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(error.to_string().contains("record-choices.txt"));
+            assert_eq!(fs::read(store.path()).unwrap(), b"version=0\n");
+            let retried = store.import_recording_choices_once(&f.0).unwrap();
+            let expected = if replacement.is_some() {
+                FrameRate::Fps30
+            } else {
+                FrameRate::Fps60
+            };
+            assert_eq!(retried.settings.recording.frame_rate, expected);
+            assert_eq!(retried.settings.keys.rows()[0].key.code, KeyCode::F1);
         }
     }
 
