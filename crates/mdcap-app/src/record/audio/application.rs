@@ -32,10 +32,19 @@ const PAUSED_TICK: Duration = Duration::from_millis(100);
 /// later: 10 to 25 ms was measured, and 210 ms is the largest buffer accepted from the
 /// virtual device. The same on every machine, whatever window a device reports.
 const MAX_STAMP_LEAD: i64 = 2_100_000;
-/// How long packets delivered during a pause are kept, 100 ns. The resume point is read
-/// before the capture is refreshed and before this worker hears of it, and stamps lead
-/// delivery, so sound that belongs after the resume arrives while still paused.
-const PAUSE_BACKLOG: i64 = 10_000_000;
+/// How much sound delivered during a pause is kept, by its stamps, 100 ns. The resume
+/// point is read before the capture is refreshed and before this worker hears of it, and
+/// stamps lead delivery, so sound that belongs after the resume arrives while still
+/// paused. Five seconds of 48 kHz stereo is at most 1.9 MB. A resume that reaches the
+/// worker later than this loses the oldest sound after its resume point, and that loss
+/// is counted.
+const PAUSE_BACKLOG: i64 = 50_000_000;
+
+/// The stamped end of a packet, 100 ns, if its stamp is usable at all.
+fn stamped_end(packet: &mdcap_audio::Packet) -> Option<i64> {
+    let stamp = i64::try_from(packet.qpc?).ok()?;
+    Some(stamp + i64::from(packet.frames) * 10_000_000 / i64::from(RATE))
+}
 
 fn hns(duration: Duration) -> i64 {
     (duration.as_nanos() / 100) as i64
@@ -144,6 +153,10 @@ pub(super) struct AppTrack {
     bad_stamps: u64,
     /// Packets delivered during a pause, with their arrival time.
     backlog: VecDeque<(i64, Entry)>,
+    /// The latest stamped end among packets pruned from the backlog in this pause.
+    pruned_until: i64,
+    /// Frames stamped after a resume point that the backlog had already let go.
+    lost_at_resume: u64,
 }
 
 impl AppTrack {
@@ -160,6 +173,8 @@ impl AppTrack {
             before_epoch: 0,
             bad_stamps: 0,
             backlog: VecDeque::new(),
+            pruned_until: i64::MIN,
+            lost_at_resume: 0,
         }
     }
 
@@ -202,7 +217,10 @@ impl AppTrack {
         let stats = self.timeline.stats();
         (
             stats.placed_frames,
-            stats.trimmed_frames + stats.unplaceable_frames + self.stale_before_epoch,
+            stats.trimmed_frames
+                + stats.unplaceable_frames
+                + self.stale_before_epoch
+                + self.lost_at_resume,
         )
     }
 
@@ -313,17 +331,24 @@ impl AppTrack {
         Ok(())
     }
 
-    /// Keeps what the capture delivers during a pause for [`PAUSE_BACKLOG`]. Most of it is
-    /// the pause's own sound and is dropped at the resume; the last of it can be stamped
-    /// after the resume point and then belongs to the take.
+    /// Keeps what the capture delivers during a pause while its stamps are within
+    /// [`PAUSE_BACKLOG`] of now. Most of it is the pause's own sound and is dropped at the
+    /// resume; the last of it can be stamped after the resume point and then belongs to
+    /// the take. What is pruned is remembered by its latest stamp, so a resume point that
+    /// turns out to lie before it knows what it lost.
     pub(super) fn hold(&mut self, entries: Vec<Entry>, now: i64) {
         self.backlog
             .extend(entries.into_iter().map(|entry| (now, entry)));
-        while self
-            .backlog
-            .front()
-            .is_some_and(|&(arrived, _)| now - arrived > PAUSE_BACKLOG)
-        {
+        while let Some((arrived, entry)) = self.backlog.front() {
+            // A packet without a usable stamp is kept by its arrival instead.
+            let end = match entry {
+                Entry::Packet(packet) => stamped_end(packet).unwrap_or(*arrived),
+                _ => *arrived,
+            };
+            if now - end <= PAUSE_BACKLOG {
+                break;
+            }
+            self.pruned_until = self.pruned_until.max(end);
             self.backlog.pop_front();
         }
     }
@@ -340,19 +365,20 @@ impl AppTrack {
         self.timeline.cut();
         let (placed, dropped) = self.counts();
         self.tally = (at, placed, dropped);
+        // Sound stamped after the resume point that the backlog no longer holds is a
+        // hole in the take. It counts as dropped, after the tally was reset, so the
+        // first second after the resume weighs it.
+        let lost = std::mem::replace(&mut self.pruned_until, i64::MIN).saturating_sub(at);
+        if lost > 0 {
+            self.lost_at_resume += (i128::from(lost) * i128::from(RATE) / 10_000_000) as u64;
+        }
         std::mem::take(&mut self.backlog)
             .into_iter()
             .map(|(_, entry)| entry)
             .filter(|entry| match entry {
                 // The pause's own sound, and stampless sound that nothing could place,
                 // go here, so they do not count as sound the take lost.
-                Entry::Packet(packet) => packet
-                    .qpc
-                    .and_then(|stamp| i64::try_from(stamp).ok())
-                    .is_some_and(|stamp| {
-                        let length = packet.frames as i64 * 10_000_000 / i64::from(RATE);
-                        stamp + length > at
-                    }),
+                Entry::Packet(packet) => stamped_end(packet).is_some_and(|end| end > at),
                 _ => true,
             })
             .collect()
@@ -884,13 +910,85 @@ mod tests {
             "a hole at the resume"
         );
         assert!(!pcm.track.untimed());
-        // The backlog is bounded: a long pause keeps its last second only.
+    }
+
+    /// A slow capture refresh: the resume reaches the worker 1.5 s after its resume
+    /// point. Everything stamped from that point on is still held, so there is no hole.
+    /// Beyond the backlog's five seconds the oldest of it is gone, and that is counted.
+    #[test]
+    fn a_resume_that_arrives_late_keeps_its_sound_or_counts_what_it_lost() {
+        let paused_take = || {
+            let mut pcm = Pcm::new();
+            let cut = AAC_BLOCK as u64;
+            let entries = (0..10)
+                .map(|i| packet(Some(GATE + i * 100_000), 0.5))
+                .collect();
+            pcm.captured(entries, GATE + 1_100_000, cut);
+            pcm.seal(cut);
+            (pcm, cut)
+        };
+        // Held in 100 ms ticks from half a second before the resume point until the
+        // worker hears of the resume, `late` after it.
+        let resume_late = |pcm: &mut Pcm, cut: u64, late: i64| {
+            let at = pcm.track.due(cut) + 30_000_000;
+            let mut now = at - 5_000_000;
+            while now < at + late {
+                let entries = (0..10)
+                    .map(|i| packet(Some(now + i * 100_000), 0.5))
+                    .collect();
+                now += 1_000_000;
+                pcm.track.hold(entries, now);
+            }
+            let held = pcm.track.resume(at);
+            pcm.captured(held, now, u64::MAX);
+            at
+        };
+
+        let (mut pcm, cut) = paused_take();
+        resume_late(&mut pcm, cut, 15_000_000);
+        pcm.seal(cut + 81_920);
+        let resumed = &pcm.samples[cut as usize * 2..];
+        let first = resumed
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|f| f[0] > 0.25)
+            .unwrap();
+        assert!(first <= 60, "sound starts {first} samples after the resume");
+        assert_eq!(
+            pcm.track.timeline.stats().gap_frames,
+            0,
+            "a hole at the resume"
+        );
+        // One frame can go to the rounding of the cut; nothing else is lost.
+        let (placed, dropped) = pcm.track.counts();
+        assert!(dropped <= 1, "{dropped} frames lost");
+        assert!(
+            placed.abs_diff(4_800 + 72_000) <= 1,
+            "{placed} frames placed"
+        );
+        assert_eq!(pcm.track.lost_at_resume, 0);
+
+        // Seven seconds late: the first two seconds after the resume point are gone.
+        let (mut pcm, cut) = paused_take();
+        resume_late(&mut pcm, cut, 70_000_000);
+        let lost = pcm.track.counts().1;
+        assert!((91_000..=101_000).contains(&lost), "{lost} frames counted");
+        // The backlog never holds more than its five seconds and what one tick adds.
+        assert!(pcm.track.backlog.is_empty());
         let mut pcm = Pcm::new();
-        for tick in 0..100i64 {
+        for tick in 0..300i64 {
             let now = GATE + tick * 1_000_000;
-            pcm.track.hold(vec![packet(Some(now), 0.5)], now);
+            let entries = (0..10)
+                .map(|i| packet(Some(now + i * 100_000), 0.5))
+                .collect();
+            pcm.track.hold(entries, now + 1_000_000);
+            assert!(
+                pcm.track.backlog.len() <= 510,
+                "{}",
+                pcm.track.backlog.len()
+            );
         }
-        assert_eq!(pcm.track.backlog.len(), 11);
     }
 
     #[test]

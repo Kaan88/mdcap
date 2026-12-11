@@ -1808,6 +1808,28 @@ fn live_application_tone_helper() {
     drop(survivor);
 }
 
+/// The holes the recorder logged for its application sound: (start in seconds of the
+/// track, length in ms), from `… N holes (F frames) [1.234 s: 56.7 ms] [2.000 s: 8.0 ms], …`.
+fn logged_holes(line: &str) -> Vec<(f64, f64)> {
+    line.split('[')
+        .skip(1)
+        .filter_map(|hole| {
+            let (start, rest) = hole.split_once(" s: ")?;
+            let (length, _) = rest.split_once(" ms]")?;
+            Some((start.parse().ok()?, length.parse().ok()?))
+        })
+        .collect()
+}
+
+#[test]
+fn the_recorders_hole_log_is_read_back() {
+    let line = "record: application sound delivered -0.5 to +25.3 ms after the stamped \
+                packet end, window 210 ms; 480 frames placed, 2 holes (3233 frames) \
+                [1.234 s: 56.7 ms] [2.000 s: 10.6 ms], 0 frames trimmed";
+    assert_eq!(logged_holes(line), [(1.234, 56.7), (2.0, 10.6)]);
+    assert!(logged_holes("record: 0 holes (0 frames), 0 frames trimmed").is_empty());
+}
+
 fn tone_amplitude(samples: impl IntoIterator<Item = f64>, rate: u32, frequency: f64) -> f64 {
     let mut cosine = 0.0;
     let mut sine = 0.0;
@@ -2038,6 +2060,11 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
             apart.abs() <= 15.0,
             "the process loopback stamp of the click is {apart:+.3} ms from the system mix's"
         );
+    } else if system_click.is_none() {
+        println!(
+            "REVIEW: the system loopback tap did not capture the click; the process \
+             loopback stamp could not be checked against it"
+        );
     }
     let (loopback_click, tap_limit) = match (process_click, system_click) {
         (Some(process), _) => (process, TAP_LIMIT_MS),
@@ -2097,9 +2124,11 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
 
     let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
     let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    let mut holes = Vec::new();
     for line in recorder.log().lines() {
         if line.contains("application sound") {
             println!("{line}");
+            holes.extend(logged_holes(line));
         }
     }
     // Asserts the clip's click against the independent loopback stamp.
@@ -2156,6 +2185,17 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     assert!(
         resumed > included * 0.7,
         "the tone must continue from the resume: {resumed} against {included}"
+    );
+    // The level cannot show a short hole; the recorder's own log of its holes can. The
+    // helper's change of renderer after the click makes a hole of its own, later.
+    let resumed_at = paused.elapsed_100ns as f64 / 10_000_000.0;
+    let at_resume: Vec<_> = holes
+        .iter()
+        .filter(|&&(start, _)| start > resumed_at - 0.005 && start < resumed_at + 0.2)
+        .collect();
+    assert!(
+        at_resume.is_empty(),
+        "silence was written within 200 ms of the resume at {resumed_at:.3} s: {at_resume:?}"
     );
     let exit_sample =
         click + mdcap_mux::movie::from_100ns(observed_exit - reference.click, RATE) as usize;
