@@ -8,6 +8,7 @@
 //! share: owned handles, wide strings, the paths, the clocks, and the process measurements.
 
 pub mod child;
+pub mod cleanup;
 pub mod log;
 pub mod maintenance;
 pub mod recording;
