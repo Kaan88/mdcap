@@ -22,9 +22,30 @@ use std::fmt;
 /// separates captures of the same millisecond. The derived order is time first and counter
 /// second, which is the order the captures were made in.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "journal-checkpoint",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(into = "String", try_from = "String")
+)]
 pub struct CaptureId {
     time_ms: u64,
     seq: u64,
+}
+
+#[cfg(feature = "journal-checkpoint")]
+impl From<CaptureId> for String {
+    fn from(id: CaptureId) -> Self {
+        id.to_text()
+    }
+}
+
+#[cfg(feature = "journal-checkpoint")]
+impl TryFrom<String> for CaptureId {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::parse(&text).ok_or("invalid capture id in retention checkpoint")
+    }
 }
 
 impl CaptureId {

@@ -886,6 +886,13 @@ pub fn run(args: Vec<OsString>) -> i32 {
     if stop_on_picker_loss && instance.is_none() {
         return exit::BAD_ARGUMENTS;
     }
+    let _activity = match mdcap_library::retention::protect(&library) {
+        Ok(activity) => activity,
+        Err(error) => {
+            eprintln!("Cannot protect recording library: {error}");
+            return exit::FAILED;
+        }
+    };
     serve_with_options(&library, instance.as_deref(), stop_on_picker_loss)
 }
 

@@ -1420,6 +1420,8 @@ dependencies = [
  "mdcap-mux",
  "mdshared-text",
  "png",
+ "serde",
+ "serde_json",
  "windows",
 ]
 
@@ -1438,6 +1440,9 @@ dependencies = [
 [[package]]
 name = "mdcap-model"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "mdcap-mux"

@@ -39,22 +39,13 @@ fn main() {
         .as_deref()
     {
         #[cfg(windows)]
-        Some(mdcap_proto::args::SHOT) => {
-            let args: Vec<_> = args.collect();
-            if args.iter().any(|arg| arg == mdcap_proto::args::STANDBY) {
-                shot::run(args)
-            } else {
-                cleanup::protected(args, shot::run)
-            }
-        }
+        Some(mdcap_proto::args::SHOT) => shot::run(args.collect()),
         #[cfg(windows)]
-        Some(mdcap_proto::args::RECORD) => cleanup::protected(args.collect(), record::run),
+        Some(mdcap_proto::args::RECORD) => record::run(args.collect()),
         #[cfg(windows)]
         Some(mdcap_proto::args::COMPLETE) => completion::run(args),
         #[cfg(windows)]
-        Some(mdcap_proto::args::RECOVER_RECORDINGS) => {
-            cleanup::protected(args.collect(), |args| recovery::run(args.into_iter()))
-        }
+        Some(mdcap_proto::args::RECOVER_RECORDINGS) => recovery::run(args),
         #[cfg(windows)]
         Some(mdcap_proto::args::CLEAN) => cleanup::run(args),
         #[cfg(windows)]
@@ -72,9 +63,7 @@ fn main() {
             experiments::warm(args.next().and_then(|a| a.into_string().ok()).as_deref())
         }
         #[cfg(windows)]
-        Some(mdcap_proto::args::UI) => {
-            cleanup::protected(args.collect(), |args| ui::exit(ui::run(args)))
-        }
+        Some(mdcap_proto::args::UI) => ui::run(args.collect()),
         Some(mdcap_proto::args::PIN) => {
             eprintln!("not built yet");
             match (args.next(), args.next(), args.next()) {

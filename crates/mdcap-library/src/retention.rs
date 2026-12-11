@@ -1,86 +1,98 @@
-//! Bounded, restartable cleanup of the Windows library. Call from a short-lived worker.
+//! Conservative, restartable cleanup of a Windows library.
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{self, Read},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use mdcap_model::{
     ids::CaptureId,
     journal::{self, CaptureKind, Record},
-    retention::{Entry, Limits, plan},
+    retention::{Entry, Limits, plan_checked},
 };
+use serde::{Deserialize, Serialize};
 use windows::Win32::{
     Foundation::GENERIC_WRITE,
     Storage::FileSystem::{
-        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
+    System::SystemInformation::GetTickCount64,
 };
 
 use crate::{
-    FreeSpace, PENDING, START_FREE_BYTES, append, capture_dir_id, digits,
-    disk::{delete_on_close, named_identity, sync_directory_handle},
+    FreeSpace, START_FREE_BYTES, append, capture_dir_id, digits,
+    disk::{
+        delete_on_close, file_allocated, file_identity, file_standard, stable_file_identity,
+        sync_directory_handle,
+    },
     is_reparse_point, recording, reserved_path,
 };
 
-/// Always keep this many of the most recently allocated live capture IDs.
+#[path = "retention_scan.rs"]
+mod scan;
+use scan::{Checkpoint, Stamp, Visit, read_state, write_state};
+
 pub const KEEP_NEWEST: usize = 5;
-/// Maximum number of capture transactions attempted, including replay.
 pub const MAX_CAPTURES: usize = 32;
-/// Cooperative deadline. A filesystem operation already underway can finish.
 pub const RUN_TIME: Duration = Duration::from_secs(5);
 
-const JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
-const CAPTURE_FILES: usize = 64;
 const SHARE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
 const NO_FOLLOW: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0;
 const DIRECTORY: u32 = NO_FOLLOW | FILE_FLAG_BACKUP_SEMANTICS.0;
 const ACTIVITY: &str = "retention-activity.lock";
 const REQUEST: &str = "retention-request.lock";
+const CLOCK: &str = "retention-clock";
+const CLOCK_DRIFT: u64 = 5 * 60 * 1000;
+type Identity = (u64, u128);
 
-/// A role's request for the library and its active use of it.
+/// Locks the parsed library and announces demand before waiting for a deletion to yield.
 pub struct Activity {
     _using: File,
     _request: File,
+    _root: Vec<File>,
 }
 
-/// Hold a shared activity lease while opening or using captures in this library.
-/// The cleaner takes the exclusive side only for an individual transaction.
 pub fn protect(root: &Path) -> io::Result<Activity> {
     fs::create_dir_all(root)?;
-    // A role may keep a Stored value after it has finished writing. Let explicit
-    // library removal proceed during that lifetime. The cleaner pins its lock
-    // names against replacement while it runs.
-    let request = open_lock(&root.join(REQUEST), SHARE | FILE_SHARE_DELETE.0)?;
+    let root = std::path::absolute(root)?;
+    let pins = pin_root(&root)?;
+    let request = lock_file(&root.join(REQUEST))?;
     request.lock_shared()?;
-    let using = open_lock(&root.join(ACTIVITY), SHARE | FILE_SHARE_DELETE.0)?;
+    let using = lock_file(&root.join(ACTIVITY))?;
     using.lock_shared()?;
     Ok(Activity {
         _using: using,
         _request: request,
+        _root: pins,
     })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    /// Capture directories removed or already absent when replayed.
     pub completed: usize,
-    /// Planned deletions that could not safely be applied.
     pub skipped: usize,
-    /// The starting free space was below the recorder's start guard.
     pub low_disk: bool,
-    /// Another role needed the library, the journal changed, or a work limit was reached.
     pub stopped: bool,
+    pub deferred: Option<String>,
+    pub issues: Vec<String>,
 }
 
-/// Apply the configured retention rules, checking the recorder's disk guard on this volume.
-/// Callers can request a cooperative stop even during inventory or an interrupted deletion.
+impl Report {
+    fn issue(&mut self, id: CaptureId, reason: impl std::fmt::Display) {
+        self.skipped += 1;
+        if self.issues.len() < 8 {
+            let reason: String = format!("{reason}").chars().take(180).collect();
+            self.issues.push(format!("{id}: {reason}"));
+        }
+    }
+}
+
 pub fn clean(
     root: &Path,
     limits: Limits,
@@ -104,6 +116,9 @@ pub fn clean(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+    ScanLine,
+    ScanFolder,
+    BeforePrepare,
     BeforeIntent,
     Intent,
     File,
@@ -121,298 +136,33 @@ struct Control<'a> {
 
 impl Control<'_> {
     fn check(&self) -> io::Result<()> {
-        if Instant::now() >= self.end || (self.cancelled)() {
-            return Err(stop());
+        if (self.cancelled)() {
+            return Err(yielded("capture requested the library"));
+        }
+        if Instant::now() >= self.end {
+            return Err(yielded("work budget reached"));
         }
         Ok(())
     }
 }
 
-fn stop() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "Retention yielded")
+fn yielded(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, message)
+}
+
+fn repair(message: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("library needs repair: {message}"),
+    )
 }
 
 fn try_lock(file: &File) -> io::Result<()> {
     match file.try_lock() {
         Ok(()) => Ok(()),
-        Err(fs::TryLockError::WouldBlock) => Err(stop()),
+        Err(fs::TryLockError::WouldBlock) => Err(yielded("library is busy")),
         Err(error) => Err(error.into()),
     }
-}
-
-fn lock_file(path: &Path) -> io::Result<File> {
-    open_lock(path, SHARE)
-}
-
-fn open_lock(path: &Path, share: u32) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .share_mode(share)
-        .custom_flags(NO_FOLLOW)
-        .open(path)?;
-    plain(&file, false)?;
-    Ok(file)
-}
-
-fn plain(file: &File, directory: bool) -> io::Result<()> {
-    let meta = file.metadata()?;
-    if is_reparse_point(&meta)
-        || if directory {
-            !meta.is_dir()
-        } else {
-            !meta.is_file()
-        }
-    {
-        return Err(io::Error::other(
-            "Retention requires an ordinary file or directory",
-        ));
-    }
-    Ok(())
-}
-
-fn pin_directory(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0)
-        .share_mode(SHARE)
-        .custom_flags(DIRECTORY)
-        .open(path)?;
-    plain(&file, true)?;
-    Ok(file)
-}
-
-fn pin_root(root: &Path) -> io::Result<Vec<File>> {
-    let mut ancestors: Vec<_> = root.ancestors().collect();
-    ancestors.reverse();
-    ancestors.into_iter().map(pin_directory).collect()
-}
-
-struct Snapshot {
-    file: File,
-    tail: Vec<u8>,
-    stamp: (u64, SystemTime),
-}
-
-impl Snapshot {
-    fn current(&self) -> io::Result<()> {
-        if stamp(&self.file)? != self.stamp {
-            return Err(stop());
-        }
-        Ok(())
-    }
-
-    fn write(&mut self, record: Record) -> io::Result<()> {
-        append(&mut self.file, &self.tail, [record])?;
-        self.tail = vec![b'\n'];
-        self.stamp = stamp(&self.file)?;
-        Ok(())
-    }
-}
-
-fn stamp(file: &File) -> io::Result<(u64, SystemTime)> {
-    let meta = file.metadata()?;
-    Ok((meta.len(), meta.modified()?))
-}
-
-fn run(
-    root: &Path,
-    limits: Limits,
-    now_ms: u64,
-    space: &dyn FreeSpace,
-    control: &Control<'_>,
-) -> io::Result<Report> {
-    let mut report = Report::default();
-    match run_inner(root, limits, now_ms, space, control, &mut report) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => report.stopped = true,
-        Err(error) => return Err(error),
-    }
-    Ok(report)
-}
-
-fn run_inner(
-    root: &Path,
-    mut limits: Limits,
-    now_ms: u64,
-    space: &dyn FreeSpace,
-    control: &Control<'_>,
-    report: &mut Report,
-) -> io::Result<()> {
-    control.check()?;
-    let root = std::path::absolute(root)?;
-    let root = root.as_path();
-    let _root = match pin_root(root) {
-        Ok(pins) => pins,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let worker = lock_file(&root.join("retention-worker.lock"))?;
-    let _worker = Exclusive::take(&worker)?;
-    let activity = lock_file(&root.join(ACTIVITY))?;
-    let requests = lock_file(&root.join(REQUEST))?;
-    let journal_lock = lock_file(&root.join("journal.lock"))?;
-    let check = || {
-        control.check()?;
-        try_lock(&requests)?;
-        requests.unlock()
-    };
-    let next_probe = Cell::new(Instant::now());
-    let scan = || {
-        control.check()?;
-        if Instant::now() >= next_probe.get() {
-            check()?;
-            next_probe.set(Instant::now() + Duration::from_millis(20));
-        }
-        Ok(())
-    };
-    scan()?;
-
-    let mut snapshot = {
-        try_lock(&journal_lock)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .share_mode(SHARE)
-            .custom_flags(NO_FOLLOW)
-            .open(root.join("journal.txt"));
-        journal_lock.unlock()?;
-        let file = match file {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        plain(&file, false)?;
-        Snapshot {
-            stamp: stamp(&file)?,
-            tail: Vec::new(),
-            file,
-        }
-    };
-    if snapshot.stamp.0 > JOURNAL_BYTES {
-        return Err(stop());
-    }
-    let mut bytes = Vec::new();
-    let mut input = (&snapshot.file).take(snapshot.stamp.0);
-    let mut chunk = [0; 64 * 1024];
-    loop {
-        scan()?;
-        let count = input.read(&mut chunk)?;
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-    }
-    snapshot.current()?;
-    snapshot.tail.extend(bytes.last());
-    let text = String::from_utf8_lossy(&bytes);
-    let replay = journal::replay(&text);
-    if replay.newer_than_known {
-        return Err(io::Error::other(
-            "The capture journal belongs to a newer mdcap",
-        ));
-    }
-    let suspect = suspect_ids(&text, &scan)?;
-    let blocked = markers(root, &scan)?;
-
-    let mut attempts = 0;
-    let mut apply = |intent: Intent, replaying: bool| -> io::Result<()> {
-        control.check()?;
-        if attempts >= control.max {
-            return Err(stop());
-        }
-        attempts += 1;
-        let _idle = Exclusive::take(&activity)?;
-        let _journal = Exclusive::take(&journal_lock)?;
-        check()?;
-        snapshot.current()?;
-        let result = transaction(
-            root,
-            &intent,
-            replaying,
-            &mut snapshot,
-            &check,
-            control.checkpoint,
-        )?;
-        if result {
-            report.completed += 1;
-        } else {
-            report.skipped += 1;
-        }
-        Ok(())
-    };
-    for (&id, extra) in &replay.retention_pending {
-        scan()?;
-        if !blocked.contains(&id)
-            && !suspect.contains(&id)
-            && let Some(intent) = Intent::parse(id, extra)
-        {
-            apply(intent, true)?;
-        }
-    }
-
-    let mut inventory = replay
-        .captures
-        .iter()
-        .map(|capture| (capture.id, None))
-        .collect();
-    visit_date(root, root, 0, &mut inventory, &scan)?;
-    let mut entries = Vec::with_capacity(replay.captures.len());
-    for (index, capture) in replay.captures.iter().enumerate() {
-        scan()?;
-        let location = inventory[&capture.id].as_ref();
-        let bytes = location.map_or(0, |folder| folder.bytes);
-        let recording = capture.kind == CaptureKind::Recording;
-        let protected = index < KEEP_NEWEST
-            || suspect.contains(&capture.id)
-            || blocked.contains(&capture.id)
-            || capture.time_ms > now_ms
-            || location.is_none_or(|folder| folder.protected)
-            || (recording
-                && (capture.finished.is_none()
-                    || (capture.copied_to.is_none()
-                        && capture
-                            .extras
-                            .finished
-                            .iter()
-                            .any(|field| field == crate::completion::EXPORT_OWED))));
-        entries.push(Entry::new(
-            capture.id,
-            capture.time_ms,
-            bytes,
-            capture.starred,
-            capture.used,
-            protected,
-        ));
-    }
-    scan()?;
-    let free = space.free_bytes(root).ok();
-    let deficit = free.map_or(0, |bytes| START_FREE_BYTES.saturating_sub(bytes));
-    report.low_disk = deficit != 0;
-    if deficit != 0 {
-        let total = entries
-            .iter()
-            .fold(0u64, |total, entry| total.saturating_add(entry.bytes));
-        let early_cap = total.saturating_sub(deficit).max(1);
-        limits.max_bytes = if limits.max_bytes == 0 {
-            early_cap
-        } else {
-            limits.max_bytes.min(early_cap)
-        };
-    }
-    for id in plan(&entries, limits, now_ms).ids {
-        scan()?;
-        let folder = inventory[&id]
-            .as_ref()
-            .expect("planner excludes missing folders");
-        let intent = Intent {
-            id,
-            path: folder.path.clone(),
-            identity: None,
-        };
-        apply(intent, false)?;
-    }
-    Ok(())
 }
 
 struct Exclusive<'a>(&'a File);
@@ -430,45 +180,513 @@ impl Drop for Exclusive<'_> {
     }
 }
 
-// Unreadable changes naming an ID protect that ID. An unreadable state record
-// without a trustworthy ID (for example a torn 'starred' prefix) stops the pass.
-fn suspect_ids(text: &str, scan: &impl Fn() -> io::Result<()>) -> io::Result<BTreeSet<CaptureId>> {
-    let mut suspect = BTreeSet::new();
-    for line in text.lines() {
-        scan()?;
-        if journal::decode_line(line).is_ok() {
-            continue;
-        }
-        let mut fields = line.split('\t');
-        let kind = fields.next().unwrap_or_default();
-        if let Some(id) = fields.next().and_then(CaptureId::parse) {
-            // Torn intent/completion appends are retried from the last good record.
-            if kind != "deleted" {
-                suspect.insert(id);
-            }
-        } else if !kind.is_empty()
-            && ["created", "used", "starred", "finished"]
-                .iter()
-                .any(|word| word.starts_with(kind) || *word == kind)
-        {
-            return Err(io::Error::other(
-                "Retention cannot identify a damaged journal record",
-            ));
-        }
-    }
-    Ok(suspect)
+fn lock_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .share_mode(SHARE)
+        .custom_flags(NO_FOLLOW)
+        .open(path)?;
+    ordinary(&file, false)?;
+    independent(&file)?;
+    Ok(file)
 }
 
-fn markers(root: &Path, scan: &impl Fn() -> io::Result<()>) -> io::Result<BTreeSet<CaptureId>> {
+fn ordinary(file: &File, directory: bool) -> io::Result<fs::Metadata> {
+    let meta = file.metadata()?;
+    if is_reparse_point(&meta)
+        || if directory {
+            !meta.is_dir()
+        } else {
+            !meta.is_file()
+        }
+    {
+        return Err(io::Error::other("expected an ordinary file or directory"));
+    }
+    Ok(meta)
+}
+
+fn independent(file: &File) -> io::Result<()> {
+    let info = file_standard(file)?;
+    if info.NumberOfLinks != 1 || info.DeletePending {
+        return Err(io::Error::other("expected one link and no pending unlink"));
+    }
+    Ok(())
+}
+
+fn identity(file: &File) -> io::Result<Identity> {
+    let identity = file_identity(file)?;
+    if identity.1 == 0 {
+        return Err(io::Error::other("file system returned no file ID"));
+    }
+    Ok(identity)
+}
+
+fn pin_directory(path: &Path, extra_access: u32, share: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0 | extra_access)
+        .share_mode(share)
+        .custom_flags(DIRECTORY)
+        .open(path)?;
+    ordinary(&file, true)?;
+    Ok(file)
+}
+
+fn pin_root(root: &Path) -> io::Result<Vec<File>> {
+    let mut paths: Vec<_> = root.ancestors().collect();
+    paths.reverse();
+    paths
+        .into_iter()
+        .map(|path| pin_directory(path, 0, SHARE))
+        .collect()
+}
+
+fn same_identity(file: &File, expected: Identity) -> io::Result<()> {
+    if identity(file)? != expected {
+        return Err(io::Error::other(
+            "directory identity changed since inventory",
+        ));
+    }
+    Ok(())
+}
+
+struct Snapshot {
+    path: PathBuf,
+    file: File,
+    stamp: Stamp,
+}
+
+impl Snapshot {
+    fn open(root: &Path) -> io::Result<Self> {
+        let path = root.join("journal.txt");
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE)
+            .custom_flags(NO_FOLLOW)
+            .open(&path)?;
+        let stamp = Stamp::journal(&file)?;
+        Ok(Self { path, file, stamp })
+    }
+
+    fn current(&self) -> io::Result<()> {
+        if Stamp::journal(&self.file)? != self.stamp {
+            return Err(yielded("journal changed during cleanup"));
+        }
+        Ok(())
+    }
+
+    fn writer(&self) -> io::Result<File> {
+        // Under journal.lock, deny other write or delete access until this transaction ends.
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(NO_FOLLOW)
+            .open(&self.path)?;
+        if Stamp::journal(&file)? != self.stamp {
+            return Err(yielded("journal changed before deletion"));
+        }
+        Ok(file)
+    }
+
+    fn write(&mut self, file: &mut File, record: Record) -> io::Result<()> {
+        independent(file).map_err(|error| repair(format!("journal ownership: {error}")))?;
+        append(file, b"\n", [record])?;
+        self.stamp = Stamp::journal(file)?;
+        Ok(())
+    }
+}
+
+fn run(
+    root: &Path,
+    limits: Limits,
+    now_ms: u64,
+    space: &dyn FreeSpace,
+    control: &Control<'_>,
+) -> io::Result<Report> {
+    let mut report = Report::default();
+    match run_inner(root, limits, now_ms, space, control, &mut report) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+            report.stopped = true;
+            report.deferred = Some(error.to_string());
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(report)
+}
+
+fn run_inner(
+    root: &Path,
+    mut limits: Limits,
+    now_ms: u64,
+    space: &dyn FreeSpace,
+    control: &Control<'_>,
+    report: &mut Report,
+) -> io::Result<()> {
+    control.check()?;
+    let root = std::path::absolute(root)?;
+    let root = root.as_path();
+    let pins = match pin_root(root) {
+        Ok(pins) => pins,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let root_id = stable_file_identity(pins.last().expect("root is pinned"))
+        .filter(|id| id.1 != 0)
+        .ok_or_else(|| {
+            io::Error::other("cleanup requires a library volume with stable file identities")
+        })?;
+    let worker = lock_file(&root.join("retention-worker.lock"))?;
+    let _worker = Exclusive::take(&worker)?;
+    let activity = lock_file(&root.join(ACTIVITY))?;
+    let requests = lock_file(&root.join(REQUEST))?;
+    let journal_lock = lock_file(&root.join("journal.lock"))?;
+    let check = || {
+        control.check()?;
+        try_lock(&requests)?;
+        requests.unlock()
+    };
+    let next_probe = Cell::new(Instant::now());
+    let poll = || {
+        control.check()?;
+        if Instant::now() >= next_probe.get() {
+            check()?;
+            next_probe.set(Instant::now() + Duration::from_millis(20));
+        }
+        Ok(())
+    };
+    poll()?;
+    let mut snapshot = {
+        let _journal = Exclusive::take(&journal_lock)?;
+        match Snapshot::open(root) {
+            Ok(snapshot) => snapshot,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    };
+    if snapshot.stamp.len == 0 {
+        return Ok(());
+    }
+    let mut progress = Checkpoint::load(root, root_id, snapshot.stamp)?;
+    let initial = snapshot.stamp;
+    let result = (|| {
+        progress.read_journal(&snapshot.file, &poll, control.checkpoint)?;
+        snapshot.current()?;
+        let mut blocked = markers(root, &poll)?;
+        let high = progress
+            .replay
+            .status()
+            .highest_id
+            .into_iter()
+            .chain(read_high_water(root)?)
+            .max()
+            .map_or(0, CaptureId::time_ms);
+        let (policy_now, trusted) = policy_time(root, now_ms, high)?;
+        if !trusted && (limits.max_age_days != 0 || limits.unused_age_days != 0) {
+            report.deferred =
+                Some("age cleanup deferred until the library clock can be verified".into());
+            limits.max_age_days = 0;
+            limits.unused_age_days = 0;
+        }
+        let replay = progress.replay.clone().finish_checked(&poll)?;
+        if replay.duplicates != 0 {
+            return Err(repair("duplicate capture IDs"));
+        }
+        if replay
+            .captures
+            .iter()
+            .any(|capture| matches!(capture.kind, CaptureKind::Other(_)))
+        {
+            return Err(repair("unrecognized capture kind"));
+        }
+        let mut attempts = 0;
+        let mut apply = |intent: Intent, pending: bool, report: &mut Report| -> io::Result<()> {
+            control.check()?;
+            if intent.root != root_id {
+                report.issue(
+                    intent.id,
+                    "pending deletion belongs to another library directory",
+                );
+                return Ok(());
+            }
+            if attempts >= control.max {
+                return Err(yielded("deletion count limit reached"));
+            }
+            (control.checkpoint)(Step::BeforePrepare)?;
+            let _idle = Exclusive::take(&activity)?;
+            let _journal = Exclusive::take(&journal_lock)?;
+            check()?;
+            // A direct library caller may have started recording since the scan.
+            let live_blocks = markers(root, &check)?;
+            if live_blocks.contains(&intent.id) {
+                report.issue(
+                    intent.id,
+                    "capture still has a recovery or publication marker",
+                );
+                return Ok(());
+            }
+            let mut writer = snapshot.writer()?;
+            let removal = match Removal::prepare(root, &intent, pending, &check) {
+                Ok(removal) => removal,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+                Err(error) => {
+                    report.issue(
+                        intent.id,
+                        if pending {
+                            format!("pending deletion: {error}")
+                        } else {
+                            error.to_string()
+                        },
+                    );
+                    return Ok(());
+                }
+            };
+            if pending {
+                writer.sync_all()?;
+            } else {
+                (control.checkpoint)(Step::BeforeIntent)?;
+                check()?;
+                if let Err(error) = removal.verify_names() {
+                    report.issue(intent.id, error);
+                    return Ok(());
+                }
+                snapshot.write(&mut writer, intent.record())?;
+                (control.checkpoint)(Step::Intent)?;
+            }
+            attempts += 1;
+
+            match removal.apply(&check, control.checkpoint) {
+                Ok(()) => {
+                    snapshot.write(
+                        &mut writer,
+                        Record::Deleted {
+                            id: intent.id,
+                            extra: vec![journal::RETENTION_COMPLETE.into()],
+                        },
+                    )?;
+                    report.completed += 1;
+                    (control.checkpoint)(Step::Complete)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    report.issue(intent.id, "deletion remains pending after yielding");
+                    return Err(error);
+                }
+                Err(error) => report.issue(intent.id, format!("deletion remains pending: {error}")),
+            }
+            drop(writer);
+            // Retain the stamp observed while write sharing was denied. Any change
+            // after that point needs another complete validation on a later pass.
+            snapshot.current()?;
+            Ok(())
+        };
+        for (&id, extra) in &replay.retention_pending {
+            poll()?;
+            blocked.insert(id);
+            let intent = match Intent::parse(id, extra) {
+                Ok(intent) => intent,
+                Err(error) => {
+                    report.issue(id, format!("pending deletion: {error}"));
+                    continue;
+                }
+            };
+            apply(intent, true, report)?;
+        }
+        let inventory = progress
+            .inventory
+            .get_or_insert_with(|| scan::Inventory::new(&replay));
+        inventory.advance(root, &poll, control.checkpoint)?;
+        report.issues.extend(
+            inventory
+                .issues
+                .iter()
+                .take(8usize.saturating_sub(report.issues.len()))
+                .cloned(),
+        );
+        // Measurements spanning invocations may be stale. Paths and member IDs still
+        // have to match at application, but stale allocation cannot justify a size deletion.
+        let free = space.free_bytes(root)?;
+        let deficit = START_FREE_BYTES.saturating_sub(free);
+        report.low_disk = deficit != 0;
+        if progress.resumed_inventory && (limits.max_bytes != 0 || deficit != 0) {
+            limits.max_bytes = 0;
+            report.deferred =
+                Some("size cleanup deferred: inventory spans more than one pass".into());
+        }
+
+        let mut entries = Vec::with_capacity(replay.captures.len());
+        let mut ids = BTreeSet::new();
+        for (index, capture) in replay.captures.iter().enumerate() {
+            poll()?;
+            let mut bytes = 0u64;
+            let location = inventory.found.get(&capture.id);
+            let folder = match location {
+                Some(Ok(folder)) => {
+                    for member in &folder.members {
+                        poll()?;
+                        if ids.insert(member.identity) {
+                            bytes = bytes.saturating_add(member.bytes);
+                        }
+                    }
+                    Some(folder)
+                }
+                Some(Err(reason)) => {
+                    report.issue(capture.id, reason);
+                    None
+                }
+                None => {
+                    report.issue(capture.id, "capture directory could not be located");
+                    None
+                }
+            };
+            let time_ms = capture.time_ms.max(capture.id.time_ms());
+            let protected = index < KEEP_NEWEST
+                || blocked.contains(&capture.id)
+                || time_ms > policy_now
+                || folder.is_none()
+                || (capture.kind == CaptureKind::Recording
+                    && (capture.finished.is_none()
+                        || (capture.copied_to.is_none()
+                            && capture
+                                .extras
+                                .finished
+                                .iter()
+                                .any(|field| field == crate::completion::EXPORT_OWED))));
+            let explicit_unused = capture.kind == CaptureKind::Screenshot
+                && !capture.used
+                && !capture.annotated
+                && capture.copied_to.is_none()
+                && capture
+                    .extras
+                    .used
+                    .iter()
+                    .any(|field| field == journal::EXPLICIT_UNUSED);
+            entries.push(Entry::new(
+                capture.id,
+                time_ms,
+                bytes,
+                capture.starred,
+                !explicit_unused,
+                protected,
+            ));
+        }
+        if deficit != 0 && !progress.resumed_inventory {
+            let total = entries
+                .iter()
+                .fold(0u64, |total, entry| total.saturating_add(entry.bytes));
+            let early_cap = total.saturating_sub(deficit).max(1);
+            limits.max_bytes = if limits.max_bytes == 0 {
+                early_cap
+            } else {
+                limits.max_bytes.min(early_cap)
+            };
+        }
+        for id in plan_checked(&entries, limits, policy_now, &poll)?.ids {
+            poll()?;
+            let folder = inventory
+                .found
+                .get(&id)
+                .and_then(|item| item.as_ref().ok())
+                .expect("protected captures are excluded by the planner");
+            apply(
+                Intent {
+                    id,
+                    root: root_id,
+                    folder: folder.clone(),
+                },
+                false,
+                report,
+            )?;
+        }
+        Ok(())
+    })();
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        && initial == snapshot.stamp
+        && snapshot.current().is_ok()
+        && progress.has_work()
+    {
+        progress.save(root)?;
+    } else if result.is_ok() {
+        progress.reset(root)?;
+    }
+    result
+}
+
+fn read_high_water(root: &Path) -> io::Result<Option<CaptureId>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(NO_FOLLOW)
+        .open(root.join("id-high-water"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    ordinary(&file, false)?;
+    let mut contents = String::new();
+    file.take(128).read_to_string(&mut contents)?;
+    CaptureId::parse(contents.trim())
+        .filter(|id| id.to_text() == contents.trim())
+        .map(Some)
+        .ok_or_else(|| repair("invalid capture ID high-water mark"))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Clock {
+    wall: u64,
+    uptime: u64,
+}
+
+fn uptime() -> u64 {
+    // SAFETY: GetTickCount64 reads the system's elapsed-time counter.
+    unsafe { GetTickCount64() }
+}
+
+fn policy_time(root: &Path, now: u64, newest_id: u64) -> io::Result<(u64, bool)> {
+    let path = root.join(CLOCK);
+    let ticks = uptime();
+    let Some(previous) = read_state::<Clock>(&path)? else {
+        write_state(
+            &path,
+            &Clock {
+                wall: now,
+                uptime: ticks,
+            },
+        )?;
+        return Ok((now.min(newest_id), false));
+    };
+    let predicted = previous
+        .wall
+        .saturating_add(ticks.saturating_sub(previous.uptime));
+    if ticks < previous.uptime || now.abs_diff(predicted) > CLOCK_DRIFT || newest_id > now {
+        // Keep the previous trusted anchor. Repeated runs cannot ratify a clock jump.
+        return Ok((previous.wall.min(now), false));
+    }
+    // Never increase the trusted clock by more than elapsed monotonic time.
+    let trusted = now.min(predicted);
+    write_state(
+        &path,
+        &Clock {
+            wall: trusted,
+            uptime: ticks,
+        },
+    )?;
+    Ok((trusted, true))
+}
+
+fn markers(root: &Path, poll: &impl Fn() -> io::Result<()>) -> io::Result<BTreeSet<CaptureId>> {
     let mut blocked = BTreeSet::new();
     let tmp = root.join("tmp");
-    let _tmp = match pin_directory(&tmp) {
+    let _tmp = match pin_directory(&tmp, 0, SHARE) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(blocked),
         Err(error) => return Err(error),
     };
     for entry in fs::read_dir(tmp)? {
-        scan()?;
+        poll()?;
         let entry = entry?;
         let name = entry.file_name();
         let Some((id, suffix)) = name.to_str().and_then(|name| name.split_once('.')) else {
@@ -477,258 +695,345 @@ fn markers(root: &Path, scan: &impl Fn() -> io::Result<()>) -> io::Result<BTreeS
         let Some(id) = CaptureId::parse(id) else {
             continue;
         };
-        if suffix == recording::MARKER_EXTENSION && recording::lease_held(&entry.path())? {
-            return Err(stop());
+        if suffix.eq_ignore_ascii_case(recording::MARKER_EXTENSION)
+            && recording::lease_held(&entry.path())?
+        {
+            return Err(yielded("a recording or recovery lease is active"));
         }
-        if matches!(
-            suffix,
-            "recording"
-                | "pending"
-                | "discard"
-                | "recording-discard"
-                | "recording-no-export"
-                | "export-stage"
-                | "compress"
-        ) {
+        if [
+            recording::MARKER_EXTENSION,
+            crate::recovery::OFFER_EXTENSION,
+            "pending",
+            "discard",
+            "recording-discard",
+            "recording-no-export",
+            "export-stage",
+            "compress",
+        ]
+        .iter()
+        .any(|known| suffix.eq_ignore_ascii_case(known))
+        {
             blocked.insert(id);
         }
     }
     Ok(blocked)
 }
 
-struct Folder {
-    path: PathBuf,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Member {
+    name: String,
+    identity: Identity,
     bytes: u64,
-    protected: bool,
 }
 
-fn visit_date(
-    root: &Path,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Folder {
+    visit: Visit,
+    kind: CaptureKind,
+    members: Vec<Member>,
+}
+
+fn allowed(kind: &CaptureKind, name: &str) -> bool {
+    let names: &[&str] = match kind {
+        CaptureKind::Screenshot => &[
+            "original.png",
+            "meta.txt",
+            "pointer.png",
+            "exact.png",
+            "original.jxr",
+            "objects.txt",
+            "thumb.png",
+        ],
+        CaptureKind::Recording => &[
+            crate::CLIP_FILE,
+            "meta.txt",
+            "cuts.txt",
+            "cuts.txt.lock",
+            "cuts.txt.corrupt",
+            "strip.png",
+            crate::THUMBNAIL,
+            crate::THUMBNAIL_FAILURES,
+            crate::LEGACY_THUMBNAIL_MARKER,
+            crate::completion::THUMBNAIL_TIMEOUTS,
+            crate::completion::THUMBNAIL_LOCK,
+        ],
+        CaptureKind::Other(_) => return false,
+    };
+    names.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn read_members(
     path: &Path,
-    depth: usize,
-    inventory: &mut BTreeMap<CaptureId, Option<Folder>>,
-    scan: &impl Fn() -> io::Result<()>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(path)? {
-        scan()?;
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let path = entry.path();
-        if depth < 3 {
-            if digits(name, if depth == 0 { 4 } else { 2 }) {
-                let meta = entry.metadata()?;
-                if meta.is_dir() && !is_reparse_point(&meta) {
-                    visit_date(root, &path, depth + 1, inventory, scan)?;
-                }
-            }
-            continue;
+    kind: &CaptureKind,
+    delete: bool,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<Vec<(Member, File)>> {
+    let mut files = Vec::new();
+    let mut identities = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for item in fs::read_dir(path)? {
+        check()?;
+        let item = item?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| io::Error::other("unexpected non-text member name"))?;
+        if !allowed(kind, &name) || !names.insert(name.to_ascii_lowercase()) {
+            return Err(io::Error::other(format!(
+                "unexpected capture member {name:?}"
+            )));
         }
-        let Some(id) = capture_dir_id(name) else {
-            continue;
-        };
-        let Some(slot) = inventory.get_mut(&id) else {
-            continue;
-        };
-        if let Some(previous) = slot {
-            previous.protected = true;
-            continue;
+        let access = FILE_READ_DATA.0 | if delete { DELETE.0 } else { 0 };
+        let file = OpenOptions::new()
+            .access_mode(access)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(NO_FOLLOW)
+            .open(item.path())?;
+        let meta = ordinary(&file, false)?;
+        let standard = file_standard(&file)?;
+        let identity = identity(&file)?;
+        if standard.NumberOfLinks != 1 || standard.DeletePending || !identities.insert(identity) {
+            return Err(io::Error::other(format!(
+                "unverified ownership of member {name:?}"
+            )));
         }
-        let relative = path.strip_prefix(root).expect("walk starts at root");
-        let mut folder = Folder {
-            path: relative.into(),
-            bytes: 0,
-            protected: true,
-        };
-        let meta = entry.metadata()?;
-        if meta.is_dir()
-            && !is_reparse_point(&meta)
-            && relative
-                .to_str()
-                .and_then(|text| reserved_path(text, id))
-                .is_some()
-        {
-            folder.protected = false;
-            for (index, child) in fs::read_dir(&path)?.enumerate() {
-                scan()?;
-                if index == CAPTURE_FILES {
-                    folder.protected = true;
-                    break;
-                }
-                let child = child?;
-                let meta = child.metadata()?;
-                if meta.is_file() && !is_reparse_point(&meta) {
-                    folder.bytes = folder.bytes.saturating_add(meta.len());
-                } else {
-                    folder.protected = true;
-                }
-                if child.file_name() == PENDING || child.file_name() == crate::PART_FILE {
-                    folder.protected = true;
-                }
-            }
+        if meta.permissions().readonly() {
+            return Err(io::Error::other(format!(
+                "read-only capture member {name:?}"
+            )));
         }
-        *slot = Some(folder);
+        let bytes = file_allocated(&file, &standard)?;
+        files.push((
+            Member {
+                name,
+                identity,
+                bytes,
+            },
+            file,
+        ));
     }
-    Ok(())
+    Ok(files)
 }
 
 struct Intent {
     id: CaptureId,
-    path: PathBuf,
-    identity: Option<(u64, u128)>,
+    root: Identity,
+    folder: Folder,
 }
 
 impl Intent {
-    fn parse(id: CaptureId, extra: &[String]) -> Option<Self> {
-        let [_, path, volume, file] = extra else {
-            return None;
-        };
-        Some(Self {
-            id,
-            path: reserved_path(path, id)?.into(),
-            identity: Some((volume.parse().ok()?, file.parse().ok()?)),
-        })
+    fn record(&self) -> Record {
+        let mut extra = vec![
+            journal::RETENTION_INTENT.into(),
+            self.folder.visit.path.to_string_lossy().into_owned(),
+            self.folder.kind.to_text().into(),
+            self.root.0.to_string(),
+            self.root.1.to_string(),
+        ];
+        for (volume, index) in &self.folder.visit.ancestry {
+            extra.extend([volume.to_string(), index.to_string()]);
+        }
+        for member in &self.folder.members {
+            extra.extend([
+                member.name.clone(),
+                member.identity.0.to_string(),
+                member.identity.1.to_string(),
+            ]);
+        }
+        Record::Deleted { id: self.id, extra }
     }
 
-    fn record(&self, (volume, file): (u64, u128)) -> Record {
-        Record::Deleted {
-            id: self.id,
-            extra: vec![
-                journal::RETENTION_INTENT.into(),
-                self.path.to_string_lossy().into_owned(),
-                volume.to_string(),
-                file.to_string(),
-            ],
+    fn parse(id: CaptureId, extra: &[String]) -> io::Result<Self> {
+        let invalid = || io::Error::other("retention intent lacks a verified member manifest");
+        let [tag, path, kind, root_volume, root_file, dirs @ ..] = extra else {
+            return Err(invalid());
+        };
+        if tag != journal::RETENTION_INTENT || dirs.len() < 8 || !(dirs.len() - 8).is_multiple_of(3)
+        {
+            return Err(invalid());
         }
+        let path = reserved_path(path, id).ok_or_else(invalid)?;
+        let kind = CaptureKind::parse(kind);
+        if matches!(kind, CaptureKind::Other(_)) {
+            return Err(invalid());
+        }
+        let parse_pair = |vol: &str, index: &str| -> io::Result<Identity> {
+            let pair = (
+                vol.parse().map_err(|_| invalid())?,
+                index.parse().map_err(|_| invalid())?,
+            );
+            if pair.1 == 0 {
+                return Err(invalid());
+            }
+            Ok(pair)
+        };
+        let ancestry = dirs[..8]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| parse_pair(&pair[0], &pair[1]))
+            .collect::<io::Result<Vec<_>>>()?;
+        let root = parse_pair(root_volume, root_file)?;
+        if ancestry.iter().any(|identity| identity.0 != root.0) {
+            return Err(invalid());
+        }
+        let mut names = BTreeSet::new();
+        let mut identities = BTreeSet::new();
+        let mut members = Vec::new();
+        for member in dirs[8..].as_chunks::<3>().0 {
+            let name = &member[0];
+            let identity = parse_pair(&member[1], &member[2])?;
+            if !allowed(&kind, name)
+                || !names.insert(name.to_ascii_lowercase())
+                || !identities.insert(identity)
+                || identity.0 != ancestry[3].0
+            {
+                return Err(invalid());
+            }
+            members.push(Member {
+                name: name.clone(),
+                identity,
+                bytes: 0,
+            });
+        }
+        Ok(Self {
+            id,
+            root,
+            folder: Folder {
+                visit: Visit {
+                    path: path.into(),
+                    ancestry,
+                },
+                kind,
+                members,
+            },
+        })
     }
 }
 
 struct Removal {
     parents: Vec<File>,
-    leaf: Option<(File, Vec<File>)>,
+    path: PathBuf,
+    leaf: Option<File>,
+    files: Vec<(Member, File)>,
 }
 
 impl Removal {
     fn prepare(
         root: &Path,
         intent: &Intent,
+        pending: bool,
         check: &impl Fn() -> io::Result<()>,
-    ) -> io::Result<Option<Self>> {
-        let mut path = root.to_path_buf();
-        let mut parents = vec![Self::pin(&path, false)?];
-        let mut parts = intent.path.iter().peekable();
-        while let Some(part) = parts.next() {
+    ) -> io::Result<Self> {
+        let visit = &intent.folder.visit;
+        let text = visit
+            .path
+            .to_str()
+            .ok_or_else(|| io::Error::other("non-text capture path"))?;
+        if reserved_path(text, intent.id).is_none() || visit.ancestry.len() != 4 {
+            return Err(io::Error::other("invalid capture path proof"));
+        }
+        let mut path = root.to_owned();
+        let mut parents = Vec::new();
+        for (index, (part, &expected)) in visit.path.iter().zip(&visit.ancestry).enumerate() {
             check()?;
             path.push(part);
-            let last = parts.peek().is_none();
-            let file = match Self::pin(&path, last) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(intent.identity.map(|_| Self {
-                        parents,
-                        leaf: None,
-                    }));
-                }
-                Err(error) => return Err(error),
-            };
-            if !last {
+            if index < 3 {
+                let access = if index == 2 { GENERIC_WRITE.0 } else { 0 };
+                let file = pin_directory(&path, access, FILE_SHARE_READ.0)?;
+                same_identity(&file, expected)?;
                 parents.push(file);
                 continue;
             }
-            if let Some(expected) = intent.identity
-                && named_identity(&file)? != expected
-            {
-                return Ok(None);
-            }
-            let mut files = Vec::new();
-            for entry in fs::read_dir(&path)? {
-                check()?;
-                let entry = entry?;
-                if files.len() == CAPTURE_FILES
-                    || entry.file_name() == PENDING
-                    || entry.file_name() == crate::PART_FILE
-                {
-                    return Ok(None);
+            let leaf = match pin_directory(&path, DELETE.0, FILE_SHARE_READ.0) {
+                Ok(file) => file,
+                Err(error) if pending && error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Self {
+                        parents,
+                        path,
+                        leaf: None,
+                        files: Vec::new(),
+                    });
                 }
-                let child = OpenOptions::new()
-                    .access_mode(FILE_READ_ATTRIBUTES.0 | DELETE.0)
-                    .share_mode(FILE_SHARE_READ.0)
-                    .custom_flags(NO_FOLLOW)
-                    .open(entry.path())?;
-                plain(&child, false)?;
-                files.push(child);
+                Err(error) => return Err(error),
+            };
+            same_identity(&leaf, expected)?;
+            let files = read_members(&path, &intent.folder.kind, true, check)?;
+            if (!pending && files.len() != intent.folder.members.len())
+                || files.iter().any(|(current, _)| {
+                    !intent.folder.members.iter().any(|member| {
+                        current.name.eq_ignore_ascii_case(&member.name)
+                            && current.identity == member.identity
+                            && (pending || current.bytes == member.bytes)
+                    })
+                })
+            {
+                return Err(io::Error::other(
+                    "capture has a new, replaced, or changed member",
+                ));
             }
-            return Ok(Some(Self {
+            return Ok(Self {
                 parents,
-                leaf: Some((file, files)),
-            }));
+                path,
+                leaf: Some(leaf),
+                files,
+            });
         }
-        Ok(None)
+        Err(io::Error::other("incomplete directory identity proof"))
     }
 
-    fn pin(path: &Path, leaf: bool) -> io::Result<File> {
-        let access = FILE_READ_ATTRIBUTES.0 | if leaf { DELETE.0 } else { GENERIC_WRITE.0 };
-        // Reject a concurrent rename or an attempt to insert a reparse point in
-        // place. The parent handles also let us flush without reopening by path.
-        let file = OpenOptions::new()
-            .access_mode(access)
-            .share_mode(FILE_SHARE_READ.0)
-            .custom_flags(DIRECTORY)
-            .open(path)?;
-        plain(&file, true)?;
-        Ok(file)
-    }
-}
-
-fn transaction(
-    root: &Path,
-    intent: &Intent,
-    replaying: bool,
-    journal: &mut Snapshot,
-    check: &impl Fn() -> io::Result<()>,
-    checkpoint: &dyn Fn(Step) -> io::Result<()>,
-) -> io::Result<bool> {
-    let removal = match Removal::prepare(root, intent, check) {
-        Ok(Some(removal)) => removal,
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
-        _ => return Ok(false),
-    };
-    if replaying {
-        // A previous append may have reached the cache before its flush returned.
-        journal.file.sync_all()?;
-    } else {
-        checkpoint(Step::BeforeIntent)?;
-        check()?;
-        let (directory, _) = removal
-            .leaf
-            .as_ref()
-            .expect("new deletions require a directory");
-        journal.write(intent.record(named_identity(directory)?))?;
-        checkpoint(Step::Intent)?;
+    fn verify_names(&self) -> io::Result<()> {
+        if self.leaf.is_none() {
+            return Ok(());
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(&self.path)? {
+            let name = entry?.file_name();
+            count += 1;
+            if !name.to_str().is_some_and(|name| {
+                self.files
+                    .iter()
+                    .any(|(member, _)| name.eq_ignore_ascii_case(&member.name))
+            }) {
+                return Err(io::Error::other(
+                    "capture membership changed during deletion",
+                ));
+            }
+        }
+        if count != self.files.len() {
+            return Err(io::Error::other(
+                "capture membership changed during deletion",
+            ));
+        }
+        Ok(())
     }
 
-    if let Some((directory, files)) = removal.leaf {
-        for file in files {
+    fn apply(
+        mut self,
+        check: &impl Fn() -> io::Result<()>,
+        checkpoint: &dyn Fn(Step) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while !self.files.is_empty() {
             check()?;
+            self.verify_names()?;
+            let (_, file) = self.files.pop().expect("files remain");
+            independent(&file)?;
             delete_on_close(&file)?;
             drop(file);
             checkpoint(Step::File)?;
         }
+        self.verify_names()?;
+        if let Some(directory) = self.leaf.take() {
+            check()?;
+            delete_on_close(&directory)?;
+            drop(directory);
+            checkpoint(Step::Directory)?;
+        }
         check()?;
-        delete_on_close(&directory)?;
-        drop(directory);
-        checkpoint(Step::Directory)?;
+        sync_directory_handle(self.parents.last().expect("capture parent is pinned"))?;
+        checkpoint(Step::Flushed)?;
+        check()
     }
-    check()?;
-    sync_directory_handle(removal.parents.last().expect("root is pinned"))?;
-    checkpoint(Step::Flushed)?;
-    check()?;
-    journal.write(Record::Deleted {
-        id: intent.id,
-        extra: vec![journal::RETENTION_COMPLETE.into()],
-    })?;
-    checkpoint(Step::Complete)?;
-    Ok(true)
 }
 
 #[cfg(test)]

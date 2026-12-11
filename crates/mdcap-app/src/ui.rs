@@ -2465,15 +2465,27 @@ fn open_args(args: &[OsString]) -> Option<(CaptureId, Option<PathBuf>, Option<&s
     }
     Some((CaptureId::parse(id.to_str()?)?, library, instance))
 }
-pub fn run(args: Vec<OsString>) -> i32 {
+pub fn run(args: Vec<OsString>) -> ! {
     let Some((id, library, instance)) = open_args(&args) else {
-        return mdcap_proto::exit::BAD_ARGUMENTS;
+        exit(mdcap_proto::exit::BAD_ARGUMENTS);
     };
     let root = library.map_or_else(mdcap_library::default_root, Ok);
+    let _activity = match root
+        .as_ref()
+        .ok()
+        .map(|root| mdcap_library::retention::protect(root))
+    {
+        Some(Ok(activity)) => Some(activity),
+        Some(Err(error)) => {
+            eprintln!("Cannot protect editor library: {error}");
+            exit(mdcap_proto::exit::FAILED);
+        }
+        None => None,
+    };
     let dark = platform::system_is_dark();
     let shell = Shell::new(id, root, if dark { DARK } else { LIGHT });
     let title = instance.map_or_else(|| "mdcap".into(), |name| format!("mdcap ({name})"));
-    match host::run(
+    let status = match host::run(
         Config::new(&title)
             .size(1000., 700.)
             .min_size(480., 320.)
@@ -2486,7 +2498,8 @@ pub fn run(args: Vec<OsString>) -> i32 {
             eprintln!("Window: {e}");
             mdcap_proto::exit::FAILED
         }
-    }
+    };
+    exit(status)
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use std::{
     io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        fs::OpenOptionsExt,
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
     path::{Path, PathBuf},
@@ -71,6 +71,39 @@ pub(super) fn file_identity(file: &File) -> io::Result<(u64, u128)> {
         info.VolumeSerialNumber,
         u128::from_le_bytes(info.FileId.Identifier),
     ))
+}
+
+fn query_info<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
+    let mut info = T::default();
+    // SAFETY: Callers select the class matching T. The handle and output buffer are live.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            class,
+            (&raw mut info).cast(),
+            size_of::<T>() as u32,
+        )
+    }
+    .map_err(os_error)?;
+    Ok(info)
+}
+
+pub(super) fn file_standard(file: &File) -> io::Result<FILE_STANDARD_INFO> {
+    query_info(file, FileStandardInfo)
+}
+
+pub(super) fn file_basic(file: &File) -> io::Result<FILE_BASIC_INFO> {
+    query_info(file, FileBasicInfo)
+}
+
+pub(super) fn file_allocated(file: &File, standard: &FILE_STANDARD_INFO) -> io::Result<u64> {
+    let attributes = file.metadata()?.file_attributes();
+    let bytes = if attributes & (FILE_ATTRIBUTE_SPARSE_FILE.0 | FILE_ATTRIBUTE_COMPRESSED.0) != 0 {
+        query_info::<FILE_COMPRESSION_INFO>(file, FileCompressionInfo)?.CompressedFileSize
+    } else {
+        standard.AllocationSize
+    };
+    u64::try_from(bytes).map_err(io::Error::other)
 }
 
 /// An identity for an existing name, even on volumes where renaming changes the ID.

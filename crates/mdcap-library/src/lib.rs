@@ -50,8 +50,6 @@ pub struct Stored {
     pub directory: PathBuf,
     /// Commit phase durations in microseconds: reservation, PNG encoding, files, and journal.
     pub commit_us: [u128; 4],
-    #[cfg(windows)]
-    _activity: retention::Activity,
 }
 
 /// Builds a straight RGBA crop, with transparent pixels between displays.
@@ -788,7 +786,7 @@ fn store_with(
     let started = Instant::now();
     fs::create_dir_all(root)?;
     #[cfg(windows)]
-    let activity = retention::protect(root)?;
+    let _activity = retention::protect(root)?;
     let f = &shot.fields;
     let day = root
         .join(format!("{:04}", f.year))
@@ -871,8 +869,6 @@ fn store_with(
             (flushed - encoded).as_micros(),
             (journaled - flushed).as_micros(),
         ],
-        #[cfg(windows)]
-        _activity: activity,
     })
 }
 

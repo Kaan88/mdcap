@@ -271,6 +271,20 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
     } else {
         None
     };
+    let _activity = match options
+        .library
+        .clone()
+        .map_or_else(mdcap_library::default_root, Ok)
+        .and_then(|root| mdcap_library::retention::protect(&root))
+    {
+        Ok(activity) => activity,
+        Err(error) => {
+            let _ = send(FromChild::Failed {
+                reason: format!("Cannot protect capture library: {error}"),
+            });
+            return exit::FAILED;
+        }
+    };
     let stored = Mutex::new(None);
     let live_workers = LiveWorkers::default();
     let recovery_root = options.library.clone();
@@ -3072,6 +3086,9 @@ fn write_shot(
         }
     }
     if outcome != Outcome::Discarded {
+        if pick.action == Action::Cancel && pick.rect.is_none() {
+            provenance_update.push(mdcap_model::journal::EXPLICIT_UNUSED.into());
+        }
         mdcap_library::finish(
             root,
             stored,

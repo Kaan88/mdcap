@@ -474,7 +474,11 @@ impl JournalStamp {
 }
 
 pub(crate) fn marker_id(path: &Path) -> Option<CaptureId> {
-    if path.extension()?.to_str()? != MARKER_EXTENSION {
+    if !path
+        .extension()?
+        .to_str()?
+        .eq_ignore_ascii_case(MARKER_EXTENSION)
+    {
         return None;
     }
     CaptureId::parse(path.file_stem()?.to_str()?)

@@ -65,17 +65,30 @@ fn clean_role_uses_stored_settings_and_yields_to_busy_roles_and_settings_writers
     fs::write(root.join("journal.txt"), text).unwrap();
 
     let clean = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
+        Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
             .env("APPDATA", &user)
             .env("LOCALAPPDATA", scratch.0.join("local"))
             .args(["clean", "--library"])
             .arg(&root)
             .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+            .unwrap()
     };
+    let valid = fs::read(settings.path()).unwrap();
+    for damaged in [
+        "version=9\nretention_days=1\n",
+        "version=1\nretention_days=%GG\n",
+        "version=1\nretention_days=1\nretention_days=2\n",
+    ] {
+        fs::write(settings.path(), damaged).unwrap();
+        let output = clean();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("settings need repair"));
+        assert!(folders[0].exists());
+    }
+    fs::write(settings.path(), valid).unwrap();
     let active = mdcap_library::retention::protect(&root).unwrap();
-    clean();
+    let output = clean();
+    assert!(output.status.success(), "{output:?}");
     assert!(folders[0].exists());
     drop(active);
 
@@ -91,12 +104,18 @@ fn clean_role_uses_stored_settings_and_yields_to_busy_roles_and_settings_writers
                 .unwrap();
         });
         waiting.recv().unwrap();
-        clean();
+        let output = clean();
         drop(release);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("settings store is busy"));
         assert!(folders[0].exists());
     });
 
-    clean();
+    let output = clean(); // Establish the clock baseline.
+    assert!(output.status.success(), "{output:?}");
+    assert!(folders[0].exists());
+    let output = clean();
+    assert!(output.status.success(), "{output:?}");
     assert!(!folders[0].exists());
     assert!(folders[1..].iter().all(|folder| folder.exists()));
 }

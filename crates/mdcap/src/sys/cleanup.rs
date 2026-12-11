@@ -1,25 +1,48 @@
 //! Launch the one-shot library cleanup role without loading the library in the resident.
 
-use std::{
-    io,
-    os::windows::process::CommandExt,
-    path::Path,
-    process::{Child, Command, Stdio},
-};
-use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+use std::path::Path;
 
-/// Start a cleanup pass. Retain the child handle to cancel it before sending a
-/// capture request to a sleeping standby child.
-pub fn launch(app: &Path, library: Option<&Path>) -> io::Result<Child> {
-    let mut command = Command::new(app);
-    command.arg(mdcap_proto::args::CLEAN);
-    if let Some(root) = library {
-        command.arg("--library").arg(root);
+use super::child::{Child, Job};
+
+/// Start a cleanup pass only when the resident's slot has been reaped. The
+/// resident retains the child to cancel it before dispatching a standby capture.
+pub fn launch(
+    slot: &mut Option<Child>,
+    app: &Path,
+    job: &Job,
+    library: Option<&Path>,
+) -> Result<bool, String> {
+    if slot.is_some() {
+        return Ok(false);
     }
-    command
-        .creation_flags((BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW).0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    let mut args = vec![mdcap_proto::args::CLEAN];
+    if let Some(root) = library {
+        args.extend([
+            "--library",
+            root.to_str()
+                .ok_or("The cleanup library path is not Unicode")?,
+        ]);
+    }
+    let mut child = Child::start_recovery(app, job, &args)?;
+    child.close_input();
+    child.read();
+    *slot = Some(child);
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn occupied_slot_prevents_another_launch_until_reaped() {
+        let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/cmd.exe");
+        let job = Job::new().unwrap();
+        let mut slot = Some(Child::start_recovery(&cmd, &job, &["/D", "/Q"]).unwrap());
+        let program = Path::new("mdcap-nonexistent-cleanup-fixture.exe");
+        assert!(!launch(&mut slot, program, &job, None).unwrap());
+        assert!(slot.take().unwrap().close_and_wait(2_000));
+        assert!(launch(&mut slot, program, &job, None).is_err());
+    }
 }

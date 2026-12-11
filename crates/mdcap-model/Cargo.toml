@@ -3,3 +3,9 @@ name = "mdcap-model"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[features]
+journal-checkpoint = ["dep:serde"]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"], optional = true }

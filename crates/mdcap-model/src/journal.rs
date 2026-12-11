@@ -51,6 +51,10 @@ const MAGIC: &str = "#mdcap-journal";
 /// a capture written by a newer version still appears (and is written back unchanged) rather
 /// than being lost or turned into a screenshot.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "journal-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum CaptureKind {
     /// A screenshot.
     Screenshot,
@@ -87,6 +91,10 @@ impl CaptureKind {
 
 /// How a finished recording ended up: how long it runs and how large its file is.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "journal-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Finished {
     /// The length of the recording in milliseconds.
     pub duration_ms: u64,
@@ -107,6 +115,10 @@ impl Finished {
 /// this version knows. `compact` writes them back after the known fields, so an older version
 /// saving the journal does not throw away a newer version's data.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "journal-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Extras {
     /// Extra fields of the `created` record.
     pub created: Vec<String>,
@@ -129,6 +141,10 @@ pub struct Extras {
 /// folder copy or the export, when one was made. `finished` is set for a recording that was
 /// stopped; a recording without it is the unfinished one that start-up recovery offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "journal-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Capture {
     /// The id, which is also the name of its folder.
     pub id: CaptureId,
@@ -282,6 +298,10 @@ pub enum Record {
 /// `compact` to write back. `highest_id` is the greatest id in any record, including the captures
 /// that were deleted, so `Ids::resume` can continue after it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "journal-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Replayed {
     /// The captures that exist now, newest first.
     pub captures: Vec<Capture>,
@@ -306,7 +326,11 @@ pub struct Replayed {
 }
 
 /// Extra field on a deleted record that commits a retention deletion.
-pub const RETENTION_INTENT: &str = "retention-intent-v1";
+pub const RETENTION_INTENT: &str = "retention-intent-v2";
+/// A legacy intent without member identities. It survives compaction for manual review.
+pub const LEGACY_RETENTION_INTENT: &str = "retention-intent-v1";
+/// A durably recorded explicit cancel that qualifies for the shorter retention lifetime.
+pub const EXPLICIT_UNUSED: &str = "retention=explicit-unused-v1";
 /// Extra field on a deleted record once retention has durably removed the directory.
 pub const RETENTION_COMPLETE: &str = "retention-complete-v1";
 
@@ -549,73 +573,130 @@ fn extras_from(fields: &[&str], known: usize) -> Result<Vec<String>, LineError> 
 /// so a journal of any length replays in one pass. The result is newest capture first, with the
 /// unfinished recordings called out and the highest id seen kept for `Ids::resume`.
 pub fn replay(text: &str) -> Replayed {
-    let mut replayed = Replayed::default();
-    let mut fold = Fold::default();
-    let mut first_line = true;
+    let mut replay = Replay::new();
     for raw in text.lines() {
-        if raw.trim().is_empty() {
-            continue;
+        replay.line(raw);
+    }
+    replay.finish()
+}
+
+/// Incremental journal replay, with a checkpoint after any complete line.
+#[cfg_attr(
+    feature = "journal-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[derive(Clone)]
+pub struct Replay {
+    replayed: Replayed,
+    fold: Fold,
+    first_line: bool,
+}
+
+impl Default for Replay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Replay {
+    pub fn new() -> Self {
+        Self {
+            replayed: Replayed::default(),
+            fold: Fold::default(),
+            first_line: true,
         }
-        if first_line {
-            first_line = false;
-            if let Some(version) = header_version(raw) {
-                replayed.version = Some(version);
-                replayed.newer_than_known = version > VERSION;
-                continue;
-            }
+    }
+
+    pub fn line(&mut self, raw: &str) {
+        if raw.trim().is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.first_line)
+            && let Some(version) = header_version(raw)
+        {
+            self.replayed.version = Some(version);
+            self.replayed.newer_than_known = version > VERSION;
+            return;
         }
         match decode_line(raw) {
             Ok(record) => {
                 let id = record_id(&record);
-                replayed.highest_id = Some(match replayed.highest_id {
+                self.replayed.highest_id = Some(match self.replayed.highest_id {
                     Some(highest) => highest.max(id),
                     None => id,
                 });
                 if let Record::Deleted { extra, .. } = &record {
                     match extra.first().map(String::as_str) {
-                        Some(RETENTION_INTENT) => {
-                            replayed.retention_pending.insert(id, extra.clone());
+                        Some(RETENTION_INTENT | LEGACY_RETENTION_INTENT) => {
+                            self.replayed.retention_pending.insert(id, extra.clone());
                         }
                         Some(RETENTION_COMPLETE) => {
-                            replayed.retention_pending.remove(&id);
+                            self.replayed.retention_pending.remove(&id);
                         }
                         _ => {}
                     }
                 }
-                fold.apply(record);
+                self.fold.apply(record);
             }
             Err(LineError::UnknownKind(_)) => {
-                replayed.unknown += 1;
+                self.replayed.unknown += 1;
                 if let Some(id) = unknown_line_id(raw) {
-                    replayed.highest_id = Some(match replayed.highest_id {
+                    self.replayed.highest_id = Some(match self.replayed.highest_id {
                         Some(highest) => highest.max(id),
                         None => id,
                     });
                 }
-                replayed
+                self.replayed
                     .unknown_lines
                     .push(String::from(raw.trim_end_matches('\r')));
             }
-            Err(_) => replayed.damaged += 1,
+            Err(_) => self.replayed.damaged += 1,
         }
     }
-    replayed.duplicates = fold.duplicates;
-    let mut captures = fold.finish();
-    captures.sort_by_key(|capture| std::cmp::Reverse(capture.id));
-    replayed.unfinished = captures
-        .iter()
-        .filter(|capture| capture.kind == CaptureKind::Recording && capture.finished.is_none())
-        .map(|capture| capture.id)
-        .collect();
-    replayed.captures = captures;
-    replayed
+
+    pub fn status(&self) -> &Replayed {
+        &self.replayed
+    }
+
+    pub fn finish(self) -> Replayed {
+        self.finish_checked(|| Ok::<(), std::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    /// Finish replay with cooperative checkpoints while building creation order.
+    pub fn finish_checked<E>(
+        self,
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<Replayed, E> {
+        let Self {
+            mut replayed, fold, ..
+        } = self;
+        replayed.duplicates = fold.duplicates;
+        let mut captures = std::collections::BTreeMap::new();
+        for capture in fold.finish() {
+            check()?;
+            captures.insert(capture.id, capture);
+        }
+        for capture in captures.into_values().rev() {
+            check()?;
+            if capture.kind == CaptureKind::Recording && capture.finished.is_none() {
+                replayed.unfinished.push(capture.id);
+            }
+            replayed.captures.push(capture);
+        }
+        Ok(replayed)
+    }
 }
 
 /// The captures as they are folded, with a map from id to place for a one-pass replay.
 ///
 /// A deleted capture keeps its place and is marked dead instead of being removed, so deleting
 /// does not shift the other indices and the whole replay stays linear.
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(
+    feature = "journal-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 struct Fold {
     captures: Vec<Capture>,
     live: Vec<bool>,
@@ -711,12 +792,11 @@ impl Fold {
     }
 
     /// The captures that were not deleted, in the order they were created.
-    fn finish(self) -> Vec<Capture> {
+    fn finish(self) -> impl Iterator<Item = Capture> {
         self.captures
             .into_iter()
             .zip(self.live)
             .filter_map(|(capture, live)| live.then_some(capture))
-            .collect()
     }
 }
 

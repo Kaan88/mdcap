@@ -724,22 +724,29 @@ The original recording stays in the library; an export is a new file.
   after the capture is finished, the compressed `original.png`, which replaces the fast one only
   when its pixels are verified equal.
 - **Limits:** age (default 90 days) and total size (default 20 GB), whichever is reached first;
-  cleaned oldest first, when the tool is idle. Starred captures are never cleaned. Captures closed
-  with `Esc` are cleaned after a day. The limits and "clean now" are in Settings, with the
+  cleaned oldest first, when the tool is idle. Starred captures are never cleaned. The shorter
+  one-day lifetime applies after an explicit cancel is durable in the journal. The limits and "clean now" are in Settings, with the
   library's present size.
 - **Cleanup worker:** `mdcap-app clean [--library DIR]` loads the same retention settings as the
   app. Each pass protects the five newest live IDs, the configured minimum age, starred captures,
-  unfinished recordings and captures with unsettled recording or export work. Below the recorder's
+  unfinished recordings and captures with unsettled recovery offers or export work. Below the recorder's
   start guard (1.5 GiB), the pass can apply an earlier size limit based on the free-space shortfall.
   It uses the same eligibility checks for that work. The role gives a busy settings store up to
   one second, then checks a five-second deadline between library operations and attempts up to 32
-  deletions. An outstanding filesystem call may finish after that deadline.
-- **Crash recovery:** retention flushes a `deleted` journal record with the verified library
-  directory and its file identity before removing its contents. It flushes the parent directory
-  before appending a completion record. The next pass resumes durable intents, including partial
-  removals. The worker uses the date tree and ordinary Windows file handles. It skips reparse
-  points, ambiguous directories and captures with damaged journal changes, and ignores exported
-  paths when deleting files.
+  deletions. An outstanding filesystem call may finish after that deadline. A busy or invalid
+  settings store leaves the library alone and returns a diagnostic. Journal validation and the
+  date-tree inventory checkpoint their progress against the unchanged journal generation. A pass
+  measures allocation by file identity. It defers size cleanup if measurements span invocations.
+  Age uses the later of the journaled timestamp and the time encoded in the capture ID. The
+  library's `retention-clock` checkpoint compares wall time with elapsed system time. The first
+  pass and unexplained clock discontinuities defer age cleanup. After verifying the system clock,
+  a user can clear that checkpoint and let a pass establish a new baseline.
+- **Crash recovery:** retention flushes a `deleted` journal record with the directory identities
+  and a manifest of allowed member names and file identities before unlinking anything. It flushes
+  the parent before appending completion. Replay verifies the same directories and members, tolerates
+  missing members and reports replacements or unexpected files. Cleanup verifies the complete journal
+  first and reports that the library needs repair if any line or header is unverifiable. Repair
+  preserves valid intents, so replay can resume after repair. Exports are independent of retention.
 
 ### The folder copy
 
@@ -1249,17 +1256,18 @@ the resident or the standby child used any processor time or grew.
 
 ### Resident cleanup hook
 
-Use `mdcap::sys::cleanup::launch(app, library)` once after startup recovery leaves the library
-idle and after a screenshot or recorder/completion chain finishes. The helper starts a hidden,
-below-normal-priority child and returns its process handle. Track at most one child, reap it using
-the process-exit notification, and cancel it with the child handle before dispatching a new
+Use `mdcap::sys::cleanup::launch(&mut slot, app, job, library)` on the resident thread once after
+startup recovery leaves the library idle and after a screenshot or recorder/completion chain
+finishes. The helper starts a detached, below-normal-priority child in the resident's single
+`Option<Child>` slot, using the resident's job and restricted pipe handles. Reap it on process
+exit, read its bounded diagnostic stream and clear the slot. Cancel it before dispatching a new
 capture to a standby `shot`. This works even if the worker exits between its journal intent and
 completion. A refused low-disk recording start can use the same idle hook after the recorder
 exits. The helper is ready for the resident event handlers to call.
 
-The editor/main window, recorder, direct screenshot, recovery and completion roles hold
-cross-process shared activity leases for their library. A screenshot's stored original holds
-the lease through its subsequent library writes, including when taken by standby. A live
+The editor/main window, recorder, screenshot, recovery and completion roles hold
+cross-process shared activity leases for their parsed library. The standby screenshot role
+acquires its lease on capture dispatch and holds it through its library writes. A live
 per-recording marker also prevents a pass for that library. The worker probes activity while
 scanning and acquires exclusive access only during each deletion transaction. It yields if
 activity or a journal write intervenes. Launch from the existing events, without adding an
