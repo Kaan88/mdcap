@@ -2,96 +2,216 @@ use std::{cmp::Reverse, sync::Arc};
 
 use mdcap_model::geom::{Pt, Rect};
 
-use super::{Element, ElementBatch, FreezeId};
-use crate::{Window, desktop::VisualWindow};
+use super::{Element, ElementBatch, FreezeId, Withdrawal};
+use crate::{Stacking, Window};
 
 const MAX_REGION_PIECES: usize = 256;
 const MAX_WINDOWS: usize = 128;
 const MAX_DISPLAYS: usize = 64;
 
+/// A window whose controls may be offered: opaque, rectangular and wholly on SDR displays.
 #[derive(Clone)]
 pub(super) struct WindowTarget {
     pub index: usize,
     pub identity: (usize, u32),
     pub frame: Rect,
     pub visible: Vec<Rect>,
+    /// Every window the freeze recorded in front of this one and touching its frame.
+    pub above: Vec<((usize, u32), Rect)>,
 }
 
+/// A window pick whose frame a later look can compare.
+#[derive(Clone, Copy)]
+pub(super) struct WindowCheck {
+    pub index: usize,
+    pub identity: (usize, u32),
+    pub frame: Rect,
+}
+
+/// A visible stretch of a window or control edge. `from..=to` is its span along the edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Segment {
+    vertical: bool,
+    at: i32,
+    from: i32,
+    to: i32,
+    window: usize,
+}
+
+impl Segment {
+    fn holds(&self, point: Pt) -> bool {
+        let (along, across) = if self.vertical {
+            (point.y, point.x)
+        } else {
+            (point.x, point.y)
+        };
+        across == self.at && (self.from..=self.to).contains(&along)
+    }
+
+    fn near(&self, point: Pt, radius: i64) -> bool {
+        let (along, across) = if self.vertical {
+            (point.y, point.x)
+        } else {
+            (point.x, point.y)
+        };
+        (i64::from(self.at) - i64::from(across)).abs() <= radius
+            && i64::from(along) >= i64::from(self.from) - radius
+            && i64::from(along) <= i64::from(self.to) + radius
+    }
+}
+
+/// Everything derived from the first freeze's window list, stacking record and layout.
+/// Built once and never updated.
 pub(super) struct FreezeGeometry {
     pub id: FreezeId,
+    pub bounds: Rect,
     pub targets: Vec<WindowTarget>,
+    pub checks: Vec<WindowCheck>,
     windows: Vec<Window>,
-    pub displays: Vec<Rect>,
-    window_edges: SnapCandidates,
+    edges: Vec<Segment>,
 }
 
 impl FreezeGeometry {
+    /// `sdr` lists the displays known to be SDR. Returns `None` when `keep_going` ends it.
     pub fn new(
         id: FreezeId,
         windows: Vec<Window>,
-        visual: &[VisualWindow],
-        displays: Vec<Rect>,
-    ) -> Self {
+        stacking: &Stacking,
+        displays: &[Rect],
+        sdr: &[Rect],
+        keep_going: &dyn Fn() -> bool,
+    ) -> Option<Self> {
         let mut targets = Vec::new();
-        let mut window_edges = SnapCandidates::default();
+        let mut checks = Vec::new();
+        let mut edges = Vec::new();
         for (index, window) in windows.iter().take(MAX_WINDOWS).enumerate() {
-            let Some(z) = visual
+            if !keep_going() {
+                return None;
+            }
+            let Some(z) = stacking
+                .windows
                 .iter()
                 .position(|other| other.identity == window.identity)
             else {
                 continue;
             };
-            let Some(frame) = visual[z].frame else {
+            let record = stacking.windows[z];
+            let Some(frame) = record.frame else {
                 continue;
             };
-            let visible = visible_region(window, &visual[..z], &displays);
-            if !visible.is_empty() {
-                for &piece in &visible {
-                    window_edges.add(piece, frame, Pt::default(), u32::MAX);
-                }
+            checks.push(WindowCheck {
+                index,
+                identity: window.identity,
+                frame,
+            });
+            let above = &stacking.windows[..z];
+            let visible = visible_region(
+                window,
+                above.iter().map(|other| other.rect),
+                displays,
+                keep_going,
+            );
+            if !keep_going() {
+                return None;
+            }
+            for &piece in &visible {
+                sides(piece, frame, index, &mut edges);
+            }
+            if record.plain
+                && window.pass_through.is_none()
+                && !visible.is_empty()
+                && on_sdr(window.rect, displays, sdr)
+            {
                 targets.push(WindowTarget {
                     index,
                     identity: window.identity,
                     frame,
                     visible,
+                    above: above
+                        .iter()
+                        .filter(|other| other.rect.intersect(frame).is_some())
+                        .map(|other| (other.identity, other.rect))
+                        .collect(),
                 });
             }
         }
-        window_edges.sort();
-        Self {
+        Some(Self {
             id,
+            bounds: stacking.bounds,
             targets,
+            checks,
             windows,
-            displays,
-            window_edges,
+            edges,
+        })
+    }
+}
+
+fn on_sdr(rect: Rect, displays: &[Rect], sdr: &[Rect]) -> bool {
+    let mut touched = displays
+        .iter()
+        .filter(|display| display.intersect(rect).is_some())
+        .peekable();
+    touched.peek().is_some() && touched.all(|display| sdr.contains(display))
+}
+
+fn sides(piece: Rect, whole: Rect, window: usize, edges: &mut Vec<Segment>) {
+    if piece.is_empty() {
+        return;
+    }
+    // A side made by clipping or by a window in front is not an edge of the thing itself.
+    for (vertical, at, side, from, to) in [
+        (true, piece.x, whole.x, piece.y, piece.bottom()),
+        (true, piece.right(), whole.right(), piece.y, piece.bottom()),
+        (false, piece.y, whole.y, piece.x, piece.right()),
+        (
+            false,
+            piece.bottom(),
+            whole.bottom(),
+            piece.x,
+            piece.right(),
+        ),
+    ] {
+        if at == side {
+            edges.push(Segment {
+                vertical,
+                at,
+                from,
+                to,
+                window,
+            });
         }
     }
 }
 
 /// Finds the smallest containing control, preferring the deeper control for equal areas.
-pub fn smallest_element(elements: &[Element], at: Pt) -> Option<&Element> {
+fn smallest_element(elements: &[Element], at: Pt) -> Option<&Element> {
     elements
         .iter()
         .filter(|element| element.rect.contains(at))
-        .min_by_key(|element| {
-            let bounds = element.bounds;
-            (
-                i64::from(bounds.w) * i64::from(bounds.h),
-                Reverse(element.depth),
-            )
-        })
+        .min_by_key(|element| (area(element.bounds), Reverse(element.depth)))
 }
 
-/// Window fallbacks and completed element batches from the same capture.
+/// Verified controls and visible edges for the first freeze.
+///
+/// It holds no window picks of its own. The caller keeps hit testing the first freeze's
+/// window list and asks this index, by position in that list, whether the window is still
+/// available and which control lies under a point.
 pub struct ElementIndex {
     geometry: Arc<FreezeGeometry>,
     batches: Vec<Vec<Element>>,
+    withdrawn: Vec<bool>,
+    replaced: Vec<bool>,
 }
 
 impl ElementIndex {
     pub(super) fn new(geometry: Arc<FreezeGeometry>) -> Self {
-        let batches = vec![Vec::new(); geometry.windows.len()];
-        Self { geometry, batches }
+        let count = geometry.windows.len();
+        Self {
+            geometry,
+            batches: vec![Vec::new(); count],
+            withdrawn: vec![false; count],
+            replaced: vec![false; count],
+        }
     }
 
     /// Freeze accepted by this index.
@@ -99,15 +219,22 @@ impl ElementIndex {
         self.geometry.id
     }
 
-    /// Installs a batch if its freeze and window match. Returns whether it matched.
-    pub fn apply(&mut self, batch: ElementBatch) -> bool {
-        let index = batch.window_index;
-        if batch.freeze != self.geometry.id
-            || !self
+    fn matches(&self, freeze: FreezeId, index: usize, identity: (usize, u32)) -> bool {
+        freeze == self.geometry.id
+            && self
                 .geometry
                 .windows
                 .get(index)
-                .is_some_and(|window| window.identity == batch.window_identity)
+                .is_some_and(|window| window.identity == identity)
+    }
+
+    /// Installs a batch if its freeze and window match and the window may still offer
+    /// controls. Returns whether it was installed.
+    pub fn apply(&mut self, batch: ElementBatch) -> bool {
+        let index = batch.window_index;
+        if !self.matches(batch.freeze, index, batch.window_identity)
+            || self.withdrawn[index]
+            || self.replaced[index]
         {
             return false;
         }
@@ -115,118 +242,125 @@ impl ElementIndex {
         true
     }
 
-    /// Returns the frontmost window at the point, whether or not its element batch arrived.
-    pub fn window_at(&self, at: Pt) -> Option<&Window> {
-        self.window_index_at(at)
-            .map(|index| &self.geometry.windows[index])
-    }
-
-    /// Returns an element only from the frontmost window at the point.
-    pub fn element_at(&self, at: Pt) -> Option<&Element> {
-        smallest_element(&self.batches[self.window_index_at(at)?], at)
-    }
-
-    fn window_index_at(&self, at: Pt) -> Option<usize> {
-        if !self
-            .geometry
-            .displays
-            .iter()
-            .any(|display| display.contains(at))
-        {
-            return None;
+    /// Makes a window and its controls unavailable for the rest of the freeze.
+    pub fn withdraw(&mut self, gone: Withdrawal) -> bool {
+        let index = gone.window_index;
+        if !self.matches(gone.freeze, index, gone.window_identity) {
+            return false;
         }
-        self.geometry.windows.iter().position(|window| {
-            window.rect.contains(at)
-                && window.pass_through != Some(at)
-                && window.rounded.is_none_or(|rounded| rounded.alpha(at) != 0)
-        })
+        self.withdrawn[index] = true;
+        self.batches[index].clear();
+        true
     }
 
-    /// Returns sorted, unique window and element edge coordinates in reach on each axis.
+    /// Drops the controls of every window touching a display whose picture on screen is
+    /// no longer the frozen GDI copy. The windows themselves stay available.
+    pub fn picture_replaced(&mut self, display: Rect) {
+        for (index, window) in self.geometry.windows.iter().enumerate() {
+            if window.rect.intersect(display).is_some() {
+                self.replaced[index] = true;
+                self.batches[index].clear();
+            }
+        }
+    }
+
+    /// Whether the window at this position in the first freeze's list may still be offered.
+    pub fn window_available(&self, window: usize) -> bool {
+        !self.withdrawn.get(window).copied().unwrap_or(false)
+    }
+
+    /// The smallest verified control of that window under the point.
+    pub fn element_in(&self, window: usize, at: Pt) -> Option<&Element> {
+        smallest_element(self.batches.get(window)?, at)
+    }
+
+    /// Whether that window still offers exactly this rectangle as a control piece.
+    pub fn offers(&self, window: usize, rect: Rect) -> bool {
+        self.batches
+            .get(window)
+            .is_some_and(|batch| batch.iter().any(|element| element.rect == rect))
+    }
+
+    /// Moves a dragged point onto window and control edges within `radius` pixels.
     ///
-    /// Radius is inclusive, in physical pixels. Each axis is independent, as in the model's
-    /// drag snapping. Pass the returned lists to `mdcap_model::snap::snap_edge`.
-    pub fn snap_candidates(&self, at: Pt, radius: u32) -> SnapCandidates {
-        let mut candidates = self.geometry.window_edges.in_reach(at, radius);
-        for element in self.batches.iter().flatten() {
-            candidates.add(element.rect, element.bounds, at, radius);
+    /// An edge is a visible stretch with its own span. The point is moved only where the
+    /// result lies on every stretch it snapped to, ends included, so it never lands on the
+    /// extension of an edge past a corner, behind another window or off the displays.
+    pub fn snap(&self, at: Pt, radius: u32) -> Pt {
+        let radius = i64::from(radius);
+        let mut vertical = Vec::new();
+        let mut horizontal = Vec::new();
+        let mut keep = |segment: Segment| {
+            if segment.near(at, radius) {
+                if segment.vertical {
+                    vertical.push(segment);
+                } else {
+                    horizontal.push(segment);
+                }
+            }
+        };
+        for &segment in &self.geometry.edges {
+            if !self.withdrawn[segment.window] {
+                keep(segment);
+            }
         }
-        candidates.sort();
-        candidates
+        let mut scratch = Vec::new();
+        for (window, batch) in self.batches.iter().enumerate() {
+            for element in batch {
+                scratch.clear();
+                sides(element.rect, element.bounds, window, &mut scratch);
+                scratch.drain(..).for_each(&mut keep);
+            }
+        }
+        let moved = |to: Pt| {
+            (i64::from(to.x) - i64::from(at.x)).abs() + (i64::from(to.y) - i64::from(at.y)).abs()
+        };
+        let mut best = (2, 0, at);
+        let mut consider = |unsnapped: u8, to: Pt| {
+            let option = (unsnapped, moved(to), to);
+            if (option.0, option.1, to.x, to.y) < (best.0, best.1, best.2.x, best.2.y) {
+                best = option;
+            }
+        };
+        for v in &vertical {
+            let to = Pt::new(v.at, at.y);
+            if v.holds(to) {
+                consider(1, to);
+            }
+            for h in &horizontal {
+                let to = Pt::new(v.at, h.at);
+                if v.holds(to) && h.holds(to) {
+                    consider(0, to);
+                }
+            }
+        }
+        for h in &horizontal {
+            let to = Pt::new(at.x, h.at);
+            if h.holds(to) {
+                consider(1, to);
+            }
+        }
+        best.2
     }
 }
 
-/// Edge coordinates near the dragged point.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SnapCandidates {
-    /// Left and right edge coordinates.
-    pub x: Vec<i32>,
-    /// Top and bottom edge coordinates.
-    pub y: Vec<i32>,
-}
-
-impl SnapCandidates {
-    fn sort(&mut self) {
-        self.x.sort_unstable();
-        self.x.dedup();
-        self.y.sort_unstable();
-        self.y.dedup();
-    }
-
-    fn in_reach(&self, at: Pt, radius: u32) -> Self {
-        fn axis(values: &[i32], at: i32, radius: u32) -> Vec<i32> {
-            let min = i64::from(at) - i64::from(radius);
-            let max = i64::from(at) + i64::from(radius);
-            let start = values.partition_point(|&edge| i64::from(edge) < min);
-            let end = values.partition_point(|&edge| i64::from(edge) <= max);
-            values[start..end].to_vec()
-        }
-        Self {
-            x: axis(&self.x, at.x, radius),
-            y: axis(&self.y, at.y, radius),
-        }
-    }
-
-    fn add(&mut self, rect: Rect, bounds: Rect, at: Pt, radius: u32) {
-        if rect.is_empty() {
-            return;
-        }
-        // Interior fragment boundaries from clipping are not edges of the control.
-        for (values, point, sides) in [
-            (
-                &mut self.x,
-                at.x,
-                [(rect.x, bounds.x), (rect.right(), bounds.right())],
-            ),
-            (
-                &mut self.y,
-                at.y,
-                [(rect.y, bounds.y), (rect.bottom(), bounds.bottom())],
-            ),
-        ] {
-            values.extend(sides.into_iter().filter_map(|(edge, side)| {
-                (edge == side && edge.abs_diff(point) <= radius).then_some(edge)
-            }));
-        }
-    }
-}
-
-/// Computes the window region from the frozen display and z-order metadata.
+/// Computes what the freeze shows of a window, from its own shape, the display layout and
+/// the rectangles of everything recorded in front of it.
 ///
-/// Each occluder's frame is opaque for clipping. Native click-through does not establish
-/// which pixels are visible in the frozen image.
-/// If the region becomes too fragmented, leave this window as a window-only fallback.
+/// Each window in front is opaque over its whole rectangle for this purpose, whatever its
+/// shape or transparency. If the region becomes too fragmented the result is empty.
 pub(super) fn visible_region(
     window: &Window,
-    above: &[VisualWindow],
+    above: impl IntoIterator<Item = Rect>,
     displays: &[Rect],
+    keep_going: &dyn Fn() -> bool,
 ) -> Vec<Rect> {
     let mut region = Vec::new();
     for band in window_bands(window) {
         for display in displays.iter().take(MAX_DISPLAYS) {
             if let Some(piece) = band.intersect(*display) {
                 // Display rectangles can coincide or overlap. Keep the pieces disjoint.
-                let Some(new) = cut_region(vec![piece], region.iter().copied()) else {
+                let Some(new) = cut_region(vec![piece], region.iter().copied(), keep_going) else {
                     return Vec::new();
                 };
                 region.extend(new);
@@ -239,18 +373,24 @@ pub(super) fn visible_region(
     cut_region(
         region,
         above
-            .iter()
-            .filter_map(|other| other.rect.intersect(window.rect)),
+            .into_iter()
+            .filter_map(|other| other.intersect(window.rect)),
+        keep_going,
     )
     .unwrap_or_default()
 }
 
+/// Removes the cuts from the region. `None` when it fragments too far or is stopped.
 pub(super) fn cut_region(
     mut region: Vec<Rect>,
     cuts: impl IntoIterator<Item = Rect>,
+    keep_going: &dyn Fn() -> bool,
 ) -> Option<Vec<Rect>> {
     let mut next = Vec::new();
     for cut in cuts {
+        if !keep_going() {
+            return None;
+        }
         for piece in region.drain(..) {
             next.extend(subtract(piece, cut).into_iter().flatten());
             if next.len() > MAX_REGION_PIECES {
@@ -272,10 +412,12 @@ fn window_bands(window: &Window) -> Vec<Rect> {
         let radius = rounded
             .radius
             .clamp(0, (frame.w.min(frame.h) / 2).clamp(0, 64));
+        // Only pixels the window covers completely count. A blended corner pixel is not
+        // the window's own.
         let insets: Vec<i32> = (0..radius)
             .map(|row| {
                 (0..radius)
-                    .find(|&x| rounded.alpha(Pt::new(frame.x + x, frame.y + row)) != 0)
+                    .find(|&x| rounded.alpha(Pt::new(frame.x + x, frame.y + row)) == 255)
                     .unwrap_or(radius)
             })
             .collect();
@@ -300,16 +442,9 @@ fn window_bands(window: &Window) -> Vec<Rect> {
     } else {
         bands.push(window.rect);
     }
-
-    let hole = window.pass_through.map(|at| Rect::new(at.x, at.y, 1, 1));
     bands
         .into_iter()
         .filter_map(|band| band.intersect(window.rect))
-        .flat_map(|band| match hole {
-            Some(hole) => subtract(band, hole),
-            None => [Some(band), None, None, None],
-        })
-        .flatten()
         .collect()
 }
 
@@ -326,6 +461,7 @@ fn subtract(rect: Rect, cut: Rect) -> [Option<Rect>; 4] {
     .map(|piece| (!piece.is_empty()).then_some(piece))
 }
 
+/// Adds the pieces of one control that lie in `visible`, as one group.
 pub(super) fn append_pieces(
     elements: &mut Vec<Element>,
     rect: Rect,
@@ -400,13 +536,14 @@ fn merge_aligned(pieces: &mut Vec<Rect>, vertical: bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use mdcap_model::snap::snap_edge;
+    use crate::desktop::VisualWindow;
 
     const DISPLAY: Rect = Rect::new(-200, -100, 400, 200);
+    const GO: &dyn Fn() -> bool = &|| true;
 
-    fn window(id: usize, rect: Rect) -> Window {
+    pub fn window(id: usize, rect: Rect) -> Window {
         Window {
             identity: (id, 1),
             rect,
@@ -415,42 +552,60 @@ mod tests {
         }
     }
 
-    fn visual(window: &Window) -> VisualWindow {
+    pub fn plain(window: &Window) -> VisualWindow {
         VisualWindow {
             identity: window.identity,
             rect: window.rect,
             frame: Some(window.rect),
+            plain: true,
         }
     }
 
-    fn index(
-        freeze: u64,
-        windows: &[Window],
-        visual: &[VisualWindow],
-        displays: &[Rect],
-    ) -> ElementIndex {
-        ElementIndex::new(Arc::new(FreezeGeometry::new(
-            FreezeId(freeze),
-            windows.to_vec(),
-            visual,
-            displays.to_vec(),
-        )))
+    pub fn stacking(windows: Vec<VisualWindow>) -> Stacking {
+        Stacking {
+            bounds: Rect::new(-10_000, -10_000, 20_000, 20_000),
+            windows,
+        }
     }
 
-    fn batch(
+    fn geometry(
         freeze: u64,
-        index: usize,
-        window: &Window,
-        rect: Rect,
-        visible: &[Rect],
-    ) -> ElementBatch {
+        windows: &[Window],
+        visual: Vec<VisualWindow>,
+        displays: &[Rect],
+        sdr: &[Rect],
+    ) -> Arc<FreezeGeometry> {
+        Arc::new(
+            FreezeGeometry::new(
+                FreezeId(freeze),
+                windows.to_vec(),
+                &stacking(visual),
+                displays,
+                sdr,
+                GO,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn batch(freeze: u64, index: usize, window: &Window, controls: &[Rect]) -> ElementBatch {
         let mut elements = Vec::new();
-        append_pieces(&mut elements, rect, 1, visible, 10);
+        for &rect in controls {
+            append_pieces(&mut elements, rect, 1, &[window.rect], 64);
+        }
         ElementBatch {
             freeze: FreezeId(freeze),
             window_index: index,
             window_identity: window.identity,
             elements,
+        }
+    }
+
+    fn gone(freeze: u64, index: usize, window: &Window) -> Withdrawal {
+        Withdrawal {
+            freeze: FreezeId(freeze),
+            window_index: index,
+            window_identity: window.identity,
         }
     }
 
@@ -468,40 +623,165 @@ mod tests {
     }
 
     #[test]
-    fn a_front_window_blocks_a_back_element_even_without_a_batch() {
-        let rear = window(1, Rect::new(-50, 0, 100, 80));
-        let mut front = window(2, Rect::new(-40, 0, 80, 80));
-        front.pass_through = Some(Pt::new(1, 1));
-        let visuals = [visual(&front), visual(&rear)];
-        let mut index = index(1, &[front.clone(), rear.clone()], &visuals, &[DISPLAY]);
-        let rear_visible = visible_region(&rear, &visuals[..1], &[DISPLAY]);
-        assert!(index.apply(batch(1, 1, &rear, rear.rect, &rear_visible)));
-        assert!(!index.apply(batch(1, 0, &rear, rear.rect, &rear_visible)));
-        assert_eq!(
-            index.window_at(Pt::new(0, 1)).unwrap().identity,
-            front.identity
+    fn only_plain_windows_wholly_on_sdr_displays_become_targets_and_the_rest_still_occlude() {
+        let left = Rect::new(-200, 0, 200, 100);
+        let right = Rect::new(0, 0, 200, 100);
+        let rear = window(1, Rect::new(-190, 10, 150, 80));
+        let shaped = window(2, Rect::new(-120, 20, 60, 40));
+        let layered = window(3, Rect::new(-180, 60, 30, 20));
+        let on_hdr = window(4, Rect::new(20, 10, 100, 50));
+        let straddling = window(5, Rect::new(-60, 70, 90, 20));
+        let mut holed = window(6, Rect::new(-190, 80, 20, 6));
+        holed.pass_through = Some(Pt::new(-185, 82));
+        let windows = [
+            shaped.clone(),
+            layered.clone(),
+            holed.clone(),
+            on_hdr.clone(),
+            straddling.clone(),
+            rear.clone(),
+        ];
+        let mut visual: Vec<_> = windows.iter().map(plain).collect();
+        visual[0].plain = false;
+        visual[1].plain = false;
+        let prepared = geometry(1, &windows, visual, &[left, right], &[left]);
+        // The rear window is the only target. Every other window is cut out of it as a
+        // full rectangle, including the shaped, layered and holed ones.
+        assert_eq!(prepared.targets.len(), 1);
+        let target = &prepared.targets[0];
+        assert_eq!((target.index, target.identity), (5, rear.identity));
+        for front in [&shaped, &layered, &holed, &straddling] {
+            assert!(
+                target
+                    .visible
+                    .iter()
+                    .all(|piece| piece.intersect(front.rect).is_none())
+            );
+            assert!(target.above.contains(&(front.identity, front.rect)));
+        }
+        assert!(!target.above.iter().any(|(id, _)| *id == on_hdr.identity));
+        let seen: i64 = target.visible.iter().map(|&piece| area(piece)).sum();
+        let cut: i64 = [&shaped, &layered, &holed]
+            .iter()
+            .map(|front| area(front.rect))
+            .sum::<i64>()
+            + area(straddling.rect.intersect(rear.rect).unwrap());
+        assert_eq!(seen, area(rear.rect) - cut);
+        // Every window with a frame can still be compared later.
+        assert_eq!(prepared.checks.len(), windows.len());
+
+        // With no display known to be SDR there is no target at all.
+        let visual: Vec<_> = windows.iter().map(plain).collect();
+        assert!(
+            geometry(2, &windows, visual, &[left, right], &[])
+                .targets
+                .is_empty()
         );
-        assert!(index.element_at(Pt::new(0, 1)).is_none());
-        assert_eq!(
-            index.window_at(Pt::new(1, 1)).unwrap().identity,
-            rear.identity
-        );
-        assert!(index.element_at(Pt::new(1, 1)).is_none());
-        let control = Rect::new(-30, 0, 60, 30);
-        assert!(index.apply(batch(1, 0, &front, control, &[front.rect])));
-        assert_eq!(index.element_at(Pt::new(0, 1)).unwrap().rect, control);
     }
 
     #[test]
-    fn clipping_removes_monitor_gaps_and_nonselectable_visual_occlusion() {
+    fn a_window_missing_from_the_stacking_record_or_without_a_frame_offers_nothing() {
+        let a = window(1, Rect::new(-100, 0, 80, 60));
+        let b = window(2, Rect::new(0, 0, 80, 60));
+        let mut frameless = plain(&b);
+        frameless.frame = None;
+        let geometry = geometry(1, &[a.clone(), b], vec![frameless], &[DISPLAY], &[DISPLAY]);
+        assert!(geometry.targets.is_empty());
+        assert!(geometry.checks.is_empty());
+        assert!(geometry.edges.is_empty());
+        let mut index = ElementIndex::new(geometry);
+        assert!(index.apply(batch(1, 0, &a, &[Rect::new(-90, 10, 20, 20)])));
+        assert_eq!(index.snap(Pt::new(-99, 1), 8), Pt::new(-99, 1));
+    }
+
+    #[test]
+    fn rounded_corners_count_only_fully_covered_pixels() {
+        let frame = Rect::new(-100, 0, 100, 80);
+        let mut round = window(1, frame);
+        let rounded = mdcap_model::overlay::Rounded { frame, radius: 8 };
+        round.rounded = Some(rounded);
+        let visible = visible_region(&round, [], &[DISPLAY], GO);
+        let covered = |at: Pt| visible.iter().any(|piece| piece.contains(at));
+        for y in 0..10 {
+            for x in 0..10 {
+                let at = Pt::new(frame.x + x, frame.y + y);
+                if covered(at) {
+                    assert_eq!(rounded.alpha(at), 255, "{at:?}");
+                }
+            }
+        }
+        assert!(!covered(Pt::new(frame.x, frame.y)));
+        assert!(covered(Pt::new(frame.x, frame.y + 8)));
+        assert!(covered(Pt::new(frame.x + 8, frame.y)));
+    }
+
+    #[test]
+    fn element_lookup_is_by_window_and_withdrawal_is_permanent() {
+        let rear = window(1, Rect::new(-50, 0, 100, 80));
+        let front = window(2, Rect::new(-40, 0, 80, 80));
+        let windows = [front.clone(), rear.clone()];
+        let visual = windows.iter().map(plain).collect();
+        let mut index = ElementIndex::new(geometry(1, &windows, visual, &[DISPLAY], &[DISPLAY]));
+        let control = Rect::new(-30, 0, 60, 30);
+        let at = Pt::new(0, 1);
+        // A batch for the wrong identity or freeze is refused.
+        assert!(!index.apply(batch(1, 0, &rear, &[control])));
+        assert!(!index.apply(batch(2, 0, &front, &[control])));
+        assert!(index.element_in(0, at).is_none());
+        assert!(index.apply(batch(1, 0, &front, &[control])));
+        assert_eq!(index.element_in(0, at).unwrap().rect, control);
+        assert!(index.offers(0, control));
+        assert!(!index.offers(0, Rect::new(-30, 0, 60, 29)));
+        assert!(index.element_in(1, at).is_none());
+        assert!(index.element_in(7, at).is_none());
+        assert!(index.window_available(7));
+
+        assert!(!index.withdraw(gone(2, 0, &front)));
+        assert!(!index.withdraw(gone(1, 0, &rear)));
+        assert!(index.window_available(0));
+        assert!(index.withdraw(gone(1, 0, &front)));
+        assert!(!index.window_available(0));
+        assert!(index.element_in(0, at).is_none());
+        assert!(!index.offers(0, control));
+        // A batch that was already on its way cannot bring the window back.
+        assert!(!index.apply(batch(1, 0, &front, &[control])));
+        assert!(index.element_in(0, at).is_none());
+        assert!(index.window_available(1));
+    }
+
+    #[test]
+    fn a_replaced_picture_drops_the_controls_of_the_windows_on_that_display_for_good() {
+        let left = Rect::new(-200, 0, 200, 100);
+        let right = Rect::new(0, 0, 200, 100);
+        let a = window(1, Rect::new(-150, 10, 100, 60));
+        let b = window(2, Rect::new(50, 10, 100, 60));
+        let windows = [a.clone(), b.clone()];
+        let visual = windows.iter().map(plain).collect();
+        let mut index = ElementIndex::new(geometry(
+            1,
+            &windows,
+            visual,
+            &[left, right],
+            &[left, right],
+        ));
+        let in_a = Rect::new(-140, 20, 30, 20);
+        let in_b = Rect::new(60, 20, 30, 20);
+        assert!(index.apply(batch(1, 0, &a, &[in_a])));
+        assert!(index.apply(batch(1, 1, &b, &[in_b])));
+        index.picture_replaced(left);
+        assert!(index.element_in(0, Pt::new(-130, 25)).is_none());
+        assert!(!index.offers(0, in_a));
+        assert!(index.window_available(0));
+        assert!(!index.apply(batch(1, 0, &a, &[in_a])));
+        assert_eq!(index.element_in(1, Pt::new(70, 25)).unwrap().rect, in_b);
+    }
+
+    #[test]
+    fn clipping_removes_monitor_gaps_and_everything_recorded_in_front() {
         let rear = window(1, Rect::new(-120, -20, 240, 100));
-        let front = VisualWindow {
-            identity: (2, 1),
-            rect: Rect::new(-20, 0, 100, 40),
-            frame: None,
-        };
+        let front = Rect::new(-20, 0, 100, 40);
         let displays = [Rect::new(-100, -50, 100, 100), Rect::new(0, 10, 100, 100)];
-        let visible = visible_region(&rear, &[front], &displays);
+        let visible = visible_region(&rear, [front], &displays, GO);
         let mut elements = Vec::new();
         append_pieces(&mut elements, rear.rect, 1, &visible, 1024);
         let hit = |x, y| smallest_element(&elements, Pt::new(x, y)).is_some();
@@ -514,85 +794,13 @@ mod tests {
         assert!(!hit(50, 20));
         assert!(hit(81, 20));
         assert!(!hit(20, 80));
-
-        let mut index = index(
-            1,
-            std::slice::from_ref(&rear),
-            &[front, visual(&rear)],
-            &displays,
-        );
-        assert!(index.apply(ElementBatch {
-            freeze: FreezeId(1),
-            window_index: 0,
-            window_identity: rear.identity,
-            elements
-        }));
-        assert_eq!(
-            index.window_at(Pt::new(-20, 0)).unwrap().identity,
-            rear.identity
-        );
-        assert!(index.element_at(Pt::new(-20, 0)).is_none());
-    }
-
-    #[test]
-    fn snap_candidates_include_both_sources_and_skip_clipping_seams() {
-        let window = window(1, Rect::new(-100, 0, 100, 80));
-        let bounds = Rect::new(-96, 5, 90, 70);
-        let mut elements = Vec::new();
-        let visible = [Rect::new(-100, 0, 7, 80), Rect::new(-80, 0, 80, 80)];
-        append_pieces(&mut elements, bounds, 1, &visible, 10);
-        let mut index = index(
-            1,
-            std::slice::from_ref(&window),
-            &[visual(&window)],
-            &[DISPLAY],
-        );
-        assert!(index.apply(ElementBatch {
-            freeze: FreezeId(1),
-            window_index: 0,
-            window_identity: window.identity,
-            elements
-        }));
-        let candidates = index.snap_candidates(Pt::new(-98, 2), 5);
-        assert_eq!(candidates.x, [-100, -96]);
-        assert_eq!(candidates.y, [0, 5]);
-        assert_eq!(snap_edge(-98, &candidates.x, 5), -100);
-        assert_eq!(index.snap_candidates(Pt::new(-96, 5), 0).x, [-96]);
-        assert!(
-            index
-                .snap_candidates(Pt::new(i32::MAX, i32::MIN), 2)
-                .x
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_late_batch_from_the_previous_freeze_is_rejected_with_the_same_window_identity() {
-        let window = window(1, Rect::new(-100, 0, 100, 80));
-        let rect = Rect::new(-96, 5, 30, 10);
-        let make_index = |freeze| {
-            index(
-                freeze,
-                std::slice::from_ref(&window),
-                &[visual(&window)],
-                &[DISPLAY],
-            )
-        };
-        let mut original = make_index(1);
-        let mut refrozen = make_index(2);
-        let make_batch = |freeze| batch(freeze, 0, &window, rect, &[window.rect]);
-        assert!(original.apply(make_batch(1)));
-        assert!(!refrozen.apply(make_batch(1)));
-        assert!(refrozen.element_at(Pt::new(-90, 7)).is_none());
-        assert!(refrozen.apply(make_batch(2)));
-        assert_eq!(refrozen.element_at(Pt::new(-90, 7)).unwrap().rect, rect);
     }
 
     #[test]
     fn a_control_crossing_an_invisible_band_seam_is_one_rectangle() {
         let rear = window(1, Rect::new(-100, 0, 160, 90));
-        let front = window(2, Rect::new(-20, 25, 60, 40));
-        let visible = visible_region(&rear, &[visual(&front)], &[DISPLAY, DISPLAY]);
+        let front = Rect::new(-20, 25, 60, 40);
+        let visible = visible_region(&rear, [front], &[DISPLAY, DISPLAY], GO);
         let fully_visible = Rect::new(-90, 18, 30, 40);
         let mut elements = Vec::new();
         append_pieces(&mut elements, fully_visible, 1, &visible, 10);
@@ -605,23 +813,117 @@ mod tests {
         assert!(
             elements
                 .iter()
-                .all(|element| element.rect.intersect(front.rect).is_none())
+                .all(|element| element.rect.intersect(front).is_none())
         );
     }
 
     #[test]
-    fn snap_excludes_hidden_window_edges_and_edges_in_monitor_gaps() {
+    fn preparation_stops_when_told_and_reports_nothing() {
+        let windows: Vec<_> = (0..40)
+            .map(|i| window(i, Rect::new(-190 + i as i32 * 3, -90 + i as i32, 120, 90)))
+            .collect();
+        let visual: Vec<_> = windows.iter().map(plain).collect();
+        for limit in [0, 1, 7, 60] {
+            let calls = std::cell::Cell::new(0);
+            let keep_going = || {
+                calls.set(calls.get() + 1);
+                calls.get() <= limit
+            };
+            assert!(
+                FreezeGeometry::new(
+                    FreezeId(1),
+                    windows.clone(),
+                    &stacking(visual.clone()),
+                    &[DISPLAY],
+                    &[DISPLAY],
+                    &keep_going,
+                )
+                .is_none(),
+                "{limit}"
+            );
+            // It gave up at the refusal instead of finishing the window list: at most one
+            // more question follows it.
+            assert!((limit + 1..=limit + 2).contains(&calls.get()), "{limit}");
+        }
+        assert!(cut_region(vec![DISPLAY], [Rect::new(0, 0, 1, 1)], &|| false).is_none());
+    }
+
+    #[test]
+    fn a_snapped_point_lies_on_a_visible_stretch_of_the_edge_it_snapped_to() {
+        // The rear window's left part is behind another window and its right part is off
+        // the display, so only its top and bottom edges between them can be seen.
         let rear = window(1, Rect::new(-90, 5, 100, 40));
         let occluder = window(2, Rect::new(-95, 0, 20, 60));
-        let displays = [Rect::new(-100, 0, 100, 50), Rect::new(0, 50, 100, 50)];
-        let index = index(
+        let displays = [Rect::new(-100, 0, 100, 60), Rect::new(0, 60, 100, 40)];
+        let windows = [occluder.clone(), rear.clone()];
+        let visual = windows.iter().map(plain).collect();
+        let index = ElementIndex::new(geometry(1, &windows, visual, &displays, &displays));
+        let stays =
+            |x, y, radius| assert_eq!(index.snap(Pt::new(x, y), radius), Pt::new(x, y), "{x},{y}");
+
+        // On the visible stretch of the top or bottom edge the point snaps vertically only.
+        assert_eq!(index.snap(Pt::new(-40, 9), 8), Pt::new(-40, 5));
+        assert_eq!(index.snap(Pt::new(-40, 41), 8), Pt::new(-40, 45));
+        // The hidden left edge at x = -90 and the off-display right edge at x = 10 attract
+        // nothing, at any height.
+        stays(-89, 20, 2);
+        stays(-91, 20, 2);
+        stays(8, 20, 8);
+        stays(12, 20, 8);
+        // Beyond the end of its visible stretch the top edge does not continue: not off
+        // the display to the right, and not behind the occluder to the left.
+        stays(3, 7, 8);
+        stays(40, 5, 8);
+        stays(-80, 7, 3);
+        // The occluder's own right edge is visible and is a different edge.
+        assert_eq!(index.snap(Pt::new(-73, 30), 8), Pt::new(-75, 30));
+        // Its corner snaps both ways, also from outside the corner.
+        assert_eq!(index.snap(Pt::new(-72, 63), 8), Pt::new(-75, 60));
+        // Where the rear window's top edge meets the occluder's right edge, both hold.
+        assert_eq!(index.snap(Pt::new(-73, 7), 8), Pt::new(-75, 5));
+        // Radius zero never moves a point, and far points are untouched.
+        stays(-40, 6, 0);
+        stays(i32::MAX, i32::MIN, 8);
+    }
+
+    #[test]
+    fn control_edges_snap_with_their_span_and_clipping_seams_are_not_edges() {
+        let window = window(1, Rect::new(-100, 0, 100, 80));
+        let visual = vec![plain(&window)];
+        let mut index = ElementIndex::new(geometry(
             1,
-            std::slice::from_ref(&rear),
-            &[visual(&occluder), visual(&rear)],
-            &displays,
-        );
-        assert!(index.snap_candidates(Pt::new(-90, 5), 0).x.is_empty());
-        assert!(index.snap_candidates(Pt::new(10, 5), 0).x.is_empty());
-        assert_eq!(index.snap_candidates(Pt::new(0, 5), 0).y, [5]);
+            std::slice::from_ref(&window),
+            visual,
+            &[DISPLAY],
+            &[DISPLAY],
+        ));
+        // A control seen only in two strips: x in -96..-93 and -80..-6.
+        let bounds = Rect::new(-96, 5, 90, 30);
+        let strips = [Rect::new(-100, 0, 7, 80), Rect::new(-80, 0, 80, 80)];
+        let mut elements = Vec::new();
+        append_pieces(&mut elements, bounds, 1, &strips, 10);
+        assert_eq!(elements.len(), 2);
+        assert!(index.apply(ElementBatch {
+            freeze: FreezeId(1),
+            window_index: 0,
+            window_identity: window.identity,
+            elements,
+        }));
+        // Its true left edge.
+        assert_eq!(index.snap(Pt::new(-94, 20), 3), Pt::new(-96, 20));
+        // The seams at -93 and -80 are not edges of the control.
+        assert_eq!(index.snap(Pt::new(-92, 20), 1), Pt::new(-92, 20));
+        assert_eq!(index.snap(Pt::new(-81, 20), 1), Pt::new(-81, 20));
+        // Its top edge exists over the strips and not over the gap between them.
+        assert_eq!(index.snap(Pt::new(-50, 7), 3), Pt::new(-50, 5));
+        assert_eq!(index.snap(Pt::new(-87, 7), 3), Pt::new(-87, 7));
+        // Below the control its left edge does not continue; the window's does.
+        assert_eq!(index.snap(Pt::new(-95, 60), 3), Pt::new(-95, 60));
+        assert_eq!(index.snap(Pt::new(-98, 60), 3), Pt::new(-100, 60));
+
+        // A withdrawn window loses its own edges and its controls' edges.
+        assert!(index.withdraw(gone(1, 0, &window)));
+        assert_eq!(index.snap(Pt::new(-98, 60), 3), Pt::new(-98, 60));
+        assert_eq!(index.snap(Pt::new(-94, 20), 3), Pt::new(-94, 20));
     }
 }

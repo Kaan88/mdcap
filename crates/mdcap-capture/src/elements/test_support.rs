@@ -1,4 +1,5 @@
-//! Deterministic element streams for application tests without a desktop.
+//! Deterministic element streams for application tests without a desktop, and the
+//! fixture windows for the laptop's real-desktop test.
 
 use std::sync::{
     Arc,
@@ -8,41 +9,61 @@ use std::sync::{
 
 use mdcap_model::geom::Rect;
 
-pub use super::uia::with_live_fixture;
+pub use super::fixture::{LiveFixture, with_live_fixture};
 use super::{
-    ElementBatch, ElementIndex, ElementScan, FreezeId,
+    ElementBatch, ElementIndex, ElementScan, FreezeId, ScanEvent, Withdrawal,
     geometry::{FreezeGeometry, append_pieces},
     next_freeze,
 };
-use crate::{Window, desktop::VisualWindow};
+use crate::{Stacking, Window, desktop::VisualWindow};
 
+/// The sending side of a scan that runs no thread and touches no desktop.
 pub struct Feed {
     freeze: FreezeId,
-    window: Window,
-    send: Sender<ElementBatch>,
+    windows: Vec<Window>,
+    geometry: Arc<FreezeGeometry>,
+    send: Sender<ScanEvent>,
     canceled: Arc<AtomicBool>,
 }
 
-pub fn stream(window: Window, displays: Vec<Rect>) -> (ElementIndex, ElementScan, Feed) {
+/// A scan fed by hand. The windows are front to back, each one opaque, rectangular and
+/// on an SDR display, with the frame it has in the list.
+pub fn stream(windows: Vec<Window>, displays: Vec<Rect>) -> (ElementScan, Feed) {
     let freeze = next_freeze();
-    let visual = VisualWindow {
-        identity: window.identity,
-        rect: window.rect,
-        frame: Some(window.rect),
+    let stacking = Stacking {
+        bounds: displays
+            .iter()
+            .copied()
+            .reduce(Rect::union)
+            .unwrap_or_default(),
+        windows: windows
+            .iter()
+            .map(|window| VisualWindow {
+                identity: window.identity,
+                rect: window.rect,
+                frame: Some(window.rect),
+                plain: true,
+            })
+            .collect(),
     };
-    let geometry = Arc::new(FreezeGeometry::new(
-        freeze,
-        vec![window.clone()],
-        &[visual],
-        displays,
-    ));
-    let (scan, send, canceled) = ElementScan::test_stream(freeze);
+    let geometry = Arc::new(
+        FreezeGeometry::new(
+            freeze,
+            windows.clone(),
+            &stacking,
+            &displays,
+            &displays,
+            &|| true,
+        )
+        .expect("nothing stops this preparation"),
+    );
+    let (scan, send, canceled) = ElementScan::test_stream();
     (
-        ElementIndex::new(geometry),
         scan,
         Feed {
             freeze,
-            window,
+            windows,
+            geometry,
             send,
             canceled,
         },
@@ -50,21 +71,41 @@ pub fn stream(window: Window, displays: Vec<Rect>) -> (ElementIndex, ElementScan
 }
 
 impl Feed {
-    pub fn batch(&self, rect: Rect) -> ElementBatch {
+    /// Publishes the prepared index, as the scan does first.
+    pub fn ready(&self) {
+        self.publish(ScanEvent::Ready(ElementIndex::new(Arc::clone(
+            &self.geometry,
+        ))));
+    }
+
+    /// A batch with these controls, each fully visible, for the window at `window`.
+    pub fn batch(&self, window: usize, controls: &[Rect]) -> ScanEvent {
         let mut elements = Vec::new();
-        append_pieces(&mut elements, rect, 1, &[self.window.rect], 8);
-        ElementBatch {
-            freeze: self.freeze,
-            window_index: 0,
-            window_identity: self.window.identity,
-            elements,
+        for &rect in controls {
+            append_pieces(&mut elements, rect, 1, &[self.windows[window].rect], 64);
         }
+        ScanEvent::Elements(ElementBatch {
+            freeze: self.freeze,
+            window_index: window,
+            window_identity: self.windows[window].identity,
+            elements,
+        })
     }
 
-    pub fn publish(&self, batch: ElementBatch) {
-        self.send.send(batch).unwrap();
+    /// The report that the window at `window` has moved.
+    pub fn withdrawal(&self, window: usize) -> ScanEvent {
+        ScanEvent::Withdrawn(Withdrawal {
+            freeze: self.freeze,
+            window_index: window,
+            window_identity: self.windows[window].identity,
+        })
     }
 
+    pub fn publish(&self, event: ScanEvent) {
+        self.send.send(event).unwrap();
+    }
+
+    /// Whether the receiving scan was dropped.
     pub fn canceled(&self) -> bool {
         self.canceled.load(Ordering::Acquire)
     }

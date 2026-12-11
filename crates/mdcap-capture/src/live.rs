@@ -4,11 +4,7 @@ use crate::{Wake, desktop, gpu, hdr};
 use mdcap_model::geom::Rect;
 use std::{
     os::windows::io::AsRawHandle,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{atomic::AtomicBool, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -48,55 +44,7 @@ use windows::{
 };
 
 type Frames = Result<LiveSample, String>;
-enum Request {
-    Sample(Vec<Rect>, mpsc::Sender<Frames>),
-    Elements(ElementRequest, mpsc::Sender<Result<Vec<LiveCrop>, String>>),
-}
-
-struct ElementRequest {
-    grab: Rect,
-    after: i64,
-    deadline: Instant,
-    canceled: Arc<AtomicBool>,
-}
-
-/// Access to the same WGC sessions that supplied a refrozen sample.
-#[derive(Clone)]
-pub struct LiveSampler(std::sync::Weak<mpsc::Sender<Request>>);
-
-pub(crate) struct LiveCrop {
-    pub display: Rect,
-    pub bounds: Rect,
-    pub rgba: Vec<u16>,
-    pub white: f64,
-    pub hdr: bool,
-}
-
-impl LiveSampler {
-    pub(crate) fn recapture(
-        &self,
-        grab: Rect,
-        after: i64,
-        deadline: Instant,
-        canceled: Arc<AtomicBool>,
-    ) -> Option<Vec<LiveCrop>> {
-        let (reply, receive) = mpsc::channel();
-        let request = ElementRequest {
-            grab,
-            after,
-            deadline,
-            canceled,
-        };
-        self.0
-            .upgrade()?
-            .send(Request::Elements(request, reply))
-            .ok()?;
-        receive
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()?
-            .ok()
-    }
-}
+type Request = (Vec<Rect>, mpsc::Sender<Frames>);
 
 /// A group of display frames and window geometry sampled before GPU readback.
 pub struct LiveSample {
@@ -241,7 +189,7 @@ pub fn live_hdr_ordered(
 
 /// A capture-worker connection. Dropping it closes the capture sessions after queued work.
 pub struct LiveCapture {
-    tx: Arc<mpsc::Sender<Request>>,
+    tx: mpsc::Sender<Request>,
     notices: mpsc::Receiver<LiveNotice>,
 }
 
@@ -305,7 +253,7 @@ impl LiveCapture {
                         }
                     }
                     match rx.recv_timeout(Duration::from_millis(16)) {
-                        Ok(Request::Sample(targets, reply)) => {
+                        Ok((targets, reply)) => {
                             let _ = reply.send(sample_outputs(
                                 &mut outputs,
                                 &targets,
@@ -313,14 +261,6 @@ impl LiveCapture {
                                 &mut windows,
                             ));
                             wake.post();
-                        }
-                        Ok(Request::Elements(request, reply)) => {
-                            let _ = reply.send(element_crops(
-                                &mut outputs,
-                                bounds,
-                                &mut windows,
-                                &request,
-                            ));
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             let _ = refresh_outputs(&mut outputs, bounds, &mut windows);
@@ -334,13 +274,7 @@ impl LiveCapture {
                 drop(outputs);
             }
         });
-        (
-            Self {
-                tx: Arc::new(tx),
-                notices,
-            },
-            thread,
-        )
+        (Self { tx, notices }, thread)
     }
 
     /// Receives the first-frame result or a subsequent consent refusal without waiting.
@@ -357,94 +291,11 @@ impl LiveCapture {
     /// Queues the latest available frame from each selected display.
     pub fn sample(&self, displays: Vec<Rect>) -> mpsc::Receiver<Frames> {
         let (tx, rx) = mpsc::channel();
-        if let Err(mpsc::SendError(Request::Sample(_, reply))) =
-            self.tx.send(Request::Sample(displays, tx))
-        {
-            let _ = reply.send(Err("Live capture worker stopped".into()));
+        if let Err(error) = self.tx.send((displays, tx)) {
+            let _ = error.0.1.send(Err("Live capture worker stopped".into()));
         }
         rx
     }
-
-    /// Returns a connection usable by a background element scan.
-    pub fn element_sampler(&self) -> LiveSampler {
-        LiveSampler(Arc::downgrade(&self.tx))
-    }
-}
-
-fn element_crops(
-    outputs: &mut [Output],
-    bounds: Rect,
-    latest: &mut LatestWindows,
-    request: &ElementRequest,
-) -> Result<Vec<LiveCrop>, String> {
-    let start = Instant::now();
-    let ElementRequest {
-        grab,
-        after,
-        deadline: expires,
-        canceled: cancel,
-    } = request;
-    loop {
-        if cancel.load(Ordering::Acquire) || Instant::now() >= *expires {
-            return Err("No fresh WGC frame before the element deadline".into());
-        }
-        refresh_outputs(outputs, bounds, latest)?;
-        let ready = outputs
-            .iter()
-            .filter(|output| output.bounds.intersect(*grab).is_some())
-            .all(|output| {
-                output
-                    .last
-                    .as_ref()
-                    .and_then(|frame| frame.SystemRelativeTime().ok())
-                    .is_some_and(|time| time.Duration > *after)
-            });
-        if ready {
-            break;
-        }
-        // Leave the live service responsive to a new user sample.
-        if start.elapsed() >= Duration::from_millis(16) {
-            return Err("The retained WGC frame predates the element walk".into());
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    let deadline = gpu::Deadline::expires_at(*expires, cancel);
-    outputs
-        .iter()
-        .filter_map(|output| {
-            output
-                .bounds
-                .intersect(*grab)
-                .map(|bounds| (output, bounds))
-        })
-        .map(|(output, bounds)| {
-            if Instant::now() >= *expires {
-                return Err("WGC crop missed its deadline".into());
-            }
-            let texture = output.texture()?;
-            let crop = Rect::new(
-                bounds.x - output.bounds.x,
-                bounds.y - output.bounds.y,
-                bounds.w,
-                bounds.h,
-            );
-            let staging = gpu::stage_rect(&output.dev, &output.context, &texture, Some(crop))
-                .map_err(gpu::context("Stage WGC element crop"))?;
-            let rgba = gpu::map_staging(
-                &output.context,
-                &staging,
-                DXGI_MODE_ROTATION_IDENTITY,
-                &deadline,
-            )?;
-            Ok(LiveCrop {
-                display: output.bounds,
-                bounds,
-                rgba,
-                white: output.white,
-                hdr: output.hdr,
-            })
-        })
-        .collect()
 }
 
 fn publish_first_frames<T, U>(
@@ -720,7 +571,7 @@ impl Output {
         Ok(advanced)
     }
 
-    fn texture(&self) -> Result<ID3D11Texture2D, String> {
+    fn sample(&mut self, start: Instant) -> Result<LiveFrame, String> {
         let frame = self.last.as_ref().ok_or("Live capture supplied no frame")?;
         let size = frame
             .ContentSize()
@@ -735,11 +586,8 @@ impl Output {
             .cast::<IDirect3DDxgiInterfaceAccess>()
             .map_err(gpu::context("Live surface access"))?;
         // SAFETY: The frame owns the surface until readback completes on this worker.
-        unsafe { access.GetInterface() }.map_err(gpu::context("Live texture"))
-    }
-
-    fn sample(&mut self, start: Instant) -> Result<LiveFrame, String> {
-        let texture = self.texture()?;
+        let texture: ID3D11Texture2D =
+            unsafe { access.GetInterface() }.map_err(gpu::context("Live texture"))?;
         let cancel = AtomicBool::new(false);
         let deadline = gpu::Deadline {
             start,

@@ -11,7 +11,9 @@ mod warm_start;
 use mdcap_capture::{
     BackgroundThread, Capture, ClipboardError, Clock, Display, EarlyKeys, Event, FrozenPixels,
     HiddenSurfaces, KeyFrameError, LiveFrame, Notice, Overlay, Snapshot, Tile, Wake, Warm,
-    activation_count, display_bounds, foreground, next_event, publish_clipboard,
+    activation_count, display_bounds,
+    elements::{ElementFreeze, ScanLimits},
+    foreground, input_tick, next_event, publish_clipboard, tick_now,
 };
 use mdcap_clip::{formats::Formats, pixels::Pixels};
 use mdcap_draw::{Bar, Button, Draw, Look, Sprite};
@@ -34,7 +36,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use aim::{Action, Aim};
+use aim::{Action, Aim, Shown};
 
 #[derive(Default)]
 struct Options {
@@ -1090,13 +1092,14 @@ fn take(
                 prepared = Err(error);
             }
         }
-        let element_snapshot = captured.clone();
         let read_metadata = captured.map(|snapshot| {
             thread::spawn(move || snapshot.read(clock, bounds))
                 .join()
                 .map_err(|_| "Desktop metadata worker stopped".to_owned())
                 .and_then(|result| result.map_err(|e| e.to_string()))
         });
+        // Element detection reads this one enumeration. A fallback has nothing to read.
+        let metadata_read = matches!(read_metadata, Some(Ok(_)));
         let mut metadata = match read_metadata {
             Some(result) => {
                 best_effort(result, "metadata", fallback_metadata(bounds), &mut warnings)
@@ -1373,8 +1376,8 @@ fn take(
                             stored_id,
                             live_workers,
                             live_enabled: !options.no_gpu,
-                            key_elements: element_snapshot
-                                .map(|snapshot| (snapshot, capture.share())),
+                            key_elements: metadata_read
+                                .then(|| ElementFreeze::new(clock, capture.share(), &metadata)),
                         },
                     );
                     aim.close_elements();
@@ -1500,7 +1503,7 @@ struct Interaction<'a> {
     stored_id: &'a Mutex<Option<String>>,
     live_workers: &'a Mutex<Vec<thread::JoinHandle<()>>>,
     live_enabled: bool,
-    key_elements: Option<(Snapshot, FrozenPixels)>,
+    key_elements: Option<ElementFreeze>,
 }
 
 fn interact(
@@ -1546,15 +1549,20 @@ fn interact(
             clock.ms(key, clock.now()),
         ));
     }
+    aim.aim_at_frozen_picture();
     paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
     overlay.install_wheel()?;
-    if let Some((snapshot, pixels)) = key_elements {
-        aim.prepare_elements(wake, move || {
-            snapshot
-                .read_for_elements(clock, pixels)
-                .ok()
-                .map(|(_, freeze)| freeze)
-        });
+    // Everything element detection does starts here, after the first paint, and ends when
+    // `aim` closes it: on leaving this function, on entering live mode, or on `Close`.
+    if let Some(freeze) = key_elements {
+        if scripted {
+            // A replayed script clicks windows and expects the same snapping on every
+            // run: no controls, and the edges in place before its first event.
+            aim.start_elements(freeze, ScanLimits::edges_only(), wake);
+            aim.wait_for_edges(Duration::from_millis(300));
+        } else {
+            aim.start_elements(freeze, ScanLimits::default(), wake);
+        }
     }
     let mut last_pump = clock.now();
     let mut max_pump_us = 0;
@@ -1572,6 +1580,9 @@ fn interact(
                     request.log(repaint_log(result, clock.ms(key, clock.now())));
                     if repainted {
                         for (display, bytes) in pictures {
+                            // What this display shows is no longer the GDI copy the
+                            // controls were verified against.
+                            aim.picture_replaced(display);
                             picture.retain(|(r, _)| *r != display);
                             picture.push((display, bytes));
                         }
@@ -1646,13 +1657,6 @@ fn interact(
                                 frame.saturating_duration_since(tab).as_micros()
                             ));
                         }
-                    } else if let Some((sample, sampler)) = live.element_source() {
-                        aim.prepare_elements(wake, move || {
-                            Snapshot::sample()
-                                .ok()?
-                                .read_for_live_elements(clock, sample, sampler)
-                                .ok()
-                        });
                     }
                     aim.hint = None;
                     paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
@@ -1717,11 +1721,12 @@ fn interact(
             (event, false)
         };
         if matches!(event, Event::Wake) {
-            if aim.elements_wake(wake) {
-                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
-            }
+            // Scan reports update the index and nothing else. They are not painted and
+            // cannot change the outline: the next pointer move reads them.
+            aim.elements_wake();
             continue;
         }
+        aim.stamp((!from_script).then(input_tick));
         let event = if from_script
             && matches!(event, Event::Down(at, _) | Event::Up(at, _) if at.x == i32::MIN)
         {
@@ -1743,6 +1748,14 @@ fn interact(
             event
         };
         let action = if from_script {
+            if let Event::Down(at, mods) = event
+                && at != aim.pointer
+            {
+                // A scripted press moves the pointer there first, and that is painted,
+                // as it would be for a hand.
+                aim.event(Event::Move(at, mods, false));
+                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+            }
             aim.event(event)
         } else {
             toolbar_event(aim, event, quiet, &mut pressed)
@@ -1886,7 +1899,7 @@ fn paint(
 ) -> ResultBox<()> {
     let selected = aim.selection.rect();
     let outline = (selected.is_none() && !aim.dragging() && !live.transparent())
-        .then(|| aim.hover_target())
+        .then(|| aim.outline())
         .flatten();
     let proposed = outline.map(|target| target.rect);
     let rounded = if selected.is_some() {
@@ -1949,7 +1962,15 @@ fn paint(
         })
         .collect();
     overlay.controls(&tiles, 255)?;
-    aim.record_outline(outline);
+    // Only now is the outline on its way to the screen. A click refers to this.
+    aim.presented(
+        if live.transparent() {
+            Shown::Live
+        } else {
+            Shown::Outline(outline)
+        },
+        tick_now(),
+    );
     Ok(())
 }
 
@@ -2243,6 +2264,7 @@ fn fallback_metadata(bounds: Rect) -> mdcap_capture::Metadata {
             dpi: 96,
         }],
         windows: Vec::new(),
+        stacking: Default::default(),
         source: Default::default(),
         metadata_us: [0; 3],
     }
@@ -3336,31 +3358,41 @@ fn remove_uncommitted_exact(directory: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     #[ignore = "requires a visible fixture on the laptop's unlocked interactive desktop"]
     fn live_own_window_control_rectangles() {
-        use mdcap_capture::{Modifiers, elements::test_support::with_live_fixture};
+        use mdcap_capture::{
+            Modifiers, Wake,
+            elements::{ScanLimits, test_support::with_live_fixture},
+            next_event,
+        };
 
-        with_live_fixture(|capture, metadata, index, expected| {
+        with_live_fixture(|fixture| {
             let clock = Clock::new().unwrap();
+            let capture = fixture.capture;
             let displays = [Display {
                 rect: capture.rect,
-                dpi: metadata
+                dpi: fixture
+                    .metadata
                     .displays
                     .iter()
                     .find(|display| display.rect.intersect(capture.rect).is_some())
                     .map_or(96, |display| display.dpi),
                 id: 0,
             }];
-            let pointer = Pt::new(expected.x + expected.w / 2, expected.y + expected.h / 2);
+            let centre = |rect: Rect| Pt::new(rect.x + rect.w / 2, rect.y + rect.h / 2);
+            let corner = Pt::new(fixture.window.right() - 4, fixture.window.y + 4);
             let mut aim = Aim::new(
                 capture.rect,
-                pointer,
-                &metadata.windows,
+                corner,
+                &fixture.metadata.windows,
                 &displays,
                 &Mode::Select,
             );
-            aim.use_fixture_index(index);
+            aim.aim_at_frozen_picture();
+            // The real overlay, covering the fixture window's frame and nothing else.
             let mut overlay = Overlay::open_with_hidden(
                 capture,
                 &[capture.rect],
@@ -3372,41 +3404,83 @@ mod tests {
             let live = live::LiveAim::default();
             let picture = hdr::Pictures::new();
             let mut draw = Draw::new(true);
-            paint(
-                &mut overlay,
-                &mut aim,
-                &mut draw,
-                false,
-                None,
-                &picture,
-                &live,
-            )
-            .unwrap();
-            assert_eq!(aim.hover_target().unwrap().rect, expected);
+            let mut show = |aim: &mut Aim<'_>, overlay: &mut Overlay<'_>| {
+                paint(overlay, aim, &mut draw, false, None, &picture, &live).unwrap();
+            };
+            show(&mut aim, &mut overlay);
 
-            // Feed only the fixture's physical point to the real reducer. No system input,
-            // hotkey registration, clipboard publication, or other window is involved.
+            // As in `interact`: the scan starts after the first paint with the overlay
+            // open, and its reports arrive as wakes on this thread's message queue.
+            aim.start_elements(
+                fixture.freeze,
+                ScanLimits {
+                    per_window: Duration::from_millis(750),
+                    overall: Duration::from_secs(1),
+                    ..ScanLimits::default()
+                },
+                Wake::current(),
+            );
+            assert!(!aim.scan_finished(), "the scan did not start");
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !aim.scan_finished() {
+                assert!(Instant::now() < deadline, "the scan did not finish");
+                // Only wakes are taken. Anything else on the queue is not this test's input.
+                if matches!(next_event(Some(20)).unwrap(), Event::Wake) {
+                    aim.elements_wake();
+                }
+            }
+
+            // Input goes to the reducer as fixture-local points. No system input, hotkey,
+            // clipboard publication or other window is involved.
             let mods = Modifiers::default();
+            aim.stamp(None);
+            let whole = fixture.window.intersect(capture.rect).unwrap();
+            // The scan's complete offer, read through hit tests over the whole window:
+            // the unchanged visible button and nothing else.
+            for y in (whole.y..whole.bottom()).step_by(3) {
+                for x in (whole.x..whole.right()).step_by(3) {
+                    let at = Pt::new(x, y);
+                    aim.event(Event::Move(at, mods, false));
+                    let expected = if fixture.visible.contains(at) {
+                        fixture.visible
+                    } else {
+                        whole
+                    };
+                    assert_eq!(
+                        aim.outline().map(|target| target.rect),
+                        Some(expected),
+                        "{at:?}"
+                    );
+                }
+            }
+            for elsewhere in [fixture.covered, fixture.moved.0, fixture.moved.1] {
+                aim.event(Event::Move(centre(elsewhere), mods, false));
+                show(&mut aim, &mut overlay);
+                assert_eq!(aim.outline().unwrap().rect, whole);
+            }
+
+            let pointer = centre(fixture.visible);
+            aim.event(Event::Move(pointer, mods, false));
+            show(&mut aim, &mut overlay);
+            // Independently of the reducer: the shade windows on screen have exactly the
+            // button cut out of them.
+            assert_eq!(overlay.shade_holes().unwrap(), [fixture.visible]);
+
             aim.event(Event::Down(pointer, mods));
+            show(&mut aim, &mut overlay);
             aim.event(Event::Up(pointer, mods));
-            paint(
-                &mut overlay,
-                &mut aim,
-                &mut draw,
-                false,
-                None,
-                &picture,
-                &live,
-            )
-            .unwrap();
+            show(&mut aim, &mut overlay);
+            assert_eq!(aim.selection.rect(), Some(fixture.visible));
+            assert_eq!(overlay.shade_holes().unwrap(), [fixture.visible]);
             let action = aim.event(Event::Key(mdcap_capture::Key::Copy)).unwrap();
             assert_eq!(
                 picked(action, &aim, &live, &[capture.rect]).rect,
-                Some(expected)
+                Some(fixture.visible)
             );
+            aim.close_elements();
+            overlay.hide();
         });
     }
-    use super::*;
 
     #[test]
     fn open_editor_confirms_with_enter_and_reserves_clipboard_for_explicit_copy() {

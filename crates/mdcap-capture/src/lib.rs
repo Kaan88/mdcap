@@ -20,7 +20,7 @@ mod warm;
 pub use clipboard::{ClipboardError, publish_clipboard};
 pub use desktop::{
     BackgroundThread, Capture, Clock, Cursor, Display, FrozenPixels, Metadata, Snapshot, Source,
-    Window, display_bounds, displays, foreground, foreground_source, pointer_position,
+    Stacking, Window, display_bounds, displays, foreground, foreground_source, pointer_position,
     process_usage, recording_display_mode, recording_monitor_id, recording_region_owner,
     recording_window_bounds, window_process_created,
 };
@@ -31,8 +31,8 @@ pub use hdr::{Exact, FrameDecision, LateFrame, PrepareError, Reconstruction};
 pub use hover::hover_probe;
 pub use jxr::encode_jxr;
 pub use live::{
-    LiveCapture, LiveFrame, LiveNotice, LiveSample, LiveSampler, half_opacity, live_hdr,
-    live_hdr_ordered, terminate_shot_process, wait_for_live_worker,
+    LiveCapture, LiveFrame, LiveNotice, LiveSample, half_opacity, live_hdr, live_hdr_ordered,
+    terminate_shot_process, wait_for_live_worker,
 };
 pub use mdcap_recorder_ipc::{
     PipeConn, PipeServer, PipeStop, RecorderOwner, RecorderProcess, RecorderSingleton, Signal,
@@ -43,7 +43,7 @@ pub use mdcap_recorder_ipc::{
 pub use overlay::{
     EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, HiddenSurfaces, Key,
     Modifiers, Notice, Overlay, Tile, Wake, Witness, activation_count, close_requested, drag_file,
-    next_event, work_area,
+    input_tick, next_event, tick_now, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, TileHashes, rebuild, tile_hashes};
 pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};

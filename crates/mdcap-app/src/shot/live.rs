@@ -180,13 +180,6 @@ impl LiveAim {
         }
     }
 
-    pub(super) fn element_source(&self) -> Option<(Arc<LiveSample>, mdcap_capture::LiveSampler)> {
-        let View::Refrozen(sample) = &self.view else {
-            return None;
-        };
-        Some((Arc::clone(sample), self.service.as_ref()?.element_sampler()))
-    }
-
     pub(super) fn pick(&self, pieces: &[Rect], window: bool, displays: &[Rect]) -> PickedPicture {
         if pieces.is_empty() {
             return PickedPicture::Key;

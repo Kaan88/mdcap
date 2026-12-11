@@ -312,11 +312,15 @@ and the folder that ordinary `mdcap-app` starts create there, and nothing else.
 
 The laptop regression inventory includes
 `shot::tests::live_own_window_control_rectangles`. It opens a small
-nonactivating Win32 fixture and checks the scan's complete list of element
-rectangles. A click-through label covers one button, another moves after the
-freeze, and only the unchanged visible button is offered. The screenshot
-overlay paints that button and the normal aiming reducer confirms the same
-rectangle using fixture-local events. The test manipulates only its own windows
+nonactivating Win32 fixture: a plain popup with three buttons. A click-through
+label covers one button and another moves after the freeze. The test then opens
+the real screenshot overlay over the fixture window's frame only, starts the
+production scan with the overlay open, and takes its reports as wakes from the
+overlay's own message loop. Hit tests over the whole fixture window must offer
+the unchanged visible button and nothing else. The outline is checked a second
+way, by reading the cut-out region back from the overlay's shade window. A click
+fed to the normal aiming reducer as fixture-local points must select that same
+rectangle. The test manipulates only windows it created
 and sends no system input. The fixture requires
 the unlocked interactive desktop and runs under the laptop batch's `-OnAcOnly` option.
 To select it, use `-Phase regression -Only '*live_own_window_control_rectangles*'`.
