@@ -25,11 +25,15 @@ mod fixture;
 mod output;
 #[path = "pipeline.rs"]
 mod pipeline;
+#[path = "startup.rs"]
+mod startup;
 #[path = "window.rs"]
 #[allow(unsafe_code)] // WinEvent hook and its message loop.
 mod window;
 #[cfg(test)]
 pub(super) use fail::InjectedFault;
+#[cfg(test)]
+pub(super) use fixture::{CODEC_FALLBACK, CODEC_SETTLE};
 use output::Output;
 use pipeline::Pipeline;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +42,7 @@ pub(super) use window::ticks as availability_ticks;
 const WORKER_EXIT_WAIT: Duration = Duration::from_millis(250);
 
 trait CapturePipeline {
-    fn start(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
+    fn start(&mut self) -> Result<(), Reason>;
     fn admitting(&self) -> bool;
     fn step_wait(&self) -> Option<Duration> {
         Some(admission_wait(self.admitting()))
@@ -567,7 +571,7 @@ impl Session {
                 if self.admitted {
                     pipeline.resume(notify)?;
                 } else {
-                    pipeline.start(notify)?;
+                    pipeline.start()?;
                     self.admitted = true;
                 }
                 self.running = Some(selection);
@@ -733,6 +737,9 @@ impl Session {
         if self.hooks.is_fixture() {
             self.check_window()?;
             let mut fixture = fixture::Fixture::prepare(recording, &self.hooks)?;
+            if let Some(warning) = fixture.video_warning.take() {
+                notify(WorkerEvent::VideoWarning(warning.into()));
+            }
             if matches!(target.request, Target::Window { .. }) {
                 fixture.watch_file(pipeline_waker(wake.clone(), selection));
             }
@@ -873,9 +880,7 @@ enum PreparedSource {
 
 /// The application recorded with a region: the owner of the window under the region's
 /// centre (DESIGN.md, "What is recorded"). Runs on the capture's choice thread.
-fn region_application(
-    bounds: Rect,
-) -> Result<mdcap_model::recording::ApplicationIdentity, String> {
+fn region_application(bounds: Rect) -> Result<mdcap_model::recording::ApplicationIdentity, String> {
     // Read before the desktop is looked at: a process created later only reuses a PID.
     let snapshot = mdcap_audio::system_time();
     let (window, pid) = mdcap_capture::recording_region_owner(bounds)?;

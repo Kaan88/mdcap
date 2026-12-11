@@ -19,7 +19,55 @@ fn writer(cutting: Cutting, visible: (u32, u32)) -> FragmentWriter {
         cutting,
     )
     .unwrap()
+    .with_colour_edits()
     .with_visible_size(visible.0, visible.1)
+}
+
+#[test]
+fn an_append_only_consumer_gets_no_colour_box_to_go_stale() {
+    let format = VideoFormat {
+        codec: Codec::H264,
+        colour: ColourBoxes {
+            colour: Some(Colour::desktop_sdr()),
+            ..Default::default()
+        },
+    };
+    // Bytes are concatenated and no batch is ever taken: the retirement cannot be applied.
+    let mut writer = FragmentWriter::new(format, None, Cutting::Caller).unwrap();
+    let mut file = Vec::new();
+    for (index, transfer) in [Some(1), None].into_iter().enumerate() {
+        let sps = h264_sps_with_transfer(64, 64, true, transfer);
+        let bytes = writer
+            .push_video(VideoSample {
+                data: &access_unit(&sps),
+                time: index as i64 * 10_000_000,
+                decode_time: None,
+                key: true,
+                cut_here: true,
+            })
+            .unwrap();
+        file.extend_from_slice(&bytes);
+        assert_eq!(writer.take_avc_colour_removal(), None);
+    }
+    file.extend_from_slice(&writer.finish(None));
+    let entry = &writer.movie().video().unwrap().entry;
+    assert_eq!(&entry[4..8], b"avc3");
+    assert_eq!(colour(entry), None);
+    assert!(!file.windows(4).any(|kind| kind == b"colr"));
+    // The same samples through the sink keep the box until it has to be retired.
+    let mut editable = FragmentWriter::new(format, None, Cutting::Caller)
+        .unwrap()
+        .with_colour_edits();
+    let init = editable
+        .push_video(VideoSample {
+            data: &access_unit(&h264_sps_with_transfer(64, 64, true, Some(1))),
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: false,
+        })
+        .unwrap();
+    assert!(init.windows(4).any(|kind| kind == b"colr"));
 }
 
 fn access_unit(sps: &[u8]) -> Vec<u8> {
@@ -336,4 +384,141 @@ fn decoded_hashes(ffmpeg: &std::ffi::OsStr, clip: &std::path::Path) -> Vec<Strin
     .filter(|line| !line.starts_with('#') && !line.is_empty())
     .map(|line| line.rsplit_once(',').unwrap().1.trim().to_owned())
     .collect()
+}
+
+fn sei_nal(messages: &[(u32, &[u8])]) -> Vec<u8> {
+    let rbsp = crate::test_support::sei_rbsp(messages);
+    [&[0x06][..], &crate::test_support::escape(&rbsp)].concat()
+}
+
+#[test]
+fn a_preferred_transfer_in_an_sei_is_made_to_say_srgb_like_the_sps() {
+    // The encoder's SPS says BT.709 and its SEI prefers HLG. Both would contradict the
+    // file's sRGB. Other messages, before and after, are kept byte for byte.
+    let timing = [1u8, 2, 3];
+    let sei = sei_nal(&[(1, &timing), (147, &[18]), (5, &[0, 0, 1, 0, 0, 3])]);
+    let fixed = sei_nal(&[(1, &timing), (147, &[13]), (5, &[0, 0, 1, 0, 0, 3])]);
+    assert_ne!(sei, fixed);
+    let sps = h264_sps_with_transfer(64, 64, true, Some(1));
+    let normalized = avc::desktop_srgb_sps(&sps).unwrap();
+    let data = annex_b(&[&sps, &h264_pps(), &sei, &[0x65, 1]]);
+    let mut writer = writer(Cutting::Caller, (64, 64));
+    writer
+        .push_video(VideoSample {
+            data: &data,
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: false,
+        })
+        .unwrap();
+    assert_eq!(
+        writer.video[0].data,
+        avc::length_prefixed(&[&normalized, &h264_pps(), &fixed, &[0x65, 1]])
+    );
+    let track = writer.movie().video().unwrap();
+    assert_eq!(
+        colour(&track.entry),
+        Some(b"nclx\0\x01\0\x0d\0\x01\0".as_slice())
+    );
+    // The stored SEI reads back as sRGB and nothing else states a transfer.
+    assert_eq!(
+        avc::alternative_transfers(&annex_b(&[&fixed])),
+        Ok(vec![13])
+    );
+    // A later picture's SEI is reconciled as well, and the colour box stays.
+    let later = annex_b(&[&sei_nal(&[(147, &[1])]), &[0x41, 1]]);
+    writer
+        .push_video(VideoSample {
+            data: &later,
+            time: 10_000_000,
+            decode_time: None,
+            key: false,
+            cut_here: false,
+        })
+        .unwrap();
+    assert_eq!(
+        writer.video[1].data,
+        avc::length_prefixed(&[&sei_nal(&[(147, &[13])]), &[0x41, 1]])
+    );
+    assert_eq!(writer.take_avc_colour_removal(), None);
+}
+
+#[test]
+fn an_sei_that_cannot_be_read_is_left_out_of_the_recording() {
+    let sps = h264_sps_with_transfer(64, 64, true, Some(1));
+    let normalized = avc::desktop_srgb_sps(&sps).unwrap();
+    // A message that claims more payload than the unit holds: it may hide anything.
+    let torn = [0x06, 147, 9, 18, 0x80];
+    let data = annex_b(&[&sps, &h264_pps(), &torn, &[0x65, 1]]);
+    let mut writer = writer(Cutting::Caller, (64, 64));
+    writer
+        .push_video(VideoSample {
+            data: &data,
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: false,
+        })
+        .unwrap();
+    assert_eq!(
+        writer.video[0].data,
+        avc::length_prefixed(&[&normalized, &h264_pps(), &[0x65, 1]])
+    );
+}
+
+#[test]
+fn a_preserved_sps_keeps_its_colour_box_only_where_the_sei_agrees() {
+    // This SPS cannot be rewritten, so it keeps saying BT.709 and the file says the same.
+    let mut preserved = h264_sps_with_transfer(64, 64, true, Some(1));
+    preserved.push(0x80);
+    assert!(avc::desktop_srgb_sps(&preserved).is_none());
+    let sei = sei_nal(&[(147, &[18])]);
+    // With a preferred transfer in the first access unit there is no box from the start.
+    let mut writer = writer(Cutting::Caller, (64, 64));
+    writer
+        .push_video(VideoSample {
+            data: &annex_b(&[&preserved, &h264_pps(), &sei, &[0x65, 1]]),
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: false,
+        })
+        .unwrap();
+    assert_eq!(colour(&writer.movie().video().unwrap().entry), None);
+
+    // When it first arrives later, the box on disk is retired before that sample.
+    let temp = TestDir::new();
+    let path = temp.path().join("part.mp4");
+    let mut sink = FragmentFile::create(&path).unwrap();
+    let mut writer = self::writer(Cutting::After(1), (64, 64));
+    let plain = access_unit(&preserved);
+    let preferring = annex_b(&[&preserved, &h264_pps(), &sei, &[0x65, 1]]);
+    for (seq, data) in [&plain, &plain, &preferring, &plain]
+        .into_iter()
+        .enumerate()
+    {
+        write_sample(
+            &mut writer,
+            &mut sink,
+            VideoSample {
+                data,
+                time: seq as i64 * 10_000_000,
+                decode_time: None,
+                key: true,
+                cut_here: false,
+            },
+        );
+        if seq > 0 {
+            let bytes = std::fs::read(&path).unwrap();
+            let scanned = read_fragmented_index(&mut Cursor::new(&bytes)).unwrap();
+            let video = scanned.movie.video().unwrap();
+            assert_eq!(video.samples.len(), seq);
+            assert_eq!(
+                colour(&video.entry),
+                (seq < 2).then_some(b"nclx\0\x01\0\x01\0\x01\0".as_slice()),
+                "sample {seq}"
+            );
+        }
+    }
 }

@@ -580,7 +580,59 @@ fn hardware_encoders(luid: LUID, codec: Codec) -> Result<Vec<IMFActivate>, Encod
     }
 }
 
-fn video_type(o: &EncoderOptions, subtype: GUID) -> windows::core::Result<IMFMediaType> {
+/// How the SDR transfer function is asked of the transform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColourRequest {
+    /// The file's own signalling in the media types and the codec controls.
+    Signalled,
+    /// The media types of the H.264-only recorder: BT.709 transfer and no codec transfer
+    /// control. The NV12 samples are the same. The muxer writes the H.264 colour description.
+    Legacy,
+}
+
+/// H.264 SDR is never lost to a driver that refuses the sRGB hint: it is then negotiated
+/// exactly as before the hint existed.
+fn colour_requests(o: &EncoderOptions) -> &'static [ColourRequest] {
+    if o.codec == Codec::H264 && !o.hdr10 {
+        &[ColourRequest::Signalled, ColourRequest::Legacy]
+    } else {
+        &[ColourRequest::Signalled]
+    }
+}
+
+/// Tries each request on a fresh transform. Device loss ends the attempts. Otherwise the
+/// error of the last request is the one reported.
+fn negotiate<T>(
+    requests: &[ColourRequest],
+    mut attempt: impl FnMut(ColourRequest) -> Result<T, EncoderError>,
+) -> Result<T, EncoderError> {
+    let mut failure = EncoderError::Other("No colour request".into());
+    for &request in requests {
+        match attempt(request) {
+            Ok(opened) => return Ok(opened),
+            Err(EncoderError::DeviceLost) => return Err(EncoderError::DeviceLost),
+            Err(error) => {
+                eprintln!("encoder: {request:?} colour negotiation failed: {error}");
+                failure = error;
+            }
+        }
+    }
+    Err(failure)
+}
+
+fn transfer_function(o: &EncoderOptions, colour: ColourRequest) -> MFVideoTransferFunction {
+    match (o.hdr10, colour) {
+        (true, _) => MFVideoTransFunc_2084,
+        (false, ColourRequest::Signalled) => MFVideoTransFunc_sRGB,
+        (false, ColourRequest::Legacy) => MFVideoTransFunc_709,
+    }
+}
+
+fn video_type(
+    o: &EncoderOptions,
+    subtype: GUID,
+    colour: ColourRequest,
+) -> windows::core::Result<IMFMediaType> {
     // SAFETY: A new media type owned here.
     unsafe {
         let ty = MFCreateMediaType()?;
@@ -594,19 +646,12 @@ fn video_type(o: &EncoderOptions, subtype: GUID) -> windows::core::Result<IMFMed
         ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
         ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         ty.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-        let (matrix, primaries, transfer) = if o.hdr10 {
-            (
-                MFVideoTransferMatrix_BT2020_10,
-                MFVideoPrimaries_BT2020,
-                MFVideoTransFunc_2084,
-            )
+        let (matrix, primaries) = if o.hdr10 {
+            (MFVideoTransferMatrix_BT2020_10, MFVideoPrimaries_BT2020)
         } else {
-            (
-                MFVideoTransferMatrix_BT709,
-                MFVideoPrimaries_BT709,
-                MFVideoTransFunc_sRGB,
-            )
+            (MFVideoTransferMatrix_BT709, MFVideoPrimaries_BT709)
         };
+        let transfer = transfer_function(o, colour);
         ty.SetUINT32(&MF_MT_YUV_MATRIX, matrix.0 as u32)?;
         ty.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries.0 as u32)?;
         ty.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer.0 as u32)?;
@@ -954,12 +999,6 @@ fn av1_key(
     hdr10: bool,
 ) -> Result<(Vec<u8>, bool), EncoderError> {
     use mdcap_mux::av1;
-    let frame = obus.iter().find(|obu| matches!(obu.kind, 3 | 6));
-    let Some(frame_bits) = frame.and_then(|obu| obu.payload.first()) else {
-        return Err(EncoderError::Unsupported(
-            "AV1 clean point has no frame header".into(),
-        ));
-    };
     let inline = obus
         .iter()
         .take_while(|obu| !matches!(obu.kind, 3 | 6))
@@ -973,12 +1012,11 @@ fn av1_key(
             .find(|obu| obu.kind == av1::OBU_SEQUENCE_HEADER)
             .ok_or(EncoderError::MissingParameterSets(time))?
     };
-    av1::check_key_payload(obus).map_err(EncoderError::Bitstream)?;
     let info = av1::parse_sequence_header(sequence.payload)
         .map_err(|e| EncoderError::Unsupported(e.to_string()))?;
-    let reduced = sequence.payload[0] & 0x08 != 0;
-    if !reduced && frame_bits & 0xf0 != 0x10 {
-        // show_existing_frame == 0, frame_type == KEY_FRAME and show_frame == 1.
+    // A clean point is a key for the recorder only as a whole, shown key frame. One that
+    // is cut short is an error and never a sample.
+    if !av1::key_frame(obus, sequence.payload).map_err(EncoderError::Bitstream)? {
         return Ok((bytes.to_vec(), false));
     }
     if info.profile != 0
@@ -1042,9 +1080,13 @@ impl Encoder {
         cache_capability(key, !candidates.is_empty());
         let mut failure = EncoderError::NoEncoder(o.codec);
         for activate in candidates {
-            match Self::activate(device, o, level, activate, mf.clone()) {
+            let opened = negotiate(colour_requests(o), |colour| {
+                Self::activate(device, o, level, activate.clone(), mf.clone(), colour)
+                    .map_err(|error| classify_failure(error, device_removed(device)))
+            });
+            match opened {
                 Ok(encoder) => return Ok(encoder),
-                Err(error) => failure = classify_failure(error, device_removed(device)),
+                Err(error) => failure = error,
             }
             if failure == EncoderError::DeviceLost {
                 break;
@@ -1059,6 +1101,7 @@ impl Encoder {
         level: u32,
         activate: IMFActivate,
         mf: Rc<MfLife>,
+        colour: ColourRequest,
     ) -> Result<Self, EncoderError> {
         // SAFETY: The transform and its interfaces are used by this encoder only.
         unsafe {
@@ -1093,7 +1136,7 @@ impl Encoder {
                 .map_err(shut)?;
             let api: ICodecAPI = mft.cast().map_err(stage("Codec API")).map_err(shut)?;
             let configure = || -> Result<InputSamples, EncoderError> {
-                if !o.hdr10 {
+                if !o.hdr10 && colour == ColourRequest::Signalled {
                     // Some encoders expose transfer controls in addition to the media type.
                     // The emitted SPS or sequence header is still checked against the file.
                     let srgb = eAVEncVideoColorTransferFunction_22_8bit_sRGB.0 as u32;
@@ -1124,7 +1167,7 @@ impl Encoder {
                 {
                     return Err(EncoderError::DeviceLost);
                 }
-                let out = video_type(o, subtype(o.codec)).map_err(stage("Output type"))?;
+                let out = video_type(o, subtype(o.codec), colour).map_err(stage("Output type"))?;
                 out.SetUINT32(&MF_MT_AVG_BITRATE, o.max_bitrate / 2)
                     .map_err(stage("Output type"))?;
                 let profile = match (o.codec, o.hdr10) {
@@ -1167,7 +1210,7 @@ impl Encoder {
                 } else {
                     (MFVideoFormat_NV12, "NV12")
                 };
-                let input = video_type(o, subtype).map_err(stage("Input type"))?;
+                let input = video_type(o, subtype, colour).map_err(stage("Input type"))?;
                 mft.SetInputType(0, &input, 0).map_err(unsupported(name))?;
                 InputSamples::new(&manager, &input, INPUT_SAMPLES)
                     .map_err(stage("Input sample pool"))
@@ -1624,6 +1667,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_driver_refusing_the_srgb_hint_gets_the_h264_types_of_the_first_recorder() {
+        let h264 = EncoderOptions::new(640, 480, 60);
+        // Refuses every media type that carries the sRGB transfer, as Astra's H3 describes.
+        let refuse_srgb = |tried: &mut Vec<u32>, o: &EncoderOptions, colour| {
+            let transfer = transfer_function(o, colour);
+            tried.push(transfer.0 as u32);
+            if transfer == MFVideoTransFunc_sRGB {
+                Err(EncoderError::Unsupported("sRGB media type".into()))
+            } else {
+                Ok(transfer)
+            }
+        };
+        let mut tried = Vec::new();
+        assert_eq!(
+            negotiate(colour_requests(&h264), |colour| refuse_srgb(
+                &mut tried, &h264, colour
+            )),
+            Ok(MFVideoTransFunc_709)
+        );
+        assert_eq!(
+            tried,
+            [
+                MFVideoTransFunc_sRGB.0 as u32,
+                MFVideoTransFunc_709.0 as u32
+            ]
+        );
+        // The retry is the type of the H.264-only recorder: nothing else differs.
+        for kind in [MFVideoFormat_H264, MFVideoFormat_NV12] {
+            let legacy = video_type(&h264, kind, ColourRequest::Legacy).unwrap();
+            let hinted = video_type(&h264, kind, ColourRequest::Signalled).unwrap();
+            // SAFETY: Read-only queries on media types owned here.
+            unsafe {
+                assert_eq!(
+                    legacy.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap(),
+                    MFVideoTransFunc_709.0 as u32
+                );
+                assert_eq!(
+                    legacy.GetUINT32(&MF_MT_VIDEO_PRIMARIES).unwrap(),
+                    MFVideoPrimaries_BT709.0 as u32
+                );
+                assert_eq!(
+                    legacy.GetUINT32(&MF_MT_YUV_MATRIX).unwrap(),
+                    MFVideoTransferMatrix_BT709.0 as u32
+                );
+                assert_eq!(
+                    legacy.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap(),
+                    MFNominalRange_16_235.0 as u32
+                );
+                hinted
+                    .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+                    .unwrap();
+                assert!(
+                    legacy
+                        .Compare(&hinted, MF_ATTRIBUTES_MATCH_ALL_ITEMS)
+                        .unwrap()
+                        .as_bool()
+                );
+            }
+        }
+        // A request that works is used as is, and device loss is not retried.
+        let mut calls = 0;
+        assert_eq!(
+            negotiate(colour_requests(&h264), |colour| {
+                calls += 1;
+                Ok(colour)
+            }),
+            Ok(ColourRequest::Signalled)
+        );
+        assert_eq!(
+            negotiate(colour_requests(&h264), |_| {
+                calls += 1;
+                Err::<(), _>(EncoderError::DeviceLost)
+            }),
+            Err(EncoderError::DeviceLost)
+        );
+        assert_eq!(calls, 2);
+        // AV1, HEVC and HDR have no second request: their refusal is the caller's fallback.
+        for (codec, hdr10) in [
+            (Codec::Av1, false),
+            (Codec::Hevc, false),
+            (Codec::Hevc, true),
+        ] {
+            let options = EncoderOptions {
+                codec,
+                hdr10,
+                ..h264
+            };
+            let mut tried = Vec::new();
+            let refused = negotiate(colour_requests(&options), |colour| {
+                tried.push(colour);
+                Err::<(), _>(EncoderError::Unsupported("refused".into()))
+            });
+            assert_eq!(refused, Err(EncoderError::Unsupported("refused".into())));
+            assert_eq!(tried, [ColourRequest::Signalled]);
+        }
+    }
+
+    #[test]
     fn s4_keys_use_inline_or_negotiated_headers() {
         use mdcap_mux::{av1, hevc};
 
@@ -1993,7 +2134,7 @@ mod tests {
     fn verifies_the_negotiated_format_and_persistent_settings() {
         let opts = EncoderOptions::new(1280, 720, 60);
         let _mf = MfLife::start().unwrap();
-        let ty = video_type(&opts, MFVideoFormat_H264).unwrap();
+        let ty = video_type(&opts, MFVideoFormat_H264, ColourRequest::Signalled).unwrap();
         assert_eq!(verify_output_type(&ty, &opts, 41), Ok(()));
         // SAFETY: The test owns the media type and mutates only its own attributes.
         unsafe {
@@ -2077,6 +2218,7 @@ mod hardware_tests {
     use super::*;
     use mdcap_mux::entry::{Colour, ColourBoxes};
     use mdcap_mux::fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample};
+    use mdcap_mux::sink::{FragmentBatch, FragmentFile};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -2591,8 +2733,14 @@ mod hardware_tests {
                 ..Default::default()
             },
         };
-        let mut mux = FragmentWriter::new(format, None, Cutting::After(10_000_000)).unwrap();
-        let mut fragmented = Vec::new();
+        // Through the recorder's sink: it applies the in-place edits a batch can carry
+        // (durations, and the retirement of the H.264 colour box).
+        let mut mux = FragmentWriter::new(format, None, Cutting::After(10_000_000))
+            .unwrap()
+            .with_colour_edits();
+        let part = scratch("fragmented.part");
+        let _ = std::fs::remove_file(&part);
+        let mut sink = FragmentFile::create(&part).unwrap();
         for f in &out {
             let bytes = mux
                 .push_video(VideoSample {
@@ -2603,11 +2751,16 @@ mod hardware_tests {
                     cut_here: false,
                 })
                 .unwrap();
-            fragmented.extend_from_slice(&bytes);
+            sink.write_batch(FragmentBatch::take(&mut mux, bytes))
+                .unwrap();
         }
-        // Model a file containing only the complete fragments produced before finalization.
-        let prefix = fragmented.clone();
-        fragmented.extend_from_slice(&mux.finish(Some(times[count - 1] + 166_667)));
+        // The file as a kill would leave it: the complete fragments before finalization.
+        let prefix = std::fs::read(&part).unwrap();
+        let tail = mux.finish(Some(times[count - 1] + 166_667));
+        sink.write_batch(FragmentBatch::take(&mut mux, tail))
+            .unwrap();
+        drop(sink);
+        let fragmented = std::fs::read(&part).unwrap();
         let rewrite = mdcap_mux::movie::progressive(mux.movie()).unwrap();
         let finished = rewrite.assemble(&fragmented).unwrap();
         let (pk, pf) = (scratch("prefix.mp4"), scratch("finished.mp4"));

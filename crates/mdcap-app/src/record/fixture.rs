@@ -8,6 +8,9 @@ const HEADER: &[u8] = include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720
 const IDR: &[u8] = include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720-idr.annexb");
 const PERIOD: Duration = Duration::from_millis(150);
 const SAMPLE_100NS: i64 = (PERIOD.as_nanos() / 100) as i64;
+/// How long the injected codec fallback keeps preparation busy.
+pub(in crate::record) const CODEC_SETTLE: Duration = Duration::from_millis(400);
+pub(in crate::record) const CODEC_FALLBACK: &str = "AV1 first picture timed out · H.264";
 
 pub(super) fn target(request: Target) -> PreparedTarget {
     let display = Rect::new(0, 0, 1280, 720);
@@ -35,6 +38,8 @@ pub(super) struct Fixture {
     slow_pause_seal: bool,
     seal_at: Option<Instant>,
     event_driven: bool,
+    /// The bar's notice of a codec fallback during preparation.
+    pub(super) video_warning: Option<&'static str>,
 }
 
 impl Fixture {
@@ -53,6 +58,13 @@ impl Fixture {
         )
         .and_then(|mux| mux.with_nominal_frame_duration(SAMPLE_100NS))
         .map_err(|e| diagnostic("prepare test mux", e))?;
+        // As in the pipeline: the codec is settled before the file exists.
+        let video_warning = hooks
+            .has_fault(fail::InjectedFault::SlowCodecFallback)
+            .then(|| {
+                thread::sleep(CODEC_SETTLE);
+                CODEC_FALLBACK
+            });
         let (file, events) = hooks
             .start_file(recording)
             .map_err(|e| io_diagnostic("prepare file", e))?;
@@ -69,6 +81,7 @@ impl Fixture {
             slow_pause_seal: hooks.has_fault(fail::InjectedFault::SlowPauseSeal),
             seal_at: None,
             event_driven: false,
+            video_warning,
         })
     }
 
@@ -100,7 +113,7 @@ impl Fixture {
 }
 
 impl CapturePipeline for Fixture {
-    fn start(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+    fn start(&mut self) -> Result<(), Reason> {
         self.started = true;
         self.picture()?;
         self.next_frame = Instant::now() + PERIOD;

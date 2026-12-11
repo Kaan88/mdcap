@@ -31,8 +31,9 @@ impl Output {
         events: mpsc::Receiver<RecEvent>,
     ) -> Self {
         Self {
-            // Finalization scans the durable file for its index.
-            mux: mux.with_index_tail(),
+            // Finalization scans the durable file for its index. Every batch goes through
+            // the file worker's sink, which applies the edits a batch can carry.
+            mux: mux.with_index_tail().with_colour_edits(),
             file,
             events,
             durable: DurableProgress::default(),
@@ -40,11 +41,6 @@ impl Output {
             audio_through: None,
             fragment_video_bytes: 0,
         }
-    }
-
-    pub(super) fn replace_empty_mux(&mut self, mux: FragmentWriter) {
-        assert!(!self.has_video() && self.startup_audio.is_empty());
-        self.mux = mux.with_index_tail();
     }
 
     pub(super) fn durable(&self) -> DurableProgress {

@@ -130,40 +130,95 @@ pub struct AccessUnit {
 /// unit delimiters (type 9), end of sequence and stream (10, 11) and filler (12) are dropped;
 /// everything else, SEI included, stays in the sample.
 pub fn access_unit(stream: &[u8]) -> AccessUnit {
-    extract_access_unit(stream, false, <[u8]>::to_vec)
+    extract_access_unit(stream, false, <[u8]>::to_vec, |sei| Some(sei.to_vec()))
 }
 
+/// One access unit of a desktop sRGB recording.
+pub(crate) struct RecordingUnit {
+    pub unit: AccessUnit,
+    /// A subset SPS was kept as the encoder wrote it.
+    pub subset_sps: bool,
+    /// An SEI states a preferred transfer function. It now states sRGB.
+    pub alternative_transfer: bool,
+}
+
+/// The transfer function of desktop sRGB (IEC 61966-2-1).
+pub(crate) const SRGB_TRANSFER: u8 = 13;
+
 /// `avc3` keeps parameter sets in the samples as well as supplying an initial `avcC`.
-pub(crate) fn recording_access_unit(
-    stream: &[u8],
-    logged_fallback: &mut bool,
-) -> (AccessUnit, bool) {
+///
+/// Every statement of the transfer function is made to say sRGB: the SPS, and an
+/// alternative_transfer_characteristics SEI, which a decoder prefers over the SPS. An SEI
+/// unit that cannot be read whole is left out of the sample, because what it states is
+/// unknown and SEI is not needed to decode.
+pub(crate) fn recording_access_unit(stream: &[u8], logged_fallback: &mut bool) -> RecordingUnit {
     let mut subset_sps = false;
-    let unit = extract_access_unit(stream, true, |nal| match desktop_srgb_sps(nal) {
-        Some(sps) => sps,
-        None => {
-            subset_sps |= nal[0] & 31 == 15;
-            if !*logged_fallback {
-                eprintln!(
-                    "record: preserving original H.264 SPS because its RBSP could not be verified"
-                );
-                *logged_fallback = true;
+    let mut alternative_transfer = false;
+    let unit = extract_access_unit(
+        stream,
+        true,
+        |nal| match desktop_srgb_sps(nal) {
+            Some(sps) => sps,
+            None => {
+                subset_sps |= nal[0] & 31 == 15;
+                if !*logged_fallback {
+                    eprintln!(
+                        "record: preserving original H.264 SPS because its RBSP could not be verified"
+                    );
+                    *logged_fallback = true;
+                }
+                nal.to_vec()
             }
-            nal.to_vec()
+        },
+        |nal| match crate::sei::with_alternative_transfer(nal, 1, SRGB_TRANSFER) {
+            Some((_, false)) => Some(nal.to_vec()),
+            Some((rbsp, true)) => {
+                alternative_transfer = true;
+                Some([&nal[..1], &escape(&rbsp)[..]].concat())
+            }
+            None => {
+                eprintln!("record: leaving out an H.264 SEI that could not be read");
+                None
+            }
+        },
+    );
+    RecordingUnit {
+        unit,
+        subset_sps,
+        alternative_transfer,
+    }
+}
+
+/// The preferred transfer functions stated by the SEI of an access unit. An SEI that
+/// cannot be read whole is an error: what it states is unknown.
+pub(crate) fn alternative_transfers(stream: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut found = Vec::new();
+    for nal in nal_units(stream) {
+        if nal[0] & 0x1f == 6 {
+            found.extend(
+                crate::sei::alternative_transfers(nal, 1)
+                    .ok_or(Error::BadCodecHeader("unreadable H.264 SEI"))?,
+            );
         }
-    });
-    (unit, subset_sps)
+    }
+    Ok(found)
 }
 
 fn extract_access_unit(
     stream: &[u8],
     in_band: bool,
     mut rewrite: impl FnMut(&[u8]) -> Vec<u8>,
+    mut sei: impl FnMut(&[u8]) -> Option<Vec<u8>>,
 ) -> AccessUnit {
     let mut au = AccessUnit::default();
     au.sample.reserve(stream.len());
     for u in nal_units(stream) {
         match u[0] & 0x1f {
+            6 => {
+                if let Some(sei) = sei(u) {
+                    append_unit(&mut au.sample, &sei);
+                }
+            }
             7 => {
                 let sps = rewrite(u);
                 if in_band {

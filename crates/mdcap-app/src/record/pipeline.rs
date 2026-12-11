@@ -5,8 +5,8 @@ use audio::{Audio, AudioSetup, Reorder, SoundLoss, SoundSource};
 use display::{Change, DisplayWatch};
 use mdcap_capture::Clock;
 use mdcap_media::{
-    BorderOutcome, CaptureSource, Pixel, SourceError, SourceOptions, WgcSource,
-    convert::{ConvertError, Converter, SdrWhite, Yuv420Frame},
+    BorderOutcome, CaptureSource, HdrSnapshot, Pixel, SourceError, SourceOptions, WgcSource,
+    convert::{Converter, SdrWhite, Yuv420Frame},
     encoder::{EncodedFrame, Encoder, EncoderError, EncoderOptions, Submit},
 };
 use mdcap_model::{
@@ -18,6 +18,7 @@ use mdcap_mux::{
     fragment::{Codec, Cutting, FragmentWriter, VIDEO_TIMESCALE, VideoFormat},
     movie::{from_100ns, to_100ns},
 };
+use startup::{RecordingEncoder, SETTLE_DEADLINE, VideoStartError, choose_video, first_key};
 
 const CAPTURE_WAIT: Duration = Duration::from_millis(5);
 const INPUT_CREDIT_WAIT: Duration = Duration::from_millis(5);
@@ -82,10 +83,7 @@ pub(super) struct Pipeline {
     // Release converter and encoder before leaving the source thread's COM apartment.
     latest: Option<Yuv420Frame>,
     converter: Converter,
-    encoder: Option<Encoder>,
-    encoder_options: EncoderOptions,
-    video_format: VideoFormat,
-    source_started: bool,
+    encoder: RecordingEncoder,
     source: Box<dyn CaptureSource>,
     white: SdrWhite,
     display: Option<DisplayWatch>,
@@ -155,12 +153,7 @@ impl Pipeline {
                 hooks.has_fault(fail::InjectedFault::FinalAudioFailure),
             )
         });
-        let mut hdr_colour = None;
-        let mut hdr_probe = None;
-        let mut video_warnings = Vec::new();
-        let source: Box<dyn CaptureSource>;
-        let display_capture = matches!(target.source, PreparedSource::Display { .. });
-        let (refresh, white, display) = match &target.source {
+        let setup = match &target.source {
             PreparedSource::Display {
                 id,
                 display,
@@ -176,7 +169,7 @@ impl Pipeline {
                             diagnostic("display mode", e)
                         }
                     })?;
-                let display_source = WgcSource::prepare_checked(
+                let source = WgcSource::prepare_checked(
                     SourceOptions {
                         target: *capture,
                         pointer: options.cursor,
@@ -198,28 +191,24 @@ impl Pipeline {
                         diagnostic("prepare capture", error)
                     }
                 })?;
-                if options.keep_hdr {
-                    let (colour, warning) = keep_hdr_colour(display_source.hdr10_colour());
-                    hdr_colour = colour;
-                    video_warnings.extend(warning.map(str::to_owned));
-                }
-                if options.keep_hdr {
-                    let probe = display_source.hdr_mode_probe();
-                    let baseline = if hdr_colour.is_some() {
-                        Some(true)
-                    } else {
-                        probe().ok()
-                    };
-                    let read: Box<dyn Fn() -> Option<bool> + Send> = Box::new(move || probe().ok());
-                    hdr_probe = Some((read, baseline));
-                }
-                source = Box::new(display_source);
+                let keep_hdr = options.keep_hdr.then(|| {
+                    // One reading decides the colour, the notice and the watch's baseline.
+                    let probe = source.hdr_mode_probe();
+                    KeepHdr::from_snapshot(source.hdr_snapshot(), Box::new(move || probe().ok()))
+                });
                 if white.is_none() {
                     eprintln!(
                         "record: SDR white unavailable; using 80 nits for display conversion"
                     );
                 }
-                (refresh, white.unwrap_or(1.0), watched)
+                SourceSetup {
+                    source: Box::new(source),
+                    display_capture: true,
+                    refresh,
+                    white: white.unwrap_or(1.0),
+                    watched,
+                    keep_hdr,
+                }
             }
             PreparedSource::Window(_) => {
                 let window = prepared_window.ok_or_else(|| {
@@ -233,40 +222,88 @@ impl Pipeline {
                 } else {
                     0
                 };
-                source = Box::new(window);
-                (refresh, 1.0, None)
+                SourceSetup {
+                    source: Box::new(window),
+                    display_capture: false,
+                    refresh,
+                    white: 1.0,
+                    watched: None,
+                    keep_hdr: None,
+                }
             }
         };
+        Self::with_source(
+            setup,
+            options,
+            clock,
+            // AAC setup failure leaves video only. An unavailable endpoint keeps the AAC track
+            // running with silence while the loopback supervisor waits for a usable device.
+            || {
+                audio_setup
+                    .map(|setup| setup.and_then(AudioSetup::complete))
+                    .transpose()
+            },
+            recording,
+            hooks,
+            open_video,
+        )
+    }
+
+    /// Chooses the codec, then creates the writer and the file for it. Nothing of the take
+    /// exists while the codec is open (see [`startup`]), so H.264 taking over from AV1 or
+    /// HEVC has no file, sample entry, sound gate or timeline to undo.
+    pub(super) fn with_source(
+        setup: SourceSetup,
+        options: Options,
+        clock: Clock,
+        audio: impl FnOnce() -> Result<Option<Audio>, Reason>,
+        recording: &StartedRecording,
+        hooks: &fail::Hooks,
+        mut open: impl FnMut(
+            &dyn CaptureSource,
+            &EncoderOptions,
+            ColourBoxes,
+        ) -> Result<VideoPath, VideoStartError>,
+    ) -> Result<Self, Reason> {
+        let SourceSetup {
+            source,
+            display_capture,
+            refresh,
+            white,
+            watched,
+            keep_hdr,
+        } = setup;
         let white = SdrWhite::from_scrgb(white as f32).map_err(|e| diagnostic("SDR white", e))?;
         let (ceiling, fps) = capture_rate(options.frame_rate, refresh, !display_capture)?;
         let (w, h) = source.size();
         let visible = source.visible_size();
-        let mut encoder_options =
-            EncoderOptions::new(w.next_multiple_of(2), h.next_multiple_of(2), fps);
-        (
-            encoder_options.visible_width,
-            encoder_options.visible_height,
-        ) = visible;
-        encoder_options.codec = options.codec;
-        encoder_options.hdr10 = hdr_colour.is_some();
-        let colour = hdr_colour.unwrap_or_else(sdr_colour);
-        let requested = open_video(&*source, &encoder_options, colour);
-        let (converter, encoder, format) = match requested {
-            Err(error) if options.codec != RecordingCodec::H264 => {
-                video_warnings.push(fallback_warning(encoder_options, &error));
-                encoder_options.codec = RecordingCodec::H264;
-                encoder_options.hdr10 = false;
-                open_video(&*source, &encoder_options, sdr_colour())
-                    .map_err(|e| diagnostic("prepare H.264", e))?
-            }
-            result => result.map_err(|e| diagnostic("prepare H.264", e))?,
-        };
-        // AAC setup failure leaves video only. An unavailable endpoint keeps the AAC track
-        // running with silence while the loopback supervisor waits for a usable device.
-        let (mut audio, mut sound_lost) = match audio_setup
-            .map(|setup| setup.and_then(AudioSetup::complete))
-            .transpose()
-        {
+        let mut requested = EncoderOptions::new(w.next_multiple_of(2), h.next_multiple_of(2), fps);
+        (requested.visible_width, requested.visible_height) = visible;
+        requested.codec = options.codec;
+        let hdr_colour = keep_hdr.as_ref().and_then(|hdr| hdr.colour);
+        requested.hdr10 = hdr_colour.is_some();
+        let mut video_warnings: Vec<String> = keep_hdr
+            .iter()
+            .filter_map(|hdr| hdr.warning)
+            .map(str::to_owned)
+            .collect();
+        let (video, _, fallback) = choose_video(requested, |options| {
+            let colour = hdr_colour
+                .filter(|_| options.hdr10)
+                .unwrap_or_else(sdr_colour);
+            open(&*source, options, colour)
+        })
+        .map_err(|error| match error {
+            VideoStartError::Convert(error) => diagnostic("prepare conversion", error),
+            error => diagnostic("prepare H.264", error),
+        })?;
+        video_warnings.extend(fallback);
+        let VideoPath {
+            converter,
+            encoder,
+            format,
+        } = video;
+        let (mut audio, mut sound_lost) = match audio() {
             Ok(audio) => (audio, None),
             Err(reason) => (None, Some(reason)),
         };
@@ -287,23 +324,22 @@ impl Pipeline {
         .and_then(|mux| mux.with_nominal_frame_duration((HNS_PER_SEC / u64::from(fps)) as i64))
         .map_err(|e| diagnostic("prepare MP4", e))?
         .with_visible_size(visible.0, visible.1);
-        let display = if display.is_some() || hdr_probe.is_some() {
+        let hdr_probe = keep_hdr.map(|hdr| (hdr.probe, hdr.mode));
+        let display = if watched.is_some() || hdr_probe.is_some() {
             Some(
-                DisplayWatch::start(display, hdr_probe)
+                DisplayWatch::start(watched, hdr_probe)
                     .map_err(|e| io_diagnostic("watch display", e))?,
             )
         } else {
             None
         };
+        // The one file of the take, created for the codec that was settled above.
         let (file, events) = hooks
             .start_file(recording)
             .map_err(|e| io_diagnostic("prepare file", e))?;
         Ok(Self {
             converter,
-            encoder: Some(encoder),
-            encoder_options,
-            video_format: format,
-            source_started: false,
+            encoder,
             source,
             white,
             display,
@@ -344,115 +380,26 @@ impl Pipeline {
             no_initial_idr: hooks.has_fault(fail::InjectedFault::NoInitialIdr),
         })
     }
-    fn first_recorded_picture(&mut self) -> Result<(i64, Yuv420Frame, EncodedFrame), InitialError> {
-        let clock = self.clock;
-        let earliest = audio::qpc(clock);
-        let display_capture = self.display_capture;
-        let deadline = Instant::now() + ENCODER_DRAIN;
-        let (gate, converted) = loop {
-            match self.source.next_frame(CAPTURE_WAIT) {
-                Ok(Some(frame)) => {
-                    let gate = (clock.hundred_ns(0, frame.qpc.max(0) as u64) as i64).max(earliest);
-                    let converted = self
-                        .converter
-                        .convert(&frame, self.white)
-                        .map_err(|e| InitialError::Video(VideoStartError::Convert(e)))?;
-                    break (gate, converted);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    return Err(InitialError::Capture(start_capture_error(
-                        error,
-                        display_capture,
-                    )));
-                }
-            }
-            if self.source.take_window_event() == Some(mdcap_media::WindowEvent::Minimized) {
-                return Err(InitialError::Capture(Reason::TargetMinimized));
-            }
-            if Instant::now() >= deadline {
-                return Err(InitialError::Capture(diagnostic(
-                    "start capture",
-                    "No first picture from WGC",
-                )));
-            }
-        };
-        let first = first_picture(
-            self.encoder.as_mut().expect("prepared encoder"),
-            converted.texture(),
-            self.video_format,
-            self.source.visible_size(),
-            #[cfg(test)]
-            self.no_initial_idr,
-        )
-        .map_err(InitialError::Video)?;
-        Ok((gate, converted, first))
-    }
-
-    fn open_recording_fallback(&mut self) -> Result<(), InitialError> {
-        drop(self.encoder.take());
-        self.encoder_options.codec = RecordingCodec::H264;
-        self.encoder_options.hdr10 = false;
-        let (converter, encoder, format) =
-            open_video(&*self.source, &self.encoder_options, sdr_colour())
-                .map_err(InitialError::Video)?;
-        let (w, h) = self.source.visible_size();
-        let config = self.audio.as_ref().map(|audio| audio.config.as_slice());
-        let mux = new_mux(format, config)
-            .and_then(|mux| {
-                mux.with_nominal_frame_duration(
-                    (HNS_PER_SEC / u64::from(self.encoder_options.fps)) as i64,
-                )
-            })
-            .map_err(|e| InitialError::Video(VideoStartError::Bitstream(e)))?
-            .with_visible_size(w, h);
-        self.output.replace_empty_mux(mux);
-        self.converter = converter;
-        self.encoder = Some(encoder);
-        self.video_format = format;
-        self.source.refresh().map_err(|error| {
-            InitialError::Capture(start_capture_error(error, self.display_capture))
-        })
-    }
 }
 
 impl CapturePipeline for Pipeline {
-    fn start(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
-        if !self.source_started {
-            self.source
-                .start()
-                .map_err(|error| start_capture_error(error, self.display_capture))?;
-            self.source_started = true;
-        }
-        let allow_fallback = self.encoder_options.codec != RecordingCodec::H264;
-        let (gate, converted, first) = start_with_fallback(allow_fallback, |failure| {
-            if let Some(error) = failure {
-                notify(WorkerEvent::VideoWarning(fallback_warning(
-                    self.encoder_options,
-                    error,
-                )));
-                self.open_recording_fallback()?;
+    fn start(&mut self) -> Result<(), Reason> {
+        // Both clocks start here, even if the first picture is delivered later.
+        let gate = audio::qpc(self.clock);
+        self.source.start().map_err(|error| {
+            if capture_closed(&error, self.display_capture) {
+                Reason::TargetClosed
+            } else {
+                mdcap_media::reason_for_error(&error)
+                    .unwrap_or_else(|| diagnostic("start capture", error))
             }
-            self.first_recorded_picture()
-        })
-        .map_err(|error| match error {
-            InitialError::Capture(reason) => reason,
-            InitialError::Video(error) => diagnostic("start video", error),
         })?;
-
-        // Neither track is admitted until the selected instance's actual capture sample is usable.
-        // A failed attempt has published no samples and has never opened the audio gate.
-        self.output.push(&first, false)?;
+        // A sound worker that died before the gate costs the sound, not the take.
         if let Some(audio) = &mut self.audio
             && let Err(reason) = audio.start(gate)
         {
             self.lose_sound(reason);
         }
-        let _ = self.pacer.offer(0);
-        self.latest = Some(converted);
-        self.last_input_pts = Some(0);
-        self.accepted = 1;
-        self.converted = 1;
         self.segment = Some(Segment {
             wall: gate,
             active: 0,
@@ -498,11 +445,7 @@ impl CapturePipeline for Pipeline {
         if self.encoder_fault && durable.fragments > 0 {
             return Err(diagnostic("poll encoder", "injected encoder fault"));
         }
-        let result = self
-            .encoder
-            .as_mut()
-            .expect("active encoder")
-            .poll(&mut self.outputs);
+        let result = self.encoder.poll(&mut self.outputs);
         self.mux_outputs()?;
         self.report_audio_warning(notify);
         result.map_err(|e| diagnostic("poll encoder", e))?;
@@ -776,11 +719,7 @@ impl CapturePipeline for Pipeline {
         if self.encoder_fault {
             return Err(diagnostic("drain encoder", "injected encoder fault"));
         }
-        let result = self
-            .encoder
-            .as_mut()
-            .expect("active encoder")
-            .finish(ENCODER_DRAIN, &mut self.outputs);
+        let result = self.encoder.finish(ENCODER_DRAIN, &mut self.outputs);
         self.encoder_pending = result.is_err();
         self.mux_outputs()?;
         result.map_err(|e| diagnostic("drain encoder", e))
@@ -835,17 +774,13 @@ impl Pipeline {
                 }
             }
         }
-        if self.encoder.as_ref().expect("active encoder").in_flight() > 0 {
-            let result = self
-                .encoder
-                .as_mut()
-                .expect("active encoder")
-                .poll(&mut self.outputs);
+        if self.encoder.in_flight() > 0 {
+            let result = self.encoder.poll(&mut self.outputs);
             self.mux_outputs()?;
             result.map_err(|e| diagnostic("pause H.264", e))?;
         }
         let seal = self.pause_seal.as_ref().expect("pause in progress");
-        if self.encoder.as_ref().expect("active encoder").in_flight() > 0 {
+        if self.encoder.in_flight() > 0 {
             if Instant::now() >= seal.video_deadline {
                 return Err(diagnostic("pause H.264", "Pictures are still in flight"));
             }
@@ -949,15 +884,11 @@ impl Pipeline {
             self.drop_picture(emit.key, count_drop);
             return Ok(false);
         }
-        let missing_credit = self.encoder.as_ref().expect("active encoder").credits() == 0;
+        let missing_credit = self.encoder.credits() == 0;
         if missing_credit || wait == FINAL_INPUT_WAIT {
             // NeedInput can arrive shortly after the next picture is due. Give the MFT a
             // bounded chance to advance without adding another queue of live pictures.
-            let result = self
-                .encoder
-                .as_mut()
-                .expect("active encoder")
-                .wait_for_credit(wait, &mut self.outputs);
+            let result = self.encoder.wait_for_credit(wait, &mut self.outputs);
             self.mux_outputs()?;
             result.map_err(|e| diagnostic("wait for encoder input", e))?;
         }
@@ -967,8 +898,6 @@ impl Pipeline {
             self.key_wait
                 .submit(emit.key, resume_time.is_some(), |key, wait| {
                     self.encoder
-                        .as_mut()
-                        .expect("active encoder")
                         .submit_with_key_wait(texture, time, key, wait, &mut self.outputs)
                 });
         if emit.key && !forced && self.key_wait.can_retry() {
@@ -1005,7 +934,7 @@ impl Pipeline {
     }
 
     fn mux_outputs(&mut self) -> Result<(), Reason> {
-        let missed = self.encoder.as_ref().map_or(0, Encoder::missed_keys);
+        let missed = self.encoder.missed_keys();
         if missed > self.missed_keys {
             self.missed_keys = missed;
             self.pacer.force_key();
@@ -1183,17 +1112,71 @@ impl KeyWait {
     }
 }
 
-fn keep_hdr_colour(
-    result: Result<Option<ColourBoxes>, SourceError>,
-) -> (Option<ColourBoxes>, Option<&'static str>) {
-    match result {
-        Ok(Some(colour)) => (Some(colour), None),
-        Ok(None) => (None, Some("Display HDR off · SDR")),
-        Err(error) => {
-            eprintln!("record: HDR metadata: {error}");
-            (None, Some("HDR metadata unavailable · SDR"))
+/// What preparation learned about the capture source before the codec is chosen.
+pub(super) struct SourceSetup {
+    pub(super) source: Box<dyn CaptureSource>,
+    pub(super) display_capture: bool,
+    /// The display's refresh rate, or zero when the frame rate does not follow it.
+    pub(super) refresh: u32,
+    /// SDR white in scRGB units.
+    pub(super) white: f64,
+    pub(super) watched: Option<mdcap_capture::RecordingDisplay>,
+    pub(super) keep_hdr: Option<KeepHdr>,
+}
+
+/// The Keep HDR decision. All of it comes from one reading of the display, so the colour
+/// recorded and the mode the watch compares against cannot describe different moments.
+pub(super) struct KeepHdr {
+    /// The HDR10 description to record with, or `None` for the SDR path.
+    colour: Option<ColourBoxes>,
+    warning: Option<&'static str>,
+    /// The display's HDR mode in that reading. `None` when the reading itself failed: the
+    /// watch then takes its first sample as the baseline.
+    mode: Option<bool>,
+    probe: Box<dyn Fn() -> Option<bool> + Send>,
+}
+
+impl KeepHdr {
+    fn from_snapshot(
+        snapshot: Result<HdrSnapshot, SourceError>,
+        probe: Box<dyn Fn() -> Option<bool> + Send>,
+    ) -> Self {
+        let (colour, warning, mode) = match snapshot {
+            Ok(HdrSnapshot {
+                colour: Ok(Some(colour)),
+                ..
+            }) => (Some(colour), None, Some(true)),
+            Ok(HdrSnapshot {
+                hdr_mode: false, ..
+            }) => (None, Some("Display HDR off · SDR"), Some(false)),
+            Ok(HdrSnapshot {
+                hdr_mode: true,
+                colour,
+            }) => {
+                if let Err(error) = colour {
+                    eprintln!("record: HDR metadata: {error}");
+                }
+                (None, Some("HDR metadata unavailable · SDR"), Some(true))
+            }
+            Err(error) => {
+                eprintln!("record: HDR mode: {error}");
+                (None, Some("HDR metadata unavailable · SDR"), None)
+            }
+        };
+        Self {
+            colour,
+            warning,
+            mode,
+            probe,
         }
     }
+}
+
+/// The converter and the encoder of one codec, with the sample entry they produce.
+pub(super) struct VideoPath {
+    pub(super) converter: Converter,
+    pub(super) encoder: RecordingEncoder,
+    pub(super) format: VideoFormat,
 }
 
 fn sdr_colour() -> ColourBoxes {
@@ -1203,90 +1186,15 @@ fn sdr_colour() -> ColourBoxes {
     }
 }
 
-#[derive(Debug)]
-enum VideoStartError {
-    Convert(ConvertError),
-    Encoder(EncoderError),
-    Bitstream(mdcap_mux::Error),
-    NoInput,
-    NoPicture,
-    NoKey,
-}
-
-impl std::fmt::Display for VideoStartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Convert(error) => error.fmt(f),
-            Self::Encoder(error) => error.fmt(f),
-            Self::Bitstream(error) => error.fmt(f),
-            Self::NoInput => f.write_str("Encoder did not accept the first picture"),
-            Self::NoPicture => {
-                f.write_str("Encoder produced no picture before the startup deadline")
-            }
-            Self::NoKey => f.write_str("Encoder did not produce a usable first key picture"),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum InitialError {
-    Video(VideoStartError),
-    Capture(Reason),
-}
-
-fn start_with_fallback<T>(
-    allow_fallback: bool,
-    mut attempt: impl FnMut(Option<&VideoStartError>) -> Result<T, InitialError>,
-) -> Result<T, InitialError> {
-    match attempt(None) {
-        Err(InitialError::Video(error)) if allow_fallback => attempt(Some(&error)),
-        result => result,
-    }
-}
-
-fn fallback_warning(options: EncoderOptions, error: &VideoStartError) -> String {
-    use mdcap_mux::Error::ColourConflict;
-    let codec = options.codec.name();
-    eprintln!("record: {codec} startup failed: {error}");
-    let why = match error {
-        VideoStartError::Convert(_) if options.hdr10 => "P010 conversion failed".into(),
-        VideoStartError::Convert(_) => "conversion failed".into(),
-        VideoStartError::Encoder(EncoderError::NoEncoder(_)) => "unavailable".into(),
-        VideoStartError::Bitstream(ColourConflict(field, actual, _))
-        | VideoStartError::Encoder(EncoderError::Bitstream(ColourConflict(field, actual, _))) => {
-            format!("wrong {field} ({actual})")
-        }
-        VideoStartError::NoInput => "first input refused".into(),
-        VideoStartError::NoPicture => "first picture timed out".into(),
-        VideoStartError::NoKey => "no usable first key".into(),
-        VideoStartError::Bitstream(mdcap_mux::Error::BadCodecHeader(detail))
-        | VideoStartError::Encoder(EncoderError::Bitstream(mdcap_mux::Error::BadCodecHeader(
-            detail,
-        ))) => (*detail).into(),
-        VideoStartError::Bitstream(_) | VideoStartError::Encoder(EncoderError::Bitstream(_)) => {
-            "invalid codec header".into()
-        }
-        VideoStartError::Encoder(EncoderError::Unsupported(_)) => "format refused".into(),
-        VideoStartError::Encoder(EncoderError::DeviceLost) => "device lost".into(),
-        VideoStartError::Encoder(_) => "encoder failed".into(),
-    };
-    let fallback = if options.hdr10 { "H.264 SDR" } else { "H.264" };
-    format!("{codec} {why} · {fallback}")
-}
-
-fn start_capture_error(error: SourceError, display_capture: bool) -> Reason {
-    if capture_closed(&error, display_capture) {
-        Reason::TargetClosed
-    } else {
-        mdcap_media::reason_for_error(&error).unwrap_or_else(|| diagnostic("start capture", error))
-    }
-}
-
+/// Opens the converter and the recording encoder for `options`. H.264 is opened and
+/// nothing more, as it always was. AV1 and HEVC first have to return a usable key picture
+/// from a transform of their own. The recording then starts on a fresh transform with
+/// nothing in flight, so its first picture is requested as a key exactly as for H.264.
 fn open_video(
     source: &dyn CaptureSource,
     options: &EncoderOptions,
     colour: ColourBoxes,
-) -> Result<(Converter, Encoder, VideoFormat), VideoStartError> {
+) -> Result<VideoPath, VideoStartError> {
     let (width, height) = source.size();
     let converter = Converter::with_hdr10(
         source.device(),
@@ -1298,7 +1206,6 @@ fn open_video(
     )
     .map_err(VideoStartError::Convert)?;
     let open = || Encoder::new(source.device(), options).map_err(VideoStartError::Encoder);
-    let mut encoder = open()?;
     let format = VideoFormat {
         codec: match options.codec {
             RecordingCodec::Av1 => Codec::Av1,
@@ -1308,74 +1215,41 @@ fn open_video(
         colour,
     };
     if options.codec != RecordingCodec::H264 {
-        let texture = converter
+        let mut probe = open()?;
+        let picture = converter
             .startup_texture()
             .map_err(VideoStartError::Convert)?;
-        first_picture(
-            &mut encoder,
-            &texture,
-            format,
-            source.visible_size(),
-            #[cfg(test)]
-            false,
+        first_key(
+            &mut probe,
+            &picture,
+            Duration::from_nanos(1_000_000_000 / u64::from(options.fps)),
+            SETTLE_DEADLINE,
+            |key| usable_key(key, format, source.visible_size()),
         )?;
-        drop(encoder);
-        encoder = open()?;
     }
-    Ok((converter, encoder, format))
+    Ok(VideoPath {
+        converter,
+        encoder: Box::new(open()?),
+        format,
+    })
 }
 
-fn first_picture(
-    encoder: &mut Encoder,
-    texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+/// A key is usable when the take's writer accepts it as the first sample: its headers
+/// parse, they agree with the colour the file will state, and a fragment comes out.
+pub(super) fn usable_key(
+    key: &EncodedFrame,
     format: VideoFormat,
     visible: (u32, u32),
-    #[cfg(test)] suppress_key: bool,
-) -> Result<EncodedFrame, VideoStartError> {
+) -> Result<(), VideoStartError> {
     use mdcap_mux::fragment::VideoSample;
-    let mut frames = Vec::new();
-    let deadline = Instant::now() + ENCODER_DRAIN;
-    if !encoder
-        .wait_for_credit(ENCODER_DRAIN, &mut frames)
-        .map_err(VideoStartError::Encoder)?
-        || encoder
-            .submit(texture, 0, true, &mut frames)
-            .map_err(VideoStartError::Encoder)?
-            != Submit::Accepted
-    {
-        return Err(VideoStartError::NoInput);
-    }
-    // Wait in streaming mode. A picture that only arrives on drain cannot start a take.
-    while frames.is_empty() {
-        encoder
-            .poll(&mut frames)
-            .map_err(VideoStartError::Encoder)?;
-        if !frames.is_empty() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(VideoStartError::NoPicture);
-        }
-        thread::sleep(Duration::from_micros(500));
-    }
-    let [first] = frames.as_slice() else {
-        return Err(VideoStartError::NoKey);
-    };
-    #[cfg(test)]
-    if suppress_key {
-        return Err(VideoStartError::NoKey);
-    }
-    if !first.key {
-        return Err(VideoStartError::NoKey);
-    }
     let mut mux = new_mux(format, None)
         .map_err(VideoStartError::Bitstream)?
         .with_visible_size(visible.0, visible.1);
     if mux
         .push_video(VideoSample {
-            data: &first.data,
-            time: first.time,
-            decode_time: Some(first.time),
+            data: &key.data,
+            time: key.time,
+            decode_time: Some(key.time),
             key: true,
             cut_here: false,
         })
@@ -1385,7 +1259,7 @@ fn first_picture(
     {
         return Err(VideoStartError::NoKey);
     }
-    Ok(frames.pop().unwrap())
+    Ok(())
 }
 
 fn new_mux(format: VideoFormat, config: Option<&[u8]>) -> Result<FragmentWriter, mdcap_mux::Error> {
@@ -1485,56 +1359,61 @@ fn border_warning(border: &BorderOutcome) -> Option<Reason> {
 }
 
 #[cfg(test)]
+#[path = "pipeline_start_tests.rs"]
+mod start_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn recording_instance_failure_after_a_successful_probe_uses_one_fallback_gate() {
-        // Media setup and its probe have already succeeded. Admission still owns the retry.
-        let probed = RecordingCodec::Av1;
-        let mut attempts = Vec::new();
-        let chosen = start_with_fallback(true, |failure| {
-            attempts.push(if failure.is_none() {
-                probed
-            } else {
-                RecordingCodec::H264
-            });
-            if failure.is_none() {
-                Err(InitialError::Video(VideoStartError::NoPicture))
-            } else {
-                assert!(matches!(failure, Some(VideoStartError::NoPicture)));
-                Ok((123, RecordingCodec::H264))
-            }
-        })
-        .unwrap();
-        assert_eq!(attempts, [RecordingCodec::Av1, RecordingCodec::H264]);
-        let (gate, codec) = chosen;
-        assert_eq!((gate, codec), (123, RecordingCodec::H264));
-        assert!(matches!(
-            start_with_fallback(false, |_| Err::<(), _>(InitialError::Video(
-                VideoStartError::NoKey
-            ))),
-            Err(InitialError::Video(VideoStartError::NoKey))
-        ));
-    }
-
-    #[test]
-    fn hdr_metadata_failure_preserves_sdr_and_reports_a_separate_cause() {
-        let (colour, warning) = keep_hdr_colour(Err(SourceError::GeometryChanged));
-        assert!(colour.is_none());
-        assert_eq!(warning, Some("HDR metadata unavailable · SDR"));
-        let mut options = EncoderOptions::new(640, 480, 60);
-        options.codec = RecordingCodec::Hevc;
+    fn keep_hdr_takes_its_colour_and_its_baseline_from_one_reading() {
+        let hdr = ColourBoxes {
+            colour: Some(Colour::hdr10()),
+            ..Default::default()
+        };
+        // The probe is a later reading. It must not be consulted for the baseline: here it
+        // says the opposite of every snapshot.
+        let plan = |snapshot: Result<HdrSnapshot, SourceError>| {
+            let flipped = !snapshot.as_ref().is_ok_and(|s| s.hdr_mode);
+            let asked = Arc::new(AtomicBool::new(false));
+            let seen = asked.clone();
+            let keep = KeepHdr::from_snapshot(
+                snapshot,
+                Box::new(move || {
+                    seen.store(true, Ordering::Release);
+                    Some(flipped)
+                }),
+            );
+            assert!(!asked.load(Ordering::Acquire));
+            (keep.colour, keep.warning, keep.mode)
+        };
         assert_eq!(
-            fallback_warning(options, &VideoStartError::NoPicture),
-            "HEVC first picture timed out · H.264"
+            plan(Ok(HdrSnapshot {
+                hdr_mode: true,
+                colour: Ok(Some(hdr)),
+            })),
+            (Some(hdr), None, Some(true))
+        );
+        // SDR at the reading: recorded as SDR against an SDR baseline, so a display that
+        // enters HDR during preparation is a change the watch reports.
+        assert_eq!(
+            plan(Ok(HdrSnapshot {
+                hdr_mode: false,
+                colour: Ok(None),
+            })),
+            (None, Some("Display HDR off · SDR"), Some(false))
         );
         assert_eq!(
-            fallback_warning(
-                options,
-                &VideoStartError::Bitstream(mdcap_mux::Error::ColourConflict("transfer", 1, 13))
-            ),
-            "HEVC wrong transfer (1) · H.264"
+            plan(Ok(HdrSnapshot {
+                hdr_mode: true,
+                colour: Err(SourceError::GeometryChanged),
+            })),
+            (None, Some("HDR metadata unavailable · SDR"), Some(true))
+        );
+        assert_eq!(
+            plan(Err(SourceError::GeometryChanged)),
+            (None, Some("HDR metadata unavailable · SDR"), None)
         );
     }
 

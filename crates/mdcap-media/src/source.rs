@@ -381,6 +381,16 @@ fn find_matching_output(
     Ok(best.map(|(_, found)| found))
 }
 
+/// One reading of a display's HDR state.
+#[derive(Debug)]
+pub struct HdrSnapshot {
+    /// Windows is outputting HDR10 on the display.
+    pub hdr_mode: bool,
+    /// The HDR10 description to record with: `None` in SDR mode, an error when the display
+    /// is in HDR mode without usable mastering data.
+    pub colour: Result<Option<mdcap_mux::entry::ColourBoxes>, SourceError>,
+}
+
 fn output_colour(output: &IDXGIOutput) -> Result<DXGI_OUTPUT_DESC1, SourceError> {
     let output: IDXGIOutput6 = output.cast().map_err(stage("HDR display interface"))?;
     // SAFETY: Read-only query on a live DXGI output.
@@ -749,6 +759,17 @@ impl WgcSource {
             Ok(output_colour(&found.output)?.ColorSpace
                 == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
         }
+    }
+
+    /// Reads the display's HDR mode and its HDR10 metadata in one query. Decisions that
+    /// must agree with each other (what to record and what a later change is measured
+    /// against) are taken from the same reading.
+    pub fn hdr_snapshot(&self) -> Result<HdrSnapshot, SourceError> {
+        let desc = output_colour(&self.output)?;
+        Ok(HdrSnapshot {
+            hdr_mode: desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            colour: hdr10_colour(&desc),
+        })
     }
 
     /// Returns metadata for the display when Windows is outputting HDR10.

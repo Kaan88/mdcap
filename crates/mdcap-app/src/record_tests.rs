@@ -2197,6 +2197,57 @@ fn paused_worker_checkpoints_then_resumes_stops_or_discards() {
 }
 
 #[test]
+fn running_is_published_only_after_the_codec_has_settled() {
+    // Preparation is busy for `CODEC_SETTLE` while the requested codec fails, then H.264
+    // takes over. The worker reports `StartReady` only after that.
+    let accepted = Instant::now();
+    let mut take = MediaTake::start(None, Some(video::InjectedFault::SlowCodecFallback));
+    let seen = std::cell::RefCell::new(Vec::new());
+    let running = take.drive(|status, _| {
+        seen.borrow_mut()
+            .push((status.phase, status.video_warning.clone(), Instant::now()));
+        status.phase == Phase::Running
+    });
+    let seen = seen.into_inner();
+    let (_, _, published) = *seen.last().unwrap();
+    // Every status before Running was Starting, for at least the whole settle.
+    assert!(published.duration_since(accepted) >= video::CODEC_SETTLE);
+    for (phase, _, at) in &seen[..seen.len() - 1] {
+        assert_eq!(*phase, Phase::Starting, "{:?}", at.duration_since(accepted));
+    }
+    // The first Running status already carries the fallback and has recorded nothing:
+    // the take's clock starts after it.
+    assert_eq!(
+        running.video_warning.as_deref(),
+        Some(video::CODEC_FALLBACK)
+    );
+    assert_eq!(running.elapsed_100ns, 0);
+    assert_eq!(running.durable, Default::default());
+    assert_eq!(
+        files(&take.root)
+            .iter()
+            .filter(|path| path.ends_with(mdcap_library::PART_FILE))
+            .count(),
+        1
+    );
+    take.drive(|status, _| status.durable.fragments > 0);
+    take.stop();
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Finished);
+    assert_eq!(done.video_warning.as_deref(), Some(video::CODEC_FALLBACK));
+    // One clip, and nothing left of a second file.
+    let media: Vec<_> = files(&take.root)
+        .into_iter()
+        .filter(|path| {
+            path.ends_with(mdcap_library::PART_FILE) || path.ends_with(mdcap_library::CLIP_FILE)
+        })
+        .collect();
+    assert_eq!(media.len(), 1, "{media:?}");
+    assert!(media[0].ends_with(mdcap_library::CLIP_FILE));
+    take.complete();
+}
+
+#[test]
 fn stop_and_discard_preempt_a_slow_pause_seal() {
     for discard in [false, true] {
         let mut take = MediaTake::start(None, Some(video::InjectedFault::SlowPauseSeal));
@@ -2479,6 +2530,7 @@ fn faults_keep_prefix_and_report_reason(display: Option<u64>, fault: video::Inje
         | InjectedFault::NoInitialIdr
         | InjectedFault::InvalidAudioConfig
         | InjectedFault::FinalAudioFailure
+        | InjectedFault::SlowCodecFallback
         | InjectedFault::MissingMediaFoundation => unreachable!(),
     }
     let done = take.settled();
@@ -2898,10 +2950,12 @@ fn live_an_encoder_without_an_initial_idr_fails_instead_of_discarding() {
         Some(live_fault_display()),
         Some(video::InjectedFault::NoInitialIdr),
     );
+    take.drive(|s, _| s.elapsed_100ns > 5_000_000);
+    take.stop();
     let done = take.settled();
     assert_eq!(done.phase, Phase::Failed);
     assert!(
-        matches!(done.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("usable first key"))
+        matches!(done.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("initial IDR"))
     );
     assert_eq!(done.durable.end_100ns, 0);
     drop(take.host);

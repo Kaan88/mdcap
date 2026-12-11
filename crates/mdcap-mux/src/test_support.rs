@@ -72,6 +72,13 @@ impl BitW {
         self.bits(len - 1, 0);
         self.bits(len, x);
     }
+    /// Zero bits to the byte boundary, without a stop bit (AV1's `byte_alignment()`).
+    pub fn aligned(mut self) -> Vec<u8> {
+        while !self.n.is_multiple_of(8) {
+            self.bit(0);
+        }
+        self.bytes
+    }
     /// The stop bit and zero bits to the byte boundary.
     pub fn finish(mut self) -> Vec<u8> {
         self.bit(1);
@@ -217,6 +224,23 @@ pub fn hevc_sps(w: u32, h: u32, depth: u32) -> Vec<u8> {
     [vec![0x42, 0x01], escape(&b.finish())].concat()
 }
 
+/// An SEI RBSP of the given messages (payload type and payload), ending in its trailing bits.
+pub fn sei_rbsp(messages: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut rbsp = Vec::new();
+    for (kind, payload) in messages {
+        for mut number in [*kind, payload.len() as u32] {
+            while number >= 255 {
+                rbsp.push(0xff);
+                number -= 255;
+            }
+            rbsp.push(number as u8);
+        }
+        rbsp.extend_from_slice(payload);
+    }
+    rbsp.push(0x80);
+    rbsp
+}
+
 pub fn obu(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut v = vec![(kind << 3) | 2];
     crate::bits::put_leb128(&mut v, payload.len() as u64);
@@ -260,6 +284,62 @@ pub fn av1_sequence_header_obu(w: u32, h: u32, ten: bool) -> Vec<u8> {
     b.bit(0);
     b.bit(0);
     obu(1, &b.finish())
+}
+
+/// The frame header of a shown key frame for [`av1_sequence_header_obu`] of the same size,
+/// with `2^tile_columns_log2` uniform tile columns in one tile row.
+pub fn av1_key_frame_header(w: u32, h: u32, tile_columns_log2: u32) -> BitW {
+    let superblocks = |pixels: u32| (2 * ((pixels + 7) >> 3) + 15) >> 4;
+    let log2 = |count: u32| count.next_power_of_two().trailing_zeros();
+    let (max_columns_log2, max_rows_log2) = (log2(superblocks(w)), log2(superblocks(h)));
+    assert!(superblocks(w) <= 64 && superblocks(w) * superblocks(h) <= 2304);
+    assert!(tile_columns_log2 <= max_columns_log2);
+    let mut b = BitW::default();
+    b.bit(0); // show_existing_frame
+    b.bits(2, 0); // KEY_FRAME
+    b.bit(1); // show_frame
+    b.bit(0); // disable_cdf_update
+    b.bit(0); // allow_screen_content_tools
+    b.bit(0); // frame_size_override_flag
+    b.bits(7, 0); // order_hint
+    b.bit(0); // render_and_frame_size_different
+    b.bit(0); // disable_frame_end_update_cdf
+    b.bit(1); // uniform_tile_spacing_flag
+    for _ in 0..tile_columns_log2 {
+        b.bit(1); // increment_tile_cols_log2
+    }
+    if tile_columns_log2 < max_columns_log2 {
+        b.bit(0);
+    }
+    if max_rows_log2 > 0 {
+        b.bit(0); // increment_tile_rows_log2
+    }
+    if tile_columns_log2 > 0 {
+        b.bits(tile_columns_log2, 0); // context_update_tile_id
+        b.bits(2, 0); // tile_size_bytes_minus_1
+    }
+    b.bits(8, 100); // base_q_idx
+    b.bits(3, 0); // no delta for the luma DC or the chroma DC and AC
+    b.bit(0); // using_qmatrix
+    b.bit(0); // segmentation_enabled
+    b.bit(0); // delta_q_present
+    b.bits(12, 0); // loop filter levels
+    b.bits(3, 0); // loop_filter_sharpness
+    b.bit(0); // loop_filter_delta_enabled
+    b.bits(4, 0); // cdef damping and cdef_bits
+    b.bits(12, 0); // one pair of luma and chroma strengths
+    b.bits(6, 0); // lr_type of each plane
+    b.bit(0); // tx_mode_select
+    b.bit(0); // reduced_tx_set
+    b
+}
+
+/// A whole shown key frame in one OBU, with `tile` as the data of its only tile.
+pub fn av1_key_frame(w: u32, h: u32, tile: &[u8]) -> Vec<u8> {
+    obu(
+        6,
+        &[av1_key_frame_header(w, h, 0).aligned(), tile.to_vec()].concat(),
+    )
 }
 
 /// A byte string of the given length that never holds two zero bytes in a row, different for
@@ -321,7 +401,11 @@ pub fn frames(codec: Codec, n: usize, gop: usize, fps: i64, ten: bool) -> Vec<Fr
                 (annex_b(&r), crate::avc::length_prefixed(&[&slice]))
             }
             Codec::Av1 => {
-                let frame = obu(6, &body);
+                let frame = if key {
+                    av1_key_frame(1278, 718, &body)
+                } else {
+                    obu(6, &body)
+                };
                 let seq = av1_sequence_header_obu(1278, 718, ten);
                 let exp = if key {
                     [seq.clone(), frame.clone()].concat()

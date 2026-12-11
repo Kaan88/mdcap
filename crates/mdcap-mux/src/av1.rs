@@ -6,8 +6,11 @@
 //! list and redundant frame header OBUs left out. Every OBU in a sample carries its size.
 //! Sync samples carry a sequence header before the first frame header.
 //!
-//! Deliberately not here: frame header parsing (the encoder says which samples are key frames),
-//! metadata OBUs for HDR (the colour boxes carry it), and operating points past the first.
+//! A sync sample is checked to hold a whole key picture: the frame header of a shown key
+//! frame is read to its end, and its tile groups have to cover every tile ([`key_frame`]).
+//!
+//! Deliberately not here: the headers of other frames, metadata OBUs for HDR (the colour
+//! boxes carry it), and operating points past the first.
 
 use crate::Error;
 use crate::bits::{Bits, Out, leb128, put_leb128};
@@ -15,6 +18,9 @@ use crate::bits::{Bits, Out, leb128, put_leb128};
 /// The OBU types this module tells apart.
 pub const OBU_SEQUENCE_HEADER: u8 = 1;
 pub const OBU_TEMPORAL_DELIMITER: u8 = 2;
+pub const OBU_FRAME_HEADER: u8 = 3;
+pub const OBU_TILE_GROUP: u8 = 4;
+pub const OBU_FRAME: u8 = 6;
 pub const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
 pub const OBU_TILE_LIST: u8 = 8;
 pub const OBU_PADDING: u8 = 15;
@@ -74,25 +80,398 @@ fn take_obu<'a>(data: &mut &'a [u8]) -> Option<Obu<'a>> {
     })
 }
 
-pub fn check_key_payload(obus: &[Obu<'_>]) -> Result<(), Error> {
-    let present = obus
+const INCOMPLETE: Error = Error::BadCodecHeader("incomplete AV1 key picture");
+const BAD_FRAME_HEADER: Error = Error::BadCodecHeader("truncated or malformed AV1 frame header");
+
+/// Whether a temporal unit begins with a whole, shown key frame. `sequence` is the payload
+/// of the sequence header in force.
+///
+/// `Ok(false)` means the first frame is some other frame. A shown key frame that is not all
+/// there is an error: its frame header has to end inside its OBU, and its tile groups have
+/// to follow on from each other from the first tile through the last, each tile with its
+/// data. A unit cut off at an OBU boundary, between two tile groups, parses as OBUs and is
+/// caught here.
+pub fn key_frame(obus: &[Obu<'_>], sequence: &[u8]) -> Result<bool, Error> {
+    let (_, syntax) = read_seq(sequence).ok_or(Error::BadCodecHeader("AV1 sequence header"))?;
+    let at = obus
         .iter()
-        .position(|o| matches!(o.kind, 3 | 6))
-        .is_some_and(|at| {
-            let frame = &obus[at];
-            if frame.kind == 6 {
-                frame.payload.len() > 1
-            } else {
-                !frame.payload.is_empty()
-                    && obus[at + 1..]
-                        .iter()
-                        .take_while(|o| !matches!(o.kind, 2 | 3 | 6))
-                        .any(|o| o.kind == 4 && !o.payload.is_empty())
+        .position(|o| matches!(o.kind, OBU_FRAME_HEADER | OBU_FRAME))
+        .ok_or(Error::BadCodecHeader("AV1 key has no frame payload"))?;
+    let frame = &obus[at];
+    let Some((tiles, header_end)) = frame_header(&syntax, frame).ok_or(BAD_FRAME_HEADER)? else {
+        return Ok(false);
+    };
+    let mut next = 0;
+    if frame.kind == OBU_FRAME {
+        // byte_alignment(), then the first tile group in the same OBU.
+        let group = frame
+            .payload
+            .get(header_end.div_ceil(8)..)
+            .ok_or(INCOMPLETE)?;
+        next = tile_group(&tiles, group, next).ok_or(INCOMPLETE)?;
+    } else {
+        // A header OBU ends in trailing bits, which begin with a one.
+        let mut trailing = Bits::new(frame.payload);
+        trailing.skip(header_end).ok_or(BAD_FRAME_HEADER)?;
+        if trailing.bit() != Some(1) {
+            return Err(BAD_FRAME_HEADER);
+        }
+    }
+    for obu in &obus[at + 1..] {
+        if next == tiles.count {
+            break;
+        }
+        match obu.kind {
+            OBU_TILE_GROUP => next = tile_group(&tiles, obu.payload, next).ok_or(INCOMPLETE)?,
+            // The next frame or temporal unit begins: this picture got no further.
+            OBU_TEMPORAL_DELIMITER | OBU_FRAME_HEADER | OBU_FRAME => break,
+            _ => {}
+        }
+    }
+    if next == tiles.count {
+        Ok(true)
+    } else {
+        Err(INCOMPLETE)
+    }
+}
+
+/// The tile layout of one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tiles {
+    count: u32,
+    /// TileColsLog2 + TileRowsLog2: the width of a tile number in a tile group header.
+    bits: u32,
+    /// TileSizeBytes: the width of the size before every tile but a group's last.
+    size_bytes: usize,
+}
+
+/// Reads one tile group that has to begin at tile `expected`. Returns the tile after its
+/// last, or `None` when the group is out of place or any of its tiles is not all there.
+fn tile_group(tiles: &Tiles, data: &[u8], expected: u32) -> Option<u32> {
+    let mut b = Bits::new(data);
+    let (start, end) = if tiles.count > 1 && b.flag()? {
+        (b.bits(tiles.bits)?, b.bits(tiles.bits)?)
+    } else {
+        (0, tiles.count - 1)
+    };
+    if start != expected || end < start || end >= tiles.count {
+        return None;
+    }
+    let mut rest = data.get(b.position().div_ceil(8)..)?;
+    for tile in start..=end {
+        if tile == end {
+            // The last tile of a group takes what is left, and no tile is empty.
+            if rest.is_empty() {
+                return None;
             }
-        });
-    present
-        .then_some(())
-        .ok_or(Error::BadCodecHeader("AV1 key has no frame payload"))
+        } else {
+            let (size, data) = rest.split_at_checked(tiles.size_bytes)?;
+            let size = size
+                .iter()
+                .rev()
+                .fold(0usize, |size, &byte| (size << 8) | usize::from(byte));
+            rest = data.get(size.checked_add(1)?..)?;
+        }
+    }
+    Some(end + 1)
+}
+
+fn tile_log2(block: u32, target: u32) -> u32 {
+    let mut k = 0;
+    while (block << k) < target {
+        k += 1;
+    }
+    k
+}
+
+/// AV1's `ns(n)`: a number below `n` in as few bits as it takes.
+fn ns(b: &mut Bits<'_>, n: u32) -> Option<u32> {
+    let w = 32 - n.leading_zeros();
+    let m = (1u32 << w) - n;
+    let v = b.bits(w - 1)?;
+    if v < m {
+        return Some(v);
+    }
+    Some((v << 1) - m + b.bit()?)
+}
+
+/// AV1's `su(n)`: a signed number of `n` bits.
+fn su(b: &mut Bits<'_>, n: u32) -> Option<i32> {
+    let value = b.bits(n)? as i32;
+    Some(if value & (1 << (n - 1)) != 0 {
+        value - (1 << n)
+    } else {
+        value
+    })
+}
+
+fn delta_q(b: &mut Bits<'_>) -> Option<i32> {
+    if b.flag()? { su(b, 7) } else { Some(0) }
+}
+
+/// `tile_info()` of the AV1 specification (5.9.15) for a frame of the given size.
+fn tile_info(b: &mut Bits<'_>, s: &FrameSyntax, width: u32, height: u32) -> Option<Tiles> {
+    const MAX_TILE_WIDTH: u32 = 4096;
+    const MAX_TILE_AREA: u32 = 4096 * 2304;
+    const MAX_TILES: u32 = 64;
+    let mi = |pixels: u32| 2 * ((pixels + 7) >> 3);
+    let (shift, round) = if s.sb128 { (5, 31) } else { (4, 15) };
+    let sb_cols = (mi(width) + round) >> shift;
+    let sb_rows = (mi(height) + round) >> shift;
+    let sb_size = shift + 2;
+    let max_width_sb = MAX_TILE_WIDTH >> sb_size;
+    let mut max_area_sb = MAX_TILE_AREA >> (2 * sb_size);
+    let min_cols_log2 = tile_log2(max_width_sb, sb_cols);
+    let max_cols_log2 = tile_log2(1, sb_cols.min(MAX_TILES));
+    let max_rows_log2 = tile_log2(1, sb_rows.min(MAX_TILES));
+    let min_log2 = min_cols_log2.max(tile_log2(max_area_sb, sb_rows * sb_cols));
+    let (cols, rows, cols_log2, rows_log2);
+    if b.flag()? {
+        let mut log2 = min_cols_log2;
+        while log2 < max_cols_log2 && b.flag()? {
+            log2 += 1;
+        }
+        cols_log2 = log2;
+        cols = sb_cols.div_ceil((sb_cols + (1 << log2) - 1) >> log2);
+        let mut log2 = min_log2.saturating_sub(cols_log2);
+        while log2 < max_rows_log2 && b.flag()? {
+            log2 += 1;
+        }
+        rows_log2 = log2;
+        rows = sb_rows.div_ceil((sb_rows + (1 << log2) - 1) >> log2);
+    } else {
+        let (mut widest, mut start, mut count) = (0, 0, 0);
+        while start < sb_cols {
+            let size = ns(b, (sb_cols - start).min(max_width_sb))? + 1;
+            widest = widest.max(size);
+            start += size;
+            count += 1;
+        }
+        cols = count;
+        cols_log2 = tile_log2(1, cols);
+        max_area_sb = if min_log2 > 0 {
+            (sb_rows * sb_cols) >> (min_log2 + 1)
+        } else {
+            sb_rows * sb_cols
+        };
+        let max_height_sb = (max_area_sb / widest).max(1);
+        let (mut start, mut count) = (0, 0);
+        while start < sb_rows {
+            start += ns(b, (sb_rows - start).min(max_height_sb))? + 1;
+            count += 1;
+        }
+        rows = count;
+        rows_log2 = tile_log2(1, rows);
+    }
+    if cols == 0 || rows == 0 || cols > MAX_TILES || rows > MAX_TILES {
+        return None;
+    }
+    let bits = cols_log2 + rows_log2;
+    let size_bytes = if bits > 0 {
+        b.skip(bits as usize)?; // context_update_tile_id
+        b.bits(2)? as usize + 1
+    } else {
+        // One tile: there is never a size to read.
+        0
+    };
+    Some(Tiles {
+        count: cols * rows,
+        bits,
+        size_bytes,
+    })
+}
+
+/// Reads the frame header of a shown key frame to its end (`uncompressed_header()`, 5.9.2).
+/// The outer `None` is a header that is cut short or cannot be one. The inner `None` is
+/// another kind of frame. Otherwise: the tile layout and the header's length in bits.
+fn frame_header(s: &FrameSyntax, obu: &Obu<'_>) -> Option<Option<(Tiles, usize)>> {
+    // Bits and signedness of the segmentation features, in order (5.9.14).
+    const FEATURES: [(u32, bool); 8] = [
+        (8, true),
+        (6, true),
+        (6, true),
+        (6, true),
+        (6, true),
+        (3, false),
+        (0, false),
+        (0, false),
+    ];
+    let mut b = Bits::new(obu.payload);
+    if !s.reduced {
+        // show_existing_frame, then frame_type (0 is a key frame) and show_frame.
+        if b.flag()? || b.bits(2)? != 0 || !b.flag()? {
+            return Some(None);
+        }
+        if let Some(model) = &s.decoder_model
+            && !model.equal_picture_interval
+        {
+            b.skip(model.presentation_bits)?;
+        }
+    }
+    // A shown key frame implies showable_frame, error_resilient_mode, primary_ref_frame
+    // and refresh_frame_flags: none of them is coded.
+    let disable_cdf_update = b.flag()?;
+    let screen_content = match s.force_screen_content {
+        2 => b.flag()?,
+        forced => forced == 1,
+    };
+    if screen_content && s.force_integer_mv == 2 {
+        b.bit()?;
+    }
+    if let Some(bits) = s.frame_id_bits {
+        b.skip(bits)?;
+    }
+    let size_override = !s.reduced && b.flag()?;
+    b.skip(s.order_hint_bits)?;
+    if let Some(model) = &s.decoder_model
+        && b.flag()?
+    {
+        let (temporal, spatial) = obu
+            .header
+            .get(1)
+            .map_or((0, 0), |ext| (ext >> 5, (ext >> 3) & 3));
+        for &(idc, present) in &s.points {
+            let in_layers = (idc >> temporal) & 1 == 1 && (idc >> (spatial + 8)) & 1 == 1;
+            if present && (idc == 0 || in_layers) {
+                b.skip(model.removal_bits)?;
+            }
+        }
+    }
+    let (upscaled, height) = if size_override {
+        (b.bits(s.width_bits)? + 1, b.bits(s.height_bits)? + 1)
+    } else {
+        (s.max_width, s.max_height)
+    };
+    let mut width = upscaled;
+    if s.superres && b.flag()? {
+        let denominator = b.bits(3)? + 9;
+        width = (upscaled * 8 + denominator / 2) / denominator;
+    }
+    if b.flag()? {
+        b.skip(32)?; // render size
+    }
+    let intrabc = screen_content && upscaled == width && b.flag()?;
+    if !s.reduced && !disable_cdf_update {
+        b.bit()?; // disable_frame_end_update_cdf
+    }
+    let tiles = tile_info(&mut b, s, width, height)?;
+
+    // quantization_params()
+    let base_q = b.bits(8)? as i32;
+    let mut no_deltas = delta_q(&mut b)? == 0;
+    if s.planes > 1 {
+        let separate = s.separate_uv_delta_q && b.flag()?;
+        for _ in 0..if separate { 4 } else { 2 } {
+            no_deltas &= delta_q(&mut b)? == 0;
+        }
+    }
+    if b.flag()? {
+        b.skip(if s.separate_uv_delta_q { 12 } else { 8 })?;
+    }
+    // segmentation_params(): a key frame codes every feature when segmentation is on.
+    let mut segment_q = [base_q; 8];
+    if b.flag()? {
+        for q in &mut segment_q {
+            for (feature, &(bits, signed)) in FEATURES.iter().enumerate() {
+                if !b.flag()? {
+                    continue;
+                }
+                let value = if signed {
+                    su(&mut b, bits + 1)?
+                } else {
+                    b.bits(bits)? as i32
+                };
+                if feature == 0 {
+                    *q = (base_q + value.clamp(-255, 255)).clamp(0, 255);
+                }
+            }
+        }
+    }
+    // delta_q_params() and delta_lf_params()
+    if base_q > 0 && b.flag()? {
+        b.skip(2)?;
+        if !intrabc && b.flag()? {
+            b.skip(3)?;
+        }
+    }
+    let coded_lossless = no_deltas && segment_q.iter().all(|&q| q == 0);
+    let all_lossless = coded_lossless && width == upscaled;
+    // loop_filter_params()
+    if !coded_lossless && !intrabc {
+        let levels = b.bits(12)?;
+        if s.planes > 1 && levels != 0 {
+            b.skip(12)?;
+        }
+        b.skip(3)?;
+        if b.flag()? && b.flag()? {
+            for _ in 0..8 + 2 {
+                if b.flag()? {
+                    b.skip(7)?;
+                }
+            }
+        }
+    }
+    // cdef_params()
+    if !coded_lossless && !intrabc && s.cdef {
+        b.skip(2)?;
+        let strengths = 1 << b.bits(2)?;
+        b.skip(strengths * if s.planes > 1 { 12 } else { 6 })?;
+    }
+    // lr_params()
+    if !all_lossless && !intrabc && s.restoration {
+        let (mut used, mut chroma) = (false, false);
+        for plane in 0..s.planes {
+            if b.bits(2)? != 0 {
+                used = true;
+                chroma |= plane > 0;
+            }
+        }
+        if used {
+            if s.sb128 || b.flag()? {
+                b.bit()?;
+            }
+            if s.subsampled && chroma {
+                b.bit()?;
+            }
+        }
+    }
+    if !coded_lossless {
+        b.bit()?; // tx_mode_select
+    }
+    b.bit()?; // reduced_tx_set
+    // film_grain_params(): the frame is shown, and a key frame always updates the grain.
+    if s.film_grain && b.flag()? {
+        b.skip(16)?;
+        let luma_points = b.bits(4)? as usize;
+        b.skip(16 * luma_points)?;
+        let from_luma = s.planes > 1 && b.flag()?;
+        let (mut cb, mut cr) = (0, 0);
+        if s.planes > 1 && !from_luma && !(s.subsampled && luma_points == 0) {
+            cb = b.bits(4)? as usize;
+            b.skip(16 * cb)?;
+            cr = b.bits(4)? as usize;
+            b.skip(16 * cr)?;
+        }
+        b.skip(2)?;
+        let lag = b.bits(2)? as usize;
+        let luma = 2 * lag * (lag + 1);
+        let chroma = if luma_points > 0 {
+            b.skip(8 * luma)?;
+            luma + 1
+        } else {
+            luma
+        };
+        if from_luma || cb > 0 {
+            b.skip(8 * chroma)?;
+        }
+        if from_luma || cr > 0 {
+            b.skip(8 * chroma)?;
+        }
+        b.skip(4)?;
+        b.skip(25 * (usize::from(cb > 0) + usize::from(cr > 0)))?;
+        b.skip(2)?;
+    }
+    Some(Some((tiles, b.position())))
 }
 
 /// One AV1 temporal unit made into an MP4 sample: the sample data, and the sequence header OBU
@@ -159,10 +538,49 @@ pub struct SequenceHeader {
 /// Reads the payload of a sequence header OBU (section 5.5 of the AV1 specification) as far as
 /// the colour configuration. Anything malformed or cut short gives [`Error::BadCodecHeader`].
 pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader, Error> {
-    read_seq(payload).ok_or(Error::BadCodecHeader("AV1 sequence header"))
+    read_seq(payload)
+        .map(|(header, _)| header)
+        .ok_or(Error::BadCodecHeader("AV1 sequence header"))
 }
 
-fn read_seq(p: &[u8]) -> Option<SequenceHeader> {
+/// The decoder model fields a frame header depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecoderModel {
+    equal_picture_interval: bool,
+    /// Bits of a frame's buffer_removal_time and frame_presentation_time.
+    removal_bits: usize,
+    presentation_bits: usize,
+}
+
+/// What a sequence header says about the syntax of its frame headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrameSyntax {
+    reduced: bool,
+    decoder_model: Option<DecoderModel>,
+    /// operating_point_idc and decoder_model_present_for_this_op of every operating point.
+    points: Vec<(u32, bool)>,
+    width_bits: u32,
+    height_bits: u32,
+    max_width: u32,
+    max_height: u32,
+    /// The length of a frame ID when frames carry one.
+    frame_id_bits: Option<usize>,
+    sb128: bool,
+    order_hint_bits: usize,
+    /// 0 or 1 when the sequence fixes the choice, 2 when each frame makes it.
+    force_screen_content: u32,
+    force_integer_mv: u32,
+    superres: bool,
+    cdef: bool,
+    restoration: bool,
+    planes: u32,
+    /// 4:2:0.
+    subsampled: bool,
+    separate_uv_delta_q: bool,
+    film_grain: bool,
+}
+
+fn read_seq(p: &[u8]) -> Option<(SequenceHeader, FrameSyntax)> {
     let mut b = Bits::new(p);
     let profile = b.bits(3)? as u8;
     if profile > 2 {
@@ -171,36 +589,44 @@ fn read_seq(p: &[u8]) -> Option<SequenceHeader> {
     b.bit()?;
     let reduced = b.flag()?;
     let (mut level, mut tier) = (0u8, 0u8);
-    let mut order_hint = false;
+    let mut decoder_model = None;
+    let mut operating_points = vec![(0, false)];
     if reduced {
         level = b.bits(5)? as u8;
     } else {
-        let mut decoder_model = false;
         let mut delay_len = 0;
         if b.flag()? {
             b.skip(64)?;
-            if b.flag()? {
+            let equal_picture_interval = b.flag()?;
+            if equal_picture_interval {
                 b.uvlc()?;
             }
-            decoder_model = b.flag()?;
-            if decoder_model {
+            if b.flag()? {
                 delay_len = b.bits(5)? + 1;
-                b.skip(32 + 5 + 5)?;
+                b.skip(32)?;
+                decoder_model = Some(DecoderModel {
+                    equal_picture_interval,
+                    removal_bits: b.bits(5)? as usize + 1,
+                    presentation_bits: b.bits(5)? as usize + 1,
+                });
             }
         }
         let initial_delay = b.flag()?;
         let points = b.bits(5)? + 1;
+        operating_points.clear();
         for i in 0..points {
-            b.bits(12)?;
+            let idc = b.bits(12)?;
             let l = b.bits(5)? as u8;
             let t = if l > 7 { b.bit()? as u8 } else { 0 };
             if i == 0 {
                 level = l;
                 tier = t;
             }
-            if decoder_model && b.flag()? {
+            let model_present = decoder_model.is_some() && b.flag()?;
+            if model_present {
                 b.skip(2 * delay_len as usize + 1)?;
             }
+            operating_points.push((idc, model_present));
             if initial_delay && b.flag()? {
                 b.bits(4)?;
             }
@@ -210,27 +636,33 @@ fn read_seq(p: &[u8]) -> Option<SequenceHeader> {
     let hb = b.bits(4)? + 1;
     let width = b.bits(wb)? + 1;
     let height = b.bits(hb)? + 1;
-    if !reduced && b.flag()? {
-        b.bits(4)?;
-        b.bits(3)?;
-    }
-    b.skip(3)?;
+    let frame_id_bits = if !reduced && b.flag()? {
+        // delta_frame_id_length_minus_2 and additional_frame_id_length_minus_1.
+        Some((b.bits(4)? + 2 + b.bits(3)? + 1) as usize)
+    } else {
+        None
+    };
+    let sb128 = b.flag()?;
+    b.skip(2)?;
+    // A reduced header leaves both choices to each frame and has no order hint.
+    let (mut force_screen_content, mut force_integer_mv, mut order_hint_bits) = (2, 2, 0);
     if !reduced {
         b.skip(4)?;
-        order_hint = b.flag()?;
+        let order_hint = b.flag()?;
         if order_hint {
             b.skip(2)?;
         }
-        let force_sct = if b.flag()? { 2 } else { b.bit()? };
-        if force_sct > 0 && !b.flag()? {
-            b.bit()?;
+        force_screen_content = if b.flag()? { 2 } else { b.bit()? };
+        if force_screen_content > 0 && !b.flag()? {
+            force_integer_mv = b.bit()?;
         }
         if order_hint {
-            b.bits(3)?;
+            order_hint_bits = b.bits(3)? as usize + 1;
         }
     }
-    let _ = order_hint;
-    b.skip(3)?;
+    let superres = b.flag()?;
+    let cdef = b.flag()?;
+    let restoration = b.flag()?;
     let high = b.flag()?;
     let twelve = profile == 2 && high && b.flag()?;
     let mono = profile != 1 && b.flag()?;
@@ -242,6 +674,7 @@ fn read_seq(p: &[u8]) -> Option<SequenceHeader> {
     }
     let (sx, sy, mut csp, full_range);
     csp = 0;
+    let mut separate_uv_delta_q = false;
     if mono {
         full_range = b.flag()?;
         (sx, sy) = (true, true);
@@ -265,7 +698,31 @@ fn read_seq(p: &[u8]) -> Option<SequenceHeader> {
             csp = b.bits(2)? as u8;
         }
     }
-    Some(SequenceHeader {
+    if !mono {
+        separate_uv_delta_q = b.flag()?;
+    }
+    let syntax = FrameSyntax {
+        reduced,
+        decoder_model,
+        points: operating_points,
+        width_bits: wb,
+        height_bits: hb,
+        max_width: width,
+        max_height: height,
+        frame_id_bits,
+        sb128,
+        order_hint_bits,
+        force_screen_content,
+        force_integer_mv,
+        superres,
+        cdef,
+        restoration,
+        planes: if mono { 1 } else { 3 },
+        subsampled: sx && sy,
+        separate_uv_delta_q,
+        film_grain: b.flag()?,
+    };
+    let header = SequenceHeader {
         profile,
         level,
         tier,
@@ -283,7 +740,8 @@ fn read_seq(p: &[u8]) -> Option<SequenceHeader> {
         },
         width,
         height,
-    })
+    };
+    Some((header, syntax))
 }
 
 /// Builds the payload of an `av1C` box (the AV1CodecConfigurationRecord) from a whole sequence
@@ -341,6 +799,180 @@ mod tests {
         let ext = [(6 << 3) | 4 | 2, 0x20, 1, 7];
         assert_eq!(obus(&ext)[0].header, &[(6 << 3) | 4 | 2, 0x20]);
         assert_eq!(obus(&ext)[0].payload, &[7]);
+    }
+
+    const INCOMPLETE_KEY: Result<bool, Error> = Err(INCOMPLETE);
+
+    fn key(unit: &[u8]) -> Result<bool, Error> {
+        let obus = checked_obus(unit).unwrap();
+        let sequence = obus
+            .iter()
+            .find(|obu| obu.kind == OBU_SEQUENCE_HEADER)
+            .unwrap();
+        key_frame(&obus, sequence.payload)
+    }
+
+    #[test]
+    fn a_real_encoder_key_is_read_to_its_last_tile() {
+        let unit = include_bytes!("../tests/fixtures/s4-nvidia-av1-key.obu");
+        assert_eq!(key(unit), Ok(true));
+        let obus = checked_obus(unit).unwrap();
+        let sequence = obus[1].payload;
+        let (_, syntax) = read_seq(sequence).unwrap();
+        let frame = obus.iter().find(|obu| obu.kind == OBU_FRAME).unwrap();
+        let (tiles, header_end) = frame_header(&syntax, frame).unwrap().unwrap();
+        // The header ends inside the OBU, and the one tile group runs to the OBU's end.
+        assert!(header_end.div_ceil(8) < frame.payload.len());
+        assert_eq!(tiles.count, 1);
+        // Every way of cutting the frame OBU short and resizing it to match parses as
+        // OBUs. None of them is a key: the header or the tile is not all there.
+        let header_bytes = header_end.div_ceil(8);
+        for keep in 0..=header_bytes {
+            let cut = [
+                obus[0].whole,
+                obus[1].whole,
+                &obu(OBU_FRAME, &frame.payload[..keep]),
+            ]
+            .concat();
+            assert!(checked_obus(&cut).is_ok());
+            assert!(key(&cut).is_err(), "{keep} of {header_bytes} header bytes");
+        }
+        // With one byte of tile data it is whole again, as far as a muxer can tell.
+        let shortest = [
+            obus[0].whole,
+            obus[1].whole,
+            &obu(OBU_FRAME, &frame.payload[..header_bytes + 1]),
+        ]
+        .concat();
+        assert_eq!(key(&shortest), Ok(true));
+    }
+
+    #[test]
+    fn a_key_split_into_tile_groups_needs_every_tile_through_the_last() {
+        // Four tile columns: a frame header OBU and tile groups for tiles 0, 1 to 2 and 3.
+        let sequence = av1_sequence_header_obu(1278, 718, false);
+        let header = obu(
+            OBU_FRAME_HEADER,
+            &av1_key_frame_header(1278, 718, 2).finish(),
+        );
+        let group = |first: u64, last: u64, tiles: &[&[u8]]| {
+            let mut bits = BitW::default();
+            bits.bit(1); // tile_start_and_end_present_flag
+            bits.bits(2, first);
+            bits.bits(2, last);
+            let mut payload = bits.aligned();
+            for (index, tile) in tiles.iter().enumerate() {
+                if index + 1 < tiles.len() {
+                    payload.push(tile.len() as u8 - 1); // tile_size_minus_1, one byte
+                }
+                payload.extend_from_slice(tile);
+            }
+            obu(OBU_TILE_GROUP, &payload)
+        };
+        let groups = [
+            group(0, 0, &[&[1, 2, 3]]),
+            group(1, 2, &[&[4, 5], &[6]]),
+            group(3, 3, &[&[7, 8]]),
+        ];
+        let unit = |parts: &[&[u8]]| {
+            [&sequence[..], &header[..]]
+                .concat()
+                .into_iter()
+                .chain(parts.iter().flat_map(|part| part.iter().copied()))
+                .collect::<Vec<u8>>()
+        };
+        assert_eq!(key(&unit(&[&groups[0], &groups[1], &groups[2]])), Ok(true));
+        // Astra's M5: cut at an OBU boundary, between two tile groups. Every OBU that
+        // is left is well formed.
+        for kept in 0..groups.len() {
+            let parts: Vec<&[u8]> = groups[..kept].iter().map(Vec::as_slice).collect();
+            let cut = unit(&parts);
+            assert!(checked_obus(&cut).is_ok());
+            assert_eq!(key(&cut), INCOMPLETE_KEY, "{kept} of 3 tile groups");
+        }
+        // A group missing from the middle, a repeated group and groups out of order.
+        assert_eq!(key(&unit(&[&groups[0], &groups[2]])), INCOMPLETE_KEY);
+        assert_eq!(
+            key(&unit(&[&groups[0], &groups[0], &groups[1], &groups[2]])),
+            INCOMPLETE_KEY
+        );
+        assert_eq!(
+            key(&unit(&[&groups[1], &groups[0], &groups[2]])),
+            INCOMPLETE_KEY
+        );
+        // A tile cut short inside its group: the size says two bytes and one is there.
+        let torn = obu(OBU_TILE_GROUP, &[0b1011_0000, 1, 4]);
+        assert_eq!(key(&unit(&[&groups[0], &torn])), INCOMPLETE_KEY);
+        // A last tile with no data at all.
+        let empty = obu(OBU_TILE_GROUP, &[0b1111_1000]);
+        assert_eq!(
+            key(&unit(&[&groups[0], &groups[1], &empty])),
+            INCOMPLETE_KEY
+        );
+        // The next temporal unit's delimiter does not stand in for the missing tiles, and
+        // metadata between tile groups does not end the picture.
+        assert_eq!(
+            key(&unit(&[
+                &groups[0],
+                &obu(OBU_TEMPORAL_DELIMITER, &[]),
+                &groups[1],
+                &groups[2]
+            ])),
+            INCOMPLETE_KEY
+        );
+        assert_eq!(
+            key(&unit(&[&groups[0], &obu(5, &[1]), &groups[1], &groups[2]])),
+            Ok(true)
+        );
+        // One group may also hold every tile, without saying which.
+        let mut all = vec![0];
+        for tile in [&[1u8, 2][..], &[3], &[4, 5, 6]] {
+            all.push(tile.len() as u8 - 1);
+            all.extend_from_slice(tile);
+        }
+        all.push(7);
+        assert_eq!(key(&unit(&[&obu(OBU_TILE_GROUP, &all)])), Ok(true));
+        assert_eq!(
+            key(&unit(&[&obu(OBU_TILE_GROUP, &all[..all.len() - 1])])),
+            INCOMPLETE_KEY
+        );
+    }
+
+    #[test]
+    fn the_frame_header_has_to_end_inside_its_obu_and_be_a_shown_key() {
+        let sequence = av1_sequence_header_obu(1278, 718, false);
+        let unit = |frame: Vec<u8>| [sequence.clone(), frame].concat();
+        let whole = av1_key_frame_header(1278, 718, 0).finish();
+        let tiles = obu(OBU_TILE_GROUP, &[9]);
+        assert_eq!(
+            key(&[unit(obu(OBU_FRAME_HEADER, &whole)), tiles.clone()].concat()),
+            Ok(true)
+        );
+        // A header OBU cut anywhere, and one that stops without its trailing bit.
+        for keep in 0..whole.len() {
+            let cut = [unit(obu(OBU_FRAME_HEADER, &whole[..keep])), tiles.clone()].concat();
+            assert_eq!(key(&cut), Err(BAD_FRAME_HEADER), "{keep} bytes");
+        }
+        let unterminated = av1_key_frame_header(1278, 718, 0).aligned();
+        assert!(unterminated.len() < whole.len() || unterminated != whole);
+        // The same header in a frame OBU with nothing after it has no tile.
+        assert_eq!(
+            key(&unit(obu(
+                OBU_FRAME,
+                &av1_key_frame_header(1278, 718, 0).aligned()
+            ))),
+            INCOMPLETE_KEY
+        );
+        assert_eq!(key(&unit(av1_key_frame(1278, 718, &[1]))), Ok(true));
+        // Other frames are not keys: an inter frame, a hidden key and a repeated frame.
+        for first in [0b0011_0000u8, 0b0000_0000, 0b1000_0000] {
+            assert_eq!(key(&unit(obu(OBU_FRAME, &[first, 0, 0, 0]))), Ok(false));
+        }
+        // No frame at all.
+        assert_eq!(
+            key(&sequence),
+            Err(Error::BadCodecHeader("AV1 key has no frame payload"))
+        );
     }
 
     #[test]

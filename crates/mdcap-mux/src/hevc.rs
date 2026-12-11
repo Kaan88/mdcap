@@ -246,6 +246,46 @@ fn skip_short_term_sets(b: &mut Bits<'_>) -> Option<()> {
 
 const BAD_REFERENCE: Error =
     Error::BadCodecHeader("HEVC slice or parameter set references an undefined ID");
+/// Checks the SEI of an access unit against the transfer function the file states. An
+/// alternative_transfer_characteristics message is what a decoder prefers over the VUI, so
+/// one that names another transfer function contradicts the file. An SEI that cannot be
+/// read whole is an error too: what it states is unknown.
+pub fn check_alternative_transfer(stream: &[u8], colour: Colour) -> Result<(), Error> {
+    for nal in nal_units(stream) {
+        if !matches!(nal_type(nal), 39 | 40) {
+            continue;
+        }
+        split(nal)?;
+        let stated = crate::sei::alternative_transfers(nal, 2)
+            .ok_or(Error::BadCodecHeader("unreadable HEVC SEI"))?;
+        if let Some(&other) = stated
+            .iter()
+            .find(|&&transfer| transfer != 2 && u16::from(transfer) != colour.transfer)
+        {
+            return Err(Error::ColourConflict(
+                "alternative transfer",
+                u16::from(other),
+                colour.transfer,
+            ));
+        }
+    }
+    Ok(())
+}
+
+const BAD_HEADER: Error = Error::BadCodecHeader("invalid single-layer HEVC NAL unit header");
+
+/// Splits a NAL unit of a single-layer stream into its type and its payload. The whole
+/// two-byte header is checked: forbidden_zero_bit clear, nuh_layer_id zero and
+/// nuh_temporal_id_plus1 not zero.
+fn split(nal: &[u8]) -> Result<(u8, &[u8]), Error> {
+    let [first, second, payload @ ..] = nal else {
+        return Err(BAD_HEADER);
+    };
+    if first & 0x81 != 0 || second >> 3 != 0 || second & 7 == 0 {
+        return Err(BAD_HEADER);
+    }
+    Ok(((first >> 1) & 0x3f, payload))
+}
 
 /// Complete parameter sets for a single-layer recording.
 #[derive(Debug, Default)]
@@ -273,17 +313,21 @@ impl ParameterSets {
     /// Merges definitions by ID, including sets absent from an inline key.
     pub fn merge(&mut self, stream: &[u8]) -> Result<(), Error> {
         for nal in nal_units(stream) {
-            let kind = nal_type(nal);
-            if !(32..=34).contains(&kind) {
+            if !nal
+                .first()
+                .is_some_and(|first| (32..=34).contains(&((first >> 1) & 0x3f)))
+            {
                 continue;
             }
-            if nal.len() < 3 || nal[0] & 1 != 0 || nal[1] >> 3 != 0 {
-                return Err(Error::BadCodecHeader(
-                    "invalid single-layer HEVC parameter set",
-                ));
-            }
-            // Annex B trailing_zero_8bits are outside the definition.
-            let nal = &nal[..=nal.iter().rposition(|&byte| byte != 0).unwrap()];
+            let (kind, payload) = split(nal)?;
+            // Annex B trailing_zero_8bits are outside the definition. Only the payload is
+            // trimmed: a header byte is never taken for padding. A parameter set ends in
+            // its stop bit, so a payload of zeros alone is not one.
+            let end = payload
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .ok_or(Error::BadCodecHeader("empty HEVC parameter set"))?;
+            let nal = &nal[..2 + end + 1];
             let rbsp = unescape(&nal[2..]);
             let mut bits = Bits::new(&rbsp);
             match kind {
@@ -340,14 +384,11 @@ impl ParameterSets {
             .into_iter()
             .filter(|nal| nal_type(nal) < 32)
         {
-            let (head, body) = nal.split_at_checked(2).ok_or(BAD_REFERENCE)?;
-            if head[0] & 1 != 0 || head[1] >> 3 != 0 {
-                return Err(BAD_REFERENCE);
-            }
+            let (kind, body) = split(nal)?;
             let rbsp = unescape(&body[..body.len().min(16)]);
             let mut bits = Bits::new(&rbsp);
             bits.bit().ok_or(BAD_REFERENCE)?;
-            if (16..=23).contains(&nal_type(nal)) {
+            if (16..=23).contains(&kind) {
                 bits.bit().ok_or(BAD_REFERENCE)?;
             }
             let pps = bits.ue().ok_or(BAD_REFERENCE)?;
@@ -363,6 +404,7 @@ impl ParameterSets {
         active.ok_or(Error::BadCodecHeader("HEVC sample contains no slices"))
     }
 
+    /// Checks every sequence parameter set against the colour the file states.
     pub fn check_colour(&self, colour: Colour) -> Result<(), Error> {
         for (sps, _) in self.sps.values() {
             colour.check_bitstream(sps.colour)?;
@@ -477,6 +519,69 @@ mod tests {
         let au = access_unit(&stream);
         assert_eq!((au.vps, au.sps, au.pps), (vec![v], vec![s], vec![p]));
         assert_eq!(au.sample, length_prefixed(&[&[0x4e, 0x01, 5], &idr]));
+    }
+
+    #[test]
+    fn a_malformed_parameter_set_is_an_error_and_never_a_panic() {
+        let bad_header = Err(BAD_HEADER);
+        let merge = |nal: &[u8]| ParameterSets::default().merge(&annex_b(&[nal]));
+        // Astra's M4: temporal_id_plus1 of zero, then zeros. Trimming the zeros used to
+        // eat the second header byte and index past the end.
+        assert_eq!(merge(&[0x40, 0x00, 0x00]), bad_header);
+        assert_eq!(merge(&[0x42, 0x00, 0x00, 0x00, 0x00]), bad_header);
+        // Every type of parameter set, cut to one or two bytes or with a bad header bit.
+        for kind in [32u8, 33, 34] {
+            let first = kind << 1;
+            assert_eq!(merge(&[first]), bad_header, "{kind}: one byte");
+            assert_eq!(merge(&[first, 0x00]), bad_header, "{kind}: no temporal ID");
+            assert_eq!(
+                merge(&[first | 0x80, 0x01, 0x80]),
+                bad_header,
+                "{kind}: forbidden"
+            );
+            assert_eq!(merge(&[first | 1, 0x01, 0x80]), bad_header, "{kind}: layer");
+            assert_eq!(merge(&[first, 0x09, 0x80]), bad_header, "{kind}: layer");
+            // A valid header with nothing, or only padding, after it.
+            for nal in [&[first, 0x01][..], &[first, 0x01, 0x00, 0x00]] {
+                assert_eq!(
+                    merge(nal),
+                    Err(Error::BadCodecHeader("empty HEVC parameter set")),
+                    "{kind}: {nal:?}"
+                );
+            }
+        }
+        // Every prefix of real parameter sets, with and without trailing zeros, is taken
+        // or refused without a panic, and trailing zeros do not change the definition.
+        for nal in [hevc_vps(), hevc_sps(1920, 1080, 10), hevc_pps()] {
+            for cut in 0..=nal.len() {
+                let _ = merge(&nal[..cut]);
+                let _ = merge(&[&nal[..cut], &[0, 0, 0][..]].concat());
+            }
+            let mut plain = ParameterSets::default();
+            plain.merge(&annex_b(&[&nal])).unwrap();
+            let mut padded = ParameterSets::default();
+            padded
+                .merge(&[annex_b(&[&nal]), vec![0, 0, 0]].concat())
+                .unwrap();
+            assert_eq!(plain.nals().collect::<Vec<_>>(), [&nal[..]]);
+            assert_eq!(padded.nals().collect::<Vec<_>>(), [&nal[..]]);
+        }
+        // A slice header is held to the same rule.
+        let mut sets = ParameterSets::default();
+        sets.merge(&annex_b(&[
+            &hevc_vps(),
+            &hevc_sps(1920, 1080, 10),
+            &hevc_pps(),
+        ]))
+        .unwrap();
+        for slice in [&[0x26u8][..], &[0x26, 0x00, 0xaf], &[0x27, 0x01, 0xaf]] {
+            assert_eq!(
+                sets.active_sps(&annex_b(&[slice])),
+                Err(BAD_HEADER),
+                "{slice:?}"
+            );
+        }
+        assert!(sets.active_sps(&annex_b(&[&[0x26, 0x01, 0xaf]])).is_ok());
     }
 
     #[test]

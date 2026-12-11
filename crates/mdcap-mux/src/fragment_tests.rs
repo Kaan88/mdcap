@@ -2032,6 +2032,119 @@ fn conflicting_main10_does_not_publish_an_initialization_segment() {
 }
 
 #[test]
+fn a_preferred_transfer_that_contradicts_the_file_is_refused_in_hevc_and_plain_h264() {
+    let sei = |header: &[u8], messages: &[(u32, &[u8])]| [header, &sei_rbsp(messages)].concat();
+    let sdr = Colour::desktop_sdr();
+    let hevc_key = |prefix_sei: Option<Vec<u8>>| {
+        let (vps, sps, pps) = (hevc_vps(), hevc_sps(64, 64, 8), hevc_pps());
+        let mut units = vec![vps, sps, pps];
+        units.extend(prefix_sei);
+        units.push(vec![0x26, 0x01, 0xaf, 1]);
+        annex_b(&units.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    };
+    let writer = |codec, colour| {
+        FragmentWriter::new(
+            VideoFormat {
+                codec,
+                colour: ColourBoxes {
+                    colour: Some(colour),
+                    ..Default::default()
+                },
+            },
+            None,
+            Cutting::Caller,
+        )
+        .unwrap()
+    };
+    fn sample(data: &[u8], time: i64, key: bool) -> VideoSample<'_> {
+        VideoSample {
+            data,
+            time,
+            decode_time: None,
+            key,
+            cut_here: false,
+        }
+    }
+    let conflict = |actual, expected| {
+        Err(Error::ColourConflict(
+            "alternative transfer",
+            actual,
+            expected,
+        ))
+    };
+
+    // HEVC: a first key that prefers HLG cannot commit an sRGB or an HDR10 entry.
+    for (colour, expected) in [(sdr, 13), (Colour::hdr10(), 16)] {
+        let mut hevc = writer(Codec::Hevc, colour);
+        let hlg = hevc_key(Some(sei(&[0x4e, 0x01], &[(147, &[18])])));
+        assert_eq!(
+            hevc.push_video(sample(&hlg, 0, true)),
+            conflict(18, expected)
+        );
+        assert_eq!(hevc.bytes_written(), 0);
+        assert!(hevc.movie().video().is_none());
+    }
+    // One that states the file's transfer, or none, or leaves it unspecified, is taken.
+    // A later picture cannot bring the contradiction in either: in a prefix or a suffix
+    // SEI, after other messages.
+    for (preferred, header) in [
+        (None, [0x4e, 0x01]),
+        (Some(13), [0x50, 0x01]),
+        (Some(2), [0x4e, 0x01]),
+    ] {
+        let mut hevc = writer(Codec::Hevc, sdr);
+        let key = hevc_key(preferred.map(|t| sei(&[0x4e, 0x01], &[(1, &[7]), (147, &[t])])));
+        assert!(!hevc.push_video(sample(&key, 0, true)).unwrap().is_empty());
+        let agreeing = annex_b(&[
+            &sei(&header, &[(5, &[9; 20]), (147, &[13])]),
+            &[0x02, 0x01, 0xc0, 1],
+        ]);
+        assert!(
+            hevc.push_video(sample(&agreeing, 10_000_000, false))
+                .is_ok()
+        );
+        let late = annex_b(&[
+            &sei(&header, &[(5, &[9; 20]), (147, &[1])]),
+            &[0x02, 0x01, 0xc0, 1],
+        ]);
+        assert_eq!(
+            hevc.push_video(sample(&late, 20_000_000, false)),
+            conflict(1, 13)
+        );
+    }
+    // An SEI that cannot be read whole is refused: what it prefers is unknown.
+    let mut hevc = writer(Codec::Hevc, sdr);
+    let torn = hevc_key(Some(vec![0x4e, 0x01, 147, 9, 18, 0x80]));
+    assert_eq!(
+        hevc.push_video(sample(&torn, 0, true)),
+        Err(Error::BadCodecHeader("unreadable HEVC SEI"))
+    );
+    assert_eq!(hevc.bytes_written(), 0);
+
+    // H.264 outside the recorder's own sRGB path is checked the same way.
+    let bt709 = Colour::bt709();
+    let avc_key = |preferred: u8| {
+        annex_b(&[
+            &h264_sps_with_transfer(64, 64, true, Some(1)),
+            &h264_pps(),
+            &sei(&[0x06], &[(147, &[preferred])]),
+            &[0x65, 1],
+        ])
+    };
+    let mut avc = writer(Codec::H264, bt709);
+    assert_eq!(
+        avc.push_video(sample(&avc_key(18), 0, true)),
+        conflict(18, 1)
+    );
+    assert_eq!(avc.bytes_written(), 0);
+    assert!(
+        !avc.push_video(sample(&avc_key(1), 0, true))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn h264_encoder_transfer_is_normalized_before_writing_avcc_and_samples() {
     for transfer in [0, 1, 13] {
         let data = annex_b(&[
@@ -2050,7 +2163,8 @@ fn h264_encoder_transfer_is_normalized_before_writing_avcc_and_samples() {
             None,
             Cutting::Caller,
         )
-        .unwrap();
+        .unwrap()
+        .with_colour_edits();
         let init = writer.push_video(VideoSample {
             data: &data,
             time: 0,
@@ -2077,7 +2191,11 @@ fn h264_encoder_transfer_is_normalized_before_writing_avcc_and_samples() {
 
 #[test]
 fn wrong_transfer_in_av1_cannot_commit_srgb_entry() {
-    let frame = [av1_sequence_header_obu(64, 64, false), obu(6, &[0x10, 1])].concat();
+    let frame = [
+        av1_sequence_header_obu(64, 64, false),
+        av1_key_frame(64, 64, &[1]),
+    ]
+    .concat();
     let mut writer = FragmentWriter::new(
         VideoFormat {
             codec: Codec::Av1,
@@ -2105,7 +2223,11 @@ fn wrong_transfer_in_av1_cannot_commit_srgb_entry() {
 
 #[test]
 fn av1_split_key_requires_an_entire_tile_group() {
-    let header = [av1_sequence_header_obu(64, 64, false), obu(3, &[0x10, 1])].concat();
+    let header = [
+        av1_sequence_header_obu(64, 64, false),
+        obu(3, &av1_key_frame_header(64, 64, 0).finish()),
+    ]
+    .concat();
     let torn = [header.clone(), vec![0x22, 8, 1]].concat();
     let complete = [header.clone(), obu(4, &[1, 2])].concat();
     let mut writer = FragmentWriter::new(
