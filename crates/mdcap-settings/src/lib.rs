@@ -1,21 +1,27 @@
 //! Per-user settings, with field-level recovery and atomic, serialized updates.
 //!
-//! `settings.txt` is UTF-8, one `name=value` per line. Percent escapes encode `%`, newlines,
-//! and non-ASCII bytes; the key table is its existing text form in one escaped value. Version 1
-//! imports `keys.txt` only when the settings file does not exist. Unknown fields are preserved.
-//! Callers must log `Loaded::warnings`, and must not save a newer or unreadable schema.
+//! `settings.txt` uses one `name=value` per line. Percent escapes encode `%`, newlines,
+//! and non-ASCII bytes. The store reads a typed view over the original file bytes and keeps
+//! the key table in its existing text form in one escaped value. Callers log `Loaded::warnings`.
+
+mod document;
+
+use document::Document;
 
 use mdcap_model::{
     keytable::KeyTable,
-    recording::{Codec, FrameRate},
+    recording::{Codec, FrameRate, Sound},
     settings::{
         Backdrop, FolderCopyMode, PictureEncoding, PictureFormat, Preset, RecordingQuality,
         RecordingSound, ScreenshotAfter, Settings, Theme,
     },
 };
 use std::{
-    collections::BTreeMap,
-    fs, io,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -26,13 +32,103 @@ const VERSION: u32 = 1;
 pub struct Loaded {
     pub settings: Settings,
     pub warnings: Vec<String>,
-    /// Unknown fields survive updates made by this version.
-    extra: BTreeMap<String, String>,
-    version: u32,
-    writable: bool,
-    has_keys: bool,
-    invalid: BTreeMap<String, Vec<u8>>,
-    baseline: BTreeMap<String, String>,
+}
+
+const PICKER_IMPORTED: &str = "legacy_record_choices_imported";
+const PICKER_MARKERS: &[&str] = &[
+    PICKER_IMPORTED,
+    "legacy_edited_rate",
+    "legacy_edited_cursor",
+    "legacy_edited_countdown",
+    "legacy_edited_sound",
+];
+
+struct View {
+    loaded: Loaded,
+    version: Result<u32, String>,
+    invalid: BTreeSet<&'static str>,
+}
+
+struct Snapshot {
+    original: Option<Vec<u8>>,
+    document: Document,
+    view: View,
+}
+
+impl Snapshot {
+    fn has(&self, name: &str) -> bool {
+        self.document
+            .records()
+            .iter()
+            .any(|record| Document::name(record) == Some(name.as_bytes()))
+    }
+
+    fn replace(&mut self, name: &str, value: &str) -> io::Result<()> {
+        self.document
+            .replace(name.as_bytes(), value.as_bytes())
+            .map_err(|reason| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {reason}"))
+            })
+    }
+
+    fn apply(&mut self, settings: &Settings, explicit: &[&str]) -> io::Result<()> {
+        let changes = encode_changes(&self.view.loaded.settings, settings, explicit);
+        for name in explicit {
+            if !changes.contains_key(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown settings field {name}"),
+                ));
+            }
+        }
+        for name in changes.keys() {
+            if self.view.invalid.contains(name) && !explicit.contains(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{name}: existing value is invalid; use an explicit reset to replace it"
+                    ),
+                ));
+            }
+        }
+        validate_edits(settings, &changes)?;
+        for (name, value) in changes {
+            self.replace(name, &value)?;
+        }
+        Ok(())
+    }
+}
+
+thread_local! {
+    static ACTIVE_WRITES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+}
+struct WriteGuard(String);
+impl WriteGuard {
+    fn enter(identity: &str) -> io::Result<Self> {
+        if !ACTIVE_WRITES.with(|active| active.borrow_mut().insert(identity.to_owned())) {
+            return Err(io::Error::other(
+                "nested mutation of the same settings store",
+            ));
+        }
+        Ok(Self(identity.to_owned()))
+    }
+}
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        ACTIVE_WRITES.with(|active| active.borrow_mut().remove(&self.0));
+    }
+}
+
+fn store_identity(dir: &Path) -> io::Result<String> {
+    Ok(fs::canonicalize(dir)?.to_string_lossy().to_lowercase())
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -53,12 +149,16 @@ impl Store {
     pub fn path(&self) -> PathBuf {
         self.dir.join("settings.txt")
     }
-    /// Loads or performs the one-time import while holding the interprocess writer lock.
+    /// Read settings without creating files or migrating on disk.
     pub fn load(&self) -> io::Result<Loaded> {
-        fs::create_dir_all(&self.dir)?;
-        let _guard = platform::Lock::acquire(&self.dir)?;
-        self.load_locked()
+        let _lock = match store_identity(&self.dir) {
+            Ok(identity) => Some(platform::Lock::acquire(&identity)?),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        Ok(self.read_snapshot()?.view.loaded)
     }
+
     /// Load and pass every recovery warning to the caller's log.
     pub fn load_logged(&self, mut log: impl FnMut(&str)) -> io::Result<Settings> {
         let loaded = self.load()?;
@@ -68,139 +168,126 @@ impl Store {
         Ok(loaded.settings)
     }
 
-    /// Hook for the picker: import its legacy choices once, before it starts using this store.
-    /// Pass the existing library root, where `record-choices.txt` is currently kept.
+    /// Import valid choices from the picker's legacy file once.
     pub fn import_recording_choices_once(&self, library: &Path) -> io::Result<Loaded> {
-        fs::create_dir_all(&self.dir)?;
-        let _guard = platform::Lock::acquire(&self.dir)?;
-        let mut loaded = self.load_locked()?;
-        if !loaded.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "settings schema version is missing or invalid",
-            ));
-        }
-        if !loaded.extra.contains_key("legacy_record_choices_imported") {
-            match fs::read_to_string(library.join("record-choices.txt")) {
-                Ok(text) => {
-                    let old = mdcap_model::picker::choices_from_text(&text);
-                    if !loaded.extra.contains_key("legacy_edited_rate") {
-                        loaded.settings.recording.frame_rate = old.frame_rate;
-                    }
-                    if !loaded.extra.contains_key("legacy_edited_cursor") {
-                        loaded.settings.recording.cursor = old.cursor;
-                    }
-                    if !loaded.extra.contains_key("legacy_edited_countdown") {
-                        loaded.settings.recording.countdown = old.countdown;
-                    }
-                    if !loaded.extra.contains_key("legacy_edited_sound") {
-                        loaded.settings.recording.sound = match old.sound {
-                            mdcap_model::recording::Sound::System => RecordingSound::System,
-                            _ => RecordingSound::Off,
-                        };
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+        self.mutate(|snapshot| {
+            if snapshot.has(PICKER_IMPORTED) {
+                return Ok(());
             }
-            loaded
-                .extra
-                .insert("legacy_record_choices_imported".into(), "true".into());
-            atomic_write(&self.path(), &encode(&loaded)?)?;
-        }
-        Ok(loaded)
+            if let Some(bytes) = read_optional(&library.join("record-choices.txt"))? {
+                let old =
+                    mdcap_model::picker::saved_choices_from_text(&String::from_utf8_lossy(&bytes));
+                let mut settings = snapshot.view.loaded.settings.clone();
+                let mut explicit = Vec::new();
+                macro_rules! import {
+                    ($name:literal, $marker:literal, $member:ident, $value:expr) => {
+                        if let Some(value) = $value
+                            && !snapshot.has($name)
+                            && !snapshot.has($marker)
+                        {
+                            settings.recording.$member = value;
+                            explicit.push($name);
+                        }
+                    };
+                }
+                import!(
+                    "record_rate",
+                    "legacy_edited_rate",
+                    frame_rate,
+                    old.frame_rate
+                );
+                import!("record_pointer", "legacy_edited_cursor", cursor, old.cursor);
+                import!(
+                    "record_countdown",
+                    "legacy_edited_countdown",
+                    countdown,
+                    old.countdown
+                );
+                import!(
+                    "record_sound",
+                    "legacy_edited_sound",
+                    sound,
+                    old.sound.map(|sound| {
+                        if sound == Sound::System {
+                            RecordingSound::System
+                        } else {
+                            RecordingSound::Off
+                        }
+                    })
+                );
+                snapshot.apply(&settings, &explicit)?;
+            }
+            snapshot.replace(PICKER_IMPORTED, "true")
+        })
     }
-    /// Read, modify and commit under one interprocess lock; concurrent edits cannot lose updates.
+
+    /// Read, edit and commit under one interprocess lock.
     pub fn update(&self, edit: impl FnOnce(&mut Settings)) -> io::Result<Loaded> {
         self.update_resetting(&[], edit)
     }
-    /// Explicitly reset invalid fields even when the replacement equals the fallback value.
+
+    /// Persist the named fields even if their typed values remain the same.
+    /// An explicit reset also authorizes replacing an invalid raw value.
     pub fn update_resetting(
         &self,
         reset: &[&str],
         edit: impl FnOnce(&mut Settings),
     ) -> io::Result<Loaded> {
+        self.mutate(|snapshot| {
+            let mut settings = snapshot.view.loaded.settings.clone();
+            edit(&mut settings);
+            snapshot.apply(&settings, reset)
+        })
+    }
+
+    fn mutate(&self, edit: impl FnOnce(&mut Snapshot) -> io::Result<()>) -> io::Result<Loaded> {
         fs::create_dir_all(&self.dir)?;
-        let _guard = platform::Lock::acquire(&self.dir)?;
-        let mut loaded = self.load_locked()?;
-        if !loaded.writable {
-            return Err(io::Error::new(
+        let identity = store_identity(&self.dir)?;
+        let _active = WriteGuard::enter(&identity)?;
+        let _lock = platform::Lock::acquire(&identity)?;
+        let mut snapshot = self.read_snapshot()?;
+        let version = snapshot.view.version.as_ref().copied().map_err(|reason| {
+            io::Error::new(
                 io::ErrorKind::InvalidData,
-                "settings schema version is missing or invalid",
-            ));
+                format!("settings are read-only: {reason}"),
+            )
+        })?;
+        edit(&mut snapshot)?;
+        if version < VERSION {
+            snapshot.replace("version", &VERSION.to_string())?;
         }
-        let old_recording = loaded.settings.recording.clone();
-        edit(&mut loaded.settings);
-        for name in reset {
-            loaded.invalid.remove(*name);
+        let bytes = snapshot.document.bytes();
+        if snapshot.original.as_deref() != Some(&bytes) {
+            atomic_write(&self.path(), &bytes, snapshot.original.as_deref())?;
         }
-        macro_rules! changed {
-            ($member:ident, $key:literal) => {
-                if old_recording.$member != loaded.settings.recording.$member {
-                    loaded
-                        .extra
-                        .insert(concat!("legacy_edited_", $key).into(), "true".into());
-                }
-            };
+        let mut loaded = decode(&snapshot.document).loaded;
+        if version < VERSION {
+            loaded
+                .warnings
+                .push("migrated settings schema version 0 to 1".into());
         }
-        changed!(frame_rate, "rate");
-        changed!(sound, "sound");
-        changed!(cursor, "cursor");
-        changed!(countdown, "countdown");
-        let text = encode(&loaded)?;
-        atomic_write(&self.path(), &text)?;
         Ok(loaded)
     }
-    fn load_locked(&self) -> io::Result<Loaded> {
-        match fs::read(self.path()) {
-            Ok(bytes) => {
-                let mut loaded = decode(&bytes)?;
-                if loaded.writable && loaded.version < VERSION {
-                    if !loaded.has_keys {
-                        match fs::read_to_string(self.dir.join("keys.txt")) {
-                            Ok(text) => {
-                                let parsed = KeyTable::parse(&text);
-                                loaded
-                                    .warnings
-                                    .extend(parsed.errors.iter().map(|e| format!("keys.txt: {e}")));
-                                loaded.settings.keys = parsed.table;
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    atomic_write(&self.path(), &encode(&loaded)?)?;
-                }
-                Ok(loaded)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut loaded = Loaded {
-                    settings: Settings::default(),
-                    warnings: Vec::new(),
-                    extra: BTreeMap::new(),
-                    version: VERSION,
-                    writable: true,
-                    has_keys: true,
-                    invalid: BTreeMap::new(),
-                    baseline: BTreeMap::new(),
-                };
-                match fs::read_to_string(self.dir.join("keys.txt")) {
-                    Ok(text) => {
-                        let parsed = KeyTable::parse(&text);
-                        loaded
-                            .warnings
-                            .extend(parsed.errors.iter().map(|e| format!("keys.txt: {e}")));
-                        loaded.settings.keys = parsed.table;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-                atomic_write(&self.path(), &encode(&loaded)?)?;
-                Ok(loaded)
-            }
-            Err(e) => Err(e),
+
+    fn read_snapshot(&self) -> io::Result<Snapshot> {
+        let original = read_optional(&self.path())?;
+        let document = Document::parse(original.as_deref().unwrap_or(b"version=1\n"));
+        let view = decode(&document);
+        let mut snapshot = Snapshot {
+            original,
+            document,
+            view,
+        };
+        if (snapshot.original.is_none() || snapshot.view.version == Ok(0))
+            && !snapshot.has("keys")
+            && let Some(bytes) = read_optional(&self.dir.join("keys.txt"))?
+        {
+            snapshot.replace("keys", &escape_bytes(&bytes))?;
+            snapshot.view = decode(&snapshot.document);
         }
+        Ok(snapshot)
     }
+
     /// An OS directory-change handle, suitable for an existing Windows wait loop.
     pub fn watch(&self) -> io::Result<Watcher> {
         fs::create_dir_all(&self.dir)?;
@@ -247,8 +334,12 @@ impl Reload {
 }
 
 fn escape(s: &str) -> String {
+    escape_bytes(s.as_bytes())
+}
+
+fn escape_bytes(bytes: &[u8]) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
+    for &b in bytes {
         if (0x20..=0x7e).contains(&b) && b != b'%' {
             out.push(char::from(b));
         } else {
@@ -264,7 +355,10 @@ fn unescape(s: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            let hex = s.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -275,91 +369,42 @@ fn unescape(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn encode_fields(loaded: &Loaded) -> io::Result<BTreeMap<String, String>> {
-    let s = &loaded.settings;
-    if s.folder_copy.filename_template.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "filename template cannot be empty",
-        ));
-    }
-    for row in s.keys.rows() {
-        let text = row.to_text();
-        let parsed = KeyTable::parse(&text);
-        if !parsed.errors.is_empty() || parsed.table.rows() != std::slice::from_ref(row) {
+fn validate_edits(s: &Settings, changes: &BTreeMap<&str, String>) -> io::Result<()> {
+    for name in changes.keys() {
+        let invalid = match *name {
+            "filename_template" => s.folder_copy.filename_template.is_empty(),
+            "screenshots_folder" => s.folder_copy.screenshots_folder.as_deref() == Some(""),
+            "recordings_folder" => s.folder_copy.recordings_folder.as_deref() == Some(""),
+            "picture_quality" => s.picture_quality.is_some_and(|q| q > 100),
+            "presets" => s.presets.iter().any(|p| !valid_preset(p)),
+            "keys" => {
+                for row in s.keys.rows() {
+                    let text = row.to_text();
+                    let parsed = KeyTable::parse(&text);
+                    if !parsed.errors.is_empty() || parsed.table.rows() != std::slice::from_ref(row)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("hotkey row cannot round-trip: {text}"),
+                        ));
+                    }
+                }
+                false
+            }
+            _ => false,
+        };
+        if invalid {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("hotkey row cannot round-trip: {text}"),
+                format!("{name}: invalid value"),
             ));
         }
     }
-    if s.picture_quality.is_some_and(|q| q > 100)
-        || s.presets
-            .iter()
-            .any(|p| p.width == 0 || p.height == 0 || p.name.contains('\n'))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid quality or preset",
-        ));
-    }
-    let mut fields = loaded.extra.clone();
-    macro_rules! put {
-        ($k:expr, $v:expr) => {
-            fields.insert($k.into(), escape(&$v.to_string()));
-        };
-    }
-    put!("keys", s.keys.to_text());
-    put!("windows_key_takeover", s.windows_key_takeover);
-    put!(
-        "screenshot_after",
-        match s.screenshot_after {
-            ScreenshotAfter::Annotate => "annotate",
-            ScreenshotAfter::Quiet => "quiet",
-            ScreenshotAfter::Editor => "editor",
-        }
-    );
-    put!(
-        "folder_copy",
-        match s.folder_copy.mode {
-            FolderCopyMode::All => "all",
-            FolderCopyMode::Explicit => "explicit",
-            FolderCopyMode::Off => "off",
-        }
-    );
-    put!(
-        "screenshots_folder",
-        s.folder_copy.screenshots_folder.as_deref().unwrap_or("")
-    );
-    put!(
-        "recordings_folder",
-        s.folder_copy.recordings_folder.as_deref().unwrap_or("")
-    );
-    put!("filename_template", s.folder_copy.filename_template);
-    put!(
-        "picture_format",
-        match s.picture_format {
-            PictureFormat::Png => "png",
-            PictureFormat::Jpeg => "jpeg",
-            PictureFormat::Webp => "webp",
-            PictureFormat::Avif => "avif",
-            PictureFormat::JpegXl => "jpeg-xl",
-        }
-    );
-    put!(
-        "picture_encoding",
-        match s.picture_encoding {
-            PictureEncoding::EncoderDefault => "default",
-            PictureEncoding::Lossless => "lossless",
-            PictureEncoding::Lossy => "lossy",
-        }
-    );
-    put!(
-        "picture_quality",
-        s.picture_quality.map(|v| v.to_string()).unwrap_or_default()
-    );
-    let presets = s
-        .presets
+    Ok(())
+}
+
+fn encode_presets(presets: &[Preset]) -> String {
+    presets
         .iter()
         .map(|p| {
             format!(
@@ -371,10 +416,90 @@ fn encode_fields(loaded: &Loaded) -> io::Result<BTreeMap<String, String>> {
             )
         })
         .collect::<Vec<_>>()
-        .join("\n");
-    put!("presets", presets);
+        .join("\n")
+}
+
+fn encode_changes(
+    before: &Settings,
+    s: &Settings,
+    explicit: &[&str],
+) -> BTreeMap<&'static str, String> {
+    let mut fields = BTreeMap::new();
+    macro_rules! put {
+        ($name:literal, $($member:ident).+, $value:expr) => {
+            if before.$($member).+ != s.$($member).+ || explicit.contains(&$name) {
+                fields.insert($name, escape(&$value.to_string()));
+            }
+        };
+    }
+    put!("keys", keys, s.keys.to_text());
+    put!(
+        "windows_key_takeover",
+        windows_key_takeover,
+        s.windows_key_takeover
+    );
+    put!(
+        "screenshot_after",
+        screenshot_after,
+        match s.screenshot_after {
+            ScreenshotAfter::Annotate => "annotate",
+            ScreenshotAfter::Quiet => "quiet",
+            ScreenshotAfter::Editor => "editor",
+        }
+    );
+    put!(
+        "folder_copy",
+        folder_copy.mode,
+        match s.folder_copy.mode {
+            FolderCopyMode::All => "all",
+            FolderCopyMode::Explicit => "explicit",
+            FolderCopyMode::Off => "off",
+        }
+    );
+    put!(
+        "screenshots_folder",
+        folder_copy.screenshots_folder,
+        s.folder_copy.screenshots_folder.as_deref().unwrap_or("")
+    );
+    put!(
+        "recordings_folder",
+        folder_copy.recordings_folder,
+        s.folder_copy.recordings_folder.as_deref().unwrap_or("")
+    );
+    put!(
+        "filename_template",
+        folder_copy.filename_template,
+        s.folder_copy.filename_template
+    );
+    put!(
+        "picture_format",
+        picture_format,
+        match s.picture_format {
+            PictureFormat::Png => "png",
+            PictureFormat::Jpeg => "jpeg",
+            PictureFormat::Webp => "webp",
+            PictureFormat::Avif => "avif",
+            PictureFormat::JpegXl => "jpeg-xl",
+        }
+    );
+    put!(
+        "picture_encoding",
+        picture_encoding,
+        match s.picture_encoding {
+            PictureEncoding::EncoderDefault => "default",
+            PictureEncoding::Lossless => "lossless",
+            PictureEncoding::Lossy => "lossy",
+        }
+    );
+    put!(
+        "picture_quality",
+        picture_quality,
+        s.picture_quality.map(|v| v.to_string()).unwrap_or_default()
+    );
+    put!("presets", presets, encode_presets(&s.presets));
     put!(
         "record_codec",
+        recording.codec,
         match s.recording.codec {
             Codec::H264 => "h264",
             Codec::Hevc => "hevc",
@@ -383,6 +508,7 @@ fn encode_fields(loaded: &Loaded) -> io::Result<BTreeMap<String, String>> {
     );
     put!(
         "record_rate",
+        recording.frame_rate,
         match s.recording.frame_rate {
             FrameRate::Fps30 => "30",
             FrameRate::Fps60 => "60",
@@ -392,6 +518,7 @@ fn encode_fields(loaded: &Loaded) -> io::Result<BTreeMap<String, String>> {
     );
     put!(
         "record_sound",
+        recording.sound,
         match s.recording.sound {
             RecordingSound::Off => "off",
             RecordingSound::System => "system",
@@ -400,23 +527,53 @@ fn encode_fields(loaded: &Loaded) -> io::Result<BTreeMap<String, String>> {
     );
     put!(
         "record_quality",
+        recording.quality,
         match s.recording.quality {
             RecordingQuality::High => "high",
         }
     );
-    put!("record_pointer", s.recording.cursor);
-    put!("record_countdown", s.recording.countdown);
-    put!("record_constant_rate", s.recording.constant_frame_rate);
-    put!("record_hdr", s.recording.keep_hdr);
-    put!("silent_recording_stop", s.silent_recording_stop);
-    put!("exclude_pins", s.exclude_pins);
-    put!("restore_pins", s.restore_pins);
-    put!("retention_days", s.retention.max_age_days);
-    put!("retention_bytes", s.retention.max_bytes);
-    put!("retention_unused_days", s.retention.unused_age_days);
-    put!("retention_min_age_ms", s.retention.min_age_ms);
+    put!("record_pointer", recording.cursor, s.recording.cursor);
+    put!(
+        "record_countdown",
+        recording.countdown,
+        s.recording.countdown
+    );
+    put!(
+        "record_constant_rate",
+        recording.constant_frame_rate,
+        s.recording.constant_frame_rate
+    );
+    put!("record_hdr", recording.keep_hdr, s.recording.keep_hdr);
+    put!(
+        "silent_recording_stop",
+        silent_recording_stop,
+        s.silent_recording_stop
+    );
+    put!("exclude_pins", exclude_pins, s.exclude_pins);
+    put!("restore_pins", restore_pins, s.restore_pins);
+    put!(
+        "retention_days",
+        retention.max_age_days,
+        s.retention.max_age_days
+    );
+    put!(
+        "retention_bytes",
+        retention.max_bytes,
+        s.retention.max_bytes
+    );
+    put!(
+        "retention_unused_days",
+        retention.unused_age_days,
+        s.retention.unused_age_days
+    );
+    put!(
+        "retention_min_age_ms",
+        retention.min_age_ms,
+        s.retention.min_age_ms
+    );
     put!(
         "theme",
+        theme,
         match s.theme {
             Theme::System => "system",
             Theme::Light => "light",
@@ -425,99 +582,61 @@ fn encode_fields(loaded: &Loaded) -> io::Result<BTreeMap<String, String>> {
     );
     put!(
         "backdrop",
+        backdrop,
         match s.backdrop {
             Backdrop::Off => "off",
             Backdrop::Mica => "mica",
             Backdrop::Acrylic => "acrylic",
         }
     );
-    put!("start_with_windows", s.start_with_windows);
-    put!("check_updates_at_start", s.check_updates_at_start);
-    Ok(fields)
+    put!(
+        "start_with_windows",
+        start_with_windows,
+        s.start_with_windows
+    );
+    put!(
+        "check_updates_at_start",
+        check_updates_at_start,
+        s.check_updates_at_start
+    );
+    fields
 }
 
-fn encode(loaded: &Loaded) -> io::Result<Vec<u8>> {
-    let fields = encode_fields(loaded)?;
-    let mut result =
-        format!("# mdcap settings; UTF-8, percent escapes\nversion={VERSION}\n").into_bytes();
-    for (key, value) in fields {
-        result.extend_from_slice(key.as_bytes());
-        result.push(b'=');
-        if let Some(raw) = loaded
-            .invalid
-            .get(&key)
-            .filter(|_| loaded.baseline.get(&key) == Some(&value))
-        {
-            result.extend_from_slice(raw);
-        } else {
-            result.extend_from_slice(value.as_bytes());
-        }
-        result.push(b'\n');
-    }
-    Ok(result)
-}
-
-fn decode(bytes: &[u8]) -> io::Result<Loaded> {
+fn decode(document: &Document) -> View {
     let mut values = BTreeMap::new();
     let mut warnings = Vec::new();
-    let mut raw_values = BTreeMap::new();
-    let mut version_count = 0;
-    for (i, bytes) in bytes.split(|b| *b == b'\n').enumerate() {
-        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-        let line = String::from_utf8_lossy(bytes);
-        if std::str::from_utf8(bytes).is_err() {
-            warnings.push(format!("line {}: invalid UTF-8", i + 1));
-        }
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+    for (index, record) in document.records().iter().enumerate() {
+        let content = Document::content(record);
+        if Document::is_comment_or_blank(content) {
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            if k == "version" {
-                version_count += 1;
+        if std::str::from_utf8(content).is_err() {
+            warnings.push(format!("line {}: invalid UTF-8", index + 1));
+        }
+        match Document::name(record) {
+            Some(name) => {
+                if let Ok(name) = std::str::from_utf8(name) {
+                    values.insert(name, Document::value(record, name.len()));
+                }
             }
-            if let Some(pos) = bytes.iter().position(|b| *b == b'=') {
-                raw_values.insert(k.to_string(), bytes[pos + 1..].to_vec());
-            }
-            let v = if v.contains('\u{fffd}') && std::str::from_utf8(bytes).is_err() {
-                "%"
-            } else {
-                v
-            };
-            if k.is_empty() || values.insert(k.to_owned(), v.to_owned()).is_some() {
-                warnings.push(format!("line {}: empty or duplicate field", i + 1));
-            }
-        } else {
-            warnings.push(format!("line {}: expected name=value", i + 1));
+            None => warnings.push(format!("line {}: expected name=value", index + 1)),
         }
     }
-    let parsed_version = values.remove("version").and_then(|v| v.parse::<u32>().ok());
-    let writable = parsed_version.is_some() && version_count == 1;
-    let version = parsed_version.unwrap_or(VERSION);
-    if !writable {
-        warnings.push("missing or invalid settings schema version; loaded read-only".into());
-    }
-    if writable && version > VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported settings schema version {version}"),
-        ));
-    }
-    if writable && version == 0 {
-        warnings.push("migrated settings schema version 0 to 1".into());
-    }
-    let has_keys = values.contains_key("keys");
+    let mut known = PICKER_MARKERS.to_vec();
     let mut s = Settings::default();
-    let mut invalid = BTreeMap::new();
+    let mut invalid = BTreeSet::new();
     macro_rules! field {
         ($name:literal, $parse:expr, $target:expr) => {
-            if let Some(raw) = values.remove($name) {
-                let parsed = unescape(&raw).and_then($parse);
-                if let Some(v) = parsed {
-                    $target = v;
+            known.push($name);
+            if let Some(raw) = values.get($name) {
+                let parsed = std::str::from_utf8(raw)
+                    .ok()
+                    .and_then(unescape)
+                    .and_then($parse);
+                if let Some(value) = parsed {
+                    $target = value;
                 } else {
-                    if let Some(original) = raw_values.get($name) {
-                        invalid.insert($name.to_owned(), original.clone());
-                    }
+                    invalid.insert($name);
                     warnings.push(format!("{}: invalid value; using default", $name));
                 }
             }
@@ -537,7 +656,10 @@ fn decode(bytes: &[u8]) -> io::Result<Loaded> {
         "keys",
         |v: String| {
             let p = KeyTable::parse(&v);
-            warnings.extend(p.errors.iter().map(|e| format!("keys: {e}")));
+            if !p.errors.is_empty() {
+                invalid.insert("keys");
+                warnings.extend(p.errors.iter().map(|e| format!("keys: {e}")));
+            }
             Some(p.table)
         },
         s.keys
@@ -682,24 +804,32 @@ fn decode(bytes: &[u8]) -> io::Result<Loaded> {
     );
     boolean!("start_with_windows", s.start_with_windows);
     boolean!("check_updates_at_start", s.check_updates_at_start);
-    for (name, raw) in &raw_values {
-        if values.contains_key(name) && std::str::from_utf8(raw).is_err() {
-            invalid.insert(name.clone(), raw.clone());
+    let version = document.writable_version(&known).and_then(|version| {
+        if version > VERSION {
+            Err(format!("unsupported settings schema version {version}"))
+        } else {
+            Ok(version)
         }
+    });
+    match &version {
+        Err(reason) => warnings.push(format!("settings are read-only: {reason}")),
+        Ok(0) => warnings.push("settings schema version 0 will migrate on the next write".into()),
+        Ok(_) => {}
     }
-    let mut loaded = Loaded {
-        settings: s,
-        warnings,
-        extra: values,
+    View {
+        loaded: Loaded {
+            settings: s,
+            warnings,
+        },
         version,
-        writable,
-        has_keys,
         invalid,
-        baseline: BTreeMap::new(),
-    };
-    loaded.baseline = encode_fields(&loaded)?;
-    Ok(loaded)
+    }
 }
+
+fn valid_preset(preset: &Preset) -> bool {
+    preset.width != 0 && preset.height != 0 && !preset.name.contains(['\r', '\n'])
+}
+
 fn parse_presets(v: String) -> Option<Vec<Preset>> {
     if v.is_empty() {
         return Some(Vec::new());
@@ -711,19 +841,27 @@ fn parse_presets(v: String) -> Option<Vec<Preset>> {
             let width = parts.next()?.parse::<u32>().ok()?;
             let height = parts.next()?.parse::<u32>().ok()?;
             let aspect_ratio = parts.next()?.parse().ok()?;
-            if width == 0 || height == 0 || parts.next().is_some() {
+            if parts.next().is_some() {
                 return None;
             }
-            Some(Preset {
+            let preset = Preset {
                 name,
                 width,
                 height,
                 aspect_ratio,
-            })
+            };
+            valid_preset(&preset).then_some(preset)
         })
         .collect()
 }
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn atomic_write(path: &Path, bytes: &[u8], original: Option<&[u8]>) -> io::Result<()> {
+    let revision = original.map(content_hash);
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     for _ in 0..100 {
@@ -748,6 +886,15 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
                         loop {
                             std::thread::park();
                         }
+                    }
+                    let current = read_optional(path)?;
+                    if current.as_deref().map(content_hash) != revision
+                        || current.as_deref() != original
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "settings changed during the update; retry the edit",
+                        ));
                     }
                     platform::replace(&tmp, path)
                 })();
@@ -791,10 +938,9 @@ mod platform {
     }
     pub struct Lock(HANDLE);
     impl Lock {
-        pub fn acquire(dir: &Path) -> io::Result<Self> {
-            let normalized = fs::canonicalize(dir)?.to_string_lossy().to_lowercase();
+        pub fn acquire(identity: &str) -> io::Result<Self> {
             let mut hash = 0xcbf29ce484222325u64;
-            for b in normalized.bytes() {
+            for b in identity.bytes() {
                 hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
             }
             let name = wide(OsStr::new(&format!("Global\\mdcap-settings-{hash:016x}")));
@@ -881,7 +1027,7 @@ mod platform {
     use super::*;
     pub struct Lock;
     impl Lock {
-        pub fn acquire(_: &Path) -> io::Result<Self> {
+        pub fn acquire(_: &str) -> io::Result<Self> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "settings store requires Windows",
@@ -993,6 +1139,8 @@ mod tests {
             loaded.settings.keys.check()[0],
             Problem::DuplicateKey { .. }
         ));
+        assert!(!store.path().exists());
+        store.update(|s| s.theme = Theme::Dark).unwrap();
         fs::write(f.0.join("keys.txt"), "F2 = select\n").unwrap();
         assert_eq!(store.load().unwrap().settings.keys, loaded.settings.keys);
         assert!(
@@ -1031,11 +1179,18 @@ mod tests {
     fn version_zero_imports_keys_if_not_present_in_schema() {
         let f = Fixture::new();
         let store = f.store();
-        fs::write(store.path(), "version=0\ntheme=dark\n").unwrap();
+        let initial = b"\xef\xbb\xbfversion=0\r\n# comment\ntheme=dark\r\n";
+        fs::write(store.path(), initial).unwrap();
         fs::write(f.0.join("keys.txt"), "F2 = select\n").unwrap();
         let loaded = store.load().unwrap();
         assert_eq!(loaded.settings.keys.rows()[0].key.code, KeyCode::F2);
         assert_eq!(loaded.settings.theme, Theme::Dark);
+        assert_eq!(fs::read(store.path()).unwrap(), initial);
+        store.update(|_| {}).unwrap();
+        assert_eq!(
+            fs::read(store.path()).unwrap(),
+            b"\xef\xbb\xbfversion=1\r\n# comment\ntheme=dark\r\nkeys=F2 = select%0A\n"
+        );
         fs::write(f.0.join("keys.txt"), "F3 = select\n").unwrap();
         assert_eq!(
             store.load().unwrap().settings.keys.rows()[0].key.code,
@@ -1046,15 +1201,21 @@ mod tests {
     fn partial_corrupt_fields_and_schema_migration() {
         let f = Fixture::new();
         let store = f.store();
-        fs::write(store.path(), "version=0\ntheme=dark\nrecord_rate=bad\nexclude_pins=false\nfuture=keep%20this\ninvalid line\n").unwrap();
+        let initial = "version=0\ntheme=dark\nrecord_rate=bad\nexclude_pins=false\nfuture=keep%20this\nfuture=something\ninvalid line\n";
+        fs::write(store.path(), initial).unwrap();
         let loaded = store.load().unwrap();
         assert_eq!(loaded.settings.theme, Theme::Dark);
         assert_eq!(loaded.settings.recording.frame_rate, FrameRate::Fps60);
         assert!(!loaded.settings.exclude_pins);
         assert!(loaded.warnings.len() >= 3);
-        let migrated = fs::read_to_string(store.path()).unwrap();
-        assert!(migrated.contains("version=1"));
-        assert!(migrated.contains("future=keep%20this"));
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), initial);
+        store.update(|s| s.theme = Theme::Light).unwrap();
+        assert_eq!(
+            fs::read_to_string(store.path()).unwrap(),
+            initial
+                .replacen("version=0", "version=1", 1)
+                .replacen("theme=dark", "theme=light", 1)
+        );
         fs::write(store.path(), "version=9\ntheme=dark\n").unwrap();
         assert!(store.update(|s| s.theme = Theme::Light).is_err());
         assert!(
@@ -1154,45 +1315,43 @@ mod tests {
     }
 
     #[test]
-    fn invalid_fields_are_preserved_until_changed_or_explicitly_reset() {
+    fn invalid_fields_are_preserved_until_explicitly_reset() {
         let f = Fixture::new();
         let store = f.store();
         let raw = b"version=1\nkeys=F1 = select%0ABAD%QZ\ntheme=d%ZZ\nrecord_rate=bogus\nexclude_pins=\xff\n";
         fs::write(store.path(), raw).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.warnings.len(), 5);
+        assert_eq!(fs::read(store.path()).unwrap(), raw);
         store.update(|s| s.start_with_windows = false).unwrap();
-        let result = fs::read(store.path()).unwrap();
-        for field in [
-            b"keys=F1 = select%0ABAD%QZ".as_slice(),
-            b"theme=d%ZZ",
-            b"record_rate=bogus",
-            b"exclude_pins=\xff",
-        ] {
-            assert!(
-                result.windows(field.len()).any(|w| w == field),
-                "missing {field:?}"
-            );
-        }
-        store.update(|s| s.theme = Theme::Dark).unwrap();
-        store
-            .update_resetting(&["keys", "record_rate"], |_| {})
+        let before_reset = fs::read(store.path()).unwrap();
+        assert_eq!(
+            before_reset,
+            [raw.as_slice(), b"start_with_windows=false\n"].concat()
+        );
+
+        let err = store.update(|s| s.theme = Theme::Dark).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("theme"));
+        assert_eq!(fs::read(store.path()).unwrap(), before_reset);
+
+        let reset = store
+            .update_resetting(&["keys", "theme", "record_rate"], |s| s.theme = Theme::Dark)
             .unwrap();
+        assert_eq!(reset.settings, store.load().unwrap().settings);
+        assert!(
+            !reset
+                .warnings
+                .iter()
+                .any(|w| w.contains("keys") || w.contains("record_rate"))
+        );
         let result = fs::read(store.path()).unwrap();
-        assert!(
-            !result
-                .windows(b"keys=F1 = select%0ABAD%QZ".len())
-                .any(|w| w == b"keys=F1 = select%0ABAD%QZ")
-        );
-        assert!(
-            result
-                .windows(b"theme=dark".len())
-                .any(|w| w == b"theme=dark")
-        );
-        assert!(
-            result
-                .windows(b"record_rate=60".len())
-                .any(|w| w == b"record_rate=60")
-        );
+        assert!(result.ends_with(
+            b"theme=dark\nrecord_rate=60\nexclude_pins=\xff\nstart_with_windows=false\n"
+        ));
     }
+
     #[test]
     fn ambiguous_version_headers_never_rewrite() {
         for versions in [
@@ -1207,10 +1366,252 @@ mod tests {
             let f = Fixture::new();
             let store = f.store();
             let data = format!("{versions}\ntheme=dark\n");
-            fs::write(store.path(), &data).unwrap();
-            assert!(!store.load().unwrap().warnings.is_empty());
-            assert!(store.update(|s| s.theme = Theme::Light).is_err());
-            assert_eq!(fs::read_to_string(store.path()).unwrap(), data);
+            assert_read_only(&store, &f.0, data.as_bytes());
+        }
+    }
+
+    fn assert_read_only(store: &Store, library: &Path, input: &[u8]) {
+        fs::write(store.path(), input).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.warnings.iter().any(|w| w.contains("read-only")));
+        assert_eq!(fs::read(store.path()).unwrap(), input);
+        assert_eq!(
+            store
+                .update(|_| panic!("read-only edit was called"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(store.path()).unwrap(), input);
+        assert!(store.import_recording_choices_once(library).is_err());
+        assert_eq!(fs::read(store.path()).unwrap(), input);
+    }
+
+    #[test]
+    fn invalid_and_ambiguous_documents_are_read_only_even_during_import() {
+        let f = Fixture::new();
+        let store = f.store();
+        fs::write(f.0.join("keys.txt"), "F2 = select\n").unwrap();
+        fs::write(f.0.join("record-choices.txt"), "frame_rate=120\n").unwrap();
+        for input in [
+            b"\xef\xbb\xbfversion=9\nversion=0\ntheme=dark\n".as_slice(),
+            b"\xef\xbb\xbfversion=9\ntheme=dark\n",
+            b"\xef\xbb\xbfversion=0\r\nversion=9\r\ntheme=dark\r\n",
+            b"# before header\nversion=0\ntheme=dark\n",
+            b"\nversion=1\ntheme=dark\n",
+            b"version=+0\ntheme=dark\n",
+            b"version=0\xff\ntheme=dark\n",
+            b"version=1\nkeys=F1 = select\nkeys=F2 = select\n",
+            b"version=0\nkeys=F1 = select\nkeys=F2 = select\n",
+            b"version=1\n\xff=x\n",
+            b"version=0\n\xff=x\n\xfe=y\n",
+        ] {
+            assert_read_only(&store, &f.0, input);
+        }
+    }
+
+    #[test]
+    fn load_does_not_create_a_missing_directory_or_file() {
+        let f = Fixture::new();
+        let store = Store::new(f.0.join("missing"));
+        assert_eq!(store.load().unwrap().settings, Settings::default());
+        assert!(!store.dir.exists());
+    }
+
+    #[test]
+    fn invalid_presets_warn_and_valid_key_annotations_survive_an_unrelated_edit() {
+        let f = Fixture::new();
+        let store = f.store();
+        let input = b"\xef\xbb\xbfversion=1\r\nkeys=%23%20my%20keys%0d%0aF1%20=%20select%20%23%20region\npresets=A%250AB%091%091%09false\r\ntheme=dark\r\nfuture=\xff\nfuture=second\nlast=unterminated";
+        fs::write(store.path(), input).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.settings.theme, Theme::Dark);
+        assert!(loaded.settings.presets.is_empty());
+        assert_eq!(loaded.settings.keys.len(), 1);
+        assert!(loaded.warnings.iter().any(|w| w.contains("presets")));
+        assert_eq!(fs::read(store.path()).unwrap(), input);
+        store.update(|s| s.theme = Theme::Light).unwrap();
+        let position = input
+            .windows(b"theme=dark".len())
+            .position(|w| w == b"theme=dark")
+            .unwrap();
+        let expected = [
+            &input[..position],
+            b"theme=light",
+            &input[position + b"theme=dark".len()..],
+        ]
+        .concat();
+        assert_eq!(fs::read(store.path()).unwrap(), expected);
+        let error = store
+            .update(|s| {
+                s.presets.push(Preset {
+                    name: "Valid".into(),
+                    width: 10,
+                    height: 10,
+                    aspect_ratio: true,
+                })
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("presets"));
+        assert_eq!(fs::read(store.path()).unwrap(), expected);
+    }
+
+    #[test]
+    fn picker_import_preserves_resets_and_ignores_missing_or_invalid_legacy_choices() {
+        let f = Fixture::new();
+        let store = f.store();
+        fs::write(store.path(), b"version=1\nrecord_rate=broken\n").unwrap();
+        store.update_resetting(&["record_rate"], |_| {}).unwrap();
+        fs::write(
+            f.0.join("record-choices.txt"),
+            b"frame_rate=120\nsound=system\ncursor=bad\ncountdown=\xff\n",
+        )
+        .unwrap();
+        let imported = store.import_recording_choices_once(&f.0).unwrap();
+        assert_eq!(imported.settings.recording.frame_rate, FrameRate::Fps60);
+        assert_eq!(imported.settings.recording.sound, RecordingSound::System);
+        assert_eq!(fs::read(store.path()).unwrap(),
+            b"version=1\nrecord_rate=60\nrecord_sound=system\nlegacy_record_choices_imported=true\n");
+
+        for (version, legacy, expected) in [
+            (0, "sound=system\n", "record_sound=system\n"),
+            (
+                1,
+                "frame_rate=invalid\nsound=bad\ncursor=off\n",
+                "record_pointer=false\n",
+            ),
+            (1, "frame_rate=120\nsound=system\n", "record_sound=system\n"),
+        ] {
+            fs::write(
+                store.path(),
+                format!("version={version}\nrecord_rate=30\nrecord_countdown=false\n"),
+            )
+            .unwrap();
+            fs::write(f.0.join("record-choices.txt"), legacy).unwrap();
+            let imported = store.import_recording_choices_once(&f.0).unwrap();
+            assert_eq!(imported.settings.recording.frame_rate, FrameRate::Fps30);
+            assert!(!imported.settings.recording.countdown);
+            assert_eq!(
+                fs::read_to_string(store.path()).unwrap(),
+                format!(
+                    "version=1\nrecord_rate=30\nrecord_countdown=false\n{expected}legacy_record_choices_imported=true\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn nested_mutations_on_the_same_store_stop_before_running_the_inner_edit() {
+        let f = Fixture::new();
+        let store = f.store();
+        let alias = Store::new(f.0.join("."));
+        let loaded = store
+            .update(|outer| {
+                outer.theme = Theme::Dark;
+                let error = alias
+                    .update(|inner| {
+                        inner.recording.codec = Codec::Av1;
+                        panic!("nested edit ran");
+                    })
+                    .unwrap_err();
+                assert!(error.to_string().contains("nested mutation"));
+                assert!(alias.import_recording_choices_once(&f.0).is_err());
+            })
+            .unwrap();
+        assert_eq!(loaded.settings.theme, Theme::Dark);
+        assert_eq!(loaded.settings.recording.codec, Codec::H264);
+        alias.update(|s| s.recording.codec = Codec::Hevc).unwrap();
+        assert_eq!(store.load().unwrap().settings.recording.codec, Codec::Hevc);
+    }
+
+    #[test]
+    fn changed_revision_aborts_update_migration_and_first_creation() {
+        let f = Fixture::new();
+        let store = f.store();
+        let newer = b"\xef\xbb\xbfversion=9\r\nfuture=untouched\r\n";
+        for original in [None, Some(b"version=0\n".as_slice()), Some(b"version=1\n")] {
+            if let Some(original) = original {
+                fs::write(store.path(), original).unwrap();
+            }
+            let error = store
+                .update(|s| {
+                    s.theme = Theme::Dark;
+                    fs::write(store.path(), newer).unwrap();
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(fs::read(store.path()).unwrap(), newer);
+            assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+            fs::remove_file(store.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn random_store_documents_preserve_unedited_bytes() {
+        let f = Fixture::new();
+        let store = f.store();
+        let mut seed = 0x3266_d8fa_a926_a215_u64;
+        for case in 0..128 {
+            let mut prefix = if case % 2 == 0 {
+                b"\xef\xbb\xbfversion=1\r\n".to_vec()
+            } else {
+                b"version=1\n".to_vec()
+            };
+            prefix.extend_from_slice(b"future=first\r\nfuture=second\n");
+            let mut suffix = Vec::new();
+            for record in 0..case % 21 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let mut bytes = match seed % 4 {
+                    0 => b"# comment, possibly containing =\r\n".to_vec(),
+                    1 => b"\n".to_vec(),
+                    2 => [
+                        b"junk=".as_slice(),
+                        &seed.to_le_bytes().map(|b| b | 0x80),
+                        b"\n",
+                    ]
+                    .concat(),
+                    _ => vec![0xff, (seed as u8) | 0x80, b'\r', b'\n'],
+                };
+                if record % 2 == 0 {
+                    prefix.append(&mut bytes);
+                } else {
+                    suffix.append(&mut bytes);
+                }
+            }
+            let ending: &[u8] = if case % 3 == 0 { b"\r\n" } else { b"\n" };
+            let ambiguous = case % 7 == 0 || case % 11 == 0;
+            if case % 7 == 0 {
+                prefix.extend_from_slice(b"theme=system\n");
+            }
+            if case % 11 == 0 {
+                suffix.extend_from_slice(b"\xff=x\n\xfe=y\n");
+            }
+            if case % 5 == 0 {
+                suffix.extend_from_slice(b"last=unterminated");
+            }
+            let input = [&prefix, b"theme=light".as_slice(), ending, &suffix].concat();
+            fs::write(store.path(), &input).unwrap();
+            assert_eq!(store.load().unwrap().settings.theme, Theme::Light);
+            assert_eq!(
+                fs::read(store.path()).unwrap(),
+                input,
+                "load changed case {case}"
+            );
+            let result = store.update(|s| s.theme = Theme::Dark);
+            let expected = if ambiguous {
+                assert!(result.is_err(), "ambiguous case {case}");
+                input
+            } else {
+                assert_eq!(result.unwrap().settings.theme, Theme::Dark);
+                [&prefix, b"theme=dark".as_slice(), ending, &suffix].concat()
+            };
+            assert_eq!(
+                fs::read(store.path()).unwrap(),
+                expected,
+                "update changed case {case}"
+            );
         }
     }
     #[test]
@@ -1276,7 +1677,7 @@ mod tests {
     fn empty_template_is_rejected_without_changing_file() {
         let f = Fixture::new();
         let store = f.store();
-        store.load().unwrap();
+        store.update(|_| {}).unwrap();
         let before = fs::read(store.path()).unwrap();
         assert_eq!(
             store
@@ -1354,7 +1755,7 @@ mod tests {
     fn terminated_writer_before_replace_keeps_old_file_and_recovers() {
         let f = Fixture::new();
         let store = f.store();
-        store.load().unwrap();
+        store.update(|_| {}).unwrap();
         let old = fs::read(store.path()).unwrap();
         let ready = f.0.join("ready");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())

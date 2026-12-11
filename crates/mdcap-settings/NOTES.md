@@ -1,18 +1,29 @@
 # Settings foundation decisions
 
-The store uses `%APPDATA%\mdcap\settings.txt`: UTF-8, one `name=value` per line, with
-`version=1` and percent-encoded control bytes, non-ASCII UTF-8 bytes and percent signs. The `keys` value contains the
-existing key-table text; other names mirror the typed fields. Unknown fields survive updates.
-Version 0 migrates to version 1, importing `keys.txt` when it has no key table. If settings are
-absent, the same import occurs once on creation. A missing or invalid version is loaded read-only;
-a newer version is refused so it cannot be overwritten. Duplicate version headers are read-only.
-Invalid individual values produce warnings and fall back independently; their original value bytes
-survive unrelated updates. Use `update_resetting` with the field name when explicitly resetting a
-damaged field to the same value as its fallback. Callers log warnings returned by `load` and `update`.
+The store uses `%APPDATA%\mdcap\settings.txt` with one `name=value` per line. Values can
+percent-encode control bytes, non-ASCII UTF-8 bytes and percent signs. The `keys` value contains the
+existing key-table text. The typed settings are a view of the raw records. Saves replace changed
+fields in place and append absent fields, adding a separator after an unterminated last line when
+needed. Untouched bytes retain their order, including the BOM, comments, blank lines, line endings,
+and all occurrences of unknown fields.
 
-Writers hold a per-directory named mutex across read-modify-write, create an exclusive temporary
-file in the same directory, flush it, then replace the target with `MoveFileExW`. A filesystem
-change notification handle permits event-driven reload without a timer or a resident worker thread.
+`load` only reads. The first successful write creates a missing file or migrates version 0 to
+version 1. For these two cases the view includes `keys.txt` if a key table is absent, and the
+first write persists that import. An existing file must start with exactly one valid, supported
+version header after an optional UTF-8 BOM. Duplicate known fields and undecodable field names
+also make it read-only. The readable fields are still available and callers log the warnings.
+An invalid value warns independently and retains its original record. An edit to that field is
+refused unless the caller names it in `update_resetting`. Explicit resets save the named fields
+even when their typed values equal the current view.
+
+Writers hold a per-directory named mutex across read-modify-write. A thread-local guard rejects
+recursive mutation of the same canonical store directory. Each writer creates and flushes an
+exclusive temporary file beside the target, then re-reads the target and compares its content hash
+and bytes with the original snapshot immediately before calling `MoveFileExW`. A mismatch returns
+`WouldBlock` so the caller can retry the edit against a fresh snapshot. An external editor that
+ignores the mutex can still write in the small window between the final read and replacement.
+The target read handle is closed before replacement. A filesystem change notification handle
+permits event-driven reload without a timer or a persistent worker thread.
 
 The later DESIGN.md recording decision supersedes the earlier FEATURES.md AV1 default: H.264,
 60 fps, sound off, pointer on, countdown on, variable rate, SDR. High quality and normal
@@ -37,11 +48,11 @@ settings on reload because other files in the directory also signal it; re-regis
 expose actual Windows registration failures in their rows. The app page uses `Store::update` for read-modify-write,
 log load warnings, and listen for the same notification. The picker should call
 `Store::import_recording_choices_once(library_root)` before reading choices, then use
-`RecordingSettings::options` and `RecordingSettings::remember` with `Store::update`. If a recording
-preference was already edited in the store, legacy import preserves that field while importing other
-legacy fields. Until that
-branch lands its existing choices remain independent. Windows takeover state is a requested preference, not proof
-of registry state; the resident must use the existing registry backup and verification path.
+`RecordingSettings::options` and `RecordingSettings::remember` with `Store::update`. Legacy import
+fills only fields with valid entries in the legacy picker file and no existing settings record or
+legacy edit marker. A persisted reset counts as an existing record. Until that branch lands its
+existing choices remain independent. The resident must use the existing registry backup and
+verification path to verify Windows takeover state.
 
 The concrete dispatch points are `sys/resident.rs` before it sends the `shot` command and the
 standalone `shot.rs` argument path, before its quiet and open-editor comparisons. Resolve with the

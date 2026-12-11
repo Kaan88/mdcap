@@ -178,7 +178,28 @@ pub fn choices_to_text(options: &Options) -> String {
 
 /// Reads saved choices over the defaults. Unreadable lines and values are ignored.
 pub fn choices_from_text(text: &str) -> Options {
-    let mut options = Options::default();
+    let saved = saved_choices_from_text(text);
+    let defaults = Options::default();
+    Options {
+        frame_rate: saved.frame_rate.unwrap_or(defaults.frame_rate),
+        sound: saved.sound.unwrap_or(defaults.sound),
+        cursor: saved.cursor.unwrap_or(defaults.cursor),
+        countdown: saved.countdown.unwrap_or(defaults.countdown),
+        ..defaults
+    }
+}
+
+/// Valid entries actually present in the legacy picker file.
+#[derive(Default)]
+pub struct SavedChoices {
+    pub frame_rate: Option<FrameRate>,
+    pub sound: Option<Sound>,
+    pub cursor: Option<bool>,
+    pub countdown: Option<bool>,
+}
+
+pub fn saved_choices_from_text(text: &str) -> SavedChoices {
+    let mut saved = SavedChoices::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -190,18 +211,18 @@ pub fn choices_from_text(text: &str) -> Options {
             _ => None,
         };
         match (key.trim(), value) {
-            ("frame_rate", "30") => options.frame_rate = FrameRate::Fps30,
-            ("frame_rate", "60") => options.frame_rate = FrameRate::Fps60,
-            ("frame_rate", "120") => options.frame_rate = FrameRate::Fps120,
-            ("frame_rate", "display") => options.frame_rate = FrameRate::Display,
-            ("sound", "system") => options.sound = Sound::System,
-            ("sound", "off") => options.sound = Sound::Off,
-            ("cursor", _) => options.cursor = on.unwrap_or(options.cursor),
-            ("countdown", _) => options.countdown = on.unwrap_or(options.countdown),
+            ("frame_rate", "30") => saved.frame_rate = Some(FrameRate::Fps30),
+            ("frame_rate", "60") => saved.frame_rate = Some(FrameRate::Fps60),
+            ("frame_rate", "120") => saved.frame_rate = Some(FrameRate::Fps120),
+            ("frame_rate", "display") => saved.frame_rate = Some(FrameRate::Display),
+            ("sound", "system") => saved.sound = Some(Sound::System),
+            ("sound", "off") => saved.sound = Some(Sound::Off),
+            ("cursor", _) if on.is_some() => saved.cursor = on,
+            ("countdown", _) if on.is_some() => saved.countdown = on,
             _ => {}
         }
     }
-    options
+    saved
 }
 
 #[cfg(test)]
