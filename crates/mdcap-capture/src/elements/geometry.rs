@@ -1,6 +1,8 @@
 use std::{
+    cell::Cell,
     cmp::Reverse,
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use mdcap_model::geom::{Pt, Rect};
@@ -62,7 +64,44 @@ impl Segment {
     }
 }
 
-/// Everything derived from the first freeze's window list, stacking record and layout.
+/// A hard limit on work done on the overlay thread. It reads the clock only every few
+/// calls, and once it has run out it stays out.
+pub(super) struct Deadline {
+    at: Instant,
+    calls: Cell<u32>,
+    out: Cell<bool>,
+}
+
+impl Deadline {
+    pub fn after(budget: Duration) -> Self {
+        Self {
+            at: Instant::now() + budget,
+            calls: Cell::new(0),
+            out: Cell::new(false),
+        }
+    }
+
+    /// Reads the clock now.
+    pub fn passed(&self) -> bool {
+        if !self.out.get() && Instant::now() >= self.at {
+            self.out.set(true);
+        }
+        self.out.get()
+    }
+
+    /// For the inner loops: reads the clock on the first call and every 32nd after it.
+    pub fn keep_going(&self) -> bool {
+        let calls = self.calls.get();
+        self.calls.set(calls.wrapping_add(1));
+        if calls.is_multiple_of(32) {
+            !self.passed()
+        } else {
+            !self.out.get()
+        }
+    }
+}
+
+/// Everything derived from one freeze's window list, stacking record and layout.
 /// Pure computation, done once when the freeze is taken, and never updated. Only which
 /// windows may be asked for controls waits for the scan, which knows the SDR displays.
 pub(super) struct FreezeGeometry {
@@ -83,13 +122,24 @@ pub(super) struct FreezeGeometry {
 }
 
 impl FreezeGeometry {
-    pub fn new(id: FreezeId, windows: Vec<Window>, stacking: &Stacking, displays: &[Rect]) -> Self {
+    /// `None` when the deadline passes first: then nothing of it is used.
+    pub fn new(
+        id: FreezeId,
+        windows: Vec<Window>,
+        stacking: &Stacking,
+        displays: &[Rect],
+        deadline: &Deadline,
+    ) -> Option<Self> {
+        let keep_going = || deadline.keep_going();
         let mut candidates = Vec::new();
         let mut checks = Vec::new();
         let mut edges = Vec::new();
         let mut shown = vec![Vec::new(); windows.len()];
         let mut clips = vec![None; windows.len()];
         for (index, window) in windows.iter().take(MAX_WINDOWS).enumerate() {
+            if deadline.passed() {
+                return None;
+            }
             let Some(z) = stacking
                 .windows
                 .iter()
@@ -104,8 +154,12 @@ impl FreezeGeometry {
                 record.clip,
                 above.iter().map(|other| other.rect),
                 displays,
-                &|| true,
+                &keep_going,
             );
+            // An empty region may be one the deadline cut short. Then none of this is used.
+            if deadline.passed() {
+                return None;
+            }
             shown[index].clone_from(&visible);
             clips[index] = record.clip;
             let Some(frame) = record.frame else {
@@ -133,7 +187,7 @@ impl FreezeGeometry {
                 });
             }
         }
-        Self {
+        Some(Self {
             id,
             bounds: stacking.bounds,
             checks,
@@ -144,7 +198,7 @@ impl FreezeGeometry {
             shown,
             clips,
             edges,
-        }
+        })
     }
 
     /// Settles, once, which windows may be asked for controls: the candidates that lie
@@ -166,6 +220,51 @@ impl FreezeGeometry {
 
     pub fn window_count(&self) -> usize {
         self.windows.len()
+    }
+
+    fn window_shows(&self, window: usize, at: Pt) -> bool {
+        self.shown
+            .get(window)
+            .is_some_and(|pieces| pieces.iter().any(|piece| piece.contains(at)))
+    }
+
+    fn window_clip(&self, window: usize) -> Option<Rect> {
+        self.clips.get(window).copied().flatten()
+    }
+}
+
+/// What one frozen picture shows of each window pick, by position in that freeze's window
+/// list, and where the visible window edges run. It is worked out when the picture is
+/// frozen, the first one or one taken in live mode, and holds no controls: those are
+/// in an [`ElementIndex`], which only the first freeze has.
+#[derive(Clone)]
+pub struct WindowGeometry(Arc<FreezeGeometry>);
+
+impl WindowGeometry {
+    pub(super) fn new(geometry: Arc<FreezeGeometry>) -> Self {
+        Self(geometry)
+    }
+
+    /// Whether the picture shows that window at the point: the point is on a display,
+    /// inside the window's own shape, and under nothing the stacking record has in front
+    /// of it, whether or not that thing can itself be picked.
+    pub fn window_shows(&self, window: usize, at: Pt) -> bool {
+        self.0.window_shows(window, at)
+    }
+
+    /// The monitor a maximised window is cut to. Its frame overhangs it.
+    pub fn window_clip(&self, window: usize) -> Option<Rect> {
+        self.0.window_clip(window)
+    }
+
+    /// Moves a dragged point onto the visible window edges, and onto the control edges
+    /// of `controls` when they are this picture's, within `radius` pixels. See
+    /// [`ElementIndex::snap`].
+    pub fn snap(&self, at: Pt, radius: u32, controls: Option<&ElementIndex>) -> Pt {
+        match controls {
+            Some(controls) if controls.geometry.id == self.0.id => controls.snap(at, radius),
+            _ => snap_to(at, radius, self.0.edges.iter().copied()),
+        }
     }
 }
 
@@ -241,6 +340,11 @@ impl ElementIndex {
         self.geometry.id
     }
 
+    /// The freeze's window geometry, which outlives these controls.
+    pub fn geometry(&self) -> WindowGeometry {
+        WindowGeometry::new(Arc::clone(&self.geometry))
+    }
+
     fn matches(&self, freeze: FreezeId, index: usize, identity: (usize, u32)) -> bool {
         freeze == self.geometry.id
             && self
@@ -295,15 +399,12 @@ impl ElementIndex {
     /// the window's own shape, and under nothing the stacking record has in front of it,
     /// whether or not that thing can itself be picked.
     pub fn window_shows(&self, window: usize, at: Pt) -> bool {
-        self.geometry
-            .shown
-            .get(window)
-            .is_some_and(|pieces| pieces.iter().any(|piece| piece.contains(at)))
+        self.geometry.window_shows(window, at)
     }
 
     /// The monitor a maximised window is cut to. Its frame overhangs it.
     pub fn window_clip(&self, window: usize) -> Option<Rect> {
-        self.geometry.clips.get(window).copied().flatten()
+        self.geometry.window_clip(window)
     }
 
     /// The smallest verified control of that window under the point.
@@ -324,57 +425,60 @@ impl ElementIndex {
     /// result lies on every stretch it snapped to, ends included, so it never lands on the
     /// extension of an edge past a corner, behind another window or off the displays.
     pub fn snap(&self, at: Pt, radius: u32) -> Pt {
-        let radius = i64::from(radius);
-        let mut vertical = Vec::new();
-        let mut horizontal = Vec::new();
-        let mut keep = |segment: Segment| {
-            if segment.near(at, radius) {
-                if segment.vertical {
-                    vertical.push(segment);
-                } else {
-                    horizontal.push(segment);
-                }
-            }
-        };
-        self.geometry.edges.iter().copied().for_each(&mut keep);
-        let mut scratch = Vec::new();
-        for batch in &self.batches {
-            for element in batch {
-                scratch.clear();
-                sides(element.rect, element.bounds, &mut scratch);
-                scratch.drain(..).for_each(&mut keep);
-            }
+        let controls = self.batches.iter().flatten().flat_map(|element| {
+            let mut sides_of = Vec::new();
+            sides(element.rect, element.bounds, &mut sides_of);
+            sides_of
+        });
+        snap_to(
+            at,
+            radius,
+            self.geometry.edges.iter().copied().chain(controls),
+        )
+    }
+}
+
+/// Moves the point onto the segments within `radius`, as [`ElementIndex::snap`] says.
+fn snap_to(at: Pt, radius: u32, segments: impl Iterator<Item = Segment>) -> Pt {
+    let radius = i64::from(radius);
+    let mut vertical = Vec::new();
+    let mut horizontal = Vec::new();
+    for segment in segments.filter(|segment| segment.near(at, radius)) {
+        if segment.vertical {
+            vertical.push(segment);
+        } else {
+            horizontal.push(segment);
         }
-        let moved = |to: Pt| {
-            (i64::from(to.x) - i64::from(at.x)).abs() + (i64::from(to.y) - i64::from(at.y)).abs()
-        };
-        let mut best = (2, 0, at);
-        let mut consider = |unsnapped: u8, to: Pt| {
-            let option = (unsnapped, moved(to), to);
-            if (option.0, option.1, to.x, to.y) < (best.0, best.1, best.2.x, best.2.y) {
-                best = option;
-            }
-        };
-        for v in &vertical {
-            let to = Pt::new(v.at, at.y);
-            if v.holds(to) {
-                consider(1, to);
-            }
-            for h in &horizontal {
-                let to = Pt::new(v.at, h.at);
-                if v.holds(to) && h.holds(to) {
-                    consider(0, to);
-                }
-            }
+    }
+    let moved = |to: Pt| {
+        (i64::from(to.x) - i64::from(at.x)).abs() + (i64::from(to.y) - i64::from(at.y)).abs()
+    };
+    let mut best = (2, 0, at);
+    let mut consider = |unsnapped: u8, to: Pt| {
+        let option = (unsnapped, moved(to), to);
+        if (option.0, option.1, to.x, to.y) < (best.0, best.1, best.2.x, best.2.y) {
+            best = option;
+        }
+    };
+    for v in &vertical {
+        let to = Pt::new(v.at, at.y);
+        if v.holds(to) {
+            consider(1, to);
         }
         for h in &horizontal {
-            let to = Pt::new(at.x, h.at);
-            if h.holds(to) {
-                consider(1, to);
+            let to = Pt::new(v.at, h.at);
+            if v.holds(to) && h.holds(to) {
+                consider(0, to);
             }
         }
-        best.2
     }
+    for h in &horizontal {
+        let to = Pt::new(at.x, h.at);
+        if h.holds(to) {
+            consider(1, to);
+        }
+    }
+    best.2
 }
 
 /// Computes what the freeze shows of a window, from its own shape, the display layout and
@@ -581,6 +685,11 @@ pub(super) mod tests {
     const DISPLAY: Rect = Rect::new(-200, -100, 400, 200);
     const GO: &dyn Fn() -> bool = &|| true;
 
+    /// A deadline no test reaches.
+    pub fn unbounded() -> Deadline {
+        Deadline::after(Duration::from_secs(3600))
+    }
+
     pub fn window(id: usize, rect: Rect) -> Window {
         Window {
             identity: (id, 1),
@@ -619,7 +728,9 @@ pub(super) mod tests {
             windows.to_vec(),
             &stacking(visual),
             displays,
-        );
+            &unbounded(),
+        )
+        .unwrap();
         geometry.admit(sdr);
         Arc::new(geometry)
     }
@@ -939,7 +1050,9 @@ pub(super) mod tests {
             vec![a.clone()],
             &stacking(vec![plain(&a)]),
             &[DISPLAY],
-        );
+            &unbounded(),
+        )
+        .unwrap();
         assert!(prepared.targets().is_empty());
         let prepared = Arc::new(prepared);
         let mut index = ElementIndex::new(Arc::clone(&prepared));
@@ -1031,5 +1144,78 @@ pub(super) mod tests {
         assert!(index.withdraw(gone(1, 0, &window)));
         assert_eq!(index.snap(Pt::new(-98, 60), 3), Pt::new(-100, 60));
         assert_eq!(index.snap(Pt::new(-94, 20), 3), Pt::new(-94, 20));
+    }
+
+    #[test]
+    fn the_window_geometry_snaps_to_its_own_controls_only() {
+        let window = window(1, Rect::new(-100, 0, 100, 80));
+        let make = |freeze| {
+            ElementIndex::new(geometry(
+                freeze,
+                std::slice::from_ref(&window),
+                vec![plain(&window)],
+                &[DISPLAY],
+                &[DISPLAY],
+            ))
+        };
+        let mut index = make(1);
+        let control = Rect::new(-90, 10, 40, 30);
+        assert!(index.apply(batch(1, 0, &window, &[control])));
+        let geometry = index.geometry();
+        assert!(geometry.window_shows(0, Pt::new(-50, 50)));
+        assert_eq!(geometry.window_clip(0), None);
+        // The window's edge always; the control's only with its own freeze's controls.
+        assert_eq!(geometry.snap(Pt::new(-98, 60), 3, None), Pt::new(-100, 60));
+        assert_eq!(geometry.snap(Pt::new(-88, 20), 3, None), Pt::new(-88, 20));
+        assert_eq!(
+            geometry.snap(Pt::new(-88, 20), 3, Some(&index)),
+            Pt::new(-90, 20)
+        );
+        let other = make(2);
+        assert_eq!(
+            geometry.snap(Pt::new(-88, 20), 3, Some(&other)),
+            Pt::new(-88, 20)
+        );
+        // The geometry outlives the controls.
+        drop(index);
+        assert!(geometry.window_shows(0, Pt::new(-50, 50)));
+    }
+
+    #[test]
+    fn geometry_out_of_time_is_not_used_at_all() {
+        let windows: Vec<_> = (0..4)
+            .map(|id| window(id, Rect::new(-190 + 40 * id as i32, -90, 60, 60)))
+            .collect();
+        let visual = windows.iter().map(plain).collect();
+        let record = stacking(visual);
+        assert!(
+            FreezeGeometry::new(
+                FreezeId(1),
+                windows.clone(),
+                &record,
+                &[DISPLAY],
+                &Deadline::after(Duration::ZERO),
+            )
+            .is_none()
+        );
+        // With no window to work out, there is nothing to run out of time on.
+        assert!(
+            FreezeGeometry::new(
+                FreezeId(1),
+                Vec::new(),
+                &record,
+                &[DISPLAY],
+                &Deadline::after(Duration::ZERO),
+            )
+            .is_some()
+        );
+
+        // Once out, a deadline stays out, also between its readings of the clock.
+        let deadline = Deadline::after(Duration::ZERO);
+        assert!(!deadline.keep_going());
+        assert!((0..100).all(|_| !deadline.keep_going()));
+        let deadline = Deadline::after(Duration::from_secs(3600));
+        assert!((0..100).all(|_| deadline.keep_going()));
+        assert!(!deadline.passed());
     }
 }

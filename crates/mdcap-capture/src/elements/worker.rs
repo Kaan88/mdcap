@@ -1,7 +1,7 @@
 use std::{
     io,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
@@ -243,10 +243,8 @@ impl ElementScan {
         pixels: Option<FrozenPixels>,
         work: impl Work,
     ) -> io::Result<Self> {
-        let permit = scans
-            .acquire()
-            .ok_or_else(|| io::Error::other("An element scan is still running"))?;
         let limits = limits.bounded();
+        let permit = scans.acquire().ok_or_else(|| refused(scans, limits))?;
         let (send, results) = mpsc::channel();
         let canceled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&canceled);
@@ -276,6 +274,23 @@ impl ElementScan {
             canceled,
             watchdog: watchdog.thread().clone(),
         })
+    }
+}
+
+/// Why a scan cannot start: another holds the process's scan slot. A scan gives it back
+/// by the end of its limits, unless a call that cannot be interrupted, such as a DXGI
+/// query in preparation, never returns. Then the slot stays taken, and every later
+/// freeze of this process offers whole windows only; the error says so.
+fn refused(scans: &WorkerSlots, limits: ScanLimits) -> io::Error {
+    // The longest a scan that is not stuck holds the slot: preparation, then the windows.
+    let longest = limits.prepare + limits.overall;
+    match scans.held_for() {
+        Some(held) if held > longest => io::Error::other(format!(
+            "The element scan slot has been held for {} ms, longer than a scan's {} ms limit: a call is stuck",
+            held.as_millis(),
+            longest.as_millis()
+        )),
+        _ => io::Error::other("An element scan is still running"),
     }
 }
 
@@ -504,6 +519,8 @@ impl Attempt {
 pub(super) struct WorkerSlots {
     active: AtomicUsize,
     max: usize,
+    /// When a slot was last taken.
+    taken: Mutex<Option<Instant>>,
 }
 
 impl WorkerSlots {
@@ -511,6 +528,7 @@ impl WorkerSlots {
         Self {
             active: AtomicUsize::new(0),
             max,
+            taken: Mutex::new(None),
         }
     }
 
@@ -520,7 +538,18 @@ impl WorkerSlots {
                 (n < self.max).then_some(n + 1)
             })
             .ok()?;
+        *self.taken.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         Some(WorkerPermit(self))
+    }
+
+    /// How long ago a slot was last taken, while every slot is taken. For a single slot,
+    /// how long its holder has held it.
+    fn held_for(&self) -> Option<Duration> {
+        if self.active.load(Ordering::Relaxed) < self.max {
+            return None;
+        }
+        let taken = *self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        taken.map(|taken| taken.elapsed())
     }
 }
 
@@ -541,14 +570,13 @@ impl Drop for WorkerPermit {
 #[cfg(test)]
 mod tests {
     use mdcap_model::geom::{Pt, Rect};
-    use std::sync::Mutex;
 
     use super::*;
     use crate::elements::{
         FreezeId,
         geometry::{
             append_pieces,
-            tests::{plain, stacking, window},
+            tests::{plain, stacking, unbounded, window},
         },
     };
 
@@ -569,7 +597,14 @@ mod tests {
             .map(|(id, rect)| window(id, rect))
             .collect();
         let visual = windows.iter().map(plain).collect();
-        let geometry = FreezeGeometry::new(FreezeId(1), windows, &stacking(visual), &[DISPLAY]);
+        let geometry = FreezeGeometry::new(
+            FreezeId(1),
+            windows,
+            &stacking(visual),
+            &[DISPLAY],
+            &unbounded(),
+        )
+        .unwrap();
         geometry.admit(&[DISPLAY]);
         Arc::new(geometry)
     }
@@ -813,6 +848,65 @@ mod tests {
             took >= Duration::from_millis(900) && took < Duration::from_secs(2),
             "{took:?}"
         );
+    }
+
+    #[test]
+    fn a_slot_held_past_every_limit_says_a_call_is_stuck() {
+        static SCANS: WorkerSlots = WorkerSlots::new(1);
+        static SLOTS: WorkerSlots = WorkerSlots::new(2);
+        let (release, stuck) = mpsc::channel::<()>();
+        let stuck = Mutex::new(stuck);
+        // Stands for a DXGI call in preparation that ignores every deadline.
+        let work = Fake {
+            prepare: move |_: &dyn Fn() -> bool| {
+                let _ = stuck.lock().unwrap().recv();
+                false
+            },
+            moved: Vec::new(),
+            finished: None,
+            query: |_: &WindowTarget, _: &Attempt| -> Outcome { unreachable!() },
+        };
+        let limits = ScanLimits {
+            prepare: Duration::from_millis(20),
+            overall: Duration::from_millis(30),
+            ..Default::default()
+        };
+        let slots = (&SCANS, &SLOTS);
+        let scan = ElementScan::spawn(limits, None, slots, None, work).unwrap();
+        let again = || {
+            ElementScan::spawn(limits, None, slots, None, never_runs())
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        // Within its limits the holder is a scan still running.
+        assert_eq!(again(), "An element scan is still running");
+        thread::sleep(Duration::from_millis(80));
+        let error = again();
+        assert!(
+            error.starts_with("The element scan slot has been held for ")
+                && error.ends_with(", longer than a scan's 50 ms limit: a call is stuck"),
+            "{error}"
+        );
+        // Cancelling cannot reach the stuck call; the slot comes back when it returns.
+        drop(scan);
+        assert!(SCANS.held_for().is_some());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while SCANS.held_for().is_some() {
+            assert!(Instant::now() < deadline, "the slot was not given back");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Work that may not be prepared or walked.
+    fn never_runs() -> impl Work {
+        Fake {
+            prepare: |_: &dyn Fn() -> bool| -> bool { unreachable!() },
+            moved: Vec::new(),
+            finished: None,
+            query: |_: &WindowTarget, _: &Attempt| -> Outcome { unreachable!() },
+        }
     }
 
     #[test]

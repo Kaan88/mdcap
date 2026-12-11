@@ -44,7 +44,8 @@ use windows::{
 };
 
 type Frames = Result<LiveSample, String>;
-type Request = (Vec<Rect>, mpsc::Sender<Frames>);
+/// The displays to sample, whether to read the stacking record too, and where to reply.
+type Request = (Vec<Rect>, bool, mpsc::Sender<Frames>);
 
 /// A group of display frames and window geometry sampled before GPU readback.
 pub struct LiveSample {
@@ -52,6 +53,9 @@ pub struct LiveSample {
     pub frames: Vec<LiveFrame>,
     /// Window frames read alongside the capture, before conversion.
     pub windows: Vec<desktop::Window>,
+    /// The stacking record from the same enumeration as `windows`, for a sample that is
+    /// to become the frozen picture ([`LiveCapture::sample_to_freeze`]).
+    pub stacking: Option<desktop::Stacking>,
 }
 
 /// The sRGB view and scene-linear pixels of a sampled display.
@@ -253,12 +257,13 @@ impl LiveCapture {
                         }
                     }
                     match rx.recv_timeout(Duration::from_millis(16)) {
-                        Ok((targets, reply)) => {
+                        Ok((targets, stacking, reply)) => {
                             let _ = reply.send(sample_outputs(
                                 &mut outputs,
                                 &targets,
                                 bounds,
                                 &mut windows,
+                                stacking,
                             ));
                             wake.post();
                         }
@@ -290,9 +295,19 @@ impl LiveCapture {
 
     /// Queues the latest available frame from each selected display.
     pub fn sample(&self, displays: Vec<Rect>) -> mpsc::Receiver<Frames> {
+        self.request(displays, false)
+    }
+
+    /// As [`Self::sample`], for a picture that is to be frozen: the window list is read
+    /// afresh, with the stacking record, once the frames are taken.
+    pub fn sample_to_freeze(&self, displays: Vec<Rect>) -> mpsc::Receiver<Frames> {
+        self.request(displays, true)
+    }
+
+    fn request(&self, displays: Vec<Rect>, stacking: bool) -> mpsc::Receiver<Frames> {
         let (tx, rx) = mpsc::channel();
-        if let Err(error) = self.tx.send((displays, tx)) {
-            let _ = error.0.1.send(Err("Live capture worker stopped".into()));
+        if let Err(error) = self.tx.send((displays, stacking, tx)) {
+            let _ = error.0.2.send(Err("Live capture worker stopped".into()));
         }
         rx
     }
@@ -369,17 +384,29 @@ fn sample_outputs(
     targets: &[Rect],
     bounds: Rect,
     latest: &mut LatestWindows,
+    stacking: bool,
 ) -> Frames {
     let start = Instant::now();
     // Retain the latest frame on every output before starting any CPU readback.
     refresh_outputs(outputs, bounds, latest)?;
-    let windows = latest.0.clone();
+    let (windows, stacking) = if stacking {
+        // A frozen picture's window geometry needs the stacking record of the same
+        // enumeration. The frames are retained, so this reads what they show.
+        let (windows, stacking) = desktop::stacked_windows(bounds);
+        (windows, Some(stacking))
+    } else {
+        (latest.0.clone(), None)
+    };
     let frames = outputs
         .iter_mut()
         .filter(|o| targets.contains(&o.bounds))
         .map(|o| o.sample(start))
         .collect::<Result<_, _>>()?;
-    Ok(LiveSample { frames, windows })
+    Ok(LiveSample {
+        frames,
+        windows,
+        stacking,
+    })
 }
 
 struct Runtime;

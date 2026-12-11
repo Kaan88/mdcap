@@ -15,17 +15,24 @@ mod verify;
 mod walk;
 mod worker;
 
-pub use geometry::ElementIndex;
+pub use geometry::{ElementIndex, WindowGeometry};
 pub use worker::{ElementScan, ScanEvent, ScanLimits};
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use mdcap_model::geom::Rect;
 
-use crate::{Clock, FrozenPixels, Metadata};
+use crate::{Clock, FrozenPixels, Metadata, Stacking, Window};
+
+/// How long working out a frozen picture's window geometry may take. It runs on the
+/// overlay thread, the first time before the overlay's first paint.
+pub const GEOMETRY_BUDGET: Duration = Duration::from_millis(8);
 
 /// Identity shared by an element scan, its events and the index for one freeze.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,22 +52,33 @@ pub struct ElementFreeze {
 impl ElementFreeze {
     /// Works out, here and now, what the freeze shows of every window pick and where
     /// their visible edges run. This is computation over the three lists only: it asks
-    /// Windows nothing, waits for nothing and cannot fail. `metadata` must be the first
-    /// freeze's own metadata, the one aiming takes its window picks from.
-    pub fn new(clock: Clock, pixels: FrozenPixels, metadata: &Metadata) -> Self {
+    /// Windows nothing and waits for nothing. `metadata` must be the first freeze's own
+    /// metadata, the one aiming takes its window picks from.
+    ///
+    /// `None` when that takes longer than `budget`. Then this freeze has no window
+    /// geometry and no element detection: the window list alone decides whole-window
+    /// picks, and no control is offered.
+    pub fn new(
+        clock: Clock,
+        pixels: FrozenPixels,
+        metadata: &Metadata,
+        budget: Duration,
+    ) -> Option<Self> {
         let displays: Vec<Rect> = metadata.displays.iter().map(|d| d.rect).collect();
-        Self {
+        let geometry = geometry::FreezeGeometry::new(
+            next_freeze(),
+            metadata.windows.clone(),
+            &metadata.stacking,
+            &displays,
+            &geometry::Deadline::after(budget),
+        )?;
+        Some(Self {
             clock,
             pixels,
-            geometry: Arc::new(geometry::FreezeGeometry::new(
-                next_freeze(),
-                metadata.windows.clone(),
-                &metadata.stacking,
-                &displays,
-            )),
+            geometry: Arc::new(geometry),
             displays,
             fixture: None,
-        }
+        })
     }
 
     /// The index for this freeze. Whole windows and visible edges are in it from the
@@ -68,6 +86,26 @@ impl ElementFreeze {
     pub fn index(&self) -> ElementIndex {
         ElementIndex::new(Arc::clone(&self.geometry))
     }
+}
+
+/// Works out the window geometry of a picture frozen later, in live mode, from the window
+/// list and stacking record read with it, as [`ElementFreeze::new`] does for the first
+/// freeze. No controls are ever offered for it. `None` when that takes longer than
+/// `budget`: then the window list alone decides.
+pub fn window_geometry(
+    windows: &[Window],
+    stacking: &Stacking,
+    displays: &[Rect],
+    budget: Duration,
+) -> Option<WindowGeometry> {
+    geometry::FreezeGeometry::new(
+        next_freeze(),
+        windows.to_vec(),
+        stacking,
+        displays,
+        &geometry::Deadline::after(budget),
+    )
+    .map(|geometry| WindowGeometry::new(Arc::new(geometry)))
 }
 
 /// Why a window that was asked for its controls offers none.

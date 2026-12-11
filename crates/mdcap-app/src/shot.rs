@@ -12,7 +12,7 @@ use mdcap_capture::{
     BackgroundThread, Capture, ClipboardError, Clock, Display, EarlyKeys, Event, FrozenPixels,
     HiddenSurfaces, KeyFrameError, LiveFrame, Notice, Overlay, Snapshot, Tile, Wake, Warm,
     activation_count, display_bounds,
-    elements::{ElementFreeze, ScanLimits},
+    elements::{ElementFreeze, GEOMETRY_BUDGET, ScanLimits, window_geometry},
     foreground, input_tick, next_event, publish_clipboard, tick_now,
 };
 use mdcap_clip::{formats::Formats, pixels::Pixels};
@@ -1406,6 +1406,16 @@ fn take(
                         }
                         _ => {}
                     }
+                    // Which window the freeze shows where, worked out before the first
+                    // paint and within its budget. Out of time, the window list alone
+                    // decides and no controls are offered.
+                    let key_elements = metadata_read
+                        .then(|| {
+                            timed_geometry(&request, "key", |budget| {
+                                ElementFreeze::new(clock, capture.share(), &metadata, budget)
+                            })
+                        })
+                        .flatten();
                     let picked = interact(
                         &mut overlay,
                         &mut aim,
@@ -1430,8 +1440,7 @@ fn take(
                             stored_id,
                             live_workers,
                             live_enabled: !options.no_gpu,
-                            key_elements: metadata_read
-                                .then(|| ElementFreeze::new(clock, capture.share(), &metadata)),
+                            key_elements,
                         },
                     );
                     aim.close_elements();
@@ -1701,8 +1710,19 @@ fn interact(
                 .is_some();
             match live.advance(overlay, &outputs, durable, live_workers, wake) {
                 Ok(true) => {
+                    if let Some(sample) = live.refrozen() {
+                        // A new frozen picture: its own window list and geometry, worked
+                        // out as the first freeze's were, and no controls. A sample frozen
+                        // on Tab always has its stacking record.
+                        let geometry = sample.stacking.as_ref().and_then(|stacking| {
+                            timed_geometry(request, "refreeze", |budget| {
+                                window_geometry(&sample.windows, stacking, &outputs, budget)
+                            })
+                        });
+                        aim.refrozen(sample.windows.clone(), geometry);
+                    }
                     if live.transparent() {
-                        aim.close_elements();
+                        aim.picture_live();
                         request.log(format!(
                             "Live capture active at {elapsed} ms from the first frame"
                         ));
@@ -1869,6 +1889,32 @@ fn interact(
             return Ok(picked(Action::Quiet, false, aim, &live, &outputs));
         }
         paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+    }
+}
+
+/// Works out a frozen picture's window geometry within [`GEOMETRY_BUDGET`] on the overlay
+/// thread, and logs how long it took. Out of time it gives `None`: the window list alone
+/// then decides whole-window picks, and that picture offers no controls.
+fn timed_geometry<T>(
+    request: &Requests<'_>,
+    picture: &str,
+    build: impl FnOnce(Duration) -> Option<T>,
+) -> Option<T> {
+    let started = Instant::now();
+    let built = build(GEOMETRY_BUDGET);
+    request.log(geometry_log(picture, started.elapsed(), built.is_some()));
+    built
+}
+
+fn geometry_log(picture: &str, took: Duration, built: bool) -> String {
+    let line = format!("elements geometry={picture} us={}", took.as_micros());
+    if built {
+        line
+    } else {
+        format!(
+            "{line} over the {} ms budget: whole windows from the window list, no controls",
+            GEOMETRY_BUDGET.as_millis()
+        )
     }
 }
 
@@ -3421,6 +3467,19 @@ fn remove_uncommitted_exact(directory: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_says_how_long_the_window_geometry_took_and_what_running_out_means() {
+        assert_eq!(
+            geometry_log("key", Duration::from_micros(1234), true),
+            "elements geometry=key us=1234"
+        );
+        assert_eq!(
+            geometry_log("refreeze", Duration::from_micros(8012), false),
+            "elements geometry=refreeze us=8012 over the 8 ms budget: \
+             whole windows from the window list, no controls"
+        );
+    }
 
     #[test]
     #[ignore = "requires a visible fixture on the laptop's unlocked interactive desktop"]

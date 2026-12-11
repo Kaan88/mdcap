@@ -1623,6 +1623,20 @@ pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
     window_snapshot(bounds, at, root_hit, None)
 }
 
+/// The window picks and the stacking record from one enumeration, as [`Snapshot::read`]
+/// reads them, for a picture frozen in live mode.
+pub(crate) fn stacked_windows(bounds: Rect) -> (Vec<Window>, Stacking) {
+    let mut visual = Vec::new();
+    let windows = window_snapshot(bounds, Pt::default(), HWND::default(), Some(&mut visual));
+    (
+        windows,
+        Stacking {
+            bounds,
+            windows: visual,
+        },
+    )
+}
+
 fn window_snapshot(
     bounds: Rect,
     at: Pt,

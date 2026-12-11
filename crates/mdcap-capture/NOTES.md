@@ -32,10 +32,30 @@ overhang.
 
 All of this is in `ElementFreeze::index()`, which `ElementFreeze::new` works
 out on the spot from the three lists: plain computation that asks Windows
-nothing, has no deadline and cannot fail. Whole windows, `W` and snapping are
-therefore in force from the overlay's first paint and never depend on the
-scan. If the scan cannot start, ends without a report or runs out of time,
-windows are offered exactly the same and controls are simply absent.
+nothing, on the overlay thread before its first paint. Whole windows, `W` and
+snapping are therefore in force from the overlay's first paint and never depend
+on the scan. If the scan cannot start, ends without a report or runs out of
+time, windows are offered exactly the same and controls are simply absent.
+
+The computation has a hard budget, `GEOMETRY_BUDGET` (8 ms), read inside its
+loops (`geometry::Deadline`: the clock on every window and on every 32nd cut).
+With 128 picks against up to 4096 recorded windows it could otherwise delay
+the overlay. When the budget runs out, `ElementFreeze::new` returns `None` and
+that freeze has no geometry and no scan: aiming picks from `Metadata::windows`
+alone (`Aim::listed_target_at`: no occlusion by windows that are no picks, no
+maximised clipping, no snapping) and no control is offered. The overlay logs
+`elements geometry=key us=N` either way, with the reason when it ran out.
+
+The window geometry (`WindowGeometry`) and the controls (`ElementIndex`) are
+held apart by `Aim`. The controls belong to the first freeze only and end with
+live mode (`Aim::picture_live`), which drops the geometry too: the live desktop
+is not a frozen picture. A refreeze (`Tab` in live mode) asks the live worker
+for its frames with `LiveCapture::sample_to_freeze`, which reads the window
+list afresh with its stacking record once the frames are retained.
+`elements::window_geometry` works that out as above, under the same budget
+(logged as `elements geometry=refreeze us=N`), and `Aim::refrozen` installs the
+list and the geometry. Whole-window picks after a refreeze are covered and cut
+as on the first freeze, and edges snap; no scan runs and no control is offered.
 
 ### Scope
 
@@ -66,7 +86,7 @@ shown inside the outline.
 
 If the overlay repaints a display from another source (`Aim::picture_replaced`
 calls `ElementIndex::picture_replaced`), the controls of the windows on that
-display are dropped for good. Live mode and a refreeze end element detection.
+display are dropped for good. Live mode and a refreeze end control detection.
 
 ### The scan
 
@@ -107,6 +127,16 @@ thread. Its reports change only the control offers:
 
 One scan runs at a time process-wide; a second `start` is refused, not queued.
 The slot is given back before the scan's end can be observed.
+
+The deadlines of preparation are cooperative: the SDR query
+(`Warm::sdr_outputs`) asks before each DXGI output, but a DXGI call itself
+cannot be interrupted. A call that never returns keeps the watchdog, and with
+it the process's scan slot, for good. Every later freeze of that process then
+offers whole windows only, which is safe. A start refused while the slot has
+been held for longer than a scan's limits (preparation plus the overall
+deadline) says so: the log line reads `elements not started: The element scan
+slot has been held for N ms, longer than a scan's M ms limit: a call is stuck`
+instead of `An element scan is still running`.
 Dropping the scan cancels preparation and outstanding work. A stalled provider
 thread keeps its slot until COM returns and holds only a weak reference to the
 frozen bitmap. Depth 16, 256 control-view nodes per window, 1024 pieces per
@@ -167,13 +197,16 @@ the same.
   still offered there, and has been that outline for 64 ms by the press's own
   message time. The 64 ms run from the paint that first showed this target in
   place of a different one; hiding and showing the same outline (a press and
-  release, `Esc`) does not restart them.
+  release, `Esc`) does not restart them. Showing the live desktop does
+  (`Shown::Live` clears the record): after a refreeze the same outline is over
+  a new picture.
 - Any other press with no selection up takes the whole window the freeze
-  shows under the press (`window_target_at`). With a selection up, a click outside it
-  only clears it. No hit test is made on mouse-up.
-- `ElementIndex::snap` moves a dragged point only onto visible stretches of
-  window and control edges, each with its own span; the snapped point lies on
-  every stretch it snapped to.
+  shows under the press (`window_target_at`). With a selection up, a click
+  outside it only clears it, also on the live desktop, where otherwise a press
+  takes the listed window under it. No hit test is made on mouse-up.
+- `WindowGeometry::snap` moves a dragged point only onto visible stretches of
+  window and (first freeze only) control edges, each with its own span; the
+  snapped point lies on every stretch it snapped to.
 
 ### Laptop fixture
 

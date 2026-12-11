@@ -1,10 +1,13 @@
 //! Deterministic element streams for application tests without a desktop, and the
 //! fixture windows for the laptop's real-desktop test.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc::Sender,
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
+    time::Duration,
 };
 
 use mdcap_model::geom::Rect;
@@ -12,7 +15,7 @@ use mdcap_model::geom::Rect;
 pub use super::fixture::{LiveFixture, Scenario, with_live_fixture};
 use super::{
     ElementBatch, ElementIndex, ElementScan, FreezeId, Reason, ScanEvent, ScanLimits, Withdrawal,
-    geometry::{FreezeGeometry, append_pieces},
+    geometry::{Deadline, FreezeGeometry, append_pieces},
     next_freeze,
     worker::{WorkerPermit, occupy_scan_slot},
 };
@@ -60,13 +63,33 @@ pub fn stream_under(
     build(covers, windows, None, displays)
 }
 
-fn build(
-    covers: Vec<Rect>,
-    windows: Vec<Window>,
-    clip: Option<Rect>,
-    displays: Vec<Rect>,
-) -> (ElementScan, Feed) {
-    let freeze = next_freeze();
+/// The stacking record [`stream_under`] freezes with: the covers in front, as windows
+/// that are no picks, then the windows, all of them plain.
+pub fn stacking_under(covers: &[Rect], windows: &[Window], displays: &[Rect]) -> Stacking {
+    record(covers, windows, None, displays)
+}
+
+/// The index [`ElementFreeze::new`](super::ElementFreeze::new) gives a freeze of these
+/// windows with these covers in front, worked out within `budget`. `None` when it would
+/// take longer.
+pub fn index_within(
+    covers: &[Rect],
+    windows: &[Window],
+    displays: &[Rect],
+    budget: Duration,
+) -> Option<ElementIndex> {
+    let geometry = FreezeGeometry::new(
+        next_freeze(),
+        windows.to_vec(),
+        &stacking_under(covers, windows, displays),
+        displays,
+        &Deadline::after(budget),
+    )?;
+    geometry.admit(displays);
+    Some(ElementIndex::new(Arc::new(geometry)))
+}
+
+fn record(covers: &[Rect], windows: &[Window], clip: Option<Rect>, displays: &[Rect]) -> Stacking {
     let record = |identity, rect| VisualWindow {
         identity,
         rect,
@@ -74,7 +97,7 @@ fn build(
         plain: true,
         clip,
     };
-    let stacking = Stacking {
+    Stacking {
         bounds: displays
             .iter()
             .copied()
@@ -90,8 +113,25 @@ fn build(
                     .map(|window| record(window.identity, window.rect)),
             )
             .collect(),
-    };
-    let geometry = FreezeGeometry::new(freeze, windows.clone(), &stacking, &displays);
+    }
+}
+
+fn build(
+    covers: Vec<Rect>,
+    windows: Vec<Window>,
+    clip: Option<Rect>,
+    displays: Vec<Rect>,
+) -> (ElementScan, Feed) {
+    let freeze = next_freeze();
+    let stacking = record(&covers, &windows, clip, &displays);
+    let geometry = FreezeGeometry::new(
+        freeze,
+        windows.clone(),
+        &stacking,
+        &displays,
+        &Deadline::after(Duration::from_secs(3600)),
+    )
+    .expect("a test freeze has time to work out its geometry");
     geometry.admit(&displays);
     let geometry = Arc::new(geometry);
     let (scan, send, canceled) = ElementScan::test_stream();

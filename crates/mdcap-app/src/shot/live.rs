@@ -75,7 +75,7 @@ impl LiveAim {
             }
             View::Live => {
                 if let Some(service) = &self.service {
-                    self.view = View::Freezing(service.sample(displays.to_vec()));
+                    self.view = View::Freezing(service.sample_to_freeze(displays.to_vec()));
                 }
             }
             View::Freezing(_) => self.view = View::Live,
@@ -171,6 +171,14 @@ impl LiveAim {
                 .map_err(|restore| format!("{error}; restore frozen overlay: {restore}"))?;
         }
         Err(error)
+    }
+
+    /// The sample frozen on `Tab` when that is the picture on screen.
+    pub(super) fn refrozen(&self) -> Option<&LiveSample> {
+        match &self.view {
+            View::Refrozen(sample) => Some(sample),
+            _ => None,
+        }
     }
 
     pub(super) fn frames(&self) -> Option<&[LiveFrame]> {
@@ -317,6 +325,7 @@ mod tests {
         let frame = Arc::new(LiveSample {
             frames: Vec::new(),
             windows: Vec::new(),
+            stacking: None,
         });
         live.view = View::Refrozen(Arc::clone(&frame));
         live.toggle(&[]);
@@ -346,6 +355,7 @@ mod tests {
                 rounded: Some(rounded),
                 pass_through: None,
             }],
+            stacking: None,
         });
         let result = picture(
             PickedPicture::Refrozen(Arc::clone(&sample)),

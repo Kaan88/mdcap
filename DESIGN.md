@@ -362,16 +362,21 @@ live mode is cut from the live frame by the window's outline at that moment.
   when the pointer moves: a part found later shows at the next move, never by itself. A click takes
   the outline when the press was certainly aimed at it: the outline covers the press, is still
   offered, and has been that outline for 64 ms by the time of the press. Hiding and showing
-  the same outline (a press and release, `Esc`) does not restart that time. Any other click
+  the same outline (a press and release, `Esc`) does not restart that time; live mode does, as
+  the outline after a refreeze is over a new picture. Any other click
   takes the whole window the freeze shows under the press, and nothing where there is none or
   where that window has since moved. With a selection up there is no outline, and a click
-  outside the selection only clears it. `W` takes the whole window under the pointer. There
+  outside the selection only clears it, on the live desktop too. Which window shows where is
+  worked out when the picture is frozen, by the key or by `Tab` in live mode, within 8 ms on
+  the overlay's thread; when that runs out, whole windows come from the window list alone
+  (a window in front that is no pick does not hide the one behind, a maximised window is not
+  cut to its monitor) and parts are not offered. The log gives the time either way. `W` takes the whole window under the pointer. There
   is no stepping from a part out to its panel or window with the wheel or by holding still. A
   drag draws a rectangle instead.
 - **Snapping:** a dragged corner snaps to window and element edges within 8 pixels, but only to
   the stretch of an edge that can be seen: the snapped point lies on that stretch, not on its
-  extension past a corner, behind another window or off the displays. This works on the frozen
-  picture from the key, from its first paint, and not in live mode or after a refreeze. `Ctrl` held turns it off (not `Alt`: the application underneath keeps the keyboard, and
+  extension past a corner, behind another window or off the displays. This works on a frozen
+  picture, from the key's first paint or a refreeze's, and not in live mode. `Ctrl` held turns it off (not `Alt`: the application underneath keeps the keyboard, and
   a lone `Alt` would open its menu bar and close a menu that is open).
 - **Keys while selecting** (read without focus, see [Keys without focus](#keys-without-focus)):
   arrows move the selection by one pixel, `Shift`+arrows resize it, `Ctrl` makes the step ten;
@@ -1759,6 +1764,8 @@ private for resident and child together. This cost awaits the owner's acceptance
 | mdcap is not running when the key is pressed | Windows' own tool answers if its binding was left on; otherwise nothing. A scheduled task restarts mdcap after a crash (open question 9) |
 | Element scan cannot read a window's whole tree, cannot verify a control, cannot start, or hits its 100 ms window or 450 ms overall deadline | The window remains pickable whole, and the log says why it offers no parts. Each eligible window is visited once. |
 | A window has moved, changed size, been hidden or gone when the element scan looks | The frozen window remains pickable whole and its control offers are withdrawn |
+| Working out which window a frozen picture shows where takes more than 8 ms | Whole windows come from the window list alone and no parts are offered for that picture; the log gives the time |
+| A display query in the element scan's preparation never returns | That scan keeps the process's one scan slot, so any later screenshot in the same process offers whole windows only; the log says the slot has been held past the scan's limits |
 | A protected window or the secure desktop | Black, as Windows makes it; the notice explains |
 
 ## Spikes: what must be proved first

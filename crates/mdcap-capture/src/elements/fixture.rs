@@ -17,6 +17,8 @@ use windows::{
     core::w,
 };
 
+use std::time::Duration;
+
 use mdcap_model::geom::Rect;
 
 use super::{
@@ -207,7 +209,10 @@ pub fn with_live_fixture(scenario: Scenario, check: impl FnOnce(LiveFixture<'_>)
             source: Default::default(),
             metadata_us: [0; 3],
         };
-        let mut freeze = ElementFreeze::new(clock, frozen.share(), &metadata);
+        // The fixture tests the scan, not the budget: give the geometry all the time it needs.
+        let mut freeze =
+            ElementFreeze::new(clock, frozen.share(), &metadata, Duration::from_secs(1))
+                .expect("the fixture's window geometry within a second");
         freeze.fixture = Some(identity);
 
         // After the freeze and before any scan, one button moves.
