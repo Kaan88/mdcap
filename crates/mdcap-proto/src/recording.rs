@@ -49,8 +49,8 @@ pub fn sound_notice(warning: &str) -> SoundNotice {
 /// The headline for an application sound warning, or `None` for any other warning.
 pub fn application_sound_notice(warning: &str) -> Option<&'static str> {
     use mdcap_model::recording::{
-        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
-        APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_LATE,
+        APPLICATION_SOUND_PENDING, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
     };
     [
         (

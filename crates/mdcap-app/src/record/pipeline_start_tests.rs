@@ -362,11 +362,7 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
     if codec == RecordingCodec::H264 {
         // No codec check of any kind stands between H.264 and its gate.
         assert_eq!(opened, [RecordingCodec::H264]);
-        assert!(
-            settled - preparing < deadline,
-            "{}",
-            settled - preparing
-        );
+        assert!(settled - preparing < deadline, "{}", settled - preparing);
         assert_eq!(av1_inputs.load(Ordering::Acquire), 0);
         assert!(pipeline.video_warnings.is_empty());
     } else {

@@ -58,6 +58,7 @@
 "crates/mdcap-mux/src/fragment_tests.rs","mdcap-mux","--lib","fragment::tests::ffprobe_reads_the_written_files","1","ffprobe","0","",""
 "crates/mdcap-mux/src/movie_tests.rs","mdcap-mux","--lib","movie::tests::ffprobe_preserves_legacy_h264_composition_delay_when_rewriting","1","ffprobe","0","",""
 "crates/mdcap-mux/src/sink_tests.rs","mdcap-mux","--lib","sink::tests::ffprobe_reads_a_paused_finish_with_a_video_timing_boundary","1","ffprobe","0","",""
+"crates/mdcap-mux/src/avc_recording_tests.rs","mdcap-mux","--lib","fragment::avc_recording_tests::decoded_h264_pixels_are_identical_in_progressive_and_recovered_files","1","ffmpeg ffprobe","0","",""
 "crates/mdcap-recorder-ipc/src/lib.rs","mdcap-recorder-ipc","--lib","tests::survival_probe_picker","1","","0","Picker child of the existing process survival assertion",""
 "crates/mdcap-recorder-ipc/src/lib.rs","mdcap-recorder-ipc","--lib","tests::survival_probe_recorder","1","","0","Recorder child of the existing process survival assertion",""
 "crates/mdcap-recorder-ipc/src/lib.rs","mdcap-recorder-ipc","--lib","tests::launcher_probe_parent","1","","0","Parent fixture of the recorder process isolation assertion",""

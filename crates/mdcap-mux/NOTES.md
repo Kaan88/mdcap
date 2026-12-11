@@ -18,7 +18,14 @@ unit is preceded by its four-byte big-endian length. Frames 0, 3 and 6 are IDRs.
 transfer code is 0. Tests verify SPS syntax round trips on these bytes and on controlled
 HRD, cropping and scaling-list cases. FFprobe reports sRGB, BT.709 primaries and matrix,
 and limited range in recovered and progressive clips. FFmpeg's decoded frame hashes match
-the original Annex B stream.
+the original Annex B stream. That decoded check is its own test
+(`decoded_h264_pixels_are_identical_in_progressive_and_recovered_files`). It is ignored in
+the ordinary suite, fails when FFmpeg or FFprobe cannot be run, and has a row with both
+tools in `scripts/live-batch-tests.csv`. The sample-level comparison runs everywhere.
+
+The AV1 key fixture is also the reference for the key frame check: its frame header (frame
+IDs, one tile, 14 bytes) is read to its end, and every shortening of its frame OBU is
+refused.
 
 The public entry points are documented in `src/lib.rs`. The S4 tests used compressed output from the GeForce RTX 4070 Ti SUPER's three Media Foundation encoders and stereo output from Microsoft's AAC encoder. The recorder kept its own journal of timestamps and clean-point flags. The checks below compare the files with that journal, FFprobe, FFmpeg and the Media Foundation source reader. [Measured runs and reproduction command](../../spikes/s4-encoder/REPORT.md#muxer-against-the-real-encoder)
 

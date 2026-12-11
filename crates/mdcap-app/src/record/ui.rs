@@ -245,8 +245,8 @@ fn format_size(bytes: u64) -> String {
 }
 fn sound_warning_label(status: &Status) -> &'static str {
     use mdcap_model::recording::{
-        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
-        APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_LATE,
+        APPLICATION_SOUND_PENDING, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
     };
 
     match status.sound_warning.as_deref() {
@@ -372,8 +372,18 @@ fn control_points(width: i32, height: i32, scale: i32, confirm: bool, pause: boo
     })
 }
 
-unsafe fn publish_control_points(hwnd: HWND, width: i32, height: i32, scale: i32, confirm: bool, pause: bool) {
-    for (name, value) in CONTROL_PROPERTIES.into_iter().zip(control_points(width, height, scale, confirm, pause)) {
+unsafe fn publish_control_points(
+    hwnd: HWND,
+    width: i32,
+    height: i32,
+    scale: i32,
+    confirm: bool,
+    pause: bool,
+) {
+    for (name, value) in CONTROL_PROPERTIES
+        .into_iter()
+        .zip(control_points(width, height, scale, confirm, pause))
+    {
         // SAFETY: a property on our own window; the value is a number, not a handle to free.
         let _ = unsafe { SetPropW(hwnd, name, Some(HANDLE(value as *mut _))) };
     }
@@ -1602,15 +1612,29 @@ mod tests {
     #[test]
     fn published_control_points_hit_the_buttons_they_name() {
         let unpack = |value: usize| (((value - 1) & 0xffff) as i32, ((value - 1) >> 16) as i32);
-        for (width, height, dpi) in [(650, 44, 96), (975, 66, 144), (300, 132, 96), (480, 396, 288)] {
+        for (width, height, dpi) in [
+            (650, 44, 96),
+            (975, 66, 144),
+            (300, 132, 96),
+            (480, 396, 288),
+        ] {
             let [stop, discard, pause] = control_points(width, height, dpi, false, true);
             let (x, y) = unpack(stop);
-            assert_eq!(action_at(x, y, dpi, width, height, None, Some(Action::Pause)), Some(Action::Stop));
+            assert_eq!(
+                action_at(x, y, dpi, width, height, None, Some(Action::Pause)),
+                Some(Action::Stop)
+            );
             let (x, y) = unpack(discard);
-            assert_eq!(action_at(x, y, dpi, width, height, None, Some(Action::Pause)), Some(Action::Discard));
+            assert_eq!(
+                action_at(x, y, dpi, width, height, None, Some(Action::Pause)),
+                Some(Action::Discard)
+            );
             if pause != 0 {
                 let (x, y) = unpack(pause);
-                assert_eq!(action_at(x, y, dpi, width, height, None, Some(Action::Pause)), Some(Action::Pause));
+                assert_eq!(
+                    action_at(x, y, dpi, width, height, None, Some(Action::Pause)),
+                    Some(Action::Pause)
+                );
             }
             // No Pause offered: nothing is published for it.
             assert_eq!(control_points(width, height, dpi, false, false)[2], 0);

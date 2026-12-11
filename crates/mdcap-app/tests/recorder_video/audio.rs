@@ -2336,6 +2336,28 @@ fn check_codec(
     }
 }
 
+/// The hash of every decoded picture of the first video stream, in order. With `limit`,
+/// decoding stops after that many pictures (a killed file ends in a torn fragment).
+fn picture_hashes(path: &Path, limit: Option<usize>) -> Vec<String> {
+    let mut ffmpeg = media_tool("ffmpeg.exe");
+    ffmpeg
+        .args(["-v", "error", "-xerror", "-threads", "1", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0"]);
+    if let Some(limit) = limit {
+        ffmpeg.args(["-frames:v", &limit.to_string()]);
+    }
+    let output = ffmpeg
+        .args(["-fps_mode", "passthrough", "-f", "framehash", "-"])
+        .output()
+        .unwrap();
+    checked(output)
+        .lines()
+        .filter(|line| line.starts_with("0,"))
+        .map(|line| line.rsplit_once(',').unwrap().1.trim().to_owned())
+        .collect()
+}
+
 fn live_codec(codec: mdcap_model::recording::Codec, ffmpeg_name: &str, entry: &[u8; 4]) {
     let display = mdcap_capture::displays()
         .unwrap()
@@ -2381,35 +2403,17 @@ fn live_codec(codec: mdcap_model::recording::Codec, ffmpeg_name: &str, entry: &[
             assert!(index.whole_end >= durable.durable.bytes);
             assert!(video.end_100ns() >= 600_000_000);
             // Decode the original killed file up to the last complete fragment before repair.
-            let hashes = checked(
-                media_tool("ffmpeg.exe")
-                    .args(["-v", "error", "-xerror", "-threads", "1", "-i"])
-                    .arg(&part)
-                    .args([
-                        "-map",
-                        "0:v:0",
-                        "-frames:v",
-                        &video.samples.len().to_string(),
-                        "-fps_mode",
-                        "passthrough",
-                        "-f",
-                        "framehash",
-                        "-",
-                    ])
-                    .output()
-                    .unwrap(),
-            );
-            assert_eq!(
-                hashes.lines().filter(|line| line.starts_with("0,")).count(),
-                video.samples.len()
-            );
+            let killed = picture_hashes(&part, Some(video.samples.len()));
+            assert_eq!(killed.len(), video.samples.len());
             let prefix = recorder.root.join("killed-prefix.mp4");
             io::copy(
                 &mut File::open(&part).unwrap().take(index.whole_end),
                 &mut File::create(&prefix).unwrap(),
             )
             .unwrap();
-            // The prefix must decode before recovery. The recovered clip must keep that same end.
+            // The prefix must decode before recovery, to the pictures of the killed file.
+            // The recovered clip must keep that same end.
+            assert!(picture_hashes(&prefix, None) == killed, "prefix pictures");
             check_codec(&prefix, video, ffmpeg_name, entry, false);
             check_av(
                 &prefix,
@@ -2434,6 +2438,15 @@ fn live_codec(codec: mdcap_model::recording::Codec, ffmpeg_name: &str, entry: &[
                 movie.video().unwrap().end_100ns(),
                 index.movie.video().unwrap().end_100ns()
             );
+            // Recovery keeps every picture as it was: the same hashes in the same order.
+            let recovered = picture_hashes(&path, None);
+            assert_eq!(recovered.len(), killed.len());
+            if let Some(at) = (0..killed.len()).find(|&at| recovered[at] != killed[at]) {
+                panic!(
+                    "picture {at} differs after recovery: {} before, {} after",
+                    killed[at], recovered[at]
+                );
+            }
             (path, movie)
         } else {
             recorder.request(Command::SetDesired {

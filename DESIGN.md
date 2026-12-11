@@ -579,10 +579,13 @@ keeping a reference in view.
   choice between Windows.Graphics.Capture and DXGI duplication is **pending** the step-0
   measurements now running (2026-12-05).
 - **Codec:** AV1, HEVC and H.264 use Media Foundation's hardware encoders with constant
-  quality and a bit-rate ceiling. The recorder probes the capture adapter and tests AV1 or
-  HEVC startup and the actual encoder's first captured key before admitting either track.
-  An unavailable or failed encoder falls back to H.264
-  SDR, with the reason on the bar. If H.264 cannot start, mdcap reports the error. See spike S4.
+  quality and a bit-rate ceiling. The codec is settled while the recording is still being
+  prepared, before the bar says it is recording: AV1 or HEVC has to return a usable first
+  key picture from a streaming encoder within two seconds. If it does not, or the encoder is
+  unavailable, the take is prepared as H.264 SDR and the bar shows the reason. The file, the
+  sound and the take's clock start only after that, so a fallback loses and repeats nothing.
+  H.264 starts without any such check. If H.264 cannot start, mdcap reports the error. See
+  spike S4.
   The shared application delay-loads Media Foundation. Screenshots can start on Windows N.
   The recorder and recording editor check for the Media Feature Pack before using media codecs
   and show **Media Feature Pack required** if it is absent.

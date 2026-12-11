@@ -215,8 +215,69 @@ fn sample_sps(bytes: &[u8], track: &movie::Track, index: usize) -> Vec<Vec<u8>> 
     avc::access_unit(&annex_b).sps
 }
 
+/// The recovered prefix and the progressive rewrite of the same hardware-encoded take,
+/// next to the encoder's own stream. The paths are in the returned directory.
+struct HeadlessClips {
+    _temp: TestDir,
+    original: std::path::PathBuf,
+    /// Each clip with the number of pictures it holds.
+    clips: [(std::path::PathBuf, usize); 2],
+}
+
 #[test]
-fn headless_h264_keeps_identical_pixels_in_progressive_and_recovered_files() {
+fn headless_h264_keeps_identical_samples_in_progressive_and_recovered_files() {
+    headless_clips();
+}
+
+/// The same files decoded: the pictures of the encoder's stream, hash for hash, and the
+/// colour a player reads. It needs FFmpeg and FFprobe and fails without them: the live
+/// batch lists it with those tools and reports it as skipped where they are missing.
+#[test]
+#[ignore = "requires ffmpeg and ffprobe on PATH"]
+fn decoded_h264_pixels_are_identical_in_progressive_and_recovered_files() {
+    let (probe, ffmpeg) = (
+        required_tool("ffprobe", "MDCAP_TEST_FFPROBE"),
+        required_tool("ffmpeg", "MDCAP_TEST_FFMPEG"),
+    );
+    let HeadlessClips {
+        _temp,
+        original,
+        clips,
+    } = headless_clips();
+    let before = decoded_hashes(&ffmpeg, &original);
+    assert_eq!(before.len(), 9);
+    assert!(before.windows(2).all(|pair| pair[0] != pair[1]));
+    for (clip, count) in &clips {
+        let fields = command_output(
+            std::process::Command::new(&probe)
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=color_transfer,color_primaries,color_space,color_range",
+                    "-of",
+                    "default=nw=1",
+                ])
+                .arg(clip),
+        );
+        for field in [
+            "color_transfer=iec61966-2-1",
+            "color_primaries=bt709",
+            "color_space=bt709",
+            "color_range=tv",
+        ] {
+            assert!(
+                fields.lines().any(|line| line == field),
+                "{clip:?}: {fields}"
+            );
+        }
+        assert_eq!(decoded_hashes(&ffmpeg, clip), before[..*count]);
+    }
+}
+
+fn headless_clips() -> HeadlessClips {
     let parts = headless_avc_units();
     assert_eq!(parts.len(), 9);
     let initial = avc::access_unit(parts[0]).sps;
@@ -307,51 +368,20 @@ fn headless_h264_keeps_identical_pixels_in_progressive_and_recovered_files() {
 
     let original = temp.path().join("original.h264");
     std::fs::write(&original, parts.concat()).unwrap();
-    if let (Some(probe), Some(ffmpeg)) = (
-        media_tool("ffprobe", "MDCAP_TEST_FFPROBE"),
-        media_tool("ffmpeg", "MDCAP_TEST_FFMPEG"),
-    ) {
-        let before = decoded_hashes(&ffmpeg, &original);
-        assert_eq!(before.len(), 9);
-        assert!(before.windows(2).all(|pair| pair[0] != pair[1]));
-        for (clip, count) in [(&recovered_path, 6), (&progressive_path, 9)] {
-            let fields = command_output(
-                std::process::Command::new(&probe)
-                    .args([
-                        "-v",
-                        "error",
-                        "-select_streams",
-                        "v:0",
-                        "-show_entries",
-                        "stream=color_transfer,color_primaries,color_space,color_range",
-                        "-of",
-                        "default=nw=1",
-                    ])
-                    .arg(clip),
-            );
-            for field in [
-                "color_transfer=iec61966-2-1",
-                "color_primaries=bt709",
-                "color_space=bt709",
-                "color_range=tv",
-            ] {
-                assert!(
-                    fields.lines().any(|line| line == field),
-                    "{clip:?}: {fields}"
-                );
-            }
-            assert_eq!(decoded_hashes(&ffmpeg, clip), before[..count]);
-        }
+    HeadlessClips {
+        _temp: temp,
+        original,
+        clips: [(recovered_path, 6), (progressive_path, 9)],
     }
 }
 
-fn media_tool(tool: &str, variable: &str) -> Option<std::ffi::OsString> {
-    let explicit = std::env::var_os(variable);
-    let path = explicit.clone().unwrap_or_else(|| tool.into());
+/// The tool named by `variable`, or `tool` on the path. A test that needs it fails when it
+/// cannot be run: it never passes by leaving its checks out.
+fn required_tool(tool: &str, variable: &str) -> std::ffi::OsString {
+    let path = std::env::var_os(variable).unwrap_or_else(|| tool.into());
     match std::process::Command::new(&path).arg("-version").output() {
-        Ok(output) if output.status.success() => Some(path),
-        Err(error) if explicit.is_none() && error.kind() == std::io::ErrorKind::NotFound => None,
-        other => panic!("cannot run {tool}: {other:?}"),
+        Ok(output) if output.status.success() => path,
+        other => panic!("this test requires {tool} ({variable} or the path): {other:?}"),
     }
 }
 

@@ -578,5 +578,12 @@
     "lines": [
       "windows_x86_64_msvc@0.52.6|lib/windows.0.52.0.lib|©7"
     ]
+  },
+  {
+    "reason": "Contributor instruction about file headers and the pattern of a packaging check, in a crate that only the muxer's MP4 parser tests enable.",
+    "lines": [
+      "zerocopy@0.8.66|AGENTS.md|copyright header with the",
+      "zerocopy@0.8.66|ci/check_packaging.sh|SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0 OR MIT */' \\"
+    ]
   }
 ]

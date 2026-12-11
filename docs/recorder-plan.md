@@ -355,12 +355,47 @@ v1 omits these items that DESIGN.md or FEATURES.md list for M3; each needs the o
 The recorder uses the selected hardware Media Foundation codec on the capture adapter.
 It caches codec registration per adapter LUID and WDDM driver version when Windows supplies
 the version. Size, rate, profile and NV12 or P010 input are negotiated for each take.
-AV1 and HEVC first pass a streaming probe. The recording encoder must then produce a usable
-key from a captured picture while both tracks are held. If either stage fails, the recorder
-tries H.264 SDR with a fresh first capture and reports the cause on the bar. Video and audio
-open at the successful picture's shared gate. If H.264 fails, the recording reports an error
-without publishing an incompatible sample entry. H.264 at 60 remains
-the default until the planned AV1 switch.
+H.264 at 60 remains the default until the planned AV1 switch.
+
+### Startup and fallback
+
+The codec is settled during media preparation (`record/startup.rs`), while the recorder
+still reports `Starting`. Nothing of the take exists yet: no MP4 writer, no file, no sound
+gate and no timeline.
+
+- **AV1 and HEVC** have to return a usable key picture from a streaming transform within
+  two seconds (`SETTLE_DEADLINE`). The transform is fed the converter's startup picture
+  again at every frame interval for as long as it takes input, because an asynchronous
+  transform may need several inputs before its first output. Outputs are taken on every
+  turn. A key request that comes back as an ordinary picture is repeated on a later
+  input. A key is usable when the take's writer accepts it as a first sample: the headers
+  parse, they agree with the colour the file will state, and the picture is whole.
+- When that fails, or the encoder is missing or refuses the format, the take is prepared
+  as **H.264 SDR** and the bar shows the reason. When H.264 cannot be opened either, the
+  recording reports that error.
+- **H.264**, chosen or as the fallback, is opened and nothing more: no probe and no
+  first-key gate. Its start is the start of the H.264-only recorder.
+
+Only then are the writer and the take's one file created. The worker reports `StartReady`
+after that, so `Running` is never published while the codec is open. Admission then starts
+the same way for every codec: the gate is the moment of `start`, the capture and the sound
+start on it, pictures are fed continuously and a missed key request is retried. A late
+first picture does not move the gate. Since nothing exists before the codec is settled, a
+fallback has nothing to undo, and it cannot lose or repeat sound or pictures or leave a
+second file. The recording encoder is a fresh transform with nothing in flight, so its
+first picture is requested as a key exactly as for H.264.
+
+After the gate there is no fallback. An encoder that fails during a take ends the take as
+a failure with its durable prefix kept, as it always has for H.264.
+
+One path publishes `Running` before preparation, as it does on main: a followed window
+that was minimized while the take was prepared is prepared when the user resumes it. The
+gate, the bar's time and the file still start only after the codec is settled.
+
+A driver that refuses a media type carrying the sRGB transfer function does not cost
+H.264: the encoder is negotiated again on a fresh transform with the media types of the
+H.264-only recorder (BT.709 transfer, no codec transfer control). The NV12 samples are the
+same and the muxer writes the colour description of the SPS either way.
 
 The current picker reads its saved choices from `record-choices.txt` in the library root.
 Set `codec=av1`, `codec=hevc`, or `codec=h264`, and `keep_hdr=on` or `keep_hdr=off`.
@@ -375,7 +410,9 @@ uses 10-bit Main. The MP4 carries `colr` (`nclx`), `mdcv` from the DXGI display'
 and luminance limits, and `clli` with unknown MaxCLL and MaxFALL. DXGI's peak and full-frame
 values are panel limits. Computing content light levels would require measuring the take.
 A display in SDR mode or without readable mastering data uses the SDR path with its own
-bar warning. On any Keep HDR take, a detected HDR-mode change stops admission and finishes
+bar warning. The colour to record, that warning and the mode a later change is measured
+against all come from one reading of the display, so a switch during preparation is seen
+as a change. On any Keep HDR take, a detected HDR-mode change stops admission and finishes
 through the normal safe stop. The bar reports why. SDR retains the desktop's sRGB code values
 and asks Media Foundation to signal sRGB with limited-range BT.709 primaries and matrix.
 An explicit colour conflict blocks AV1 or HEVC publication. H.264 and BGRA8 followed-window
@@ -390,7 +427,21 @@ sets and writes the same SPS to `avcC`. When a syntax check fails, it logs the f
 keeps the encoder SPS. MP4 colour follows a known, shared SPS description when available.
 When a later SPS conflicts with the initial colour tag, the disk worker durably retires
 that tag before writing affected sample data. Recovery and progressive rewriting preserve
-the result. [In-band AVC parameter sets](https://www.w3.org/TR/mse-byte-stream-format-isobmff/).
+the result. The tag is written only by a writer whose consumer applies such edits
+(`with_colour_edits`, which the recorder's output sets). A consumer that only appends the
+returned bytes gets no `colr` box, so none can go stale.
+
+An alternative_transfer_characteristics SEI names the transfer function a decoder should
+prefer over the VUI. In recorded H.264 it is made to say sRGB along with the SPS, and an
+SEI unit that cannot be read whole is left out of the sample. Where the SPS could not be
+rewritten, the `colr` box stays only if the SEI agrees with it. In HEVC, and in H.264
+outside the recorder's sRGB path, such a message that contradicts the file is a colour
+conflict and an unreadable SEI is an error: at startup that is a fallback with its reason. [In-band AVC parameter sets](https://www.w3.org/TR/mse-byte-stream-format-isobmff/).
+
+An HEVC parameter set is taken only with a whole, valid two-byte header (layer 0 and a
+nonzero temporal ID). A malformed one is an error. An AV1 sync sample has to hold a whole
+shown key frame: its frame header is read to its end and its tile groups have to cover
+every tile in order, so a key cut at an OBU boundary is refused.
 
 The same fragment and recovery paths handle `avc1/avcC`, `avc3/avcC`, `hvc1/hvcC` and `av01/av1C`.
 New video fragments begin at independently decodable keys. A take uses one sample description,

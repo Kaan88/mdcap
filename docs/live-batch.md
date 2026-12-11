@@ -319,7 +319,9 @@ and the folder that ordinary `mdcap-app` starts create there, and nothing else.
 
 The three SDR rows require FFmpeg, FFprobe, and one active render endpoint. They assert the
 requested codec, decode through the last whole fragment before recovery, and compare the
-recovered end with the killed prefix. They use R15's compositor-stamped flash and
+recovered end with the killed prefix. The decoded pictures of the killed file, of its
+whole-fragment prefix and of the recovered clip have to be the same hashes in the same
+order. They use R15's compositor-stamped flash and
 render-clock click, with a 20 ms tolerance. A codec fallback fails that codec's evidence row.
 
 Both HDR-scoped assertions are selected individually in R26. Without `-DesignHardware`,
