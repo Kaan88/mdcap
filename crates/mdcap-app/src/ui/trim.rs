@@ -9,12 +9,11 @@
 //! of the frame after it, or the end of the clip), so the picture on screen when `O` is
 //! pressed stays in the clip.
 //!
-//! # Seams for R24 and R25
+//! # Who reads the range
 //!
-//! - R24 (sound muted outside the kept range) reads [`Trim::range`] through
-//!   `Transport::kept`, one place, and asks [`Range::contains`] for a position.
-//! - R25 (export) reads the same range and adds the Export button (a disabled placeholder
-//!   stands in the title row now).
+//! - Sound outside the kept range is muted: `Transport::kept` reads [`Trim::range`] in one
+//!   place and asks [`Range::contains`] for a position.
+//! - Export reads the same range.
 //!
 //! # `cuts.txt`
 //!

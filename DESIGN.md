@@ -8,6 +8,25 @@ the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit (
 this document adds beyond those choices were accepted as a whole on 2026-12-04; what was not
 selected is under [Future, maybe](#future-maybe) and is not designed here.
 
+### Release scope (first release)
+
+The first release is screenshots as they work today plus basic H.264 recording. What is built
+but not offered stays in the code for later releases; only the way in is closed, so nothing a
+user can reach fails or says "Not built yet":
+
+- Delayed capture: no "Capture after 5 seconds" tray item; `delay:N` and `preset:Name` are
+  refused as modes in `keys.txt` (the row is reported as not registered, like any bad row) and
+  in `--capture`.
+- Screenshot overlay: the keys of unbuilt tools (O, A, E, D, H, N, B, G, M, U, I, K, Delete,
+  Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Ctrl+Z, Ctrl+Y, Shift+A, Shift+F, Shift+I, Shift+X) are
+  still swallowed but do nothing; S, P, R and T do nothing there and are the recording picker's
+  sound, pointer, rate and countdown keys. Typing a size still works; a first `x` is ignored.
+- Recording is H.264 without HDR. `record-choices.txt` entries for AV1, HEVC or Keep HDR load
+  as H.264 / off, and the recorder's wire parser answers a request for them with
+  `unsupported`. Existing HEVC and AV1 clips still play and recover.
+- `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
+  as pinned.
+
 **M1 snapshot, draft 3, 2026-12-04. The spikes have been run, and M1 is
 built and works end to end:** the tray program `mdcap.exe` (icon, native menu, hotkeys, the
 standby child) and the `mdcap-app shot` capture child (GDI copy on the key, frozen overlay,
@@ -24,8 +43,8 @@ the per-user library. Completion copies the clip to Videos and opens it in the t
 The recording editor plays with sound (the output device's clock leads the picture), seeks,
 saves one kept range (`cuts.txt`) and exports MP4. The default-instance route has a laptop
 acceptance stage in [Live batch](docs/live-batch.md#product-recording-route).
-Unbuilt keys and menu items say
-"not built yet". The pure crates are listed under
+Unbuilt keys do nothing and unbuilt menu items are absent (see
+[Release scope](#release-scope-first-release)). The pure crates are listed under
 [Crates](#crates). Statements about how Windows behaves that the
 spikes measured on the owner's PC say so and give the number; the others are still from
 documentation and experience. The spikes' results and what is left of them are under

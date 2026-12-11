@@ -2,7 +2,7 @@
 
 The M5 codec role and its Save As and trim integration are described in the [codec notes](../mdcap-codec/NOTES.md).
 
-The shot role serves one capture. In standby it prints Ready and waits on stdin before creating a window, a bitmap, a font, a painter or a device. The existing v1 protocol uses stdin and stdout. The resident can start it with no test flags, or supply them with MDCAP_TEST_ARGS. This variable accepts whitespace-separated flags and double-quoted paths and requires --no-clipboard plus explicit library and folder overrides. The direct --mode and --after entry point still works. Use `ui --open ID [--library DIR]` to open a recording. Valid `pin --add` requests print “not built yet” and exit successfully.
+The shot role serves one capture. In standby it prints Ready and waits on stdin before creating a window, a bitmap, a font, a painter or a device. The existing v1 protocol uses stdin and stdout. The resident can start it with no test flags, or supply them with MDCAP_TEST_ARGS. This variable accepts whitespace-separated flags and double-quoted paths and requires --no-clipboard plus explicit library and folder overrides. The direct --mode and --after entry point still works. Use `ui --open ID [--library DIR]` to open a recording. The `pin` role is not available in this version: it prints “pin is not available in this version” and exits with status 1.
 
 ## Review fixes
 
@@ -18,7 +18,7 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 
 When registered successfully, the overlay swallows Esc, Shift+Esc, Alt+F4, Enter, Ctrl+C, Ctrl+Shift+C, Ctrl+S, Ctrl+Shift+S, F, Shift+F, W, Backspace, X, 0–9, Space, arrows, Tab, L, O, S, P, A, C, R, E, D, H, T, N, B, G, M, U, I, K, Delete, Ctrl+P, Ctrl+T, Ctrl+E, Ctrl+A, Ctrl+Z, Ctrl+Y, Shift+A, Shift+I and Shift+X. Arrows and Space also register with Shift, Ctrl and Ctrl+Shift. Space is read as a held move modifier, Shift constrains the drag and Ctrl suspends snapping. A lone Alt goes to the underlying program.
 
-Unsupported shortcuts show “Not built yet”. Digits 1–9 also begin typed size input, as the preset keys and literal size entry share those keys. X adds a separator to a size in progress and gives the unbuilt Redact shortcut a tooltip when used alone. Any other key still goes to the application underneath. A registration conflict is logged and Windows retains that key’s existing routing.
+Shortcuts of unbuilt features are swallowed and do nothing; they show no hint. Digits 1–9 begin typed size input. X adds a separator to a size in progress and is ignored when it would be the first character. Any other key still goes to the application underneath. A registration conflict is logged and Windows retains that key’s existing routing.
 
 ## Library transactions
 

@@ -318,6 +318,12 @@ and the folder that ordinary `mdcap-app` starts create there, and nothing else.
 
 ### Codec recording rows
 
+**H.264-only release.** The AV1, HEVC and HDR10 rows below, and
+`record::tests::live_forced_codec_fallback_records_h264_with_sound_from_the_gate` (it requests
+HEVC), are marked skipped in `scripts/live-batch-tests.csv` (the `Exclude` column) because the
+recorder now answers a request for those formats with `unsupported`. Only `audio::live_codec_h264`
+runs. Remove the `Exclude` entries when the codecs return.
+
 | Exact test | Hardware | Evidence |
 |---|---|---|
 | `audio::live_codec_av1` | AV1 hardware MFT | Finished MP4, then a 60-second take killed during recording. |

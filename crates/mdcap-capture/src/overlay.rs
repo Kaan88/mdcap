@@ -1049,7 +1049,7 @@ unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
 }
 
 /// The labels of the keys the recording picker reads as its own (S, P, R, T): the screenshot
-/// overlay reserves these keys for features not built, and the picker matches the same labels.
+/// overlay swallows these keys and does nothing with them, and the picker matches the same labels.
 pub const HINT_SOUND: &str = "Scrolling";
 pub const HINT_POINTER: &str = "Pointer layer";
 pub const HINT_RATE: &str = "Rectangle annotation";

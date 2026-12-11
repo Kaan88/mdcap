@@ -64,24 +64,10 @@ fn main() {
         }
         #[cfg(windows)]
         Some(mdcap_proto::args::UI) => ui::exit(ui::run(args.collect())),
-        Some(mdcap_proto::args::PIN) => {
-            eprintln!("not built yet");
-            match (args.next(), args.next(), args.next()) {
-                (Some(flag), Some(id), None)
-                    if flag == "--add"
-                        && id
-                            .to_str()
-                            .and_then(mdcap_model::ids::CaptureId::parse)
-                            .is_some() =>
-                {
-                    mdcap_proto::exit::OK
-                }
-                _ => mdcap_proto::exit::BAD_ARGUMENTS,
-            }
-        }
+        Some(mdcap_proto::args::PIN) => pin_role(),
         #[cfg(not(windows))]
         Some(mdcap_proto::args::RECORD) => {
-            eprintln!("not built yet");
+            eprintln!("record is not available on this platform");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
         #[cfg(windows)]
@@ -99,6 +85,13 @@ fn main() {
     std::process::exit(status);
 }
 
+/// The `pin` role is not part of this version: nothing starts it (no capture ends as pinned), and
+/// started by hand it says so and fails whatever its arguments.
+fn pin_role() -> i32 {
+    eprintln!("pin is not available in this version");
+    mdcap_proto::exit::FAILED
+}
+
 /// Whether a role announces itself as foreground work the moment its process starts.
 ///
 /// The cleaner never does. The screenshot role announces in `shot::run` instead, because a
@@ -109,6 +102,14 @@ fn announces_at_start(role: Option<&str>) -> bool {
         role,
         Some(mdcap_proto::args::CLEAN | mdcap_proto::args::SHOT)
     )
+}
+
+#[cfg(test)]
+mod pin_tests {
+    #[test]
+    fn the_pin_role_fails_as_not_available() {
+        assert_eq!(super::pin_role(), mdcap_proto::exit::FAILED);
+    }
 }
 
 #[cfg(all(test, windows))]
