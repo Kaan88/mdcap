@@ -113,7 +113,7 @@ struct Take {
 
 impl Take {
     fn new(root: &Root, data: Option<&[u8]>) -> (Self, StartedRecording) {
-        let copy = crate::CopyDestination::new(root.0.join("exports"), "take-{n}".into())
+        let copy = crate::CopyDestination::decide(root.0.join("exports"), "take-{n}".into())
             .unwrap()
             .record();
         let lease = start_recording(

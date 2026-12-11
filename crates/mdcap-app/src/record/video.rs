@@ -70,7 +70,6 @@ pub(super) struct Worker {
     inputs: mpsc::Sender<Input>,
     thread: Option<thread::JoinHandle<()>>,
     done: mpsc::Receiver<()>,
-    settings_seen: Arc<AtomicBool>,
 }
 
 enum Input {
@@ -165,15 +164,12 @@ impl Worker {
         let wake = inputs.clone();
         let (finished, done) = mpsc::channel();
         let root = root.to_owned();
-        let settings_seen = Arc::new(AtomicBool::new(false));
-        let session_settings_seen = Arc::clone(&settings_seen);
         let thread = thread::Builder::new()
             .name("record-video".into())
             .spawn(move || {
                 Session {
                     root,
                     settings,
-                    settings_seen: session_settings_seen,
                     identity: mdcap_capture::process_identity().ok(),
                     target: None,
                     recording: None,
@@ -202,7 +198,6 @@ impl Worker {
             inputs,
             thread: Some(thread),
             done,
-            settings_seen,
         })
     }
 
@@ -256,7 +251,6 @@ fn recorder_exit_releases_a_worker_stuck_in_native_io() {
     let (release, blocked) = mpsc::channel();
     let (finished, done) = mpsc::channel();
     let worker = Worker {
-        settings_seen: Arc::new(AtomicBool::new(false)),
         inputs,
         thread: Some(thread::spawn(move || {
             let _ = blocked.recv();
@@ -297,9 +291,6 @@ fn fingerprintless_display_requires_unambiguous_bounds() {
 }
 
 impl Effects for Worker {
-    fn require_settings_file(&mut self) {
-        self.settings_seen.store(true, Ordering::Release);
-    }
     fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch {
         self.dispatch_with_application(selection, effect, None)
     }
@@ -326,7 +317,6 @@ impl Effects for Worker {
 struct Session {
     root: PathBuf,
     settings: Option<(io::Result<mdcap_settings::Store>, Option<String>)>,
-    settings_seen: Arc<AtomicBool>,
     identity: Option<(u32, u64)>,
     target: Option<PreparedTarget>,
     recording: Option<StartedRecording>,
@@ -566,35 +556,35 @@ impl Session {
                     }
                     PreparedSource::Display { .. } => None,
                 };
+                // The folder copy is decided here, once, from settings that leave no doubt,
+                // and recorded with the recording: the folder is made now and identified, and
+                // whatever publishes the copy later goes by that record alone.
                 let copy = self.settings.as_ref().and_then(|(store, instance)| {
                     let destination = store
                         .as_ref()
-                        .map_err(|error| io::Error::other(error.to_string()))
+                        .map_err(ToString::to_string)
                         .and_then(|store| {
-                            crate::folder_copy::load(
-                                store,
-                                true,
-                                self.settings_seen.load(Ordering::Acquire),
-                            )
+                            crate::folder_copy::plan(store, true, None, || {
+                                if instance.is_some() {
+                                    Ok(self.root.join("exports"))
+                                } else {
+                                    mdcap_library::recordings_folder()
+                                }
+                            })
                         })
-                        .and_then(|loaded| {
-                            self.settings_seen
-                                .fetch_or(loaded.present(), Ordering::Release);
-                            crate::folder_copy::resolve(
-                                &loaded.settings.folder_copy,
-                                true,
-                                None,
-                                || {
-                                    if instance.is_some() {
-                                        Ok(self.root.join("exports"))
-                                    } else {
-                                        mdcap_library::recordings_folder()
-                                    }
-                                },
-                            )
+                        .and_then(|plan| {
+                            plan.target
+                                .map(|target| {
+                                    mdcap_library::CopyDestination::decide(
+                                        target.folder,
+                                        target.template,
+                                    )
+                                    .map_err(|error| error.to_string())
+                                })
+                                .transpose()
                         });
                     match destination {
-                        Ok(plan) => plan.destination,
+                        Ok(destination) => destination,
                         Err(error) => {
                             crate::completion::log(&self.root, &format!("Folder copy: {error}"));
                             crate::completion::notify_uncertain(instance.as_deref());

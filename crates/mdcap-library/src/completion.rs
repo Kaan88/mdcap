@@ -343,7 +343,39 @@ fn collect_pending(
 /// recorder. `stem` is the file name without `.mp4`, and nothing in the folder is replaced.
 /// Only the holder of the library's [`ExportLock`] can carry out a journal obligation or
 /// legacy `export.pending` marker.
+///
+/// The destination is the decision recorded when the recording was taken. Before anything
+/// is created in it, the folder must still be the directory that decision identified; when
+/// it is not (another disk under the same letter, a folder deleted and made again, a volume
+/// that is away) nothing is created and the export stays owed, with the recording in the
+/// library.
 pub fn export_recording(
+    lock: &ExportLock,
+    root: &Path,
+    directory: &Path,
+    id: CaptureId,
+    destination: &crate::CopyDestination,
+    stem: &str,
+    space: &dyn FreeSpace,
+) -> io::Result<ExportOutcome> {
+    export_with(
+        lock,
+        root,
+        directory,
+        id,
+        &destination.folder,
+        Some(destination.identity()),
+        stem,
+        space,
+        stable_identity,
+        LOCK_WAIT,
+        |_| Ok(()),
+    )
+}
+
+/// The export to a plain path, for tests of everything but the destination's identity.
+#[cfg(test)]
+pub(crate) fn export_unverified(
     lock: &ExportLock,
     root: &Path,
     directory: &Path,
@@ -358,12 +390,18 @@ pub fn export_recording(
         directory,
         id,
         destination,
+        None,
         stem,
         space,
         stable_identity,
         LOCK_WAIT,
         |_| Ok(()),
     )
+}
+
+/// A folder's identity for [`crate::CopyDestination`].
+pub(crate) fn folder_identity(path: &Path) -> io::Result<Identity> {
+    directory_identity(path)
 }
 
 // The test seams (identity, wait, checkpoint) are what take this past seven arguments.
@@ -374,6 +412,7 @@ fn export_with(
     directory: &Path,
     id: CaptureId,
     destination: &Path,
+    expected: Option<Identity>,
     stem: &str,
     space: &dyn FreeSpace,
     identity: fn(&File) -> Option<Identity>,
@@ -494,7 +533,24 @@ fn export_with(
     let mut intent = if let Some(intent) = intent {
         intent
     } else {
-        fs::create_dir_all(&destination)?;
+        match expected {
+            // The folder was created when the recording was taken. It is not created
+            // again here: what stands at the path now must be that directory.
+            Some(expected) => {
+                if !destination_available(&destination, Some(expected)) {
+                    completion_log(
+                        root,
+                        &format!(
+                            "{id}: {} is not the folder chosen when the recording was taken; \
+                             kept in the library, the folder copy stays owed",
+                            destination.display()
+                        ),
+                    );
+                    return Ok(ExportOutcome::DeferredDestination);
+                }
+            }
+            None => fs::create_dir_all(&destination)?,
+        }
         let shared = space.same_volume(root, &destination);
         let margin = if shared {
             START_FREE_BYTES

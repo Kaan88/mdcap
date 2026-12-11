@@ -467,7 +467,7 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
 #[test]
 fn replayed_recovery_spawns_a_detached_completion_that_exports() {
     let root = Library::new();
-    let copy = CopyDestination::new(root.path.join("exports"), "confirmed-{n}".into()).unwrap();
+    let copy = CopyDestination::decide(root.path.join("exports"), "confirmed-{n}".into()).unwrap();
     let take = take_with_copy(&root.path, FIXTURE, 10, &copy.record());
     let id = take.id;
     take.release();
@@ -478,7 +478,13 @@ fn replayed_recovery_spawns_a_detached_completion_that_exports() {
         mdcap_library::pending_recovery_offers(&root.path).unwrap()[0].0,
         id
     );
-    assert!(!root.path.join("exports").exists());
+    // The folder was made when the take's copy was decided; nothing is in it yet.
+    assert_eq!(
+        std::fs::read_dir(root.path.join("exports"))
+            .unwrap()
+            .count(),
+        0
+    );
 
     // The real helper calls completion::spawn and immediately drops the process handle.
     assert_recovered(&root.startup(), id);
@@ -488,7 +494,7 @@ fn replayed_recovery_spawns_a_detached_completion_that_exports() {
 #[test]
 fn startup_retries_a_finished_recording_with_only_a_journal_obligation() {
     let root = Library::new();
-    let copy = CopyDestination::new(root.path.join("exports"), "confirmed-{n}".into()).unwrap();
+    let copy = CopyDestination::decide(root.path.join("exports"), "confirmed-{n}".into()).unwrap();
     let take = take_with_copy(&root.path, FIXTURE, 10, &copy.record());
     let id = take.id;
     let close = mdcap_library::CloseReport {

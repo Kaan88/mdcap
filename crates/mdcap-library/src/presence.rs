@@ -103,6 +103,42 @@ fn announce_as(scope: &OsStr, kinds: &[&str]) -> Foreground {
     Foreground(None)
 }
 
+/// The announcement a process makes for its whole life, kept here so that it can be
+/// withdrawn for a moment ([`withdraw_process`]).
+static PROCESS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Announce this process as foreground work until it ends. Never blocks or fails.
+pub fn announce_process() {
+    use std::sync::atomic::Ordering;
+    let mut made = announce();
+    let Some(handle) = made.0.take() else {
+        return;
+    };
+    if PROCESS
+        .compare_exchange(0, handle.0 as isize, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // Already announced: this second handle is not needed.
+        // SAFETY: the handle was just created here and is closed once.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+/// Withdraw this process's own announcement, for a cleanup pass its user asked for from
+/// this very process. Every other role's announcement stands, so a capture or a recording
+/// in progress still holds the cleaner back. Call [`announce_process`] again afterwards.
+pub fn withdraw_process() {
+    let handle = PROCESS.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if handle != 0 {
+        // SAFETY: the handle was stored by `announce_process` and is closed once.
+        unsafe {
+            let _ = CloseHandle(HANDLE(handle as *mut _));
+        }
+    }
+}
+
 /// Whether any foreground role of this user is announced. Unknown counts as yes.
 pub fn active() -> bool {
     active_in(&scope())

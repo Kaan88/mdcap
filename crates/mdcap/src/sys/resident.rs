@@ -71,10 +71,10 @@ use crate::args::Request;
 use crate::icon;
 use crate::keys::{self, Held, RowState};
 use crate::menu::{self, Command, Item, MenuState};
-use crate::take::{Effect, RecordAction, Take};
 use crate::recovery::{Balloon, Balloons};
 use crate::standby::{Action, ChildId, Event, Role, Shot, Standby};
 use crate::status::Status;
+use crate::take::{Effect, RecordAction, Take};
 use crate::takeover;
 
 /// The tray icon's callback message.
@@ -127,7 +127,11 @@ thread_local! {
 }
 
 fn wake_editor_waiters() {
-    EDITOR_WAITERS.with(|waiters| for signal in waiters.borrow_mut().drain(..) { let _ = signal.set(); });
+    EDITOR_WAITERS.with(|waiters| {
+        for signal in waiters.borrow_mut().drain(..) {
+            let _ = signal.set();
+        }
+    });
 }
 
 fn begin_quit() -> bool {
@@ -279,8 +283,17 @@ struct App {
     settings_loaded: bool,
     settings_present: bool,
     settings_warning: bool,
-    takeover_trusted: bool,
-    startup_trusted: bool,
+    /// Follows the settings file into the registry, off this thread. Only the default
+    /// instance has one.
+    windows: Option<super::settings::Worker>,
+    /// The worker's last verified report.
+    profile: Option<super::settings::Profile>,
+    /// What was last logged about the Windows settings, so a retried pass is logged once.
+    windows_said: String,
+    /// Whether the Windows capture keys may be registered: the worker verified the takeover.
+    capture_keys: bool,
+    /// The answer to a tray command, shown once no other box is open.
+    decided: Option<Decided>,
     hotkey_ids: Vec<i32>,
     next_hotkey: i32,
     paused: bool,
@@ -318,6 +331,14 @@ struct App {
     editor_block_noticed: bool,
 }
 
+/// The worker's answer to a tray command: what it was ("takeover", "restore"), the lines
+/// written or why not, and the outcome of restarting Explorer when that was asked for.
+type Decided = (
+    &'static str,
+    Result<Vec<String>, String>,
+    Option<Result<(), String>>,
+);
+
 /// The resident.
 pub struct Resident;
 
@@ -328,6 +349,8 @@ impl Resident {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+        // Looked for before this process creates its log or anything else.
+        let prior_state = super::prior_state();
         let mut log = Log::new(config.log.clone());
         log.line(&format!(
             "start: pid {} keys={} app={}",
@@ -350,11 +373,17 @@ impl Resident {
         };
         let profile_settings =
             config.instance.is_none() && !config.keys_given && config.recovery_library.is_none();
-        if profile_settings
-            && let Err(error) = super::registry::resume_restore(&super::backup_path())
-        {
-            log.line(&format!("Restore Windows keys: {error}"));
-        }
+        let windows = if profile_settings {
+            match super::settings::Worker::start(prior_state) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    log.line(&format!("Windows settings worker: {error}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let settings_sub = if config.instance.is_none() || config.recovery_library.is_some() {
             super::settings::Subscription::start(
                 mdcap_settings::Store::for_run(
@@ -425,8 +454,12 @@ impl Resident {
             settings_loaded: false,
             settings_present: false,
             settings_warning: false,
-            takeover_trusted: false,
-            startup_trusted: false,
+            windows,
+            profile: None,
+            windows_said: String::new(),
+            // A named or test resident changes nothing in Windows and holds its own keys.
+            capture_keys: !profile_settings,
+            decided: None,
             next_hotkey: 1,
             paused: false,
             standby: Standby::new(),
@@ -615,6 +648,7 @@ fn run_loop() -> i32 {
 fn service() {
     with_app(|a| {
         a.poll_settings();
+        a.poll_windows();
         a.poll_children();
         a.poll_recovery();
         a.open_pending_editor();
@@ -625,6 +659,12 @@ fn service() {
         a.wake_ready_editors();
         a.log.flush();
     });
+    // Outside the borrow: the answer to a tray command is a message box.
+    if MODAL_DEPTH.get() == 0
+        && let Some(hwnd) = with_app(|a| a.decided.is_some().then_some(a.hwnd)).flatten()
+    {
+        show_decided(hwnd);
+    }
 }
 
 /// Keeps [`service`] running while a native modal loop holds the thread. Those loops dispatch
@@ -699,6 +739,7 @@ impl App {
         [
             self.standby.deadline(),
             self.settings_sub.deadline(),
+            self.decided.is_some().then(now_ms),
             self.recording.take().deadline(),
             self.record_probe_at,
             waiting.then(|| now_ms().saturating_add(HEARTBEAT_MS)),
@@ -716,7 +757,75 @@ impl App {
             .chain(self.recovery.wait_handles())
             .chain(self.log.wait_handle())
             .chain(self.settings_sub.handles())
+            .chain(self.windows.as_ref().map(super::settings::Worker::handle))
             .collect()
+    }
+
+    /// Take in what the Windows-settings worker reports. Nothing here waits: the worker has
+    /// done the waiting, and this only reads its results.
+    fn poll_windows(&mut self) {
+        let Some(worker) = &self.windows else {
+            return;
+        };
+        for done in worker.poll() {
+            match done {
+                super::settings::Done::Note(line) => self.log.line(&line),
+                super::settings::Done::Profile(Err(error)) => {
+                    // Not verified this time: what was verified last stays in force.
+                    let said = format!("Windows settings: {error}; trying again");
+                    if self.windows_said != said {
+                        self.log.line(&said);
+                        self.windows_said = said;
+                    }
+                }
+                super::settings::Done::Profile(Ok(profile)) => {
+                    use super::settings::Which;
+                    let said = format!(
+                        "{}; {}",
+                        profile.takeover.text(Which::Takeover),
+                        profile.startup.text(Which::Startup)
+                    );
+                    if self.windows_said != said {
+                        self.log.line(&said);
+                        self.windows_said = said;
+                    }
+                    if !profile.takeover.changed.is_empty() {
+                        let text =
+                            "Windows key settings changed. Restart Explorer or sign out and in.";
+                        self.queue_balloon(Balloon {
+                            text: text.into(),
+                            warning: true,
+                            open: None,
+                        });
+                    }
+                    // A pass that could not read the registry leaves the keys as they are.
+                    let holds = if profile.takeover.state.is_ok() {
+                        profile.takeover.holds_keys()
+                    } else {
+                        self.capture_keys
+                    };
+                    self.profile = Some(profile);
+                    if std::mem::replace(&mut self.capture_keys, holds) != holds {
+                        self.register_all("settings");
+                    }
+                }
+                super::settings::Done::Decided {
+                    which,
+                    enabled,
+                    result,
+                    explorer,
+                } => {
+                    let what = match (which, enabled) {
+                        (super::settings::Which::Takeover, true) => "takeover",
+                        (super::settings::Which::Takeover, false) => "restore",
+                        (super::settings::Which::Startup, _) => "startup",
+                    };
+                    let result =
+                        result.and_then(|report| super::settings::console_lines(which, report));
+                    self.decided = Some((what, result, explorer));
+                }
+            }
+        }
     }
 
     fn poll_settings(&mut self) {
@@ -749,54 +858,10 @@ impl App {
         let first = !std::mem::replace(&mut self.settings_loaded, true);
         let effective = loaded.effective(self.settings_loaded.then_some(&self.settings));
         let previous = std::mem::replace(&mut self.settings, effective);
-        let takeover_was_trusted = std::mem::replace(
-            &mut self.takeover_trusted,
-            loaded.trusted("windows_key_takeover"),
-        );
-        let startup_was_trusted = std::mem::replace(
-            &mut self.startup_trusted,
-            loaded.trusted("start_with_windows"),
-        );
-        let takeover_changed =
-            first || previous.windows_key_takeover != self.settings.windows_key_takeover;
-        if self.profile_settings {
-            if self.takeover_trusted && (takeover_changed || !takeover_was_trusted) {
-                match super::settings::takeover(
-                    &self.settings,
-                    !first && takeover_changed,
-                    self.settings_present,
-                ) {
-                    Ok(true) => {
-                        let text =
-                            "Windows key settings changed. Restart Explorer or sign out and in.";
-                        self.log.line(text);
-                        self.queue_balloon(Balloon {
-                            text: text.into(),
-                            warning: true,
-                            open: None,
-                        });
-                    }
-                    Ok(false) => {}
-                    Err(error) => self.log.line(&format!("Windows key settings: {error}")),
-                }
-            }
-            if self.startup_trusted
-                && (first
-                    || !startup_was_trusted
-                    || previous.start_with_windows != self.settings.start_with_windows)
-                && let Err(error) =
-                    std::env::current_exe()
-                        .map_err(|e| e.to_string())
-                        .and_then(|exe| {
-                            super::settings::startup(
-                                self.settings.start_with_windows,
-                                &exe,
-                                self.settings_present,
-                            )
-                        })
-            {
-                self.log.line(&format!("Start at sign-in: {error}"));
-            }
+        // Whatever changed, the worker reads the decisions from the file itself and brings
+        // Windows to them; the capture keys follow its verified report (`poll_windows`).
+        if let Some(worker) = &self.windows {
+            worker.request();
         }
         let keys_changed = !self.external_keys
             && loaded.trusted("keys")
@@ -812,8 +877,6 @@ impl App {
             for note in notes {
                 self.log.line(&note);
             }
-        }
-        if keys_changed || (takeover_changed && self.profile_settings && loaded.trusted("keys")) {
             self.register_all("settings");
         } else if warning_changed {
             self.tray(false);
@@ -833,7 +896,8 @@ impl App {
     fn recover_ended(&mut self) {
         if self.recovery_due && self.recovery.rearm() {
             self.recovery_due = false;
-            self.log.line("recording recovery: run for the ended recorder");
+            self.log
+                .line("recording recovery: run for the ended recorder");
             self.start_recovery();
         }
     }
@@ -921,8 +985,7 @@ impl App {
                     let child = *child;
                     let busy = self.standby.capture_pending();
                     self.change_take(|a| {
-                        a.recording
-                            .picker(|take| take.picker_started(child), busy)
+                        a.recording.picker(|take| take.picker_started(child), busy)
                     });
                 }
                 // Anything else that ends a picker before the recorder owns a take.
@@ -944,18 +1007,10 @@ impl App {
                         // A Stop pressed while this pick waited for its child cancels it at once.
                         let cancel = matches!(shot.mode, Mode::Record | Mode::RecordLastRegion)
                             && !self.recording.take_mut().picker_sent(id).is_empty();
-                        let mut line = if self.settings_present {
-                            ToChild::ShotWithSettings {
-                                mode: shot.mode,
-                                after: shot.after,
-                                hotkey_qpc: shot.qpc,
-                            }
-                        } else {
-                            ToChild::Shot {
-                                mode: shot.mode,
-                                after: shot.after,
-                                hotkey_qpc: shot.qpc,
-                            }
+                        let mut line = ToChild::Shot {
+                            mode: shot.mode,
+                            after: shot.after,
+                            hotkey_qpc: shot.qpc,
                         }
                         .encode();
                         if cancel {
@@ -1192,9 +1247,8 @@ impl App {
             if id == 0 {
                 continue;
             }
-            if !self.settings.windows_key_takeover
-                && super::settings::windows_capture_key(state.row.key)
-            {
+            // The Windows capture keys are held only while the takeover is verified.
+            if !self.capture_keys && super::settings::windows_capture_key(state.row.key) {
                 // SAFETY: any registration being removed belongs to this resident window.
                 unsafe {
                     let _ = UnregisterHotKey(Some(self.hwnd), id);
@@ -1375,7 +1429,8 @@ impl App {
                     }
                 }
                 super::recording::Event::ToggleFailed(error) => {
-                    self.log.line(&format!("recording pause/resume failed: {error}"));
+                    self.log
+                        .line(&format!("recording pause/resume failed: {error}"));
                     self.recording_notice("Could not pause or resume the recording.");
                 }
             }
@@ -1406,7 +1461,8 @@ impl App {
                     self.log.line(&pick_dispatched_line(&mode));
                 }
                 Effect::CancelPick(child) => {
-                    self.log.line(&format!("record: cancel the picker in child {child}"));
+                    self.log
+                        .line(&format!("record: cancel the picker in child {child}"));
                     if let Some(c) = self.child(child) {
                         let _ = c.write(&ToChild::Cancel.encode());
                     }
@@ -1423,11 +1479,12 @@ impl App {
                         // No watcher at all: the answer is "unreachable", now.
                         let exists = !recorder_stopped(self.instance.as_deref());
                         let busy = self.standby.capture_pending();
-                        effects.extend(
-                            self.recording
-                                .take_mut()
-                                .unreachable(exists, busy, None, now_ms()),
-                        );
+                        effects.extend(self.recording.take_mut().unreachable(
+                            exists,
+                            busy,
+                            None,
+                            now_ms(),
+                        ));
                     }
                 }
                 Effect::Notice(text) => self.recording_notice(text),
@@ -1495,7 +1552,8 @@ impl App {
     /// the menu offered, and only by its identity.
     fn end_recording(&mut self, offered: mdcap_proto::recording::ProcessIdentity) {
         if self.recording.take().end_offer() != Some(offered) {
-            self.log.line("record: end recording skipped; the recorder answered or is gone");
+            self.log
+                .line("record: end recording skipped; the recorder answered or is gone");
             return;
         }
         // The recorder is always the configured app executable, whatever its file name: the
@@ -1508,12 +1566,14 @@ impl App {
         };
         match super::single::terminate_identified(offered.pid, offered.created_at, Some(&image)) {
             Ok(()) => {
-                self.log.line(&format!("record: ended recorder pid {}", offered.pid));
+                self.log
+                    .line(&format!("record: ended recorder pid {}", offered.pid));
                 self.ending = Some(offered);
                 self.record_probe_at = Some(now_ms());
             }
             Err(error) => {
-                self.log.line(&format!("record: could not end the recorder: {error}"));
+                self.log
+                    .line(&format!("record: could not end the recorder: {error}"));
                 self.recording_notice("Could not end the recorder. Details are in the log.");
             }
         }
@@ -1884,14 +1944,16 @@ impl App {
                 .iter()
                 .any(|(id, child)| Some(*id) != current && !child.has_exited())
         {
-            self.log.line("quit refused: capture, recording or recovery is still in progress");
+            self.log
+                .line("quit refused: capture, recording or recovery is still in progress");
             return false;
         }
         // Check before touching the standby pipe. A recorder can inherit the job
         // despite breakaway, so tracked children alone cannot establish that it is safe.
         let standby_pid = current.and_then(|id| self.child(id).map(|child| child.pid));
         if !self.job.wait_until_only(standby_pid, 250) {
-            self.log.line("quit refused: another process is still in the capture job");
+            self.log
+                .line("quit refused: another process is still in the capture job");
             return false;
         }
         // Commit to quit before the pipe closes, so an exit here cannot count as a
@@ -1907,14 +1969,19 @@ impl App {
             let stopped = child.close_and_wait(1_000);
             self.log.line(&format!(
                 "quit: idle standby pid {pid} missed its exit deadline; {}",
-                if stopped { "terminated" } else { "still supervised after termination request" }
+                if stopped {
+                    "terminated"
+                } else {
+                    "still supervised after termination request"
+                }
             ));
             if !stopped {
                 return false;
             }
         }
         if !self.job.wait_until_only(None, 250) {
-            self.log.line("quit deferred: the capture job still has a live process");
+            self.log
+                .line("quit deferred: the capture job still has a live process");
             return false;
         }
         true
@@ -1992,7 +2059,11 @@ impl Resident {
     fn show_menu(hwnd: HWND) {
         let Some((mut items, close_ms, recovered, displayed_stop, displayed_toggle, end_offer)) =
             with_app(|a| {
-                let taken = super::backup_path().exists();
+                // "Taken" is whatever the worker last verified as not plainly off.
+                let taken = a
+                    .profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.takeover.state != Ok(crate::owned::State::Off));
                 let edge = a.record_edge();
                 let action = a.recording.action(edge);
                 // The Stop item is bound to the take displayed now, not to whatever the
@@ -2119,9 +2190,17 @@ impl Resident {
         }
         if command == Command::ToggleRecording {
             with_app(|a| {
-                a.recording.dispatch_displayed_toggle(displayed_toggle, |session, selection, desired| {
-                    if let Some(watcher) = &a.watcher { watcher.set_running(super::recording::Stop { session, selection }, desired); }
-                });
+                a.recording.dispatch_displayed_toggle(
+                    displayed_toggle,
+                    |session, selection, desired| {
+                        if let Some(watcher) = &a.watcher {
+                            watcher.set_running(
+                                super::recording::Stop { session, selection },
+                                desired,
+                            );
+                        }
+                    },
+                );
             });
             return;
         }
@@ -2168,7 +2247,9 @@ impl Resident {
             Command::GiveWindowsKeysBack => give_keys_back(hwnd),
             Command::Quit if !on_request(hwnd, Request::Quit, qpc) => {
                 with_app(|a| {
-                    a.recording_notice("Finish the capture, recording or recovery before quitting.");
+                    a.recording_notice(
+                        "Finish the capture, recording or recovery before quitting.",
+                    );
                 });
             }
             _ => {}
@@ -2280,40 +2361,105 @@ fn take_keys(hwnd: HWND) {
         with_app(|a| a.log.line("takeover: cancelled"));
         return;
     }
-    let result = super::settings::change_takeover(true, true);
-    finish_registry(hwnd, "takeover", result, answer == IDYES);
+    send_decision(hwnd, true, answer == IDYES);
+}
+
+/// Hand the user's answer to the worker. Its result is shown by [`show_decided`].
+fn send_decision(hwnd: HWND, enabled: bool, restart: bool) {
+    let sent = with_app(|a| {
+        a.windows
+            .as_ref()
+            .is_some_and(|worker| worker.decide(super::settings::Which::Takeover, enabled, restart))
+    })
+    .unwrap_or(false);
+    if !sent {
+        ask(
+            hwnd,
+            "Not done: the Windows settings are not available in this mdcap.",
+            MB_OK | MB_ICONWARNING,
+        );
+    }
 }
 
 /// The menu's "Give the Windows keys back…".
 fn give_keys_back(hwnd: HWND) {
-    let saved = match super::registry::saved(&super::backup_path()) {
-        Ok(s) => s,
-        Err(e) => {
-            ask(hwnd, &e, MB_OK | MB_ICONWARNING);
-            return;
-        }
-    };
+    // What giving back restores, from the journal the worker last read.
+    if with_app(|a| a.profile.is_none()).unwrap_or(true) {
+        ask(
+            hwnd,
+            "The Windows settings are still being checked. Try again in a moment.",
+            MB_OK | MB_ICONINFORMATION,
+        );
+        return;
+    }
+    let saved: Vec<takeover::Saved> = with_app(|a| {
+        a.profile.as_ref().map(|profile| {
+            profile
+                .takeover
+                .journal
+                .iter()
+                .filter(|entry| entry.step != crate::owned::Step::Restored)
+                .map(|entry| takeover::Saved {
+                    key: entry.key.clone(),
+                    value: entry.value.clone(),
+                    old: entry.original.clone(),
+                })
+                .collect()
+        })
+    })
+    .flatten()
+    .unwrap_or_default();
+    if saved.is_empty() {
+        ask(
+            hwnd,
+            &format!(
+                "mdcap has no record of values to put back. To undo by hand:\n{}",
+                takeover::manual_undo()
+            ),
+            MB_OK | MB_ICONWARNING,
+        );
+        return;
+    }
     let answer = ask(
         hwnd,
-        &takeover::give_back_text(&saved),
+        &format!(
+            "{}\n\nA value that was changed since mdcap set it is left as it is.",
+            takeover::give_back_text(&saved)
+        ),
         MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3,
     );
     if answer != IDYES && answer != IDNO {
         with_app(|a| a.log.line("restore: cancelled"));
         return;
     }
-    let result = super::settings::change_takeover(false, true);
-    finish_registry(hwnd, "restore", result, answer == IDYES);
+    send_decision(hwnd, false, answer == IDYES);
 }
 
-fn finish_registry(hwnd: HWND, what: &str, result: Result<Vec<String>, String>, restart: bool) {
+/// Show the worker's answer to a tray command, once no other box of ours is open.
+fn show_decided(hwnd: HWND) {
+    if BOXES_OPEN.get() != 0 {
+        return;
+    }
+    let Some((what, result, explorer)) = with_app(|a| a.decided.take()).flatten() else {
+        return;
+    };
+    finish_registry(hwnd, what, result, explorer);
+}
+
+fn finish_registry(
+    hwnd: HWND,
+    what: &str,
+    result: Result<Vec<String>, String>,
+    explorer: Option<Result<(), String>>,
+) {
     let mut text = match &result {
+        Ok(lines) if lines.is_empty() => String::from("Nothing had to be changed."),
         Ok(lines) => lines.join("\n"),
         Err(e) => format!("Not done:\n{e}"),
     };
     with_app(|a| a.log.line(&format!("{what}: {}", text.replace('\n', "; "))));
-    if result.is_ok() && restart {
-        match super::registry::restart_explorer() {
+    if let Some(restarted) = explorer {
+        match restarted {
             Ok(()) => text.push_str("\n\nExplorer was restarted."),
             Err(e) => text.push_str(&format!("\n\nExplorer could not be restarted: {e}. Restart it in Task Manager, or sign out and in.")),
         }
@@ -2334,8 +2480,7 @@ fn finish_registry(hwnd: HWND, what: &str, result: Result<Vec<String>, String>, 
                 MB_ICONWARNING
             },
     );
-    // The keys may be free now (or taken by Windows again).
-    with_app(|a| a.register_all(what));
+    // The keys follow the worker's next verified report (`poll_windows`).
 }
 
 fn recorder_stopped(instance: Option<&str>) -> bool {
@@ -2604,7 +2749,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(r) if admits(&r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.
-                    let posted = unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok();
+                    let posted =
+                        unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok();
                     if !posted {
                         REQUESTS.with_borrow_mut(|q| q.pop_back());
                     }
@@ -2689,7 +2835,11 @@ mod tests {
         Child::start_recovery(
             &std::env::current_exe().unwrap(),
             job,
-            &["--ignored", "--exact", &format!("sys::resident::tests::{fixture}")],
+            &[
+                "--ignored",
+                "--exact",
+                &format!("sys::resident::tests::{fixture}"),
+            ],
         )
         .unwrap()
     }
@@ -2716,7 +2866,10 @@ mod tests {
     fn ready_standby() -> App {
         let job = std::sync::Arc::new(Job::new().unwrap());
         let mut standby = Standby::new();
-        assert!(matches!(standby.step(Event::Begin, 0).as_slice(), [Action::Start(1)]));
+        assert!(matches!(
+            standby.step(Event::Begin, 0).as_slice(),
+            [Action::Start(1)]
+        ));
         assert!(standby.step(Event::Ready(1), 1).is_empty());
         App {
             hwnd: HWND::default(),
@@ -2730,8 +2883,11 @@ mod tests {
             settings_loaded: false,
             settings_present: false,
             settings_warning: false,
-            takeover_trusted: false,
-            startup_trusted: false,
+            windows: None,
+            profile: None,
+            windows_said: String::new(),
+            capture_keys: true,
+            decided: None,
             next_hotkey: 1,
             paused: false,
             standby,
@@ -2780,7 +2936,8 @@ mod tests {
         let mut app = ready_standby();
         assert!(app.child(1).unwrap().close_and_wait(5_000));
         app.children.clear();
-        app.children.push((1, standby_fixture(&app.job, "unresponsive_standby_fixture")));
+        app.children
+            .push((1, standby_fixture(&app.job, "unresponsive_standby_fixture")));
         let ready = app.standby.clone();
         app.standby.step(
             Event::Hotkey(Shot {
@@ -2819,7 +2976,10 @@ mod tests {
         assert_eq!(app.standby.word(), "ready");
         app.recovery.acknowledge().unwrap();
         // SAFETY: the test owns this process handle.
-        assert_eq!(unsafe { WaitForSingleObject(process.raw(), 5_000) }, WAIT_OBJECT_0);
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.raw(), 5_000) },
+            WAIT_OBJECT_0
+        );
         // No intervening resident loop turn was needed to reap the recovery worker.
         assert!(app.prepare_quit());
         assert!(!app.recovery.running());
@@ -2925,7 +3085,10 @@ mod tests {
         let depth = Cell::new(0);
         assert!(modal_enter(&depth));
         assert!(!modal_enter(&depth));
-        assert!(!modal_leave(&depth), "the inner loop's end stopped the outer loop's timer");
+        assert!(
+            !modal_leave(&depth),
+            "the inner loop's end stopped the outer loop's timer"
+        );
         assert!(modal_leave(&depth));
         // And again from rest, with three levels.
         assert!(modal_enter(&depth));
@@ -3009,7 +3172,12 @@ mod tests {
         app.recording
             .take_mut()
             .tick(crate::take::UNRESPONSIVE_GRACE_MS, true, false);
-        for wrong in [PathBuf::new(), PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe")] {
+        for wrong in [
+            PathBuf::new(),
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe"),
+        ] {
             app.app = wrong;
             app.end_recording(process);
             assert!(app.ending.is_none());
@@ -3061,7 +3229,10 @@ mod tests {
         app.recovery.acknowledge().unwrap();
         let deadline = now_ms() + 5_000;
         while app.recovery_due {
-            assert!(now_ms() < deadline, "recovery was never run for the ended recorder");
+            assert!(
+                now_ms() < deadline,
+                "recovery was never run for the ended recorder"
+            );
             app.poll_recovery();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -3178,7 +3349,10 @@ mod tests {
         assert!(app.editor_question());
         app.open_pending_editor();
         assert!(app.pending_editors.is_empty());
-        assert_eq!(EDITOR_WAITS_FOR_BOX, "editor: waiting for the open message box");
+        assert_eq!(
+            EDITOR_WAITS_FOR_BOX,
+            "editor: waiting for the open message box"
+        );
     }
 
     #[test]
@@ -3189,7 +3363,10 @@ mod tests {
         // waiter is registered and looked at again once that handler returns.
         assert_eq!(editor_reply(None, || true), 2);
         assert_eq!(editor_reply(None, || false), 0);
-        assert_eq!(editor_reply(Some(true), || panic!("ready tray must not register")), 1);
+        assert_eq!(
+            editor_reply(Some(true), || panic!("ready tray must not register")),
+            1
+        );
     }
 
     #[test]
@@ -3242,7 +3419,10 @@ mod tests {
         assert!(ui.active && ui.timer);
         // The recorder dies with no terminal status. The probe ends the take, and the same
         // comparison that follows a watcher event sees the icon and the timer change.
-        assert!(view.take_mut().probe(|_| false, || panic!("the process is known")));
+        assert!(
+            view.take_mut()
+                .probe(|_| false, || panic!("the process is known"))
+        );
         view.recorder_gone();
         assert_eq!(ui.changes(&view), (true, true));
         assert_eq!(view.action(edge(false)), RecordAction::Start);

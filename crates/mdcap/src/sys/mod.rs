@@ -59,34 +59,31 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Retry the requested Windows setting after a user authorizes it in Settings.
-pub fn retry_windows_setting(takeover: bool) -> Result<(), String> {
-    let store = mdcap_settings::Store::per_user().map_err(|error| error.to_string())?;
-    let loaded = store.load().map_err(|error| error.to_string())?;
-    let field = if takeover {
-        "windows_key_takeover"
-    } else {
-        "start_with_windows"
-    };
-    if !loaded.trusted(field) {
-        return Err(format!("{field}: settings could not be verified"));
-    }
-    if takeover {
-        settings::retry_takeover()
-    } else {
-        let executable = std::env::current_exe()
-            .map_err(|error| error.to_string())?
-            .with_file_name("mdcap.exe");
-        settings::startup(
-            loaded.settings.start_with_windows,
-            &executable,
-            loaded.present(),
-        )
-    }
-}
+pub use settings::{Profile, SetReport, Which, apply as apply_windows_setting, inspect_profile};
 
-pub fn restore_windows_keys_from_settings() -> Result<(), String> {
-    settings::change_takeover(false, true).map(|_| ())
+/// Whether this profile shows any trace of earlier mdcap use, looked for before this process
+/// creates anything. Only a profile with none gets the choices of a new installation
+/// ([`mdcap_settings::Store::initialize_fresh_install`]); when the question cannot be
+/// answered the answer is yes.
+///
+/// Earlier use is: anything in `%LOCALAPPDATA%\mdcap` but the installer's own lock file (a
+/// library, a log, a takeover backup), anything in `%APPDATA%\mdcap` (a key table), or a
+/// `Run` value named mdcap (the old installer's).
+pub fn prior_state() -> bool {
+    let holds_more = |dir: PathBuf, allowed: &[&str]| match std::fs::read_dir(&dir) {
+        Ok(mut entries) => entries.any(|entry| {
+            entry.map_or(true, |entry| {
+                !allowed.iter().any(|name| entry.file_name() == *name)
+            })
+        }),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    holds_more(env_dir("LOCALAPPDATA").join("mdcap"), &["setup.lock"])
+        || holds_more(env_dir("APPDATA").join("mdcap"), &[])
+        || !matches!(
+            registry::read(crate::startup::KEY, crate::startup::NAME),
+            Ok(crate::takeover::Val::Absent)
+        )
 }
 
 /// A folder from an environment variable, or the current folder when it is not set.
@@ -238,21 +235,22 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
     match command {
         Command::ConfigureStartup(enabled) => {
             console();
-            match mdcap_settings::Store::per_user()
-                .and_then(|store| store.update(|settings| settings.start_with_windows = enabled))
+            // The installer runs this before anything else of mdcap has run. On a profile
+            // never used it writes the new installation's choices with this answer among
+            // them; on any other it records this one answer and decides nothing else.
+            let prior = prior_state();
+            if let Err(error) = mdcap_settings::Store::per_user()
+                .and_then(|store| store.initialize_fresh_install(prior, Some(enabled)))
             {
-                Ok(_) => match std::env::current_exe()
-                    .map_err(|error| error.to_string())
-                    .and_then(|exe| settings::startup(enabled, &exe, true))
-                {
-                    Ok(()) => 0,
-                    Err(error) => {
-                        eprintln!("Could not apply the startup choice: {error}");
-                        1
-                    }
-                },
+                eprintln!("Could not save the startup choice: {error}");
+                return 1;
+            }
+            match settings::decide(Which::Startup, enabled)
+                .and_then(|report| settings::console_lines(Which::Startup, report))
+            {
+                Ok(_) => 0,
                 Err(error) => {
-                    eprintln!("Could not save the startup choice: {error}");
+                    eprintln!("Could not apply the startup choice: {error}");
                     1
                 }
             }
@@ -276,12 +274,15 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
                     return 1;
                 }
             };
+            let enabled = command == Command::Takeover;
             let result = if options.setup_gate.is_some() {
-                std::env::current_exe()
-                    .map_err(|error| error.to_string())
-                    .and_then(|exe| settings::uninstall_windows_settings(&exe))
+                settings::uninstall_windows_settings()
+            } else if options.instance.is_none() {
+                settings::decide(Which::Takeover, enabled)
+                    .and_then(|report| settings::console_lines(Which::Takeover, report))
             } else {
-                settings::change_takeover(command == Command::Takeover, options.instance.is_none())
+                settings::explicit(Which::Takeover, enabled)
+                    .and_then(|report| settings::console_lines(Which::Takeover, report))
             };
             print_result(
                 result,

@@ -232,10 +232,8 @@ struct Loaded {
 enum Msg {
     /// The inbox has accepted requests to serve.
     Open,
-    SettingsChanged(settings::Update),
-    SettingsApplied(Result<(), String>),
-    SettingsEdited(settings::EditReply),
-    SettingsWindowsState(String, String),
+    /// A report from one of the Settings page's workers.
+    Settings(settings::Note),
     History(io::Result<mdcap_library::History>),
     /// The Repair library action finished.
     Repaired(Result<mdcap_library::Repair, String>),
@@ -285,9 +283,7 @@ struct CloseProgress {
 
 impl CloseProgress {
     fn can_close(&self, save: &SaveProgress, exporting: bool) -> bool {
-        self.requested
-            && (save.status == SaveStatus::Saved || self.force_trim)
-            && !exporting
+        self.requested && (save.status == SaveStatus::Saved || self.force_trim) && !exporting
     }
 
     fn waiting_for_save(&self, save: &SaveProgress) -> bool {
@@ -1537,7 +1533,8 @@ impl Shell {
             return false;
         }
         if self.exporting.is_some() {
-            self.export_note = Some("Export in progress. Wait for it to finish before closing.".into());
+            self.export_note =
+                Some("Export in progress. Wait for it to finish before closing.".into());
             false
         } else {
             true
@@ -1782,10 +1779,7 @@ fn previous_playable_frame(frames: &Frames, at: i64, skipped: Option<(i64, i64)>
 ///
 /// The error carries `entry`, the load's revision tag. A result without it would look
 /// superseded to the window, which would load again, panic again and never stop.
-fn guarded_load(
-    entry: Option<mdcap_library::HistoryEntry>,
-    f: impl FnOnce() -> Loaded,
-) -> Loaded {
+fn guarded_load(entry: Option<mdcap_library::HistoryEntry>, f: impl FnOnce() -> Loaded) -> Loaded {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Loaded {
         state: State::Error("The capture could not be opened because its loader failed.".into()),
         entry,
@@ -1815,6 +1809,18 @@ fn caption(w: f32, b: WinButton) -> Rect {
         },
     )
 }
+/// Where an export asked for in the editor goes.
+enum ExportTo {
+    /// The recording folder of verified settings (`None`: the system's), named by the
+    /// settings' template.
+    Settings {
+        folder: Option<PathBuf>,
+        template: String,
+    },
+    /// The file the user named in a dialog, because the settings were not certain.
+    Chosen(PathBuf),
+}
+
 impl Shell {
     fn clear_export_result(&mut self) {
         self.export_note = None;
@@ -1849,17 +1855,42 @@ impl Shell {
             Arc::clone(&clip.movie),
             clip.export_name.clone(),
         );
-        let copy = &self.settings.settings.folder_copy;
         let capture = self.shown_from.as_ref().map(|entry| entry.capture.clone());
-        let template = copy.filename_template.clone();
-        let export_folder = copy
-            .recordings_folder
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| {
-                self.instance.as_ref()?;
-                Some(self.root.as_ref().ok()?.join("exports"))
-            });
+        // Where the export goes: the recording folder of settings that were read and leave
+        // no doubt, or a file the user names now. While the settings are still being read,
+        // or are missing or damaged, there is no default to fall back to.
+        let destination = match self.settings.recording_export() {
+            Ok((folder, template)) => {
+                let folder = folder.or_else(|| {
+                    self.instance.as_ref()?;
+                    Some(self.root.as_ref().ok()?.join("exports"))
+                });
+                ExportTo::Settings { folder, template }
+            }
+            Err(why) => {
+                let Some(parent) = reuse::hwnd(cx.window()) else {
+                    return;
+                };
+                match library::choose_export_path(parent, &name) {
+                    Ok(Some(path)) => ExportTo::Chosen(path),
+                    Ok(None) => {
+                        self.export_note = Some(format!(
+                            "Not exported: no folder was chosen, and the recording folder \
+                             is not certain ({why})."
+                        ));
+                        self.export_folder = None;
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    Err(error) => {
+                        self.export_note = Some(error.to_string());
+                        self.export_folder = None;
+                        cx.request_redraw_all();
+                        return;
+                    }
+                }
+            }
+        };
         let validated_end = clip
             .fragmented
             .as_ref()
@@ -1873,13 +1904,29 @@ impl Shell {
         let proxy = self.item_sender(cx);
         std::thread::spawn(move || {
             let result = guarded_export(|| {
-                let folder = export_folder.map_or_else(mdcap_library::recordings_folder, Ok)?;
-                let name = match capture {
-                    Some(capture) => format!(
-                        "{} (trimmed).mp4",
-                        mdcap_library::recording_export_stem_with_template(&capture, &template)?
+                let (folder, name) = match destination {
+                    ExportTo::Settings { folder, template } => (
+                        folder.map_or_else(mdcap_library::recordings_folder, Ok)?,
+                        match capture {
+                            Some(capture) => format!(
+                                "{} (trimmed).mp4",
+                                mdcap_library::recording_export_stem_with_template(
+                                    &capture, &template
+                                )?
+                            ),
+                            None => name,
+                        },
                     ),
-                    None => name,
+                    ExportTo::Chosen(path) => {
+                        let invalid = || io::Error::other("The chosen file has no folder");
+                        (
+                            path.parent().ok_or_else(invalid)?.to_owned(),
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .ok_or_else(invalid)?
+                                .to_owned(),
+                        )
+                    }
                 };
                 export::run_validated(
                     &path,
@@ -2351,10 +2398,9 @@ impl Shell {
         self.history.error = Some("Repairing the library\u{2026}".into());
         let proxy = cx.proxy();
         track_worker(std::thread::spawn(move || {
-            let result =
-                std::panic::catch_unwind(|| repair_with_consent(&root, ask_keep_deleted))
-                    .unwrap_or_else(|_| Err(io::Error::other("the repair failed unexpectedly")))
-                    .map_err(|error| error.to_string());
+            let result = std::panic::catch_unwind(|| repair_with_consent(&root, ask_keep_deleted))
+                .unwrap_or_else(|_| Err(io::Error::other("the repair failed unexpectedly")))
+                .map_err(|error| error.to_string());
             proxy.send(Msg::Repaired(result));
         }));
     }
@@ -2533,7 +2579,7 @@ impl Shell {
 
     fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
         self.transport.pause(cx);
-        self.settings.shown = true;
+        self.settings.opened();
         self.schedule_hotkey_status(cx);
         cx.accessibility_changed();
         cx.request_redraw_all();
@@ -2634,27 +2680,31 @@ impl Shell {
                         let verified = mdcap_library::verify_screenshot_output(&root, &source);
                         let stale = verified.is_err();
                         let result = verified
-                        .map_err(|error| match &job {
-                            Some((path, _)) => {
-                                format!("Save failed for {}: {error}", path.display())
-                            }
-                            None => format!("Copy failed: {error}"),
-                        })
-                        .and_then(|()| match job {
-                            Some((path, replace)) => library::save(&image, &path, &root, replace)
-                                .map(|()| {
-                                    format!(
-                                        "Saved {}",
-                                        path.file_name().unwrap_or_default().to_string_lossy()
-                                    )
-                                })
-                                .map_err(|error| {
+                            .map_err(|error| match &job {
+                                Some((path, _)) => {
                                     format!("Save failed for {}: {error}", path.display())
-                                }),
-                            None => library::copy(&image)
-                                .map(|()| "Copied".into())
-                                .map_err(|error| format!("Copy failed: {error}")),
-                        });
+                                }
+                                None => format!("Copy failed: {error}"),
+                            })
+                            .and_then(|()| match job {
+                                Some((path, replace)) => {
+                                    library::save(&image, &path, &root, replace)
+                                        .map(|()| {
+                                            format!(
+                                                "Saved {}",
+                                                path.file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                            )
+                                        })
+                                        .map_err(|error| {
+                                            format!("Save failed for {}: {error}", path.display())
+                                        })
+                                }
+                                None => library::copy(&image)
+                                    .map(|()| "Copied".into())
+                                    .map_err(|error| format!("Copy failed: {error}")),
+                            });
                         (result, stale)
                     });
                     proxy(Msg::ScreenshotOutput { result, stale });
@@ -2720,27 +2770,8 @@ impl App for Shell {
             msg => msg,
         };
         let state = match msg {
-            Msg::SettingsEdited(reply) => {
-                self.settings.edited(reply);
-                self.apply_appearance(cx, platform::system_is_dark());
-                self.schedule_hotkey_status(cx);
-                cx.accessibility_changed();
-                return;
-            }
-            Msg::SettingsApplied(result) => {
-                self.settings.applied(result);
-                cx.request_redraw_all();
-                cx.accessibility_changed();
-                return;
-            }
-            Msg::SettingsWindowsState(keys, startup) => {
-                self.settings.windows_state(keys, startup);
-                cx.request_redraw_all();
-                cx.accessibility_changed();
-                return;
-            }
-            Msg::SettingsChanged(result) => {
-                self.settings.reload(result);
+            Msg::Settings(note) => {
+                self.settings.note(note);
                 self.schedule_hotkey_status(cx);
                 self.apply_appearance(cx, platform::system_is_dark());
                 cx.accessibility_changed();
@@ -2818,7 +2849,9 @@ impl App for Shell {
                     // title bar, and one fresh load decides what the capture is now: another
                     // picture, a view-only one, or an error. It is not repeated.
                     self.refresh_history(cx);
-                    if let Some(id) = self.id.filter(|_| matches!(self.state, State::Screenshot(_)))
+                    if let Some(id) = self
+                        .id
+                        .filter(|_| matches!(self.state, State::Screenshot(_)))
                     {
                         self.reload(cx, id);
                     }
@@ -3047,10 +3080,10 @@ impl App for Shell {
         // snapshot: one stat instead of a replay and a walk of every capture directory.
         if matches!(event, Event::Focus(true))
             && !self.closing.requested
-            && !self.root.as_ref().is_ok_and(|root| {
-                self.history
-                    .unchanged(mdcap_library::journal_stamp(root))
-            })
+            && !self
+                .root
+                .as_ref()
+                .is_ok_and(|root| self.history.unchanged(mdcap_library::journal_stamp(root)))
         {
             self.refresh_history(cx);
         }
@@ -3090,11 +3123,13 @@ impl App for Shell {
         let restart = self
             .restart_notice
             .then(|| mdcap_proto::RESTART_NOTICE.to_string());
+        let cleanup = self.settings.cleanup_paused();
         if let Some(status) = self
             .output_error
             .as_ref()
             .or(restart.as_ref())
             .or(self.history.error.as_ref())
+            .or(cleanup.as_ref())
         {
             p.text(
                 Face::Ui,
@@ -3722,13 +3757,19 @@ pub(crate) mod tests {
         let mut shell = Shell::new(None, Ok(PathBuf::new()), LIGHT);
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        assert_eq!(shell.admission_gate(Admission::Unanswered, at(0), true, false), Show::Defer);
+        assert_eq!(
+            shell.admission_gate(Admission::Unanswered, at(0), true, false),
+            Show::Defer
+        );
         assert_eq!(
             shell.admission_gate(Admission::Unanswered, at(4_000), true, false),
             Show::Defer
         );
         // An answer in between starts the count again.
-        assert_eq!(shell.admission_gate(Admission::Busy, at(4_500), true, false), Show::Defer);
+        assert_eq!(
+            shell.admission_gate(Admission::Busy, at(4_500), true, false),
+            Show::Defer
+        );
         assert_eq!(
             shell.admission_gate(Admission::Unanswered, at(5_500), true, false),
             Show::Defer
@@ -3760,7 +3801,10 @@ pub(crate) mod tests {
         );
         assert!(shell.restart_notice);
         // The notice stays for the life of the window.
-        assert_eq!(shell.admission_gate(Admission::Admit, now, false, false), Show::Activate);
+        assert_eq!(
+            shell.admission_gate(Admission::Admit, now, false, false),
+            Show::Activate
+        );
         assert!(shell.restart_notice);
     }
 
@@ -4854,7 +4898,8 @@ pub(crate) mod tests {
         }
         let status = cargo
             .args(["--test", "preview_sound_live", "--", "--run-live-r24"])
-            .status().unwrap();
+            .status()
+            .unwrap();
         assert!(status.success(), "live preview test exited with {status}");
     }
 
@@ -5205,7 +5250,10 @@ pub(crate) mod tests {
              loopback minus render click times {tap_offsets:.2?}"
         );
         eprintln!("Seek check: zero queued PCM on restart and no extra click in endpoint loopback");
-        assert!(worst_render <= 20.0, "render-clock A/V offset {worst_render:.2} ms");
+        assert!(
+            worst_render <= 20.0,
+            "render-clock A/V offset {worst_render:.2} ms"
+        );
         check_loopback_offsets(&tap_offsets).unwrap_or_else(|error| panic!("{error}"));
     }
 
@@ -5951,7 +5999,10 @@ pub(crate) mod tests {
         assert_eq!(result.as_ref().unwrap_err(), "Save failed unexpectedly");
         shell.record_screenshot_output(&result);
         assert!(!shell.screenshot_output);
-        assert_eq!(shell.output_error.as_deref(), Some("Save failed unexpectedly"));
+        assert_eq!(
+            shell.output_error.as_deref(),
+            Some("Save failed unexpectedly")
+        );
     }
 
     #[test]
@@ -5964,15 +6015,24 @@ pub(crate) mod tests {
         let mut now = at(0);
         // One minute of recording.
         while now < at(60_000) {
-            assert_eq!(shell.admission_gate(Admission::Busy, now, true, false), Show::Defer);
+            assert_eq!(
+                shell.admission_gate(Admission::Busy, now, true, false),
+                Show::Defer
+            );
             asked += 1;
             now = shell.next_admission_check(Admission::Busy, now);
         }
         assert!(asked <= 16 + 59, "asked {asked} times in a minute");
         // The recording ends: the window comes up at the next question, and a later
         // deferral starts quick again.
-        assert_eq!(shell.admission_gate(Admission::Admit, now, true, false), Show::Reveal);
-        assert_eq!(shell.admission_gate(Admission::Busy, now, true, false), Show::Defer);
+        assert_eq!(
+            shell.admission_gate(Admission::Admit, now, true, false),
+            Show::Reveal
+        );
+        assert_eq!(
+            shell.admission_gate(Admission::Busy, now, true, false),
+            Show::Defer
+        );
         assert_eq!(
             shell.next_admission_check(Admission::Busy, now),
             now + Duration::from_millis(125)
@@ -5980,11 +6040,8 @@ pub(crate) mod tests {
     }
 
     fn capture(n: u64, title: &str) -> mdcap_model::journal::Capture {
-        let mut capture = mdcap_model::journal::Capture::new(
-            CaptureId::new(n, 0),
-            n,
-            CaptureKind::Screenshot,
-        );
+        let mut capture =
+            mdcap_model::journal::Capture::new(CaptureId::new(n, 0), n, CaptureKind::Screenshot);
         capture.title = title.into();
         capture.width = 3;
         capture.height = 2;
@@ -5996,10 +6053,8 @@ pub(crate) mod tests {
         use mdcap_library::Repair;
         use mdcap_model::journal::{self, Record};
         let library = |tag: &str, torn_deletion: bool| {
-            let root = std::env::temp_dir().join(format!(
-                "mdcap-repair-consent-{tag}-{}",
-                std::process::id()
-            ));
+            let root = std::env::temp_dir()
+                .join(format!("mdcap-repair-consent-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             let created = |n: u64| {
@@ -6039,7 +6094,10 @@ pub(crate) mod tests {
         assert!(matches!(declined, Repair::Confirm { .. }));
         assert_eq!(shown.len(), 1);
         assert_eq!(capture_line(&shown[0]), "Screenshot, 3 x 2: shot 1");
-        assert_eq!(std::fs::read_to_string(root.join("journal.txt")).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(root.join("journal.txt")).unwrap(),
+            text
+        );
         // Yes repairs and keeps it deleted.
         let agreed = repair_with_consent(&root, |_| true).unwrap();
         let Repair::Repaired { kept_deleted, .. } = agreed else {
@@ -6048,10 +6106,8 @@ pub(crate) mod tests {
         assert_eq!(kept_deleted, [CaptureId::new(1, 0)]);
         // The Repair action on a library whose star record is damaged: one click, and the
         // capture is still starred afterwards, which the title bar says.
-        let root = std::env::temp_dir().join(format!(
-            "mdcap-repair-consent-star-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("mdcap-repair-consent-star-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let created = journal::encode(&Record::Created {
@@ -6086,7 +6142,10 @@ pub(crate) mod tests {
         );
         let after = journal::replay(&std::fs::read_to_string(root.join("journal.txt")).unwrap());
         assert_eq!(after.damaged, 0);
-        assert!(after.captures[0].starred, "Repair left a damaged star unstarred");
+        assert!(
+            after.captures[0].starred,
+            "Repair left a damaged star unstarred"
+        );
         // The question lists what it is about and says what No means.
         let many: Vec<_> = (1..=11).map(|n| capture(n, "")).collect();
         let question = keep_deleted_question(&many);
@@ -6122,7 +6181,10 @@ pub(crate) mod tests {
             deleted: vec![capture(1, "a.png"), capture(2, "b.png")],
         }))
         .unwrap();
-        assert!(declined.contains("would delete 2 captures") && declined.contains("Nothing was changed"));
+        assert!(
+            declined.contains("would delete 2 captures")
+                && declined.contains("Nothing was changed")
+        );
         let note = Shell::repair_note(&Err("locked".into())).unwrap();
         assert_eq!(note, "The library was not changed: locked");
     }

@@ -41,7 +41,6 @@ struct Options {
     library: Option<PathBuf>,
     folder: Option<PathBuf>,
     folder_copy: Option<Result<crate::folder_copy::Plan, String>>,
-    require_settings_file: bool,
     mode: Option<Mode>,
     after: Option<After>,
     script: Option<PathBuf>,
@@ -265,21 +264,12 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
             parsed = Clock::new().ok().map(Clock::now);
             Ok(Some(decoded))
         })();
-        options.require_settings_file =
-            matches!(&request, Ok(Some(ToChild::ShotWithSettings { .. })));
         match request {
-            Ok(Some(
-                ToChild::Shot {
-                    mode,
-                    after,
-                    hotkey_qpc,
-                }
-                | ToChild::ShotWithSettings {
-                    mode,
-                    after,
-                    hotkey_qpc,
-                },
-            )) => {
+            Ok(Some(ToChild::Shot {
+                mode,
+                after,
+                hotkey_qpc,
+            })) => {
                 options.mode = Some(mode);
                 options.after = Some(after);
                 Some(hotkey_qpc)
@@ -869,13 +859,16 @@ impl RecordingOutput {
     }
 
     fn enqueue(&self, message: FromChild, flushed: Option<mpsc::SyncSender<()>>) -> io::Result<()> {
-        self.0.send((message, flushed)).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        self.0
+            .send((message, flushed))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
     fn publish(&self, message: FromChild, deadline: std::time::Instant) -> io::Result<()> {
         let (flushed, written) = mpsc::sync_channel(1);
         self.enqueue(message, Some(flushed))?;
-        written.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        written
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             .map_err(|error| match error {
                 mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
                 mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
@@ -889,11 +882,15 @@ fn recording_output(
     let (sender, receiver) = mpsc::channel();
     let (finished, done) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let result = receiver.into_iter().try_for_each(|(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
-            write(message)?;
-            if let Some(flushed) = flushed { let _ = flushed.send(()); }
-            Ok(())
-        });
+        let result = receiver.into_iter().try_for_each(
+            |(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
+                write(message)?;
+                if let Some(flushed) = flushed {
+                    let _ = flushed.send(());
+                }
+                Ok(())
+            },
+        );
         let _ = finished.send(result);
     });
     (RecordingOutput(sender), done)
@@ -915,9 +912,7 @@ fn cancel_requests(input: impl io::BufRead, asked: &mpsc::Sender<()>) {
                 }
             }
             // A second capture line cannot be served by this child; it is ignored.
-            Ok(Ok(
-                mdcap_proto::ToChild::Shot { .. } | mdcap_proto::ToChild::ShotWithSettings { .. },
-            )) => {}
+            Ok(Ok(mdcap_proto::ToChild::Shot { .. })) => {}
             _ => return,
         }
     }
@@ -931,7 +926,6 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
         options.recorder_instance.clone(),
         output.clone(),
     );
-    recorder.require_settings_file = options.require_settings_file;
     // The resident can ask a standby picker to cancel. Standard input is read for that only
     // in standby: a direct start has no resident on the other end.
     let cancel = options.standby.then(|| {
@@ -979,7 +973,11 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
                 "record picker: the resident did not read the last lines within {} s \
                  (the pick {}); exiting",
                 OUTPUT_DRAIN.as_secs(),
-                if result.is_ok() { "had ended normally" } else { "had failed" }
+                if result.is_ok() {
+                    "had ended normally"
+                } else {
+                    "had failed"
+                }
             );
             warm_start::remove_live_markers();
             std::process::exit(mdcap_proto::exit::FAILED);
@@ -988,37 +986,40 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     result
 }
 
-fn capture_settings(
-    options: &Options,
-) -> std::io::Result<(After, mdcap_model::settings::FolderCopy)> {
+/// This capture's after-action and folder-copy plan, read once from the settings.
+///
+/// A scripted or headless run reads no settings: it names its folder on the command line.
+/// Otherwise the plan exists only when the settings file decides it beyond doubt
+/// ([`crate::folder_copy::plan`]); the error is why the capture stays in the library only.
+fn capture_settings(options: &Options) -> (After, Result<crate::folder_copy::Plan, String>) {
     if options.script.is_some() || options.headless {
-        return Ok((After::Annotate, crate::folder_copy::defaults()));
+        let plan = crate::folder_copy::resolve(
+            &crate::folder_copy::scripted(),
+            false,
+            options.folder.as_deref(),
+            mdcap_library::default_folder,
+        )
+        .map_err(|error| error.to_string());
+        return (After::Annotate, plan);
     }
-    let store = mdcap_settings::Store::for_run(
+    let store = match mdcap_settings::Store::for_run(
         options.library.as_deref(),
         options.recorder_instance.as_deref(),
-    )?;
-    let loaded = crate::folder_copy::load(&store, false, options.require_settings_file)?;
-    Ok((
-        loaded.effective(None).resolve_after(After::AsSetting),
-        loaded.settings.folder_copy,
-    ))
-}
-
-fn screenshot_copy(
-    options: &Options,
-    settings: std::io::Result<mdcap_model::settings::FolderCopy>,
-) -> Result<crate::folder_copy::Plan, String> {
-    settings
-        .and_then(|settings| {
-            crate::folder_copy::resolve(
-                &settings,
-                false,
-                options.folder.as_deref(),
-                mdcap_library::default_folder,
-            )
-        })
-        .map_err(|error| error.to_string())
+    ) {
+        Ok(store) => store,
+        Err(error) => return (After::Annotate, Err(error.to_string())),
+    };
+    let after = store.load().map_or(After::Annotate, |loaded| {
+        loaded.effective(None).resolve_after(After::AsSetting)
+    });
+    let plan = crate::folder_copy::plan(&store, false, options.folder.as_deref(), || {
+        // A named run keeps its copies inside its own library.
+        match (&options.library, store.contained()) {
+            (Some(root), true) => Ok(root.join("exports")),
+            _ => mdcap_library::default_folder(),
+        }
+    });
+    (after, plan)
 }
 
 fn take(
@@ -1034,13 +1035,9 @@ fn take(
         return record(&options, stamp);
     }
     if matches!(options.after, None | Some(After::AsSetting)) {
-        let settings = capture_settings(&options);
-        options.after = Some(
-            settings
-                .as_ref()
-                .map_or(After::Annotate, |(after, _)| *after),
-        );
-        options.folder_copy = Some(screenshot_copy(&options, settings.map(|(_, copy)| copy)));
+        let (after, plan) = capture_settings(&options);
+        options.after = Some(after);
+        options.folder_copy = Some(plan);
     }
     let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
     if !matches!(
@@ -1072,21 +1069,14 @@ fn take(
     // Resident commands already carry the resolved after-action. Read this take's
     // output settings only after freezing the key-time desktop.
     if options.folder_copy.is_none() {
-        options.folder_copy = Some(screenshot_copy(
-            &options,
-            capture_settings(&options).map(|(_, copy)| copy),
-        ));
+        options.folder_copy = Some(capture_settings(&options).1);
     }
     let cleanup_root = root.clone();
     let cleanup_folder = options
         .folder_copy
         .as_ref()
         .and_then(|copy| copy.as_ref().ok())
-        .and_then(|copy| {
-            copy.destination
-                .as_ref()
-                .map(|destination| destination.folder.clone())
-        });
+        .and_then(|copy| copy.target.as_ref().map(|target| target.folder.clone()));
     let gpu_flights = Arc::new(Mutex::new(Vec::<hdr::Flight>::new()));
     let cleanup_flights = Arc::clone(&gpu_flights);
     let cleanup_live = Arc::clone(live_workers);
@@ -3081,19 +3071,17 @@ fn write_shot(
         notice = "Saved".into();
         let copy_test = options.hdr_copy_test && pick.action == Action::Copy;
         use mdcap_model::settings::FolderCopyMode;
-        let mut destination = copy.and_then(|copy| copy.as_ref().ok()).and_then(|copy| {
+        // The copy is made now, by this process, from the plan read for this capture. No
+        // record of it is left in the capture's folder: nothing publishes a screenshot later.
+        let destination = copy.and_then(|copy| copy.as_ref().ok()).and_then(|copy| {
             (!options.headless
                 && (copy_test
                     || copy.mode == FolderCopyMode::All
                     || copy.mode == FolderCopyMode::Explicit && pick.action == Action::Save))
-                .then_some(copy.destination.as_ref())
+                .then_some(copy.target.as_ref())
                 .flatten()
         });
         let mut folder_warning = copy.and_then(|copy| copy.as_ref().err()).cloned();
-        if let Err(error) = mdcap_library::persist_screenshot_copy(stored, destination) {
-            folder_warning = Some(error.to_string());
-            destination = None;
-        }
         let saving = destination.is_some();
         let mut notified = None;
         let mut rounded = pick.rounded;
@@ -3890,7 +3878,10 @@ mod tests {
         };
         // An unblocked writer confirms at once.
         sender
-            .publish(line.clone(), std::time::Instant::now() + Duration::from_secs(2))
+            .publish(
+                line.clone(),
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
             .unwrap();
         // Behind a blocked write the confirmation never comes: the caller gets its deadline
         // back and has not been held past it.
@@ -4303,13 +4294,26 @@ mod tests {
     #[test]
     fn named_standby_requires_isolated_paths_and_no_clipboard() {
         let args = [
-            "--standby", "--recorder-instance", "batch-idle", "--library", "batch library",
-            "--folder", "batch exports", "--no-clipboard",
+            "--standby",
+            "--recorder-instance",
+            "batch-idle",
+            "--library",
+            "batch library",
+            "--folder",
+            "batch exports",
+            "--no-clipboard",
         ];
         let parsed = parse(args.map(OsString::from).into()).unwrap();
         assert_eq!(parsed.recorder_instance.as_deref(), Some("batch-idle"));
         assert!(parse(args[..7].iter().map(OsString::from).collect()).is_err());
-        assert!(parse(vec!["--standby".into(), "--recorder-instance".into(), "batch-idle".into()]).is_err());
+        assert!(
+            parse(vec![
+                "--standby".into(),
+                "--recorder-instance".into(),
+                "batch-idle".into()
+            ])
+            .is_err()
+        );
     }
 
     #[test]

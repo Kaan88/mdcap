@@ -53,6 +53,19 @@ pub enum Reject {
 }
 
 impl Reject {
+    /// Every reason, so that whatever shows hints can show each of them as it is.
+    pub const ALL: [Reject; 9] = [
+        Reject::Options,
+        Reject::HdrNeedsCodec,
+        Reject::HdrNeedsDisplay,
+        Reject::TooSmall,
+        Reject::NoDisplay,
+        Reject::DisplayUnavailable,
+        Reject::SpansDisplays,
+        Reject::WindowGone,
+        Reject::ApplicationSoundNeedsWindowOrRegion,
+    ];
+
     pub fn hint(self) -> &'static str {
         match self {
             Reject::Options => "Option not available yet",
@@ -258,6 +271,27 @@ pub fn saved_choices_from_text(text: &str) -> SavedChoices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reason added to the enum must be added to `ALL`: this match stops compiling.
+    #[test]
+    fn all_holds_every_reason_once_with_a_hint_of_its_own() {
+        for reject in Reject::ALL {
+            match reject {
+                Reject::Options
+                | Reject::HdrNeedsCodec
+                | Reject::HdrNeedsDisplay
+                | Reject::TooSmall
+                | Reject::NoDisplay
+                | Reject::DisplayUnavailable
+                | Reject::SpansDisplays
+                | Reject::WindowGone
+                | Reject::ApplicationSoundNeedsWindowOrRegion => {}
+            }
+        }
+        let hints: std::collections::BTreeSet<_> =
+            Reject::ALL.iter().map(|reject| reject.hint()).collect();
+        assert_eq!(hints.len(), 9);
+    }
 
     fn displays() -> [RegionDisplay; 2] {
         [

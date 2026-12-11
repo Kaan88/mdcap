@@ -595,7 +595,7 @@ mod tests {
         assert!(!stale.exists());
         assert!(!remove_stale_status(&root, "main-window-4.txt").unwrap());
         // A capture file linked under a status name is far larger than a status and stays.
-        let original = root.join("original.png");
+        let original = root.join(crate::owned::ORIGINAL);
         fs::write(&original, vec![7; 4096]).unwrap();
         fs::hard_link(&original, &stale).unwrap();
         assert!(!remove_stale_status(&root, "main-window-4.txt").unwrap());

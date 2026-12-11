@@ -117,7 +117,7 @@ fn finalization_only_owes_a_copy_when_capture_metadata_authorizes_it() {
         let take = start_fixture(&root.0);
         if let Some(copy) = policy {
             let decision = if copy {
-                crate::CopyDestination::new(root.0.join("exports"), "{title}".into())
+                crate::CopyDestination::decide(root.0.join("exports"), "{title}".into())
                     .unwrap()
                     .record()
             } else {

@@ -767,21 +767,12 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     )
 }
 
-/// The hints the picker shows as they are; any other feature hint from the shared aiming state
-/// reads "Not built yet", as in the screenshot overlay.
+/// The hints the picker shows as they are: its own two and every reason a pick is refused
+/// ([`Reject::ALL`], so a reason added later is shown too). Any other feature hint from the
+/// shared aiming state reads "Not built yet", as in the screenshot overlay.
 fn shown_hint(hint: &'static str) -> &'static str {
-    const OWN: [&str; 9] = [
-        "No previous region",
-        "Not for recording",
-        "Option not available yet",
-        "One application needs a window or a smaller region",
-        "Selection too small",
-        "Selection is off screen",
-        "Display not available",
-        "One display at a time",
-        "Window is gone",
-    ];
-    if OWN.contains(&hint) {
+    const OWN: [&str; 2] = ["No previous region", "Not for recording"];
+    if OWN.contains(&hint) || Reject::ALL.iter().any(|reject| reject.hint() == hint) {
         hint
     } else {
         "Not built yet"
@@ -1270,6 +1261,14 @@ mod tests {
         assert_eq!(shown_hint("Freeform"), "Not built yet");
         assert_eq!(shown_hint("Colour picker"), "Not built yet");
         assert_eq!(shown_hint("Selection too small"), "Selection too small");
+        // Astra L1: the reason a pick is refused is shown, whichever it is.
+        for reject in Reject::ALL {
+            assert_eq!(shown_hint(reject.hint()), reject.hint());
+        }
+        assert_eq!(
+            shown_hint(Reject::HdrNeedsDisplay.hint()),
+            "Keep HDR requires a display or region target"
+        );
         assert_eq!(shown_hint("Display not available"), "Display not available");
         assert_eq!(shown_hint("No previous region"), "No previous region");
     }

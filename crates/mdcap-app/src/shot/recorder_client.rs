@@ -27,8 +27,13 @@ fn recovery_deadline(accept_deadline: Instant, now: Instant) -> Instant {
 }
 fn recovery_command(phase: Phase, selection: Selection) -> Option<Command> {
     match phase {
-        Phase::Arming | Phase::Armed | Phase::Starting => Some(Command::Cancel { attempt: selection.attempt }),
-        Phase::Running | Phase::Paused => Some(Command::SetDesired { selection, desired: mdcap_model::recording::DesiredState::Stopped }),
+        Phase::Arming | Phase::Armed | Phase::Starting => Some(Command::Cancel {
+            attempt: selection.attempt,
+        }),
+        Phase::Running | Phase::Paused => Some(Command::SetDesired {
+            selection,
+            desired: mdcap_model::recording::DesiredState::Stopped,
+        }),
         _ => None,
     }
 }
@@ -79,15 +84,10 @@ pub(super) struct Client {
     pulse: Arc<UiPulse>,
     accept_gate: Arc<AtomicU8>,
     output: super::RecordingOutput,
-    pub require_settings_file: bool,
 }
 
 impl Client {
-    pub fn new(
-        root: PathBuf,
-        instance: Option<String>,
-        output: super::RecordingOutput,
-    ) -> Self {
+    pub fn new(root: PathBuf, instance: Option<String>, output: super::RecordingOutput) -> Self {
         let (notify, events) = mpsc::channel();
         Self {
             root,
@@ -100,7 +100,6 @@ impl Client {
             pulse: Arc::new(UiPulse::new()),
             accept_gate: Arc::new(AtomicU8::new(0)),
             output,
-            require_settings_file: false,
         }
     }
 
@@ -142,63 +141,60 @@ impl RecorderLink for Client {
         let pulse = self.pulse.clone();
         let accept_gate = self.accept_gate.clone();
         let output = self.output.clone();
-        let require_settings_file = self.require_settings_file;
         thread::spawn(move || {
-            let result = connect_or_start(
-                &root,
-                instance.as_deref(),
-                &cancelled,
-                &output,
-                require_settings_file,
-            )
-            .and_then(|protocol| match protocol {
-                Some(protocol) => {
-                    let session = protocol
-                        .session
-                        .ok_or("Recorder session was not verified")?;
-                    let attempt = AttemptId(protocol.id.client);
-                    let server_pid = protocol
-                        .transport
-                        .pipe
-                        .server_process_id()
-                        .map_err(|error| format!("Cannot identify recorder: {error}"))?;
-                    let (pid, created_at) = mdcap_capture::process_identity_of(server_pid)
-                        .map_err(|error| format!("Cannot identify recorder: {error}"))?;
-                    drive_with_heartbeat(
-                        protocol,
-                        inputs,
-                        &cancelled,
-                        &accept_gate,
-                        Duration::from_secs(10),
-                        || pulse.fresh(),
-                        |progress| {
-                            let held = |sequence| mdcap_proto::PickerAttempt {
-                                session,
-                                attempt,
-                                sequence,
-                                process: mdcap_proto::recording::ProcessIdentity {
-                                    pid,
-                                    created_at,
-                                },
-                            };
-                            match progress {
-                                PickerProgress::Armed(sequence) => output
-                                    .send(mdcap_proto::FromChild::RecordingAttempt(held(sequence)))
-                                    .map_err(|error| error.to_string()),
-                                // The resident must hold the take's identity before the
-                                // recorder can own a take: the picker may die right after
-                                // Accept. The line goes through the ordered output worker
-                                // and is waited for only until the accept deadline, so a
-                                // reader that does not drain the pipe makes the pick fail
-                                // without Accept instead of blocking it.
-                                PickerProgress::Accepting(sequence, deadline) => output
-                                    .publish(
-                                        mdcap_proto::FromChild::RecordingAccepting(held(sequence)),
-                                        deadline,
-                                    )
-                                    .map_err(|error| {
-                                        format!(
-                                            "The resident did not take the accept notice \
+            let result = connect_or_start(&root, instance.as_deref(), &cancelled, &output)
+                .and_then(|protocol| match protocol {
+                    Some(protocol) => {
+                        let session = protocol
+                            .session
+                            .ok_or("Recorder session was not verified")?;
+                        let attempt = AttemptId(protocol.id.client);
+                        let server_pid = protocol
+                            .transport
+                            .pipe
+                            .server_process_id()
+                            .map_err(|error| format!("Cannot identify recorder: {error}"))?;
+                        let (pid, created_at) = mdcap_capture::process_identity_of(server_pid)
+                            .map_err(|error| format!("Cannot identify recorder: {error}"))?;
+                        drive_with_heartbeat(
+                            protocol,
+                            inputs,
+                            &cancelled,
+                            &accept_gate,
+                            Duration::from_secs(10),
+                            || pulse.fresh(),
+                            |progress| {
+                                let held = |sequence| mdcap_proto::PickerAttempt {
+                                    session,
+                                    attempt,
+                                    sequence,
+                                    process: mdcap_proto::recording::ProcessIdentity {
+                                        pid,
+                                        created_at,
+                                    },
+                                };
+                                match progress {
+                                    PickerProgress::Armed(sequence) => output
+                                        .send(mdcap_proto::FromChild::RecordingAttempt(held(
+                                            sequence,
+                                        )))
+                                        .map_err(|error| error.to_string()),
+                                    // The resident must hold the take's identity before the
+                                    // recorder can own a take: the picker may die right after
+                                    // Accept. The line goes through the ordered output worker
+                                    // and is waited for only until the accept deadline, so a
+                                    // reader that does not drain the pipe makes the pick fail
+                                    // without Accept instead of blocking it.
+                                    PickerProgress::Accepting(sequence, deadline) => output
+                                        .publish(
+                                            mdcap_proto::FromChild::RecordingAccepting(held(
+                                                sequence,
+                                            )),
+                                            deadline,
+                                        )
+                                        .map_err(|error| {
+                                            format!(
+                                                "The resident did not take the accept notice \
                                                  ({error}); recording was not started"
                                             )
                                         }),
@@ -293,15 +289,9 @@ fn connect_or_start(
     instance: Option<&str>,
     cancelled: &AtomicBool,
     output: &super::RecordingOutput,
-    require_settings_file: bool,
 ) -> Result<Option<Protocol<PipeTransport>>, String> {
     let (root, library_identity) = crate::record::canonical_library(root)
         .map_err(|e| format!("Cannot access recording library: {e}"))?;
-    let library_identity = if require_settings_file {
-        format!("{library_identity}~settings-present")
-    } else {
-        library_identity
-    };
     let (mutex, name) = recorder_names(instance).map_err(|e| format!("Recorder identity: {e}"))?;
     let executable = std::env::current_exe().map_err(|e| format!("Recorder executable: {e}"))?;
     let mut args = vec![
@@ -598,9 +588,23 @@ impl Transport for PipeTransport {
                     deadline,
                 )?;
             }
-            Phase::Starting if snapshot.desired != Some(mdcap_model::recording::DesiredState::Stopped) => {
-                if protocol.command_until(recovery_command(snapshot.phase, selection).unwrap(), deadline).is_err() {
-                    protocol.command_until(Command::SetDesired { selection, desired: mdcap_model::recording::DesiredState::Stopped }, deadline)?;
+            Phase::Starting
+                if snapshot.desired != Some(mdcap_model::recording::DesiredState::Stopped) =>
+            {
+                if protocol
+                    .command_until(
+                        recovery_command(snapshot.phase, selection).unwrap(),
+                        deadline,
+                    )
+                    .is_err()
+                {
+                    protocol.command_until(
+                        Command::SetDesired {
+                            selection,
+                            desired: mdcap_model::recording::DesiredState::Stopped,
+                        },
+                        deadline,
+                    )?;
                 }
             }
             Phase::Running | Phase::Paused
@@ -695,7 +699,9 @@ impl<T: Transport> Protocol<T> {
                 Some(FromRecorder::Reply(reply)) if reply.request == id => {
                     let status = reply.status;
                     self.remember(status.clone())?;
-                    reply.result.map_err(|error| format!("Recorder refused the request: {error:?}"))?;
+                    reply
+                        .result
+                        .map_err(|error| format!("Recorder refused the request: {error:?}"))?;
                     return Ok(status);
                 }
                 Some(FromRecorder::Status(status)) => self.remember(status)?,
@@ -875,8 +881,16 @@ impl<T: Transport> Protocol<T> {
         })();
         match result {
             Ok(id) => Ok(id),
-            Err(error) if error.contains("recording was stopped") => Err(AcceptFailure::Failed(error)),
-            Err(_) if self.status.as_ref().is_some_and(|status| status.selection == Some(selection) && status.phase == Phase::Cancelled) => Err(AcceptFailure::Cancelled),
+            Err(error) if error.contains("recording was stopped") => {
+                Err(AcceptFailure::Failed(error))
+            }
+            Err(_)
+                if self.status.as_ref().is_some_and(|status| {
+                    status.selection == Some(selection) && status.phase == Phase::Cancelled
+                }) =>
+            {
+                Err(AcceptFailure::Cancelled)
+            }
             Err(error)
                 if self.status.as_ref().is_some_and(|status| {
                     status.selection == Some(selection)
@@ -914,7 +928,10 @@ impl<T: Transport> Protocol<T> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum AcceptFailure { Cancelled, Failed(String) }
+enum AcceptFailure {
+    Cancelled,
+    Failed(String),
+}
 #[cfg(test)]
 impl AcceptFailure {
     fn contains(&self, text: &str) -> bool {
@@ -981,7 +998,9 @@ fn drive_with_heartbeat<T: Transport>(
                 if cancelled.load(Ordering::SeqCst) {
                     return Ok(LinkEvent::Cancelled);
                 }
-                armed_at = protocol.command(Command::Arm { attempt, monitor })?.sequence;
+                armed_at = protocol
+                    .command(Command::Arm { attempt, monitor })?
+                    .sequence;
                 report(PickerProgress::Armed(armed_at))?;
                 target = Some(Target::Display(monitor));
                 heartbeat = Instant::now();
@@ -1017,7 +1036,9 @@ fn drive_with_heartbeat<T: Transport>(
                         selection,
                         target: decision.target,
                     }) {
-                        if protocol.externally_cancelled(attempt) { return Ok(LinkEvent::Cancelled); }
+                        if protocol.externally_cancelled(attempt) {
+                            return Ok(LinkEvent::Cancelled);
+                        }
                         return Err(error);
                     }
                 }
@@ -1109,41 +1130,99 @@ mod tests {
     #[test]
     fn uncertain_recording_notice_hides_os_error() {
         let message = user_failure_message("recording may still be active (os error 2)");
-        assert_eq!(message, "Recorder communication failed. Recording may still be active.");
+        assert_eq!(
+            message,
+            "Recorder communication failed. Recording may still be active."
+        );
         assert!(!message.contains("os error"));
     }
     #[test]
     fn reconciliation_gets_a_fresh_bounded_budget() {
         let now = Instant::now();
-        assert_eq!(recovery_deadline(now - Duration::from_secs(5), now), now + Duration::from_secs(1));
+        assert_eq!(
+            recovery_deadline(now - Duration::from_secs(5), now),
+            now + Duration::from_secs(1)
+        );
     }
     #[test]
     fn starting_recovery_first_uses_cancel() {
-        let selection = Selection { attempt: AttemptId(3), generation: 1 };
-        assert_eq!(recovery_command(Phase::Starting, selection), Some(Command::Cancel { attempt: selection.attempt }));
+        let selection = Selection {
+            attempt: AttemptId(3),
+            generation: 1,
+        };
+        assert_eq!(
+            recovery_command(Phase::Starting, selection),
+            Some(Command::Cancel {
+                attempt: selection.attempt
+            })
+        );
     }
     #[test]
     fn refused_accept_after_external_cancel_reports_cancelled() {
         let mut protocol = Protocol::new(FakeTransport::new(Shared::default()));
         let snapshot = protocol.command(Command::Snapshot).unwrap();
         protocol.session = Some(snapshot.session);
-        let selection = Selection { attempt: AttemptId(31), generation: 1 };
-        protocol.command(Command::Arm { attempt: selection.attempt, monitor: 8 }).unwrap();
-        protocol.command(Command::Cancel { attempt: selection.attempt }).unwrap();
-        assert_eq!(protocol.finish_accept(selection, Options::default(), Instant::now() + Duration::from_secs(1)).unwrap_err(), AcceptFailure::Cancelled);
+        let selection = Selection {
+            attempt: AttemptId(31),
+            generation: 1,
+        };
+        protocol
+            .command(Command::Arm {
+                attempt: selection.attempt,
+                monitor: 8,
+            })
+            .unwrap();
+        protocol
+            .command(Command::Cancel {
+                attempt: selection.attempt,
+            })
+            .unwrap();
+        assert_eq!(
+            protocol
+                .finish_accept(
+                    selection,
+                    Options::default(),
+                    Instant::now() + Duration::from_secs(1)
+                )
+                .unwrap_err(),
+            AcceptFailure::Cancelled
+        );
     }
     #[test]
     fn cancelled_reconciliation_reports_cancelled() {
         struct CancelledRecovery;
         impl Transport for CancelledRecovery {
-            fn send(&mut self, _: &Request) -> Result<(), String> { Err("disconnected".into()) }
-            fn receive(&mut self, _: Duration) -> Result<Option<FromRecorder>, String> { unreachable!() }
-            fn reconcile(&mut self, _: SessionToken, _: Selection, _: Instant) -> Result<bool, String> { Ok(true) }
+            fn send(&mut self, _: &Request) -> Result<(), String> {
+                Err("disconnected".into())
+            }
+            fn receive(&mut self, _: Duration) -> Result<Option<FromRecorder>, String> {
+                unreachable!()
+            }
+            fn reconcile(
+                &mut self,
+                _: SessionToken,
+                _: Selection,
+                _: Instant,
+            ) -> Result<bool, String> {
+                Ok(true)
+            }
         }
         let mut protocol = Protocol::new(CancelledRecovery);
         protocol.session = Some(SessionToken(42));
-        let selection = Selection { attempt: AttemptId(31), generation: 1 };
-        assert_eq!(protocol.finish_accept(selection, Options::default(), Instant::now() + Duration::from_secs(1)).unwrap_err(), AcceptFailure::Cancelled);
+        let selection = Selection {
+            attempt: AttemptId(31),
+            generation: 1,
+        };
+        assert_eq!(
+            protocol
+                .finish_accept(
+                    selection,
+                    Options::default(),
+                    Instant::now() + Duration::from_secs(1)
+                )
+                .unwrap_err(),
+            AcceptFailure::Cancelled
+        );
     }
     use crate::{
         record::{Dispatch, Effects, Host, Out},
@@ -1523,7 +1602,9 @@ mod tests {
     #[test]
     fn a_recorder_of_another_build_is_reported_as_a_restart_notice() {
         let line = "v1\trecord-status\n";
-        let detail = FromRecorder::decode(line).map_err(frame_failure).unwrap_err();
+        let detail = FromRecorder::decode(line)
+            .map_err(frame_failure)
+            .unwrap_err();
         assert_eq!(
             user_failure_message(&format!("Cannot verify recorder: {detail}")),
             mdcap_proto::OTHER_BUILD_RECORDER
@@ -1593,8 +1674,10 @@ mod tests {
                 // The notice carries the sequence of the Arm acknowledgement, and it is asked
                 // for before the accept gate is claimed: a notice that cannot be delivered
                 // leaves the picker free to time the accept out.
-                let [PickerProgress::Armed(armed), PickerProgress::Accepting(accepting, _)] =
-                    reported.as_slice()
+                let [
+                    PickerProgress::Armed(armed),
+                    PickerProgress::Accepting(accepting, _),
+                ] = reported.as_slice()
                 else {
                     panic!("unexpected progress {reported:?}");
                 };
@@ -1824,18 +1907,37 @@ mod tests {
                     let mut status = self.0.host.recorder().status().clone();
                     status.phase = Phase::Cancelled;
                     status.sequence += 1;
-                    self.0.outgoing.push_back(FromRecorder::Reply(mdcap_model::recording::Reply {
-                        request: request.id, result: Err(mdcap_model::recording::ControlError::IllegalTransition), status,
-                    }));
+                    self.0
+                        .outgoing
+                        .push_back(FromRecorder::Reply(mdcap_model::recording::Reply {
+                            request: request.id,
+                            result: Err(mdcap_model::recording::ControlError::IllegalTransition),
+                            status,
+                        }));
                     Ok(())
-                } else { self.0.send(request) }
+                } else {
+                    self.0.send(request)
+                }
             }
-            fn receive(&mut self, timeout: Duration) -> Result<Option<FromRecorder>, String> { self.0.receive(timeout) }
+            fn receive(&mut self, timeout: Duration) -> Result<Option<FromRecorder>, String> {
+                self.0.receive(timeout)
+            }
         }
         let (sender, inputs) = mpsc::channel();
         sender.send(Input::Arm(8)).unwrap();
-        sender.send(Input::Accept(Decision { target: Target::Display(9), options: Options::default() }, Instant::now() + Duration::from_secs(2))).unwrap();
-        let result = drive(CancelOnRetarget(FakeTransport::new(Shared::default())), inputs);
+        sender
+            .send(Input::Accept(
+                Decision {
+                    target: Target::Display(9),
+                    options: Options::default(),
+                },
+                Instant::now() + Duration::from_secs(2),
+            ))
+            .unwrap();
+        let result = drive(
+            CancelOnRetarget(FakeTransport::new(Shared::default())),
+            inputs,
+        );
         assert!(matches!(result, Ok(LinkEvent::Cancelled)));
     }
 

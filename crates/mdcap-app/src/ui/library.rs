@@ -559,6 +559,45 @@ pub(super) fn chosen(path: PathBuf) -> io::Result<(PathBuf, bool)> {
     Ok((path, replace))
 }
 
+/// Ask where to export a recording, for the editor when no verified recording folder is
+/// known. `None` when the dialog was dismissed.
+pub(super) fn choose_export_path(parent: HWND, name: &str) -> io::Result<Option<PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buffer = vec![0u16; 32768];
+    for (slot, unit) in buffer
+        .iter_mut()
+        .zip(name.encode_utf16().take(240).filter(|unit| *unit != 0))
+    {
+        *slot = unit;
+    }
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: parent,
+        lpstrFilter: w!("MP4 video\0*.mp4\0\0"),
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: w!("mp4"),
+        Flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT,
+        ..Default::default()
+    };
+    // SAFETY: The modal dialog runs on the UI thread, with a live owner and output buffer.
+    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
+        let code = unsafe { CommDlgExtendedError() }.0;
+        return if code == 0 {
+            Ok(None)
+        } else {
+            Err(io::Error::other(format!("Save dialog error {code}")))
+        };
+    }
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
+        &buffer[..len],
+    ))))
+}
+
 pub(super) fn choose_path(parent: HWND, id: CaptureId) -> io::Result<Option<(PathBuf, bool)>> {
     use std::os::windows::ffi::OsStringExt;
     let mut buffer = vec![0u16; 32768];

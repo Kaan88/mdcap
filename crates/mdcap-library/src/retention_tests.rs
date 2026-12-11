@@ -385,6 +385,133 @@ fn only_a_capture_the_writers_recorded_as_cancelled_by_the_user_gets_the_short_l
     assert!(!cancelled.directory.exists());
 }
 
+// ---- The writers and the cleaner agree on a capture's files --------------------------------
+
+/// A screenshot given every file the library's writers give a finished one.
+fn fully_written_shot(root: &Path, time_ms: u64, second: u32) -> crate::Stored {
+    let bounds = Rect::new(0, 0, 2, 2);
+    let pointer = crate::Image::new(1, 1, vec![0xff; 4]).unwrap();
+    let stored = crate::store_fast(
+        root,
+        &crate::Shot {
+            time_ms,
+            fields: Fields {
+                year: 2026,
+                month: 12,
+                day: 4,
+                second,
+                ..Fields::default()
+            },
+            bounds,
+            pointer: Some((1, 1)),
+            displays: "",
+            coverage: &[bounds],
+            cursor: Some(&pointer),
+        },
+        &[0xff00_0000; 4],
+    )
+    .unwrap();
+    let png = fs::read(stored.directory.join(crate::owned::ORIGINAL)).unwrap();
+    // The selection confirmed (exact.png and the final record), the delivered file kept
+    // for "Copy as file" and the quiet thumbnail, and the HDR original.
+    crate::commit_confirmed_picture(
+        root,
+        &stored,
+        bounds,
+        &png,
+        "exact",
+        &[],
+        crate::ConfirmedPicture::Key,
+    )
+    .unwrap();
+    crate::publish_delivery(&stored, &png).unwrap();
+    crate::publish_hdr(&stored, b"jxr").unwrap();
+    stored
+}
+
+/// Astra H7: a screenshot as today's writers leave it must be one cleanup can delete.
+/// Every name in the folder comes from `owned::SCREENSHOT`, which is also all the cleaner
+/// accepts; a writer that names a file itself fails here, not in a user's library.
+#[test]
+fn a_capture_written_by_every_writer_is_cleaned() {
+    let lib = Library::new("retention-writers");
+    let old = fully_written_shot(&lib.root, NOW - 100 * DAY_MS, 1);
+    let mut names: Vec<String> = fs::read_dir(&old.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    for wanted in [
+        crate::owned::ORIGINAL,
+        crate::owned::META,
+        crate::owned::EXACT,
+        crate::owned::DELIVERY,
+        crate::owned::ORIGINAL_HDR,
+        crate::owned::POINTER,
+    ] {
+        assert!(
+            names.iter().any(|name| name == wanted),
+            "{wanted}: {names:?}"
+        );
+    }
+    for name in &names {
+        assert!(
+            crate::owned::SCREENSHOT.contains(&name.as_str()),
+            "a writer made {name}, which the list does not hold"
+        );
+    }
+    for n in 0..KEEP_NEWEST as u32 {
+        fully_written_shot(&lib.root, NOW - 1000 + u64::from(n), 10 + n);
+    }
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(report.deleted, [old.id], "{report:?}");
+    assert_eq!(
+        (report.skipped, report.unmanaged, report.stopped.clone()),
+        (0, 0, None),
+        "{report:?}"
+    );
+    assert!(!old.directory.exists());
+}
+
+/// The same under a size limit: an older fully written capture is the first to go, and so
+/// does not stand in the way of the ones after it.
+#[test]
+fn fully_written_captures_do_not_block_the_size_limit() {
+    let lib = Library::new("retention-writers-size");
+    let day = DAY_MS;
+    let first = fully_written_shot(&lib.root, NOW - 10 * day, 1);
+    let second = fully_written_shot(&lib.root, NOW - 9 * day, 2);
+    for n in 0..KEEP_NEWEST as u32 {
+        fully_written_shot(&lib.root, NOW - 1000 + u64::from(n), 10 + n);
+    }
+    // A limit of one byte: everything cleanup may delete goes, oldest first.
+    let report = sweep(&lib.root, Limits::new(0, 1, 1, DAY_MS), &PLENTY);
+    assert_eq!(report.deleted, [first.id, second.id], "{report:?}");
+    assert_eq!((report.skipped, report.unmanaged), (0, 0), "{report:?}");
+}
+
+/// A screenshot of an earlier build of this branch holds a `folder-copy.txt`. It stays
+/// cleanable; a name no writer ever used still keeps a capture.
+#[test]
+fn the_retired_folder_copy_note_is_still_owned() {
+    let lib = Library::new("retention-legacy-note");
+    let old = fully_written_shot(&lib.root, NOW - 100 * DAY_MS, 1);
+    fs::write(
+        old.directory.join(crate::owned::LEGACY_FOLDER_COPY),
+        "folder-copy=off\n",
+    )
+    .unwrap();
+    let foreign = fully_written_shot(&lib.root, NOW - 99 * DAY_MS, 2);
+    fs::write(foreign.directory.join("annotations.bin"), b"?").unwrap();
+    for n in 0..KEEP_NEWEST as u32 {
+        fully_written_shot(&lib.root, NOW - 1000 + u64::from(n), 10 + n);
+    }
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(report.deleted, [old.id], "{report:?}");
+    assert_eq!(report.skipped, 1, "{report:?}");
+    assert!(foreign.directory.exists());
+}
+
 // ---- Ownership -------------------------------------------------------------------------
 
 /// One old capture, changed by `spoil`, beside one that stays deletable: the spoiled one is
@@ -924,22 +1051,96 @@ fn a_pass_leaves_its_status_and_one_that_yields_leaves_the_last_one() {
             orphans: 0,
             still_over: false,
             low_disk: false,
+            clock: false,
+            deferred: 0,
+            deferred_since_ms: 0,
         }
     );
     assert!(status.unmanaged_bytes >= 64 * 1024);
-    // Making way for foreground work says nothing new.
-    let yielded = clean_in(&lib.root, AGE, &env(&PLENTY, &|| true));
-    assert_eq!(yielded.outcome, Outcome::Foreground);
-    assert_eq!(read_status(&lib.root).unwrap().unwrap(), status);
+    // Making way for foreground work says nothing new about the library, but the holding
+    // off is counted, from the first time on, so that it cannot go on unseen.
+    for (n, now) in [(1, NOW + 5), (2, NOW + 9)] {
+        let yielded = clean_in(
+            &lib.root,
+            AGE,
+            &Env {
+                now_ms: now,
+                ..env(&PLENTY, &|| true)
+            },
+        );
+        assert_eq!(yielded.outcome, Outcome::Foreground);
+        assert_eq!(
+            read_status(&lib.root).unwrap().unwrap(),
+            Status {
+                deferred: n,
+                deferred_since_ms: NOW + 5,
+                ..status.clone()
+            }
+        );
+    }
+    // The next pass that gets to run starts the count again.
+    let ran = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(ran.outcome, Outcome::Done);
+    assert_eq!(read_status(&lib.root).unwrap().unwrap().deferred, 0);
     // A refusal is what the interface shows as "Cleanup paused".
     lib.append(b"starred\tbroken\n");
     refused(&sweep(&lib.root, AGE, &PLENTY), "damaged journal lines");
     let paused = read_status(&lib.root).unwrap().unwrap();
     assert_eq!(paused.outcome, Outcome::Uncertain);
     assert!(paused.reason.contains("damaged journal lines"));
+    assert!(!paused.clock);
+    // Confirming the clock does not clear a stop that is not about the clock.
+    confirm_clock_at(&lib.root, NOW, UP).unwrap();
+    assert_eq!(read_status(&lib.root).unwrap().unwrap(), paused);
+    // A status of the first format still reads.
+    let first = sealed(
+        "mdcap-retention-status 1\ntime=5\noutcome=stopped\nreason=the system clock is \
+         behind the newest capture; if the clock is right, confirm it (mdcap-app clean \
+         --confirm-clock)\ndeleted=0\nkept=0\nunmanaged=0\nunmanaged_bytes=0\norphans=0\n\
+         still_over=0\nlow_disk=0\n",
+    );
+    fs::write(lib.root.join(STATUS_FILE), first).unwrap();
+    let old = read_status(&lib.root).unwrap().unwrap();
+    assert!(old.clock && old.deferred == 0 && old.outcome == Outcome::Uncertain);
     // A status that is not the cleaner's is an error, not "no status".
     fs::write(lib.root.join(STATUS_FILE), b"outcome=ok\n").unwrap();
     assert!(read_status(&lib.root).is_err());
+}
+
+#[test]
+fn a_pass_that_yields_before_any_status_exists_writes_none() {
+    let lib = Library::new("retention-status-none");
+    lib.recent();
+    let yielded = clean_in(&lib.root, AGE, &env(&PLENTY, &|| true));
+    assert_eq!(yielded.outcome, Outcome::Foreground);
+    assert_eq!(read_status(&lib.root).unwrap(), None);
+}
+
+#[test]
+fn the_clock_is_confirmed_only_in_a_library() {
+    let dir = std::env::temp_dir().join(format!(
+        "mdcap-retention-not-library-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let untouched = |dir: &Path| fs::read_dir(dir).unwrap().count();
+    // An empty directory, one with a file named like the journal, one with another
+    // version's journal: nothing of ours is left in any of them.
+    assert!(confirm_clock_at(&dir, NOW, UP).is_err());
+    assert_eq!(untouched(&dir), 0);
+    fs::write(dir.join("journal.txt"), b"notes\n").unwrap();
+    assert!(confirm_clock_at(&dir, NOW, UP).is_err());
+    assert_eq!(untouched(&dir), 1);
+    fs::remove_file(dir.join("journal.txt")).unwrap();
+    fs::create_dir(dir.join("journal.txt")).unwrap();
+    assert!(confirm_clock_at(&dir, NOW, UP).is_err());
+    assert_eq!(untouched(&dir), 1);
+    fs::remove_dir_all(&dir).unwrap();
+    // A library whose journal is damaged further down is still a library.
+    let lib = Library::new("retention-clock-damaged-journal");
+    lib.append(b"starred\tbroken\n");
+    confirm_clock_at(&lib.root, NOW, UP).unwrap();
 }
 
 // ---- Size, and captures cleanup cannot manage ------------------------------------------

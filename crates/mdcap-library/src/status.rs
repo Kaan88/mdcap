@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn a_status_name_linked_to_a_capture_original_never_changes_the_original() {
         let root = temp_root("hardlink");
-        let original = root.join("original.png");
+        let original = root.join(crate::owned::ORIGINAL);
         fs::write(&original, b"capture pixels").unwrap();
         fs::create_dir(root.join("log")).unwrap();
         let mut status = StatusFile::new(&root, "main-window-1.txt").unwrap();
@@ -182,7 +182,7 @@ mod tests {
         status.publish(b"selected=-\n").unwrap();
         let path = status.path();
         fs::remove_file(&path).unwrap();
-        let original = root.join("original.png");
+        let original = root.join(crate::owned::ORIGINAL);
         fs::write(&original, b"capture pixels").unwrap();
         fs::hard_link(&original, &path).unwrap();
         drop(status);

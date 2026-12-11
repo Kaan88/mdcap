@@ -308,9 +308,9 @@ impl FromChild {
                 detail: unescape_field(&fields, 1, "detail")?,
             }),
             "recording-attempt" => Ok(FromChild::RecordingAttempt(PickerAttempt::decode(&fields)?)),
-            "recording-accepting" => {
-                Ok(FromChild::RecordingAccepting(PickerAttempt::decode(&fields)?))
-            }
+            "recording-accepting" => Ok(FromChild::RecordingAccepting(PickerAttempt::decode(
+                &fields,
+            )?)),
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }
     }
@@ -320,7 +320,11 @@ impl PickerAttempt {
     fn encode(&self, word: &str) -> String {
         format!(
             "{VERSION}\t{word}\t{}\t{}\t{}\t{}\t{}\n",
-            self.session.0, self.attempt.0, self.sequence, self.process.pid, self.process.created_at
+            self.session.0,
+            self.attempt.0,
+            self.sequence,
+            self.process.pid,
+            self.process.created_at
         )
     }
 

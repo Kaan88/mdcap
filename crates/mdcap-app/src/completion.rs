@@ -222,7 +222,9 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Options, ()> {
             Some("--library") => options.root = PathBuf::from(value().ok_or(())?),
             Some("--instance") if options.instance.is_none() => {
                 let instance = value().ok_or(())?;
-                if !mdcap::args::valid_instance(&instance) { return Err(()); }
+                if !mdcap::args::valid_instance(&instance) {
+                    return Err(());
+                }
                 options.instance = Some(instance);
             }
             Some("--thumbnail") if id.is_none() && !retry => frame = true,
@@ -264,7 +266,9 @@ fn complete(
     frame: &impl Fn(CaptureId) -> io::Result<()>,
     editor: &(impl Fn(CaptureId) -> io::Result<()> + Sync),
 ) -> io::Result<()> {
-    if !directory.join(THUMBNAIL).is_file() && let Err(error) = frame(id) {
+    if !directory.join(THUMBNAIL).is_file()
+        && let Err(error) = frame(id)
+    {
         log(root, &format!("{id}: thumbnail: {error}"));
     }
     let mut held = None;
@@ -353,7 +357,7 @@ fn export(
         root,
         directory,
         id,
-        &destination.folder,
+        &destination,
         &stem,
         &SystemFreeSpace,
     )
@@ -516,20 +520,33 @@ fn editor_with(
     let signal = mdcap_capture::Signal::named(&format!("Local\\mdcap-editor-ready-{pid}"))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(30 * 60);
     let resident = std::cell::Cell::new(None);
-    let deferred = match wait_for_editor(|| {
-        let window = mdcap::sys::single::find(&title, 0);
-        resident.set(window);
-        window.and_then(|window| mdcap::sys::single::send_result(window, &mdcap::args::Request::EditorReady(pid)))
-    }, || {
-        waiting();
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let resident_pid = resident.get().map_or(0, mdcap::sys::single::window_pid);
-        if left.is_zero() { return Ok(Some(false)); }
-        signal.wait_timeout_or_process_exit(resident_pid, left.as_millis().min(u128::from(u32::MAX - 1)) as u32)
-    })? {
+    let deferred = match wait_for_editor(
+        || {
+            let window = mdcap::sys::single::find(&title, 0);
+            resident.set(window);
+            window.and_then(|window| {
+                mdcap::sys::single::send_result(window, &mdcap::args::Request::EditorReady(pid))
+            })
+        },
+        || {
+            waiting();
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let resident_pid = resident.get().map_or(0, mdcap::sys::single::window_pid);
+            if left.is_zero() {
+                return Ok(Some(false));
+            }
+            signal.wait_timeout_or_process_exit(
+                resident_pid,
+                left.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+            )
+        },
+    )? {
         Some(deferred) => deferred,
         None => {
-            log(root, &format!("{id}: skipped automatic editor after 30 minute deferral"));
+            log(
+                root,
+                &format!("{id}: skipped automatic editor after 30 minute deferral"),
+            );
             return Ok(None);
         }
     };
@@ -551,12 +568,7 @@ fn editor_with(
     if let Some(instance) = instance {
         arguments.extend(["--instance".to_owned(), instance.to_owned()]);
     }
-    let mut child = Process::start(
-        app,
-        &arguments,
-        Priority::Normal,
-        true,
-    )?;
+    let mut child = Process::start(app, &arguments, Priority::Normal, true)?;
     if !mdcap::sys::single::allow_foreground(child.pid) {
         let _ = request(instance, &mdcap::args::Request::Foreground(child.pid));
     }
@@ -564,15 +576,26 @@ fn editor_with(
     Ok(Some(child.pid))
 }
 
-fn editor_is_busy(answer: Option<usize>) -> bool { answer == Some(2) }
-fn newer_finished_recording(captures: &[mdcap_model::journal::Capture], id: CaptureId) -> bool {
-    captures.iter().any(|c| c.kind == mdcap_model::journal::CaptureKind::Recording && c.finished.is_some() && c.id > id)
+fn editor_is_busy(answer: Option<usize>) -> bool {
+    answer == Some(2)
 }
-fn wait_for_editor(mut answer: impl FnMut() -> Option<usize>, mut wait: impl FnMut() -> io::Result<Option<bool>>) -> io::Result<Option<bool>> {
+fn newer_finished_recording(captures: &[mdcap_model::journal::Capture], id: CaptureId) -> bool {
+    captures.iter().any(|c| {
+        c.kind == mdcap_model::journal::CaptureKind::Recording && c.finished.is_some() && c.id > id
+    })
+}
+fn wait_for_editor(
+    mut answer: impl FnMut() -> Option<usize>,
+    mut wait: impl FnMut() -> io::Result<Option<bool>>,
+) -> io::Result<Option<bool>> {
     let mut deferred = false;
     while editor_is_busy(answer()) {
         deferred = true;
-        match wait()? { Some(true) => {}, Some(false) => return Ok(None), None => return Ok(Some(deferred)) }
+        match wait()? {
+            Some(true) => {}
+            Some(false) => return Ok(None),
+            None => return Ok(Some(deferred)),
+        }
     }
     Ok(Some(deferred))
 }

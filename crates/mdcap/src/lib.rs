@@ -18,10 +18,12 @@ pub mod icon;
 pub mod keys;
 pub mod logline;
 pub mod menu;
+pub mod owned;
 pub mod pe;
 pub mod standby;
-pub mod take;
+pub mod startup;
 pub mod status;
+pub mod take;
 pub mod takeover;
 
 #[cfg(windows)]

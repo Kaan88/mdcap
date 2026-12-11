@@ -47,7 +47,7 @@ impl Library {
     /// recording looks like one finished before folder copies existed.
     fn finished(&self, owed: bool) -> (CaptureId, PathBuf) {
         let decision = if owed {
-            CopyDestination::new(self.root.join("exports"), "{program}".into())
+            CopyDestination::decide(self.root.join("exports"), "{program}".into())
                 .unwrap()
                 .record()
         } else {
@@ -191,6 +191,9 @@ fn an_empty_retry_creates_no_library_or_export_lock() {
 fn a_denied_destination_keeps_the_original_and_the_export_obligation() {
     let library = Library::new("denied-folder");
     let (id, directory) = library.finished(true);
+    // The folder decided on when the recording was taken is gone, and what stands at its
+    // path now is not a directory.
+    fs::remove_dir(library.root.join("exports")).unwrap();
     fs::write(library.root.join("exports"), b"not a directory").unwrap();
     library.complete(&["--id", &id.to_text()]);
     assert_eq!(fs::read(directory.join(CLIP_FILE)).unwrap(), CLIP);
