@@ -1926,7 +1926,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdcap-model",
  "mdcap-proto",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "avif-decode",
  "avif-parse",
@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdcap-model",
  "windows",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdcap-clip",
  "mdcap-model",
@@ -1989,11 +1989,11 @@ dependencies = [
 
 [[package]]
 name = "mdcap-clip"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "mdcap-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "avif-parse",
  "image-webp",
@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-draw"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdcap-model",
  "mdshared-text",
@@ -2021,11 +2021,11 @@ dependencies = [
 
 [[package]]
 name = "mdcap-dsp"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "mdcap-library"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdcap-model",
  "mdcap-mux",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdcap-clip",
  "mdcap-model",
@@ -2048,25 +2048,25 @@ dependencies = [
 
 [[package]]
 name = "mdcap-model"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "mdcap-mux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mp4parse-patched",
 ]
 
 [[package]]
 name = "mdcap-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdcap-model",
 ]
 
 [[package]]
 name = "mdcap-recognize"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-recorder-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdcap-proto",
  "windows",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "mdcap-settings"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdcap-model",
  "windows",
