@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     Code, Error, GrayImage, OcrEngine, SensitiveDetector, SensitiveError, SensitiveReport, Text,
-    codes,
+    catch_panic, codes,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -57,7 +57,7 @@ pub struct Request {
 pub struct Recognition {
     /// Code results remain available if OCR fails before the job deadline.
     pub text: Result<Text, Error>,
-    pub codes: Vec<Code>,
+    pub codes: Result<Vec<Code>, Error>,
     /// Detector or OCR failures and limit errors must be shown to the user.
     pub sensitive: Result<SensitiveReport, SensitiveError>,
 }
@@ -145,12 +145,27 @@ fn run(
     detector: &SensitiveDetector,
     control: &Control,
 ) -> Result<Recognition, Error> {
+    run_stages(
+        control,
+        || engine.recognize(&request.image, request.language.as_deref(), control),
+        || codes::decode(&request.image, control),
+        |text| detector.detect_with(text, || control.check()),
+    )
+}
+
+fn run_stages(
+    control: &Control,
+    ocr: impl FnOnce() -> Result<Text, Error>,
+    decode: impl FnOnce() -> Result<Vec<Code>, Error>,
+    detect: impl FnOnce(&Text) -> Result<SensitiveReport, SensitiveError>,
+) -> Result<Recognition, Error> {
     control.check()?;
-    let text = engine.recognize(&request.image, request.language.as_deref(), control);
+    let text = catch_panic(ocr).unwrap_or(Err(Error::OcrPanicked));
     control.check()?;
-    let codes = codes::decode(&request.image, control)?;
+    let codes = catch_panic(decode).unwrap_or(Err(Error::DecoderPanicked));
+    control.check()?;
     let sensitive = match &text {
-        Ok(text) => detector.detect_with(text, || control.check()),
+        Ok(text) => catch_panic(|| detect(text)).unwrap_or(Err(SensitiveError::Panicked)),
         Err(_) => Err(SensitiveError::OcrUnavailable),
     };
     control.check()?;
@@ -214,6 +229,115 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Direction, Rect, TextLine, Word};
+
+    struct FixtureOcr;
+
+    impl OcrEngine for FixtureOcr {
+        fn recognize(&self, _: &GrayImage, _: Option<&str>, _: &Control) -> Result<Text, Error> {
+            let value = "a@example.test";
+            Ok(Text::new(
+                None,
+                Direction::LeftToRight,
+                vec![
+                    TextLine::new(
+                        value.into(),
+                        vec![Word {
+                            text: value.into(),
+                            bounds: Rect {
+                                left: 1.,
+                                top: 1.,
+                                right: 30.,
+                                bottom: 7.,
+                            },
+                        }],
+                    )
+                    .unwrap(),
+                ],
+            ))
+        }
+    }
+
+    struct PanickingOcr;
+
+    impl OcrEngine for PanickingOcr {
+        fn recognize(&self, _: &GrayImage, _: Option<&str>, _: &Control) -> Result<Text, Error> {
+            panic!("injected OCR failure");
+        }
+    }
+
+    #[test]
+    fn overwide_strips_return_a_decoder_error_and_keep_text_and_redaction() {
+        let engine = Recognizer::new(FixtureOcr, SensitiveDetector::default());
+        let mut job_request = request(Duration::from_secs(3));
+        let width = u32::from(u16::MAX) + 9;
+        job_request.image = GrayImage::new(width, 32, vec![255; width as usize * 32]).unwrap();
+        let result = engine.start(job_request).unwrap().wait().unwrap();
+        assert!(matches!(result.codes, Err(Error::CodeImageTooLarge(_))));
+        assert!(result.text.is_ok());
+        let sensitive = result.sensitive.unwrap();
+        assert!(sensitive.is_complete());
+        assert_eq!(sensitive.regions.len(), 1);
+    }
+
+    #[test]
+    fn panicking_ocr_engine_does_not_discard_a_real_decoded_qr_code() {
+        use rxing::{BarcodeFormat, MultiFormatWriter, Writer};
+        let bits = MultiFormatWriter
+            .encode("panics are isolated", &BarcodeFormat::QR_CODE, 160, 160)
+            .unwrap();
+        let pixels: Vec<_> = (0..bits.height())
+            .flat_map(|y| {
+                let image = &bits;
+                (0..bits.width()).map(move |x| if image.get(x, y) { 0 } else { 255 })
+            })
+            .collect();
+        let job = Recognizer::new(PanickingOcr, SensitiveDetector::default())
+            .start(Request {
+                image: GrayImage::new(bits.width(), bits.height(), pixels).unwrap(),
+                language: None,
+                timeout: Duration::from_secs(5),
+            })
+            .unwrap();
+        let result = job.wait().unwrap();
+        assert!(matches!(result.text, Err(Error::OcrPanicked)));
+        assert!(matches!(
+            result.sensitive,
+            Err(SensitiveError::OcrUnavailable)
+        ));
+        assert_eq!(result.codes.unwrap()[0].text, "panics are isolated");
+    }
+
+    #[test]
+    fn decoder_and_detection_unwinds_preserve_other_stage_outputs() {
+        let control = Control {
+            cancelled: OnceLock::new(),
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let image = request(Duration::from_secs(2)).image;
+        let ocr = || FixtureOcr.recognize(&image, None, &control);
+        let detector = SensitiveDetector::default();
+        let result = run_stages(
+            &control,
+            ocr,
+            || panic!("injected decoder failure"),
+            |text| detector.detect(text),
+        )
+        .unwrap();
+        assert!(result.text.is_ok());
+        assert!(matches!(result.codes, Err(Error::DecoderPanicked)));
+        assert_eq!(result.sensitive.unwrap().regions.len(), 1);
+        let result = run_stages(
+            &control,
+            ocr,
+            || Ok(Vec::new()),
+            |_| panic!("injected detection failure"),
+        )
+        .unwrap();
+        assert!(result.text.is_ok());
+        assert!(result.codes.is_ok());
+        assert!(matches!(result.sensitive, Err(SensitiveError::Panicked)));
+    }
 
     struct Blocking {
         started: mpsc::Sender<std::thread::ThreadId>,
@@ -325,7 +449,7 @@ mod tests {
         release.send(()).unwrap();
         let result = next.wait().unwrap();
         assert!(matches!(result.text, Err(Error::NoOcrLanguage)));
-        assert!(result.codes.is_empty());
+        assert!(result.codes.unwrap().is_empty());
         assert!(matches!(
             result.sensitive,
             Err(SensitiveError::OcrUnavailable)

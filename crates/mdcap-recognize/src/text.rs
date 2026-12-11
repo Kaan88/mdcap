@@ -1,4 +1,7 @@
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+};
 
 use crate::{Control, Error, GrayImage, Rect};
 
@@ -31,125 +34,148 @@ pub struct Word {
 pub struct TextLine {
     text: String,
     words: Vec<Word>,
-    spans: Vec<Option<Range<usize>>>,
+    spans: Vec<Range<usize>>,
     bounds: Rect,
     redaction_bounds: Vec<Rect>,
     reliable_spans: bool,
 }
 
+pub(crate) const MAX_ALIGNMENT_WORDS: usize = 2048;
+const MAX_ALIGNMENT_LINE_BYTES: usize = 32 * 1024;
+const MAX_ALIGNMENT_WORK: usize = 8 * 1024 * 1024;
+
+pub(crate) struct AlignmentBudget<'a> {
+    left: usize,
+    check: &'a dyn Fn() -> Result<(), Error>,
+}
+
+impl<'a> AlignmentBudget<'a> {
+    pub(crate) fn new(check: &'a dyn Fn() -> Result<(), Error>) -> Self {
+        Self {
+            left: MAX_ALIGNMENT_WORK,
+            check,
+        }
+    }
+
+    fn spend(&mut self, work: usize) -> Result<bool, Error> {
+        (self.check)()?;
+        if let Some(left) = self.left.checked_sub(work) {
+            self.left = left;
+            Ok(true)
+        } else {
+            self.left = 0;
+            Ok(false)
+        }
+    }
+}
+
 impl TextLine {
-    /// The engine supplies the logical line text, including its punctuation and
-    /// spacing. Word boxes may arrive in logical or visual order.
+    /// The engine supplies the logical line text and the geometry of words in
+    /// either logical or visual order. Text is retained even if geometry cannot
+    /// be proved. A backend must supply whole-word boxes in input pixels.
     pub fn new(text: String, words: Vec<Word>) -> Option<Self> {
-        let bounds = words.iter().map(|word| word.bounds).reduce(Rect::union)?;
-        let mut indexed: Vec<_> = words.into_iter().map(|word| (word, None)).collect();
-        let mut cursor = 0;
-        for (word, span) in &mut indexed {
-            if word.text.is_empty() {
-                continue;
-            }
-            if let Some(offset) = text[cursor..].find(&word.text) {
-                let start = cursor + offset;
-                cursor = start + word.text.len();
-                *span = Some(start..cursor);
-            }
+        Self::new_checked(text, words, &mut AlignmentBudget::new(&|| Ok(())))
+            .expect("an unchecked alignment has no stop signal")
+    }
+
+    pub(crate) fn new_checked(
+        mut text: String,
+        mut words: Vec<Word>,
+        budget: &mut AlignmentBudget<'_>,
+    ) -> Result<Option<Self>, Error> {
+        (budget.check)()?;
+        if text.is_empty() && words.is_empty() {
+            return Ok(None);
         }
-        // If the native order differs from the logical order, assign the first
-        // nonoverlapping occurrence of each remaining word.
-        for i in 0..indexed.len() {
-            if indexed[i].1.is_some() || indexed[i].0.text.is_empty() {
-                continue;
+        let bounds = word_bounds(&words);
+        let within_limits = words.len() <= MAX_ALIGNMENT_WORDS
+            && text.len() <= MAX_ALIGNMENT_LINE_BYTES
+            && words
+                .iter()
+                .fold(0usize, |n, w| n.saturating_add(w.text.len()))
+                <= MAX_ALIGNMENT_LINE_BYTES;
+        let missing_text = text.trim().is_empty() && !words.is_empty();
+        // Inspect the native word text if the native logical text is absent,
+        // while marking the line as incomplete for redaction.
+        if missing_text && within_limits {
+            text = words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        let mut spans = Vec::new();
+        let mut redaction_bounds = Vec::new();
+        let mut reliable_spans = false;
+        if within_limits
+            && !missing_text
+            && let Some(mut alignment) = align(&text, &words, budget)?
+        {
+            alignment.sort_by_key(|(range, _, _)| range.start);
+            let old_words = std::mem::take(&mut words);
+            let mut old_words: Vec<_> = old_words.into_iter().map(Some).collect();
+            for (range, i, rect) in alignment {
+                spans.push(range);
+                redaction_bounds.push(rect);
+                words.push(old_words[i].take().unwrap());
             }
-            indexed[i].1 = text
-                .match_indices(&indexed[i].0.text)
-                .find_map(|(start, word)| {
-                    let end = start + word.len();
-                    indexed
-                        .iter()
-                        .all(|(_, span)| {
-                            span.as_ref()
-                                .is_none_or(|span| end <= span.start || start >= span.end)
-                        })
-                        .then_some(start..end)
-                });
+            reliable_spans = true;
         }
-        indexed.sort_by_key(|(_, span)| span.as_ref().map_or(usize::MAX, |span| span.start));
-        let (words, spans): (Vec<_>, Vec<_>) = indexed.into_iter().unzip();
-        let mut by_text = HashMap::new();
-        for word in &words {
-            let (bounds, count) = by_text
-                .entry(word.text.as_str())
-                .or_insert((word.bounds, 0));
-            *bounds = bounds.union(word.bounds);
-            *count += 1;
-        }
-        // Identical words can exchange boxes when the native order is visual.
-        // For redaction use the union of their boxes at each plausible span.
-        // An extra occurrence outside the assigned word spans makes the
-        // alignment incomplete, so any match must cover the whole line.
-        let reliable_spans = spans.iter().all(Option::is_some)
-            && by_text.iter().all(|(&word, &(_, count))| {
-                text.match_indices(word)
-                    .filter(|&(start, matched)| {
-                        let end = start + matched.len();
-                        let index =
-                            spans.partition_point(|span| span.as_ref().unwrap().end <= start);
-                        // A substring inside another assigned word is already
-                        // covered by that word's box.
-                        !spans
-                            .get(index)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|span| {
-                                span.start <= start
-                                    && span.end >= end
-                                    && (span.start < start || span.end > end)
-                            })
-                    })
-                    .take(count + 1)
-                    .count()
-                    == count
-            });
-        let redaction_bounds = words
-            .iter()
-            .map(|word| by_text[word.text.as_str()].0)
-            .collect();
-        Some(Self {
+        Ok(Some(Self {
             text,
             words,
             spans,
             bounds,
             redaction_bounds,
             reliable_spans,
-        })
+        }))
     }
 
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    /// Words in logical order, for selection and copying.
+    #[cfg(windows)]
+    pub(crate) fn without_geometry(text: String) -> Self {
+        Self {
+            text,
+            words: Vec::new(),
+            spans: Vec::new(),
+            redaction_bounds: Vec::new(),
+            bounds: word_bounds(&[]),
+            reliable_spans: false,
+        }
+    }
+
+    /// Words in logical order when their alignment could be established.
     pub fn words(&self) -> &[Word] {
         &self.words
     }
 
-    pub fn bounds(&self) -> Rect {
-        self.bounds
+    pub fn bounds(&self) -> Option<Rect> {
+        self.bounds.valid().then_some(self.bounds)
     }
 
-    pub(crate) fn bounds_for(&self, range: Range<usize>) -> Rect {
+    pub(crate) fn geometry_complete(&self) -> bool {
+        self.reliable_spans && self.covers(0..self.text.len()).is_some()
+    }
+
+    pub(crate) fn bounds_for(&self, range: Range<usize>) -> Option<Rect> {
         if !self.reliable_spans {
-            return self.bounds;
+            return None;
         }
-        let first = self
-            .spans
-            .partition_point(|s| s.as_ref().unwrap().end <= range.start);
-        let mut covered = range.start;
-        let mut bounds: Option<Rect> = None;
-        for (span, &word_bounds) in self.spans[first..]
+        let (first, end) = self.covers(range)?;
+        self.redaction_bounds[first..end]
             .iter()
-            .zip(&self.redaction_bounds[first..])
-        {
-            let span = span.as_ref().unwrap();
+            .copied()
+            .reduce(Rect::union)
+    }
+
+    fn covers(&self, range: Range<usize>) -> Option<(usize, usize)> {
+        let first = self.spans.partition_point(|span| span.end <= range.start);
+        let mut covered = range.start;
+        let mut end = first;
+        for span in &self.spans[first..] {
             if span.start >= range.end {
                 break;
             }
@@ -158,25 +184,21 @@ impl TextLine {
                     .chars()
                     .all(char::is_whitespace)
             {
-                return self.bounds;
+                return None;
             }
-            bounds = Some(bounds.map_or(word_bounds, |b| b.union(word_bounds)));
             covered = span.end.min(range.end);
+            end += 1;
         }
-        if !self.text[covered..range.end]
+        self.text[covered..range.end]
             .chars()
             .all(char::is_whitespace)
-        {
-            return self.bounds;
-        }
-        bounds.unwrap_or(self.bounds)
+            .then_some((first, end))
     }
-
     fn copy_words(&self, first: usize, last: usize) -> String {
         if first == 0 && last == self.words.len() - 1 {
             return self.text.clone();
         }
-        match (&self.spans[first], &self.spans[last]) {
+        match (self.spans.get(first), self.spans.get(last)) {
             (Some(a), Some(b)) => self.text[a.start..b.end].to_owned(),
             _ => self.words[first..=last]
                 .iter()
@@ -187,6 +209,98 @@ impl TextLine {
     }
 }
 
+type AlignedWord = (Range<usize>, usize, Rect);
+
+fn align(
+    text: &str,
+    words: &[Word],
+    budget: &mut AlignmentBudget<'_>,
+) -> Result<Option<Vec<AlignedWord>>, Error> {
+    let mut labels: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, word) in words.iter().enumerate() {
+        if !budget.spend(word.text.len() + 1)?
+            || word.text.trim().is_empty()
+            || !word.bounds.valid()
+        {
+            return Ok(None);
+        }
+        labels.entry(&word.text).or_default().push(i);
+    }
+    let mut labels: Vec<_> = labels.into_iter().collect();
+    labels.sort_by_key(|(word, _)| (std::cmp::Reverse(word.len()), *word));
+    let mut proven = BTreeMap::<usize, usize>::new();
+    let mut alignment = Vec::with_capacity(words.len());
+    for (word, indices) in labels {
+        let mut positions = Vec::new();
+        let mut cursor = 0;
+        loop {
+            if !budget.spend(word.len() + 1)? {
+                return Ok(None);
+            }
+            let Some(offset) = text[cursor..].find(word) else {
+                if !budget.spend(text.len() - cursor)? {
+                    return Ok(None);
+                }
+                break;
+            };
+            if !budget.spend(offset)? {
+                return Ok(None);
+            }
+            let start = cursor + offset;
+            let end = start + word.len();
+            // Check overlapping occurrences too. A shorter literal within a
+            // previously proved longer word cannot be a separate OCR word.
+            cursor = start + text[start..].chars().next().unwrap().len_utf8();
+            if proven
+                .range(..=start)
+                .next_back()
+                .is_some_and(|(&a, &b)| a <= start && b >= end && b - a > word.len())
+            {
+                continue;
+            }
+            positions.push(start..end);
+            if positions.len() > indices.len() {
+                return Ok(None);
+            }
+        }
+        if positions.len() != indices.len() {
+            return Ok(None);
+        }
+        // Repeated words can exchange boxes. Any of their occurrences must
+        // cover the union of every box carrying that literal.
+        let bounds = indices
+            .iter()
+            .map(|&i| words[i].bounds)
+            .reduce(Rect::union)
+            .unwrap();
+        for (range, i) in positions.into_iter().zip(indices) {
+            if proven
+                .range(..range.end)
+                .next_back()
+                .is_some_and(|(_, &end)| end > range.start)
+            {
+                return Ok(None);
+            }
+            proven.insert(range.start, range.end);
+            alignment.push((range, i, bounds));
+        }
+    }
+    Ok(Some(alignment))
+}
+
+fn word_bounds(words: &[Word]) -> Rect {
+    words
+        .iter()
+        .map(|word| word.bounds)
+        .filter(|rect| rect.valid())
+        .reduce(Rect::union)
+        .unwrap_or(Rect {
+            left: 0.,
+            top: 0.,
+            right: 0.,
+            bottom: 0.,
+        })
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Text {
     /// The language that the engine actually used, when available.
@@ -254,14 +368,8 @@ impl Text {
             for bounds in &mut line.redaction_bounds {
                 *bounds = map(*bounds);
             }
-            if let Some(bounds) = line
-                .words
-                .iter()
-                .map(|word| word.bounds)
-                .reduce(Rect::union)
-            {
-                line.bounds = bounds;
-            }
+            line.bounds = word_bounds(&line.words);
+            line.reliable_spans &= line.words.iter().all(|word| word.bounds.valid());
         }
     }
 }
@@ -281,7 +389,7 @@ fn reading_order(lines: &mut [TextLine], direction: Direction, depth: u8) {
             let (left, right) = lines.split_at(cut);
             let vertical_extent = |part: &[TextLine]| {
                 part.iter()
-                    .map(TextLine::bounds)
+                    .map(|line| line.bounds)
                     .reduce(Rect::union)
                     .unwrap()
             };
@@ -344,6 +452,39 @@ fn widest_gap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alignment_budget_preserves_copy_text_and_checks_cancellation_mid_line() {
+        let source = "alpha beta gamma";
+        let words = vec![
+            word("gamma", 60., 0., 20.),
+            word("beta", 35., 0., 20.),
+            word("alpha", 0., 0., 25.),
+        ];
+        let check = || Ok(());
+        let mut budget = AlignmentBudget {
+            left: 7,
+            check: &check,
+        };
+        let line = TextLine::new_checked(source.into(), words.clone(), &mut budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.text(), source);
+        assert!(!line.geometry_complete());
+        assert!(line.bounds_for(0..5).is_none());
+        let calls = std::cell::Cell::new(0);
+        let stop = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 5 {
+                Err(Error::TimedOut)
+            } else {
+                Ok(())
+            }
+        };
+        let result = TextLine::new_checked(source.into(), words, &mut AlignmentBudget::new(&stop));
+        assert_eq!(result, Err(Error::TimedOut));
+        assert_eq!(calls.get(), 5);
+    }
 
     fn word(text: &str, x: f32, y: f32, width: f32) -> Word {
         Word {

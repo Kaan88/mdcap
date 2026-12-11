@@ -12,7 +12,8 @@ mod worker;
 
 pub use codes::{Code, CodeFormat, InspectedLink, LinkFlag, LinkScheme, inspect_link};
 pub use sensitive::{
-    SensitiveDetector, SensitiveError, SensitiveKind, SensitiveRegion, SensitiveReport,
+    DetectorFailure, DetectorFailureReason, IncompleteGeometry, SensitiveDetector, SensitiveError,
+    SensitiveKind, SensitiveRegion, SensitiveReport,
 };
 pub use text::{Direction, OcrEngine, Text, TextLine, Word, WordIndex};
 #[cfg(windows)]
@@ -36,6 +37,21 @@ pub struct Rect {
 }
 
 impl Rect {
+    fn valid(self) -> bool {
+        [self.left, self.top, self.right, self.bottom]
+            .iter()
+            .all(|n| n.is_finite())
+            && self.left < self.right
+            && self.top < self.bottom
+    }
+
+    fn contains(self, other: Self) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+
     fn union(self, b: Self) -> Self {
         Self {
             left: self.left.min(b.left),
@@ -57,6 +73,10 @@ pub enum Error {
     NoOcrLanguage,
     /// The engine's maximum supported width or height in pixels.
     OcrImageTooLarge(u32),
+    /// The decoder's maximum supported width or height in pixels.
+    CodeImageTooLarge(u32),
+    OcrPanicked,
+    DecoderPanicked,
     /// Windows reported an error while collecting lines or words. The OCR text
     /// is unreliable and is withheld.
     PartialOcr(String),
@@ -74,6 +94,11 @@ impl std::fmt::Display for Error {
             Self::WorkerUnavailable => f.write_str("recognition worker unavailable"),
             Self::NoOcrLanguage => f.write_str("no Windows OCR language installed"),
             Self::OcrImageTooLarge(max) => write!(f, "OCR image dimension exceeds {max} pixels"),
+            Self::CodeImageTooLarge(max) => {
+                write!(f, "barcode image dimension exceeds {max} pixels")
+            }
+            Self::OcrPanicked => f.write_str("OCR engine panicked"),
+            Self::DecoderPanicked => f.write_str("barcode decoder panicked"),
             Self::PartialOcr(message) => write!(f, "incomplete OCR output: {message}"),
             Self::Backend(message) => write!(f, "OCR engine: {message}"),
         }
@@ -104,10 +129,14 @@ impl GrayImage {
         if count == 0 || count > Self::MAX_PIXELS as u64 || count != pixels.as_ref().len() as u64 {
             return Err(Error::InvalidImage);
         }
+        let pixels = pixels.into();
+        if count != pixels.len() as u64 {
+            return Err(Error::InvalidImage);
+        }
         Ok(Self {
             width,
             height,
-            pixels: pixels.into(),
+            pixels,
         })
     }
 
@@ -118,6 +147,21 @@ impl GrayImage {
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
+}
+
+fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+        // Reclaim the original payload, including owned strings or user data.
+        // A hostile Drop implementation can itself panic. Do not let that
+        // second unwind leave the stage or try dropping arbitrary data again.
+        if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+            && !second.is::<String>()
+            && !second.is::<&'static str>()
+        {
+            std::mem::forget(second);
+        }
+    })
 }
 
 #[cfg(test)]
@@ -146,6 +190,25 @@ mod tests {
         ));
         assert!(matches!(
             GrayImage::new(1, 1, MustNotConvert(vec![0; GrayImage::MAX_PIXELS + 1])),
+            Err(Error::InvalidImage)
+        ));
+    }
+
+    #[test]
+    fn rejects_adapters_whose_converted_length_differs_from_the_borrowed_view() {
+        struct Inconsistent;
+        impl AsRef<[u8]> for Inconsistent {
+            fn as_ref(&self) -> &[u8] {
+                &[1, 2]
+            }
+        }
+        impl From<Inconsistent> for Arc<[u8]> {
+            fn from(_: Inconsistent) -> Self {
+                Arc::from([1u8])
+            }
+        }
+        assert!(matches!(
+            GrayImage::new(2, 1, Inconsistent),
             Err(Error::InvalidImage)
         ));
     }

@@ -266,6 +266,12 @@ impl Area {
 
 pub fn decode(image: &GrayImage, control: &Control) -> Result<Vec<Code>, Error> {
     let (width, height) = image.dimensions();
+    // rxing 0.9.4 accumulates QR runs and sums diagonal runs in u16.
+    // Leave headroom for multiple runs and signed decoder intermediates.
+    const MAX_DECODER_DIMENSION: u32 = 16_384;
+    if width.max(height) > MAX_DECODER_DIMENSION {
+        return Err(Error::CodeImageTooLarge(MAX_DECODER_DIMENSION));
+    }
     let source = Luma8Source::new_with_slice(image.pixels(), width, height)
         .map_err(|_| Error::InvalidImage)?;
     let hints = DecodeHints {
@@ -574,8 +580,9 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
-        assert_eq!(result.codes.len(), cases.len(), "{:?}", result.codes);
-        for (code, (value, format, x, y, w, h)) in result.codes.iter().zip(cases) {
+        let codes = result.codes.unwrap();
+        assert_eq!(codes.len(), cases.len(), "{codes:?}");
+        for (code, (value, format, x, y, w, h)) in codes.iter().zip(cases) {
             assert_eq!((code.text.as_str(), code.format), (value, format));
             let bounds = quad_bounds(code.quad.unwrap());
             assert!(
@@ -590,7 +597,7 @@ mod tests {
             assert!(bounds.bottom - bounds.top > h as f32 * 0.45, "{bounds:?}");
         }
         assert_eq!(
-            result.codes[0].link.as_ref().unwrap().host.as_deref(),
+            codes[0].link.as_ref().unwrap().host.as_deref(),
             Some("example.com")
         );
     }

@@ -2,17 +2,16 @@ mod iban_registry;
 
 use std::{
     cmp::Reverse,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     net::{Ipv4Addr, Ipv6Addr},
     ops::Range,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::LazyLock,
+    sync::{LazyLock, Mutex},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use regex::{Regex, RegexBuilder};
 
-use crate::{Error, Rect, Text};
+use crate::{Error, Rect, Text, catch_panic};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -42,8 +41,8 @@ pub struct SensitiveRegion {
 
 const MAX_CUSTOM_RULES: usize = 32;
 const MAX_CUSTOM_PATTERN_BYTES: usize = 64 * 1024;
-const MAX_INPUT_BYTES: usize = 256 * 1024;
-const MAX_OCR_LINES: usize = 8192;
+pub(crate) const MAX_INPUT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_OCR_LINES: usize = 8192;
 const MAX_WORDS_PER_LINE: usize = 2048;
 const MAX_MATCHES: usize = 8192;
 const ENTROPY_SAMPLE_BYTES: usize = 192;
@@ -56,6 +55,7 @@ pub enum SensitiveError {
     InputLimit,
     MatchLimit,
     OcrUnavailable,
+    Panicked,
     Interrupted(Error),
 }
 
@@ -78,6 +78,7 @@ impl std::fmt::Display for SensitiveError {
             Self::OcrUnavailable => {
                 f.write_str("complete OCR output is required to check for sensitive text")
             }
+            Self::Panicked => f.write_str("sensitive-text scan panicked"),
             Self::Interrupted(error) => error.fmt(f),
         }
     }
@@ -85,19 +86,49 @@ impl std::fmt::Display for SensitiveError {
 
 impl std::error::Error for SensitiveError {}
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncompleteGeometry {
+    pub kind: SensitiveKind,
+    pub line: usize,
+    /// UTF-8 byte range in the reported logical line. Contains no secret text.
+    pub range: Range<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetectorFailureReason {
+    Panicked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetectorFailure {
+    pub kind: SensitiveKind,
+    pub reason: DetectorFailureReason,
+}
+
+#[derive(Debug, Default)]
 pub struct SensitiveReport {
     pub regions: Vec<SensitiveRegion>,
-    /// A failed detector makes the suggestions incomplete. Report that to the
-    /// user before offering to apply the available regions.
-    pub failed_detectors: Vec<SensitiveKind>,
+    /// Detected matches with no provably complete pixel coverage.
+    pub incomplete_geometry: Vec<IncompleteGeometry>,
+    /// OCR lines whose words or logical text could not be reconciled.
+    pub unreconciled_lines: Vec<usize>,
+    pub failed_detectors: Vec<DetectorFailure>,
+}
+
+impl SensitiveReport {
+    /// Redact all is complete only when every check and the OCR coverage succeeded.
+    pub fn is_complete(&self) -> bool {
+        self.incomplete_geometry.is_empty()
+            && self.unreconciled_lines.is_empty()
+            && self.failed_detectors.is_empty()
+    }
 }
 
 #[derive(Default)]
 pub struct SensitiveDetector {
     custom: Vec<Regex>,
+    disabled: Mutex<BTreeMap<usize, DetectorFailure>>,
 }
-
 impl SensitiveDetector {
     /// Compile user rules once on settings changes. Match each logical OCR line
     /// independently using Rust regex syntax. Empty matches are ignored.
@@ -120,7 +151,10 @@ impl SensitiveDetector {
                 .map_err(|source| SensitiveError::InvalidPattern { index, source })?;
             custom.push(regex);
         }
-        Ok(Self { custom })
+        Ok(Self {
+            custom,
+            ..Self::default()
+        })
     }
 
     pub fn detect(&self, text: &Text) -> Result<SensitiveReport, SensitiveError> {
@@ -143,11 +177,8 @@ impl SensitiveDetector {
         rules: &[Rule],
         check: impl Fn() -> Result<(), SensitiveError>,
     ) -> Result<SensitiveReport, SensitiveError> {
-        let mut report = SensitiveReport {
-            regions: Vec::new(),
-            failed_detectors: Vec::new(),
-        };
-        let mut disabled = HashSet::new();
+        let mut disabled = self.disabled.lock().unwrap().clone();
+        let mut report = SensitiveReport::default();
         let mut bytes = 0usize;
         let mut total_matches = 0;
         if text.lines().len() > MAX_OCR_LINES {
@@ -160,6 +191,9 @@ impl SensitiveDetector {
             if bytes > MAX_INPUT_BYTES || line.words().len() > MAX_WORDS_PER_LINE {
                 return Err(SensitiveError::InputLimit);
             }
+            if !line.geometry_complete() {
+                report.unreconciled_lines.push(index);
+            }
             let mut matches = Vec::new();
             let mut record = |kind, range| {
                 total_matches += 1;
@@ -170,11 +204,11 @@ impl SensitiveDetector {
                 Ok(())
             };
             for (slot, rule) in rules.iter().enumerate() {
-                if disabled.contains(&slot) {
+                if disabled.contains_key(&slot) {
                     continue;
                 }
                 check()?;
-                let scan = catch_unwind(AssertUnwindSafe(|| {
+                let scan = catch_panic(|| {
                     for captures in rule.regex.captures_iter(source) {
                         check()?;
                         let candidate = captures.get(1).or_else(|| captures.get(0)).unwrap();
@@ -183,17 +217,17 @@ impl SensitiveDetector {
                         }
                     }
                     Ok(())
-                }));
-                record_scan(scan, slot, rule.kind, &mut disabled, &mut report)?;
+                });
+                self.record_scan(scan, slot, rule.kind, &mut disabled)?;
             }
             for (index, regex) in self.custom.iter().enumerate() {
                 let slot = rules.len() + index;
-                if disabled.contains(&slot) {
+                if disabled.contains_key(&slot) {
                     continue;
                 }
                 let kind = SensitiveKind::Custom(index);
                 check()?;
-                let scan = catch_unwind(AssertUnwindSafe(|| {
+                let scan = catch_panic(|| {
                     for hit in regex.find_iter(source) {
                         check()?;
                         if !hit.is_empty() {
@@ -201,59 +235,70 @@ impl SensitiveDetector {
                         }
                     }
                     Ok(())
-                }));
-                record_scan(scan, slot, kind, &mut disabled, &mut report)?;
+                });
+                self.record_scan(scan, slot, kind, &mut disabled)?;
             }
-            append_regions(line, index, matches, &mut report.regions, &check)?;
+            append_regions(line, index, matches, &mut report, &check)?;
         }
+        report.failed_detectors = self.disabled.lock().unwrap().values().copied().collect();
         Ok(report)
     }
-}
 
-fn record_scan(
-    scan: std::thread::Result<Result<(), SensitiveError>>,
-    slot: usize,
-    kind: SensitiveKind,
-    disabled: &mut HashSet<usize>,
-    report: &mut SensitiveReport,
-) -> Result<(), SensitiveError> {
-    match scan {
-        Ok(result) => result,
-        Err(payload) => {
-            // A custom panic payload can panic on drop. Keep it away from the
-            // worker and keep detector input out of the returned diagnostic.
-            std::mem::forget(payload);
-            disabled.insert(slot);
-            if !report.failed_detectors.contains(&kind) {
-                report.failed_detectors.push(kind);
+    fn record_scan(
+        &self,
+        scan: Result<Result<(), SensitiveError>, ()>,
+        slot: usize,
+        kind: SensitiveKind,
+        disabled: &mut BTreeMap<usize, DetectorFailure>,
+    ) -> Result<(), SensitiveError> {
+        match scan {
+            Ok(result) => result,
+            Err(()) => {
+                let failure = DetectorFailure {
+                    kind,
+                    reason: DetectorFailureReason::Panicked,
+                };
+                self.disabled.lock().unwrap().insert(slot, failure);
+                disabled.insert(slot, failure);
+                Ok(())
             }
-            Ok(())
         }
     }
 }
-
 fn append_regions(
     line: &crate::TextLine,
     index: usize,
     mut matches: Vec<(SensitiveKind, Range<usize>)>,
-    output: &mut Vec<SensitiveRegion>,
+    report: &mut SensitiveReport,
     check: &impl Fn() -> Result<(), SensitiveError>,
 ) -> Result<(), SensitiveError> {
     // Largest end first for each start, so contained matches need only a
     // high-water mark. Overlapping matches still contribute their full boxes.
     matches.sort_by_key(|(_, range)| (range.start, Reverse(range.end)));
-    let mut covered_until = 0;
+    let mut containing: Option<(usize, Rect)> = None;
     let mut seen = HashSet::new();
     for (kind, range) in matches {
         check()?;
-        if range.end <= covered_until {
+        let Some(bounds) = line.bounds_for(range.clone()) else {
+            report.incomplete_geometry.push(IncompleteGeometry {
+                kind,
+                line: index,
+                range,
+            });
+            continue;
+        };
+        if let Some((end, rect)) = containing
+            && range.end <= end
+            && rect.contains(bounds)
+        {
             continue;
         }
-        covered_until = range.end;
-        let bounds = line.bounds_for(range);
+        if containing.is_none_or(|(end, _)| range.end > end) {
+            containing = Some((range.end, bounds));
+        }
         let key = [bounds.left, bounds.top, bounds.right, bounds.bottom].map(f32::to_bits);
         if seen.insert((kind, key)) {
-            output.push(SensitiveRegion {
+            report.regions.push(SensitiveRegion {
                 kind,
                 bounds,
                 line: index,
@@ -874,18 +919,40 @@ mod tests {
 
     #[test]
     fn a_panicking_detector_is_reported_and_other_matches_survive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
+        static PAYLOAD_DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct Payload;
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                PAYLOAD_DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let rules = [
             rule(SensitiveKind::Iban, "bad", |_, _| {
-                panic!("injected validator failure")
+                INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+                std::panic::panic_any(Payload);
             }),
             rule(SensitiveKind::Email, r"good@example\.test", accept),
         ];
-        let report = SensitiveDetector::default()
-            .detect_with_rules(&text("bad good@example.test"), &rules, || Ok(()))
-            .unwrap();
-        assert_eq!(report.failed_detectors, [SensitiveKind::Iban]);
-        assert_eq!(report.regions.len(), 1);
-        assert_eq!(report.regions[0].kind, SensitiveKind::Email);
+        let detector = SensitiveDetector::default();
+        for _ in 0..3 {
+            let report = detector
+                .detect_with_rules(&text("bad good@example.test"), &rules, || Ok(()))
+                .unwrap();
+            assert_eq!(
+                report.failed_detectors,
+                [DetectorFailure {
+                    kind: SensitiveKind::Iban,
+                    reason: DetectorFailureReason::Panicked
+                }]
+            );
+            assert_eq!(report.regions.len(), 1);
+            assert_eq!(report.regions[0].kind, SensitiveKind::Email);
+            assert!(!report.is_complete());
+        }
+        assert_eq!(INVOCATIONS.load(Ordering::Relaxed), 1);
+        assert_eq!(PAYLOAD_DROPS.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -921,9 +988,9 @@ mod tests {
                 .map(|i| (SensitiveKind::Custom(0), i..i + 1))
                 .collect()
         };
-        let mut output = Vec::new();
+        let mut report = SensitiveReport::default();
         let calls = std::cell::Cell::new(0);
-        let stopped = append_regions(line, 0, candidates(), &mut output, &|| {
+        let stopped = append_regions(line, 0, candidates(), &mut report, &|| {
             let count = calls.get() + 1;
             calls.set(count);
             if count == 5 {
@@ -936,7 +1003,116 @@ mod tests {
             stopped,
             Err(SensitiveError::Interrupted(Error::Cancelled))
         ));
-        assert_eq!(output.len(), 1);
+        assert_eq!(report.regions.len(), 1);
         assert_eq!(calls.get(), 5);
+    }
+
+    #[test]
+    fn missing_boxes_and_missing_logical_text_report_explicit_incomplete_geometry() {
+        let addr = "a@example.test";
+        let detector = SensitiveDetector::default();
+        for (source, supplied) in [
+            ("send a@example.test", "send"),
+            ("a@example.test send", "send"),
+            ("", addr),
+        ] {
+            let words = text(supplied).lines()[0].words().to_vec();
+            let line = TextLine::new(source.into(), words).unwrap();
+            let start = line.text().find(addr).unwrap();
+            let ocr = Text::new(None, Direction::LeftToRight, vec![line]);
+            let report = detector.detect(&ocr).unwrap();
+            assert!(!report.is_complete(), "{source:?}");
+            assert!(report.regions.is_empty());
+            assert_eq!(report.unreconciled_lines, [0]);
+            assert_eq!(
+                report.incomplete_geometry,
+                [IncompleteGeometry {
+                    kind: SensitiveKind::Email,
+                    line: 0,
+                    range: start..start + addr.len(),
+                }]
+            );
+        }
+        let source = "a@example.test";
+        let ocr = Text::new(
+            None,
+            Direction::LeftToRight,
+            vec![TextLine::new(source.into(), Vec::new()).unwrap()],
+        );
+        let report = detector.detect(&ocr).unwrap();
+        assert_eq!(report.incomplete_geometry[0].range, 0..source.len());
+        assert!(!report.is_complete());
+    }
+
+    #[test]
+    fn every_detected_match_has_pixel_coverage_or_an_explicit_incomplete_geometry_record() {
+        let source = "left écho écho right";
+        let oracle = text(source);
+        let words = oracle.lines()[0].words();
+        let spans = [0..4, 5..10, 11..16, 17..22];
+        assert_eq!(source.len(), spans[3].end);
+        // Whole and partial UTF-8 words, matches crossing word boundaries,
+        // repeated values, every subset of missing boxes and every order.
+        let needles = [
+            "left",
+            "écho",
+            "cho",
+            "écho right",
+            "left écho",
+            "cho écho ri",
+            source,
+        ];
+        let detectors: Vec<_> = needles
+            .iter()
+            .map(|needle| SensitiveDetector::new(&[regex::escape(needle)]).unwrap())
+            .collect();
+        for a in 0..4 {
+            for b in (0..4).filter(|&b| b != a) {
+                for c in (0..4).filter(|&c| c != a && c != b) {
+                    let order = [a, b, c, 6 - a - b - c];
+                    for mask in 0..16 {
+                        let supplied = order
+                            .into_iter()
+                            .filter(|&i| mask & (1 << i) != 0)
+                            .map(|i| words[i].clone())
+                            .collect();
+                        let ocr = Text::new(
+                            None,
+                            Direction::RightToLeft,
+                            vec![TextLine::new(source.into(), supplied).unwrap()],
+                        );
+                        for (needle, detector) in needles.iter().zip(&detectors) {
+                            let report = detector.detect(&ocr).unwrap();
+                            for (start, value) in source.match_indices(needle) {
+                                let range = start..start + value.len();
+                                let oracle_rects = spans.iter().zip(words).filter(|(span, _)| {
+                                    span.start < range.end && range.start < span.end
+                                });
+                                let covered = oracle_rects.clone().all(|(_, word)| {
+                                    report.regions.iter().any(|region| {
+                                        region.line == 0 && region.bounds.contains(word.bounds)
+                                    })
+                                });
+                                let missing = report.incomplete_geometry.iter().any(|m| {
+                                    m.line == 0
+                                        && m.kind == SensitiveKind::Custom(0)
+                                        && m.range == range
+                                });
+                                assert!(
+                                    covered || missing,
+                                    "order={order:?} mask={mask} range={range:?} report={report:?}"
+                                );
+                                if missing {
+                                    assert!(!report.is_complete());
+                                }
+                                if mask == 15 {
+                                    assert!(covered && report.is_complete(), "{report:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

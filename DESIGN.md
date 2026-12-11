@@ -442,10 +442,10 @@ capture is read in the background.
   `WindowsOcr::installed_languages` on a background thread when populating language choices.
   Windows OCR tries the requested installed tag, then related tags, the Windows profile,
   then another installed language. The result reports the language used. If Windows fails
-  while enumerating OCR lines or words, show the incomplete OCR error and retain any decoded
-  codes. If the image exceeds
-  the Windows OCR dimension limit, the UI can retry with a scaled image and apply the inverse
-  scale to the results. QR and barcode results can still be returned if OCR reports an error.
+  while reading OCR lines, words, or rotation, surface the OCR error alongside any decoded
+  codes. If the image exceeds a stage's dimension limit, the UI can retry with a scaled crop
+  and apply the inverse scale. OCR, barcode decoding and redaction report their status
+  independently. Redaction requires OCR text.
 - Poll the helper reply from the UI's normal update loop and cancel the job when the crop
   or source changes or the view closes. Accept only a result for the current source generation.
   Inside the helper, `Job::poll` reports a timeout or cancellation promptly. The worker retains
@@ -466,13 +466,15 @@ capture is read in the background.
   unavailable depending on the decoder.
 - **Redact all** turns each suggested region into a regular redaction object in the source
   image coordinate system. Use one undo transaction and allow individual removal. Keep the
-  normal export path that burns redactions into output pixels. Suggestions cover every
-  plausible word box when OCR alignment is ambiguous and can cover the entire line when
-  alignment is incomplete. User regexes are compiled when settings change and run on each
-  logical line. If a detector fails, show which checks failed and identify the remaining
-  suggestions as incomplete. If input or match limits are exceeded, show the redaction
-  error and keep the OCR and code results available. OCR misses and unusual formats still
-  need visual review.
+  normal export path that burns redactions into output pixels. A suggested rectangle covers
+  the full boxes of all words that could contain the match, including repeated words whose
+  boxes could be exchanged. A match without verified pixel coverage is reported as
+  `IncompleteGeometry` with its line and text range. The report also identifies OCR lines
+  that could not be reconciled and detectors disabled after a panic in the helper session.
+  Treat Redact all as incomplete unless `SensitiveReport::is_complete()` succeeds and the
+  objects were applied. Show these reasons and offer manual redaction of the affected
+  content. OCR text remains available for copying when the alignment work limit is reached.
+  Report scan input or match limit errors alongside any successful OCR and code results.
 
 ## Pins
 

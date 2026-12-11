@@ -1,18 +1,23 @@
-use std::{sync::OnceLock, time::Duration};
+use std::{ffi::c_void, ptr::NonNull, sync::OnceLock, time::Duration};
 
 use windows::{
+    Foundation::IReference,
     Globalization::{Language, LanguageLayoutDirection},
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
-    Media::Ocr::OcrEngine as NativeEngine,
+    Media::Ocr::{OcrEngine as NativeEngine, OcrResult},
     Storage::Streams::DataWriter,
     Win32::System::{
         Com::CoIncrementMTAUsage,
         WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     },
-    core::Error as WinError,
+    core::{Error as WinError, HRESULT, Interface},
 };
 
-use crate::{Control, Direction, Error, GrayImage, OcrEngine, Rect, Text, TextLine, Word};
+use crate::{
+    Control, Direction, Error, GrayImage, OcrEngine, Rect, Text, TextLine, Word,
+    sensitive::{MAX_INPUT_BYTES, MAX_OCR_LINES},
+    text::{AlignmentBudget, MAX_ALIGNMENT_WORDS},
+};
 
 pub struct WindowsOcr;
 
@@ -67,22 +72,43 @@ impl OcrEngine for WindowsOcr {
             || std::thread::sleep(Duration::from_millis(5)),
         )?;
         let result = operation.GetResults()?;
+        let angle = resolve_angle(native_angle_reference(&result), |angle| angle.Value())?;
         let mut lines = Vec::new();
         let native_lines = result.Lines().map_err(partial_ocr)?;
+        let count = native_lines.Size().map_err(partial_ocr)?;
+        if count as usize > MAX_OCR_LINES {
+            return Err(Error::PartialOcr(
+                "Windows OCR exceeded the line limit".into(),
+            ));
+        }
+        let check = || control.check();
+        let mut alignment = AlignmentBudget::new(&check);
+        let mut geometry = CollectionBudget {
+            words: 32 * 1024,
+            bytes: MAX_INPUT_BYTES,
+        };
+        let mut logical_bytes = 0;
         read_items(
-            native_lines.Size(),
+            Ok(count),
             |i| native_lines.GetAt(i),
             |line| {
                 control.check()?;
-                let mut words = Vec::new();
+                let value = line.Text().map_err(partial_ocr)?.to_string();
+                logical_bytes += value.len();
+                if logical_bytes > MAX_INPUT_BYTES {
+                    return Err(Error::PartialOcr(
+                        "Windows OCR exceeded the logical text limit".into(),
+                    ));
+                }
                 let native_words = line.Words().map_err(partial_ocr)?;
-                read_items(
-                    native_words.Size(),
-                    |i| native_words.GetAt(i),
-                    |word| {
-                        control.check()?;
+                let words = collect_words(
+                    native_words.Size().map_err(partial_ocr)?,
+                    &mut geometry,
+                    &check,
+                    |i| {
+                        let word = native_words.GetAt(i).map_err(partial_ocr)?;
                         let rect = word.BoundingRect().map_err(partial_ocr)?;
-                        words.push(Word {
+                        Ok(Word {
                             text: word.Text().map_err(partial_ocr)?.to_string(),
                             bounds: Rect {
                                 left: rect.X,
@@ -90,33 +116,91 @@ impl OcrEngine for WindowsOcr {
                                 right: rect.X + rect.Width,
                                 bottom: rect.Y + rect.Height,
                             },
-                        });
-                        Ok(())
+                        })
                     },
                 )?;
-                let value = line.Text().map_err(partial_ocr)?.to_string();
-                if !value.is_empty() && words.is_empty() {
-                    return Err(Error::PartialOcr(
-                        "Windows returned text without word boxes".into(),
-                    ));
+                match words {
+                    Some(words) => {
+                        lines.extend(TextLine::new_checked(value, words, &mut alignment)?)
+                    }
+                    None => lines.push(TextLine::without_geometry(value)),
                 }
-                lines.extend(TextLine::new(value, words));
                 Ok(())
             },
         )?;
+        control.check()?;
         let mut text = Text::new(Some(selected.LanguageTag()?.to_string()), direction, lines);
-        if let Some(angle) = result
-            .TextAngle()
-            .ok()
-            .and_then(|angle| angle.Value().ok())
-            .filter(|angle| angle.is_finite() && *angle != 0.0)
-        {
-            text.map_bounds(|rect| rotate_bounds(rect, width, height, angle as f32));
-        }
+        text.map_bounds(|rect| rotate_bounds(rect, width, height, angle.unwrap_or(0.) as f32));
+        control.check()?;
         Ok(text)
     }
 }
 
+struct CollectionBudget {
+    words: usize,
+    bytes: usize,
+}
+
+fn collect_words(
+    count: u32,
+    budget: &mut CollectionBudget,
+    check: &impl Fn() -> Result<(), Error>,
+    mut get: impl FnMut(u32) -> Result<Word, Error>,
+) -> Result<Option<Vec<Word>>, Error> {
+    check()?;
+    let count_usize = count as usize;
+    if count_usize > MAX_ALIGNMENT_WORDS || count_usize > budget.words {
+        return Ok(None);
+    }
+    let mut words = Vec::with_capacity(count_usize);
+    for i in 0..count {
+        check()?;
+        let word = get(i)?;
+        budget.words -= 1;
+        let Some(bytes) = budget.bytes.checked_sub(word.text.len()) else {
+            budget.bytes = 0;
+            return Ok(None);
+        };
+        budget.bytes = bytes;
+        words.push(word);
+    }
+    Ok(Some(words))
+}
+
+fn native_angle_reference(result: &OcrResult) -> windows::core::Result<Option<IReference<f64>>> {
+    // The generated getter turns successful null into E_POINTER. Check the
+    // actual HRESULT before interpreting the nullable out parameter.
+    // SAFETY: The live OcrResult's vtable writes an owned IReference<f64> or null.
+    unsafe { nullable_angle(|out| (result.vtable().TextAngle)(result.as_raw(), out)) }
+}
+
+/// The getter must return an owned IReference<f64> or null on success.
+unsafe fn nullable_angle(
+    get: impl FnOnce(&mut *mut c_void) -> HRESULT,
+) -> windows::core::Result<Option<IReference<f64>>> {
+    let mut out = std::ptr::null_mut();
+    get(&mut out).ok()?;
+    // SAFETY: The caller guarantees the owned interface type. A successful
+    // null means Windows could not detect an angle.
+    Ok(NonNull::new(out).map(|ptr| unsafe { IReference::from_raw(ptr.as_ptr()) }))
+}
+
+fn resolve_angle<T>(
+    reference: windows::core::Result<Option<T>>,
+    value: impl FnOnce(T) -> windows::core::Result<f64>,
+) -> Result<Option<f64>, Error> {
+    let angle = reference
+        .map_err(partial_ocr)?
+        .map(value)
+        .transpose()
+        .map_err(partial_ocr)?;
+    if angle.is_some_and(|n| !n.is_finite() || n.abs() > 360.) {
+        return Err(Error::PartialOcr(
+            "Windows returned an invalid text angle".into(),
+        ));
+    }
+    Ok(angle)
+}
 fn partial_ocr(error: WinError) -> Error {
     Error::PartialOcr(error.to_string())
 }
@@ -282,6 +366,84 @@ mod tests {
     use super::*;
     use crate::{Recognizer, Request, SensitiveDetector};
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
+
+    #[test]
+    fn nullable_angle_distinguishes_absence_from_getter_and_value_failure() {
+        use windows::{Foundation::PropertyValue, core::HRESULT};
+        let _apartment = Apartment::enter().unwrap();
+        let absent = unsafe { nullable_angle(|_| HRESULT(0)) };
+        assert_eq!(resolve_angle(absent, |angle| angle.Value()), Ok(None));
+        let reference: IReference<f64> = PropertyValue::CreateDouble(17.5).unwrap().cast().unwrap();
+        // SAFETY: The mock writes an owned reference of the exact ABI type.
+        let present = unsafe {
+            nullable_angle(|out| {
+                *out = reference.into_raw();
+                HRESULT(0)
+            })
+        };
+        assert_eq!(
+            resolve_angle(present, |angle| angle.Value()),
+            Ok(Some(17.5))
+        );
+        let pointer_error = HRESULT(0x80004003_u32 as i32);
+        let failed = unsafe { nullable_angle(|_| pointer_error) };
+        assert!(matches!(
+            resolve_angle(failed, |angle| angle.Value()),
+            Err(Error::PartialOcr(_))
+        ));
+        assert!(matches!(
+            resolve_angle(Ok(Some(())), |_| Err(WinError::from(pointer_error))),
+            Err(Error::PartialOcr(_))
+        ));
+    }
+
+    #[test]
+    fn native_collection_bounds_work_and_checks_cancellation_before_each_fetch() {
+        let mut budget = CollectionBudget {
+            words: 100,
+            bytes: 5,
+        };
+        let too_many = collect_words(101, &mut budget, &|| Ok(()), |_| {
+            panic!("must not enumerate")
+        });
+        assert!(too_many.unwrap().is_none());
+        let word = || Word {
+            text: "text".into(),
+            bounds: Rect {
+                left: 1.,
+                top: 1.,
+                right: 2.,
+                bottom: 2.,
+            },
+        };
+        let oversized = collect_words(3, &mut budget, &|| Ok(()), |i| {
+            assert!(i < 2);
+            Ok(word())
+        });
+        assert!(oversized.unwrap().is_none());
+        let calls = std::cell::Cell::new(0);
+        let mut budget = CollectionBudget {
+            words: 100,
+            bytes: 100,
+        };
+        let stopped = collect_words(
+            4,
+            &mut budget,
+            &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 3 {
+                    Err(Error::TimedOut)
+                } else {
+                    Ok(())
+                }
+            },
+            |i| {
+                assert_eq!(i, 0);
+                Ok(word())
+            },
+        );
+        assert_eq!(stopped, Err(Error::TimedOut));
+    }
 
     #[test]
     fn a_failed_winrt_size_or_index_read_is_reported_as_partial_ocr() {
