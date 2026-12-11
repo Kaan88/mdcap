@@ -41,17 +41,32 @@ function New-BatchJournal([string]$RunDirectory) {
     $process = [Diagnostics.Process]::GetCurrentProcess()
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $state = [pscustomobject]@{
-        Version = 1
+        Version = 2
         Machine = $env:COMPUTERNAME
         UserSid = $identity.User.Value
         OwnerPid = $PID
         OwnerStartUtcTicks = [string]$process.StartTime.ToUniversalTime().Ticks
-        Audio = @([LiveBatchAudio]::Defaults())
-        Cursor = [LiveBatchDesktop]::Cursor()
+        AudioSwitch = $null
         Vhds = @()
     }
     Write-BatchJournal $RunDirectory $state
     return $state
+}
+
+function Read-BatchAudioSwitch([string]$RunDirectory, [string]$Path) {
+    if (!$Path) { return }
+    $full = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetFullPath($RunDirectory).TrimEnd('\') + '\'
+    if (!$full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($full) -ne 'render-switch.txt') { throw 'Invalid audio switch journal path' }
+    Assert-PlainBatchPath $full
+    if (![IO.File]::Exists($full)) { return }
+    $pair = [IO.File]::ReadAllLines($full)
+    if ($pair.Count -lt 2) { return } # An interrupted write precedes the switch.
+    if ($pair.Count -ne 2 -or !$pair[0] -or !$pair[1] -or $pair[0] -eq $pair[1]) {
+        throw 'Invalid audio switch endpoints'
+    }
+    return [pscustomobject]@{ Original = $pair[0]; Replacement = $pair[1] }
 }
 
 function Invoke-BatchRetry([scriptblock]$Action) {
@@ -156,7 +171,7 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
     Assert-PlainBatchPath $journal
     $state = [IO.File]::ReadAllText($journal) | ConvertFrom-Json
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    if ($state.Version -ne 1 -or $state.Machine -ne $env:COMPUTERNAME -or
+    if ($state.Version -notin @(1, 2) -or $state.Machine -ne $env:COMPUTERNAME -or
         (!$StorageOnly -and $state.UserSid -ne $identity.User.Value)) { throw "Journal owner or version does not match this session: $journal" }
     $owner = Get-Process -Id ([int]$state.OwnerPid) -ErrorAction SilentlyContinue
     if ($owner -and ([string]$owner.StartTime.ToUniversalTime().Ticks -eq $state.OwnerStartUtcTicks) -and
@@ -167,31 +182,28 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
     foreach ($entry in @($state.Vhds)) {
         try { Clear-BatchVhd $directory $entry } catch { $issues.Add("VHD $($entry.Mode): $($_.Exception.Message)") }
     }
-    if (!$StorageOnly) {
+    $audioSwitch = $null
+    if ($state.Version -eq 2) {
+        try { $audioSwitch = Read-BatchAudioSwitch $directory $state.AudioSwitch }
+        catch { $issues.Add("audio switch journal: $($_.Exception.Message)") }
+    }
+    $desktopPending = $null -ne $audioSwitch
+    if (!$StorageOnly -and $desktopPending) {
         $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
         if (![LiveBatchDesktop]::InteractiveSession($session) -or [LiveBatchDesktop]::InputDesktop() -ne 'Default') {
-            $issues.Add('Audio and cursor restoration require the original user on an unlocked interactive desktop')
+            $issues.Add('Audio restoration requires the original user on an unlocked interactive desktop')
         } else {
-            try {
-                $defaults = [string[]]::new(3)
-                if ($state.Audio.Count -ne 3) { throw 'Expected three saved audio roles' }
-                for ($role = 0; $role -lt 3; $role++) {
-                    if ($state.Audio[$role]) { $defaults[$role] = [string]$state.Audio[$role] }
-                }
-                [LiveBatchAudio]::Restore($defaults)
-            } catch { $issues.Add("audio: $($_.Exception.Message)") }
-            try {
-                $point = New-Object 'LiveBatchDesktop+Point'
-                $point.X = [int]$state.Cursor.X
-                $point.Y = [int]$state.Cursor.Y
-                [LiveBatchDesktop]::RestoreCursor($point)
-            } catch { $issues.Add("cursor: $($_.Exception.Message)") }
+            try { [LiveBatchAudio]::RestoreConsoleIf($audioSwitch.Original, $audioSwitch.Replacement) }
+            catch { $issues.Add("audio: $($_.Exception.Message)") }
         }
     }
-    $detail = if ($issues.Count) { $issues -join '; ' } elseif ($StorageOnly) { 'disk cleanup complete; desktop restore is pending' } else { 'disk, audio and cursor restored' }
+    $detail = if ($issues.Count) { $issues -join '; ' }
+        elseif ($StorageOnly -and $desktopPending) { 'disk cleanup complete; desktop restore is pending' }
+        elseif ($state.Version -eq 1) { 'disk cleanup complete; legacy desktop values archived without a recorded stage change' }
+        else { 'cleanup complete' }
     [IO.File]::AppendAllText((Join-Path $directory 'restore-status.log'), ([DateTime]::UtcNow.ToString('o') + " $detail" + [Environment]::NewLine))
     if ($issues.Count) { throw $detail }
-    if (!$StorageOnly) { [IO.File]::Move($journal, (Join-Path $directory 'restored.json')) }
+    if (!$StorageOnly -or !$desktopPending) { [IO.File]::Move($journal, (Join-Path $directory 'restored.json')) }
 }
 
 function Clear-StaleBatchStorage([string]$OutputRoot) {
@@ -205,14 +217,14 @@ function Clear-StaleBatchStorage([string]$OutputRoot) {
             $command = "& '$batchScript' -Restore '$restorePath'"
             try {
                 Restore-BatchRun $previous.FullName -StorageOnly
-                $pending.Add($command)
+                if ([IO.File]::Exists((Join-Path $previous.FullName 'restore.json'))) { $pending.Add($command) }
             } catch {
                 $pending.Add("$command (VHD cleanup failed: $($_.Exception.Message))")
             }
         }
     }
     if ($pending.Count) {
-        throw ("A prior run still has pending audio and cursor recovery. Run the following explicitly from the original user's unlocked desktop:" +
+        throw ("A prior run still has pending desktop recovery. Run the following explicitly from the original user's unlocked desktop:" +
             [Environment]::NewLine + ($pending -join [Environment]::NewLine))
     }
 }

@@ -281,11 +281,13 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
    [Colour and HDR](#colour-and-hdr)). With the GPU step on, the frame was there 345 ms after the
    key (median of twenty, 319 to 424, measured in M1). When the rebuild is ready while the overlay
    is still up, the frozen picture on screen is repainted from it.
-6. As soon as the frozen copy and its window metadata are available, start the element scan
-   from the metadata worker. Show the overlay on its normal schedule. Each completed window
-   wakes the interface, which drains the available rectangles and redraws the outline. A window
-   without a completed scan remains available as a window pick. Closing the overlay cancels
-   the scan. Text recognition starts on a request. See [the capture library hook](crates/mdcap-capture/NOTES.md).
+6. The element scan starts on the metadata worker after the frozen copy. It visits eligible
+   windows once, frontmost first, with 100 ms per window and 450 ms overall. It checks the
+   window frame and verifies each candidate against a fresh GDI copy taken after the UI
+   Automation walk. A verified batch wakes the interface, which drains the batches and redraws
+   the outline. The scan also wakes the interface on completion. A window without verified
+   elements remains available as a window pick. Closing the overlay cancels the scan.
+   Text recognition starts on a request. See [the capture library hook](crates/mdcap-capture/NOTES.md).
 7. When the capture is finished the child exits, which returns all the memory it used, and the
    resident starts the next standby child.
 
@@ -1154,7 +1156,7 @@ mdcap exits.
 | Interface (each `mdcap-app` role) | The window loop and drawing; in `shot`, the GDI copy on the key, before any window. Never blocks: no file, no clipboard wait, no call into another program |
 | Capture (`shot`, `record`) | The GPU device, duplication and Windows.Graphics.Capture, created behind the overlay; in `shot`, one GPU step per display after the original is durable, and the rebuild with its 150 ms limit |
 | Library | The journal and files; one writer, so order is certain |
-| Element scan (`shot`) | A watchdog walks the frozen window list frontmost first. Dedicated MTA workers make the UI Automation calls and the watchdog abandons a window at its deadline. |
+| Element scan (`shot`) | A watchdog visits eligible frozen windows once. Dedicated MTA workers walk UI Automation and verify pixels. The watchdog abandons a window at its deadline. |
 | Workers | The toolkit's `pool`: PNG encoding, thumbnails, recognition, helper requests |
 
 ### Toolkit
@@ -1415,7 +1417,7 @@ private for resident and child together. This cost awaits the owner's acceptance
 | The chosen AV1 or HEVC encoder cannot start (post-v1) | Records in H.264 and says so; if H.264 cannot start either, recording reports the error |
 | mdcap crashes | The toolkit's crash report; at the next start the journal is replayed, unfinished recordings are offered, hotkeys are taken again |
 | mdcap is not running when the key is pressed | Windows' own tool answers if its binding was left on; otherwise nothing. A scheduled task restarts mdcap after a crash (open question 9) |
-| UI Automation does not answer | Windows only, no elements, after 150 ms; asked again in the background |
+| Element scan cannot verify a control, or hits its 100 ms window or 450 ms overall deadline | The original window remains pickable. Each eligible window is visited once per freeze. |
 | A protected window or the secure desktop | Black, as Windows makes it; the notice explains |
 
 ## Spikes: what must be proved first

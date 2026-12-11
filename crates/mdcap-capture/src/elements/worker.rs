@@ -9,13 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mdcap_model::geom::Rect;
+use super::{
+    Element, ElementBatch, ElementFreeze, FreezeId,
+    geometry::{FreezeGeometry, WindowTarget},
+    uia,
+    verify::Verification,
+};
+use crate::{BackgroundThread, FrozenPixels, Wake};
 
-use super::{Element, ElementBatch, geometry::visible_region, uia};
-use crate::{BackgroundThread, Metadata, Wake, Window};
-
-const MAX_WINDOWS: usize = 128;
-const MAX_DISPLAYS: usize = 64;
 const MAX_PIECES_PER_WINDOW: usize = 1024;
 const MAX_PIECES_PER_SCAN: usize = 8192;
 
@@ -25,7 +26,7 @@ static PROVIDERS: WorkerSlots = WorkerSlots::new(4);
 /// Work limits for one frozen screenshot.
 #[derive(Clone, Copy, Debug)]
 pub struct ScanLimits {
-    /// Deadline for a window, including native checks, COM setup and provider calls.
+    /// Deadline for a window, including native checks, UIA and pixel verification.
     pub per_window: Duration,
     /// Deadline for the entire scan, measured from start.
     pub overall: Duration,
@@ -59,30 +60,57 @@ impl ScanLimits {
 
 /// A scan for a single snapshot. Dropping it cancels outstanding work without joining threads.
 pub struct ElementScan {
+    freeze: FreezeId,
     results: Receiver<ElementBatch>,
     canceled: Arc<AtomicBool>,
     watchdog: Thread,
 }
 
 impl ElementScan {
-    /// Starts background element detection using metadata from the frozen screen copy.
+    /// Starts background element detection for the supplied frozen GDI frame.
     ///
-    /// Startup takes bounded copies and spawns the watchdog. Keep the original window list for
-    /// fallbacks. Pass the overlay's wake sender to receive a wake on a batch or completion.
-    pub fn start(metadata: &Metadata, limits: ScanLimits, wake: Option<Wake>) -> io::Result<Self> {
-        let started = Instant::now();
-        let windows = metadata.windows.iter().take(MAX_WINDOWS).cloned().collect();
-        let displays = metadata.displays.iter().map(|display| display.rect);
-        let displays = displays.take(MAX_DISPLAYS).collect();
+    /// Pass the overlay's wake sender to receive a wake on a batch or completion.
+    pub fn start(
+        freeze: &ElementFreeze,
+        limits: ScanLimits,
+        wake: Option<Wake>,
+    ) -> io::Result<Self> {
+        Self::start_inner(freeze, limits, wake, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_fixture(
+        freeze: &ElementFreeze,
+        limits: ScanLimits,
+        fixture: (usize, u32),
+    ) -> io::Result<Self> {
+        Self::start_inner(freeze, limits, None, Some(fixture))
+    }
+
+    fn start_inner(
+        freeze: &ElementFreeze,
+        limits: ScanLimits,
+        wake: Option<Wake>,
+        fixture: Option<(usize, u32)>,
+    ) -> io::Result<Self> {
+        let verification = Verification::new(
+            freeze.clock,
+            &freeze.pixels,
+            freeze.geometry.displays.clone(),
+        );
         Self::spawn(
-            started,
-            windows,
-            displays,
+            Arc::clone(&freeze.geometry),
             limits,
             wake,
             &PROVIDERS,
-            uia::query,
+            Some(freeze.pixels.clone()),
+            move |target, attempt| uia::query(target, attempt, &verification, fixture),
         )
+    }
+
+    /// Freeze read by this scan.
+    pub fn freeze_id(&self) -> FreezeId {
+        self.freeze
     }
 
     /// Reads the next window batch without waiting. Disconnected means the scan is complete.
@@ -96,14 +124,15 @@ impl ElementScan {
     }
 
     fn spawn(
-        started: Instant,
-        windows: Vec<Window>,
-        displays: Vec<Rect>,
+        geometry: Arc<FreezeGeometry>,
         limits: ScanLimits,
         wake: Option<Wake>,
         slots: &'static WorkerSlots,
-        query: impl Fn(Window, &[Rect], &Attempt) -> Option<Vec<Element>> + Send + Sync + 'static,
+        pixels: Option<FrozenPixels>,
+        query: impl Fn(&WindowTarget, &Attempt) -> Option<Vec<Element>> + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        let started = Instant::now();
+        let freeze = geometry.id;
         let limits = limits.bounded();
         let (send, results) = mpsc::channel();
         let canceled = Arc::new(AtomicBool::new(false));
@@ -112,6 +141,8 @@ impl ElementScan {
             .name("mdcap-element-watchdog".into())
             .spawn(move || {
                 let _background = BackgroundThread::enter();
+                // A stalled UIA worker holds only a weak reference until it can compare pixels.
+                let _pixels = pixels;
                 let scan = Watchdog {
                     deadline: started + limits.overall,
                     limits,
@@ -120,13 +151,14 @@ impl ElementScan {
                     query: Arc::new(query),
                     wake,
                 };
-                scan.run(&windows, &displays, &send);
+                scan.run(&geometry, &send);
                 drop(send);
                 if let Some(wake) = wake {
                     wake.post();
                 }
             })?;
         Ok(Self {
+            freeze,
             results,
             canceled,
             watchdog: watchdog.thread().clone(),
@@ -152,11 +184,11 @@ struct Watchdog<Q> {
 
 impl<Q> Watchdog<Q>
 where
-    Q: Fn(Window, &[Rect], &Attempt) -> Option<Vec<Element>> + Send + Sync + 'static,
+    Q: Fn(&WindowTarget, &Attempt) -> Option<Vec<Element>> + Send + Sync + 'static,
 {
-    fn run(&self, windows: &[Window], displays: &[Rect], send: &Sender<ElementBatch>) {
+    fn run(&self, geometry: &FreezeGeometry, send: &Sender<ElementBatch>) {
         let mut remaining = MAX_PIECES_PER_SCAN;
-        for (index, window) in windows.iter().enumerate() {
+        for target in &geometry.targets {
             if self.canceled.load(Ordering::Acquire)
                 || Instant::now() >= self.deadline
                 || remaining == 0
@@ -167,8 +199,7 @@ where
             }
             let deadline = self.deadline.min(Instant::now() + self.limits.per_window);
             let keep_going = || !self.canceled.load(Ordering::Acquire) && Instant::now() < deadline;
-            let visible = visible_region(window, &windows[..index], displays, keep_going);
-            if visible.is_empty() || !keep_going() {
+            if !keep_going() {
                 continue;
             }
             let Some(permit) = self.slots.acquire() else {
@@ -181,7 +212,7 @@ where
                 limits: self.limits,
                 piece_limit: remaining.min(MAX_PIECES_PER_WINDOW),
             };
-            let Some(elements) = self.walk(window.clone(), visible, attempt, permit) else {
+            let Some(elements) = self.walk(target.clone(), attempt, permit) else {
                 continue;
             };
             if elements.is_empty() || !keep_going() {
@@ -189,8 +220,9 @@ where
             }
             remaining -= elements.len();
             let batch = ElementBatch {
-                window_index: index,
-                window_identity: window.identity,
+                freeze: geometry.id,
+                window_index: target.index,
+                window_identity: target.identity,
                 elements,
             };
             if send.send(batch).is_err() {
@@ -204,8 +236,7 @@ where
 
     fn walk(
         &self,
-        window: Window,
-        visible: Vec<Rect>,
+        target: WindowTarget,
         attempt: Attempt,
         permit: WorkerPermit,
     ) -> Option<Vec<Element>> {
@@ -217,7 +248,7 @@ where
             .name("mdcap-element-uia".into())
             .spawn(move || {
                 let _background = BackgroundThread::enter();
-                let result = query(window, &visible, &worker_attempt);
+                let result = query(&target, &worker_attempt);
                 drop(permit);
                 let _ = send.send(result);
                 watchdog.unpark();
@@ -251,16 +282,6 @@ impl Attempt {
         self.deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
-    }
-
-    #[cfg(test)]
-    pub fn for_fixture() -> Self {
-        Self {
-            deadline: Instant::now() + Duration::from_secs(5),
-            canceled: Arc::new(AtomicBool::new(false)),
-            limits: ScanLimits::default(),
-            piece_limit: MAX_PIECES_PER_WINDOW,
-        }
     }
 }
 
@@ -297,10 +318,12 @@ impl Drop for WorkerPermit {
 
 #[cfg(test)]
 mod tests {
+    use mdcap_model::geom::Rect;
     use std::sync::Mutex;
 
     use super::*;
     use crate::elements::geometry::append_pieces;
+    use crate::{Window, desktop::VisualWindow};
 
     const WAIT: Duration = Duration::from_secs(3);
     const DISPLAY: Rect = Rect::new(-100, 0, 200, 80);
@@ -308,9 +331,9 @@ mod tests {
     fn fake_scan(
         slots: &'static WorkerSlots,
         limits: ScanLimits,
-        query: impl Fn(Window, &[Rect], &Attempt) -> Option<Vec<Element>> + Send + Sync + 'static,
+        query: impl Fn(&WindowTarget, &Attempt) -> Option<Vec<Element>> + Send + Sync + 'static,
     ) -> ElementScan {
-        let windows = [Rect::new(-100, 0, 100, 80), Rect::new(0, 0, 100, 80)]
+        let windows: Vec<_> = [Rect::new(-100, 0, 100, 80), Rect::new(0, 0, 100, 80)]
             .into_iter()
             .enumerate()
             .map(|(id, rect)| Window {
@@ -320,16 +343,21 @@ mod tests {
                 pass_through: None,
             })
             .collect();
-        ElementScan::spawn(
-            Instant::now(),
+        let visual: Vec<_> = windows
+            .iter()
+            .map(|window| VisualWindow {
+                identity: window.identity,
+                rect: window.rect,
+                frame: Some(window.rect),
+            })
+            .collect();
+        let geometry = Arc::new(FreezeGeometry::new(
+            FreezeId(1),
             windows,
+            &visual,
             vec![DISPLAY],
-            limits,
-            None,
-            slots,
-            query,
-        )
-        .unwrap()
+        ));
+        ElementScan::spawn(geometry, limits, None, slots, None, query).unwrap()
     }
 
     fn fake_elements(rect: Rect, visible: &[Rect], attempt: &Attempt) -> Vec<Element> {
@@ -351,8 +379,8 @@ mod tests {
                 overall: WAIT,
                 ..Default::default()
             },
-            move |window, visible, attempt| {
-                let elements = fake_elements(window.rect, visible, attempt);
+            move |window, attempt| {
+                let elements = fake_elements(window.frame, &window.visible, attempt);
                 if window.identity.0 == 0 {
                     entered.send(attempt.clone()).unwrap();
                     let _ = blocked.lock().unwrap().recv();
@@ -385,7 +413,7 @@ mod tests {
                 overall: Duration::from_millis(200),
                 ..Default::default()
             },
-            move |window, _, attempt| {
+            move |window, attempt| {
                 entered.send((window.identity.0, attempt.clone())).unwrap();
                 let _ = blocked.lock().unwrap().recv();
                 None
@@ -416,18 +444,18 @@ mod tests {
             overall: WAIT,
             ..Default::default()
         };
-        let scan = fake_scan(&SLOTS, limits, move |window, visible, attempt| {
+        let scan = fake_scan(&SLOTS, limits, move |window, attempt| {
             entered.send(attempt.clone()).unwrap();
             let _ = blocked.lock().unwrap().recv();
             returned.send(attempt.time_left().is_none()).unwrap();
-            Some(fake_elements(window.rect, visible, attempt))
+            Some(fake_elements(window.frame, &window.visible, attempt))
         });
         let first = started.recv_timeout(WAIT).unwrap();
         scan.cancel();
         assert!(first.canceled.load(Ordering::Acquire));
 
-        let other = fake_scan(&SLOTS, limits, |window, visible, attempt| {
-            Some(fake_elements(window.rect, visible, attempt))
+        let other = fake_scan(&SLOTS, limits, |window, attempt| {
+            Some(fake_elements(window.frame, &window.visible, attempt))
         });
         assert_eq!(
             other.results.recv_timeout(WAIT).unwrap_err(),
@@ -447,11 +475,11 @@ mod tests {
             overall: WAIT,
             ..Default::default()
         };
-        let scan = fake_scan(&SLOTS, limits, move |window, visible, attempt| {
+        let scan = fake_scan(&SLOTS, limits, move |window, attempt| {
             if window.identity.0 == 1 {
                 let _ = blocked.lock().unwrap().recv();
             }
-            Some(fake_elements(window.rect, visible, attempt))
+            Some(fake_elements(window.frame, &window.visible, attempt))
         });
         assert_eq!(scan.results.recv_timeout(WAIT).unwrap().window_index(), 0);
         assert_eq!(scan.try_recv().unwrap_err(), TryRecvError::Empty);

@@ -206,6 +206,27 @@ impl Snapshot {
 
     /// Resolves the sampled handles and enumerates foreign windows on a worker.
     pub fn read(self, clock: Clock, bounds: Rect) -> Result<Metadata> {
+        self.read_inner(clock, bounds, None)
+    }
+
+    /// Resolves metadata and prepares an element scan for this GDI freeze on the metadata worker.
+    pub fn read_for_elements(
+        self,
+        clock: Clock,
+        pixels: FrozenPixels,
+    ) -> Result<(Metadata, crate::elements::ElementFreeze)> {
+        let mut visual = Vec::new();
+        let metadata = self.read_inner(clock, pixels.bounds(), Some(&mut visual))?;
+        let freeze = crate::elements::ElementFreeze::new(clock, pixels, &metadata, &visual);
+        Ok((metadata, freeze))
+    }
+
+    fn read_inner(
+        self,
+        clock: Clock,
+        bounds: Rect,
+        visual: Option<&mut Vec<VisualWindow>>,
+    ) -> Result<Metadata> {
         // SAFETY: DPI context is local to the capture worker. Native handles are borrowed snapshots.
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -215,7 +236,7 @@ impl Snapshot {
         let pointer_done = clock.now();
         let displays = enumerate(Some(display))?;
         let display_done = clock.now();
-        let windows = windows(bounds, self.pointer, HWND(self.hit as *mut c_void));
+        let windows = window_snapshot(bounds, self.pointer, HWND(self.hit as *mut c_void), visual);
         let source = identify(HWND(self.foreground as *mut c_void));
         Ok(Metadata {
             pointer: self.pointer,
@@ -338,12 +359,14 @@ pub struct Capture {
     /// Counter immediately before BitBlt.
     pub blit_started: u64,
     flush_us: Cell<Option<u32>>,
+    flush_ok: Cell<bool>,
     pub(crate) dc: HDC,
     bitmap: std::sync::Arc<Bitmap>,
     old: HGDIOBJ,
 }
 
 struct Bitmap {
+    rect: Rect,
     handle: HBITMAP,
     data: *const u32,
     len: usize,
@@ -364,7 +387,30 @@ impl Drop for Bitmap {
 
 /// Read-only reference to the frozen bitmap. Can outlive the overlay and its DC.
 #[derive(Clone)]
-pub struct FrozenPixels(std::sync::Arc<Bitmap>);
+pub struct FrozenPixels(std::sync::Arc<Bitmap>, bool);
+
+impl FrozenPixels {
+    /// Physical screen bounds of the immutable bitmap.
+    pub fn bounds(&self) -> Rect {
+        self.0.rect
+    }
+
+    pub(crate) fn comparable(&self) -> bool {
+        self.1
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakFrozenPixels {
+        WeakFrozenPixels(std::sync::Arc::downgrade(&self.0), self.1)
+    }
+}
+
+pub(crate) struct WeakFrozenPixels(std::sync::Weak<Bitmap>, bool);
+
+impl WeakFrozenPixels {
+    pub(crate) fn upgrade(&self) -> Option<FrozenPixels> {
+        Some(FrozenPixels(self.0.upgrade()?, self.1))
+    }
+}
 
 impl AsRef<[u32]> for FrozenPixels {
     fn as_ref(&self) -> &[u32] {
@@ -442,8 +488,10 @@ impl Capture {
                 held: 0,
                 blit_started: 0,
                 flush_us: Cell::new(None),
+                flush_ok: Cell::new(false),
                 dc,
                 bitmap: std::sync::Arc::new(Bitmap {
+                    rect,
                     handle: bitmap,
                     data: data.cast(),
                     len,
@@ -479,6 +527,7 @@ impl Capture {
         let elapsed = clock.us(start, clock.now());
         // Even when an operation failed, GdiFlush has completed the current batch.
         self.flush_us.set(Some(elapsed));
+        self.flush_ok.set(result.is_ok());
         result
             .map(|()| elapsed)
             .map_err(|error| screen_error("GdiFlush", error))
@@ -490,7 +539,7 @@ impl Capture {
             self.flush_us.get().is_some(),
             "Flush GDI before sharing the DIB"
         );
-        FrozenPixels(self.bitmap.clone())
+        FrozenPixels(self.bitmap.clone(), self.flush_ok.get())
     }
 
     /// Borrows the frozen top-down pixels as XRGB DWORDs. The upper byte is unspecified.
@@ -820,7 +869,96 @@ fn hittable(description: WindowDescription, bounds: Rect) -> Option<Rect> {
     rect.intersect(bounds)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct VisualWindow {
+    pub identity: (usize, u32),
+    /// Conservative occlusion, including windows with no reliable DWM frame.
+    pub rect: Rect,
+    /// Unclipped DWM bounds with a confirmed uncloaked state.
+    pub frame: Option<Rect>,
+}
+
+pub(crate) fn extended_frame(hwnd: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    // SAFETY: The handle is borrowed and DWM receives writable RECT-sized storage.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .ok()?;
+    }
+    let rect = physical(rect);
+    (!rect.is_empty()).then_some(rect)
+}
+
+pub(crate) fn window_cloaked(hwnd: HWND) -> Option<bool> {
+    let mut cloak = 0u32;
+    // SAFETY: The handle is borrowed and DWM receives writable DWORD storage.
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4) }.ok()?;
+    Some(cloak != 0)
+}
+
+fn visual_window(
+    identity: (usize, u32),
+    bounds: Rect,
+    extended: Option<Rect>,
+    outer: Option<Rect>,
+    cloak: Option<bool>,
+) -> Option<VisualWindow> {
+    let rect = extended.or(outer).unwrap_or(bounds).intersect(bounds)?;
+    Some(VisualWindow {
+        identity,
+        rect,
+        frame: (cloak == Some(false)).then_some(extended).flatten(),
+    })
+}
+
 pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
+    window_snapshot(bounds, at, root_hit, None)
+}
+
+fn window_snapshot(
+    bounds: Rect,
+    at: Pt,
+    root_hit: HWND,
+    visual: Option<&mut Vec<VisualWindow>>,
+) -> Vec<Window> {
+    // SAFETY: Z order is sampled from borrowed HWNDs without sending messages to them.
+    let mut next = unsafe { GetTopWindow(None) };
+    let handles = std::iter::from_fn(move || {
+        let hwnd = next.as_ref().copied().ok()?;
+        // SAFETY: This only queries the next HWND in the same Z order.
+        next = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+        Some(hwnd)
+    });
+    read_windows(handles, bounds, at, root_hit, visual, false)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_windows(bounds: Rect, handles: &[HWND]) -> (Vec<Window>, Vec<VisualWindow>) {
+    let mut visual = Vec::new();
+    let windows = read_windows(
+        handles.iter().copied(),
+        bounds,
+        Pt::default(),
+        HWND::default(),
+        Some(&mut visual),
+        true,
+    );
+    (windows, visual)
+}
+
+fn read_windows(
+    handles: impl Iterator<Item = HWND>,
+    bounds: Rect,
+    at: Pt,
+    root_hit: HWND,
+    mut visual: Option<&mut Vec<VisualWindow>>,
+    fixture: bool,
+) -> Vec<Window> {
     let mut found = Vec::new();
     // SAFETY: HWNDs are borrowed. The desktop snapshot does not send messages to other programs.
     unsafe {
@@ -828,26 +966,30 @@ pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
         let desktop = GetDesktopWindow();
         let shell = GetShellWindow();
         let mut above_native_hit = !root_hit.is_invalid();
-        let mut next = GetTopWindow(None);
-        for _ in 0..4096 {
-            let Ok(hwnd) = next else { break };
-            next = GetWindow(hwnd, GW_HWNDNEXT);
+        for hwnd in handles.take(4096) {
             if hwnd == root_hit {
                 above_native_hit = false;
             }
             if hwnd == desktop
                 || hwnd == shell
                 || !IsWindowVisible(hwnd).as_bool()
-                || !IsWindowEnabled(hwnd).as_bool()
                 || IsIconic(hwnd).as_bool()
             {
+                continue;
+            }
+            let enabled = IsWindowEnabled(hwnd).as_bool();
+            if visual.is_none() && !enabled {
                 continue;
             }
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let mut class = [0u16; 64];
             let count = GetClassNameW(hwnd, &mut class).max(0) as usize;
-            if pid == own || mdcap_class(&class[..count]) {
+            if if fixture {
+                pid != own
+            } else {
+                pid == own || mdcap_class(&class[..count])
+            } {
                 continue;
             }
             let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
@@ -858,28 +1000,35 @@ pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
                 && GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
                     .is_ok()
                 && flags.contains(LWA_ALPHA);
-            let mut cloak = 0u32;
-            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4);
-            let mut rect = RECT::default();
-            if DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                (&raw mut rect).cast(),
-                size_of::<RECT>() as u32,
-            )
-            .is_err()
-                && GetWindowRect(hwnd, &mut rect).is_err()
+            let cloak = window_cloaked(hwnd);
+            let fully_transparent = uniform_alpha && alpha == 0;
+            if cloak == Some(true) || fully_transparent {
+                continue;
+            }
+            let extended = extended_frame(hwnd);
+            let mut outer = RECT::default();
+            let outer = (extended.is_none() && GetWindowRect(hwnd, &mut outer).is_ok())
+                .then(|| physical(outer));
+            let identity = (hwnd.0 as usize, pid);
+            if let Some(visual) = visual.as_deref_mut()
+                && let Some(window) = visual_window(identity, bounds, extended, outer, cloak)
             {
+                visual.push(window);
+            }
+            let Some(frame) = extended.or(outer) else {
+                continue;
+            };
+            if !enabled {
                 continue;
             }
             let description = WindowDescription {
-                rect: physical(rect),
+                rect: frame,
                 visible: IsWindowVisible(hwnd).as_bool(),
                 minimized: IsIconic(hwnd).as_bool(),
-                cloaked: cloak != 0,
-                owned: pid == own,
+                cloaked: false,
+                owned: pid == own && !fixture,
                 click_through: layered_click_through(ex),
-                fully_transparent: uniform_alpha && alpha == 0,
+                fully_transparent,
             };
             if let Some(rect) = hittable(description, bounds) {
                 // Native hit testing wins at the sampled pixel for layered holes, for
@@ -917,7 +1066,7 @@ pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
                     )
                 };
                 found.push(Window {
-                    identity: (hwnd.0 as usize, pid),
+                    identity,
                     rect,
                     pass_through,
                     rounded,

@@ -81,10 +81,11 @@ leaves the 30-minute take off.
 
 The laptop regression inventory includes
 `elements::uia::tests::live_own_window_control_rectangles`. It opens a small
-nonactivating Win32 window in the test process and checks that the UI Automation
-walker returns the button's physical rectangle. It queries only that window
-and does not move the mouse or take focus. The fixture requires the unlocked
-interactive desktop and runs under the laptop batch's `-OnAcOnly` option.
+nonactivating Win32 fixture and checks the scan's complete list of element
+rectangles. A click-through label covers one button, another moves after the
+freeze, and only the unchanged visible button is offered. The test manipulates
+only its own windows and leaves the mouse and focus alone. The fixture requires
+the unlocked interactive desktop and runs under the laptop batch's `-OnAcOnly` option.
 To select it, use `-Phase regression -Only '*live_own_window_control_rectangles*'`.
 
 From the reference PC, use the following after the session is authorized.
@@ -203,7 +204,7 @@ The file in `docs` remains the previous baseline.
 
 When the launcher confirms a main-task failure, including during `-Resume`,
 it cleans up the task and attempts recovery. An on-demand task in the original
-user's interactive session restores audio and cursor independently of VHD
+user's interactive session can restore an interrupted R17 audio switch independently of VHD
 cleanup over SSH. A failed VHD cleanup leaves the storage journal pending.
 Monitor an already-started restore
 with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
@@ -215,7 +216,10 @@ with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
 ```
 
 The launcher rejects a missing request under the supplied remote root.
-A pending `restore.json` records audio roles and the physical cursor.
+A pending `restore.json` records an R17 switch journal only while that
+test runs. Recovery changes the console endpoint only if it is still the
+replacement recorded by the test. Current stages do not move the cursor.
+Legacy journals without a stage change record still support VHD cleanup.
 Standalone VHDs are recorded there too, while the remote host keeps a
 separate protected storage journal. Successful desktop recovery renames the
 run journal to `restored.json`. Standalone startup sweeps stale storage
