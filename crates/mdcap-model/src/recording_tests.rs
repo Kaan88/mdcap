@@ -1364,6 +1364,40 @@ fn application_identity_can_be_bound_at_arm_or_accept() {
 }
 
 #[test]
+fn automatic_application_sound_requires_a_region() {
+    let mut take = Fixture::new();
+    take.arm();
+    let options = Options {
+        sound: Sound::RegionApplication,
+        ..Options::default()
+    };
+    assert_eq!(
+        take.send(Command::Accept {
+            selection: INITIAL,
+            options
+        }),
+        Err(ControlError::InvalidOptions)
+    );
+    let selection = Selection {
+        generation: 2,
+        ..INITIAL
+    };
+    let target = Target::Region {
+        display: 1,
+        rect: Rect::new(10, 20, 640, 480),
+    };
+    take.send(Command::Retarget { selection, target }).unwrap();
+    assert_eq!(
+        take.send(Command::Accept { selection, options }),
+        Ok(Some(Effect::Reserve { target, options }))
+    );
+    take.recorder
+        .worker(selection, WorkerEvent::SoundApplication("Player".into()))
+        .unwrap();
+    assert_eq!(take.status().sound_application.as_deref(), Some("Player"));
+}
+
+#[test]
 fn application_sound_can_follow_the_recorded_window_owner() {
     let mut take = Fixture::new();
     take.arm();

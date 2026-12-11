@@ -98,9 +98,55 @@ fn populated_status(phase: Phase) -> Status {
         sound_level: None,
         controls_unavailable: false,
         sound_warning: None,
+        sound_application: None,
 
         kept_100ns: None,
     }
+}
+
+#[test]
+fn application_notice_uses_application_wording_and_keeps_the_source_name() {
+    use mdcap_model::recording::{APPLICATION_SOUND_EXITED, APPLICATION_SOUND_UNAVAILABLE};
+
+    for (reason, expected) in [
+        (
+            APPLICATION_SOUND_EXITED,
+            "The selected application exited. Its audio is silent.",
+        ),
+        (
+            APPLICATION_SOUND_UNAVAILABLE,
+            "Application audio is unavailable. Its track is silent.",
+        ),
+    ] {
+        let mut status = populated_status(Phase::Finished);
+        status.sound_warning = Some(format!("{reason} Details"));
+        status.sound_application = Some("Müzik player".into());
+        status.kept_100ns = Some(90);
+        status.controls_unavailable = true;
+        let message = FromRecorder::Status(status);
+        let FromRecorder::Status(decoded) =
+            FromRecorder::decode(&message.encode().unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(decoded.sound_application.as_deref(), Some("Müzik player"));
+        assert_eq!(
+            application_sound_notice(decoded.sound_warning.as_deref().unwrap()),
+            Some(expected)
+        );
+        assert_eq!(FromRecorder::Status(decoded), message);
+    }
+    assert_eq!(
+        application_sound_notice("The default render device disconnected"),
+        None
+    );
+    request_round_trip(request(Command::Accept {
+        selection: SELECTION,
+        options: Options {
+            sound: Sound::RegionApplication,
+            ..Options::default()
+        },
+    }));
 }
 
 #[test]
@@ -688,6 +734,7 @@ fn unknown_phases_preserve_identity_and_progress() {
 fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
     // Fixed v1 lines from a peer whose vocabulary is newer than this decoder's.
     let status = Status {
+        sound_application: None,
         session: SessionToken(12),
         sequence: 17,
         selection: Some(Selection {

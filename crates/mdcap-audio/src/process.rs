@@ -1,6 +1,6 @@
 use crate::{AudioResult, loopback::ComGuard, recovery::Event};
 use mdcap_model::recording::{ApplicationIdentity, ProcessIdentity};
-use std::{collections::BTreeSet, mem::ManuallyDrop, sync::Arc};
+use std::{collections::BTreeMap, mem::ManuallyDrop, sync::Arc};
 use windows::{
     Win32::{
         Foundation::{E_POINTER, ERROR_TIMEOUT, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -116,7 +116,7 @@ pub fn application_identity(pid: u32) -> AudioResult<ApplicationIdentity> {
 /// UI thread. Inactive (currently quiet) sessions are included and PIDs are deduplicated.
 pub fn application_sound_candidates() -> AudioResult<Vec<ApplicationIdentity>> {
     let _com = ComGuard::enter()?;
-    let mut pids = BTreeSet::new();
+    let mut identities = BTreeMap::new();
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let endpoints = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
@@ -134,25 +134,61 @@ pub fn application_sound_candidates() -> AudioResult<Vec<ApplicationIdentity>> {
                 let Ok(session) = sessions.GetSession(j) else {
                     continue;
                 };
-                if !session
-                    .GetState()
-                    .is_ok_and(|state| state != AudioSessionStateExpired)
-                {
-                    continue;
-                }
                 if let Ok(control) = session.cast::<IAudioSessionControl2>()
-                    && let Ok(pid) = control.GetProcessId()
-                    && pid != 0
+                    && let Some(identity) = bind_session_owner(
+                        || session_owner_pid(&control),
+                        |pid| Process::open(pid).ok(),
+                        |process, pid| process.identity(pid).ok(),
+                        |process| process.alive().unwrap_or(false),
+                        || {
+                            control
+                                .GetState()
+                                .is_ok_and(|state| state != AudioSessionStateExpired)
+                        },
+                    )
                 {
-                    pids.insert(pid);
+                    identities.insert(
+                        (
+                            identity.process.pid,
+                            identity.process.created_at,
+                            identity.executable.clone(),
+                        ),
+                        identity,
+                    );
                 }
             }
         }
     }
-    Ok(pids
-        .into_iter()
-        .filter_map(|pid| application_identity(pid).ok())
-        .collect())
+    Ok(identities.into_values().collect())
+}
+
+fn session_owner_pid(control: &IAudioSessionControl2) -> Option<u32> {
+    let mut pid = 0;
+    // Preserve HRESULT. The projection turns AUDCLNT_S_NO_SINGLE_PROCESS into Ok(pid).
+    let status =
+        unsafe { (Interface::vtable(control).GetProcessId)(Interface::as_raw(control), &mut pid) };
+    single_process_pid(status, pid)
+}
+
+fn single_process_pid(status: HRESULT, pid: u32) -> Option<u32> {
+    (status == windows::Win32::Foundation::S_OK && pid != 0).then_some(pid)
+}
+
+fn bind_session_owner<H>(
+    owner: impl Fn() -> Option<u32>,
+    open: impl FnOnce(u32) -> Option<H>,
+    identify: impl FnOnce(&H, u32) -> Option<ApplicationIdentity>,
+    alive: impl FnOnce(&H) -> bool,
+    active_session: impl Fn() -> bool,
+) -> Option<ApplicationIdentity> {
+    let pid = owner()?;
+    let process = open(pid)?;
+    // Hold the handle while validating that the session still belongs to this PID.
+    if !active_session() || owner() != Some(pid) {
+        return None;
+    }
+    let identity = identify(&process, pid)?;
+    (active_session() && owner() == Some(pid) && alive(&process)).then_some(identity)
 }
 
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
@@ -239,6 +275,53 @@ pub(super) fn activate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_discovery_requires_one_still_living_owner() {
+        use std::cell::Cell;
+        // AUDCLNT_SUCCESS(0x00d) becomes Ok(pid) through the Windows projection.
+        assert_eq!(single_process_pid(HRESULT(0x0889_000d), 42), None);
+        assert_eq!(
+            single_process_pid(windows::Win32::Foundation::S_OK, 42),
+            Some(42)
+        );
+
+        for recycled in [false, true] {
+            let alive = Cell::new(true);
+            let replacement = ApplicationIdentity {
+                process: ProcessIdentity {
+                    pid: 42,
+                    created_at: 100,
+                },
+                executable: "player.exe".into(),
+            };
+            let result = bind_session_owner(
+                || Some(42),
+                Some,
+                |handle, pid| {
+                    assert_eq!(*handle, pid);
+                    alive.set(!recycled);
+                    Some(replacement.clone())
+                },
+                |_| alive.get(),
+                || true,
+            );
+            assert_eq!(result, (!recycled).then_some(replacement));
+        }
+
+        let switched = Cell::new(false);
+        let result = bind_session_owner(
+            || Some(if switched.get() { 43 } else { 42 }),
+            |pid| {
+                switched.set(true);
+                Some(pid)
+            },
+            |_, _| panic!("must revalidate the audio session before identifying its owner"),
+            |_| true,
+            || true,
+        );
+        assert_eq!(result, None);
+    }
 
     #[test]
     fn checks_creation_time_and_executable_for_the_same_pid() {

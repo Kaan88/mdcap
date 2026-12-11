@@ -1614,13 +1614,30 @@ fn live_r17_switch(take: u32) {
     .unwrap_or_else(|error| panic!("{error}"));
 }
 
+const APPLICATION_TONE_DESCENDANT: &str = "MDCAP_M3_TONE_DESCENDANT";
+
 #[test]
 #[ignore = "child of the application loopback isolation test"]
 fn live_application_tone_helper() {
     use std::io::Write;
 
+    if std::env::var_os(APPLICATION_TONE_DESCENDANT).is_none() {
+        let status = Process::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "audio::live_application_tone_helper",
+                "--nocapture",
+            ])
+            .env(APPLICATION_TONE_DESCENDANT, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
     let click = Click::start(true);
-    println!("application-tone ready");
+    println!("application-tone ready {}", std::process::id());
     io::stdout().flush().unwrap();
     let mut command = String::new();
     io::stdin().read_line(&mut command).unwrap();
@@ -1646,6 +1663,84 @@ fn tone_amplitude(samples: impl IntoIterator<Item = f64>, rate: u32, frequency: 
     }
     assert!(count > 0);
     2.0 * cosine.hypot(sine) / f64::from(count)
+}
+
+fn system_tone_window(
+    entries: Vec<mdcap_audio::Entry>,
+    rate: u32,
+    start: i64,
+    end: i64,
+) -> Vec<f64> {
+    let mut samples = Vec::new();
+    for entry in entries {
+        let mdcap_audio::Entry::Packet(packet) = entry else {
+            continue;
+        };
+        let Some(stamp) = packet.qpc.map(|qpc| qpc as i64) else {
+            continue;
+        };
+        let index = |qpc: i64| {
+            ((i128::from(qpc - stamp) * i128::from(rate)).max(0) + 9_999_999) / 10_000_000
+        };
+        let frames = packet.samples.as_chunks::<2>().0;
+        let first = (index(start) as usize).min(frames.len());
+        let last = (index(end) as usize).min(frames.len());
+        samples.extend(frames[first..last].iter().map(|frame| f64::from(frame[0])));
+    }
+    samples
+}
+
+fn post_exit_silence(
+    pcm: &[i16],
+    video_end: i64,
+    audio_end: i64,
+    video_tick: i64,
+    exit: usize,
+) -> bool {
+    let block = to_100ns(mdcap_audio::AAC_BLOCK as u64, RATE);
+    audio_end >= video_end - video_tick
+        && audio_end <= video_end + block
+        && pcm
+            .get(exit + 9_600..exit + 21_600)
+            .is_some_and(|samples| samples.iter().all(|sample| sample.unsigned_abs() <= 2))
+}
+
+#[test]
+fn matched_system_window_excludes_stale_interference() {
+    let packet = |qpc, sample| {
+        mdcap_audio::Entry::Packet(mdcap_audio::Packet {
+            frames: 480,
+            device_frame: 0,
+            qpc: Some(qpc),
+            discontinuity: false,
+            silent: false,
+            samples: vec![sample; 960],
+        })
+    };
+    let samples = system_tone_window(
+        vec![packet(100_000, 0.8), packet(700_000, 0.1)],
+        RATE,
+        750_000,
+        780_000,
+    );
+    assert_eq!(samples, vec![f64::from(0.1f32); 144]);
+}
+
+#[test]
+fn a_quiet_but_shortened_aac_track_cannot_pass_exit_validation() {
+    let pcm = vec![0; 96_000];
+    let video = to_100ns(96_000, RATE);
+    assert!(post_exit_silence(&pcm, video, video, 111, 24_000));
+    assert!(!post_exit_silence(
+        &pcm[..48_000],
+        video,
+        to_100ns(48_000, RATE),
+        111,
+        24_000
+    ));
+    let mut contaminated = pcm;
+    contaminated[35_000] = 500;
+    assert!(!post_exit_silence(&contaminated, video, video, 111, 24_000));
 }
 
 #[test]
@@ -1674,6 +1769,7 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
             "audio::live_application_tone_helper",
             "--nocapture",
         ])
+        .env_remove(APPLICATION_TONE_DESCENDANT)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1690,12 +1786,18 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
         }
     });
     let signal = || signals.recv_timeout(TIMEOUT).expect("audio helper signal");
-    assert_eq!(signal(), "ready");
+    let renderer: u32 = signal().strip_prefix("ready ").unwrap().parse().unwrap();
+    assert_ne!(
+        renderer,
+        helper.id(),
+        "a descendant must render the selected signal"
+    );
     let identity = mdcap_audio::application_identity(helper.id()).unwrap();
+    let rendering_identity = mdcap_audio::application_identity(renderer).unwrap();
     assert!(
         mdcap_audio::application_sound_candidates()
             .unwrap()
-            .contains(&identity)
+            .contains(&rendering_identity)
     );
     let selection = recorder.arm(display.id, None);
     recorder.request(Command::AcceptApplication {
@@ -1710,22 +1812,7 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     });
     let before = recorder.until(|status| status.durable.fragments >= 2);
     assert!(before.sound_warning.is_none(), "{:?}", before.sound_warning);
-    let control = system_ring
-        .take()
-        .into_iter()
-        .flat_map(|entry| match entry {
-            mdcap_audio::Entry::Packet(packet) => packet.samples,
-            _ => Vec::new(),
-        })
-        .step_by(2)
-        .take(system_rate as usize / 2)
-        .map(f64::from);
-    assert!(
-        tone_amplitude(control, system_rate, 1_000.0) > 0.02,
-        "interfering tone was absent from system mix"
-    );
-    system.stop().unwrap();
-
+    system_ring.take();
     let paused = pause_checkpoint(&mut recorder, selection, &before);
     assert_eq!(paused.phase, Phase::Paused);
     thread::sleep(Duration::from_millis(600));
@@ -1737,7 +1824,29 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
         signal().parse().unwrap()
     });
     assert!(helper.wait().unwrap().success());
-    let exited = recorder.until(|status| status.sound_warning.is_some());
+    let exit_clock = Clock::new().unwrap();
+    let observed_exit = exit_clock.hundred_ns(0, exit_clock.now()) as i64;
+    system.stop().unwrap();
+    // Compare the 200 ms between 300 and 100 ms before the same click.
+    let control = system_tone_window(
+        system_ring.take(),
+        system_rate,
+        reference.click - 3_000_000,
+        reference.click - 1_000_000,
+    );
+    assert!(control.len() >= system_rate as usize * 19 / 100);
+    let system_included = tone_amplitude(control.iter().copied(), system_rate, 250.0);
+    let system_interferer = tone_amplitude(control, system_rate, 1_000.0);
+    assert!(
+        system_included > 0.002 && system_interferer > 0.02,
+        "both tones must be present in the matched system interval: {system_included}, {system_interferer}"
+    );
+    let exited = recorder.until(|status| {
+        status
+            .sound_warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("exited"))
+    });
     assert_eq!(exited.phase, Phase::Running);
     assert!(exited.sound_warning.unwrap().contains("exited"));
     recorder.until(|status| status.durable.end_100ns > exited.elapsed_100ns + 10_000_000);
@@ -1757,17 +1866,32 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
         "application loopback after pause",
     );
     let pcm = decoded_sound(&clip);
-    let segment = || pcm[4_800..28_800].iter().copied().map(f64::from);
+    let checkpoint = mdcap_mux::movie::from_100ns(paused.elapsed_100ns as i64, RATE) as usize;
+    let click = checkpoint + click_onset(&pcm[checkpoint..], RATE).unwrap().sample;
+    let segment = || {
+        pcm[click - 14_400..click - 4_800]
+            .iter()
+            .copied()
+            .map(f64::from)
+    };
     let included = tone_amplitude(segment(), RATE, 250.0);
     let excluded = tone_amplitude(segment(), RATE, 1_000.0);
     assert!(
         included > 40.0 && excluded < included / 56.0,
         "included {included}, excluded {excluded}"
     );
-    let tail = &pcm[pcm.len() - 12_000..];
+    let exit_sample =
+        click + mdcap_mux::movie::from_100ns(observed_exit - reference.click, RATE) as usize;
+    let video = movie.video().unwrap();
     assert!(
-        tail.iter().all(|sample| sample.unsigned_abs() <= 2),
-        "expected silence after exit"
+        post_exit_silence(
+            &pcm,
+            video.end_100ns(),
+            audio_track(&movie).end_100ns(),
+            to_100ns(1, video.timescale),
+            exit_sample,
+        ),
+        "AAC must run to the final video boundary with a quiet post-exit interval"
     );
     recorder.assert_pause_counters(1, true);
 }

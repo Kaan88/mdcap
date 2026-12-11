@@ -228,8 +228,19 @@ Picker integration:
   The ordinary Accept form can also follow the selected window's exact process
   identity, in which case the recorder queries its executable from the process handle.
   Process choices are scoped to a take.
-- The existing `Status.sound_warning` carries application fallback and exit
-  messages. The picker UI can use these hooks once its restructuring lands.
+- For automatic region sound, send `Sound::RegionApplication` with ordinary `Accept`.
+  At media start the recorder ranks the visible window coverage clipped to the region,
+  accumulates it by owner PID, and breaks ties by frontmost contributing window.
+  The resulting executable display name is in `Status.sound_application` for the
+  recording bar. A picker bar can override automatic selection before Accept with
+  `application_sound_candidates()` and `AcceptApplication`. An empty region owner
+  resolves to a silent AAC track with an application warning.
+- `Status.sound_warning` carries the opening, late start, unavailable and exited
+  reasons. The recorder keeps AAC on the video timeline throughout.
+- Tray integrator: call `mdcap_proto::recording::application_sound_notice(detail)`
+  from the tray sound-notice mapper. Use a returned string as the headline and
+  keep the diagnostic detail for logs. The helper includes application exit and
+  unavailable wording.
 
 ### Aiming and live controls
 

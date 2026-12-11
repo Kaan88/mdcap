@@ -820,6 +820,80 @@ fn hittable(description: WindowDescription, bounds: Rect) -> Option<Rect> {
     rect.intersect(bounds)
 }
 
+/// Window owner with the greatest visible rectangular coverage of the region.
+pub fn recording_region_owner(bounds: Rect) -> Option<(usize, u32)> {
+    // Window geometry uses physical pixels on the recorder thread.
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let windows = windows(bounds, Pt::default(), HWND::default());
+    region_owner(bounds, &windows)
+}
+
+fn region_owner(bounds: Rect, windows: &[Window]) -> Option<(usize, u32)> {
+    let mut uncovered = vec![bounds];
+    let mut remaining = Vec::new();
+    let mut owners = std::collections::BTreeMap::new();
+    for (z, window) in windows.iter().enumerate() {
+        if uncovered.is_empty() {
+            break;
+        }
+        let mut area = 0;
+        for piece in uncovered.drain(..) {
+            let Some(hit) = piece.intersect(window.rect) else {
+                remaining.push(piece);
+                continue;
+            };
+            area += i64::from(hit.w) * i64::from(hit.h);
+            remaining.extend(
+                [
+                    Rect::new(piece.x, piece.y, piece.w, hit.y - piece.y),
+                    Rect::new(
+                        piece.x,
+                        hit.bottom(),
+                        piece.w,
+                        piece.bottom() - hit.bottom(),
+                    ),
+                    Rect::new(piece.x, hit.y, hit.x - piece.x, hit.h),
+                    Rect::new(hit.right(), hit.y, piece.right() - hit.right(), hit.h),
+                ]
+                .into_iter()
+                .filter(|rect| !rect.is_empty()),
+            );
+        }
+        std::mem::swap(&mut uncovered, &mut remaining);
+        if area != 0 {
+            let (total, _) = owners.entry(window.identity.1).or_insert((0, z));
+            *total += area;
+        }
+    }
+    let (_, z) = owners
+        .into_values()
+        .max_by_key(|&(area, z)| (area, std::cmp::Reverse(z)))?;
+    Some(windows[z].identity)
+}
+
+#[cfg(test)]
+#[test]
+fn recording_region_counts_only_visible_pixels_and_groups_windows_by_owner() {
+    let region = Rect::new(-100, 0, 100, 100);
+    let window = |handle, pid, x, w| Window {
+        identity: (handle, pid),
+        rect: Rect::new(x, 0, w, 100),
+        rounded: None,
+        pass_through: None,
+    };
+    let front = window(1, 10, -100, 30);
+    let second = window(2, 10, -70, 30);
+    let full = window(3, 20, -100, 100);
+    assert_eq!(
+        region_owner(region, &[front.clone(), second, full.clone()]),
+        Some((1, 10))
+    );
+    assert_eq!(region_owner(region, &[front, full]), Some((3, 20)));
+    assert_eq!(region_owner(region, &[]), None);
+}
+
 pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
     let mut found = Vec::new();
     // SAFETY: HWNDs are borrowed. The desktop snapshot does not send messages to other programs.

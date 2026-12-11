@@ -33,7 +33,7 @@ pub use aac::{
 };
 pub use convert::{MixFormat, to_stereo_f32};
 pub use level::Level;
-pub use loopback::{Loopback, Source, clients_created};
+pub use loopback::{Loopback, PROCESS_WINDOW, Source, clients_created};
 pub use process::{application_identity, application_sound_candidates};
 pub use recovery::{FINAL_CAPTURE_WAIT, FinalCaptureIssue, FirstOpen, RecoveringLoopback};
 pub use ring::{Batch, Ring};

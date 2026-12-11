@@ -79,8 +79,12 @@ pub enum Sound {
     Off,
     System,
     Application(ProcessIdentity),
+    /// Choose the application covering the most visible pixels in a recorded region.
+    RegionApplication,
 }
 
+pub const APPLICATION_SOUND_PENDING: &str = "Application audio is still opening.";
+pub const APPLICATION_SOUND_LATE: &str = "Application audio started late.";
 pub const APPLICATION_SOUND_EXITED: &str = "The selected application exited.";
 pub const APPLICATION_SOUND_UNAVAILABLE: &str = "Process loopback is unavailable";
 
@@ -309,6 +313,8 @@ pub struct Status {
     pub controls_unavailable: bool,
     /// Why requested sound is missing or incomplete.
     pub sound_warning: Option<String>,
+    /// Display name of the application selected at media start.
+    pub sound_application: Option<String>,
 }
 
 impl Status {
@@ -423,6 +429,7 @@ pub enum WorkerEvent {
     SoundLevel(Option<u8>),
     /// Requested sound is unavailable or incomplete. Video can still be kept.
     SoundWarning(String),
+    SoundApplication(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +481,7 @@ impl Recorder {
                 sound_level: None,
                 controls_unavailable: false,
                 sound_warning: None,
+                sound_application: None,
             },
             initial_monitor: None,
             armed_application: None,
@@ -705,7 +713,12 @@ impl Recorder {
                     return Err(InvalidOptions);
                 }
             }
-            (_, Some(_)) => return Err(InvalidOptions),
+            (Sound::RegionApplication, None)
+                if matches!(self.target, Some(Target::Region { .. })) =>
+            {
+                None
+            }
+            (Sound::RegionApplication, _) | (_, Some(_)) => return Err(InvalidOptions),
             (_, None) => None,
         };
         if self.options == Some(options) && self.application == application {
@@ -1042,6 +1055,10 @@ impl Recorder {
                     self.status.phase = Phase::Paused;
                     return Ok(Some(Effect::CloseAdmission));
                 }
+                Ok(None)
+            }
+            SoundApplication(name) if self.options.is_some() => {
+                self.status.sound_application = Some(name);
                 Ok(None)
             }
             SoundWarning(detail) if self.options.is_some() => {

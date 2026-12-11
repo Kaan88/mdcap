@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const IDLE: i64 = 2_000_000;
+const APPLICATION_WINDOW_HNS: i64 = (mdcap_audio::PROCESS_WINDOW.as_nanos() / 100) as i64;
 const FIRST_OPEN_WAIT: Duration = Duration::from_millis(500);
 const UNUSABLE_STAMPS_TIMEOUT: i64 = 10_000_000;
 /// Added to the longest measured delay from a packet's stamped end to its processing.
@@ -63,6 +64,7 @@ pub(super) struct Audio {
     available: Arc<AtomicBool>,
     opened: Arc<AtomicBool>,
     application_warning: Option<Arc<Mutex<Option<String>>>>,
+    late_open_pending: AtomicBool,
 }
 
 struct PreparedAudio {
@@ -94,6 +96,11 @@ impl AudioSetup {
             move || match sound {
                 mdcap_model::recording::Sound::Application(process) => {
                     RecoveringLoopback::start_application(process, executable)
+                }
+                mdcap_model::recording::Sound::RegionApplication => {
+                    RecoveringLoopback::unavailable_application(
+                        "No identifiable application owns the recording region",
+                    )
                 }
                 _ => RecoveringLoopback::start(),
             },
@@ -149,13 +156,14 @@ impl AudioSetup {
                         return Ok(());
                     };
                     let mut process =
-                        Pcm::new(RATE, gate, Duration::ZERO, Duration::from_millis(210));
+                        Pcm::new(RATE, gate, Duration::ZERO, mdcap_audio::PROCESS_WINDOW);
                     if !available_at_gate {
                         if !is_application {
                             capture.warn();
                         }
                         process.gap_start = Some(0);
                     }
+                    process.application = is_application.then_some(&capture);
                     let mut encoder = encoder;
                     let ring = capture.ring();
                     let mut paused = None;
@@ -179,7 +187,7 @@ impl AudioSetup {
                                 ack,
                             }) => {
                                 if let Some(end) = paused {
-                                    if ring.is_closed() {
+                                    if !is_application && ring.is_closed() {
                                         break end;
                                     }
                                     process.resume(at);
@@ -199,7 +207,9 @@ impl AudioSetup {
                                 if let Some(end) = paused {
                                     break end;
                                 }
-                                if let Some(cut) = resume_cut.filter(|_| ring.is_closed()) {
+                                if let Some(cut) =
+                                    resume_cut.filter(|_| !is_application && ring.is_closed())
+                                {
                                     paused = Some(cut);
                                     break cut;
                                 }
@@ -216,7 +226,9 @@ impl AudioSetup {
                                         break;
                                     }
                                     let batch = ring.wait(Duration::from_nanos(left as u64 * 100));
-                                    if let Some(cut) = resume_cut.filter(|_| batch.closed) {
+                                    if let Some(cut) =
+                                        resume_cut.filter(|_| !is_application && batch.closed)
+                                    {
                                         paused = Some(cut);
                                         break 'take cut;
                                     }
@@ -230,7 +242,9 @@ impl AudioSetup {
                                         resume_cut = None;
                                     }
                                 }
-                                if let Some(cut) = resume_cut.filter(|_| ring.is_closed()) {
+                                if let Some(cut) =
+                                    resume_cut.filter(|_| !is_application && ring.is_closed())
+                                {
                                     paused = Some(cut);
                                     break cut;
                                 }
@@ -250,14 +264,30 @@ impl AudioSetup {
                             }
                             Err(mpsc::TryRecvError::Empty) => {}
                         }
+                        if is_application && ring.is_closed() {
+                            // A closed ring does not wait. Keep the PCM clock running without spinning.
+                            thread::sleep(
+                                process.idle_wait(qpc(clock)).min(Duration::from_millis(10)),
+                            );
+                        }
                         let batch = ring.wait(process.idle_wait(qpc(clock)));
                         let now = qpc(clock);
-                        if let Some(cut) = resume_cut.filter(|_| batch.closed || ring.is_closed()) {
+                        if let Some(cut) = resume_cut
+                            .filter(|_| !is_application && (batch.closed || ring.is_closed()))
+                        {
                             paused = Some(cut);
                             break cut;
                         }
                         process.captured(batch.entries, now, u64::MAX, &mut encode)?;
-                        if batch.closed {
+                        if is_application && batch.closed && !process.discard_application_pcm {
+                            process.discard_application_pcm = true;
+                            capture.application_capture_failed(
+                                capture
+                                    .failure()
+                                    .as_deref()
+                                    .unwrap_or("The capture supervisor stopped"),
+                            );
+                        } else if !is_application && batch.closed {
                             finish_encoder(&mut encoder, &send)?;
                             return Err(diagnostic(
                                 "capture loopback",
@@ -299,11 +329,18 @@ impl AudioSetup {
                     finish_encoder(&mut encoder, &send)?;
                     process.finish_gap(end);
                     eprintln!("record: {}", process.summary());
-                    let warning = if ended_while_paused {
-                        Some(paused_endpoint_loss())
-                    } else {
-                        final_stop_warning(capture_error, final_issue, drained, padded_tail)
-                    };
+                    let warning =
+                        if is_application {
+                            (!drained && padded_tail).then(|| diagnostic(
+                            "Application sound",
+                            format!("{} (capture did not stop in time). The remainder is silent.",
+                                mdcap_model::recording::APPLICATION_SOUND_UNAVAILABLE),
+                        ))
+                        } else if ended_while_paused {
+                            Some(paused_endpoint_loss())
+                        } else {
+                            final_stop_warning(capture_error, final_issue, drained, padded_tail)
+                        };
                     let _ = send.send(Message::Done(end, warning));
                     Ok(())
                 })();
@@ -345,6 +382,7 @@ impl AudioSetup {
             available,
             opened,
             application_warning,
+            late_open_pending: AtomicBool::default(),
         })
     }
 }
@@ -360,10 +398,21 @@ impl Drop for Audio {
 
 impl Audio {
     pub(super) fn start(&mut self, gate: i64) -> Result<(), Reason> {
+        use mdcap_model::recording::APPLICATION_SOUND_PENDING;
+        let available = self.available.load(Ordering::Acquire);
+        if !available && let Some(warning) = &self.application_warning {
+            let mut warning = warning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if warning.is_none() && !self.opened() {
+                *warning = Some(APPLICATION_SOUND_PENDING.into());
+                self.late_open_pending.store(true, Ordering::Release);
+            }
+        }
         self.gate
             .take()
             .expect("one recording gate")
-            .send((gate, self.available.load(Ordering::Acquire)))
+            .send((gate, available))
             .map_err(|e| diagnostic("start sound", e))
     }
 
@@ -413,12 +462,21 @@ impl Audio {
 
     pub(super) fn report_capture_loss(&self, loss: &mut SoundLoss) {
         if let Some(warning) = &self.application_warning {
-            if let Some(detail) = warning
+            use mdcap_model::recording::{APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING};
+            let detail = warning
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
+                .take();
+            let late = self.opened() && self.late_open_pending.swap(false, Ordering::AcqRel);
+            if let Some(detail) =
+                detail.filter(|detail| !late || detail != APPLICATION_SOUND_PENDING)
             {
+                if detail != APPLICATION_SOUND_PENDING {
+                    self.late_open_pending.store(false, Ordering::Release);
+                }
                 loss.lose(diagnostic("Application sound", detail));
+            } else if late {
+                loss.lose(diagnostic("Application sound", APPLICATION_SOUND_LATE));
             }
         } else if self.device_changed() {
             loss.device_changed(self.opened());
@@ -434,7 +492,7 @@ impl Audio {
     }
 
     pub(super) fn capture_ended(&self) -> bool {
-        self.ring.is_closed()
+        self.application_warning.is_none() && self.ring.is_closed()
     }
 
     pub(super) fn wake_on_capture_event(&self, wake: impl Fn() + Clone + Send + 'static) {
@@ -584,6 +642,7 @@ pub(super) fn fake_audio() -> (Audio, mpsc::SyncSender<Message>, mpsc::Receiver<
         available: Arc::default(),
         opened: Arc::default(),
         application_warning: None,
+        late_open_pending: AtomicBool::default(),
     };
     (audio, send, gated)
 }
@@ -697,7 +756,9 @@ pub(super) fn block_time(end: u64) -> i64 {
 
 type PcmSink<'a> = dyn FnMut(&[f32]) -> Result<(), Reason> + 'a;
 
-struct Pcm {
+struct Pcm<'a> {
+    application: Option<&'a RecoveringLoopback>,
+    discard_application_pcm: bool,
     clock: DriftController,
     resampler: Resampler,
     rate: u32,
@@ -720,11 +781,13 @@ struct Pcm {
     output: Vec<f32>,
 }
 
-impl Pcm {
+impl Pcm<'_> {
     fn new(rate: u32, gate: i64, period: Duration, upper: Duration) -> Self {
         let clock = DriftController::new(f64::from(rate), f64::from(RATE), 10_000_000, gate);
         let hns = |d: Duration| (d.as_nanos() / 100) as i64;
         Self {
+            application: None,
+            discard_application_pcm: false,
             resampler: Resampler::new(CHANNELS, clock.nominal_step()),
             clock,
             rate,
@@ -800,11 +863,22 @@ impl Pcm {
         );
         self.rate = format.rate;
         self.period = (format.period.as_nanos() / 100) as i64;
-        self.upper = (format.delivery_latency.as_nanos() / 100) as i64;
+        self.set_delivery_window(format.delivery_latency);
         self.delay = None;
         self.zeros.resize(self.rate as usize / 10 * CHANNELS, 0.0);
         self.unusable_since = None;
         Ok(())
+    }
+
+    fn set_delivery_window(&mut self, window: Duration) {
+        let window = if self.application.is_some()
+            && !(Duration::from_millis(60)..=mdcap_audio::PROCESS_WINDOW).contains(&window)
+        {
+            mdcap_audio::PROCESS_WINDOW
+        } else {
+            window
+        };
+        self.upper = (window.as_nanos() / 100) as i64;
     }
 
     fn finish_gap(&mut self, end: u64) {
@@ -826,8 +900,27 @@ impl Pcm {
         sink: &mut PcmSink<'_>,
     ) -> Result<(), Reason> {
         for entry in entries {
+            if self.discard_application_pcm {
+                break;
+            }
             let (input, samples, stamp) = match entry {
                 Entry::Packet(packet) => {
+                    if let Some(capture) = self.application {
+                        let future = now.saturating_add(2 * APPLICATION_WINDOW_HNS);
+                        if packet.qpc.is_none_or(|stamp| stamp > future as u64) {
+                            if now.saturating_sub(*self.unusable_since.get_or_insert(now))
+                                >= UNUSABLE_STAMPS_TIMEOUT
+                            {
+                                self.discard_application_pcm = true;
+                                capture.application_capture_failed(
+                                    "Audio packets have no usable timestamps",
+                                );
+                                break;
+                            }
+                            continue;
+                        }
+                        self.unusable_since = None;
+                    }
                     // Packets staged before the gate waited for it, not for delivery.
                     if let Some(stamp) = packet.qpc.map(|q| q as i64).filter(|&q| q >= self.gate) {
                         let end =
@@ -861,6 +954,12 @@ impl Pcm {
                     Vec::new(),
                     None,
                 ),
+                Entry::DeliveryLatency(window) => {
+                    if self.application.is_some() {
+                        self.set_delivery_window(window);
+                    }
+                    continue;
+                }
                 Entry::Endpoint { generation, format } => {
                     self.change_endpoint(generation, format, limit, sink)?;
                     continue;
@@ -1450,6 +1549,178 @@ mod tests {
             }
         }
         (audio, media)
+    }
+
+    #[test]
+    fn application_open_pending_at_the_gate_becomes_late_on_readiness() {
+        use mdcap_model::recording::{APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING};
+        let clock = Clock::new().unwrap();
+        let (release, wait) = mpsc::channel();
+        let mut audio = AudioSetup::begin_with_capture(
+            clock,
+            move || {
+                RecoveringLoopback::test_application_open(move || wait.recv().is_ok())
+                    .map(|(capture, _exit)| capture)
+            },
+            false,
+        )
+        .unwrap()
+        .complete()
+        .unwrap();
+        audio.start(qpc(clock)).unwrap();
+        let mut loss = SoundLoss::default();
+        audio.report_capture_loss(&mut loss);
+        assert_eq!(
+            loss.report(),
+            Some(diagnostic("Application sound", APPLICATION_SOUND_PENDING))
+        );
+        let (opened, wake) = mpsc::channel();
+        audio.wake_on_capture_event(move || {
+            let _ = opened.send(());
+        });
+        release.send(()).unwrap();
+        wake.recv_timeout(BOUNDARY_TIMEOUT).unwrap();
+        assert!(audio.take_level().is_some());
+        audio.report_capture_loss(&mut loss);
+        assert_eq!(
+            loss.report(),
+            Some(diagnostic("Application sound", APPLICATION_SOUND_LATE))
+        );
+        audio.report_capture_loss(&mut loss);
+        assert_eq!(loss.report(), None);
+    }
+
+    fn receive_application_pause(audio: &Audio, cut: u64, media: &mut Vec<i64>) {
+        loop {
+            match audio.packets.recv_timeout(AUDIO_PROGRESS_LIMIT).unwrap() {
+                Message::Paused(end) => {
+                    assert_eq!(end, cut);
+                    break;
+                }
+                Message::Packet(packet) => media.push(packet.start_sample),
+                _ => panic!("AAC failed to pause"),
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_application_buffer_sizes_keep_pause_and_stop_bounded() {
+        for delivery_latency in [Duration::ZERO, Duration::from_secs(24 * 60 * 60)] {
+            let clock = Clock::new().unwrap();
+            let (capture, _) = RecoveringLoopback::test_application_capture().unwrap();
+            capture.ring().push(Entry::Endpoint {
+                generation: 0,
+                format: Some(EndpointFormat {
+                    rate: RATE,
+                    period: PERIOD,
+                    delivery_latency,
+                }),
+            });
+            let mut audio = AudioSetup::begin_with_capture(clock, move || Ok(capture), false)
+                .unwrap()
+                .complete()
+                .unwrap();
+            audio.start(qpc(clock)).unwrap();
+            sync_output(&audio);
+            let cut = 2 * AAC_BLOCK as u64;
+            let start = Instant::now();
+            audio.begin_pause(cut).unwrap();
+            receive_application_pause(&audio, cut, &mut Vec::new());
+            assert!(start.elapsed() >= Duration::from_millis(150));
+            resume_and_acknowledge(&audio, qpc(clock));
+            audio.begin_stop(cut * 2);
+            assert_eq!(audio.drain(|_| Ok(())).unwrap(), (cut * 2, None));
+        }
+    }
+
+    #[test]
+    fn unplaceable_application_packets_keep_aac_through_pause_resume_and_stop() {
+        let clock = Clock::new().unwrap();
+        let (capture, _) = RecoveringLoopback::test_application_capture().unwrap();
+        let mut audio = AudioSetup::begin_with_capture(clock, move || Ok(capture), false)
+            .unwrap()
+            .complete()
+            .unwrap();
+        audio.start(qpc(clock)).unwrap();
+        let deadline = Instant::now() + BOUNDARY_TIMEOUT;
+        let mut media = Vec::new();
+        let mut loss = SoundLoss::default();
+        for frame in (0..).step_by(480) {
+            let Entry::Packet(mut chunk) = packet(frame, 0, 0.75) else {
+                unreachable!()
+            };
+            chunk.qpc = None;
+            audio.ring.push(Entry::Packet(chunk));
+            while let Ok(message) = audio.packets.try_recv() {
+                let Message::Packet(packet) = message else {
+                    panic!("AAC ended on bad input");
+                };
+                media.push(packet.start_sample);
+            }
+            audio.report_capture_loss(&mut loss);
+            if let Some(Reason::Diagnostic { detail, .. }) = loss.report() {
+                assert!(detail.contains("no usable timestamps"), "{detail}");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let cut = (sync_output(&audio) + 2 * AAC_BLOCK as u64).next_multiple_of(AAC_BLOCK as u64);
+        audio.begin_pause(cut).unwrap();
+        receive_application_pause(&audio, cut, &mut media);
+        resume_and_acknowledge(&audio, qpc(clock));
+        let end = cut + 4 * AAC_BLOCK as u64;
+        audio.begin_stop(end);
+        assert_eq!(
+            audio
+                .drain(|packet| {
+                    media.push(packet.start_sample);
+                    Ok(())
+                })
+                .unwrap(),
+            (end, None)
+        );
+        assert_eq!(
+            media,
+            (0..end as i64).step_by(AAC_BLOCK).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn batched_zero_positions_keep_a_fifty_ms_gap_before_a_marker() {
+        let mut segment = mdcap_audio::Segmenter::process_loopback(GATE as u64, RATE);
+        let mut pcm = Pcm::new(RATE, GATE, PERIOD, UPPER);
+        let mut entries = vec![endpoint(0, RATE)];
+        // A 50 ms hole separates two explicitly silent 10 ms packets. All
+        // packets arrive in one wake without a native discontinuity flag.
+        for (offset, value) in [(0, 0.0), (600_000, 0.0), (700_000, 0.75), (800_000, 0.75)] {
+            let Entry::Packet(mut packet) = packet(0, offset, value) else {
+                unreachable!()
+            };
+            if let Some(reason) = segment.classify(&mut packet, false) {
+                entries.push(Entry::Break(reason));
+            }
+            entries.push(Entry::Packet(packet));
+        }
+        let mut samples = Vec::new();
+        let mut sink = |chunk: &[f32]| {
+            samples.extend_from_slice(chunk);
+            Ok(())
+        };
+        pcm.captured(entries, GATE + 900_000, u64::MAX, &mut sink)
+            .unwrap();
+        pcm.fill_tail(4_800, &mut sink).unwrap();
+        let onset = samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|frame| frame[0] > 0.38)
+            .unwrap();
+        assert!(
+            onset.abs_diff(3_360) <= 1,
+            "marker at {onset} samples, expected 3360"
+        );
     }
 
     #[test]

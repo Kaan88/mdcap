@@ -36,10 +36,10 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
 - [ ] For M3 application sound, use an audible hardware Console endpoint and
   FFmpeg. `audio::live_m3_application_loopback_isolation_sync_and_exit` runs
   three times in regression. It verifies that the system mix contains the
-  1,000 Hz interfering tone, that the saved track contains the selected
-  application's 250 Hz tone with at least 35 dB rejection of the interferer,
-  that the post-resume flash and click meet R15's ±20 ms limit, and that the
-  track continues with silence after the audio process exits. Its ignored
+  selected descendant's 250 Hz tone and the unrelated 1,000 Hz interferer in
+  the same click-relative interval examined in the saved track. It checks at
+  least 35 dB of rejection, R15's ±20 ms post-resume A/V limit, a quiet measured
+  250 ms interval after process exit, and AAC coverage through the video boundary. Its ignored
   `audio::live_application_tone_helper` runs only as a child of that test.
 - [ ] On the reference PC, turn HDR on for the HDR display smoke and future
   GPU-held work. Confirm 3440 × 1440 at 143 Hz before interpreting the

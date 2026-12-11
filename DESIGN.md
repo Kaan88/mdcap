@@ -545,7 +545,9 @@ keeping a reference in view.
   so when one is missing (rule 5); H.264 needs nothing extra.
 - **Sound:** WASAPI loopback captures the system mix or one application's process tree.
   Application sound follows the selected window's process by default. The recorder also accepts
-  an explicit application selection by PID, creation time and executable path. Application sound
+  an explicit application selection by PID, creation time and executable path.
+  For a region, the automatic selection goes to the process with the largest
+  visible window coverage at media start. The recording bar shows the chosen name. Application sound
   uses the Windows process loopback API. If it is unavailable or the selected audio process exits,
   the recorder keeps the audio track with silence and shows the reason. Closing the recorded window
   still follows the video target's Stop path. AAC in the MP4. A

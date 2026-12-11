@@ -206,7 +206,7 @@ impl Drop for Loopback {
     }
 }
 
-fn qpc_100ns() -> windows::core::Result<u64> {
+pub(super) fn qpc_100ns() -> windows::core::Result<u64> {
     unsafe {
         let (mut ticks, mut frequency) = (0i64, 0i64);
         QueryPerformanceFrequency(&mut frequency)?;
@@ -264,6 +264,8 @@ pub(super) struct Endpoint {
     mix: MixFormat,
     segmenter: Segmenter,
     last_delivery: Instant,
+    process_loopback: bool,
+    check_process_buffer: bool,
 }
 
 #[derive(Debug)]
@@ -276,6 +278,22 @@ impl std::fmt::Display for UnsupportedMixFormat {
 }
 
 impl std::error::Error for UnsupportedMixFormat {}
+
+const PROCESS_PERIOD: Duration = Duration::from_millis(10);
+pub const PROCESS_WINDOW: Duration = Duration::from_millis(210);
+
+fn process_delivery_window(frames: u32, rate: u32) -> Option<Duration> {
+    let window = Duration::from_secs_f64(f64::from(frames) / f64::from(rate)) + PROCESS_PERIOD;
+    (Duration::from_millis(60)..=PROCESS_WINDOW)
+        .contains(&window)
+        .then_some(window)
+}
+
+pub(super) fn clip_at(packet: &mut Packet, stamp: u64, cutoff: u64, rate: u32) {
+    let frames = u128::from(cutoff.saturating_sub(stamp)) * u128::from(rate) / 10_000_000;
+    packet.frames = frames.min(u128::from(packet.frames)) as u32;
+    packet.samples.truncate(packet.frames as usize * CHANNELS);
+}
 
 impl Endpoint {
     pub(super) fn open(device: &windows::Win32::Media::Audio::IMMDevice) -> AudioResult<Self> {
@@ -340,11 +358,10 @@ impl Endpoint {
                 None,
             )?;
             // The virtual endpoint does not implement GetDevicePeriod.
-            let period = Duration::from_millis(10);
-            let delivery_latency =
-                Duration::from_secs_f64(f64::from(client.GetBufferSize()?) / f64::from(rate))
-                    + period;
-            Self::from_client(client, mix, period, delivery_latency)
+            let mut endpoint = Self::from_client(client, mix, PROCESS_PERIOD, PROCESS_WINDOW)?;
+            endpoint.process_loopback = true;
+            endpoint.check_process_buffer = true;
+            Ok(endpoint)
         }
     }
 
@@ -370,13 +387,19 @@ impl Endpoint {
                 mix: fmt,
                 segmenter: Segmenter::new(0, fmt.sample_rate),
                 last_delivery: Instant::now(),
+                process_loopback: false,
+                check_process_buffer: false,
             })
         }
     }
 
     pub(super) fn start(&mut self, ring: &Ring) -> AudioResult<u64> {
         let origin = qpc_100ns()?;
-        self.segmenter = Segmenter::new(origin, self.format.rate);
+        self.segmenter = if self.process_loopback {
+            Segmenter::process_loopback(origin, self.format.rate)
+        } else {
+            Segmenter::new(origin, self.format.rate)
+        };
         ring.set_capacity(RING_SECONDS * self.format.rate as usize);
         unsafe { self.client.Start()? };
         Ok(origin)
@@ -384,10 +407,21 @@ impl Endpoint {
 
     /// Returns true once WASAPI has no queued packets.
     pub(super) fn drain(&mut self, level: &Level, ring: &Ring) -> windows::core::Result<bool> {
+        self.drain_through(level, ring, None)
+    }
+
+    pub(super) fn drain_through(
+        &mut self,
+        level: &Level,
+        ring: &Ring,
+        cutoff: Option<(u64, Instant)>,
+    ) -> windows::core::Result<bool> {
         let cap = &self.cap;
         unsafe {
             for _ in 0..64 {
-                if cap.GetNextPacketSize()? == 0 {
+                if cutoff.is_some_and(|(_, deadline)| Instant::now() >= deadline)
+                    || cap.GetNextPacketSize()? == 0
+                {
                     return Ok(true);
                 }
                 let (mut data, mut n, mut flags, mut pos, mut qpc_stamp) =
@@ -411,7 +445,7 @@ impl Endpoint {
                     to_stereo_f32(bytes, &self.mix)
                 };
                 let release = cap.ReleaseBuffer(n);
-                level.feed(&samples);
+                release?;
                 let now = Instant::now();
                 let late = now.duration_since(self.last_delivery) > 2 * self.format.period;
                 self.last_delivery = now;
@@ -425,11 +459,30 @@ impl Endpoint {
                     silent,
                     samples,
                 };
+                if let Some((cutoff, _)) = cutoff {
+                    let Some(stamp) = packet.qpc.filter(|&stamp| stamp < cutoff) else {
+                        if packet.qpc.is_some() {
+                            return Ok(true);
+                        }
+                        continue;
+                    };
+                    clip_at(&mut packet, stamp, cutoff, self.format.rate);
+                    if packet.frames == 0 {
+                        return Ok(true);
+                    }
+                }
+                level.feed(&packet.samples);
                 if let Some(reason) = self.segmenter.classify(&mut packet, late) {
                     ring.push(Entry::Break(reason));
                 }
                 ring.push(Entry::Packet(packet));
-                release?;
+                if cutoff.is_none()
+                    && std::mem::take(&mut self.check_process_buffer)
+                    && let Ok(frames) = self.client.GetBufferSize()
+                    && let Some(window) = process_delivery_window(frames, self.format.rate)
+                {
+                    ring.push(Entry::DeliveryLatency(window));
+                }
             }
             // Keep draining even if the engine has not signaled again yet.
             windows::Win32::System::Threading::SetEvent(*self.event)?;
@@ -505,6 +558,17 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_delivery_uses_a_provisional_window_and_rejects_bad_buffer_sizes() {
+        assert_eq!(PROCESS_WINDOW, Duration::from_millis(210));
+        assert_eq!(process_delivery_window(0, crate::RATE), None);
+        assert_eq!(process_delivery_window(u32::MAX, crate::RATE), None);
+        assert_eq!(
+            process_delivery_window(crate::RATE / 10, crate::RATE),
+            Some(Duration::from_millis(110))
+        );
+    }
 
     #[test]
     fn off_creates_no_client_and_no_thread() {

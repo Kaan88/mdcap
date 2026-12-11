@@ -927,9 +927,8 @@ impl Pipeline {
     }
 
     pub(super) fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
-        use mdcap_model::recording::{
-            APPLICATION_SOUND_EXITED, APPLICATION_SOUND_UNAVAILABLE, DEVICE_SOUND_WARNING,
-        };
+        use mdcap_model::recording::DEVICE_SOUND_WARNING;
+        use mdcap_proto::recording::application_sound_notice;
         if let Some(audio) = &self.audio {
             audio.report_capture_loss(&mut self.sound_lost);
         }
@@ -937,8 +936,7 @@ impl Pipeline {
             let detail = match reason {
                 Reason::Diagnostic { detail, .. }
                     if detail == DEVICE_SOUND_WARNING
-                        || detail.starts_with(APPLICATION_SOUND_EXITED)
-                        || detail.starts_with(APPLICATION_SOUND_UNAVAILABLE) =>
+                        || application_sound_notice(&detail).is_some() =>
                 {
                     detail
                 }

@@ -182,8 +182,10 @@ impl Controls {
         let controls_changed =
             old.discard_confirmation != status.discard_confirmation || old.phase != status.phase;
         let repaint = old.sound_warning != status.sound_warning
+            || old.sound_application != status.sound_application
             || old.sound_level.is_some() != status.sound_level.is_some()
-            || (status.phase == mdcap_model::recording::Phase::Paused && old.reason != status.reason);
+            || (status.phase == mdcap_model::recording::Phase::Paused
+                && old.reason != status.reason);
         *old = status;
         drop(old);
         if controls_changed || repaint {
@@ -238,16 +240,41 @@ fn format_size(bytes: u64) -> String {
     }
 }
 fn sound_warning_label(status: &Status) -> &'static str {
-    use mdcap_model::recording::{APPLICATION_SOUND_EXITED, APPLICATION_SOUND_UNAVAILABLE};
+    use mdcap_model::recording::{
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
+        APPLICATION_SOUND_UNAVAILABLE,
+    };
 
     match status.sound_warning.as_deref() {
         Some(detail) if detail.starts_with(APPLICATION_SOUND_EXITED) => "App exited  ",
         Some(detail) if detail.starts_with(APPLICATION_SOUND_UNAVAILABLE) => {
             "App audio unavailable  "
         }
+        Some(detail) if detail.starts_with(APPLICATION_SOUND_PENDING) => "App audio opening  ",
+        Some(detail) if detail.starts_with(APPLICATION_SOUND_LATE) => "App audio started late  ",
         Some(_) => "Sound warning  ",
         None => "",
     }
+}
+
+fn sound_value(status: &Status, enabled: bool) -> String {
+    if enabled {
+        status
+            .sound_level
+            .map_or_else(|| "--".into(), |level| format!("{level}%"))
+    } else {
+        "off".into()
+    }
+}
+
+fn compact_sound_text(status: &Status, sound_enabled: bool, paused: &str) -> String {
+    let warning = sound_warning_label(status);
+    let source = status.sound_application.as_deref().unwrap_or("Sound");
+    let sound = sound_value(status, sound_enabled);
+    format!(
+        "{paused}{warning}{} {source} {sound}",
+        format_time(status.elapsed_100ns)
+    )
 }
 
 fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
@@ -257,24 +284,18 @@ fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
         (Phase::Paused, _) => "Paused  ",
         _ => "",
     };
-    let warning = sound_warning_label(status);
-    let sound = if !sound_enabled {
-        "off".into()
-    } else {
-        status
-            .sound_level
-            .map_or_else(|| "--".into(), |level| format!("{level}%"))
-    };
     if compact {
-        return format!("{paused}{warning}{} Sound {sound}", format_time(status.elapsed_100ns));
+        return compact_sound_text(status, sound_enabled, paused);
     }
+    let warning = sound_warning_label(status);
+    let source = status.sound_application.as_deref().unwrap_or("Sound");
+    let sound = sound_value(status, sound_enabled);
     format!(
-        "{paused}{warning}{}  {}  Drops {}  Safe up to {}  Sound {}",
+        "{paused}{warning}{}  {}  Drops {}  Safe up to {}  {source} {sound}",
         format_time(status.elapsed_100ns),
         format_size(status.durable.bytes),
         status.dropped_frames,
         format_time(status.durable.end_100ns),
-        sound
     )
 }
 fn action_at(
@@ -963,7 +984,12 @@ unsafe fn paint(hwnd: HWND) {
                     status_text(&status, s.sound_enabled, false)
                 };
                 let short = if confirm.is_some() { text.clone() } else { status_text(&status, s.sound_enabled, true) };
-                let minimal = if confirm.is_some() { text.clone() } else { format!("{}{}{} Sound {}", if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" }, sound_warning_label(&status), format_time(status.elapsed_100ns), if !s.sound_enabled { "off".into() } else { status.sound_level.map_or_else(|| "--".into(), |v| format!("{v}%")) }) };
+                let minimal = if confirm.is_some() {
+                    text.clone()
+                } else {
+                    let paused = if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" };
+                    compact_sound_text(&status, s.sound_enabled, paused)
+                };
                 let index = |action| match action {
                     Some(Action::Stop | Action::Answer(true, _)) => Some(0),
                     Some(Action::Discard | Action::Answer(false, _)) => Some(1),

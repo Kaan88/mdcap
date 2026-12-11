@@ -26,7 +26,7 @@
 "crates/mdcap-app/tests/recorder_video/audio.rs","mdcap-app","--test recorder_video","audio::live_r16_sound_off_resume_and_discard_paused","1","","0","",""
 "crates/mdcap-app/tests/recorder_video/audio.rs","mdcap-app","--test recorder_video","audio::live_r17_default_render_change_keeps_one_track","3","ffmpeg","2","",""
 "crates/mdcap-app/tests/recorder_video/audio.rs","mdcap-app","--test recorder_video","audio::live_m3_application_loopback_isolation_sync_and_exit","3","ffmpeg","1","",""
-"crates/mdcap-app/tests/recorder_video/audio.rs","mdcap-app","--test recorder_video","audio::live_application_tone_helper","1","","1","Child launched by the M3 application loopback isolation test; needs its stdin and stdout protocol",""
+"crates/mdcap-app/tests/recorder_video/audio.rs","mdcap-app","--test recorder_video","audio::live_application_tone_helper","1","","1","Root and renderer descendant launched by the M3 isolation test; require its stdin and stdout protocol",""
 "crates/mdcap-app/tests/recorder_video/window.rs","mdcap-app","--test recorder_video","window::live_minimize_helper","1","","0","Child launched by the cross-process minimize assertion; needs an inherited HWND",""
 "crates/mdcap-app/tests/recorder_video/window.rs","mdcap-app","--test recorder_video","window::live_window_accept_resize_and_close_keeps_the_clip","1","","0","",""
 "crates/mdcap-app/tests/recorder_video/window.rs","mdcap-app","--test recorder_video","window::live_resize_before_accept_uses_the_same_canvas_in_media_and_journal","1","","0","",""

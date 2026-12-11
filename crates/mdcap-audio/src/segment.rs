@@ -46,6 +46,8 @@ pub enum Entry {
     Packet(Packet),
     /// A new segment starts with the next packet.
     Break(BreakReason),
+    /// Validated delivery window from the virtual device after its first packet.
+    DeliveryLatency(std::time::Duration),
     /// A recorder endpoint changed. Packets that follow belong to this generation and rate.
     /// Absent format marks an outage, including while reopening.
     Endpoint {
@@ -80,6 +82,8 @@ pub struct Segmenter {
     origin: u64,
     rate: u32,
     raw_position: Option<u64>,
+    synthesize: bool,
+    last_stamp: Option<(u64, u64)>,
     start: u64,
     expected: Option<u64>,
     /// The last few phases of this segment (QPC frames minus device frame), for the median.
@@ -99,10 +103,20 @@ impl Segmenter {
             origin,
             rate: sample_rate,
             raw_position: None,
+            synthesize: false,
+            last_stamp: None,
             start: 0,
             expected: None,
             phases: Vec::new(),
             counters: Counters::default(),
+        }
+    }
+
+    /// The virtual loopback device uses synthesized frame positions and QPC to recover gaps.
+    pub fn process_loopback(origin: u64, rate: u32) -> Self {
+        Self {
+            synthesize: true,
+            ..Self::new(origin, rate)
         }
     }
 
@@ -120,7 +134,8 @@ impl Segmenter {
         self.counters.flags += u64::from(p.discontinuity);
 
         let raw = p.device_frame;
-        if raw == 0 && self.raw_position == Some(0) {
+        let synthesized = self.synthesize || (raw == 0 && self.raw_position == Some(0));
+        if synthesized {
             // Two packets cannot both start at 0: the device gives no positions.
             p.device_frame = self.expected.unwrap_or(0);
         }
@@ -135,11 +150,32 @@ impl Segmenter {
         }
         self.counters.stamp_errors += u64::from(p.qpc.is_none());
 
-        let phase = p.qpc.map(|q| self.phase(p.device_frame, q));
+        let mut phase = p.qpc.map(|q| self.phase(p.device_frame, q));
         // 4 ms: above the jitter of late packets. Compared with the median of the segment's
         // last few phases, so one odd packet moves nothing.
         let limit = i128::from(self.rate / 250);
         let median = median(&self.phases);
+        if self.synthesize
+            && let (
+                Some(qpc),
+                Some(expected),
+                Some((previous_qpc, previous_frame)),
+                Some(now),
+                Some(before),
+            ) = (p.qpc, self.expected, self.last_stamp, phase, median)
+        {
+            // Compare the stamp spacing with both the last packet and the recent fit.
+            // Delivery cadence is meaningless when WASAPI batches a burst of packets.
+            let spacing = qpc_frames(i128::from(qpc) - i128::from(previous_qpc), self.rate);
+            let gap = spacing - i128::from(expected.saturating_sub(previous_frame));
+            if gap > limit
+                && (now - before - gap).abs() <= limit
+                && let Ok(gap) = u64::try_from(gap)
+            {
+                p.device_frame = expected.saturating_add(gap);
+                phase = Some(self.phase(p.device_frame, qpc));
+            }
+        }
         let consistent = matches!((phase, median), (Some(n), Some(m)) if (n - m).abs() <= limit);
         let reason = match self.expected {
             None => None,
@@ -162,6 +198,9 @@ impl Segmenter {
             },
         };
         self.counters.breaks += u64::from(reason.is_some());
+        if let Some(stamp) = p.qpc {
+            self.last_stamp = Some((stamp, p.device_frame));
+        }
         self.start = p.device_frame;
         self.expected = Some(p.device_frame.saturating_add(u64::from(p.frames)));
         if reason.is_some() {

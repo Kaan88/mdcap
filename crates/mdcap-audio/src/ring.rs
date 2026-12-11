@@ -171,6 +171,13 @@ impl Ring {
         }
     }
 
+    pub(super) fn notify_capture_update(&self) {
+        let wake = self.lock().capture_waker.clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
     pub(super) fn notify_capture_change(&self) {
         let mut inner = self.lock();
         let wake = (!inner.capture_notice)
