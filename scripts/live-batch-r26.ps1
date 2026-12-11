@@ -37,9 +37,66 @@ function Invoke-R26 {
         } else { Add-BatchRow 'r26' 'manual-playback' SKIPPED 'No published clip' 0 }
     }
     foreach ($entry in $regression | Where-Object Scope -eq 'main-window-hand') {
+
+        if ($entry.Test -eq 'settings-startup-and-windows-keys' -and (Test-BatchStageSelected 'r26' $entry.Test $Only)) {
+            [void](Invoke-BatchStage 'r26' $entry.Test 0.5 { Invoke-SettingsRegistryAcceptance })
+            continue
+        }
         if (Test-BatchStageSelected 'r26' $entry.Test $Only) {
             Add-BatchRow 'r26' $entry.Test REVIEW "Perform the $($entry.Test) hand check in $($entry.File) and record the outcome." 0
         }
+    }
+}
+
+
+function Invoke-SettingsRegistryAcceptance {
+    if (Get-Process -Name mdcap -ErrorAction SilentlyContinue) {
+        Set-StageOutcome REVIEW 'Quit the resident before running the journalled Windows registry check.'
+        return
+    }
+    $entry = [pscustomobject]@{
+        Done = $false
+        Values = @(0..2 | ForEach-Object { [LiveBatchRegistry]::Read($_) })
+    }
+    $journalState | Add-Member -NotePropertyName SettingsRegistry -NotePropertyValue $entry
+    Write-BatchJournal $run $journalState
+
+    $originalLocal = $env:LOCALAPPDATA
+    $originalRoaming = $env:APPDATA
+    try {
+        $env:LOCALAPPDATA = Join-Path $itemPath 'local'
+        $env:APPDATA = Join-Path $itemPath 'roaming'
+        [IO.Directory]::CreateDirectory($env:LOCALAPPDATA) | Out-Null
+        [IO.Directory]::CreateDirectory($env:APPDATA) | Out-Null
+        $resident = Join-Path $targetDir 'release\mdcap.exe'
+        [LiveBatchRegistry]::Write(0, $false, 0, '')
+        Invoke-BatchCommand $resident @('--configure-startup', 'on') -TimeoutSeconds 15
+        if (!([LiveBatchRegistry]::Read(0)).Present) { throw 'mdcap did not enable start at sign-in.' }
+        Invoke-BatchCommand $resident @('--configure-startup', 'off') -TimeoutSeconds 15
+        if (([LiveBatchRegistry]::Read(0)).Present) { throw 'mdcap did not disable start at sign-in.' }
+        Invoke-BatchCommand $resident @('--takeover') -TimeoutSeconds 15
+        $keys = [LiveBatchRegistry]::Read(1)
+        $print = [LiveBatchRegistry]::Read(2)
+        if (!$keys.Present -or $keys.Kind -ne 1 -or !$print.Present -or $print.Kind -ne 4 -or $print.Bytes -ne 'AAAAAA==') {
+            throw 'mdcap did not set the Explorer and Print Screen values.'
+        }
+        $disabled = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($keys.Bytes))
+        if (!$disabled.Contains('S') -or !$disabled.Contains('R')) { throw 'Explorer did not receive both shortcut letters.' }
+        Invoke-BatchCommand $resident @('--restore') -TimeoutSeconds 15
+        for ($index = 1; $index -lt 3; $index++) {
+            $before = $entry.Values[$index]
+            $after = [LiveBatchRegistry]::Read($index)
+            if ($after.Present -ne $before.Present -or $after.Kind -ne $before.Kind -or $after.Bytes -cne $before.Bytes) {
+                throw "mdcap did not restore Windows registry value $index."
+            }
+        }
+        Set-StageOutcome REVIEW 'Registry writes and exact restoration passed. Explorer key behavior requires the operator check in docs/live-batch.md.'
+    } finally {
+        $env:LOCALAPPDATA = $originalLocal
+        $env:APPDATA = $originalRoaming
+        Restore-BatchSettingsRegistry $entry
+        $entry.Done = $true
+        Write-BatchJournal $run $journalState
     }
 }
 

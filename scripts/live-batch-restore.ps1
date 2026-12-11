@@ -211,6 +211,34 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
     if ($issues.Count) { throw ($issues -join '; ') }
 }
 
+
+function Restore-BatchSettingsRegistry($Entry) {
+    if (!$Entry -or $Entry.Done) { return }
+    if (@($Entry.Values).Count -ne 3) { throw 'Expected three journalled Windows registry values.' }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $lock = [Threading.Mutex]::new($false, "Global\mdcap-windows-settings-$sid")
+    $held = $false
+    try {
+        try { $held = $lock.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (!$held) { throw 'Could not lock the mdcap registry settings for restoration.' }
+        $problems = [Collections.Generic.List[string]]::new()
+        for ($index = 0; $index -lt 3; $index++) {
+            try {
+                $value = $Entry.Values[$index]
+                [LiveBatchRegistry]::Write($index, [bool]$value.Present, [uint32]$value.Kind, [string]$value.Bytes)
+                $actual = [LiveBatchRegistry]::Read($index)
+                if ($actual.Present -ne $value.Present -or $actual.Kind -ne $value.Kind -or $actual.Bytes -cne $value.Bytes) {
+                    throw "Restored Windows registry value $index did not verify."
+                }
+            } catch { $problems.Add($_.Exception.Message) }
+        }
+        if ($problems.Count) { throw ($problems -join '; ') }
+    } finally {
+        if ($held) { $lock.ReleaseMutex() }
+        $lock.Dispose()
+    }
+}
+
 function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$OwnRun) {
     $directory = [IO.Path]::GetFullPath($RunDirectory)
     Assert-PlainBatchPath $directory
@@ -231,6 +259,11 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
         try { Clear-BatchVhd $directory $entry } catch { $issues.Add("VHD $($entry.Mode): $($_.Exception.Message)") }
     }
     if (!$StorageOnly) {
+        $settingsRegistry = $state.PSObject.Properties['SettingsRegistry']
+        if ($settingsRegistry) {
+            try { Restore-BatchSettingsRegistry $settingsRegistry.Value }
+            catch { $issues.Add("settings registry: $($_.Exception.Message)") }
+        }
         # What the product route created in this user's profile (see
         # live-batch-product-profile.ps1). A stage that cleaned up itself marked it done.
         $product = $state.PSObject.Properties['Product']
