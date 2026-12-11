@@ -645,8 +645,10 @@ fn click_signature_survives_aac_at_different_block_offsets() {
 const AV_LIMIT_MS: f64 = 20.0;
 /// The limit when the reference is the test's own process-loopback stamp of the same
 /// click: the recorder places sound by those stamps, so only its own placement error is
-/// left (0.7 to 2.4 ms in laptop run E).
-const TAP_LIMIT_MS: f64 = 6.0;
+/// left: within 5.6 ms across laptop runs E and G (six takes). 10 ms keeps margin for
+/// that run-to-run spread and still fails a placement error half the size of the
+/// system-loopback limit.
+const TAP_LIMIT_MS: f64 = 10.0;
 
 fn check_av(
     path: &Path,
