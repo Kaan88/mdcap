@@ -13,7 +13,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use mdcap_library::{CLIP_FILE, PENDING, RecordingStart, mark_export_pending, start_recording};
+use mdcap_library::{
+    CLIP_FILE, CopyDestination, PENDING, RecordingStart, mark_export_pending, start_recording,
+};
 use mdcap_model::{
     geom::Rect,
     ids::CaptureId,
@@ -44,6 +46,13 @@ impl Library {
     /// A finished recording; `owed` leaves the intent a finish writes, and without it the
     /// recording looks like one finished before folder copies existed.
     fn finished(&self, owed: bool) -> (CaptureId, PathBuf) {
+        let decision = if owed {
+            CopyDestination::new(self.root.join("exports"), "{program}".into())
+                .unwrap()
+                .record()
+        } else {
+            String::new()
+        };
         let start = start_recording(
             &self.root,
             &RecordingStart {
@@ -51,7 +60,7 @@ impl Library {
                 fields: Fields::default(),
                 region: Rect::new(0, 0, 10, 10),
                 source: "test",
-                extra_meta: "",
+                extra_meta: &decision,
             },
         )
         .unwrap();

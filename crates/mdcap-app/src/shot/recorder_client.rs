@@ -79,6 +79,7 @@ pub(super) struct Client {
     pulse: Arc<UiPulse>,
     accept_gate: Arc<AtomicU8>,
     output: super::RecordingOutput,
+    pub require_settings_file: bool,
 }
 
 impl Client {
@@ -99,6 +100,7 @@ impl Client {
             pulse: Arc::new(UiPulse::new()),
             accept_gate: Arc::new(AtomicU8::new(0)),
             output,
+            require_settings_file: false,
         }
     }
 
@@ -140,60 +142,63 @@ impl RecorderLink for Client {
         let pulse = self.pulse.clone();
         let accept_gate = self.accept_gate.clone();
         let output = self.output.clone();
+        let require_settings_file = self.require_settings_file;
         thread::spawn(move || {
-            let result = connect_or_start(&root, instance.as_deref(), &cancelled, &output)
-                .and_then(|protocol| match protocol {
-                    Some(protocol) => {
-                        let session = protocol
-                            .session
-                            .ok_or("Recorder session was not verified")?;
-                        let attempt = AttemptId(protocol.id.client);
-                        let server_pid = protocol
-                            .transport
-                            .pipe
-                            .server_process_id()
-                            .map_err(|error| format!("Cannot identify recorder: {error}"))?;
-                        let (pid, created_at) = mdcap_capture::process_identity_of(server_pid)
-                            .map_err(|error| format!("Cannot identify recorder: {error}"))?;
-                        drive_with_heartbeat(
-                            protocol,
-                            inputs,
-                            &cancelled,
-                            &accept_gate,
-                            Duration::from_secs(10),
-                            || pulse.fresh(),
-                            |progress| {
-                                let held = |sequence| mdcap_proto::PickerAttempt {
-                                    session,
-                                    attempt,
-                                    sequence,
-                                    process: mdcap_proto::recording::ProcessIdentity {
-                                        pid,
-                                        created_at,
-                                    },
-                                };
-                                match progress {
-                                    PickerProgress::Armed(sequence) => output
-                                        .send(mdcap_proto::FromChild::RecordingAttempt(held(
-                                            sequence,
-                                        )))
-                                        .map_err(|error| error.to_string()),
-                                    // The resident must hold the take's identity before the
-                                    // recorder can own a take: the picker may die right after
-                                    // Accept. The line goes through the ordered output worker
-                                    // and is waited for only until the accept deadline, so a
-                                    // reader that does not drain the pipe makes the pick fail
-                                    // without Accept instead of blocking it.
-                                    PickerProgress::Accepting(sequence, deadline) => output
-                                        .publish(
-                                            mdcap_proto::FromChild::RecordingAccepting(held(
-                                                sequence,
-                                            )),
-                                            deadline,
-                                        )
-                                        .map_err(|error| {
-                                            format!(
-                                                "The resident did not take the accept notice \
+            let result = connect_or_start(
+                &root,
+                instance.as_deref(),
+                &cancelled,
+                &output,
+                require_settings_file,
+            )
+            .and_then(|protocol| match protocol {
+                Some(protocol) => {
+                    let session = protocol
+                        .session
+                        .ok_or("Recorder session was not verified")?;
+                    let attempt = AttemptId(protocol.id.client);
+                    let server_pid = protocol
+                        .transport
+                        .pipe
+                        .server_process_id()
+                        .map_err(|error| format!("Cannot identify recorder: {error}"))?;
+                    let (pid, created_at) = mdcap_capture::process_identity_of(server_pid)
+                        .map_err(|error| format!("Cannot identify recorder: {error}"))?;
+                    drive_with_heartbeat(
+                        protocol,
+                        inputs,
+                        &cancelled,
+                        &accept_gate,
+                        Duration::from_secs(10),
+                        || pulse.fresh(),
+                        |progress| {
+                            let held = |sequence| mdcap_proto::PickerAttempt {
+                                session,
+                                attempt,
+                                sequence,
+                                process: mdcap_proto::recording::ProcessIdentity {
+                                    pid,
+                                    created_at,
+                                },
+                            };
+                            match progress {
+                                PickerProgress::Armed(sequence) => output
+                                    .send(mdcap_proto::FromChild::RecordingAttempt(held(sequence)))
+                                    .map_err(|error| error.to_string()),
+                                // The resident must hold the take's identity before the
+                                // recorder can own a take: the picker may die right after
+                                // Accept. The line goes through the ordered output worker
+                                // and is waited for only until the accept deadline, so a
+                                // reader that does not drain the pipe makes the pick fail
+                                // without Accept instead of blocking it.
+                                PickerProgress::Accepting(sequence, deadline) => output
+                                    .publish(
+                                        mdcap_proto::FromChild::RecordingAccepting(held(sequence)),
+                                        deadline,
+                                    )
+                                    .map_err(|error| {
+                                        format!(
+                                            "The resident did not take the accept notice \
                                                  ({error}); recording was not started"
                                             )
                                         }),
@@ -288,9 +293,15 @@ fn connect_or_start(
     instance: Option<&str>,
     cancelled: &AtomicBool,
     output: &super::RecordingOutput,
+    require_settings_file: bool,
 ) -> Result<Option<Protocol<PipeTransport>>, String> {
     let (root, library_identity) = crate::record::canonical_library(root)
         .map_err(|e| format!("Cannot access recording library: {e}"))?;
+    let library_identity = if require_settings_file {
+        format!("{library_identity}~settings-present")
+    } else {
+        library_identity
+    };
     let (mutex, name) = recorder_names(instance).map_err(|e| format!("Recorder identity: {e}"))?;
     let executable = std::env::current_exe().map_err(|e| format!("Recorder executable: {e}"))?;
     let mut args = vec![

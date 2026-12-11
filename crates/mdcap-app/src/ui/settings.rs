@@ -50,6 +50,16 @@ pub(super) struct PageState {
     pub(super) settings: Settings,
     store: Option<Store>,
     status: String,
+    warnings: String,
+    present: bool,
+    saving: bool,
+    committed_at: Option<std::time::Instant>,
+    draft: std::collections::BTreeMap<u32, (String, KeyTable)>,
+    profile: bool,
+    capturing: bool,
+    proxy: Option<Proxy<Msg>>,
+    windows_keys: String,
+    windows_startup: String,
     status_bounds: Rect,
     watch: Option<Watch>,
     new_key: String,
@@ -57,13 +67,23 @@ pub(super) struct PageState {
     pub(super) shown: bool,
 }
 
+const CAPTURE_KEY: u32 = 22;
+const RETRY_KEYS: u32 = 20;
+const RETRY_STARTUP: u32 = 21;
+
 const UNAVAILABLE: &str = "Not yet available";
 
 fn unavailable(id: u32, label: &str, value: &str) -> Item {
     Item::new(Row::text(id, label, value)).disabled(UNAVAILABLE)
 }
 
-fn pages(s: &Settings, new_key: &str, hotkeys: &[(String, String)]) -> Vec<Page> {
+fn pages(
+    s: &Settings,
+    new_key: &str,
+    hotkeys: &[(String, String)],
+    windows_keys: &str,
+    windows_startup: &str,
+) -> Vec<Page> {
     use FolderCopyMode::{All, Explicit, Off};
     let item = Item::new;
     let mut keys = vec![
@@ -75,6 +95,7 @@ fn pages(s: &Settings, new_key: &str, hotkeys: &[(String, String)]) -> Vec<Page>
             )
             .help("When enabled, Win+S Search and Win+R Run are disabled after Explorer restarts."),
         ),
+        item(Row::action(RETRY_KEYS, windows_keys, "Retry Windows key settings")),
         item(Row::action(
             RESTORE,
             "Windows Search, Run and Snipping Tool keys",
@@ -96,6 +117,11 @@ fn pages(s: &Settings, new_key: &str, hotkeys: &[(String, String)]) -> Vec<Page>
                 .button(REMOVE_FIRST + index, "Remove", true),
         );
     }
+    keys.push(item(Row::action(
+        CAPTURE_KEY,
+        "Capture a chord for the new hotkey",
+        "Capture key",
+    )));
     keys.push(
         item(
             Row::text(NEW_KEY, "New hotkey", new_key)
@@ -270,6 +296,11 @@ fn pages(s: &Settings, new_key: &str, hotkeys: &[(String, String)]) -> Vec<Page>
                     "Start at sign-in",
                     s.start_with_windows,
                 )),
+                item(Row::action(
+                    RETRY_STARTUP,
+                    windows_startup,
+                    "Retry start at sign-in",
+                )),
             ],
         ),
         Page::new(
@@ -299,13 +330,23 @@ impl PageState {
     pub(super) fn new() -> Self {
         let settings = Settings::default();
         Self {
-            form: Form::new("Settings", pages(&settings, "", &[])),
+            form: Form::new("Settings", pages(&settings, "", &[], "", "")),
             settings,
             store: None,
             watch: None,
             new_key: String::new(),
             hotkeys: Vec::new(),
             status: String::new(),
+            warnings: String::new(),
+            present: false,
+            saving: false,
+            committed_at: None,
+            draft: Default::default(),
+            profile: false,
+            capturing: false,
+            proxy: None,
+            windows_keys: "Checking registry state".into(),
+            windows_startup: "Checking registry state".into(),
             status_bounds: Rect::new(0., 0., 0., 0.),
             shown: false,
         }
@@ -317,40 +358,82 @@ impl PageState {
         root: Option<&Path>,
         instance: Option<&str>,
     ) {
+        self.profile = instance.is_none();
+        self.proxy = Some(cx.proxy());
+        self.request_windows_state();
         match Store::for_run(root, instance) {
             Ok(store) => {
-                match Watch::start(store.clone(), cx.proxy()) {
+                match Watch::start(store.clone(), root.map(Path::to_owned), cx.proxy()) {
                     Ok(watch) => self.watch = Some(watch),
                     Err(error) => self.status = format!("Live settings updates: {error}"),
                 }
-                let loaded = store.load();
                 self.store = Some(store);
-                self.loaded(loaded);
             }
             Err(error) => self.status = error.to_string(),
         }
     }
 
-    pub(super) fn loaded(&mut self, result: io::Result<Loaded>) {
+    fn loaded(&mut self, result: io::Result<Loaded>) {
         match result {
+            Ok(loaded) if self.present && !loaded.present() => {
+                self.warnings =
+                    "Settings file unavailable. Keeping the last good preferences.".into();
+            }
             Ok(loaded) => {
+                self.present |= loaded.present();
+                self.warnings = loaded.warnings.join(" • ");
                 for warning in &loaded.warnings {
                     eprintln!("Settings: {warning}");
                 }
-                if !loaded.warnings.is_empty() {
-                    self.status = loaded.warnings.join(" • ");
-                }
-                if self.settings != loaded.settings {
-                    self.settings = loaded.settings;
-                    self.form
-                        .set_pages(pages(&self.settings, &self.new_key, &self.hotkeys));
+                let effective = loaded.effective(Some(&self.settings));
+                if self.settings != effective {
+                    self.settings = effective;
+                    self.refresh_form();
                 }
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.warnings = format!("Settings could not be read: {error}"),
+        }
+    }
+
+    fn request_windows_state(&self) {
+        if let Some(proxy) = self.proxy.clone() {
+            let profile = self.profile;
+            std::thread::spawn(move || post_windows_state(&proxy, profile));
+        }
+    }
+
+    pub(super) fn windows_state(&mut self, keys: String, startup: String) {
+        if self.windows_keys != keys || self.windows_startup != startup {
+            self.windows_keys = keys;
+            self.windows_startup = startup;
+            self.refresh_form();
+        }
+    }
+
+    pub(super) fn applied(&mut self, result: Result<(), String>) {
+        self.status = result.err().unwrap_or_default();
+    }
+
+    fn apply_windows(&mut self, id: u32) {
+        if !self.profile {
+            self.status = "Windows registry changes are unavailable in a named instance.".into();
+            return;
+        }
+        if let Some(proxy) = self.proxy.clone() {
+            std::thread::spawn(move || {
+                let result = if id == RESTORE {
+                    mdcap::sys::restore_windows_keys_from_settings()
+                } else {
+                    mdcap::sys::retry_windows_setting(id == RETRY_KEYS || id == TAKEOVER)
+                };
+                proxy.send(Msg::SettingsApplied(result));
+                post_windows_state(&proxy, true);
+            });
         }
     }
 
     pub(super) fn refresh_hotkeys(&mut self, instance: Option<&str>) {
+        self.request_windows_state();
         let (_, title) = mdcap::args::names(instance);
         let Some(window) = mdcap::sys::single::find(&title, 0) else {
             return;
@@ -379,19 +462,89 @@ impl PageState {
     }
 
     fn refresh_form(&mut self) {
-        self.form
-            .set_pages(pages(&self.settings, &self.new_key, &self.hotkeys));
+        self.form.set_pages(pages(
+            &self.settings,
+            &self.new_key,
+            &self.hotkeys,
+            &self.windows_keys,
+            &self.windows_startup,
+        ));
+        for (&id, (text, _)) in &self.draft {
+            self.form.set_value(id, Value::Text(text.clone()));
+        }
     }
 
     fn change(&mut self, id: u32, value: Value) -> io::Result<()> {
+        if self.saving {
+            return Err(io::Error::other(
+                "A settings edit is still being saved. Your draft is kept.",
+            ));
+        }
         let store = self
             .store
-            .as_ref()
+            .clone()
             .ok_or_else(|| io::Error::other("The settings store is unavailable"))?;
-        let snapshot = &self.settings;
-        let loaded = store.try_update(|settings| apply(settings, snapshot, id, value))?;
-        self.loaded(Ok(loaded));
+        let proxy = self
+            .proxy
+            .clone()
+            .ok_or_else(|| io::Error::other("The settings window is unavailable"))?;
+        let mut snapshot = self.settings.clone();
+        if let Some((_, keys)) = self.draft.get(&id) {
+            snapshot.keys.clone_from(keys);
+        }
+        let mut next = snapshot.clone();
+        apply(&mut next, &snapshot, id, value.clone())?;
+        if next == snapshot {
+            return Ok(());
+        }
+        std::thread::Builder::new()
+            .name("ui-settings-edit".into())
+            .spawn(move || {
+                let draft = if let Value::Text(text) = &value {
+                    Some(text.clone())
+                } else {
+                    None
+                };
+                let edit = |settings: &mut Settings| apply(settings, &snapshot, id, value);
+                let result = match setting_field(id) {
+                    Some(field) => store.try_update_setting(field, edit),
+                    None => store.try_update(edit),
+                };
+                proxy.send(Msg::SettingsEdited(EditReply {
+                    id,
+                    draft,
+                    result,
+                    finished: std::time::Instant::now(),
+                }));
+            })?;
+        self.saving = true;
         Ok(())
+    }
+
+    pub(super) fn edited(&mut self, reply: EditReply) {
+        self.saving = false;
+        match reply.result {
+            Ok(loaded) => {
+                self.committed_at = Some(reply.finished);
+                if reply.id == ADD_KEY && reply.draft.as_ref() == Some(&self.new_key) {
+                    self.new_key.clear();
+                }
+                if self
+                    .draft
+                    .get(&reply.id)
+                    .is_some_and(|(text, _)| Some(text) == reply.draft.as_ref())
+                {
+                    self.draft.remove(&reply.id);
+                }
+                self.loaded(Ok(loaded));
+                self.status.clear();
+                if matches!(reply.id, TAKEOVER | STARTUP) {
+                    self.apply_windows(reply.id);
+                }
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+        self.refresh_form();
     }
 
     fn open_file(&self) -> io::Result<()> {
@@ -399,9 +552,7 @@ impl PageState {
             .store
             .as_ref()
             .ok_or_else(|| io::Error::other("The settings store is unavailable"))?;
-        if !store.path().try_exists()? {
-            store.update(|_| {})?;
-        }
+
         std::process::Command::new("notepad.exe")
             .arg(store.path())
             .spawn()?;
@@ -414,27 +565,41 @@ impl PageState {
                 id: NEW_KEY,
                 value: Value::Text(text),
             } => {
+                self.form.set_value(NEW_KEY, Value::Text(text.clone()));
                 self.new_key = text;
                 return true;
             }
-            Outcome::Changed { id, value } => self.change(id, value),
-            Outcome::Action(ADD_KEY) => {
-                let text = match self.form.value(NEW_KEY) {
-                    Some(Value::Text(text)) => text,
-                    _ => self.new_key.clone(),
-                };
-                let result = self.change(ADD_KEY, Value::Text(text));
-                if result.is_ok() {
-                    self.new_key.clear();
-                    self.refresh_form();
-                }
-                result
+            Outcome::Changed {
+                id,
+                value: Value::Text(text),
+            } => {
+                let entry = self
+                    .draft
+                    .entry(id)
+                    .or_insert_with(|| (String::new(), self.settings.keys.clone()));
+                entry.0 = text.clone();
+                self.form.set_value(id, Value::Text(text));
+                return true;
             }
-            Outcome::Action(RESTORE) => self.change(TAKEOVER, Value::Bool(false)),
+            Outcome::Changed { id, value } => self.change(id, value),
+            Outcome::Action(ADD_KEY) => self.change(ADD_KEY, Value::Text(self.new_key.clone())),
+            Outcome::Action(id @ (RESTORE | RETRY_KEYS | RETRY_STARTUP)) => {
+                self.apply_windows(id);
+                return true;
+            }
+            Outcome::Action(CAPTURE_KEY) => {
+                self.capturing = true;
+                self.status = "Press a hotkey chord. Escape cancels.".into();
+                return true;
+            }
             Outcome::Action(OPEN_FILE) => self.open_file(),
             Outcome::Action(id) if id >= REMOVE_FIRST => self.change(id, Value::Bool(false)),
             Outcome::Closed => {
                 self.shown = false;
+                self.capturing = false;
+                self.draft.clear();
+                self.new_key.clear();
+                self.refresh_form();
                 return true;
             }
             Outcome::Redraw => return true,
@@ -450,14 +615,62 @@ impl PageState {
         true
     }
 
-    pub(super) fn reload(&mut self, result: io::Result<()>) {
-        if let Some(store) = &self.store {
-            self.loaded(result.and_then(|()| store.load()));
+    pub(super) fn reload(&mut self, update: Update) {
+        if self
+            .committed_at
+            .is_none_or(|commit| update.started >= commit)
+        {
+            self.loaded(update.loaded);
+            self.request_windows_state();
         }
     }
 
+    fn commit_draft(&mut self, id: u32) -> bool {
+        let Some((text, _)) = self.draft.get(&id) else {
+            return false;
+        };
+        match self.change(id, Value::Text(text.clone())) {
+            Ok(()) => self.status.clear(),
+            Err(error) => self.status = error.to_string(),
+        }
+        true
+    }
+
     pub(super) fn event(&mut self, event: Event, mods: Mods, pointer: (f32, f32)) -> bool {
+        if self.capturing
+            && let Event::Key(key) = &event
+        {
+            if key.name == Some(KeyName::Escape) {
+                self.capturing = false;
+                self.status.clear();
+            } else if let Some(chord) = captured_chord(key) {
+                self.capturing = false;
+                self.status.clear();
+                let mode = self
+                    .new_key
+                    .split_once('=')
+                    .map_or("select", |(_, mode)| mode.trim());
+                self.new_key = format!("{chord} = {mode}");
+                self.form
+                    .set_value(NEW_KEY, Value::Text(self.new_key.clone()));
+                self.form.focus_row(NEW_KEY);
+            }
+            return true;
+        }
+        let focus = self.form.focus_id();
+        if matches!(&event, Event::Key(k) if k.name == Some(KeyName::Enter))
+            && focus.is_some_and(|id| self.commit_draft(id))
+        {
+            return true;
+        }
+        if matches!(&event, Event::Key(k) if k.name == Some(KeyName::Escape))
+            && focus.is_some_and(|id| self.draft.remove(&id).is_some())
+        {
+            self.refresh_form();
+            return true;
+        }
         let result = match event {
+            Event::Focus(false) => return focus.is_some_and(|id| self.commit_draft(id)),
             Event::Key(k) => self.form.key(
                 &k.name.unwrap_or(KeyName::Char('\0')),
                 k.mods,
@@ -480,10 +693,20 @@ impl PageState {
             } => self.form.release(x, y),
             Event::PointerMove { x, y } => return self.form.pointer_move(x, y),
             Event::Wheel { dy, .. } => return self.form.wheel(pointer.0, pointer.1, dy),
-            Event::Action(action) => return self.access_action(action),
+            Event::Action(action) => {
+                let changed = self.access_action(action);
+                return (self.shown
+                    && self.form.focus_id() != focus
+                    && focus.is_some_and(|id| self.commit_draft(id)))
+                    || changed;
+            }
             _ => return false,
         };
-        self.outcome(result)
+        let changed = self.outcome(result);
+        let committed = self.shown
+            && focus != self.form.focus_id()
+            && focus.is_some_and(|id| self.commit_draft(id));
+        changed || committed
     }
 
     pub(super) fn draw(&mut self, p: &mut Painter, pal: &super::Palette, w: f32, h: f32) {
@@ -495,17 +718,26 @@ impl PageState {
         );
         self.form.draw(p, pal, area, true);
         self.status_bounds = Rect::new(16., h - 34., (w - 32.).max(0.), 34.);
-        if !self.status.is_empty() {
+        let message = self.message();
+        if !message.is_empty() {
             p.text(
                 mdshared_ui::gfx::Face::Ui,
                 12.,
                 self.status_bounds.x,
                 self.status_bounds.cy(),
-                &self.status,
+                &message,
                 pal.warn,
                 self.status_bounds.w,
             );
         }
+    }
+
+    fn message(&self) -> String {
+        [self.status.as_str(), self.warnings.as_str()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" • ")
     }
 
     fn access_action(&mut self, action: a11y::accesskit::ActionRequest) -> bool {
@@ -649,6 +881,8 @@ impl PageState {
                 _ => continue,
             };
             if matches!(row, Row::Choice { .. }) {
+                node.remove_action(a11y::accesskit::Action::Expand);
+                node.remove_action(a11y::accesskit::Action::Collapse);
                 node.add_action(a11y::accesskit::Action::Increment);
                 node.add_action(a11y::accesskit::Action::Decrement);
                 node.add_action(a11y::accesskit::Action::SetValue);
@@ -678,10 +912,11 @@ impl PageState {
                 children.push(node);
             }
         }
-        if !self.status.is_empty() {
+        let message = self.message();
+        if !message.is_empty() {
             let id = a11y::id("settings-status");
             let mut node = Node::new(Role::Status);
-            node.set_label(&self.status);
+            node.set_label(message);
             node.set_live(a11y::accesskit::Live::Polite);
             tree.add(id, node);
             children.push(id);
@@ -697,6 +932,35 @@ impl PageState {
     }
 }
 
+fn captured_chord(key: &mdshared_ui::host::KeyPress) -> Option<String> {
+    let name = match key.name.as_ref()? {
+        KeyName::Char(letter) => letter.to_ascii_uppercase().to_string(),
+        KeyName::F(index) => format!("F{index}"),
+        other => format!("{other:?}"),
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LWIN, VK_RWIN};
+    // SAFETY: GetKeyState reads the modifier state for this UI thread's input.
+    let win =
+        unsafe { GetKeyState(i32::from(VK_LWIN.0)) < 0 || GetKeyState(i32::from(VK_RWIN.0)) < 0 };
+    let mut parts = Vec::new();
+    if key.mods.ctrl {
+        parts.push("Ctrl");
+    }
+    if key.mods.alt {
+        parts.push("Alt");
+    }
+    if key.mods.shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    parts.push(&name);
+    mdcap_model::keytable::Key::parse(&parts.join("+"))
+        .ok()
+        .map(|key| key.to_text())
+}
+
 fn control_id(id: u32) -> NodeId {
     a11y::item_id(a11y::id("settings-controls"), id as usize)
 }
@@ -710,7 +974,7 @@ fn folder(text: String) -> io::Result<Option<String>> {
     if text.is_empty() {
         return Ok(None);
     }
-    if !Path::new(text).is_absolute() || text.chars().any(char::is_control) {
+    if mdcap_settings::folder_override(text.to_owned()).is_none() {
         return Err(invalid(
             "Enter an absolute folder path or leave it blank to use the default.",
         ));
@@ -738,7 +1002,7 @@ fn apply(settings: &mut Settings, snapshot: &Settings, id: u32, value: Value) ->
         }
         (SCREENSHOTS, Value::Text(text)) => settings.folder_copy.screenshots_folder = folder(text)?,
         (RECORDINGS, Value::Text(text)) => settings.folder_copy.recordings_folder = folder(text)?,
-        (TEMPLATE, Value::Text(text)) if !text.trim().is_empty() => {
+        (TEMPLATE, Value::Text(text)) if mdcap_model::names::valid_template(&text) => {
             settings.folder_copy.filename_template = text
         }
         (RATE, Value::Choice(index)) => {
@@ -793,6 +1057,9 @@ fn apply(settings: &mut Settings, snapshot: &Settings, id: u32, value: Value) ->
                 return Err(invalid(message));
             }
             let row = parsed.table.rows()[0].clone();
+            if !row.mode.available() {
+                return Err(invalid("This capture mode is not yet available."));
+            }
             let editing = (id != ADD_KEY).then(|| (id - KEY_FIRST) as usize);
             if settings
                 .keys
@@ -825,13 +1092,77 @@ fn apply(settings: &mut Settings, snapshot: &Settings, id: u32, value: Value) ->
     Ok(())
 }
 
+fn setting_field(id: u32) -> Option<&'static str> {
+    Some(match id {
+        TAKEOVER => "windows_key_takeover",
+        STARTUP => "start_with_windows",
+        AFTER => "screenshot_after",
+        COPY => "folder_copy",
+        SCREENSHOTS => "screenshots_folder",
+        RECORDINGS => "recordings_folder",
+        TEMPLATE => "filename_template",
+        RATE => "record_rate",
+        SOUND => "record_sound",
+        POINTER => "record_pointer",
+        COUNTDOWN => "record_countdown",
+        SILENT => "silent_recording_stop",
+        THEME => "theme",
+        BACKDROP => "backdrop",
+        _ => return None,
+    })
+}
+
+pub(super) struct EditReply {
+    id: u32,
+    draft: Option<String>,
+    result: io::Result<Loaded>,
+    finished: std::time::Instant,
+}
+
+pub(super) struct Update {
+    started: std::time::Instant,
+    loaded: io::Result<Loaded>,
+}
+
+fn post_windows_state(proxy: &Proxy<Msg>, profile: bool) {
+    let describe = |result: Result<bool, String>, enabled: &str, disabled: &str| match result {
+        Ok(true) => enabled.into(),
+        Ok(false) => disabled.into(),
+        Err(error) => error,
+    };
+    let (keys, startup) = if profile {
+        (
+            describe(
+                mdcap::sys::registry::windows_keys_state(),
+                "Takeover verified in the registry. Restart Explorer to apply changes.",
+                "Takeover is off in the registry. Restart Explorer after restoring.",
+            ),
+            describe(
+                mdcap::sys::registry::startup_state(),
+                "Start at sign-in is enabled in Windows.",
+                "Start at sign-in is off in Windows.",
+            ),
+        )
+    } else {
+        (
+            "Windows keys are isolated for this instance.".into(),
+            "Startup is isolated for this instance.".into(),
+        )
+    };
+    proxy.send(Msg::SettingsWindowsState(keys, startup));
+}
+
 struct Watch {
     stop: mdcap::sys::Owned,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watch {
-    fn start(store: Store, proxy: Proxy<Msg>) -> io::Result<Self> {
+    fn start(
+        store: Store,
+        library: Option<std::path::PathBuf>,
+        proxy: Proxy<Msg>,
+    ) -> io::Result<Self> {
         use windows::Win32::{
             Foundation::{HANDLE, WAIT_OBJECT_0},
             System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects},
@@ -853,23 +1184,46 @@ impl Watch {
                         return;
                     }
                 };
-                let handles = [
-                    HANDLE(stop_handle as *mut _),
-                    HANDLE(watcher.raw_handle() as *mut _),
-                ];
-                // SAFETY: the worker owns the watcher and the caller retains the stop event.
+                use windows::Win32::Foundation::WAIT_TIMEOUT;
+                let mut timeout = 0;
                 loop {
-                    let result = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    let handles = [
+                        HANDLE(stop_handle as *mut _),
+                        HANDLE(watcher.raw_handle() as *mut _),
+                    ];
+                    // SAFETY: the worker owns the watcher; the UI retains the stop event until join.
+                    let result = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
                     if result == WAIT_OBJECT_0 {
                         break;
                     }
-                    let update = if result.0 == WAIT_OBJECT_0.0 + 1 {
-                        watcher.rearm()
+                    let started = std::time::Instant::now();
+                    let loaded = if result == WAIT_TIMEOUT {
+                        timeout = INFINITE;
+                        let loaded = library.as_deref().map_or_else(
+                            || store.load(),
+                            |root| store.load_recording_choices(root),
+                        );
+                        if watcher.wait(0).unwrap_or(false) {
+                            let _ = watcher.rearm();
+                            timeout = 120;
+                            continue;
+                        }
+                        loaded
+                    } else if result.0 == WAIT_OBJECT_0.0 + 1 {
+                        match watcher.rearm() {
+                            Ok(()) => {
+                                timeout = 120;
+                                continue;
+                            }
+                            Err(error) => Err(error),
+                        }
                     } else {
                         Err(io::Error::last_os_error())
                     };
-                    let failed = update.is_err();
-                    if !proxy.send(Msg::SettingsChanged(update)) || failed {
+                    if !proxy.send(Msg::SettingsChanged(Update { started, loaded })) {
+                        break;
+                    }
+                    if result != WAIT_TIMEOUT {
                         break;
                     }
                 }

@@ -69,8 +69,6 @@ struct Options {
 
 /// Where one completion copies to, and whether it opens the editor.
 struct Settings {
-    folder: Option<PathBuf>,
-    template: String,
     editor: bool,
     instance: Option<String>,
 }
@@ -85,20 +83,8 @@ impl Settings {
                 defaults
             });
         Self {
-            folder: settings.folder_copy.recordings_folder.map(PathBuf::from),
-            template: settings.folder_copy.filename_template,
             editor: editor && instance.is_none() && !settings.silent_recording_stop,
             instance,
-        }
-    }
-
-    fn destination(&self, root: &Path) -> io::Result<PathBuf> {
-        if let Some(folder) = &self.folder {
-            Ok(folder.clone())
-        } else if self.instance.is_some() {
-            Ok(root.join("exports"))
-        } else {
-            mdcap_library::recordings_folder()
         }
     }
 }
@@ -292,21 +278,14 @@ fn complete(
             || Ok(()),
             || {
                 let lock = held.insert(ExportLock::acquire(root)?);
-                export(
-                    lock,
-                    root,
-                    directory,
-                    id,
-                    &settings.destination(root)?,
-                    &settings.template,
-                )
+                export(lock, root, directory, id)
             },
         );
         for notice in notices.drain(..) {
             notify(settings.instance.as_deref(), notice);
         }
         let result = if let Some(lock) = held {
-            drain_exports(&lock, root, settings, Some(id))
+            drain_exports(&lock, root, Some(id))
         } else {
             Ok(())
         };
@@ -362,18 +341,19 @@ fn export(
     root: &Path,
     directory: &Path,
     id: CaptureId,
-    destination: &Path,
-    template: &str,
 ) -> io::Result<ExportOutcome> {
+    let Some(destination) = mdcap_library::CopyDestination::read(directory)? else {
+        return Ok(ExportOutcome::NotPending);
+    };
     let capture = mdcap_library::capture_by_id(root, id)?
         .ok_or_else(|| io::Error::other("Recording missing from the journal"))?;
-    let stem = mdcap_library::recording_export_stem_with_template(&capture, template)?;
+    let stem = mdcap_library::recording_export_stem_with_template(&capture, &destination.template)?;
     mdcap_library::export_recording(
         lock,
         root,
         directory,
         id,
-        destination,
+        &destination.folder,
         &stem,
         &SystemFreeSpace,
     )
@@ -414,7 +394,7 @@ fn retry(root: &Path, settings: &Settings, completed: Option<CaptureId>) -> io::
         return Ok(());
     }
     match ExportLock::acquire(root) {
-        Ok(lock) => drain_exports(&lock, root, settings, None),
+        Ok(lock) => drain_exports(&lock, root, None),
         Err(error) if error.kind() == io::ErrorKind::TimedOut => {
             log(root, &format!("retrying folder copies: {error}"));
             Ok(())
@@ -425,12 +405,7 @@ fn retry(root: &Path, settings: &Settings, completed: Option<CaptureId>) -> io::
 
 /// The lock holder checks again after its last copy. A waiter can time out while we are
 /// blocked on a destination, and its durable obligation will still be picked up here.
-fn drain_exports(
-    lock: &ExportLock,
-    root: &Path,
-    settings: &Settings,
-    first: Option<CaptureId>,
-) -> io::Result<()> {
+fn drain_exports(lock: &ExportLock, root: &Path, first: Option<CaptureId>) -> io::Result<()> {
     if mdcap_library::recording_in_progress(root)? {
         return Ok(());
     }
@@ -446,19 +421,11 @@ fn drain_exports(
         if pending.is_empty() {
             return Ok(());
         }
-        let destination = settings.destination(root)?;
         for pending in pending {
             if mdcap_library::recording_in_progress(root)? {
                 return Ok(());
             }
-            match export(
-                lock,
-                root,
-                &pending.directory,
-                pending.id,
-                &destination,
-                &settings.template,
-            ) {
+            match export(lock, root, &pending.directory, pending.id) {
                 Ok(ExportOutcome::DeferredForRecording) => return Ok(()),
                 Ok(ExportOutcome::Pending) => log(
                     root,
@@ -610,8 +577,12 @@ fn wait_for_editor(mut answer: impl FnMut() -> Option<usize>, mut wait: impl FnM
     Ok(Some(deferred))
 }
 
-
 /// Asks the resident to show a completion notice.
+pub(crate) fn notify_uncertain(instance: Option<&str>) {
+    eprintln!("{}", crate::folder_copy::UNCERTAIN);
+    notify(instance, Notice::Failed);
+}
+
 fn notify(instance: Option<&str>, notice: Notice) {
     use mdcap::args::Request;
     let _ = request(

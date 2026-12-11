@@ -47,6 +47,7 @@ pub enum Reject {
     SpansDisplays,
     /// The window is gone or its handle now belongs to another process.
     WindowGone,
+    ApplicationSoundNeedsWindowOrRegion,
 }
 
 impl Reject {
@@ -58,6 +59,9 @@ impl Reject {
             Reject::DisplayUnavailable => "Display not available",
             Reject::SpansDisplays => "One display at a time",
             Reject::WindowGone => "Window is gone",
+            Reject::ApplicationSoundNeedsWindowOrRegion => {
+                "One application needs a window or a smaller region"
+            }
         }
     }
 }
@@ -108,6 +112,9 @@ pub fn decide(
             }
         }
     };
+    if matches!(target, Target::Display(_)) && options.sound == Sound::RegionApplication {
+        return Err(Reject::ApplicationSoundNeedsWindowOrRegion);
+    }
     Ok(Decision { target, options })
 }
 
@@ -139,11 +146,12 @@ pub fn frame_rate_label(rate: FrameRate) -> &'static str {
     }
 }
 
-/// Sound is Off or the system mix; per-application sound is not offered.
+/// Cycle the three sound choices shown by the picker.
 pub fn toggle_sound(sound: Sound) -> Sound {
     match sound {
-        Sound::Off | Sound::Application(_) | Sound::RegionApplication => Sound::System,
-        Sound::System => Sound::Off,
+        Sound::Off => Sound::System,
+        Sound::System => Sound::RegionApplication,
+        Sound::Application(_) | Sound::RegionApplication => Sound::Off,
     }
 }
 
@@ -412,7 +420,8 @@ mod tests {
             ]
         );
         assert_eq!(toggle_sound(Sound::Off), Sound::System);
-        assert_eq!(toggle_sound(Sound::System), Sound::Off);
+        assert_eq!(toggle_sound(Sound::System), Sound::RegionApplication);
+        assert_eq!(toggle_sound(Sound::RegionApplication), Sound::Off);
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub fn recording_export_stem_with_template(
     fields.width = capture.width;
     fields.height = capture.height;
     fields.n = u32::try_from(capture.id.seq().saturating_add(1)).unwrap_or(u32::MAX);
-    Ok(names::render(template, &fields))
+    Ok(names::render_or_fallback(template, &fields))
 }
 
 /// Converts a timestamp to calendar fields in the current Windows time zone.

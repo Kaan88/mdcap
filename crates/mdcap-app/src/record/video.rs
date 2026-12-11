@@ -3,8 +3,8 @@
 use super::*;
 use mdcap_library::{
     CloseReport, RecordingDrops, RecordingStart, StartedRecording, SystemFreeSpace,
-    discard_empty_recording, discard_recording, ensure_free_space,
-    finish_active_recording_with_copy, request_recording_discard, start_recording,
+    discard_empty_recording, discard_recording, ensure_free_space, finish_active_recording,
+    request_recording_discard, start_recording,
 };
 use mdcap_media::{CaptureSource, WindowSource};
 use mdcap_model::{
@@ -66,6 +66,7 @@ pub(super) struct Worker {
     inputs: mpsc::Sender<Input>,
     thread: Option<thread::JoinHandle<()>>,
     done: mpsc::Receiver<()>,
+    settings_seen: Arc<AtomicBool>,
 }
 
 enum Input {
@@ -120,7 +121,10 @@ impl Worker {
             root,
             updates,
             fail::Hooks::default(),
-            mdcap_settings::Store::for_run(Some(root), instance).ok(),
+            Some((
+                mdcap_settings::Store::for_run(Some(root), instance),
+                instance.map(str::to_owned),
+            )),
         )
     }
 
@@ -148,18 +152,21 @@ impl Worker {
         root: &Path,
         updates: WorkerUpdates,
         hooks: fail::Hooks,
-        settings: Option<mdcap_settings::Store>,
+        settings: Option<(io::Result<mdcap_settings::Store>, Option<String>)>,
     ) -> io::Result<Self> {
         let (inputs, received) = mpsc::channel();
         let wake = inputs.clone();
         let (finished, done) = mpsc::channel();
         let root = root.to_owned();
+        let settings_seen = Arc::new(AtomicBool::new(false));
+        let session_settings_seen = Arc::clone(&settings_seen);
         let thread = thread::Builder::new()
             .name("record-video".into())
             .spawn(move || {
                 Session {
                     root,
                     settings,
+                    settings_seen: session_settings_seen,
                     identity: mdcap_capture::process_identity().ok(),
                     target: None,
                     recording: None,
@@ -188,6 +195,7 @@ impl Worker {
             inputs,
             thread: Some(thread),
             done,
+            settings_seen,
         })
     }
 
@@ -233,6 +241,7 @@ fn recorder_exit_releases_a_worker_stuck_in_native_io() {
     let (release, blocked) = mpsc::channel();
     let (finished, done) = mpsc::channel();
     let worker = Worker {
+        settings_seen: Arc::new(AtomicBool::new(false)),
         inputs,
         thread: Some(thread::spawn(move || {
             let _ = blocked.recv();
@@ -273,6 +282,9 @@ fn fingerprintless_display_requires_unambiguous_bounds() {
 }
 
 impl Effects for Worker {
+    fn require_settings_file(&mut self) {
+        self.settings_seen.store(true, Ordering::Release);
+    }
     fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch {
         self.dispatch_with_application(selection, effect, None)
     }
@@ -298,7 +310,8 @@ impl Effects for Worker {
 
 struct Session {
     root: PathBuf,
-    settings: Option<mdcap_settings::Store>,
+    settings: Option<(io::Result<mdcap_settings::Store>, Option<String>)>,
+    settings_seen: Arc<AtomicBool>,
     identity: Option<(u32, u64)>,
     target: Option<PreparedTarget>,
     recording: Option<StartedRecording>,
@@ -520,12 +533,49 @@ impl Session {
                     }
                     PreparedSource::Display { .. } => None,
                 };
-                let started = reserve(
+                let copy = self.settings.as_ref().and_then(|(store, instance)| {
+                    let destination = store
+                        .as_ref()
+                        .map_err(|error| io::Error::other(error.to_string()))
+                        .and_then(|store| {
+                            crate::folder_copy::load(
+                                store,
+                                true,
+                                self.settings_seen.load(Ordering::Acquire),
+                            )
+                        })
+                        .and_then(|loaded| {
+                            self.settings_seen
+                                .fetch_or(loaded.present(), Ordering::Release);
+                            crate::folder_copy::resolve(
+                                &loaded.settings.folder_copy,
+                                true,
+                                None,
+                                || {
+                                    if instance.is_some() {
+                                        Ok(self.root.join("exports"))
+                                    } else {
+                                        mdcap_library::recordings_folder()
+                                    }
+                                },
+                            )
+                        });
+                    match destination {
+                        Ok(plan) => plan.destination,
+                        Err(error) => {
+                            crate::completion::log(&self.root, &format!("Folder copy: {error}"));
+                            crate::completion::notify_uncertain(instance.as_deref());
+                            None
+                        }
+                    }
+                });
+                let started = reserve_with_copy(
                     &self.root,
                     self.identity,
                     bounds,
                     options,
                     target.source_metadata(),
+                    copy.as_ref(),
                 )?;
                 self.prepared_window = prepared_window;
                 let id = started.id;
@@ -789,27 +839,9 @@ impl Session {
             .recording
             .as_ref()
             .ok_or_else(|| diagnostic("finish", "The reservation is missing"))?;
-        let folder_copy = self
-            .settings
-            .as_ref()
-            .and_then(|store| {
-                store
-                    .load_logged(|warning| eprintln!("Settings: {warning}"))
-                    .inspect_err(|error| eprintln!("Settings: {error}"))
-                    .ok()
-            })
-            .is_none_or(|settings| {
-                settings.folder_copy.mode == mdcap_model::settings::FolderCopyMode::All
-            });
-        let finished = finish_active_recording_with_copy(
-            &self.root,
-            recording,
-            &close,
-            &SystemFreeSpace,
-            self.drops,
-            folder_copy,
-        )
-        .map_err(|e| io_diagnostic("finish", e))?;
+        let finished =
+            finish_active_recording(&self.root, recording, &close, &SystemFreeSpace, self.drops)
+                .map_err(|e| io_diagnostic("finish", e))?;
         self.published = !finished.journal_pending;
         eprintln!(
             "record: published {} bytes ({} ms)",
@@ -966,12 +998,24 @@ pub(super) fn target_display(displays: &[mdcap_capture::Display], id: u64) -> Op
     Some(bounds)
 }
 
+#[cfg(test)]
 pub(super) fn reserve(
     root: &Path,
     identity: Option<(u32, u64)>,
     bounds: Rect,
     options: Options,
     source: mdcap_capture::Source,
+) -> Result<StartedRecording, Reason> {
+    reserve_with_copy(root, identity, bounds, options, source, None)
+}
+
+fn reserve_with_copy(
+    root: &Path,
+    identity: Option<(u32, u64)>,
+    bounds: Rect,
+    options: Options,
+    source: mdcap_capture::Source,
+    copy: Option<&mdcap_library::CopyDestination>,
 ) -> Result<StartedRecording, Reason> {
     std::fs::create_dir_all(root).map_err(|e| io_diagnostic("reserve", e))?;
     ensure_free_space(root, &SystemFreeSpace).map_err(|e| diagnostic("free space", e))?;
@@ -991,6 +1035,10 @@ pub(super) fn reserve(
     if let Some((pid, created)) = identity {
         extra.push_str(&format!("recorder_pid={pid}\nrecorder_created={created}\n"));
     }
+    extra.push_str(&copy.map_or_else(
+        || "folder-copy=off\n".into(),
+        mdcap_library::CopyDestination::record,
+    ));
     start_recording(
         root,
         &RecordingStart {

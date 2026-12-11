@@ -32,6 +32,94 @@ const VERSION: u32 = 1;
 pub struct Loaded {
     pub settings: Settings,
     pub warnings: Vec<String>,
+    present: bool,
+    verified: bool,
+    invalid: BTreeSet<&'static str>,
+}
+
+impl Loaded {
+    pub fn present(&self) -> bool {
+        self.present
+    }
+    pub fn trusted(&self, field: &str) -> bool {
+        self.verified && !self.invalid.contains(field)
+    }
+
+    /// Preserve previously verified values for individual damaged fields.
+    pub fn effective(&self, previous: Option<&Settings>) -> Settings {
+        let Some(previous) = previous else {
+            return if self.verified {
+                self.settings.clone()
+            } else {
+                Settings::default()
+            };
+        };
+        if !self.verified {
+            return previous.clone();
+        }
+        let mut effective = self.settings.clone();
+        if self.invalid.is_empty() {
+            return effective;
+        }
+        let invalid: Vec<_> = self.invalid.iter().copied().collect();
+        let fields = encode_changes(&effective, previous, &invalid);
+        let mut records = String::from("version=1\n");
+        for (name, value) in fields {
+            records.push_str(&format!("{name}={value}\n"));
+        }
+        let repaired = decode(&Document::parse(records.as_bytes())).loaded.settings;
+        macro_rules! retain {
+            ($name:literal, $($member:ident).+) => {
+                if self.invalid.contains($name) {
+                    effective.$($member).+ = repaired.$($member).+;
+                }
+            };
+        }
+        retain!("keys", keys);
+        retain!("windows_key_takeover", windows_key_takeover);
+        retain!("screenshot_after", screenshot_after);
+        retain!("folder_copy", folder_copy.mode);
+        retain!("screenshots_folder", folder_copy.screenshots_folder);
+        retain!("recordings_folder", folder_copy.recordings_folder);
+        retain!("filename_template", folder_copy.filename_template);
+        retain!("picture_format", picture_format);
+        retain!("picture_encoding", picture_encoding);
+        retain!("picture_quality", picture_quality);
+        retain!("presets", presets);
+        retain!("record_codec", recording.codec);
+        retain!("record_rate", recording.frame_rate);
+        retain!("record_sound", recording.sound);
+        retain!("record_quality", recording.quality);
+        retain!("record_pointer", recording.cursor);
+        retain!("record_countdown", recording.countdown);
+        retain!("record_constant_rate", recording.constant_frame_rate);
+        retain!("record_hdr", recording.keep_hdr);
+        retain!("silent_recording_stop", silent_recording_stop);
+        retain!("exclude_pins", exclude_pins);
+        retain!("restore_pins", restore_pins);
+        retain!("retention_days", retention.max_age_days);
+        retain!("retention_bytes", retention.max_bytes);
+        retain!("retention_unused_days", retention.unused_age_days);
+        retain!("retention_min_age_ms", retention.min_age_ms);
+        retain!("theme", theme);
+        retain!("backdrop", backdrop);
+        retain!("start_with_windows", start_with_windows);
+        retain!("check_updates_at_start", check_updates_at_start);
+        effective
+    }
+}
+
+/// Empty paths select the known folder. A relative or malformed path is never a destination.
+pub fn folder_override(value: String) -> Option<Option<String>> {
+    if value.is_empty() {
+        return Some(None);
+    }
+    let path = Path::new(&value);
+    (path.is_absolute()
+        && !value.chars().any(char::is_control)
+        && !value.contains(['*', '"', '<', '>', '|'])
+        && (!value.contains('?') || value.starts_with(r"\\?\") && !value[4..].contains('?')))
+    .then_some(Some(value))
 }
 
 const PICKER_IMPORTED: &str = "legacy_record_choices_imported";
@@ -102,6 +190,18 @@ impl Snapshot {
         }
         validate_edits(settings, &changes)?;
         for (name, value) in changes {
+            let value = if name == "keys" && !explicit.contains(&"keys") {
+                self.document
+                    .records()
+                    .iter()
+                    .find(|line| Document::name(line) == Some(b"keys"))
+                    .and_then(|line| unescape_bytes(Document::value(line, name.len())))
+                    .map_or(value, |raw| {
+                        rewrite_key_rows(&raw, &self.view.loaded.settings.keys, &settings.keys)
+                    })
+            } else {
+                value
+            };
             self.replace(name, &value)?;
         }
         Ok(())
@@ -217,55 +317,24 @@ impl Store {
         Ok(loaded.settings)
     }
 
+    /// Resolve legacy picker preferences without writing the settings or marker.
+    pub fn load_recording_choices(&self, library: &Path) -> io::Result<Loaded> {
+        let mut snapshot = self.read_snapshot()?;
+        if snapshot.view.loaded.verified && !snapshot.has(PICKER_IMPORTED) {
+            let (settings, _) = legacy_choices(&mut snapshot, library)?;
+            snapshot.view.loaded.settings = settings;
+        }
+        Ok(snapshot.view.loaded)
+    }
+
     /// Import valid choices from the picker's legacy file once.
     pub fn import_recording_choices_once(&self, library: &Path) -> io::Result<Loaded> {
         self.mutate(|snapshot| {
             if snapshot.has(PICKER_IMPORTED) {
                 return Ok(());
             }
-            if let Some(bytes) = snapshot.read_source(library.join("record-choices.txt"))? {
-                let old =
-                    mdcap_model::picker::saved_choices_from_text(&String::from_utf8_lossy(bytes));
-                let mut settings = snapshot.view.loaded.settings.clone();
-                let mut explicit = Vec::new();
-                macro_rules! import {
-                    ($name:literal, $marker:literal, $member:ident, $value:expr) => {
-                        if let Some(value) = $value
-                            && !snapshot.has($name)
-                            && !snapshot.has($marker)
-                        {
-                            settings.recording.$member = value;
-                            explicit.push($name);
-                        }
-                    };
-                }
-                import!(
-                    "record_rate",
-                    "legacy_edited_rate",
-                    frame_rate,
-                    old.frame_rate
-                );
-                import!("record_pointer", "legacy_edited_cursor", cursor, old.cursor);
-                import!(
-                    "record_countdown",
-                    "legacy_edited_countdown",
-                    countdown,
-                    old.countdown
-                );
-                import!(
-                    "record_sound",
-                    "legacy_edited_sound",
-                    sound,
-                    old.sound.map(|sound| {
-                        if sound == Sound::System {
-                            RecordingSound::System
-                        } else {
-                            RecordingSound::Off
-                        }
-                    })
-                );
-                snapshot.apply(&settings, &explicit)?;
-            }
+            let (settings, fields) = legacy_choices(snapshot, library)?;
+            snapshot.apply(&settings, &fields)?;
             snapshot.replace(PICKER_IMPORTED, "true")
         })
     }
@@ -280,10 +349,28 @@ impl Store {
         &self,
         edit: impl FnOnce(&mut Settings) -> io::Result<()>,
     ) -> io::Result<Loaded> {
+        self.mutate_when(|snapshot| {
+            let mut settings = snapshot.view.loaded.settings.clone();
+            edit(&mut settings)?;
+            if settings == snapshot.view.loaded.settings {
+                return Ok(false);
+            }
+            snapshot.apply(&settings, &[])?;
+            Ok(true)
+        })
+    }
+
+    /// Commit an explicit edit to one field, including replacing a damaged value
+    /// or masking a legacy value with its current schema default.
+    pub fn try_update_setting(
+        &self,
+        field: &str,
+        edit: impl FnOnce(&mut Settings) -> io::Result<()>,
+    ) -> io::Result<Loaded> {
         self.mutate(|snapshot| {
             let mut settings = snapshot.view.loaded.settings.clone();
             edit(&mut settings)?;
-            snapshot.apply(&settings, &[])
+            snapshot.apply(&settings, &[field])
         })
     }
 
@@ -302,6 +389,16 @@ impl Store {
     }
 
     fn mutate(&self, edit: impl FnOnce(&mut Snapshot) -> io::Result<()>) -> io::Result<Loaded> {
+        self.mutate_when(|snapshot| {
+            edit(snapshot)?;
+            Ok(true)
+        })
+    }
+
+    fn mutate_when(
+        &self,
+        edit: impl FnOnce(&mut Snapshot) -> io::Result<bool>,
+    ) -> io::Result<Loaded> {
         fs::create_dir_all(&self.dir)?;
         let identity = store_identity(&self.dir)?;
         let _active = WriteGuard::enter(&identity)?;
@@ -313,7 +410,9 @@ impl Store {
                 format!("settings are read-only: {reason}"),
             )
         })?;
-        edit(&mut snapshot)?;
+        if !edit(&mut snapshot)? {
+            return Ok(snapshot.view.loaded);
+        }
         if version < VERSION {
             snapshot.replace("version", &VERSION.to_string())?;
         }
@@ -322,6 +421,7 @@ impl Store {
             atomic_write(&snapshot.original, &snapshot.sources, &bytes)?;
         }
         let mut loaded = decode(&snapshot.document).loaded;
+        loaded.present = true;
         if version < VERSION {
             loaded
                 .warnings
@@ -348,12 +448,12 @@ impl Store {
             snapshot.replace("keys", &encoded)?;
             snapshot.view = decode(&snapshot.document);
         }
+        snapshot.view.loaded.present = snapshot.original.bytes.is_some();
         Ok(snapshot)
     }
 
     /// An OS directory-change handle, suitable for an existing Windows wait loop.
     pub fn watch(&self) -> io::Result<Watcher> {
-        fs::create_dir_all(&self.dir)?;
         platform::watch(&self.dir)
     }
 
@@ -396,6 +496,55 @@ impl Reload {
     }
 }
 
+fn legacy_choices(
+    snapshot: &mut Snapshot,
+    library: &Path,
+) -> io::Result<(Settings, Vec<&'static str>)> {
+    if let Some(bytes) = snapshot.read_source(library.join("record-choices.txt"))? {
+        let old = mdcap_model::picker::saved_choices_from_text(&String::from_utf8_lossy(bytes));
+        let mut settings = snapshot.view.loaded.settings.clone();
+        let mut explicit = Vec::new();
+        macro_rules! import {
+            ($name:literal, $marker:literal, $member:ident, $value:expr) => {
+                if let Some(value) = $value
+                    && !snapshot.has($name)
+                    && !snapshot.has($marker)
+                {
+                    settings.recording.$member = value;
+                    explicit.push($name);
+                }
+            };
+        }
+        import!(
+            "record_rate",
+            "legacy_edited_rate",
+            frame_rate,
+            old.frame_rate
+        );
+        import!("record_pointer", "legacy_edited_cursor", cursor, old.cursor);
+        import!(
+            "record_countdown",
+            "legacy_edited_countdown",
+            countdown,
+            old.countdown
+        );
+        import!(
+            "record_sound",
+            "legacy_edited_sound",
+            sound,
+            old.sound.map(|sound| {
+                if sound == Sound::System {
+                    RecordingSound::System
+                } else {
+                    RecordingSound::Off
+                }
+            })
+        );
+        return Ok((settings, explicit));
+    }
+    Ok((snapshot.view.loaded.settings.clone(), Vec::new()))
+}
+
 fn escape(s: &str) -> String {
     escape_bytes(s.as_bytes())
 }
@@ -435,6 +584,73 @@ fn unescape_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn rewrite_key_rows(raw: &[u8], previous: &KeyTable, next: &KeyTable) -> String {
+    let previous = previous.rows();
+    let next = next.rows();
+    let prefix = previous
+        .iter()
+        .zip(next)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = previous[prefix..]
+        .iter()
+        .rev()
+        .zip(next[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = previous.len() - suffix;
+    let replacements = &next[prefix..next.len() - suffix];
+    let mut result = Vec::with_capacity(raw.len());
+    let mut row = 0;
+    let mut written = 0;
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        let content = Document::content(line);
+        let split = content
+            .iter()
+            .position(|byte| *byte == b'#')
+            .unwrap_or(content.len());
+        let binding = &content[..split];
+        if !std::str::from_utf8(binding)
+            .is_ok_and(|text| mdcap_model::keytable::Row::parse(text.trim()).is_ok())
+        {
+            result.extend(line);
+            continue;
+        }
+        if row == old_end {
+            for replacement in &replacements[written..] {
+                result.extend(replacement.to_text().bytes().chain(*b"\n"));
+            }
+            written = replacements.len();
+        }
+        if (prefix..old_end).contains(&row) {
+            if let Some(replacement) = replacements.get(written) {
+                let begin = binding
+                    .iter()
+                    .position(|byte| !byte.is_ascii_whitespace())
+                    .unwrap_or(split);
+                let end = binding
+                    .iter()
+                    .rposition(|byte| !byte.is_ascii_whitespace())
+                    .map_or(split, |pos| pos + 1);
+                result.extend(&line[..begin]);
+                result.extend(replacement.to_text().bytes());
+                result.extend(&line[end..]);
+                written += 1;
+            }
+        } else {
+            result.extend(line);
+        }
+        row += 1;
+    }
+    for replacement in &replacements[written..] {
+        if !result.is_empty() && !result.ends_with(b"\n") {
+            result.push(b'\n');
+        }
+        result.extend(replacement.to_text().bytes().chain(*b"\n"));
+    }
+    escape_bytes(&result)
+}
+
 fn parse_keys(bytes: &[u8], warnings: &mut Vec<String>) -> KeyTable {
     let parsed = match std::str::from_utf8(bytes) {
         Ok(text) => KeyTable::parse(text),
@@ -471,9 +687,19 @@ fn parse_keys(bytes: &[u8], warnings: &mut Vec<String>) -> KeyTable {
 fn validate_edits(s: &Settings, changes: &BTreeMap<&str, String>) -> io::Result<()> {
     for name in changes.keys() {
         let invalid = match *name {
-            "filename_template" => s.folder_copy.filename_template.is_empty(),
-            "screenshots_folder" => s.folder_copy.screenshots_folder.as_deref() == Some(""),
-            "recordings_folder" => s.folder_copy.recordings_folder.as_deref() == Some(""),
+            "filename_template" => {
+                !mdcap_model::names::valid_template(&s.folder_copy.filename_template)
+            }
+            "screenshots_folder" => s
+                .folder_copy
+                .screenshots_folder
+                .as_ref()
+                .is_some_and(|path| folder_override(path.clone()).flatten().is_none()),
+            "recordings_folder" => s
+                .folder_copy
+                .recordings_folder
+                .as_ref()
+                .is_some_and(|path| folder_override(path.clone()).flatten().is_none()),
             "picture_quality" => s.picture_quality.is_some_and(|q| q > 100),
             "presets" => s.presets.iter().any(|p| !valid_preset(p)),
             "keys" => {
@@ -704,6 +930,7 @@ fn encode_changes(
 fn decode(document: &Document) -> View {
     let mut values = BTreeMap::new();
     let mut warnings = Vec::new();
+    let mut malformed_record = false;
     for (index, record) in document.records().iter().enumerate() {
         let content = Document::content(record);
         if Document::is_comment_or_blank(content) {
@@ -718,7 +945,10 @@ fn decode(document: &Document) -> View {
                     values.insert(name, Document::value(record, name.len()));
                 }
             }
-            None => warnings.push(format!("line {}: expected name=value", index + 1)),
+            None => {
+                malformed_record = true;
+                warnings.push(format!("line {}: expected name=value", index + 1));
+            }
         }
     }
     let mut known = PICKER_MARKERS.to_vec();
@@ -787,17 +1017,17 @@ fn decode(document: &Document) -> View {
     );
     field!(
         "screenshots_folder",
-        |v: String| Some(if v.is_empty() { None } else { Some(v) }),
+        folder_override,
         s.folder_copy.screenshots_folder
     );
     field!(
         "recordings_folder",
-        |v: String| Some(if v.is_empty() { None } else { Some(v) }),
+        folder_override,
         s.folder_copy.recordings_folder
     );
     field!(
         "filename_template",
-        |v: String| if v.is_empty() { None } else { Some(v) },
+        |v: String| mdcap_model::names::valid_template(&v).then_some(v),
         s.folder_copy.filename_template
     );
     field!(
@@ -920,6 +1150,9 @@ fn decode(document: &Document) -> View {
         loaded: Loaded {
             settings: s,
             warnings,
+            present: true,
+            verified: version.is_ok() && !malformed_record,
+            invalid: invalid.clone(),
         },
         version,
         invalid,
@@ -1018,10 +1251,10 @@ mod platform {
         Win32::{
             Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
             Storage::FileSystem::{
-                FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-                FindCloseChangeNotification, FindFirstChangeNotificationW,
-                FindNextChangeNotification, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-                MoveFileExW,
+                FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+                FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+                FindFirstChangeNotificationW, FindNextChangeNotification,
+                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
             },
             System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject},
         },
@@ -1076,42 +1309,79 @@ mod platform {
         }
         .map_err(error)
     }
-    pub fn watch(dir: &Path) -> io::Result<Watcher> {
-        let dir = wide(dir.as_os_str());
-        // SAFETY: the path is terminated; the returned notification handle is owned by Watcher.
-        let handle = unsafe {
-            FindFirstChangeNotificationW(
-                PCWSTR(dir.as_ptr()),
-                false,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
-            )
+    fn nearest_directory(target: &Path) -> io::Result<PathBuf> {
+        for ancestor in target.ancestors() {
+            if ancestor.is_dir() {
+                return Ok(ancestor.into());
+            }
         }
-        .map_err(error)?;
-        Ok(Watcher(handle))
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No settings directory can be watched",
+        ))
     }
-    /// Directory change notification; rearm before reloading to avoid missing an intervening edit.
-    pub struct Watcher(HANDLE);
+
+    fn open_watch(target: &Path, dir: &Path) -> io::Result<HANDLE> {
+        let path = wide(dir.as_os_str());
+        let filter = if dir == target {
+            FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_LAST_WRITE
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+        } else {
+            FILE_NOTIFY_CHANGE_DIR_NAME
+        };
+        // SAFETY: the path is terminated and the notification handle is owned by the caller.
+        unsafe { FindFirstChangeNotificationW(PCWSTR(path.as_ptr()), false, filter) }.map_err(error)
+    }
+
+    pub fn watch(dir: &Path) -> io::Result<Watcher> {
+        let watched = nearest_directory(dir)?;
+        Ok(Watcher {
+            handle: std::cell::Cell::new(open_watch(dir, &watched)?),
+            watched: RefCell::new(watched),
+            target: dir.to_owned(),
+        })
+    }
+
+    /// Watch an existing directory without creating it. Follow the intended directory
+    /// as its ancestors appear, or reattach to a parent after a rename.
+    pub struct Watcher {
+        handle: std::cell::Cell<HANDLE>,
+        watched: RefCell<PathBuf>,
+        target: PathBuf,
+    }
     impl Watcher {
         pub fn raw_handle(&self) -> isize {
-            self.0.0 as isize
+            self.handle.get().0 as isize
         }
         pub fn wait(&self, timeout_ms: u32) -> io::Result<bool> {
             // SAFETY: the handle stays valid for the lifetime of self.
-            match unsafe { WaitForSingleObject(self.0, timeout_ms) } {
+            match unsafe { WaitForSingleObject(self.handle.get(), timeout_ms) } {
                 WAIT_OBJECT_0 => Ok(true),
                 WAIT_TIMEOUT => Ok(false),
                 _ => Err(io::Error::last_os_error()),
             }
         }
         pub fn rearm(&self) -> io::Result<()> {
+            let current = nearest_directory(&self.target)?;
+            if current != *self.watched.borrow() {
+                let handle = open_watch(&self.target, &current)?;
+                let old = self.handle.replace(handle);
+                // SAFETY: the old handle is no longer used by this watcher.
+                unsafe {
+                    let _ = FindCloseChangeNotification(old);
+                }
+                *self.watched.borrow_mut() = current;
+                return Ok(());
+            }
             // SAFETY: self owns a valid notification handle.
-            unsafe { FindNextChangeNotification(self.0) }.map_err(error)
+            unsafe { FindNextChangeNotification(self.handle.get()) }.map_err(error)
         }
     }
     impl Drop for Watcher {
         fn drop(&mut self) {
             unsafe {
-                let _ = FindCloseChangeNotification(self.0);
+                let _ = FindCloseChangeNotification(self.handle.get());
             }
         }
     }
@@ -1194,7 +1464,7 @@ mod tests {
                 s.screenshot_after = ScreenshotAfter::Quiet;
                 s.windows_key_takeover = true;
                 s.folder_copy.mode = FolderCopyMode::Explicit;
-                s.folder_copy.screenshots_folder = Some("C:\\resim\n%Türkçe".into());
+                s.folder_copy.screenshots_folder = Some("C:\\resim\\%Türkçe".into());
                 s.folder_copy.recordings_folder = Some("D:\\clips".into());
                 s.folder_copy.filename_template = "{title}%".into();
                 s.picture_format = PictureFormat::Avif;
@@ -1256,6 +1526,69 @@ mod tests {
                 .contains("nonsense")
         );
     }
+    #[test]
+    fn a_picker_read_preserves_legacy_bytes_and_does_not_create_settings() {
+        let fixture = Fixture::new();
+        let store = Store::new(fixture.0.join("settings"));
+        fs::write(
+            fixture.0.join("record-choices.txt"),
+            "frame_rate=120\nsound=system\n",
+        )
+        .unwrap();
+        let _watch = store.watch().unwrap();
+        let loaded = store.load_recording_choices(&fixture.0).unwrap();
+        assert_eq!(loaded.settings.recording.frame_rate, FrameRate::Fps120);
+        assert_eq!(loaded.settings.recording.sound, RecordingSound::System);
+        assert!(!store.path().parent().unwrap().exists());
+    }
+
+    #[test]
+    fn damaged_fields_retain_last_good_values_and_never_authorize_registry_or_copy() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        fs::write(
+            store.path(),
+            "version=1\nwindows_key_takeover=false\nstart_with_windows=false\nfolder_copy=off\n",
+        )
+        .unwrap();
+        let good = store.load().unwrap().settings;
+        fs::write(store.path(), "version=1\nwindows_key_takeover=bad\nstart_with_windows=bad\nfolder_copy=bad\nscreenshots_folder=relative\ntheme=dark\n").unwrap();
+        let damaged = store.load().unwrap();
+        for field in [
+            "windows_key_takeover",
+            "start_with_windows",
+            "folder_copy",
+            "screenshots_folder",
+        ] {
+            assert!(!damaged.trusted(field), "{field}");
+        }
+        let effective = damaged.effective(Some(&good));
+        assert!(!effective.windows_key_takeover && !effective.start_with_windows);
+        assert_eq!(effective.folder_copy.mode, FolderCopyMode::Off);
+        assert_eq!(effective.theme, Theme::Dark);
+        fs::remove_file(store.path()).unwrap();
+        assert!(!store.load().unwrap().present());
+    }
+
+    #[test]
+    fn changing_one_hotkey_keeps_other_raw_rows_and_comments() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        fs::write(store.path(), "version=1\nkeys=%23%20preamble%0d%0a%20%20F5 = select  %23 keep%0d%0aF6 = window %23 second%0a").unwrap();
+        store
+            .try_update(|settings| {
+                assert!(settings.keys.set(1, Row::parse("F7 = window").unwrap()));
+                Ok(())
+            })
+            .unwrap();
+        let file = fs::read_to_string(store.path()).unwrap();
+        let raw = unescape(file.lines().nth(1).unwrap().strip_prefix("keys=").unwrap()).unwrap();
+        assert_eq!(
+            raw,
+            "# preamble\r\n  F5 = select  # keep\r\nF7 = window # second\n"
+        );
+    }
+
     #[test]
     fn imports_legacy_picker_choices_only_once() {
         let f = Fixture::new();

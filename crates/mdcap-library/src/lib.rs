@@ -200,6 +200,7 @@ fn remove_discarded(root: &Path, directory: &Path) -> io::Result<()> {
         "meta.txt",
         "exact.png",
         "capture.png",
+        "folder-copy.txt",
         "original.jxr",
     ] {
         remove(&directory.join(name))?;
@@ -1974,7 +1975,7 @@ pub fn save_with_template(
     fs::create_dir_all(&tmp)?;
     let shared_volume = same_volume(&tmp, folder);
     let temp_dir = if shared_volume { &tmp } else { folder };
-    let stem = names::render(template, fields);
+    let stem = names::render_or_fallback(template, fields);
     let mut seen = fs::read_dir(folder)?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
@@ -2298,7 +2299,7 @@ pub use recfile::{
 mod finish;
 pub use finish::{
     CLIP_FILE, Finish, Published, RecordingDrops, SCRATCH_MARGIN, finish_active_recording,
-    finish_active_recording_with_copy, finish_recording, finish_recording_with_drops,
+    finish_recording, finish_recording_with_drops,
 };
 mod recovery;
 pub use recovery::{
@@ -2306,6 +2307,8 @@ pub use recovery::{
     recover_recordings, recover_startup_recordings,
 };
 mod completion;
+mod copy_destination;
+pub use copy_destination::{CopyDestination, persist_screenshot_copy};
 pub use completion::{
     ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,
     THUMBNAIL_ATTEMPTS, THUMBNAIL_FAILURES, claim_thumbnail, completion_log, export_recording,

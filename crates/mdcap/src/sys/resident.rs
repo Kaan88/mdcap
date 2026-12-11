@@ -277,6 +277,12 @@ struct App {
     external_keys: bool,
     profile_settings: bool,
     settings_loaded: bool,
+    settings_present: bool,
+    settings_warning: bool,
+    takeover_trusted: bool,
+    startup_trusted: bool,
+    hotkey_ids: Vec<i32>,
+    next_hotkey: i32,
     paused: bool,
     standby: Standby,
     children: Vec<(ChildId, Child)>,
@@ -344,6 +350,11 @@ impl Resident {
         };
         let profile_settings =
             config.instance.is_none() && !config.keys_given && config.recovery_library.is_none();
+        if profile_settings
+            && let Err(error) = super::registry::resume_restore(&super::backup_path())
+        {
+            log.line(&format!("Restore Windows keys: {error}"));
+        }
         let settings_sub = if config.instance.is_none() || config.recovery_library.is_some() {
             super::settings::Subscription::start(
                 mdcap_settings::Store::for_run(
@@ -405,12 +416,18 @@ impl Resident {
         let app = App {
             hwnd,
             log,
+            hotkey_ids: (0..rows.len()).map(RowState::id).collect(),
             rows,
             settings,
             settings_sub,
             external_keys: config.keys_given,
             profile_settings,
             settings_loaded: false,
+            settings_present: false,
+            settings_warning: false,
+            takeover_trusted: false,
+            startup_trusted: false,
+            next_hotkey: 1,
             paused: false,
             standby: Standby::new(),
             children: Vec::new(),
@@ -681,6 +698,7 @@ impl App {
             || (self.recording.outstanding() && self.recording.snapshot().is_none());
         [
             self.standby.deadline(),
+            self.settings_sub.deadline(),
             self.recording.take().deadline(),
             self.record_probe_at,
             waiting.then(|| now_ms().saturating_add(HEARTBEAT_MS)),
@@ -709,22 +727,45 @@ impl App {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.log.line(&format!("settings reload: {error}"));
-                if !self.settings_loaded {
-                    self.register_all("settings unavailable");
-                }
+                self.settings_warning = true;
+                self.tray(false);
                 return;
             }
         };
-        for warning in loaded.warnings {
+        if !loaded.present() && self.settings_present {
+            self.log
+                .line("Settings file disappeared. Keeping the last good preferences.");
+            self.settings_warning = true;
+            self.tray(false);
+            return;
+        }
+        self.settings_present |= loaded.present();
+        let warning_changed =
+            std::mem::replace(&mut self.settings_warning, !loaded.warnings.is_empty())
+                != self.settings_warning;
+        for warning in &loaded.warnings {
             self.log.line(&format!("settings: {warning}"));
         }
         let first = !std::mem::replace(&mut self.settings_loaded, true);
-        let previous = std::mem::replace(&mut self.settings, loaded.settings);
+        let effective = loaded.effective(self.settings_loaded.then_some(&self.settings));
+        let previous = std::mem::replace(&mut self.settings, effective);
+        let takeover_was_trusted = std::mem::replace(
+            &mut self.takeover_trusted,
+            loaded.trusted("windows_key_takeover"),
+        );
+        let startup_was_trusted = std::mem::replace(
+            &mut self.startup_trusted,
+            loaded.trusted("start_with_windows"),
+        );
         let takeover_changed =
             first || previous.windows_key_takeover != self.settings.windows_key_takeover;
         if self.profile_settings {
-            if takeover_changed {
-                match super::settings::takeover(&self.settings) {
+            if self.takeover_trusted && (takeover_changed || !takeover_was_trusted) {
+                match super::settings::takeover(
+                    &self.settings,
+                    !first && takeover_changed,
+                    self.settings_present,
+                ) {
                     Ok(true) => {
                         let text =
                             "Windows key settings changed. Restart Explorer or sign out and in.";
@@ -739,31 +780,43 @@ impl App {
                     Err(error) => self.log.line(&format!("Windows key settings: {error}")),
                 }
             }
-            if (first || previous.start_with_windows != self.settings.start_with_windows)
+            if self.startup_trusted
+                && (first
+                    || !startup_was_trusted
+                    || previous.start_with_windows != self.settings.start_with_windows)
                 && let Err(error) =
                     std::env::current_exe()
                         .map_err(|e| e.to_string())
                         .and_then(|exe| {
-                            super::settings::startup(self.settings.start_with_windows, &exe)
+                            super::settings::startup(
+                                self.settings.start_with_windows,
+                                &exe,
+                                self.settings_present,
+                            )
                         })
             {
                 self.log.line(&format!("Start at sign-in: {error}"));
             }
         }
-        let keys_changed = !self.external_keys && (first || previous.keys != self.settings.keys);
+        let keys_changed = !self.external_keys
+            && loaded.trusted("keys")
+            && (first
+                || previous.keys != self.settings.keys
+                || self
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row.held, Held::Unknown)));
         if keys_changed {
-            self.unregister_all(false);
             let (rows, notes) = keys::plan(&self.settings.keys);
-            self.rows = rows;
+            self.replace_keys(rows);
             for note in notes {
                 self.log.line(&note);
             }
         }
-        if keys_changed || (takeover_changed && self.profile_settings) {
-            if self.paused {
-                self.unregister_all(true);
-            }
+        if keys_changed || (takeover_changed && self.profile_settings && loaded.trusted("keys")) {
             self.register_all("settings");
+        } else if warning_changed {
+            self.tray(false);
         }
     }
 
@@ -891,10 +944,18 @@ impl App {
                         // A Stop pressed while this pick waited for its child cancels it at once.
                         let cancel = matches!(shot.mode, Mode::Record | Mode::RecordLastRegion)
                             && !self.recording.take_mut().picker_sent(id).is_empty();
-                        let mut line = ToChild::Shot {
-                            mode: shot.mode,
-                            after: shot.after,
-                            hotkey_qpc: shot.qpc,
+                        let mut line = if self.settings_present {
+                            ToChild::ShotWithSettings {
+                                mode: shot.mode,
+                                after: shot.after,
+                                hotkey_qpc: shot.qpc,
+                            }
+                        } else {
+                            ToChild::Shot {
+                                mode: shot.mode,
+                                after: shot.after,
+                                hotkey_qpc: shot.qpc,
+                            }
                         }
                         .encode();
                         if cancel {
@@ -1078,6 +1139,43 @@ impl App {
         }
     }
 
+    fn replace_keys(&mut self, mut rows: Vec<RowState>) {
+        let mut previous: Vec<_> = self.rows.drain(..).zip(self.hotkey_ids.drain(..)).collect();
+        let mut assigned = std::collections::BTreeSet::new();
+        self.hotkey_ids = rows
+            .iter_mut()
+            .map(|state| {
+                if !matches!(state.held, Held::Skipped(_))
+                    && let Some(at) = previous.iter().position(|(old, _)| {
+                        old.row.key == state.row.key && !matches!(old.held, Held::Skipped(_))
+                    })
+                {
+                    let (old, id) = previous.swap_remove(at);
+                    state.held = old.held;
+                    assigned.insert(id);
+                    return id;
+                }
+                for _ in 1..0xBFFF {
+                    let id = self.next_hotkey;
+                    self.next_hotkey = self.next_hotkey % 0xBFFF + 1;
+                    if !previous.iter().any(|(_, used)| *used == id) && assigned.insert(id) {
+                        return id;
+                    }
+                }
+                0
+            })
+            .collect();
+        for (row, id) in previous {
+            if matches!(row.held, Held::Yes) {
+                // SAFETY: this chord was registered on this resident's own window.
+                unsafe {
+                    let _ = UnregisterHotKey(Some(self.hwnd), id);
+                }
+            }
+        }
+        self.rows = rows;
+    }
+
     /// Ask Windows for every row's key (after letting go of it, so a key held is verified), unless
     /// paused. Each result is logged.
     fn register_all(&mut self, why: &str) {
@@ -1085,13 +1183,15 @@ impl App {
             return;
         }
         self.log.line(&format!("keys: registering ({why})"));
-        for (i, state) in self.rows.iter_mut().enumerate() {
+        for (&id, state) in self.hotkey_ids.iter().zip(&mut self.rows) {
             if matches!(state.held, Held::Skipped(_)) {
                 self.log
                     .line(&format!("  {}: {}", state.row.to_text(), state.held.text()));
                 continue;
             }
-            let id = RowState::id(i);
+            if id == 0 {
+                continue;
+            }
             if !self.settings.windows_key_takeover
                 && super::settings::windows_capture_key(state.row.key)
             {
@@ -1100,6 +1200,9 @@ impl App {
                     let _ = UnregisterHotKey(Some(self.hwnd), id);
                 }
                 state.held = Held::Paused;
+                continue;
+            }
+            if why == "settings" && matches!(state.held, Held::Yes) {
                 continue;
             }
             let (mods, vk) = keys::hotkey_numbers(&state.row.key);
@@ -1120,11 +1223,11 @@ impl App {
 
     /// Let go of every key ("Pause hotkeys" or quitting).
     fn unregister_all(&mut self, paused: bool) {
-        for (i, state) in self.rows.iter_mut().enumerate() {
+        for (&id, state) in self.hotkey_ids.iter().zip(&mut self.rows) {
             if matches!(state.held, Held::Yes) {
                 // SAFETY: our own registration.
                 unsafe {
-                    let _ = UnregisterHotKey(Some(self.hwnd), RowState::id(i));
+                    let _ = UnregisterHotKey(Some(self.hwnd), id);
                 }
             }
             if paused && !matches!(state.held, Held::Skipped(_)) {
@@ -1136,7 +1239,8 @@ impl App {
     /// Add the tray icon (`add`, or when it is not there) or bring its picture and tooltip up to
     /// date.
     fn tray(&mut self, add: bool) {
-        let warning = keys::refused(&self.rows) > 0 || self.standby.warned();
+        let warning =
+            keys::refused(&self.rows) > 0 || self.standby.warned() || self.settings_warning;
         let tip = self.recording.tip().map(str::to_owned).unwrap_or_else(|| {
             keys::tooltip(&self.rows, self.paused, self.standby.word() == "stopped")
         });
@@ -1739,7 +1843,9 @@ impl App {
         Status {
             pid: std::process::id(),
             paused: self.paused,
-            warning: keys::refused(&self.rows) > 0 || self.standby.warned(),
+            warning: keys::refused(&self.rows) > 0
+                || self.standby.warned()
+                || self.settings_warning,
             rows: self
                 .rows
                 .iter()
@@ -2174,13 +2280,8 @@ fn take_keys(hwnd: HWND) {
         with_app(|a| a.log.line("takeover: cancelled"));
         return;
     }
-    let result = super::registry::apply(&super::backup_path());
-    finish_registry(
-        hwnd,
-        "takeover",
-        super::settings::persist_takeover(result, true),
-        answer == IDYES,
-    );
+    let result = super::settings::change_takeover(true, true);
+    finish_registry(hwnd, "takeover", result, answer == IDYES);
 }
 
 /// The menu's "Give the Windows keys back…".
@@ -2201,13 +2302,8 @@ fn give_keys_back(hwnd: HWND) {
         with_app(|a| a.log.line("restore: cancelled"));
         return;
     }
-    let result = super::registry::restore(&super::backup_path());
-    finish_registry(
-        hwnd,
-        "restore",
-        super::settings::persist_takeover(result, false),
-        answer == IDYES,
-    );
+    let result = super::settings::change_takeover(false, true);
+    finish_registry(hwnd, "restore", result, answer == IDYES);
 }
 
 fn finish_registry(hwnd: HWND, what: &str, result: Result<Vec<String>, String>, restart: bool) {
@@ -2295,7 +2391,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_HOTKEY => {
             with_app(|a| {
                 let id = wp.0 as i32;
-                match RowState::index(id, a.rows.len()) {
+                match a.hotkey_ids.iter().position(|&hotkey| hotkey == id) {
                     Some(i) => {
                         let state = &a.rows[i];
                         let (mods, vk) = keys::hotkey_numbers(&state.row.key);
@@ -2626,11 +2722,17 @@ mod tests {
             hwnd: HWND::default(),
             log: Log::new(PathBuf::from("unused-quit-test.log")),
             rows: Vec::new(),
+            hotkey_ids: Vec::new(),
             settings: Default::default(),
             settings_sub: Default::default(),
             external_keys: false,
             profile_settings: false,
             settings_loaded: false,
+            settings_present: false,
+            settings_warning: false,
+            takeover_trusted: false,
+            startup_trusted: false,
+            next_hotkey: 1,
             paused: false,
             standby,
             children: vec![(1, sleeping_child(&job))],

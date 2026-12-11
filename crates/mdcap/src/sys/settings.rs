@@ -8,14 +8,14 @@ use windows::Win32::{
 };
 
 use super::{backup_path, registry};
-use crate::takeover::{self, Val};
+use crate::takeover::Val;
 
 #[derive(Default)]
 pub(super) struct Subscription {
     store: Option<Store>,
     watcher: Option<Watcher>,
     reload: Option<Reload>,
-    changed: bool,
+    due: Option<u64>,
 }
 
 impl Subscription {
@@ -38,7 +38,7 @@ impl Subscription {
             store: Some(store),
             watcher,
             reload,
-            changed: false,
+            due: None,
         }
     }
 
@@ -49,6 +49,10 @@ impl Subscription {
             .chain(self.reload.iter().map(|r| HANDLE(r.raw_handle() as *mut _)))
     }
 
+    pub(super) fn deadline(&self) -> Option<u64> {
+        self.due.filter(|_| self.reload.is_none())
+    }
+
     pub(super) fn poll(&mut self, mut log: impl FnMut(&str)) -> Option<io::Result<Loaded>> {
         if let Some(watcher) = &self.watcher {
             match watcher.wait(0).and_then(|signalled| {
@@ -57,10 +61,11 @@ impl Subscription {
                 }
                 Ok(signalled)
             }) {
-                Ok(signalled) => self.changed |= signalled,
+                Ok(true) => self.due = Some(super::now_ms() + 120),
+                Ok(false) => {}
                 Err(error) => {
                     self.watcher = None;
-                    self.changed = true;
+                    self.due = Some(super::now_ms() + 120);
                     log(&format!("settings watcher: {error}"));
                 }
             }
@@ -71,14 +76,16 @@ impl Subscription {
                 WaitForSingleObject(HANDLE(reload.raw_handle() as *mut _), 0) == WAIT_OBJECT_0
             }
         }) {
-            Some(self.reload.take().unwrap().finish())
+            let result = self.reload.take().unwrap().finish();
+            self.due.is_none().then_some(result)
         } else {
             None
         };
         if self.reload.is_none()
-            && std::mem::take(&mut self.changed)
+            && self.due.is_some_and(|due| due <= super::now_ms())
             && let Some(store) = &self.store
         {
+            self.due = None;
             match super::reload_settings_for_resident(store) {
                 Ok(reload) => self.reload = Some(reload),
                 Err(error) => log(&format!("settings reload: {error}")),
@@ -88,7 +95,7 @@ impl Subscription {
     }
 }
 
-pub(super) fn startup(enabled: bool, executable: &Path) -> Result<(), String> {
+pub(super) fn startup(enabled: bool, executable: &Path, require_file: bool) -> Result<(), String> {
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const NAME: &str = "mdcap";
     let executable = executable
@@ -99,67 +106,49 @@ pub(super) fn startup(enabled: bool, executable: &Path) -> Result<(), String> {
     } else {
         Val::Absent
     };
-    if registry::read(KEY, NAME).ok().as_ref() != Some(&desired) {
-        registry::write(KEY, NAME, &desired)?;
-    }
-    Ok(())
+    registry::with_profile_lock(|| {
+        let loaded = Store::per_user()
+            .and_then(|store| store.load())
+            .map_err(|e| e.to_string())?;
+        if require_file && !loaded.present()
+            || !loaded.trusted("start_with_windows")
+            || loaded.settings.start_with_windows != enabled
+        {
+            return Ok(());
+        }
+        let current = registry::read(KEY, NAME)?;
+        if current != desired {
+            if !matches!(current, Val::Absent)
+                && !matches!(&current, Val::Sz(value) if value.trim_matches('"').eq_ignore_ascii_case(executable))
+            {
+                return Err(
+                    "The mdcap Run value was changed outside mdcap; kept its current value".into(),
+                );
+            }
+            registry::write(KEY, NAME, &desired)?;
+        }
+        Ok(())
+    })
 }
 
-pub(super) fn takeover(settings: &Settings) -> Result<bool, String> {
-    let path = backup_path();
-    if !settings.windows_key_takeover {
-        return if path.exists() {
-            registry::restore(&path).map(|_| true)
-        } else {
-            Ok(false)
-        };
-    }
-    let current = registry::current();
-    let changes = takeover::changes();
-    if changes.iter().zip(&current).all(|(change, value)| {
-        value
-            .as_ref()
-            .is_ok_and(|value| registry::takeover_matches(change, value))
-    }) {
-        return Ok(false);
-    }
-    if !path.exists() {
-        registry::apply(&path)?;
-    } else {
-        // Recover a partial apply only while the values are still ours or match our backup.
-        let saved = registry::saved(&path)?;
-        for (change, value) in changes.iter().zip(current) {
-            if value
-                .as_ref()
-                .is_ok_and(|value| registry::takeover_matches(change, value))
-            {
-                continue;
-            }
-            let original = saved.iter().find(|item| {
-                item.key == change.key
-                    && item.value == change.value
-                    && value.as_ref().ok() == Some(&item.old)
-            });
-            if original.is_none() {
-                return Err(format!("{} changed outside mdcap", change.value));
-            }
-            let desired = registry::desired_takeover(change, original.map(|item| &item.old));
-            registry::write(change.key, change.value, &desired)?;
+pub(super) fn takeover(
+    settings: &Settings,
+    explicit: bool,
+    require_file: bool,
+) -> Result<bool, String> {
+    registry::with_profile_lock(|| {
+        let loaded = Store::per_user()
+            .and_then(|store| store.load())
+            .map_err(|e| e.to_string())?;
+        if require_file && !loaded.present()
+            || !loaded.trusted("windows_key_takeover")
+            || loaded.settings.windows_key_takeover != settings.windows_key_takeover
+        {
+            return Ok(false);
         }
-    }
-    if changes
-        .iter()
-        .zip(registry::current())
-        .all(|(change, value)| {
-            value
-                .as_ref()
-                .is_ok_and(|value| registry::takeover_matches(change, value))
-        })
-    {
-        Ok(true)
-    } else {
-        Err("Windows key settings did not verify".into())
-    }
+        registry::reconcile(&backup_path(), settings.windows_key_takeover, explicit)
+            .map(|lines| !lines.is_empty())
+    })
 }
 
 pub(super) fn windows_capture_key(key: mdcap_model::keytable::Key) -> bool {
@@ -171,15 +160,54 @@ pub(super) fn windows_capture_key(key: mdcap_model::keytable::Key) -> bool {
         || (key.win && key.shift && matches!(key.code, KeyCode::S | KeyCode::R))
 }
 
-pub(super) fn persist_takeover(
-    result: Result<Vec<String>, String>,
-    enabled: bool,
-) -> Result<Vec<String>, String> {
-    let lines = result?;
-    Store::per_user()
-        .and_then(|store| store.update(|settings| settings.windows_key_takeover = enabled))
-        .map_err(|error| {
-            format!("Windows keys changed, but the preference could not be saved: {error}")
-        })?;
-    Ok(lines)
+pub(super) fn change_takeover(enabled: bool, persist: bool) -> Result<Vec<String>, String> {
+    registry::with_profile_lock(|| {
+        let result = registry::reconcile(&backup_path(), enabled, true);
+        if persist && (!enabled || result.is_ok()) {
+            Store::per_user()
+                .and_then(|store| {
+                    store.update_resetting(&["windows_key_takeover"], |settings| {
+                        settings.windows_key_takeover = enabled
+                    })
+                })
+                .map_err(|error| format!("Could not save the Windows key preference: {error}"))?;
+        }
+        result
+    })
+}
+
+pub(super) fn retry_takeover() -> Result<(), String> {
+    registry::with_profile_lock(|| {
+        let loaded = Store::per_user()
+            .and_then(|store| store.load())
+            .map_err(|error| error.to_string())?;
+        if !loaded.trusted("windows_key_takeover") {
+            return Err("Windows key settings could not be verified".into());
+        }
+        registry::reconcile(&backup_path(), loaded.settings.windows_key_takeover, true).map(|_| ())
+    })
+}
+
+pub(super) fn uninstall_windows_settings(executable: &Path) -> Result<Vec<String>, String> {
+    registry::with_profile_lock(|| {
+        let mut actions = if backup_path()
+            .try_exists()
+            .map_err(|error| error.to_string())?
+        {
+            registry::reconcile(&backup_path(), false, true)?
+        } else {
+            Vec::new()
+        };
+        let key = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        let path = executable
+            .to_str()
+            .ok_or("Invalid startup executable path")?;
+        if let Val::Sz(command) = registry::read(key, "mdcap")?
+            && command.trim_matches('"').eq_ignore_ascii_case(path)
+        {
+            registry::write(key, "mdcap", &Val::Absent)?;
+            actions.push("Removed this installation's Run entry".into());
+        }
+        Ok(actions)
+    })
 }

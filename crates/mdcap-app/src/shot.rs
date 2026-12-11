@@ -40,7 +40,8 @@ use aim::{Action, Aim};
 struct Options {
     library: Option<PathBuf>,
     folder: Option<PathBuf>,
-    folder_copy: Option<mdcap_model::settings::FolderCopy>,
+    folder_copy: Option<Result<crate::folder_copy::Plan, String>>,
+    require_settings_file: bool,
     mode: Option<Mode>,
     after: Option<After>,
     script: Option<PathBuf>,
@@ -261,12 +262,21 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
             parsed = Clock::new().ok().map(Clock::now);
             Ok(Some(decoded))
         })();
+        options.require_settings_file =
+            matches!(&request, Ok(Some(ToChild::ShotWithSettings { .. })));
         match request {
-            Ok(Some(ToChild::Shot {
-                mode,
-                after,
-                hotkey_qpc,
-            })) => {
+            Ok(Some(
+                ToChild::Shot {
+                    mode,
+                    after,
+                    hotkey_qpc,
+                }
+                | ToChild::ShotWithSettings {
+                    mode,
+                    after,
+                    hotkey_qpc,
+                },
+            )) => {
                 options.mode = Some(mode);
                 options.after = Some(after);
                 Some(hotkey_qpc)
@@ -852,7 +862,9 @@ fn cancel_requests(input: impl io::BufRead, asked: &mpsc::Sender<()>) {
                 }
             }
             // A second capture line cannot be served by this child; it is ignored.
-            Ok(Ok(mdcap_proto::ToChild::Shot { .. })) => {}
+            Ok(Ok(
+                mdcap_proto::ToChild::Shot { .. } | mdcap_proto::ToChild::ShotWithSettings { .. },
+            )) => {}
             _ => return,
         }
     }
@@ -866,6 +878,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
         options.recorder_instance.clone(),
         output.clone(),
     );
+    recorder.require_settings_file = options.require_settings_file;
     // The resident can ask a standby picker to cancel. Standard input is read for that only
     // in standby: a direct start has no resident on the other end.
     let cancel = options.standby.then(|| {
@@ -922,19 +935,37 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     result
 }
 
-fn capture_settings(options: &Options) -> mdcap_model::settings::Settings {
+fn capture_settings(
+    options: &Options,
+) -> std::io::Result<(After, mdcap_model::settings::FolderCopy)> {
     if options.script.is_some() || options.headless {
-        return mdcap_model::settings::Settings::default();
+        return Ok((After::Annotate, crate::folder_copy::defaults()));
     }
-    mdcap_settings::Store::for_run(
+    let store = mdcap_settings::Store::for_run(
         options.library.as_deref(),
         options.recorder_instance.as_deref(),
-    )
-    .and_then(|store| store.load_logged(|warning| eprintln!("Settings: {warning}")))
-    .unwrap_or_else(|error| {
-        eprintln!("Settings: {error}");
-        mdcap_model::settings::Settings::default()
-    })
+    )?;
+    let loaded = crate::folder_copy::load(&store, false, options.require_settings_file)?;
+    Ok((
+        loaded.effective(None).resolve_after(After::AsSetting),
+        loaded.settings.folder_copy,
+    ))
+}
+
+fn screenshot_copy(
+    options: &Options,
+    settings: std::io::Result<mdcap_model::settings::FolderCopy>,
+) -> Result<crate::folder_copy::Plan, String> {
+    settings
+        .and_then(|settings| {
+            crate::folder_copy::resolve(
+                &settings,
+                false,
+                options.folder.as_deref(),
+                mdcap_library::default_folder,
+            )
+        })
+        .map_err(|error| error.to_string())
 }
 
 fn take(
@@ -951,8 +982,12 @@ fn take(
     }
     if matches!(options.after, None | Some(After::AsSetting)) {
         let settings = capture_settings(&options);
-        options.after = Some(settings.resolve_after(After::AsSetting));
-        options.folder_copy = Some(settings.folder_copy);
+        options.after = Some(
+            settings
+                .as_ref()
+                .map_or(After::Annotate, |(after, _)| *after),
+        );
+        options.folder_copy = Some(screenshot_copy(&options, settings.map(|(_, copy)| copy)));
     }
     let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
     if !matches!(
@@ -984,16 +1019,21 @@ fn take(
     // Resident commands already carry the resolved after-action. Read this take's
     // output settings only after freezing the key-time desktop.
     if options.folder_copy.is_none() {
-        options.folder_copy = Some(capture_settings(&options).folder_copy);
+        options.folder_copy = Some(screenshot_copy(
+            &options,
+            capture_settings(&options).map(|(_, copy)| copy),
+        ));
     }
     let cleanup_root = root.clone();
-    let cleanup_folder = options.folder.clone().or_else(|| {
-        options
-            .folder_copy
-            .as_ref()
-            .and_then(|copy| copy.screenshots_folder.as_ref())
-            .map(PathBuf::from)
-    });
+    let cleanup_folder = options
+        .folder_copy
+        .as_ref()
+        .and_then(|copy| copy.as_ref().ok())
+        .and_then(|copy| {
+            copy.destination
+                .as_ref()
+                .map(|destination| destination.folder.clone())
+        });
     let gpu_flights = Arc::new(Mutex::new(Vec::<hdr::Flight>::new()));
     let cleanup_flights = Arc::clone(&gpu_flights);
     let cleanup_live = Arc::clone(live_workers);
@@ -1015,10 +1055,9 @@ fn take(
                             .all(thread::JoinHandle::is_finished)
                 },
                 move |deadline| {
-                    let folder = cleanup_folder.map_or_else(mdcap_library::default_folder, Ok);
                     if let Err(error) = mdcap_library::recover_until(
                         &cleanup_root,
-                        folder.as_deref().ok(),
+                        cleanup_folder.as_deref(),
                         deadline,
                     ) {
                         eprintln!("Library recovery: {error}");
@@ -1445,7 +1484,9 @@ fn take(
             let fade = |draw: &mut Option<Draw>, mut live: Option<LiveNotice>| {
                 if !options.headless
                     && !report.notice.is_empty()
-                    && (live.is_none() || report.failure.is_some())
+                    && (live.is_none()
+                        || report.failure.is_some()
+                        || report.notice == crate::folder_copy::UNCERTAIN)
                 {
                     let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
                     live = show_notice(
@@ -1488,6 +1529,9 @@ fn take(
             if delivered.is_ok()
                 && let Some((image, path)) = &report.thumbnail
             {
+                if report.notice == crate::folder_copy::UNCERTAIN {
+                    fade(&mut draw, live_notice.take());
+                }
                 drop(live_notice);
                 let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
                 let result =
@@ -2847,18 +2891,7 @@ fn write_shot(
     let mut interest = worker.initial_interest.clone();
     let delivery = &worker.delivery;
     let wake = worker.wake;
-    let copy = options
-        .folder_copy
-        .as_ref()
-        .cloned()
-        .unwrap_or_else(|| mdcap_model::settings::Settings::default().folder_copy);
-    let folder = || {
-        copy.screenshots_folder
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| options.folder.clone())
-            .map_or_else(mdcap_library::default_folder, Ok)
-    };
+    let copy = options.folder_copy.as_ref();
     let maintenance = warnings.clone();
     let pixels = pixels.as_ref();
     let mut logs = maintenance;
@@ -2995,13 +3028,20 @@ fn write_shot(
         notice = "Saved".into();
         let copy_test = options.hdr_copy_test && pick.action == Action::Copy;
         use mdcap_model::settings::FolderCopyMode;
-        let saving = !options.headless
-            && (copy_test
-                || match copy.mode {
-                    FolderCopyMode::All => true,
-                    FolderCopyMode::Explicit => pick.action == Action::Save,
-                    FolderCopyMode::Off => false,
-                });
+        let mut destination = copy.and_then(|copy| copy.as_ref().ok()).and_then(|copy| {
+            (!options.headless
+                && (copy_test
+                    || copy.mode == FolderCopyMode::All
+                    || copy.mode == FolderCopyMode::Explicit && pick.action == Action::Save))
+                .then_some(copy.destination.as_ref())
+                .flatten()
+        });
+        let mut folder_warning = copy.and_then(|copy| copy.as_ref().err()).cloned();
+        if let Err(error) = mdcap_library::persist_screenshot_copy(stored, destination) {
+            folder_warning = Some(error.to_string());
+            destination = None;
+        }
+        let saving = destination.is_some();
         let mut notified = None;
         let mut rounded = pick.rounded;
         let key_rect = rect;
@@ -3078,7 +3118,11 @@ fn write_shot(
         }
         let copying = matches!(pick.action, Action::Copy | Action::Quiet) && !options.no_clipboard;
         let copying_file = pick.action == Action::CopyFile && !options.no_clipboard;
-        if needs_delivery_pixels(saving, copying, exact.is_some()) {
+        if needs_delivery_pixels(
+            saving,
+            copying || copying_file || pick.action == Action::Quiet,
+            exact.is_some(),
+        ) {
             fields.width = rect.w as u32;
             fields.height = rect.h as u32;
             let fallback;
@@ -3204,16 +3248,14 @@ fn write_shot(
                     }
                 }
             }
-            if saving && deliver {
-                let saved = folder().and_then(|folder| {
-                    mdcap_library::save_with_template(
-                        root,
-                        &folder,
-                        &fields,
-                        &png,
-                        &copy.filename_template,
-                    )
-                });
+            if deliver && let Some(destination) = destination {
+                let saved = mdcap_library::save_with_template(
+                    root,
+                    &destination.folder,
+                    &fields,
+                    &png,
+                    &destination.template,
+                );
                 match saved {
                     Ok(path) => {
                         if options.script.is_some() {
@@ -3228,9 +3270,7 @@ fn write_shot(
                         }
                     }
                     Err(error) => {
-                        notice = "Folder save failed".into();
-                        failure =
-                            Some(format!("Saved to the library. Folder copy failed: {error}"));
+                        folder_warning = Some(error.to_string());
                     }
                 }
             }
@@ -3305,6 +3345,10 @@ fn write_shot(
                     mdcap_library::verify_image(&stored.directory.join("exact.png"), picture)?;
                 }
             }
+        }
+        if let Some(detail) = folder_warning {
+            logs.push(format!("Folder copy: {detail}"));
+            notice = crate::folder_copy::UNCERTAIN.into();
         }
     }
     if outcome != Outcome::Discarded {

@@ -232,7 +232,10 @@ struct Loaded {
 enum Msg {
     /// The inbox has accepted requests to serve.
     Open,
-    SettingsChanged(io::Result<()>),
+    SettingsChanged(settings::Update),
+    SettingsApplied(Result<(), String>),
+    SettingsEdited(settings::EditReply),
+    SettingsWindowsState(String, String),
     History(io::Result<mdcap_library::History>),
     /// The Repair library action finished.
     Repaired(Result<mdcap_library::Repair, String>),
@@ -2717,6 +2720,25 @@ impl App for Shell {
             msg => msg,
         };
         let state = match msg {
+            Msg::SettingsEdited(reply) => {
+                self.settings.edited(reply);
+                self.apply_appearance(cx, platform::system_is_dark());
+                self.schedule_hotkey_status(cx);
+                cx.accessibility_changed();
+                return;
+            }
+            Msg::SettingsApplied(result) => {
+                self.settings.applied(result);
+                cx.request_redraw_all();
+                cx.accessibility_changed();
+                return;
+            }
+            Msg::SettingsWindowsState(keys, startup) => {
+                self.settings.windows_state(keys, startup);
+                cx.request_redraw_all();
+                cx.accessibility_changed();
+                return;
+            }
             Msg::SettingsChanged(result) => {
                 self.settings.reload(result);
                 self.schedule_hotkey_status(cx);

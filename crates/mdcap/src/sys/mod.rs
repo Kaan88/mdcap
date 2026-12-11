@@ -58,6 +58,36 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Retry the requested Windows setting after a user authorizes it in Settings.
+pub fn retry_windows_setting(takeover: bool) -> Result<(), String> {
+    let store = mdcap_settings::Store::per_user().map_err(|error| error.to_string())?;
+    let loaded = store.load().map_err(|error| error.to_string())?;
+    let field = if takeover {
+        "windows_key_takeover"
+    } else {
+        "start_with_windows"
+    };
+    if !loaded.trusted(field) {
+        return Err(format!("{field}: settings could not be verified"));
+    }
+    if takeover {
+        settings::retry_takeover()
+    } else {
+        let executable = std::env::current_exe()
+            .map_err(|error| error.to_string())?
+            .with_file_name("mdcap.exe");
+        settings::startup(
+            loaded.settings.start_with_windows,
+            &executable,
+            loaded.present(),
+        )
+    }
+}
+
+pub fn restore_windows_keys_from_settings() -> Result<(), String> {
+    settings::change_takeover(false, true).map(|_| ())
+}
+
 /// A folder from an environment variable, or the current folder when it is not set.
 fn env_dir(name: &str) -> PathBuf {
     std::env::var_os(name)
@@ -210,7 +240,16 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
             match mdcap_settings::Store::per_user()
                 .and_then(|store| store.update(|settings| settings.start_with_windows = enabled))
             {
-                Ok(_) => 0,
+                Ok(_) => match std::env::current_exe()
+                    .map_err(|error| error.to_string())
+                    .and_then(|exe| settings::startup(enabled, &exe, true))
+                {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("Could not apply the startup choice: {error}");
+                        1
+                    }
+                },
                 Err(error) => {
                     eprintln!("Could not save the startup choice: {error}");
                     1
@@ -236,16 +275,12 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
                     return 1;
                 }
             };
-            let enabled = command == Command::Takeover;
-            let result = if enabled {
-                registry::apply(&backup_path())
+            let result = if options.setup_gate.is_some() {
+                std::env::current_exe()
+                    .map_err(|error| error.to_string())
+                    .and_then(|exe| settings::uninstall_windows_settings(&exe))
             } else {
-                registry::restore(&backup_path())
-            };
-            let result = if options.setup_gate.is_none() && options.instance.is_none() {
-                settings::persist_takeover(result, enabled)
-            } else {
-                result
+                settings::change_takeover(command == Command::Takeover, options.instance.is_none())
             };
             print_result(
                 result,

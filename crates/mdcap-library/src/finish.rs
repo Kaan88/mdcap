@@ -175,25 +175,10 @@ pub fn finish_active_recording(
     space: &dyn FreeSpace,
     drops: RecordingDrops,
 ) -> io::Result<Finish> {
-    finish_active_recording_with_copy(root, started, close, space, drops, true)
-}
-
-/// Publishes a drained take with the folder-copy choice recorded in the journal.
-pub fn finish_active_recording_with_copy(
-    root: &Path,
-    started: &StartedRecording,
-    close: &CloseReport,
-    space: &dyn FreeSpace,
-    drops: RecordingDrops,
-    folder_copy: bool,
-) -> io::Result<Finish> {
     require_drained(root, started, close)?;
     let (scan, len) = scan_finished_part(started, close)?;
     let scanned = movie_of(scan, len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut fields = drops.journal_fields();
-    if !folder_copy {
-        fields.push("folder-copy=off".into());
-    }
+    let fields = drops.journal_fields();
     finish_scanned(root, started, &scanned, space, fields, |_| Ok(()))
 }
 
@@ -347,8 +332,18 @@ pub(crate) fn append_finished(
     finish: &Finish,
     mut extra: Vec<String>,
 ) -> io::Result<()> {
-    if !extra.iter().any(|field| field == "folder-copy=off") {
-        extra.push(crate::completion::EXPORT_OWED.into());
+    let directory = finish
+        .path
+        .parent()
+        .ok_or_else(|| io::Error::other("Recording path has no directory"))?;
+    extra.retain(|field| field != crate::completion::EXPORT_OWED);
+    match crate::CopyDestination::read(directory) {
+        Ok(Some(_)) => extra.push(crate::completion::EXPORT_OWED.into()),
+        Ok(None) => {}
+        Err(error) => crate::completion_log(
+            root,
+            &format!("{id}: saved to library only; folder copy decision: {error}"),
+        ),
     }
     // The receipt is created by completion after the take's lease is settled. Finished
     // alone is enough to rediscover the obligation if the handoff fails.

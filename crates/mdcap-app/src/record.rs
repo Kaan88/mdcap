@@ -74,6 +74,7 @@ const FLUSH: Duration = Duration::from_millis(500);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 pub(crate) trait Effects {
+    fn require_settings_file(&mut self) {}
     fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch;
 
     fn reserve_application(
@@ -287,7 +288,10 @@ impl<W: Effects> Host<W> {
         let (response, effect) =
             handle_request_with(&mut self.recorder, frame, |command, status| {
                 if let Command::CheckLibrary { identity } = command {
-                    return if self.library_identity.as_ref() == Some(identity) {
+                    let base = identity
+                        .strip_suffix("~settings-present")
+                        .unwrap_or(identity);
+                    return if self.library_identity.as_deref() == Some(base) {
                         Ok(())
                     } else {
                         Err(ControlError::Unsupported)
@@ -299,6 +303,10 @@ impl<W: Effects> Host<W> {
         if let Some(request) = request
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
+            if matches!(&request.command, Command::CheckLibrary { identity } if identity.ends_with("~settings-present"))
+            {
+                self.worker.require_settings_file();
+            }
             if self.stop_on_picker_loss
                 && matches!(
                     request.command,

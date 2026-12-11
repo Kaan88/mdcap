@@ -48,10 +48,6 @@ Source: "..\..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\mdcap"; Filename: "{app}\mdcap.exe"
 
-[Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "mdcap"; ValueData: """{app}\mdcap.exe"""; Flags: uninsdeletevalue; Tasks: startup
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "mdcap"; Flags: deletevalue; Tasks: not startup
-
 [Run]
 Filename: "{app}\mdcap.exe"; Description: "Start mdcap"; Flags: nowait postinstall skipifsilent; Check: IsFirstInstall
 
@@ -208,12 +204,15 @@ begin
   ReleaseLaunchGate;
   Value := RestartValue;
   ResidentExe := ExpandConstant('{app}\mdcap.exe');
-  if WizardIsTaskSelected('startup') then
-    StartupSetting := 'on'
-  else
-    StartupSetting := 'off';
-  if (not ExecAsOriginalUser(ResidentExe, '--configure-startup ' + StartupSetting, '', SW_HIDE, ewWaitUntilTerminated, LaunchCode)) or (LaunchCode <> 0) then
-    Log('Could not save the start-at-sign-in choice: ' + IntToStr(LaunchCode));
+  if not Updating then
+  begin
+    if WizardIsTaskSelected('startup') then
+      StartupSetting := 'on'
+    else
+      StartupSetting := 'off';
+    if (not ExecAsOriginalUser(ResidentExe, '--configure-startup ' + StartupSetting, '', SW_HIDE, ewWaitUntilTerminated, LaunchCode)) or (LaunchCode <> 0) then
+      Log('Could not save the start-at-sign-in choice: ' + IntToStr(LaunchCode));
+  end;
   if Updating then
   begin
     if RegQueryStringValue(HKCU, 'Software\mdcap', Value, Pending)
@@ -261,7 +260,8 @@ begin
       UninstallError(ErrorText);
       Abort;
     end;
-    if FileExists(DataRoot + '\takeover-backup.txt') then
+    RestoredKeys := FileExists(DataRoot + '\takeover-backup.txt');
+    if FileExists(ExpandConstant('{app}\mdcap.exe')) then
     begin
       if not ExecAndLogOutput(ExpandConstant('{app}\mdcap.exe'),
         '--restore --setup-gate ' + IntToStr(GetCurrentProcessId) + ':' + IntToStr(LaunchGate),
@@ -271,7 +271,6 @@ begin
         UninstallError('Could not restore the Windows screenshot keys. Run mdcap.exe --restore for details, then retry uninstalling.');
         Abort;
       end;
-      RestoredKeys := True;
     end;
   end;
   if Step = usPostUninstall then

@@ -155,7 +155,7 @@ fn main() {
     }
     match ToChild::decode(&line) {
         Ok(ToChild::Quit | ToChild::Cancel) => std::process::exit(exit::OK),
-        Ok(ToChild::Shot { hotkey_qpc, .. }) => {
+        Ok(ToChild::Shot { hotkey_qpc, .. } | ToChild::ShotWithSettings { hotkey_qpc, .. }) => {
             let (now, freq) = qpc();
             let control = shot_control();
             if control == "no-visible" {

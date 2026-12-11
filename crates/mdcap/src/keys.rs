@@ -178,7 +178,11 @@ pub fn plan(table: &KeyTable) -> (Vec<RowState>, Vec<String>) {
         .iter()
         .map(|row| RowState {
             row: row.clone(),
-            held: Held::Unknown,
+            held: if row.mode.available() {
+                Held::Unknown
+            } else {
+                Held::Skipped("Capture mode not yet available".into())
+            },
         })
         .collect();
     let mut notes = Vec::new();

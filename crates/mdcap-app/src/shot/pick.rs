@@ -258,6 +258,7 @@ impl Session {
             Cell::Sound(system) => {
                 self.options.sound = if system { Sound::System } else { Sound::Off }
             }
+            Cell::ApplicationSound => self.options.sound = Sound::RegionApplication,
             Cell::Rate(rate) => self.options.frame_rate = rate,
             Cell::Pointer => self.options.cursor = !self.options.cursor,
             Cell::Countdown => self.options.countdown = !self.options.countdown,
@@ -450,16 +451,18 @@ pub(super) struct RunOptions {
 
 fn load_choices(store: &mdcap_settings::Store, root: &Path) -> Options {
     use mdcap_model::settings::RecordingSound;
-    if let Err(error) = store.import_recording_choices_once(root) {
-        eprintln!("Recording choices: {error}");
-    }
     let recording = store
-        .load_logged(|warning| eprintln!("Settings: {warning}"))
+        .load_recording_choices(root)
+        .map(|loaded| {
+            for warning in &loaded.warnings {
+                eprintln!("Settings: {warning}");
+            }
+            loaded.effective(None).recording
+        })
         .unwrap_or_else(|error| {
             eprintln!("Settings: {error}");
-            mdcap_model::settings::Settings::default()
-        })
-        .recording;
+            mdcap_model::settings::RecordingSettings::default()
+        });
     let application = recording.sound == RecordingSound::Application;
     let mut recording = recording;
     if application {
@@ -479,7 +482,20 @@ fn load_choices(store: &mdcap_settings::Store, root: &Path) -> Options {
 fn save_choices(store: &mdcap_settings::Store, initial: Options, options: &Options) {
     let mut chosen = mdcap_model::settings::RecordingSettings::default();
     chosen.remember(options);
-    if let Err(error) = store.update(|settings| {
+    let mut fields = Vec::new();
+    if initial.frame_rate != options.frame_rate {
+        fields.push("record_rate");
+    }
+    if initial.cursor != options.cursor {
+        fields.push("record_pointer");
+    }
+    if initial.countdown != options.countdown {
+        fields.push("record_countdown");
+    }
+    if initial.sound != options.sound {
+        fields.push("record_sound");
+    }
+    if let Err(error) = store.update_resetting(&fields, |settings| {
         let recording = &mut settings.recording;
         if initial.frame_rate != options.frame_rate {
             recording.frame_rate = chosen.frame_rate;
@@ -739,11 +755,11 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                 }
             };
             overlay.hide();
-            if let Outcome::Decision(decision) = &outcome
+            if matches!(&outcome, Outcome::Decision(_))
                 && let Some(store) = &store
-                && decision.options != initial
+                && session.options != initial
             {
-                save_choices(store, initial, &decision.options);
+                save_choices(store, initial, &session.options);
             }
             Ok(outcome)
         },
@@ -753,10 +769,11 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
 /// The hints the picker shows as they are; any other feature hint from the shared aiming state
 /// reads "Not built yet", as in the screenshot overlay.
 fn shown_hint(hint: &'static str) -> &'static str {
-    const OWN: [&str; 8] = [
+    const OWN: [&str; 9] = [
         "No previous region",
         "Not for recording",
         "Option not available yet",
+        "One application needs a window or a smaller region",
         "Selection too small",
         "Selection is off screen",
         "Display not available",

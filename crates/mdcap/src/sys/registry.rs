@@ -5,12 +5,16 @@
 //! `--restore` typed by the user. They were not run while this crate was built: they change the
 //! user's settings and need a person to check the result.
 
-use std::path::Path;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY,
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegDeleteKeyValueW, RegOpenKeyExW, RegQueryValueExW, RegSetKeyValueW,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
@@ -26,21 +30,40 @@ pub fn read(key: &str, value: &str) -> Result<Val, takeover::Unreadable> {
     let mut kind = REG_VALUE_TYPE(0);
     let mut buf = [0u8; 1024];
     let mut size = buf.len() as u32;
-    // SAFETY: the buffer and the size are ours; the strings outlive the call. RRF_RT_ANY so a
-    // value of another type is reported, not mistaken for absent.
-    let r = unsafe {
-        RegGetValueW(
+    // SAFETY: query the raw bytes without expanding strings or adding a terminator.
+    let status = unsafe {
+        let mut handle = HKEY::default();
+        let opened = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(k.as_ptr()),
-            PCWSTR(v.as_ptr()),
-            RRF_RT_ANY,
-            Some(&mut kind),
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
+            None,
+            KEY_QUERY_VALUE,
+            &mut handle,
+        );
+        if opened != ERROR_SUCCESS {
+            opened
+        } else {
+            let status = RegQueryValueExW(
+                handle,
+                PCWSTR(v.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(handle);
+            status
+        }
     };
-    let len = (size as usize).min(buf.len());
-    takeover::classify(r.0, kind.0, &buf[..len])
+    let data = &buf[..(size as usize).min(buf.len())];
+    let value = takeover::classify(status.0, kind.0, data)?;
+    if let Val::Sz(text) = &value {
+        let canonical: Vec<u8> = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();
+        if text.contains('\0') || data != canonical || text.contains(['\r', '\n', '\t']) {
+            return Err("REG_SZ cannot be backed up byte for byte".into());
+        }
+    }
+    Ok(value)
 }
 
 /// Set (or, for [`Val::Absent`], delete) a value under `HKEY_CURRENT_USER`.
@@ -94,44 +117,312 @@ pub fn current() -> Vec<Result<Val, takeover::Unreadable>> {
         .collect()
 }
 
-/// Save the old values to `backup`, then set the new ones. Refuses, changing nothing, when a
-/// backup exists (the keys are already taken) or when any value could not be read. The lines of
-/// the result say what was done.
-pub fn apply(backup: &Path) -> Result<Vec<String>, String> {
-    if backup.exists() {
-        return Err(format!(
-            "{} exists: the keys are already taken (give them back first)",
-            backup.display()
-        ));
+/// Global to all mdcap sessions that use this profile. The OS releases it on process exit.
+pub(super) fn with_profile_lock<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    use windows::Win32::{
+        Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::{CreateMutexW, WaitForSingleObject},
+    };
+    let sid = mdcap_recorder_ipc::current_user_sid().map_err(|error| error.to_string())?;
+    let name = wide(&format!("Global\\mdcap-windows-settings-{sid}"));
+    // SAFETY: the UTF-16 name is terminated and the handle is owned.
+    let mutex = Owned(
+        unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.map_err(|e| e.to_string())?,
+    );
+    // Bound the wait on the resident's message thread. Abandoned locks are recovered from the journal.
+    match unsafe { WaitForSingleObject(mutex.raw(), 500) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => {}
+        _ => return Err("Windows settings are busy. Retry the change.".into()),
     }
-    let saved = takeover::plan_apply(&current())?;
-    if let Some(dir) = backup.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(backup, takeover::write_backup(&saved))
-        .map_err(|e| format!("could not save the backup: {e}"))?;
-    let mut done = vec![format!("saved the previous values to {}", backup.display())];
-    let mut failed = false;
-    for c in takeover::changes() {
-        let original = saved
-            .iter()
-            .find(|item| item.key == c.key && item.value == c.value);
-        let desired = desired_takeover(&c, original.map(|item| &item.old));
-        match write(c.key, c.value, &desired) {
-            Ok(()) => done.push(format!(
-                "set HKCU\\{}\\{} = {}",
-                c.key,
-                c.value,
-                desired.show()
-            )),
-            Err(e) => {
-                failed = true;
-                done.push(format!("FAILED HKCU\\{}\\{}: {e}", c.key, c.value));
+    struct Release(Owned);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            // SAFETY: the acquiring thread releases its own mutex.
+            unsafe {
+                let _ = windows::Win32::System::Threading::ReleaseMutex(self.0.raw());
             }
         }
     }
-    if failed { Err(done.join("
-")) } else { Ok(done) }
+    let _held = Release(mutex);
+    work()
+}
+
+fn restore_intent(backup: &Path) -> PathBuf {
+    backup.with_extension("restore")
+}
+
+fn publish_once(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp = path.with_extension(format!("new-{}-{stamp}", std::process::id()));
+    let mut created = false;
+    let result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
+        created = true;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        let from: Vec<u16> = temp.as_os_str().encode_wide().chain([0]).collect();
+        let to: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the paths are terminated. Without REPLACE_EXISTING this cannot overwrite a backup.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(|e| e.to_string())
+    })();
+    if created && result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn exists(path: &Path) -> Result<bool, String> {
+    path.try_exists().map_err(|error| error.to_string())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(super) fn reconcile(
+    backup: &Path,
+    enabled: bool,
+    explicit: bool,
+) -> Result<Vec<String>, String> {
+    let intent = restore_intent(backup);
+    if enabled && explicit {
+        // Finish an interrupted restore before accepting a new takeover.
+        if exists(&intent)? {
+            restore_locked(backup)?;
+        }
+        remove_if_present(&intent)?;
+    } else if !enabled || exists(&intent)? {
+        return restore_locked(backup);
+    }
+    fs::create_dir_all(backup.parent().unwrap()).map_err(|error| error.to_string())?;
+    if !exists(backup)? {
+        let original = takeover::plan_apply(&current())?;
+        let applied = planned(&original);
+        if original
+            .iter()
+            .zip(&applied)
+            .all(|(old, new)| old.old == new.old)
+        {
+            return Ok(Vec::new());
+        }
+        publish_once(backup, encode_backup(&original, &applied).as_bytes())?;
+    }
+    let (old, applied) = read_plan(backup)?;
+    modify_owned(&old, &applied, false)
+}
+
+fn planned(original: &[Saved]) -> Vec<Saved> {
+    original
+        .iter()
+        .map(|item| Saved {
+            key: item.key.clone(),
+            value: item.value.clone(),
+            old: desired_takeover(&change_for(item), Some(&item.old)),
+        })
+        .collect()
+}
+
+fn encode_backup(original: &[Saved], applied: &[Saved]) -> String {
+    let mut text = takeover::write_backup(original);
+    for line in takeover::write_backup(applied).lines() {
+        text.push_str("# applied\t");
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
+}
+
+fn read_plan(backup: &Path) -> Result<(Vec<Saved>, Vec<Saved>), String> {
+    let text = fs::read_to_string(backup).map_err(|error| error.to_string())?;
+    decode_plan(&text)
+}
+
+fn decode_plan(text: &str) -> Result<(Vec<Saved>, Vec<Saved>), String> {
+    let (original, bad) = takeover::read_backup(text);
+    if !bad.is_empty() || !takeover::complete_backup(&original) {
+        return Err("The original Windows settings backup is damaged".into());
+    }
+    let lines: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# applied\t"))
+        .collect();
+    if lines.is_empty() {
+        let applied = planned(&original);
+        if applied.iter().any(|item| item.old != change_for(item).new) {
+            return Err("The legacy backup does not identify the applied values. Registry settings were kept.".into());
+        }
+        return Ok((original, applied));
+    }
+    let (applied, bad) = takeover::read_backup(&lines.join("\n"));
+    if !bad.is_empty() || !takeover::complete_backup(&applied) {
+        return Err("The applied values in the Windows settings backup are damaged".into());
+    }
+    Ok((original, applied))
+}
+
+fn owned_write(current: &Val, expected: &Val, target: &Val) -> Result<bool, String> {
+    if current == target {
+        return Ok(false);
+    }
+    if current == expected {
+        return Ok(true);
+    }
+    Err("changed outside mdcap; kept the current value".into())
+}
+
+fn change_for(item: &Saved) -> takeover::Change {
+    takeover::changes()
+        .into_iter()
+        .find(|change| change.key == item.key && change.value == item.value)
+        .expect("backup must describe known Windows settings")
+}
+
+fn modify_owned(old: &[Saved], applied: &[Saved], restoring: bool) -> Result<Vec<String>, String> {
+    let mut done = Vec::new();
+    let mut problems = Vec::new();
+    for item in old {
+        let target_value = &applied
+            .iter()
+            .find(|value| value.key == item.key && value.value == item.value)
+            .expect("verified registry plan")
+            .old;
+        let (expected, target) = if restoring {
+            (target_value, &item.old)
+        } else {
+            (&item.old, target_value)
+        };
+        let result = (|| -> Result<bool, String> {
+            let current = read(&item.key, &item.value)?;
+            if !owned_write(&current, expected, target)? {
+                return Ok(false);
+            }
+            write(&item.key, &item.value, target)?;
+            if &read(&item.key, &item.value)? != target {
+                return Err("registry value did not verify".into());
+            }
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => done.push(format!("{} = {}", item.value, target.show())),
+            Ok(false) => {}
+            Err(error) => problems.push(format!("{}: {error}", item.value)),
+        }
+    }
+    if problems.is_empty() {
+        Ok(done)
+    } else {
+        done.extend(problems);
+        Err(done.join("\n"))
+    }
+}
+
+fn restore_locked(backup: &Path) -> Result<Vec<String>, String> {
+    fs::create_dir_all(backup.parent().unwrap()).map_err(|error| error.to_string())?;
+    let intent = restore_intent(backup);
+    if exists(&intent)? {
+        if fs::read(&intent).map_err(|error| error.to_string())? != b"restore\n" {
+            return Err("The Windows restore intent is damaged".into());
+        }
+    } else {
+        publish_once(&intent, b"restore\n")?;
+    }
+    if !exists(backup)? {
+        return Ok(Vec::new());
+    }
+    let (old, applied) = read_plan(backup)?;
+    let result = modify_owned(&old, &applied, true)?;
+    remove_if_present(backup)?;
+    // Keep the intent until a later explicit enable so an older saved preference
+    // cannot reapply takeover between a registry restore and a settings-file write.
+    Ok(result)
+}
+
+pub(super) fn resume_restore(backup: &Path) -> Result<(), String> {
+    with_profile_lock(|| {
+        if exists(&restore_intent(backup))? && exists(backup)? {
+            restore_locked(backup)?;
+        }
+        Ok(())
+    })
+}
+
+/// Explicit maintenance operations use the same profile lock as the resident.
+pub fn apply(backup: &Path) -> Result<Vec<String>, String> {
+    with_profile_lock(|| reconcile(backup, true, true))
+}
+
+pub fn restore(backup: &Path) -> Result<Vec<String>, String> {
+    with_profile_lock(|| reconcile(backup, false, true))
+}
+
+pub fn windows_keys_state() -> Result<bool, String> {
+    with_profile_lock(|| {
+        let backup = super::backup_path();
+        if exists(&restore_intent(&backup))? && exists(&backup)? {
+            return Err("Restore incomplete or a registry value changed outside mdcap. Retry to check again.".into());
+        }
+        if exists(&backup)? {
+            let (_, applied) = read_plan(&backup)?;
+            for item in applied {
+                if read(&item.key, &item.value)? != item.old {
+                    return Err(format!(
+                        "{} differs from the applied value. Retry to check the registry.",
+                        item.value
+                    ));
+                }
+            }
+            return Ok(true);
+        }
+        let values = current().into_iter().collect::<Result<Vec<_>, _>>()?;
+        Ok(takeover::changes()
+            .iter()
+            .zip(&values)
+            .all(|(change, value)| takeover_matches(change, value)))
+    })
+}
+
+pub fn startup_state() -> Result<bool, String> {
+    with_profile_lock(
+        || match read(r"Software\Microsoft\Windows\CurrentVersion\Run", "mdcap")? {
+            Val::Absent => Ok(false),
+            Val::Sz(value) => {
+                let expected = std::env::current_exe()
+                    .map_err(|error| error.to_string())?
+                    .with_file_name("mdcap.exe");
+                if value
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case(&expected.to_string_lossy())
+                {
+                    Ok(true)
+                } else {
+                    Err("The Run entry points to a different command".into())
+                }
+            }
+            _ => Err("The mdcap Run entry has an unexpected type".into()),
+        },
+    )
 }
 
 /// Preserve any other Explorer shortcuts the user had already disabled.
@@ -175,41 +466,6 @@ pub fn saved(backup: &Path) -> Result<Vec<Saved>, String> {
     Ok(saved)
 }
 
-/// Write the saved values back and remove the backup when all of them were written.
-pub fn restore(backup: &Path) -> Result<Vec<String>, String> {
-    let saved = saved(backup)?;
-    let mut done = Vec::new();
-    let mut failed = false;
-    for s in &saved {
-        let restored = write(&s.key, &s.value, &s.old).and_then(|()| {
-            if read(&s.key, &s.value).ok().as_ref() == Some(&s.old) {
-                Ok(())
-            } else {
-                Err("restored value did not verify".into())
-            }
-        });
-        match restored {
-            Ok(()) => done.push(format!(
-                "restored HKCU\\{}\\{} = {}",
-                s.key,
-                s.value,
-                s.old.show()
-            )),
-            Err(e) => {
-                failed = true;
-                done.push(format!("FAILED HKCU\\{}\\{}: {e}", s.key, s.value));
-            }
-        }
-    }
-    if failed {
-        return Err(done.join("\n"));
-    }
-    std::fs::remove_file(backup).map_err(|error| {
-        format!("The Windows keys were restored, but the backup {} could not be removed: {error}", backup.display())
-    })?;
-    Ok(done)
-}
-
 /// End the shell's Explorer process and make sure a new one starts.
 ///
 /// Windows normally starts the shell again by itself; if no shell window is back after three
@@ -239,4 +495,28 @@ pub fn restart_explorer() -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_original_and_exact_applied_values_survive_interrupted_registry_work() {
+        let old = takeover::plan_apply(&[Ok(Val::Sz("X".into())), Ok(Val::Dword(1))]).unwrap();
+        let applied = planned(&old);
+        let (before, after) = decode_plan(&encode_backup(&old, &applied)).unwrap();
+        assert_eq!(before, old);
+        assert_eq!(after, applied);
+        assert_eq!(after[0].old, Val::Sz("XSR".into()));
+        assert_eq!(
+            owned_write(&after[0].old, &after[0].old, &before[0].old),
+            Ok(true)
+        );
+        assert_eq!(
+            owned_write(&before[0].old, &after[0].old, &before[0].old),
+            Ok(false)
+        );
+        assert!(owned_write(&Val::Sz("XSRY".into()), &after[0].old, &before[0].old).is_err());
+    }
 }
