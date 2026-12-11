@@ -38,7 +38,11 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   three times in regression. It verifies that the system mix contains the
   selected descendant's 250 Hz tone and the unrelated 1,000 Hz interferer in
   the same click-relative interval examined in the saved track. It checks at
-  least 35 dB of rejection and R15's ±20 ms post-resume A/V limit. The selected
+  least 35 dB of rejection and the ±20 ms post-resume A/V limit against the click's
+  stamp in the test's own process-loopback tap (the clock the recorder places sound
+  by). It prints the click's system- and process-loopback stamps against the
+  render clock and a `REVIEW:` line if the clip is more than 20 ms from the render
+  clock, which on an endpoint with a large stamp offset no recorder can avoid. The selected
   root then exits while its renderer keeps playing a 400 Hz tone for 1.5 s: the
   clip must contain that tone before the exit and be quiet for a measured
   interval from 50 ms after it, while the system mix still contains the tone in

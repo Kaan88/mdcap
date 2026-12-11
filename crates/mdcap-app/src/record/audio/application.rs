@@ -27,8 +27,6 @@ pub(in super::super) type Choice = Box<dyn FnOnce() -> Result<ApplicationIdentit
 const TICK: Duration = Duration::from_millis(20);
 /// How often a paused worker empties the capture ring.
 const PAUSED_TICK: Duration = Duration::from_millis(100);
-/// A stamp this far after its delivery cannot be the packet's capture time.
-const FUTURE_STAMP: i64 = 200_000;
 
 fn hns(duration: Duration) -> i64 {
     (duration.as_nanos() / 100) as i64
@@ -246,7 +244,10 @@ impl AppTrack {
             let stamp = packet
                 .qpc
                 .and_then(|stamp| i64::try_from(stamp).ok())
-                .filter(|&stamp| stamp <= now + FUTURE_STAMP);
+                // A stamp can lead its delivery: an endpoint stamps a packet with the time
+                // its sound reaches the output, up to its buffer later (20 ms on a laptop's
+                // Realtek output). Beyond the delivery window it is not a capture time.
+                .filter(|&stamp| stamp <= now + self.window);
             self.bad_stamps += u64::from(packet.qpc.is_some() && stamp.is_none());
             let (target, skip) = match stamp {
                 Some(stamp) if stamp + length <= self.epoch => {
@@ -732,6 +733,23 @@ mod tests {
             first <= 2 && last.abs_diff(13 * 480) <= 2,
             "{first}..{last}"
         );
+    }
+
+    /// Laptop run D: the endpoint's loopback stamps lead delivery by 10 to 20 ms. Such
+    /// stamps are the sound's time and place it; they are not bad stamps.
+    #[test]
+    fn stamps_that_lead_delivery_within_the_window_place_the_sound() {
+        let mut pcm = Pcm::new();
+        for i in 0..40i64 {
+            // Each packet is delivered 35 ms before its stamped start.
+            let stamp = GATE + 1_000_000 + i * 100_000;
+            pcm.captured(vec![packet(Some(stamp), 0.5)], stamp - 350_000, u64::MAX);
+        }
+        pcm.seal(30_720);
+        assert_eq!(pcm.track.bad_stamps, 0);
+        let (first, last) = pcm.sounding(0.25);
+        assert!(first.abs_diff(4_800) <= 2, "sound starts at {first}");
+        assert!(last.abs_diff(4_800 + 40 * 480) <= 2, "sound ends at {last}");
     }
 
     #[test]
