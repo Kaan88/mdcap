@@ -1968,6 +1968,21 @@ fn needs_delivery_pixels(saving: bool, copying: bool, exact: bool) -> bool {
     saving || copying || exact
 }
 
+/// Copy as file: stage the verified picture in the handoff area and name it on the
+/// clipboard. The staged file stays pinned until the clipboard names it; from then on the
+/// sweeper sees it advertised. On failure: whether the clipboard was busy, and why.
+fn copy_as_file(
+    root: &Path,
+    prepared: &mdcap_library::annotations::VerifiedOutput,
+    send_clipboard: &impl Fn(&[(mdcap_clip::FormatId, Vec<u8>)]) -> Result<(), ClipboardError>,
+) -> Result<(), (bool, String)> {
+    let staged = mdcap_library::handoff::stage(root, prepared, &crate::annotation::advertised)
+        .map_err(|error| (false, error.to_string()))?;
+    let formats = crate::annotation::file_formats(staged.path()).map_err(|error| (false, error))?;
+    send_clipboard(&formats)
+        .map_err(|error| (matches!(error, ClipboardError::Busy(_)), error.to_string()))
+}
+
 fn picked(
     action: Action,
     user_cancel: bool,
@@ -3406,22 +3421,40 @@ fn write_shot(
                     notified = Some(confirmed.elapsed().as_micros());
                     wake.post();
                 }
-                if copying_file && export.is_some() {
-                    // Pinned until the clipboard names it; from then on the sweeper sees it
-                    // advertised.
-                    let staged = mdcap_library::handoff::stage(
-                        root,
-                        &prepared,
-                        &crate::annotation::advertised,
-                    )?;
-                    match send_clipboard(&crate::annotation::file_formats(staged.path())?) {
+                if copying_file {
+                    // The file on the clipboard is staged in the handoff area, not taken from
+                    // the folder copy, so it does not depend on whether that copy was made.
+                    // Each outcome is reported; neither failure hides the other.
+                    let folder_failed = failure.is_some();
+                    match copy_as_file(root, &prepared, &send_clipboard) {
                         Ok(()) => {
-                            notice = "Copied as file".into();
-                            outcome = Outcome::CopiedAndSaved;
+                            notice = if folder_failed {
+                                "Copied as file. Folder save failed"
+                            } else {
+                                "Copied as file"
+                            }
+                            .into();
+                            outcome = if export.is_some() {
+                                Outcome::CopiedAndSaved
+                            } else {
+                                Outcome::Copied
+                            };
                         }
-                        Err(error) => {
-                            notice = "Clipboard busy".into();
-                            failure = Some(error.to_string());
+                        Err((busy, error)) => {
+                            notice = if folder_failed {
+                                "Copy as file and folder save failed"
+                            } else if busy {
+                                "Clipboard busy"
+                            } else {
+                                "Copy as file failed"
+                            }
+                            .into();
+                            failure = Some(match failure {
+                                Some(prior) => format!("{prior}. Copy as file failed: {error}"),
+                                None => {
+                                    format!("Saved to the library. Copy as file failed: {error}")
+                                }
+                            });
                         }
                     }
                 }
@@ -3778,6 +3811,211 @@ mod tests {
                 original
             );
         }
+    }
+
+    /// Runs one annotated Copy as file through `write_shot` with `options`, and returns the
+    /// report, the file the clipboard names and the expected PNG bytes.
+    fn copy_file_shot(
+        directory: &crate::annotation::TestDirectory,
+        options: &Options,
+        clipboard: Result<(), ClipboardError>,
+    ) -> (Report, Option<PathBuf>, Vec<u8>) {
+        use mdcap_clip::FormatId;
+        use mdcap_library::annotations::{self, Document, Geometry, Object};
+        let root = directory.path().join("library");
+        let bounds = Rect::new(0, 0, 40, 30);
+        let rect = Rect::new(4, 3, 30, 20);
+        let pixels = vec![0x0041_6a8c; bounds.w as usize * bounds.h as usize];
+        let fields = mdcap_model::names::Fields {
+            year: 2026,
+            month: 12,
+            day: 11,
+            ..Default::default()
+        };
+        let stored = mdcap_library::store(
+            &root,
+            &mdcap_library::Shot {
+                time_ms: 10,
+                fields: fields.clone(),
+                bounds,
+                pointer: None,
+                displays: "",
+                coverage: &[bounds],
+                cursor: None,
+            },
+            &pixels,
+        )
+        .unwrap();
+        let frozen = Frozen {
+            pixels: ShotPixels::Fixture(pixels.into()),
+            source: Default::default(),
+            bounds,
+            coverage: vec![bounds],
+            region_displays: vec![],
+            pointer: None,
+            displays: String::new(),
+            cursor: None,
+            windows: vec![],
+        };
+        let base = mdcap_library::picture(frozen.pixels.as_ref(), bounds, rect, &[rect]).unwrap();
+        let objects = Document {
+            crop: None,
+            objects: vec![Object {
+                colour: [20, 160, 40],
+                shape: Geometry::Line {
+                    from: [1., 1.],
+                    to: [25., 15.],
+                    width: 3.,
+                },
+            }],
+        };
+        let flat = annotations::composite(base.clone(), &objects).unwrap();
+        let want_png = mdcap_library::png(&flat).unwrap();
+        let now = Instant::now();
+        let clock = Clock::new().unwrap();
+        let (send, requests) = mpsc::channel();
+        let (preview, _) = mpsc::channel();
+        let (delivery, _) = mpsc::channel();
+        let mut pick = Pick {
+            action: Action::CopyFile,
+            user_cancel: false,
+            rect: Some(rect),
+            rounded: None,
+            window: None,
+            repeat: None,
+            picture: live::PickedPicture::Key,
+            objects,
+            snapshot: None,
+        };
+        pick.freeze(annotate::Snapshot {
+            rect,
+            rounded: None,
+            repeat: None,
+            coverage: vec![rect],
+            base,
+            rendered: Some(flat),
+            shown_rebuild: false,
+        });
+        send.send(Request::Pick(pick, now)).unwrap();
+        let worker = Worker {
+            requests,
+            notify_requests: std::sync::Weak::new(),
+            preview,
+            delivery,
+            wake: Wake::current(),
+            cancelled: Default::default(),
+            run_gpu: false,
+            initial_interest: hdr::Interest::Selection(vec![bounds]),
+            preview_cancel: Default::default(),
+            confirm_state: Default::default(),
+            gpu_flights: Default::default(),
+            clock,
+            key: clock.now(),
+        };
+        let commit = Commit {
+            stored,
+            fields,
+            durable_at: now,
+            durable_ms: 0,
+            coverage: vec![bounds],
+            warnings: vec![],
+        };
+        let named = std::cell::RefCell::new(None);
+        let clipboard = std::cell::RefCell::new(Some(clipboard));
+        let report = write_shot(
+            &root,
+            options,
+            &frozen,
+            worker,
+            &commit,
+            HeldStart::Decided(Ok(None)),
+            |formats| {
+                let (format, bytes) = &formats[0];
+                assert_eq!(*format, FormatId::HDrop);
+                let words: Vec<_> = bytes[20..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .take_while(|word| *word != 0)
+                    .collect();
+                let path = PathBuf::from(String::from_utf16(&words).unwrap());
+                // The file is there, with the previewed pixels, while the clipboard is set.
+                assert!(path.is_file());
+                *named.borrow_mut() = Some(path);
+                clipboard.borrow_mut().take().unwrap()
+            },
+        )
+        .unwrap();
+        (report, named.into_inner(), want_png)
+    }
+
+    #[test]
+    fn copy_as_file_stages_and_publishes_without_the_folder_copy() {
+        let outgoing = |directory: &crate::annotation::TestDirectory| {
+            directory
+                .path()
+                .join("library")
+                .join(mdcap_library::handoff::DIR)
+        };
+        // No folder copy is made (headless runs make none).
+        let directory = crate::annotation::TestDirectory::new("copy-file-no-folder");
+        let options = Options {
+            folder: Some(directory.path().join("exports")),
+            headless: true,
+            no_gpu: true,
+            ..Options::default()
+        };
+        let (report, named, want_png) = copy_file_shot(&directory, &options, Ok(()));
+        let named = named.expect("Copy as file published nothing without the folder copy");
+        assert_eq!(named.parent().unwrap(), outgoing(&directory));
+        assert_eq!(std::fs::read(&named).unwrap(), want_png);
+        assert_eq!(report.outcome, Outcome::Copied);
+        assert_eq!(report.notice, "Copied as file");
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        assert!(!directory.path().join("exports").exists());
+
+        // The folder copy fails: Copy as file still publishes, and the failure is reported.
+        let directory = crate::annotation::TestDirectory::new("copy-file-folder-fails");
+        let blocked = directory.path().join("exports");
+        std::fs::write(&blocked, b"a file where the folder should be").unwrap();
+        let options = Options {
+            folder: Some(blocked),
+            no_gpu: true,
+            ..Options::default()
+        };
+        let (report, named, want_png) = copy_file_shot(&directory, &options, Ok(()));
+        let named = named.expect("Copy as file published nothing after a failed folder copy");
+        assert_eq!(named.parent().unwrap(), outgoing(&directory));
+        assert_eq!(std::fs::read(&named).unwrap(), want_png);
+        assert_eq!(report.outcome, Outcome::Copied);
+        assert_eq!(report.notice, "Copied as file. Folder save failed");
+        let failure = report.failure.unwrap();
+        assert!(failure.contains("Folder copy failed"), "{failure}");
+
+        // Both fail: each failure is in the report.
+        let directory = crate::annotation::TestDirectory::new("copy-file-both-fail");
+        let blocked = directory.path().join("exports");
+        std::fs::write(&blocked, b"a file where the folder should be").unwrap();
+        let options = Options {
+            folder: Some(blocked),
+            no_gpu: true,
+            ..Options::default()
+        };
+        let (report, named, _) = copy_file_shot(
+            &directory,
+            &options,
+            Err(ClipboardError::Busy("another program".into())),
+        );
+        assert!(named.is_some());
+        assert_eq!(report.outcome, Outcome::Saved);
+        assert_eq!(report.notice, "Copy as file and folder save failed");
+        let failure = report.failure.unwrap();
+        assert!(
+            failure.contains("Folder copy failed") && failure.contains("Copy as file failed"),
+            "{failure}"
+        );
     }
 
     #[test]
