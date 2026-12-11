@@ -2,7 +2,9 @@ use std::ops::Range;
 
 use mdcap_proto::codec::{MAX_ANIMATION_MS, MAX_FRAMES};
 
-use crate::{Error, RgbaImage};
+use crate::{Error, RgbaImage, linear_to_srgb, srgb_to_linear_table};
+
+const MIN_DELAY_MS: u64 = 11;
 
 /// A decoded presentation frame. Timestamps must be strictly increasing.
 #[derive(Debug, Clone, Copy)]
@@ -13,7 +15,7 @@ pub struct DecodedFrame<'a> {
 
 #[derive(Debug, Clone)]
 pub struct AnimationOptions {
-    /// Half-open range on the frames' presentation timeline, in milliseconds.
+    /// Half-open range on the frames' presentation timeline, at least 11 milliseconds.
     pub range_ms: Range<u64>,
     /// Cadence from the start of the range, 1–30 frames per second.
     pub fps: u8,
@@ -37,7 +39,7 @@ pub(crate) fn plan(frames: &[DecodedFrame<'_>], options: &AnimationOptions) -> R
         .end
         .checked_sub(range.start)
         .ok_or(Error::InvalidInput)?;
-    if duration == 0
+    if duration < MIN_DELAY_MS
         || duration > u64::from(MAX_ANIMATION_MS)
         || !(1..=30).contains(&options.fps)
         || !(1..=100).contains(&options.quality)
@@ -63,6 +65,11 @@ pub(crate) fn plan(frames: &[DecodedFrame<'_>], options: &AnimationOptions) -> R
     for tick in 0..(duration * cadence).div_ceil(1000) {
         let offset = tick * 1000 / cadence;
         let end = ((tick + 1) * 1000 / cadence).min(duration);
+        // Players may clamp 1–10 ms delays. Hold the previous frame through this tail.
+        if end - offset < MIN_DELAY_MS {
+            selected.last_mut().unwrap().1 += (end - offset) as u32;
+            break;
+        }
         while index + 1 < frames.len() && frames[index + 1].pts_ms <= range.start + offset {
             index += 1;
         }
@@ -111,6 +118,7 @@ pub(crate) fn scale(
         output.copy_from_slice(image.pixels);
         return Ok(());
     }
+    let linear = srgb_to_linear_table();
     for (y, row) in output.chunks_exact_mut(width as usize * 4).enumerate() {
         check()?;
         let y = y as u32;
@@ -120,7 +128,7 @@ pub(crate) fn scale(
             let x = x as u32;
             let left = x * image.width / width;
             let right = (x + 1) * image.width / width;
-            let mut sum = [0u64; 3];
+            let mut sum = [0.0f64; 3];
             let mut alpha = 0u64;
             for sy in top..bottom {
                 let start = ((sy * image.width + left) * 4) as usize;
@@ -129,14 +137,18 @@ pub(crate) fn scale(
                     let a = u64::from(source[3]);
                     alpha += a;
                     for (total, channel) in sum.iter_mut().zip(&source[..3]) {
-                        *total += u64::from(*channel) * a;
+                        *total += f64::from(linear[*channel as usize]) * a as f64;
                     }
                 }
             }
             let count = u64::from((bottom - top) * (right - left));
             pixel[3] = ((alpha + count / 2) / count) as u8;
             for (channel, total) in pixel[..3].iter_mut().zip(sum) {
-                *channel = (total + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
+                *channel = if alpha == 0 {
+                    0
+                } else {
+                    linear_to_srgb((total / alpha as f64) as f32)
+                };
             }
         }
     }

@@ -13,6 +13,7 @@ if ((Test-Path Env:RUSTFLAGS) -or (Test-Path Env:CARGO_ENCODED_RUSTFLAGS)) {
     throw 'Unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS so Cargo uses the release CRT settings.'
 }
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'release-imports.ps1')
 Push-Location $root
 try {
     $cargo = Get-Content -LiteralPath Cargo.toml -Raw
@@ -62,6 +63,7 @@ try {
             }
         }
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)." }
+    & (Join-Path $PSScriptRoot 'third-party-notices.ps1') -Check
 
     $executables = @(foreach ($name in 'mdcap', 'mdcap-app') {
         if (-not $artifactPaths.ContainsKey($name)) { throw "Cargo did not report $name.exe." }
@@ -89,10 +91,8 @@ try {
         $dlls = @($imports | ForEach-Object {
             if ($_ -match '^\s*([\w.-]+\.dll)\s*$') { $Matches[1] }
         })
-        if ($dlls.Count -eq 0) { throw "No PE imports were parsed for $exe." }
-        $crt = @($dlls -match '^(?:VCRUNTIME140.*|api-ms-win-crt-.*|ucrtbase|MSVCP140.*)\.dll$')
-        if ($crt.Count) { throw "$exe imports dynamic CRT DLLs ($($crt -join ', '))." }
-        Write-Host "$($file.Name) passed the static CRT import check ($($dlls.Count) DLLs)."
+        Assert-MdcapReleaseImports $file.Name $dlls
+        Write-Host "$($file.Name) passed the release import check ($($dlls.Count) Windows DLLs)."
     }
 
     $setupName = "mdcap-Setup-$Version.exe"
@@ -103,7 +103,7 @@ try {
         "/O$(Join-Path $root $stage)" $installerScript
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)." }
     Copy-Item -LiteralPath $notesSource -Destination "$stage/$notesName" -Force
-    Compress-Archive -LiteralPath ($executables + 'packaging/windows/portable/README.txt') `
+    Compress-Archive -LiteralPath ($executables + 'packaging/windows/portable/README.txt' + 'THIRD-PARTY-NOTICES.txt') `
         -DestinationPath "$stage/$zipName" -CompressionLevel Optimal -Force
 
     $files = @(@{

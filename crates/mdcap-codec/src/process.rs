@@ -1,14 +1,14 @@
 //! Windows process and shared-memory edge of the codec protocol.
 
 use std::{
+    fs::File,
     io::{self, Read},
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::{ffi::OsStrExt, io::FromRawHandle},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -19,11 +19,18 @@ use mdcap_proto::codec::{self, Codec, Request};
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+            CloseHandle, DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, ERROR_BROKEN_PIPE,
+            ERROR_NO_DATA, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+            SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        Security::SECURITY_ATTRIBUTES,
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile,
         },
         System::{
             JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+                CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
                 JOB_OBJECT_LIMIT_PROCESS_TIME, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -32,16 +39,27 @@ use windows::{
                 CreateFileMappingW, FILE_MAP, FILE_MAP_READ, FILE_MAP_WRITE,
                 MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
             },
-            Threading::{CREATE_NO_WINDOW, GetCurrentProcess},
+            Pipes::{CreateNamedPipeW, CreatePipe, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS},
+            Threading::{
+                CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
+                EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
+                InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+                UpdateProcThreadAttribute, WaitForSingleObject,
+            },
         },
     },
-    core::PCWSTR,
+    core::{PCWSTR, PWSTR},
 };
 
 use crate::{Error, RgbaImage, animation, local_encode, output_limit, validate};
 
 const WALL_LIMIT: Duration = Duration::from_secs(45);
 const PROCESS_CPU_100NS: i64 = 30 * 10_000_000;
+// Wide AVIF encodes colour and alpha in parallel, so CPU seconds can greatly
+// exceed elapsed seconds. The same wall deadline applies to every codec.
+const AVIF_CPU_100NS: i64 = 120 * 10_000_000;
 const PROCESS_COMMIT_LIMIT: usize = 1024 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -191,6 +209,10 @@ impl<'a> Budget<'a> {
         }
     }
 
+    fn poll_interval(&self) -> Duration {
+        POLL_INTERVAL.min(self.deadline.saturating_duration_since(Instant::now()))
+    }
+
     fn check(&self) -> Result<(), Error> {
         self.cancellation.check()?;
         if Instant::now() >= self.deadline {
@@ -221,87 +243,279 @@ fn attempt(
     mut request: Request,
     section: &Section,
     budget: &Budget<'_>,
-    mut command: Command,
+    command: Command,
 ) -> Result<Vec<u8>, Error> {
-    let job = job()?;
-    let child = command
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(Error::Helper)?;
-    let mut running = Running { child, job };
-    let process = HANDLE(running.child.as_raw_handle());
-    // SAFETY: both handles live through this call. The child waits for the request
-    // on stdin, so no encoder runs until the process has been placed in its job.
-    unsafe { AssignProcessToJobObject(running.job.0, process) }.map_err(os_error)?;
-    request.section = section.duplicate_into(process)?;
-    let stdin = running.child.stdin.take().unwrap();
-    // One header fits in an empty pipe, even if the child has not started reading.
+    let job = job(request.codec)?;
+    let (process, stdin, stdout) = launch(&command, &job)?;
+    budget.check()?;
+    request.section = section.duplicate_into(process.0)?;
+    // The single 32-byte header fits into an empty pipe. The write owns and closes stdin.
     request.write(stdin).map_err(Error::Helper)?;
-    let mut stdout = running.child.stdout.take().unwrap();
-    let (send, receive) = mpsc::sync_channel(1);
-    let reader = thread::Builder::new()
-        .name("codec reply".into())
-        .spawn(move || {
-            let reply = codec::read_reply(&mut stdout, request.max_output).and_then(|reply| {
-                if stdout.read(&mut [0; 1])? == 0 {
-                    Ok(reply)
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "extra bytes after codec reply",
-                    ))
-                }
-            });
-            let _ = send.send(reply);
-        })
-        .map_err(Error::Helper)?;
-
-    let reply = loop {
-        if let Err(error) = budget.check() {
-            break Err(error);
-        }
-        let wait = POLL_INTERVAL.min(budget.deadline.saturating_duration_since(Instant::now()));
-        match receive.recv_timeout(wait) {
-            Ok(reply) => break budget.check().and_then(|()| reply.map_err(Error::Helper)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break Err(Error::Helper(io::Error::other("codec reply reader exited")));
-            }
-        }
+    let mut reader = ReplyPipe {
+        pipe: &stdout,
+        budget,
     };
-
-    // A verified reply includes EOF. Check the worker's status under the same deadline.
-    let result = reply.and_then(|result| {
-        loop {
-            budget.check()?;
-            if let Some(status) = running.child.try_wait().map_err(Error::Helper)? {
-                return if status.success() {
-                    result.map_err(Error::from)
-                } else {
-                    Err(Error::Helper(io::Error::other(format!(
-                        "codec process exited with {status}"
-                    ))))
-                };
-            }
-            thread::sleep(
-                POLL_INTERVAL.min(budget.deadline.saturating_duration_since(Instant::now())),
-            );
+    let reply = codec::read_reply(&mut reader, request.max_output).and_then(|result| {
+        if reader.read(&mut [0; 1])? == 0 {
+            Ok(result)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "extra bytes after codec reply",
+            ))
         }
     });
-    // Termination releases the inherited pipe on error before joining the reader.
-    drop(running);
-    let _ = reader.join();
-    result
+    // The nonblocking reader may have returned because the shared budget expired.
+    budget.check()?;
+    if let Err(error) = &reply
+        && error.kind() != io::ErrorKind::UnexpectedEof
+    {
+        return Err(Error::Helper(reply.unwrap_err()));
+    }
+    loop {
+        budget.check()?;
+        // SAFETY: the process handle is owned and remains open.
+        match unsafe { WaitForSingleObject(process.0, 0) } {
+            WAIT_OBJECT_0 => break,
+            WAIT_TIMEOUT => thread::sleep(budget.poll_interval()),
+            _ => return Err(Error::Helper(io::Error::last_os_error())),
+        }
+    }
+    let mut code = 0;
+    // SAFETY: this process has exited, and the output pointer remains valid.
+    unsafe { GetExitCodeProcess(process.0, &mut code) }.map_err(os_error)?;
+    if code != 0 {
+        return Err(Error::Helper(io::Error::other(format!(
+            "codec process exited with {code:#010x}"
+        ))));
+    }
+    let bytes = reply.map_err(Error::Helper)?.map_err(Error::from)?;
+    super::validate_output::check(request, &bytes).map_err(Error::Helper)?;
+    budget.check()?;
+    Ok(bytes)
+}
+
+/// PIPE_NOWAIT guarantees that a read cannot keep us waiting on a stray writer.
+struct ReplyPipe<'a> {
+    pipe: &'a Handle,
+    budget: &'a Budget<'a>,
+}
+
+impl Read for ReplyPipe<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            self.budget.check().map_err(io::Error::other)?;
+            let mut received = 0;
+            // SAFETY: a synchronous read into a live slice from our nonblocking pipe.
+            match unsafe { ReadFile(self.pipe.0, Some(buffer), Some(&mut received), None) } {
+                Ok(()) => return Ok(received as usize),
+                Err(err) if err.code() == ERROR_BROKEN_PIPE.to_hresult() => return Ok(0),
+                Err(err) if err.code() == ERROR_NO_DATA.to_hresult() => {
+                    thread::sleep(self.budget.poll_interval());
+                }
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+    }
+}
+
+static PIPE_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn reply_pipe(inherit: &SECURITY_ATTRIBUTES) -> Result<(Handle, Handle), Error> {
+    let name: Vec<u16> = format!(
+        r"\\.\pipe\mdcap-codec-{}-{}",
+        std::process::id(),
+        PIPE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    // SAFETY: name and attributes live through both calls, and each successful handle is owned.
+    unsafe {
+        let server = CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_INBOUND.0 | FILE_FLAG_FIRST_PIPE_INSTANCE.0),
+            PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            0,
+            64 * 1024,
+            0,
+            None,
+        );
+        if server.is_invalid() {
+            return Err(Error::Helper(io::Error::last_os_error()));
+        }
+        let server = Handle(server);
+        let writer = open_output(PCWSTR(name.as_ptr()), inherit)?;
+        Ok((server, writer))
+    }
+}
+
+fn open_output(name: PCWSTR, inherit: &SECURITY_ATTRIBUTES) -> Result<Handle, Error> {
+    // SAFETY: the callers supply a live nul-terminated name and inheritance descriptor.
+    unsafe {
+        CreateFileW(
+            name,
+            GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Some(inherit),
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }
+    .map(Handle)
+    .map_err(os_error)
+}
+
+fn launch(command: &Command, job: &Handle) -> Result<(Handle, File, Handle), Error> {
+    let inherit = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        bInheritHandle: true.into(),
+        ..Default::default()
+    };
+    let mut child_in = HANDLE::default();
+    let mut parent_in = HANDLE::default();
+    // SAFETY: both output pointers and the security attributes are valid.
+    unsafe { CreatePipe(&mut child_in, &mut parent_in, Some(&inherit), 0) }.map_err(os_error)?;
+    let child_in = Handle(child_in);
+    // SAFETY: ownership of the successful write handle passes to File.
+    let parent_in = unsafe { File::from_raw_handle(parent_in.0) };
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: this file remains open and must never be inherited by another process.
+    unsafe {
+        SetHandleInformation(
+            HANDLE(parent_in.as_raw_handle()),
+            HANDLE_FLAG_INHERIT.0,
+            Default::default(),
+        )
+    }
+    .map_err(os_error)?;
+
+    let (parent_out, child_out) = reply_pipe(&inherit)?;
+    let nul = windows::core::w!("NUL");
+    let child_err = open_output(nul, &inherit)?;
+    let handles = [child_in.0, child_out.0, child_err.0];
+    let jobs = [job.0];
+    let attributes = Attributes::new(&handles, &jobs)?;
+    let startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: size_of::<STARTUPINFOEXW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: handles[0],
+            hStdOutput: handles[1],
+            hStdError: handles[2],
+            ..Default::default()
+        },
+        lpAttributeList: attributes.list,
+    };
+    let app: Vec<u16> = command.get_program().encode_wide().chain(Some(0)).collect();
+    let mut line = Vec::new();
+    for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
+        if !line.is_empty() {
+            line.push(u16::from(b' '));
+        }
+        quote(arg, &mut line);
+    }
+    line.push(0);
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: valid argument buffers, explicit inherited handles, and job-at-creation.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(app.as_ptr()),
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            true,
+            CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+            None,
+            PCWSTR::null(),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    }
+    .map_err(os_error)?;
+    drop(Handle(info.hThread));
+    Ok((Handle(info.hProcess), parent_in, parent_out))
+}
+
+fn quote(arg: &std::ffi::OsStr, line: &mut Vec<u16>) {
+    let slash = u16::from(b'\\');
+    let quote = u16::from(b'"');
+    let mut slashes = 0;
+    line.push(quote);
+    for c in arg.encode_wide() {
+        if c == slash {
+            slashes += 1;
+            continue;
+        }
+        let count = if c == quote { slashes * 2 + 1 } else { slashes };
+        line.extend(std::iter::repeat_n(slash, count));
+        line.push(c);
+        slashes = 0;
+    }
+    line.extend(std::iter::repeat_n(slash, slashes * 2));
+    line.push(quote);
+}
+
+struct Attributes<'a> {
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _storage: Vec<usize>,
+    _handles: &'a [HANDLE],
+    _jobs: &'a [HANDLE],
+}
+
+impl<'a> Attributes<'a> {
+    fn new(handles: &'a [HANDLE], jobs: &'a [HANDLE]) -> Result<Self, Error> {
+        let mut bytes = 0;
+        // SAFETY: initialize suitably aligned memory. Attribute values remain borrowed
+        // throughout the list's lifetime. Drop deletes the list before freeing its storage.
+        unsafe {
+            let _ = InitializeProcThreadAttributeList(None, 2, None, &mut bytes);
+            let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+            InitializeProcThreadAttributeList(Some(list), 2, None, &mut bytes).map_err(os_error)?;
+            let attributes = Self {
+                list,
+                _storage: storage,
+                _handles: handles,
+                _jobs: jobs,
+            };
+            for (key, value) in [
+                (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles),
+                (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs),
+            ] {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    key as usize,
+                    Some(value.as_ptr().cast()),
+                    size_of_val(value),
+                    None,
+                    None,
+                )
+                .map_err(os_error)?;
+            }
+            Ok(attributes)
+        }
+    }
+}
+
+impl Drop for Attributes<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialized once in the owned allocation.
+        unsafe { DeleteProcThreadAttributeList(self.list) };
+    }
 }
 
 fn os_error(error: windows::core::Error) -> Error {
     Error::Helper(io::Error::from(error))
 }
 
-fn job() -> Result<Handle, Error> {
+fn job(codec: Codec) -> Result<Handle, Error> {
     // SAFETY: unnamed, noninheritable job and an initialized limits structure.
     unsafe {
         let job = Handle(CreateJobObjectW(None, PCWSTR::null()).map_err(os_error)?);
@@ -311,7 +525,11 @@ fn job() -> Result<Handle, Error> {
             | JOB_OBJECT_LIMIT_PROCESS_TIME
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
-        limits.BasicLimitInformation.PerProcessUserTimeLimit = PROCESS_CPU_100NS;
+        limits.BasicLimitInformation.PerProcessUserTimeLimit = if codec == Codec::Avif {
+            AVIF_CPU_100NS
+        } else {
+            PROCESS_CPU_100NS
+        };
         limits.ProcessMemoryLimit = PROCESS_COMMIT_LIMIT;
         SetInformationJobObject(
             job.0,
@@ -321,19 +539,6 @@ fn job() -> Result<Handle, Error> {
         )
         .map_err(os_error)?;
         Ok(job)
-    }
-}
-
-struct Running {
-    child: Child,
-    job: Handle,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        // Also covers a child whose job assignment failed.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

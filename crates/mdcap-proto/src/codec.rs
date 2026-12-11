@@ -52,6 +52,7 @@ impl Request {
         if !(1..=100).contains(&self.quality)
             || !(1..=MAX_FRAMES).contains(&self.frames)
             || (self.codec != Codec::AnimatedWebP && self.frames != 1)
+            || (self.codec == Codec::Avif && self.lossless)
             || !(1..=MAX_OUTPUT_BYTES).contains(&self.max_output)
             || bytes > MAX_INPUT_BYTES
             || self.section == 0
@@ -196,5 +197,31 @@ mod tests {
         assert!(read_reply(&reply[..], 2).is_err());
         assert!(read_reply(&reply[..10], 3).is_err());
         assert_eq!(read_reply(&reply[..], 3).unwrap(), Ok(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn avif_request_cannot_enable_lossless_on_the_wire() {
+        let request = Request {
+            codec: Codec::Avif,
+            quality: 85,
+            lossless: false,
+            width: 65,
+            height: 49,
+            frames: 1,
+            max_output: 4096,
+            section: 12,
+        };
+        let mut header = Vec::new();
+        request.write(&mut header).unwrap();
+        header[6] = 1;
+        assert!(Request::read(&header[..]).is_err());
+        assert!(
+            Request {
+                lossless: true,
+                ..request
+            }
+            .write(Vec::new())
+            .is_err()
+        );
     }
 }

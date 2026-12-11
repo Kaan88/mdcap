@@ -888,7 +888,11 @@ about 2.5 MiB private with the icon registered, and 0 ms of processor time over 
 | `mdcap-app shot` | For one capture, then exits | The screen copy, the overlay, annotating in place, copy and save, the GPU step and the rebuild |
 | `mdcap-app ui` | Only while the main window is open | The main window: library, editor, trim, settings |
 | `mdcap-app record` | For one recording | Capture session, encoder, sound, muxer. Separate so that the interface dying cannot end a recording, and a driver fault in the encoder cannot take the resident program with it |
-| `mdcap-app codec` | On demand, exits when idle | WebP, AVIF and JPEG XL encoders, animated WebP, later a recognition model. The only place third-party encoder code runs |
+| `mdcap-app codec` | On demand, exits after each job | WebP, lossy AVIF and JPEG XL encoders, animated WebP, later a recognition model |
+
+Codec jobs process the user's captures. The helper boundary provides crash and resource isolation.
+The helper runs with the calling user's access to files, environment and network. PNG and JPEG
+encode in the calling process.
 
 **The standby child.** Decision of 2026-12-04, from S1. The resident keeps one `mdcap-app shot`
 started and asleep on an event, with no window, device or bitmap yet; measured at about 1.5 MiB

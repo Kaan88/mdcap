@@ -15,6 +15,8 @@ mod animation;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod process;
+#[cfg(windows)]
+mod validate_output;
 #[cfg(all(windows, feature = "worker"))]
 mod worker;
 
@@ -147,14 +149,7 @@ fn jpeg(
     use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
     let background = options.jpeg_background;
-    let linear = std::array::from_fn::<_, 256, _>(|i| {
-        let s = i as f32 / 255.0;
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    });
+    let linear = srgb_to_linear_table();
     let mut rgb = Vec::with_capacity(image.pixels.len() / 4 * 3);
     for pixel in image.pixels.as_chunks::<4>().0 {
         match pixel[3] {
@@ -165,12 +160,7 @@ fn jpeg(
                 for (foreground, background) in pixel[..3].iter().copied().zip(background) {
                     let light = linear[foreground as usize] * weight
                         + linear[background as usize] * (1.0 - weight);
-                    let srgb = if light <= 0.0031308 {
-                        light * 12.92
-                    } else {
-                        1.055 * light.powf(1.0 / 2.4) - 0.055
-                    };
-                    rgb.push((srgb * 255.0).round() as u8);
+                    rgb.push(linear_to_srgb(light));
                 }
             }
         }
@@ -196,6 +186,26 @@ fn jpeg(
             ColorType::Rgb,
         )
         .map_err(|_| Error::Encoding)
+}
+
+fn srgb_to_linear_table() -> [f32; 256] {
+    std::array::from_fn(|i| {
+        let s = i as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    })
+}
+
+fn linear_to_srgb(light: f32) -> u8 {
+    let srgb = if light <= 0.0031308 {
+        light * 12.92
+    } else {
+        1.055 * light.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round() as u8
 }
 
 struct CappedOutput {

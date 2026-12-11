@@ -32,8 +32,8 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject,
 };
 use windows::Win32::System::Pipes::{
     CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -42,10 +42,11 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, CreateEventW,
     CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -933,14 +934,32 @@ mod tests {
     #[test]
     fn dropping_a_running_process_leaves_it_running() {
         use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent,
         };
 
-        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32")
-            .join("cmd.exe");
-        let args = ["/D", "/Q", "/C", "ping", "-n", "3", "127.0.0.1"].map(String::from);
-        let process = Process::start(&shell, &args, Priority::Background, false).unwrap();
+        let token = format!("mdcap-process-fixture-{}", std::process::id());
+        let event = |phase| {
+            let name = wide(&format!(r"Local\{token}-{phase}"));
+            // SAFETY: the event name is nul-terminated and the handle is owned here.
+            Owned(unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())).unwrap() })
+        };
+        let ready = event("ready");
+        let release = event("release");
+        let mut args = [
+            "--exact",
+            "sys::child::tests::process_drop_fixture",
+            "--skip",
+            "",
+        ]
+        .map(String::from);
+        args[3] = token;
+        let process = Process::start(
+            &std::env::current_exe().unwrap(),
+            &args,
+            Priority::Normal,
+            false,
+        )
+        .unwrap();
         // SAFETY: the subprocess is ours and the returned observation handle is owned here.
         let watch = Owned(
             unsafe {
@@ -952,15 +971,45 @@ mod tests {
             }
             .unwrap(),
         );
+        // SAFETY: the child signals ready immediately before waiting for release.
+        assert_eq!(
+            unsafe { WaitForSingleObject(ready.raw(), 30_000) },
+            WAIT_OBJECT_0
+        );
         drop(process);
+        // SAFETY: the event stays owned until the child exits.
+        unsafe { SetEvent(release.raw()) }.unwrap();
         // SAFETY: the observation handle stays open through the wait and exit code query.
         assert_eq!(
-            unsafe { WaitForSingleObject(watch.raw(), 10_000) },
+            unsafe { WaitForSingleObject(watch.raw(), 30_000) },
             WAIT_OBJECT_0
         );
         let mut code = 0;
         unsafe { GetExitCodeProcess(watch.raw(), &mut code) }.unwrap();
         assert_eq!(code, 0, "dropping Process terminated the child");
+    }
+
+    #[test]
+    fn process_drop_fixture() {
+        use windows::Win32::System::Threading::{
+            EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+        };
+        let Some(token) = std::env::args().find(|arg| arg.starts_with("mdcap-process-fixture-"))
+        else {
+            return;
+        };
+        let ready = wide(&format!(r"Local\{token}-ready"));
+        let release = wide(&format!(r"Local\{token}-release"));
+        // SAFETY: names are nul-terminated and both opened handles stay live through use.
+        unsafe {
+            let ready =
+                Owned(OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ready.as_ptr())).unwrap());
+            let release = Owned(
+                OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(release.as_ptr())).unwrap(),
+            );
+            SetEvent(ready.raw()).unwrap();
+            assert_eq!(WaitForSingleObject(release.raw(), 30_000), WAIT_OBJECT_0);
+        }
     }
 
     #[test]

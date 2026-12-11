@@ -52,22 +52,29 @@ fn encode(request: Request, input: &[u8]) -> Result<Vec<u8>, Failure> {
 }
 
 fn avif(image: RgbaImage<'_>, request: Request) -> Result<Vec<u8>, Failure> {
-    let options = avifenc_rust::EncoderOptions {
-        quality: request.quality.min(99),
-        quality_alpha: 100,
-        speed: 9,
-        lossless: request.lossless,
-        ..Default::default()
-    };
-    avifenc_rust::encode_bytes(
-        &avifenc_rust::ImageBuffer {
-            width: image.width as usize,
-            height: image.height as usize,
-            rgba: image.pixels.to_vec(),
-        },
-        &options,
-    )
-    .map_err(|_| Failure::Encoding)
+    let pixels: Vec<_> = image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r, g, b, a]| ravif::RGBA8::new(r, g, b, a))
+        .collect();
+    // This entry point consumes SDR RGBA8. ravif also accepts native 10-bit
+    // planes. HDR export will need its own input contract and colour signaling.
+    ravif::Encoder::new()
+        .with_bit_depth(ravif::BitDepth::Eight)
+        .with_quality(f32::from(request.quality).min(99.0))
+        .with_alpha_quality(100.0)
+        .with_alpha_color_mode(ravif::AlphaColorMode::UnassociatedDirty)
+        .with_speed(10)
+        .with_num_threads(Some(4))
+        .encode_rgba(ravif::Img::new(
+            &pixels[..],
+            image.width as usize,
+            image.height as usize,
+        ))
+        .map(|encoded| encoded.avif_file)
+        .map_err(|_| Failure::Encoding)
 }
 
 fn jxl(image: RgbaImage<'_>, request: Request) -> Result<Vec<u8>, Failure> {

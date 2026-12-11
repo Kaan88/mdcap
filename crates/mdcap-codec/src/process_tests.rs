@@ -1,9 +1,12 @@
-use std::cell::Cell;
+use std::{cell::Cell, io::Write, sync::mpsc};
 
 use super::*;
 
 fn command(script: &str) -> Command {
-    let mut command = Command::new("powershell.exe");
+    let mut command = Command::new(
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+    );
     command.args([
         "-NoLogo",
         "-NoProfile",
@@ -26,7 +29,7 @@ const REPLY: &str = "
         $offset += $read
     }
     $out = [Console]::OpenStandardOutput()
-    $reply = [byte[]](77, 67, 1, 0, 0, 3, 0, 0, 0, 1, 2, 3)
+    $reply = [byte[]]({REPLY})
     $out.Write($reply, 0, $reply.Length)
     $out.Flush()
 ";
@@ -48,6 +51,11 @@ fn request() -> (Request, Section) {
 #[test]
 fn crash_restarts_the_worker_and_the_retry_returns_its_bytes() {
     let (request, section) = request();
+    let mut webp = Vec::new();
+    image_webp::WebPEncoder::new(&mut webp)
+        .encode(&[20, 30, 40, 128], 1, 1, image_webp::ColorType::Rgba8)
+        .unwrap();
+    let script = reply_script(&webp);
     let starts = Cell::new(0);
     let token = Cancellation::default();
     let result = exchange(
@@ -56,10 +64,10 @@ fn crash_restarts_the_worker_and_the_retry_returns_its_bytes() {
         &Budget::new(&token, Duration::from_secs(10)),
         || {
             starts.set(starts.get() + 1);
-            command(if starts.get() == 1 { CRASH } else { REPLY })
+            command(if starts.get() == 1 { CRASH } else { &script })
         },
     );
-    assert_eq!(result.unwrap(), [1, 2, 3]);
+    assert_eq!(result.unwrap(), webp);
     assert_eq!(starts.get(), 2);
 }
 
@@ -103,4 +111,124 @@ fn cancellation_stops_a_blocked_worker_and_does_not_retry() {
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
     });
     assert_eq!(starts.get(), 1);
+}
+
+fn reply_script(payload: &[u8]) -> String {
+    let mut frame = Vec::new();
+    codec::write_reply(&mut frame, Ok(payload)).unwrap();
+    let numbers = frame
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    REPLY.replace("{REPLY}", &numbers)
+}
+
+#[test]
+fn a_framed_three_byte_webp_never_reaches_the_caller() {
+    let (request, section) = request();
+    let cancellation = Cancellation::default();
+    let budget = Budget::new(&cancellation, Duration::from_secs(15));
+    let error = attempt(request, &section, &budget, command(&reply_script(b"WEB"))).unwrap_err();
+    assert!(
+        matches!(error, Error::Helper(ref cause) if cause.kind() == io::ErrorKind::InvalidData),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn partial_reply_cannot_wait_on_a_surviving_writer() {
+    let (pipe, writer) = reply_pipe(&SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        ..Default::default()
+    })
+    .unwrap();
+    let writer = std::mem::ManuallyDrop::new(writer);
+    // SAFETY: ownership of the handle transfers from ManuallyDrop to File.
+    let mut writer = unsafe { File::from_raw_handle(writer.0.0) };
+    writer.write_all(b"MC").unwrap();
+
+    let cancellation = Cancellation::default();
+    let budget = Budget::new(&cancellation, Duration::from_millis(75));
+    let mut reader = ReplyPipe {
+        pipe: &pipe,
+        budget: &budget,
+    };
+    assert!(codec::read_reply(&mut reader, 100).is_err());
+    assert!(matches!(budget.check(), Err(Error::TimedOut)));
+
+    let budget = Budget::new(&cancellation, Duration::from_secs(5));
+    let mut reader = ReplyPipe {
+        pipe: &pipe,
+        budget: &budget,
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(75));
+            cancellation.cancel();
+        });
+        assert!(codec::read_reply(&mut reader, 100).is_err());
+        assert!(matches!(budget.check(), Err(Error::Cancelled)));
+    });
+    drop(writer);
+}
+
+#[test]
+fn launch_assigns_job_at_creation_and_excludes_an_unrelated_inheritable_handle() {
+    use windows::Win32::{Foundation::GetHandleInformation, System::JobObjects::IsProcessInJob};
+    let inherit = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        bInheritHandle: true.into(),
+        ..Default::default()
+    };
+    let excluded = open_output(windows::core::w!("NUL"), &inherit).unwrap();
+    let job = job(Codec::WebP).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "process::tests::handle_probe_fixture", "--skip"]);
+    command.arg(format!(
+        "mdcap-codec-handle-probe-{}",
+        excluded.0.0 as usize
+    ));
+    let (process, mut stdin, _stdout) = launch(&command, &job).unwrap();
+    let mut in_job = windows::core::BOOL::default();
+    // SAFETY: handles and output pointer live through the query.
+    unsafe { IsProcessInJob(process.0, Some(job.0), &mut in_job) }.unwrap();
+    assert!(in_job.as_bool());
+    stdin.write_all(&[1]).unwrap();
+    drop(stdin);
+    // The fixture queries its own handle table before exiting.
+    // SAFETY: process remains owned.
+    assert_eq!(
+        unsafe { WaitForSingleObject(process.0, 15_000) },
+        WAIT_OBJECT_0
+    );
+    let mut status = 0;
+    // SAFETY: the process exited and the output pointer is live.
+    unsafe { GetExitCodeProcess(process.0, &mut status) }.unwrap();
+    assert_eq!(status, 0);
+
+    let mut flags = 0;
+    // SAFETY: the sentinel remains owned by the parent.
+    unsafe { GetHandleInformation(excluded.0, &mut flags) }.unwrap();
+    assert!(flags & HANDLE_FLAG_INHERIT.0 != 0);
+}
+
+#[test]
+fn handle_probe_fixture() {
+    use windows::Win32::Foundation::GetHandleInformation;
+    let Some(value) = std::env::args().find_map(|arg| {
+        arg.strip_prefix("mdcap-codec-handle-probe-")?
+            .parse::<usize>()
+            .ok()
+    }) else {
+        return;
+    };
+    std::io::stdin().read_exact(&mut [0]).unwrap();
+    let mut flags = 0;
+    // Handles created by the child may reuse an unoccupied slot. The sentinel
+    // is inheritable; a locally reused slot is harmless.
+    // SAFETY: Windows validates the numeric handle in this process's table.
+    if unsafe { GetHandleInformation(HANDLE(value as *mut _), &mut flags) }.is_ok() {
+        assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0);
+    }
 }

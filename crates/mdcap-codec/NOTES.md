@@ -10,33 +10,38 @@ the calling process. `mdcap-app codec --worker` handles WebP, AVIF, JPEG XL and 
 | --- | --- |
 | PNG | The workspace's existing pure-Rust `png` crate writes RGBA and an sRGB chunk. |
 | JPEG | `jpeg-encoder` 0.7.1 writes baseline JPEG in Rust, with 4:4:4 from quality 85 upward to preserve coloured UI detail and 4:2:0 below. The encoder composites against the chosen background in linear light. `moxcms` generates the embedded sRGB ICC profile. The exported JPEG is EXIF-free. |
-| WebP | `libwebp-sys2` 0.2 provides the reference encoder for both modes, with sharp chroma conversion in lossy mode and exact hidden RGB in lossless mode. Alpha uses lossless compression. A bounded writer receives C encoder output. The static feature uses vendored libwebp through Cargo's `cc` build script on the stock MSVC toolchain. Its build honors Rust's static CRT target feature. |
-| AVIF | `avifenc-rust` 0.1.2 uses rav1e for lossy colour and its Rust intra backend for exact RGB and alpha. Lossless colour uses the identity matrix and signals sRGB. The speed preset is 9. This crate supports true lossless coding alongside a pure-Rust, assembly-free build. |
+| WebP | `libwebp-sys2` 0.2 provides the reference encoder for both modes, with sharp chroma conversion in lossy mode, lossless alpha and exact hidden RGB in lossless mode. A bounded writer receives C encoder output. Cargo forces `VCPKGRS_NO_LIBWEBP=1` so MSVC builds use the locked vendored libwebp 1.5.0 with the static CRT. |
+| AVIF | `ravif` 0.13 uses rav1e for lossy colour and a separate auxiliary alpha item. The SDR request uses 8-bit output, speed 10, up to four threads per item, and maximum alpha quality. `ravif::Encoder::encode_raw_planes_10_bit` accepts native 10-bit input. HDR export will need its own input contract and explicit HDR colour signaling. |
 | JPEG XL | `jixel` 0.5.16 is pure Rust with permissive licensing. It supports Modular lossless and VarDCT lossy with lossless alpha. The helper uses its Fast preset and two threads. |
 
-Independent test decoders are `zune-jpeg`, `image-webp`, `avif-rust` with its decoder-only build,
-and `jxl-oxide`. PNG uses its existing crate's decoder.
+Independent test decoders are `zune-jpeg`, `image-webp`, `avif-decode` backed by the rav1d port of
+dav1d, and `jxl-oxide`. PNG uses its existing crate's decoder. NASM is required for the Windows
+dav1d-based tests. The release encoders build with the MSVC toolchain.
 
 ## Protocol and limits
 
 Each request starts one hidden worker, which exits after its reply. Its inherited pipes carry a
 32-byte versioned request and a length-prefixed reply. Pixels are in an unnamed, pagefile-backed
 section. The parent fills it, duplicates a read-only handle into the child and sends that handle
-in the request. There is no discoverable endpoint or temporary pixel file. Geometry, frame count,
-section length, duration and reply length are validated before use. Input is bounded to 128 MiB per
+in the request. Geometry, frame count, section length, duration and reply length are validated
+before use. The caller checks the returned format and container structure before returning bytes
+to the publication path. Input is bounded to 128 MiB per
 frame and 256 MiB total. Output is bounded to 128 MiB and the requested cap, whichever is smaller.
 
-Before transmitting the request, the caller puts the worker in a Windows Job Object with a
-1 GiB private commit limit, a 30-second process user-CPU limit, a single active process and
-kill-on-close. The 45-second wall deadline covers preparation, worker startup, the exchange and
-any retry. Cancellation and expiry terminate the worker. A crash, broken pipe or malformed reply
-permits one fresh process within the same deadline. A typed codec failure returns directly.
-The worker publishes no files.
+The worker starts inside a Windows Job Object with a 1 GiB private commit limit, a single active
+process and kill-on-close. The process user-CPU limit is 30 seconds for WebP and JPEG XL and
+120 seconds for AVIF to account for parallel colour and alpha. An explicit handle list limits
+inheritance to the three standard I/O handles. The caller polls the nonblocking reply pipe within
+the 45-second wall deadline, so a stray writer cannot hold up cancellation or expiry. A crash,
+broken pipe or malformed reply permits one fresh process within the same deadline. A typed codec
+failure returns directly. The boundary provides crash and resource isolation for user captures.
+The worker runs with the calling user's access to files, environment and network.
 
 Animated WebP takes decoded frames with ascending presentation timestamps on a millisecond
 timeline. At each cadence tick, it uses the last frame at or before that tick. Adjacent ticks
-using the same frame share a duration, and the final duration ends at the trim boundary. Frames
-are box-downsampled with alpha-weighted colour and fit inside the requested dimensions without
+using the same frame share a duration. A final delay of 1–10 ms extends the preceding frame so the
+loop retains its duration. Trims shorter than 11 ms are invalid. Frames are box-downsampled in
+linear light with alpha-weighted colour and fit inside the requested dimensions without
 enlargement. The output loops and uses independent full-canvas frames. The API accepts 1–30 fps,
 up to 120 seconds and 1,200 selected frames, subject to the shared input and output budgets.
 Exceeding the export byte cap returns `SizeLimit`. The caller can submit a new request with
@@ -48,7 +53,8 @@ For screenshot Save As, send the final composited SDR pixels from the shot or ed
 worker to `mdcap_codec::encode` or `encode_with`. Composite redactions and applicable annotations
 before encoding. Store format, quality, lossless, cap and JPEG background through the settings
 layer using `mdcap_model::image_export::ImageOptions`. Use `ImageFormat::extension` for file naming
-and `ImageFormat::supports` to drive the lossless control. Show `estimated_size` while the exact
+and `ImageFormat::supports(true)` to decide which formats can offer lossless. AVIF, like JPEG, is
+lossy-only. Show `estimated_size` while the exact
 encode is pending. Cache the resulting bytes against the image revision and options, show their
 actual size and publish those same bytes through the library's atomic writer. Invalidate stale
 estimates and cancel their helper requests when options change.
@@ -60,6 +66,14 @@ resolved trim bounds and canvas options, and pass the UI cancellation token thro
 The API takes SDR frames. An HDR export path can supply its tone-mapped SDR preview or use a
 future HDR-specific input contract.
 
+## Redistribution
+
+The installer and portable ZIP include `THIRD-PARTY-NOTICES.txt`. Regenerate it with
+`scripts/third-party-notices.ps1` after changing a release dependency. The ordinary test suite and
+release script check it against the resolved Windows dependency graph. The pinned MIT text for
+the two `profiling` packages is copied from their source revision because their crates omit it.
+[Profiling license](https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT)
+
 ## Release size
 
 Windows x64 static-CRT release, compared with `2860a98`. `dumpbin /imports` reported the same DLL
@@ -69,4 +83,4 @@ script's architecture, version and static CRT checks.
 | Executable | Baseline bytes | M5 bytes | Delta bytes |
 | --- | ---: | ---: | ---: |
 | `mdcap.exe` | 1,164,288 | 1,164,288 | 0 |
-| `mdcap-app.exe` | 9,363,968 | 18,433,024 | +9,069,056 |
+| `mdcap-app.exe` | 9,363,968 | 18,924,032 | +9,560,064 |

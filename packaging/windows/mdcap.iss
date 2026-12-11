@@ -43,6 +43,7 @@ Name: "startup"; Description: "Start mdcap when I sign in"
 [Files]
 Source: "{#ResidentExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\mdcap"; Filename: "{app}\mdcap.exe"

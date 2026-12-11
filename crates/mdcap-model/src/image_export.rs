@@ -24,7 +24,7 @@ impl ImageFormat {
     pub const fn supports(self, lossless: bool) -> bool {
         match self {
             Self::Png => lossless,
-            Self::Jpeg => !lossless,
+            Self::Jpeg | Self::Avif => !lossless,
             _ => true,
         }
     }
@@ -78,8 +78,7 @@ impl ImageOptions {
             (ImageFormat::Jpeg, _) => (1050, 8, 54),
             (ImageFormat::WebP, true) => (60, 68, 0),
             (ImageFormat::WebP, false) => (90, 5, 42),
-            (ImageFormat::Avif, true) => (500, 84, 0),
-            (ImageFormat::Avif, false) => (500, 4, 34),
+            (ImageFormat::Avif, _) => (500, 4, 34),
             (ImageFormat::JpegXl, true) => (50, 62, 0),
             (ImageFormat::JpegXl, false) => (60, 4, 38),
         };
@@ -110,6 +109,15 @@ impl SizeEstimate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avif_only_offers_lossy_export() {
+        let mut options = ImageOptions::for_format(ImageFormat::Avif);
+        assert!(options.is_valid());
+        assert!(!options.format.supports(true));
+        options.lossless = true;
+        assert!(!options.is_valid());
+    }
 
     #[test]
     fn estimates_scale_with_pixels_and_quality_and_are_independent_of_cap() {

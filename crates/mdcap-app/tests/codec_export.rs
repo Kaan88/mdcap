@@ -124,11 +124,6 @@ fn decode(format: ImageFormat, bytes: &[u8]) -> Vec<u8> {
             decoder.read_image(&mut pixels).unwrap();
             pixels
         }
-        ImageFormat::Avif => {
-            let decoded = avif_rust::decoder::decode_bytes(bytes).unwrap();
-            assert_eq!((decoded.width, decoded.height), (W as usize, H as usize));
-            decoded.rgba
-        }
         ImageFormat::JpegXl => {
             let image = jxl_oxide::JxlImage::builder().read(bytes).unwrap();
             assert_eq!((image.width(), image.height()), (W, H));
@@ -152,7 +147,7 @@ fn decode(format: ImageFormat, bytes: &[u8]) -> Vec<u8> {
 fn helper_formats_round_trip_lossless_and_lossy_rgba() {
     let context = context();
     let pixels = samples();
-    for format in [ImageFormat::WebP, ImageFormat::Avif, ImageFormat::JpegXl] {
+    for format in [ImageFormat::WebP, ImageFormat::JpegXl] {
         let mut options = ImageOptions::for_format(format);
         options.lossless = true;
         let bytes = encode_with(image(&pixels), options, &context)
@@ -254,11 +249,182 @@ fn animated_webp_decodes_selected_scaled_frames_with_trimmed_cadence_and_cap() {
     ));
 
     // A clipped final frame remains valid even when it is the only frame.
-    options.range_ms = 115..121;
+    options.range_ms = 115..126;
     options.max_size = None;
     options.lossless = false;
     let bytes = encode_animated_webp(&frames, &options, &context).unwrap();
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).unwrap();
-    assert_eq!(decoder.read_frame(&mut pixels).unwrap(), 6);
+    assert_eq!(decoder.read_frame(&mut pixels).unwrap(), 11);
     assert_color(&pixels[..4], &[16, 30, 230, 224], 5);
+}
+
+#[test]
+fn dav1d_decodes_avif_color_and_alpha_at_wide_sizes() {
+    use avif_decode::{Decoder, Image};
+
+    let context = context();
+    let options = ImageOptions::for_format(ImageFormat::Avif);
+    for (width, height, grayscale, transparent) in [
+        (65, 49, false, true),
+        (79, 43, true, false),
+        (5120, 1440, true, true),
+        (7680, 2160, false, true),
+    ] {
+        let colors = if grayscale {
+            [[40; 3], [180; 3]]
+        } else {
+            [[230, 30, 70], [35, 180, 95]]
+        };
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let color = colors[usize::from(x >= width / 2)];
+                let alpha = if transparent && y >= height / 2 {
+                    if x < width / 2 { 0 } else { 127 }
+                } else {
+                    255
+                };
+                pixels.extend([color[0], color[1], color[2], alpha]);
+            }
+        }
+        let encoded = encode_with(
+            RgbaImage {
+                width,
+                height,
+                pixels: &pixels,
+            },
+            options,
+            &context,
+        )
+        .unwrap_or_else(|error| panic!("{width}x{height} AVIF encode: {error}"));
+        let decoded = Decoder::from_avif(&encoded)
+            .unwrap()
+            .to_image()
+            .unwrap_or_else(|error| panic!("{width}x{height} dav1d decode: {error}"));
+        let positions = [
+            (width / 4, height / 4),
+            (width / 4, height * 3 / 4),
+            (width * 3 / 4, height * 3 / 4),
+        ];
+        match decoded {
+            Image::Rgba8(img) if transparent => {
+                assert_eq!(
+                    (img.width(), img.height()),
+                    (width as usize, height as usize)
+                );
+                let view = img.as_ref();
+                for ((x, y), alpha) in positions.into_iter().zip([255, 0, 127]) {
+                    let p = view[(x as usize, y as usize)];
+                    assert_color(&[p.a], &[alpha], 4);
+                    if alpha != 0 {
+                        assert_color(&[p.r, p.g, p.b], &colors[usize::from(x >= width / 2)], 15);
+                    }
+                }
+            }
+            Image::Rgb8(img) if !transparent => {
+                assert_eq!(
+                    (img.width(), img.height()),
+                    (width as usize, height as usize)
+                );
+                for (x, y) in positions {
+                    let p = img.as_ref()[(x as usize, y as usize)];
+                    assert_color(&[p.r, p.g, p.b], &colors[usize::from(x >= width / 2)], 8);
+                }
+            }
+            Image::Gray8(img) if grayscale && !transparent => {
+                assert_eq!(
+                    (img.width(), img.height()),
+                    (width as usize, height as usize)
+                );
+                for (x, y) in positions {
+                    let gray = img.as_ref()[(x as usize, y as usize)].value();
+                    assert_color(&[gray], &colors[usize::from(x >= width / 2)][..1], 8);
+                }
+            }
+            _ => panic!("wrong decoded pixel format for {width}x{height}"),
+        }
+    }
+}
+
+#[test]
+fn jpeg_xl_lossless_keeps_hidden_rgb_across_image_sizes() {
+    let context = context();
+    let mut options = ImageOptions::for_format(ImageFormat::JpegXl);
+    options.lossless = true;
+    for (width, height) in [(1u32, 1u32), (257, 17), (5120, 141), (7680, 257)] {
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|index| {
+                let [r, g, b, _] = index.wrapping_mul(2_654_435_761).to_le_bytes();
+                [
+                    r ^ 137,
+                    g ^ 29,
+                    b ^ 221,
+                    if index % 5 == 0 { 0 } else { 183 },
+                ]
+            })
+            .collect();
+        let bytes = encode_with(
+            RgbaImage {
+                width,
+                height,
+                pixels: &pixels,
+            },
+            options,
+            &context,
+        )
+        .unwrap_or_else(|error| panic!("{width}x{height} JPEG XL encode: {error}"));
+        let image = jxl_oxide::JxlImage::builder().read(&bytes[..]).unwrap();
+        assert_eq!((image.width(), image.height()), (width, height));
+        assert_eq!(image.pixel_format(), jxl_oxide::PixelFormat::Rgba);
+        let mut decoded = vec![0u8; pixels.len()];
+        let count = image
+            .render_frame(0)
+            .unwrap()
+            .stream()
+            .write_to_buffer(&mut decoded);
+        assert_eq!(count, pixels.len());
+        assert!(
+            decoded == pixels,
+            "lossless RGBA changed at {width}x{height}"
+        );
+    }
+}
+
+#[test]
+fn animated_webp_scales_in_linear_light_and_merges_one_millisecond_tail() {
+    let first = [0, 0, 0, 255, 255, 255, 255, 255];
+    let second = [0, 0, 0, 255, 255, 255, 255, 127];
+    let discard_tail = [255, 0, 0, 255, 255, 0, 0, 255];
+    let frames =
+        [(0, &first), (33, &second), (100, &discard_tail)].map(|(pts_ms, pixels)| DecodedFrame {
+            pts_ms,
+            image: RgbaImage {
+                width: 2,
+                height: 1,
+                pixels,
+            },
+        });
+    let context = context();
+    let mut options = AnimationOptions {
+        range_ms: 0..101,
+        fps: 30,
+        max_width: 1,
+        max_height: 1,
+        quality: 85,
+        lossless: true,
+        max_size: None,
+    };
+    let bytes = encode_animated_webp(&frames, &options, &context).unwrap();
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).unwrap();
+    assert_eq!(decoder.num_frames(), 2);
+    let mut pixel = [0; 4];
+    assert_eq!(decoder.read_frame(&mut pixel).unwrap(), 33);
+    assert_eq!(pixel, [188, 188, 188, 255]);
+    assert_eq!(decoder.read_frame(&mut pixel).unwrap(), 68);
+    assert_eq!(pixel, [156, 156, 156, 191]);
+    options.range_ms = 0..10;
+    assert!(matches!(
+        encode_animated_webp(&frames, &options, &context),
+        Err(Error::InvalidInput)
+    ));
 }
