@@ -1,15 +1,15 @@
-//! GPU conversion of captured frames: BGRA to BT.709 limited-range NV12, and FP16 scRGB to SDR
-//! then NV12 (step R7).
+//! GPU conversion to limited-range BT.709 NV12 or BT.2020/PQ P010.
 //!
 //! One [`Converter`] serves one source size. [`Converter::convert`] draws two full-screen passes
 //! on the capture device: luma into the Y plane and chroma (left-sited, filtered 1:2:1 across and
-//! averaged over two rows) into the UV plane of a pooled NV12 texture. FP16 scRGB is tone mapped
+//! averaged over two rows) into the UV plane of a pooled NV12 or P010 texture. For SDR, scRGB is tone mapped
 //! first as in the S6 spike: divided by the display's SDR white, pixels still above 1 are scaled
 //! down by their largest channel (the hue stays), then sRGB-encoded; so an SDR window on an HDR
-//! display keeps exactly the numbers the application drew.
+//! display keeps exactly the numbers the application drew. For HDR10, scRGB is converted
+//! to linear BT.2020 then encoded using absolute PQ luminance.
 //!
 //! An odd source size (a whole odd-sized display) is padded to even by repeating the edge pixel;
-//! [`Nv12Frame::visible_width`] and `visible_height` keep the true size for container-level
+//! [`Yuv420Frame::visible_width`] and `visible_height` keep the true size for container-level
 //! handling in R14b. H.264 4:2:0 SPS cropping uses two-pixel units, so a one-pixel pad stays coded.
 //! The H.264 stream must signal BT.709 primaries and matrix, limited range, and chroma location 0.
 //!
@@ -19,7 +19,7 @@
 //! share the device with the capture and encoder threads.
 //!
 //! The output textures come from a fixed pool (render target and shader resource bound, so the
-//! Media Foundation encoder can take them), reused first-in first-out. An [`Nv12Frame`] returns its
+//! Media Foundation encoder can take them), reused first-in first-out. An [`Yuv420Frame`] returns its
 //! texture to the pool when dropped; when all are out [`ConvertError::PoolExhausted`] is returned
 //! (the recorder counts it as a dropped frame).
 
@@ -46,8 +46,10 @@ use windows::{
             ID3D11VertexShader,
         },
         Dxgi::Common::{
-            DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
-            DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+            DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+            DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_SAMPLE_DESC,
         },
     },
     core::{Interface, PCSTR, s},
@@ -99,7 +101,7 @@ pub enum ConvertError {
     /// The SDR white level is not a usable number.
     BadWhite(f32),
     /// The device cannot render to NV12 textures.
-    NoNv12(String),
+    UnsupportedOutput(String),
     /// A Direct3D call failed at the named stage.
     Gpu {
         /// The call.
@@ -116,7 +118,10 @@ impl fmt::Display for ConvertError {
             ConvertError::PoolExhausted => write!(f, "no free NV12 texture in the pool"),
             ConvertError::Internal(m) => write!(f, "internal converter error: {m}"),
             ConvertError::BadWhite(v) => write!(f, "unusable SDR white level {v}"),
-            ConvertError::NoNv12(m) => write!(f, "this graphics device cannot draw to NV12: {m}"),
+            ConvertError::UnsupportedOutput(m) => write!(
+                f,
+                "this graphics device cannot render the video planes: {m}"
+            ),
             ConvertError::Gpu { stage, detail } => write!(f, "{stage}: {detail}"),
         }
     }
@@ -142,10 +147,8 @@ type Free = Arc<Mutex<VecDeque<Slot>>>;
 
 /// One converted picture. Dropping it returns the texture to the pool.
 ///
-/// The encoder must keep this value alive until the Media Foundation transform has released the
-/// sample built from [`Nv12Frame::texture`]; dropping it earlier lets the converter overwrite the
-/// texture while the encoder may still read it.
-pub struct Nv12Frame {
+/// Hold the picture until it has been submitted to the encoder's GPU input pool.
+pub struct Yuv420Frame {
     slot: Option<Slot>,
     pool: Free,
     /// Texture width in pixels (even; the source width rounded up).
@@ -160,14 +163,14 @@ pub struct Nv12Frame {
     pub qpc: i64,
 }
 
-impl Nv12Frame {
-    /// The NV12 texture (render target and shader resource bound).
+impl Yuv420Frame {
+    /// The NV12 or P010 texture.
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.slot.as_ref().expect("slot present until drop").texture
     }
 }
 
-impl Drop for Nv12Frame {
+impl Drop for Yuv420Frame {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take()
             && let Ok(mut free) = self.pool.lock()
@@ -255,15 +258,16 @@ impl Drop for Locked<'_> {
     }
 }
 
-/// Converts captured frames of one size to NV12.
+/// Converts captured frames of one size to NV12 or P010.
 pub struct Converter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     lock: ID3D11Multithread,
     /// The source size.
     source: (u32, u32),
-    /// The NV12 size: the source size rounded up to even.
+    /// The output size: the source size rounded up to even.
     padded: (u32, u32),
+    hdr10: bool,
     vertex: ID3D11VertexShader,
     luma: ID3D11PixelShader,
     chroma: ID3D11PixelShader,
@@ -284,17 +288,39 @@ impl Converter {
         height: u32,
         pool: usize,
     ) -> Result<Self, ConvertError> {
+        Self::with_hdr10(device, context, width, height, pool, false)
+    }
+
+    /// Allocates limited-range NV12 or P010 render targets.
+    pub fn with_hdr10(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        pool: usize,
+        hdr10: bool,
+    ) -> Result<Self, ConvertError> {
         if width == 0 || height == 0 || width > 16384 || height > 16384 || pool == 0 {
             return Err(ConvertError::Mismatch(format!(
                 "{width}x{height} with {pool} textures"
             )));
         }
         // SAFETY: Format support query on a live device.
-        let support = unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
-            .map_err(|e| ConvertError::NoNv12(e.to_string()))?;
+        let format = if hdr10 {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
+        let support = unsafe { device.CheckFormatSupport(format) }
+            .map_err(|e| ConvertError::UnsupportedOutput(e.to_string()))?;
         if support & D3D11_FORMAT_SUPPORT_RENDER_TARGET.0 as u32 == 0 {
-            return Err(ConvertError::NoNv12(
-                "NV12 is not a render target format on this adapter".into(),
+            return Err(ConvertError::UnsupportedOutput(
+                if hdr10 {
+                    "P010 render targets unavailable"
+                } else {
+                    "NV12 render targets unavailable"
+                }
+                .into(),
             ));
         }
         let lock: ID3D11Multithread = device.cast().map_err(gpu("Multithread interface"))?;
@@ -336,7 +362,7 @@ impl Converter {
                 .map_err(gpu("CreateBuffer"))?;
             let mut free = VecDeque::with_capacity(pool);
             for _ in 0..pool {
-                free.push_back(make_slot(device, padded.0, padded.1)?);
+                free.push_back(make_slot(device, padded.0, padded.1, hdr10)?);
             }
             Ok(Self {
                 device: device.clone(),
@@ -344,6 +370,7 @@ impl Converter {
                 lock,
                 source: (width, height),
                 padded,
+                hdr10,
                 vertex: vertex.ok_or_else(missing)?,
                 luma: luma.ok_or_else(missing)?,
                 chroma: chroma.ok_or_else(missing)?,
@@ -353,6 +380,32 @@ impl Converter {
                 scratch: Mutex::new(None),
             })
         }
+    }
+
+    /// Supplies a black input for a startup encode before capture admission opens.
+    pub fn startup_texture(&self) -> Result<ID3D11Texture2D, ConvertError> {
+        let slot = self
+            .free
+            .lock()
+            .map_err(|_| ConvertError::Internal("output pool mutex poisoned"))?
+            .front()
+            .cloned()
+            .ok_or(ConvertError::PoolExhausted)?;
+        let (y, uv) = if self.hdr10 {
+            (4096. / 65535., 32768. / 65535.)
+        } else {
+            (16. / 255., 128. / 255.)
+        };
+        let _guard = Locked::new(&self.lock);
+        // SAFETY: Both plane views belong to this context's device.
+        unsafe {
+            self.context
+                .ClearRenderTargetView(&slot.luma, &[y, 0., 0., 1.]);
+            self.context
+                .ClearRenderTargetView(&slot.chroma, &[uv, uv, 0., 1.]);
+            self.context.Flush();
+        }
+        Ok(slot.texture)
     }
 
     /// Output textures in the pool, in use or not.
@@ -373,7 +426,7 @@ impl Converter {
     /// Converts `frame` to NV12. The GPU work is submitted (flushed) before this returns, so the
     /// frame's buffer may be released at once; the encoder's reads are ordered after it on the
     /// same device. `white` is the display's SDR white level for this frame (FP16 input only).
-    pub fn convert(&self, frame: &Frame<'_>, white: SdrWhite) -> Result<Nv12Frame, ConvertError> {
+    pub fn convert(&self, frame: &Frame<'_>, white: SdrWhite) -> Result<Yuv420Frame, ConvertError> {
         let mut out = self.convert_texture(
             &frame.texture,
             frame.format,
@@ -393,7 +446,7 @@ impl Converter {
         format: DXGI_FORMAT,
         size: (u32, u32),
         white: SdrWhite,
-    ) -> Result<Nv12Frame, ConvertError> {
+    ) -> Result<Yuv420Frame, ConvertError> {
         // SAFETY: The texture is live and GetDevice returns its owning device.
         let owner = unsafe { texture.GetDevice() }.map_err(gpu("texture GetDevice"))?;
         if owner != self.device {
@@ -401,11 +454,17 @@ impl Converter {
                 "texture belongs to another device".into(),
             ));
         }
-        let hdr = match format {
-            DXGI_FORMAT_B8G8R8A8_UNORM => false,
-            DXGI_FORMAT_R16G16B16A16_FLOAT => true,
+        let input = match (format, self.hdr10) {
+            (DXGI_FORMAT_B8G8R8A8_UNORM, false) => 0.,
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, false) => 1.,
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, true) => 2.,
+            // A packed 10-bit HDR source is already PQ-encoded BT.2020 RGB.
+            (DXGI_FORMAT_R10G10B10A2_UNORM, true) => 3.,
             other => {
-                return Err(ConvertError::Mismatch(format!("pixel format {}", other.0)));
+                return Err(ConvertError::Mismatch(format!(
+                    "pixel format {} for HDR10={}",
+                    other.0.0, other.1
+                )));
             }
         };
         if size != self.source {
@@ -420,7 +479,7 @@ impl Converter {
             .map_err(|_| ConvertError::Internal("output pool mutex poisoned"))?
             .pop_front()
             .ok_or(ConvertError::PoolExhausted)?;
-        let out = Nv12Frame {
+        let out = Yuv420Frame {
             slot: Some(slot.clone()),
             pool: self.free.clone(),
             width: self.padded.0,
@@ -431,7 +490,7 @@ impl Converter {
         };
         let data = [
             1. / white.scrgb(),
-            if hdr { 1. } else { 0. },
+            input,
             self.source.0 as f32,
             self.source.1 as f32,
         ];
@@ -540,13 +599,22 @@ impl Converter {
     }
 }
 
-fn make_slot(device: &ID3D11Device, width: u32, height: u32) -> Result<Slot, ConvertError> {
+fn make_slot(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    hdr10: bool,
+) -> Result<Slot, ConvertError> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: if hdr10 {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        },
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -575,17 +643,18 @@ fn make_slot(device: &ID3D11Device, width: u32, height: u32) -> Result<Slot, Con
     let mut texture = None;
     // SAFETY: Plain texture creation.
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
-        .map_err(gpu("CreateTexture2D(NV12 render target)"))?;
+        .map_err(gpu("CreateTexture2D(video render target)"))?;
     let texture: ID3D11Texture2D = texture.ok_or(ConvertError::Gpu {
         stage: "CreateTexture2D",
         detail: "no texture returned".into(),
     })?;
-    let luma = view(&texture, DXGI_FORMAT_R8_UNORM, "CreateRenderTargetView(Y)")?;
-    let chroma = view(
-        &texture,
-        DXGI_FORMAT_R8G8_UNORM,
-        "CreateRenderTargetView(UV)",
-    )?;
+    let (y_format, uv_format) = if hdr10 {
+        (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+    } else {
+        (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+    };
+    let luma = view(&texture, y_format, "CreateRenderTargetView(Y)")?;
+    let chroma = view(&texture, uv_format, "CreateRenderTargetView(UV)")?;
     Ok(Slot {
         texture,
         luma,
@@ -669,6 +738,9 @@ mod tests {
                     for v in [c[0], c[1], c[2], 1.] {
                         data.extend_from_slice(&half(v));
                     }
+                } else if format == DXGI_FORMAT_R10G10B10A2_UNORM {
+                    let [r, g, b] = c.map(|v| (v * 1023.).round() as u32);
+                    data.extend_from_slice(&(r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes());
                 } else {
                     for v in [c[2], c[1], c[0], 1.] {
                         data.push((v * 255. + 0.5) as u8);
@@ -723,14 +795,24 @@ mod tests {
     }
 
     /// Reads the NV12 texture back through a staging copy.
-    fn read_back(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, out: &Nv12Frame) -> Planes {
+    fn read_back(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, out: &Yuv420Frame) -> Planes {
+        read_planes(dev, ctx, out, DXGI_FORMAT_NV12)
+    }
+
+    fn read_planes(
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        out: &Yuv420Frame,
+        format: DXGI_FORMAT,
+    ) -> Planes {
         let (w, h) = (out.width, out.height);
+        let bytes_per_pixel = if format == DXGI_FORMAT_P010 { 2 } else { 1 };
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -749,7 +831,7 @@ mod tests {
             ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
             let base = m.pData.cast::<u8>();
             let pitch = m.RowPitch as usize;
-            let (w, h) = (w as usize, h as usize);
+            let (w, h) = (w as usize * bytes_per_pixel, h as usize);
             let mut y = Vec::new();
             for r in 0..h {
                 y.extend_from_slice(std::slice::from_raw_parts(base.add(r * pitch), w));
@@ -846,6 +928,58 @@ mod tests {
                 1.5,
                 &format!("{c:?}"),
             );
+        }
+    }
+
+    #[test]
+    fn p010_keeps_absolute_pq_levels_and_padding_bits() {
+        let Some((dev, ctx)) = gpu_or_skip("p010_keeps_absolute_pq_levels_and_padding_bits") else {
+            return;
+        };
+        let conv = match Converter::with_hdr10(&dev, &ctx, 64, 64, 2, true) {
+            Ok(conv) => conv,
+            Err(ConvertError::UnsupportedOutput(detail)) => {
+                eprintln!("SKIPPED P010 conversion: {detail}");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        // References use BT.709/BT.2020 chromaticities with D65, ST 2084, and
+        // H.273 limited-range Y'CbCr (64–940 luma, 64–960 chroma).
+        let sc_rgb = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let pq = DXGI_FORMAT_R10G10B10A2_UNORM;
+        for (format, rgb, codes) in [
+            (sc_rgb, [0.; 3], [64, 512, 512]),
+            (sc_rgb, [1.; 3], [490, 512, 512]),
+            (sc_rgb, [12.5; 3], [723, 512, 512]),
+            (sc_rgb, [1., 0., 0.], [325, 448, 598]),
+            (sc_rgb, [0., 1., 0.], [450, 432, 476]),
+            (sc_rgb, [0., 0., 1.], [226, 650, 535]),
+            (pq, [1., 0., 0.], [294, 387, 960]),
+            (pq, [0., 1., 0.], [658, 189, 100]),
+            (pq, [0., 0., 1.], [116, 960, 476]),
+        ] {
+            let s = source(&dev, format, 64, 64, |_, _| rgb);
+            for nits in [80., 240.] {
+                let frame = conv.convert_texture(&s.0, s.1, s.2, white(nits)).unwrap();
+                let p = read_planes(&dev, &ctx, &frame, DXGI_FORMAT_P010);
+                let check = |word, code| {
+                    let word = u16::from_le_bytes(word);
+                    assert_eq!(word & 63, 0);
+                    assert!(
+                        (word >> 6).abs_diff(code) <= 1,
+                        "{rgb:?}: code {} vs {code}",
+                        word >> 6
+                    );
+                };
+                for &word in p.y.as_chunks::<2>().0 {
+                    check(word, codes[0]);
+                }
+                for words in p.uv.as_chunks::<4>().0 {
+                    check([words[0], words[1]], codes[1]);
+                    check([words[2], words[3]], codes[2]);
+                }
+            }
         }
     }
 

@@ -184,6 +184,8 @@ pub(in crate::record) enum InjectedFault {
     InvalidAudioConfig,
     FinalAudioFailure,
     MissingMediaFoundation,
+    /// The requested codec takes its time to fail during preparation and H.264 takes over.
+    SlowCodecFallback,
 }
 
 #[cfg(test)]

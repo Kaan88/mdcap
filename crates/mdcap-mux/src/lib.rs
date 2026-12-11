@@ -43,6 +43,7 @@ pub mod movie;
 pub mod reader;
 pub mod reader_frag;
 pub mod scan;
+mod sei;
 pub mod sink;
 #[cfg(test)]
 mod test_support;

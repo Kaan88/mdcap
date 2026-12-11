@@ -25,11 +25,15 @@ mod fixture;
 mod output;
 #[path = "pipeline.rs"]
 mod pipeline;
+#[path = "startup.rs"]
+mod startup;
 #[path = "window.rs"]
 #[allow(unsafe_code)] // WinEvent hook and its message loop.
 mod window;
 #[cfg(test)]
 pub(super) use fail::InjectedFault;
+#[cfg(test)]
+pub(super) use fixture::{CODEC_FALLBACK, CODEC_SETTLE};
 use output::Output;
 use pipeline::Pipeline;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,7 +98,10 @@ fn pipeline_waker(wake: mpsc::Sender<Input>, selection: Selection) -> impl Fn() 
 #[test]
 fn r16b_pipeline_wakes_coalesce_until_consumed() {
     use mdcap_model::recording::AttemptId;
-    let selection = Selection { attempt: AttemptId(1), generation: 2 };
+    let selection = Selection {
+        attempt: AttemptId(1),
+        generation: 2,
+    };
     let (send, recv) = mpsc::channel();
     let wake = pipeline_waker(send, selection);
     for _ in 0..500 {
@@ -195,8 +202,16 @@ impl Worker {
     }
 
     #[cfg(test)]
-    pub(super) fn fixture_window(&self, selection: Selection, state: Result<(), Reason>, notify: bool) {
-        self.inputs.send(Input::FixtureWindow(selection, state, notify)).ok().unwrap();
+    pub(super) fn fixture_window(
+        &self,
+        selection: Selection,
+        state: Result<(), Reason>,
+        notify: bool,
+    ) {
+        self.inputs
+            .send(Input::FixtureWindow(selection, state, notify))
+            .ok()
+            .unwrap();
     }
 }
 
@@ -360,7 +375,9 @@ impl Session {
                     self.fixture_window = state;
                     if notify && self.window_selection == Some(selection) {
                         let event = match self.fixture_window {
-                            Err(Reason::TargetMinimized) => Some(window::Notification::MinimizedAt(availability_ticks())),
+                            Err(Reason::TargetMinimized) => {
+                                Some(window::Notification::MinimizedAt(availability_ticks()))
+                            }
                             Err(Reason::TargetClosed) => Some(window::Notification::Closed),
                             _ => None,
                         };
@@ -372,7 +389,10 @@ impl Session {
                 Ok(Input::PipelineWake(selection, pending)) => {
                     pending.store(false, Ordering::Release);
                     if self.running == Some(selection)
-                        && self.pipeline.as_ref().is_some_and(|video| !video.admitting())
+                        && self
+                            .pipeline
+                            .as_ref()
+                            .is_some_and(|video| !video.admitting())
                     {
                         self.step(&updates);
                     }
@@ -398,7 +418,12 @@ impl Session {
         }
     }
 
-    fn window_event(&mut self, updates: &WorkerUpdates, selection: Selection, event: window::Notification) {
+    fn window_event(
+        &mut self,
+        updates: &WorkerUpdates,
+        selection: Selection,
+        event: window::Notification,
+    ) {
         use window::Notification::*;
         match event {
             MinimizedAt(tick) if self.check_window() != Err(Reason::TargetClosed) => {
@@ -411,7 +436,12 @@ impl Session {
             }
             MonitorFailed(reason) => {
                 eprintln!("record: {reason:?}");
-                send(updates, selection, Some(WorkerEvent::Warning(Some(reason))), false);
+                send(
+                    updates,
+                    selection,
+                    Some(WorkerEvent::Warning(Some(reason))),
+                    false,
+                );
             }
         }
     }
@@ -420,7 +450,9 @@ impl Session {
         if let (Some(selection), Some(video)) = (self.running, &mut self.pipeline) {
             let observing = video.admitting().then(availability_ticks);
             let mut notify = |event| {
-                if event == WorkerEvent::TargetMinimized && let Some(tick) = observing {
+                if event == WorkerEvent::TargetMinimized
+                    && let Some(tick) = observing
+                {
                     send_minimized(updates, selection, tick);
                 } else {
                     send(updates, selection, Some(event), false);
@@ -481,7 +513,8 @@ impl Session {
                         self.window_selection = Some(selection);
                         let closed = wake.clone();
                         window.wake_on_close(move || {
-                            let _ = closed.send(Input::Window(selection, window::Notification::Closed));
+                            let _ =
+                                closed.send(Input::Window(selection, window::Notification::Closed));
                         });
                         let events = wake.clone();
                         match window.watch(move |event| {
@@ -704,6 +737,9 @@ impl Session {
         if self.hooks.is_fixture() {
             self.check_window()?;
             let mut fixture = fixture::Fixture::prepare(recording, &self.hooks)?;
+            if let Some(warning) = fixture.video_warning.take() {
+                notify(WorkerEvent::VideoWarning(warning.into()));
+            }
             if matches!(target.request, Target::Window { .. }) {
                 fixture.watch_file(pipeline_waker(wake.clone(), selection));
             }
@@ -748,6 +784,9 @@ impl Session {
             &self.hooks,
             prepared_window,
         )?;
+        for warning in pipeline.video_warnings.drain(..) {
+            notify(WorkerEvent::VideoWarning(warning));
+        }
         if matches!(target.source, PreparedSource::Window(_)) {
             pipeline.set_paused_waker(pipeline_waker(wake.clone(), selection));
             pipeline.report_audio_warning(notify);
@@ -841,9 +880,7 @@ enum PreparedSource {
 
 /// The application recorded with a region: the owner of the window under the region's
 /// centre (DESIGN.md, "What is recorded"). Runs on the capture's choice thread.
-fn region_application(
-    bounds: Rect,
-) -> Result<mdcap_model::recording::ApplicationIdentity, String> {
+fn region_application(bounds: Rect) -> Result<mdcap_model::recording::ApplicationIdentity, String> {
     // Read before the desktop is looked at: a process created later only reuses a PID.
     let snapshot = mdcap_audio::system_time();
     let (window, pid) = mdcap_capture::recording_region_owner(bounds)?;
@@ -949,7 +986,7 @@ pub(super) fn reserve(
     fields.app = source.app;
     fields.title = source.title;
     let mut extra = format!(
-        "codec={:?}\nframe_rate={:?}\ncursor={}\n",
+        "requested_codec={:?}\nframe_rate={:?}\ncursor={}\n",
         options.codec,
         options.frame_rate,
         u8::from(options.cursor)

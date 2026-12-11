@@ -1,9 +1,9 @@
-//! The H.264 hardware Media Foundation transform on the capture adapter (step R8).
+//! Hardware H.264, HEVC and AV1 Media Foundation transforms on the capture adapter.
 //!
-//! [`Encoder`] wraps the adapter's asynchronous hardware H.264 MFT: High profile, the level
-//! picked from the macroblock rate ([`level_for`]: 6.0 at 3440x1440 and 143 fps), low latency,
-//! quality-based rate control (quality 70 and a requested 32 Mbit/s maximum by default) and NV12 GPU
-//! textures in. The transform hands out input credits (`METransformNeedInput`); [`Encoder::submit`]
+//! [`Encoder`] negotiates an asynchronous MFT with low latency, quality-based rate control and
+//! NV12 or P010 input. H.264 uses High profile and the level picked from the macroblock rate
+//! ([`level_for`]: 6.0 at 3440x1440 and 143 fps). The transform hands out input credits
+//! (`METransformNeedInput`); [`Encoder::submit`]
 //! spends one and says so when none is left, so the caller decides what to drop. A key request
 //! uses `CODECAPI_AVEncVideoForceKeyFrame` immediately before `ProcessInput`, after earlier
 //! pictures have left the queue. The output flags and [`Encoder::missed_keys`] report misses.
@@ -11,9 +11,8 @@
 //! Every output is checked for reordering: its decode time (when the encoder gives one) must
 //! equal its presentation time, and presentation times must come out in submission order. The
 //! muxer refuses reordered input, so a violation is an error here ([`EncoderError::Reordered`]),
-//! not a silent fix. Outputs are Annex B byte streams, which `mdcap_mux::fragment::VideoSample`
-//! takes; every key frame carries its SPS and PPS (in band, or prepended from the output type's
-//! sequence header when the encoder left them out).
+//! not a silent fix. Outputs are Annex B access units or AV1 low-overhead temporal units.
+//! Every key carries configuration in band, using the negotiated sequence header when needed.
 //!
 //! Visible size: H.264 4:2:0 crops in units of two pixels, so the one padded pixel of an odd
 //! region cannot be signalled in the SPS. The coded (even) size is what the stream says; the
@@ -24,8 +23,10 @@
 //! can reuse its texture after submission. A pool surface becomes writable again when the MFT
 //! releases its sample, independently of when the encoded output arrives.
 
+use mdcap_model::recording::Codec;
 use std::collections::VecDeque;
 use std::fmt;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::LUID;
@@ -33,7 +34,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
 };
@@ -57,6 +58,8 @@ const FORCE_KEY_WAIT: Duration = Duration::from_millis(50);
 /// How an encoder is set up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncoderOptions {
+    pub codec: Codec,
+    pub hdr10: bool,
     /// Coded width of the NV12 input in pixels (even).
     pub width: u32,
     /// Coded height of the NV12 input in pixels (even).
@@ -84,6 +87,8 @@ impl EncoderOptions {
     /// frame at least every ten seconds of pictures; visible size equal to the coded size.
     pub fn new(width: u32, height: u32, fps: u32) -> Self {
         Self {
+            codec: Codec::H264,
+            hdr10: false,
             width,
             height,
             visible_width: width,
@@ -100,7 +105,8 @@ impl EncoderOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EncoderError {
     /// The capture adapter has no hardware H.264 encoder. Shown to the user as is.
-    NoEncoder,
+    NoEncoder(Codec),
+    Bitstream(mdcap_mux::Error),
     /// The size, rate or settings are beyond H.264 or were refused by the encoder.
     Unsupported(String),
     /// An output came out of order or with a decode time unlike its presentation time.
@@ -125,8 +131,12 @@ pub enum EncoderError {
 impl fmt::Display for EncoderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoEncoder => {
-                f.write_str("No hardware H.264 video encoder was found on this graphics adapter")
+            Self::NoEncoder(codec) => {
+                write!(
+                    f,
+                    "No hardware {} video encoder was found on this graphics adapter",
+                    codec.name()
+                )
             }
             Self::Unsupported(t) => {
                 write!(f, "The video encoder does not support this recording: {t}")
@@ -144,9 +154,10 @@ impl fmt::Display for EncoderError {
             Self::MissingParameterSets(time) => {
                 write!(
                     f,
-                    "The video encoder did not supply SPS and PPS for the key at {time} (100 ns)"
+                    "The video encoder did not supply the codec headers for the key at {time} (100 ns)"
                 )
             }
+            Self::Bitstream(error) => error.fmt(f),
             Self::Other(t) => f.write_str(t),
         }
     }
@@ -264,6 +275,13 @@ pub fn level_for(width: u32, height: u32, fps: u32, max_bitrate: u32) -> Option<
         .map(|l| l.0)
 }
 
+#[derive(Clone, Copy)]
+enum OutputFormat {
+    H264(Option<u32>),
+    Hevc { hdr10: bool },
+    Av1 { hdr10: bool, clean: bool },
+}
+
 struct InFlight {
     time: i64,
     key_requested: bool,
@@ -323,22 +341,11 @@ impl InputQueue {
         time: i64,
         decode_time: Option<i64>,
         header: &[u8],
-        check_sps_level: Option<u32>,
+        format: OutputFormat,
     ) -> Result<EncodedFrame, EncoderError> {
         check_order(time, decode_time, self.frames.front().map(|f| f.time))?;
         let key_requested = self.frames.front().expect("checked above").key_requested;
-        let key = has_nal(&bytes, 5);
-        let data = if key {
-            let data = complete_key(bytes, header, time)?;
-            if let Some(level) = check_sps_level {
-                let (sps, _) = parameter_sets(&data);
-                let sps = sps.ok_or(EncoderError::MissingParameterSets(time))?;
-                verify_h264_format(Some(u32::from(sps[1])), Some(u32::from(sps[3])), level)?;
-            }
-            data
-        } else {
-            bytes
-        };
+        let (data, key) = packet(format, bytes, header, time)?;
         self.missed_keys += u64::from(key_requested && !key);
         self.frames.pop_front();
         self.last_time = Some(time);
@@ -413,7 +420,7 @@ impl InputSamples {
     }
 }
 
-/// The adapter's hardware H.264 encoder. Use it from one thread.
+/// The adapter's hardware video encoder. Use it from one thread.
 pub struct Encoder {
     // Field order is drop order.
     mft: IMFTransform,
@@ -431,7 +438,7 @@ pub struct Encoder {
     verify_key_sps: bool,
     nominal_duration: i64,
     state: StreamState,
-    _mf: MfLife,
+    _mf: Rc<MfLife>,
 }
 
 /// Media Foundation and the process's multithreaded apartment, held for the encoder's life.
@@ -474,8 +481,29 @@ fn adapter_luid(device: &ID3D11Device) -> Result<LUID, EncoderError> {
     }
 }
 
-/// The hardware H.264 encoders of one adapter, best first. Media Foundation must be started.
-fn hardware_h264(luid: LUID) -> Result<Vec<IMFActivate>, EncoderError> {
+pub(crate) fn subtype(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// Whether the adapter of `device` registers a hardware encoder for `codec` right now.
+/// Nothing is remembered: every call and every opening enumerates again, so an answer
+/// from one moment (a driver being replaced, a device that just arrived) cannot make a
+/// codec unavailable later. Raster, rate, depth and streaming are negotiated on opening.
+pub fn hardware_encoder_registered(
+    device: &ID3D11Device,
+    codec: Codec,
+) -> Result<bool, EncoderError> {
+    let luid = adapter_luid(device)?;
+    let _mf = MfLife::start()?;
+    Ok(!hardware_encoders(luid, codec)?.is_empty())
+}
+
+/// The hardware encoders of one adapter, best first. Media Foundation must be started.
+fn hardware_encoders(luid: LUID, codec: Codec) -> Result<Vec<IMFActivate>, EncoderError> {
     // SAFETY: The array is owned here, its items taken and the array freed once.
     unsafe {
         let mut attrs = None;
@@ -488,7 +516,7 @@ fn hardware_h264(luid: LUID) -> Result<Vec<IMFActivate>, EncoderError> {
             .map_err(stage("Adapter filter"))?;
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_H264,
+            guidSubtype: subtype(codec),
         };
         let (mut array, mut count) = (std::ptr::null_mut(), 0u32);
         MFTEnum2(
@@ -514,7 +542,59 @@ fn hardware_h264(luid: LUID) -> Result<Vec<IMFActivate>, EncoderError> {
     }
 }
 
-fn video_type(o: &EncoderOptions, subtype: GUID) -> windows::core::Result<IMFMediaType> {
+/// How the SDR transfer function is asked of the transform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColourRequest {
+    /// The file's own signalling in the media types and the codec controls.
+    Signalled,
+    /// The media types of the H.264-only recorder: BT.709 transfer. The NV12 samples are
+    /// the same. The muxer writes the H.264 colour description.
+    Legacy,
+}
+
+/// H.264 SDR is never lost to a driver that refuses the sRGB hint: it is then negotiated
+/// exactly as before the hint existed.
+fn colour_requests(o: &EncoderOptions) -> &'static [ColourRequest] {
+    if o.codec == Codec::H264 && !o.hdr10 {
+        &[ColourRequest::Signalled, ColourRequest::Legacy]
+    } else {
+        &[ColourRequest::Signalled]
+    }
+}
+
+/// Tries each request on a fresh transform. Device loss ends the attempts. Otherwise the
+/// error of the last request is the one reported.
+fn negotiate<T>(
+    requests: &[ColourRequest],
+    mut attempt: impl FnMut(ColourRequest) -> Result<T, EncoderError>,
+) -> Result<T, EncoderError> {
+    let mut failure = EncoderError::Other("No colour request".into());
+    for &request in requests {
+        match attempt(request) {
+            Ok(opened) => return Ok(opened),
+            Err(EncoderError::DeviceLost) => return Err(EncoderError::DeviceLost),
+            Err(error) => {
+                eprintln!("encoder: {request:?} colour negotiation failed: {error}");
+                failure = error;
+            }
+        }
+    }
+    Err(failure)
+}
+
+fn transfer_function(o: &EncoderOptions, colour: ColourRequest) -> MFVideoTransferFunction {
+    match (o.hdr10, colour) {
+        (true, _) => MFVideoTransFunc_2084,
+        (false, ColourRequest::Signalled) => MFVideoTransFunc_sRGB,
+        (false, ColourRequest::Legacy) => MFVideoTransFunc_709,
+    }
+}
+
+fn video_type(
+    o: &EncoderOptions,
+    subtype: GUID,
+    colour: ColourRequest,
+) -> windows::core::Result<IMFMediaType> {
     // SAFETY: A new media type owned here.
     unsafe {
         let ty = MFCreateMediaType()?;
@@ -528,9 +608,15 @@ fn video_type(o: &EncoderOptions, subtype: GUID) -> windows::core::Result<IMFMed
         ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
         ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         ty.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-        ty.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-        ty.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-        ty.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        let (matrix, primaries) = if o.hdr10 {
+            (MFVideoTransferMatrix_BT2020_10, MFVideoPrimaries_BT2020)
+        } else {
+            (MFVideoTransferMatrix_BT709, MFVideoPrimaries_BT709)
+        };
+        let transfer = transfer_function(o, colour);
+        ty.SetUINT32(&MF_MT_YUV_MATRIX, matrix.0 as u32)?;
+        ty.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries.0 as u32)?;
+        ty.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer.0 as u32)?;
         ty.SetUINT32(
             &MF_MT_VIDEO_CHROMA_SITING,
             MFVideoChromaSubsampling_MPEG2.0 as u32,
@@ -607,7 +693,7 @@ fn verify_output_type(
         )?;
         verify_setting(
             "output subtype",
-            MFVideoFormat_H264,
+            subtype(o.codec),
             ty.GetGUID(&MF_MT_SUBTYPE),
         )?;
         verify_setting(
@@ -616,6 +702,9 @@ fn verify_output_type(
             ty.GetUINT64(&MF_MT_FRAME_SIZE)
                 .map(|packed| ((packed >> 32) as u32, packed as u32)),
         )?;
+        if o.codec != Codec::H264 {
+            return Ok(());
+        }
         let profile = optional_attribute("H.264 profile", ty.GetUINT32(&MF_MT_MPEG2_PROFILE))?;
         let actual_level = optional_attribute("H.264 level", ty.GetUINT32(&MF_MT_MPEG2_LEVEL))?;
         verify_h264_format(profile, actual_level, level)
@@ -669,6 +758,12 @@ fn validate_options(o: &EncoderOptions) -> Result<u32, EncoderError> {
             "visible size {}x{} cannot be padded to coded size {}x{} by at most one pixel per edge",
             o.visible_width, o.visible_height, o.width, o.height
         )));
+    }
+    if o.codec != Codec::H264 {
+        return Ok(0);
+    }
+    if o.hdr10 {
+        return Err(EncoderError::Unsupported("H.264 requires SDR input".into()));
     }
     level_for(o.width, o.height, o.fps, o.max_bitrate).ok_or_else(|| {
         EncoderError::Unsupported(format!(
@@ -783,6 +878,124 @@ fn complete_key(bytes: Vec<u8>, header: &[u8], time: i64) -> Result<Vec<u8>, Enc
     Ok(complete)
 }
 
+fn packet(
+    format: OutputFormat,
+    bytes: Vec<u8>,
+    header: &[u8],
+    time: i64,
+) -> Result<(Vec<u8>, bool), EncoderError> {
+    match format {
+        OutputFormat::H264(level) if has_nal(&bytes, 5) => {
+            let data = complete_key(bytes, header, time)?;
+            if let Some(level) = level {
+                let (sps, _) = parameter_sets(&data);
+                let sps = sps.ok_or(EncoderError::MissingParameterSets(time))?;
+                verify_h264_format(Some(u32::from(sps[1])), Some(u32::from(sps[3])), level)?;
+            }
+            Ok((data, true))
+        }
+        OutputFormat::Hevc { hdr10 }
+            if annex_b_nals(&bytes).any(|nal| matches!(hevc_kind(nal), 16..=20)) =>
+        {
+            hevc_key(bytes, header, hdr10).map(|bytes| (bytes, true))
+        }
+        OutputFormat::Av1 { hdr10, clean } => {
+            let obus = mdcap_mux::av1::checked_obus(&bytes).map_err(EncoderError::Bitstream)?;
+            if clean {
+                av1_key(&obus, &bytes, header, time, hdr10)
+            } else {
+                Ok((bytes, false))
+            }
+        }
+        _ => Ok((bytes, false)),
+    }
+}
+
+fn hevc_kind(nal: &[u8]) -> u8 {
+    (nal[0] >> 1) & 0x3f
+}
+
+fn hevc_key(bytes: Vec<u8>, header: &[u8], hdr10: bool) -> Result<Vec<u8>, EncoderError> {
+    use mdcap_mux::hevc;
+    // An IDR or BLA is a closed random-access point. CRA can have leading pictures and
+    // cannot serve as a checkpoint for this recorder's decode-order contract.
+    let mut sets = hevc::ParameterSets::default();
+    sets.merge(header).map_err(EncoderError::Bitstream)?;
+    sets.merge(&bytes).map_err(EncoderError::Bitstream)?;
+    let info = sets.active_sps(&bytes).map_err(EncoderError::Bitstream)?;
+    let (depth, colour) = if hdr10 {
+        (10, mdcap_mux::entry::Colour::hdr10())
+    } else {
+        (8, mdcap_mux::entry::Colour::desktop_sdr())
+    };
+    sets.check_colour(colour).map_err(EncoderError::Bitstream)?;
+    if (hdr10 && info.profile_byte & 0x1f != 2)
+        || info.chroma_format != 1
+        || info.bit_depth_luma != depth
+        || info.bit_depth_chroma != depth
+    {
+        return Err(EncoderError::Unsupported(format!(
+            "HEVC did not emit {depth}-bit 4:2:0 in the requested profile"
+        )));
+    }
+    let mut complete = Vec::with_capacity(bytes.len() + header.len());
+    for nal in sets
+        .nals()
+        .chain(annex_b_nals(&bytes).filter(|nal| !matches!(hevc_kind(nal), 32..=34)))
+    {
+        complete.extend_from_slice(&[0, 0, 0, 1]);
+        complete.extend_from_slice(nal);
+    }
+    Ok(complete)
+}
+
+fn av1_key(
+    obus: &[mdcap_mux::av1::Obu<'_>],
+    bytes: &[u8],
+    header: &[u8],
+    time: i64,
+    hdr10: bool,
+) -> Result<(Vec<u8>, bool), EncoderError> {
+    use mdcap_mux::av1;
+    let inline = obus
+        .iter()
+        .take_while(|obu| !matches!(obu.kind, 3 | 6))
+        .find(|obu| obu.kind == av1::OBU_SEQUENCE_HEADER);
+    let sequence = if let Some(inline) = inline {
+        *inline
+    } else {
+        av1::checked_obus(header)
+            .map_err(EncoderError::Bitstream)?
+            .into_iter()
+            .find(|obu| obu.kind == av1::OBU_SEQUENCE_HEADER)
+            .ok_or(EncoderError::MissingParameterSets(time))?
+    };
+    let info = av1::parse_sequence_header(sequence.payload)
+        .map_err(|e| EncoderError::Unsupported(e.to_string()))?;
+    // A clean point is a key for the recorder only as a whole, shown key frame. One that
+    // is cut short is an error and never a sample.
+    if !av1::key_frame(obus, sequence.payload).map_err(EncoderError::Bitstream)? {
+        return Ok((bytes.to_vec(), false));
+    }
+    if info.profile != 0
+        || info.high_bitdepth != hdr10
+        || info.twelve_bit
+        || info.monochrome
+        || !info.subsampling_x
+        || !info.subsampling_y
+    {
+        return Err(EncoderError::Unsupported(
+            "AV1 did not emit Main profile 4:2:0 at the requested bit depth".into(),
+        ));
+    }
+    if inline.is_some() {
+        return Ok((bytes.to_vec(), true));
+    }
+    let mut complete = av1::temporal_unit(sequence.whole).sample;
+    complete.extend_from_slice(bytes);
+    Ok((complete, true))
+}
+
 fn wait_until(
     timeout: Duration,
     mut ready: impl FnMut() -> Result<bool, EncoderError>,
@@ -808,7 +1021,7 @@ fn check_drain(pending: usize) -> Result<(), EncoderError> {
 }
 
 impl Encoder {
-    /// Opens the hardware H.264 encoder of `device`'s adapter. The device must have been created
+    /// Opens a hardware encoder of `device`'s adapter. The device must have been created
     /// with video support and multithread protection (as the capture source's is).
     pub fn new(device: &ID3D11Device, options: &EncoderOptions) -> Result<Self, EncoderError> {
         let level = validate_options(options)?;
@@ -816,11 +1029,41 @@ impl Encoder {
     }
 
     fn open(device: &ID3D11Device, o: &EncoderOptions, level: u32) -> Result<Self, EncoderError> {
-        let mf = MfLife::start()?;
-        let activate = hardware_h264(adapter_luid(device)?)?
-            .into_iter()
-            .next()
-            .ok_or(EncoderError::NoEncoder)?;
+        let mf = Rc::new(MfLife::start()?);
+        let candidates = hardware_encoders(adapter_luid(device)?, o.codec)?;
+        // H.264 opens the adapter's first encoder and no other, as it always has. Its one
+        // difference is the order of colour requests in `negotiate`. AV1 and HEVC may try
+        // every registered encoder: their failure is only a fallback to H.264.
+        let tried = if o.codec == Codec::H264 {
+            1
+        } else {
+            candidates.len()
+        };
+        let mut failure = EncoderError::NoEncoder(o.codec);
+        for activate in candidates.into_iter().take(tried) {
+            let opened = negotiate(colour_requests(o), |colour| {
+                Self::activate(device, o, level, activate.clone(), mf.clone(), colour)
+                    .map_err(|error| classify_failure(error, device_removed(device)))
+            });
+            match opened {
+                Ok(encoder) => return Ok(encoder),
+                Err(error) => failure = error,
+            }
+            if failure == EncoderError::DeviceLost {
+                break;
+            }
+        }
+        Err(failure)
+    }
+
+    fn activate(
+        device: &ID3D11Device,
+        o: &EncoderOptions,
+        level: u32,
+        activate: IMFActivate,
+        mf: Rc<MfLife>,
+        colour: ColourRequest,
+    ) -> Result<Self, EncoderError> {
         // SAFETY: The transform and its interfaces are used by this encoder only.
         unsafe {
             let mft: IMFTransform = activate
@@ -854,6 +1097,24 @@ impl Encoder {
                 .map_err(shut)?;
             let api: ICodecAPI = mft.cast().map_err(stage("Codec API")).map_err(shut)?;
             let configure = || -> Result<InputSamples, EncoderError> {
+                if !o.hdr10 && o.codec != Codec::H264 {
+                    // Some encoders expose transfer controls in addition to the media type.
+                    // The emitted sequence header is still checked against the file. H.264
+                    // gets no such control: the muxer writes its SPS colour, and its
+                    // transform is configured as it always was.
+                    let srgb = eAVEncVideoColorTransferFunction_22_8bit_sRGB.0 as u32;
+                    for key in [
+                        CODECAPI_AVEncVideoInputColorTransferFunction,
+                        CODECAPI_AVEncVideoOutputColorTransferFunction,
+                    ] {
+                        if let Err(error) = set(&api, &key, srgb.into(), "sRGB transfer")
+                            && classify_failure(error, device_removed(device))
+                                == EncoderError::DeviceLost
+                        {
+                            return Err(EncoderError::DeviceLost);
+                        }
+                    }
+                }
                 for (key, value, name) in codec_settings(o) {
                     set(&api, &key, value.into(), name)?;
                 }
@@ -869,26 +1130,51 @@ impl Encoder {
                 {
                     return Err(EncoderError::DeviceLost);
                 }
-                let out = video_type(o, MFVideoFormat_H264).map_err(stage("Output type"))?;
+                let out = video_type(o, subtype(o.codec), colour).map_err(stage("Output type"))?;
                 out.SetUINT32(&MF_MT_AVG_BITRATE, o.max_bitrate / 2)
                     .map_err(stage("Output type"))?;
-                out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
-                    .map_err(stage("Output type"))?;
-                out.SetUINT32(&MF_MT_MPEG2_LEVEL, level)
-                    .map_err(stage("Output type"))?;
-                let format = format!(
-                    "H.264 High level {}.{} at {}x{} and {} fps",
-                    level / 10,
-                    level % 10,
-                    o.width,
-                    o.height,
-                    o.fps
-                );
+                let profile = match (o.codec, o.hdr10) {
+                    (Codec::H264, _) => Some(eAVEncH264VProfile_High.0),
+                    (Codec::Hevc, true) => Some(eAVEncH265VProfile_Main_420_10.0),
+                    (Codec::Av1, true) => Some(eAVEncAV1VProfile_Main_420_10.0),
+                    _ => None,
+                };
+                if let Some(profile) = profile {
+                    out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)
+                        .map_err(stage("Output profile"))?;
+                }
+                if o.codec == Codec::H264 {
+                    out.SetUINT32(&MF_MT_MPEG2_LEVEL, level)
+                        .map_err(stage("Output level"))?;
+                }
+                let format = if o.codec == Codec::H264 {
+                    format!(
+                        "H.264 High level {}.{} at {}x{} and {} fps",
+                        level / 10,
+                        level % 10,
+                        o.width,
+                        o.height,
+                        o.fps
+                    )
+                } else {
+                    format!(
+                        "{} {}-bit at {}x{} and {} fps",
+                        o.codec.name(),
+                        if o.hdr10 { 10 } else { 8 },
+                        o.width,
+                        o.height,
+                        o.fps
+                    )
+                };
                 mft.SetOutputType(0, &out, 0)
                     .map_err(unsupported(&format))?;
-                let input = video_type(o, MFVideoFormat_NV12).map_err(stage("Input type"))?;
-                mft.SetInputType(0, &input, 0)
-                    .map_err(unsupported("NV12 input"))?;
+                let (subtype, name) = if o.hdr10 {
+                    (MFVideoFormat_P010, "P010")
+                } else {
+                    (MFVideoFormat_NV12, "NV12")
+                };
+                let input = video_type(o, subtype, colour).map_err(stage("Input type"))?;
+                mft.SetInputType(0, &input, 0).map_err(unsupported(name))?;
                 InputSamples::new(&manager, &input, INPUT_SAMPLES)
                     .map_err(stage("Input sample pool"))
             };
@@ -935,7 +1221,7 @@ impl Encoder {
         self.level
     }
 
-    /// The Annex B sequence header from the negotiated output type (empty when absent).
+    /// The Annex B parameter sets or AV1 sequence OBU from the negotiated output type (empty when absent).
     pub fn sequence_header(&self) -> &[u8] {
         &self.sequence_header
     }
@@ -1053,7 +1339,12 @@ impl Encoder {
             || self.input.reserve(),
             |sample| {
                 let size = (self.options.width, self.options.height);
-                Self::copy_input(&self.device, &self.context, size, texture, sample)?;
+                let format = if self.options.hdr10 {
+                    DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                };
+                Self::copy_input(&self.device, &self.context, size, format, texture, sample)?;
                 if force_key {
                     // The codec control targets the next ProcessInput. Keep the calls together.
                     set(
@@ -1073,6 +1364,7 @@ impl Encoder {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         size: (u32, u32),
+        format: DXGI_FORMAT,
         texture: &ID3D11Texture2D,
         sample: &IMFSample,
     ) -> Result<(), EncoderError> {
@@ -1082,13 +1374,19 @@ impl Encoder {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
             if (desc.Width, desc.Height) != size
-                || desc.Format != DXGI_FORMAT_NV12
+                || desc.Format != format
                 || desc.SampleDesc.Count != 1
                 || &texture.GetDevice().map_err(stage("Input texture device"))? != device
             {
                 return Err(EncoderError::Unsupported(format!(
-                    "input must be a {}x{} NV12 texture on the encoder's device",
-                    size.0, size.1
+                    "input must be a {}x{} {} texture on the encoder's device",
+                    size.0,
+                    size.1,
+                    if format == DXGI_FORMAT_P010 {
+                        "P010"
+                    } else {
+                        "NV12"
+                    }
                 )));
             }
             let buffer = sample.GetBufferByIndex(0).map_err(stage("Input buffer"))?;
@@ -1239,13 +1537,23 @@ impl Encoder {
                 std::slice::from_raw_parts(ptr, len as usize).to_vec()
             };
             buffer.Unlock().map_err(stage("Output unlock"))?;
-            let frame = self.queue.receive(
-                bytes,
-                time,
-                decode_time,
-                &self.sequence_header,
-                self.verify_key_sps.then_some(self.level),
-            )?;
+            let format = match self.options.codec {
+                Codec::H264 => OutputFormat::H264(self.verify_key_sps.then_some(self.level)),
+                Codec::Hevc => OutputFormat::Hevc {
+                    hdr10: self.options.hdr10,
+                },
+                Codec::Av1 => OutputFormat::Av1 {
+                    hdr10: self.options.hdr10,
+                    clean: optional_attribute(
+                        "Output clean point",
+                        s.GetUINT32(&MFSampleExtension_CleanPoint),
+                    )?
+                    .is_some_and(|value| value != 0),
+                },
+            };
+            let frame =
+                self.queue
+                    .receive(bytes, time, decode_time, &self.sequence_header, format)?;
             if frame.key {
                 self.verify_key_sps = false;
             }
@@ -1320,6 +1628,171 @@ impl Drop for Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_refusing_the_srgb_hint_gets_the_h264_types_of_the_first_recorder() {
+        let h264 = EncoderOptions::new(640, 480, 60);
+        // Refuses every media type that carries the sRGB transfer, as Astra's H3 describes.
+        let refuse_srgb = |tried: &mut Vec<u32>, o: &EncoderOptions, colour| {
+            let transfer = transfer_function(o, colour);
+            tried.push(transfer.0 as u32);
+            if transfer == MFVideoTransFunc_sRGB {
+                Err(EncoderError::Unsupported("sRGB media type".into()))
+            } else {
+                Ok(transfer)
+            }
+        };
+        let mut tried = Vec::new();
+        assert_eq!(
+            negotiate(colour_requests(&h264), |colour| refuse_srgb(
+                &mut tried, &h264, colour
+            )),
+            Ok(MFVideoTransFunc_709)
+        );
+        assert_eq!(
+            tried,
+            [
+                MFVideoTransFunc_sRGB.0 as u32,
+                MFVideoTransFunc_709.0 as u32
+            ]
+        );
+        // The retry is the type of the H.264-only recorder: nothing else differs.
+        for kind in [MFVideoFormat_H264, MFVideoFormat_NV12] {
+            let legacy = video_type(&h264, kind, ColourRequest::Legacy).unwrap();
+            let hinted = video_type(&h264, kind, ColourRequest::Signalled).unwrap();
+            // SAFETY: Read-only queries on media types owned here.
+            unsafe {
+                assert_eq!(
+                    legacy.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap(),
+                    MFVideoTransFunc_709.0 as u32
+                );
+                assert_eq!(
+                    legacy.GetUINT32(&MF_MT_VIDEO_PRIMARIES).unwrap(),
+                    MFVideoPrimaries_BT709.0 as u32
+                );
+                assert_eq!(
+                    legacy.GetUINT32(&MF_MT_YUV_MATRIX).unwrap(),
+                    MFVideoTransferMatrix_BT709.0 as u32
+                );
+                assert_eq!(
+                    legacy.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap(),
+                    MFNominalRange_16_235.0 as u32
+                );
+                hinted
+                    .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+                    .unwrap();
+                assert!(
+                    legacy
+                        .Compare(&hinted, MF_ATTRIBUTES_MATCH_ALL_ITEMS)
+                        .unwrap()
+                        .as_bool()
+                );
+            }
+        }
+        // A request that works is used as is, and device loss is not retried.
+        let mut calls = 0;
+        assert_eq!(
+            negotiate(colour_requests(&h264), |colour| {
+                calls += 1;
+                Ok(colour)
+            }),
+            Ok(ColourRequest::Signalled)
+        );
+        assert_eq!(
+            negotiate(colour_requests(&h264), |_| {
+                calls += 1;
+                Err::<(), _>(EncoderError::DeviceLost)
+            }),
+            Err(EncoderError::DeviceLost)
+        );
+        assert_eq!(calls, 2);
+        // AV1, HEVC and HDR have no second request: their refusal is the caller's fallback.
+        for (codec, hdr10) in [
+            (Codec::Av1, false),
+            (Codec::Hevc, false),
+            (Codec::Hevc, true),
+        ] {
+            let options = EncoderOptions {
+                codec,
+                hdr10,
+                ..h264
+            };
+            let mut tried = Vec::new();
+            let refused = negotiate(colour_requests(&options), |colour| {
+                tried.push(colour);
+                Err::<(), _>(EncoderError::Unsupported("refused".into()))
+            });
+            assert_eq!(refused, Err(EncoderError::Unsupported("refused".into())));
+            assert_eq!(tried, [ColourRequest::Signalled]);
+        }
+    }
+
+    #[test]
+    fn s4_keys_use_inline_or_negotiated_headers() {
+        use mdcap_mux::{av1, hevc};
+
+        let hevc_frame = include_bytes!("../../mdcap-mux/tests/fixtures/s4-nvidia-hevc-key.hevc");
+        let boundary = hevc_frame
+            .windows(6)
+            .position(|bytes| bytes == [0, 0, 0, 1, 0x26, 1])
+            .unwrap();
+        let (header, picture) = hevc_frame.split_at(boundary);
+        let format = OutputFormat::Hevc { hdr10: false };
+        let (complete, key) = packet(format, picture.to_vec(), header, 0).unwrap();
+        assert!(key);
+        assert_eq!(hevc::access_unit(&complete), hevc::access_unit(hevc_frame));
+        assert_eq!(
+            packet(format, picture.to_vec(), &[], 0),
+            Err(EncoderError::Bitstream(mdcap_mux::Error::BadCodecHeader(
+                "HEVC slice or parameter set references an undefined ID"
+            )))
+        );
+
+        let av1_frame = include_bytes!("../../mdcap-mux/tests/fixtures/s4-nvidia-av1-key.obu");
+        let format = OutputFormat::Av1 {
+            hdr10: false,
+            clean: true,
+        };
+        let unit = av1::temporal_unit(av1_frame);
+        let header = unit.sequence_header.as_ref().unwrap();
+        let (complete, key) =
+            packet(format, unit.sample[header.len()..].to_vec(), header, 0).unwrap();
+        assert!(key);
+        assert_eq!(av1::temporal_unit(&complete), unit);
+        assert_eq!(
+            packet(format, av1_frame.to_vec(), &[], 0).unwrap(),
+            (av1_frame.to_vec(), true)
+        );
+    }
+
+    #[test]
+    fn hevc_repeated_pps_does_not_hide_another_negotiated_id() {
+        let frame = include_bytes!("../../mdcap-mux/tests/fixtures/s4-nvidia-hevc-key.hevc");
+        let pps1 = [0, 0, 0, 1, 0x44, 1, 0x58];
+        let (completed, key) = packet(
+            OutputFormat::Hevc { hdr10: false },
+            frame.to_vec(),
+            &pps1,
+            0,
+        )
+        .unwrap();
+        assert!(key);
+        let sets = mdcap_mux::hevc::access_unit(&completed);
+        assert_eq!(sets.pps.len(), 2);
+        assert_eq!(sets.pps[1], pps1[4..]);
+        let conflict = [0, 0, 0, 1, 0x44, 1, 0xc0];
+        assert!(matches!(
+            packet(
+                OutputFormat::Hevc { hdr10: false },
+                frame.to_vec(),
+                &conflict,
+                0
+            ),
+            Err(EncoderError::Bitstream(mdcap_mux::Error::BadCodecHeader(
+                "conflicting HEVC parameter set ID"
+            )))
+        ));
+    }
 
     #[test]
     fn level_follows_the_macroblock_rate() {
@@ -1471,7 +1944,13 @@ mod tests {
         queue.submit(42, 1, true, test_sample, |_| Ok(())).unwrap();
         let ordinary = vec![0, 0, 1, 0x61, 0x88];
         let missed = queue
-            .receive(ordinary.clone(), 42, Some(42), &[], None)
+            .receive(
+                ordinary.clone(),
+                42,
+                Some(42),
+                &[],
+                OutputFormat::H264(None),
+            )
             .unwrap();
         assert_eq!(
             missed,
@@ -1489,11 +1968,13 @@ mod tests {
             Ok(Submit::Accepted)
         );
         let retried = queue
-            .receive(test_idr(100, 41), 43, None, &[], None)
+            .receive(test_idr(100, 41), 43, None, &[], OutputFormat::H264(None))
             .unwrap();
         assert!(retried.key && retried.key_requested);
         queue.submit(44, 1, false, test_sample, |_| Ok(())).unwrap();
-        queue.receive(ordinary, 44, None, &[], None).unwrap();
+        queue
+            .receive(ordinary, 44, None, &[], OutputFormat::H264(None))
+            .unwrap();
         assert_eq!(queue.missed_keys, 1);
         assert!(queue.frames.is_empty());
     }
@@ -1580,7 +2061,13 @@ mod tests {
         assert_eq!(
             wait_until(FORCE_KEY_WAIT, || {
                 if let Some(frame) = queue.frames.front() {
-                    queue.receive(vec![0, 0, 1, 0x61], frame.time, None, &[], None)?;
+                    queue.receive(
+                        vec![0, 0, 1, 0x61],
+                        frame.time,
+                        None,
+                        &[],
+                        OutputFormat::H264(None),
+                    )?;
                 }
                 Ok(queue.frames.is_empty())
             }),
@@ -1610,7 +2097,7 @@ mod tests {
     fn verifies_the_negotiated_format_and_persistent_settings() {
         let opts = EncoderOptions::new(1280, 720, 60);
         let _mf = MfLife::start().unwrap();
-        let ty = video_type(&opts, MFVideoFormat_H264).unwrap();
+        let ty = video_type(&opts, MFVideoFormat_H264, ColourRequest::Signalled).unwrap();
         assert_eq!(verify_output_type(&ty, &opts, 41), Ok(()));
         // SAFETY: The test owns the media type and mutates only its own attributes.
         unsafe {
@@ -1649,6 +2136,7 @@ mod tests {
         for (profile, level, mismatch) in [
             (100, 41, None),
             (100, 42, None),
+            (118, 42, Some("H.264 profile")),
             (77, 41, Some("H.264 profile")),
             (100, 40, Some("H.264 level")),
         ] {
@@ -1657,7 +2145,13 @@ mod tests {
                 time: 0,
                 key_requested: false,
             });
-            let frame = queue.receive(test_idr(profile, level), 0, None, &[], Some(41));
+            let frame = queue.receive(
+                test_idr(profile, level),
+                0,
+                None,
+                &[],
+                OutputFormat::H264(Some(41)),
+            );
             if let Some(name) = mismatch {
                 assert!(matches!(frame, Err(EncoderError::Unsupported(s)) if s.contains(name)));
             } else {
@@ -1687,6 +2181,7 @@ mod hardware_tests {
     use super::*;
     use mdcap_mux::entry::{Colour, ColourBoxes};
     use mdcap_mux::fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample};
+    use mdcap_mux::sink::{FragmentBatch, FragmentFile};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1923,7 +2418,7 @@ mod hardware_tests {
         for field in [
             "color_range=tv",
             "color_primaries=bt709",
-            "color_transfer=bt709",
+            "color_transfer=iec61966-2-1",
             "color_space=bt709",
             "chroma_location=left",
         ] {
@@ -1947,10 +2442,26 @@ mod hardware_tests {
         let mut held: Vec<_> = (0..INPUT_SAMPLES)
             .map(|_| enc.input.reserve().unwrap().unwrap())
             .collect();
-        Encoder::copy_input(&dev, &enc.context, (w, h), &source, &held[0]).unwrap();
+        Encoder::copy_input(
+            &dev,
+            &enc.context,
+            (w, h),
+            DXGI_FORMAT_NV12,
+            &source,
+            &held[0],
+        )
+        .unwrap();
         // SAFETY: Both textures are on this device and have the same dimensions and format.
         unsafe { enc.context.CopyResource(&source, &next) };
-        Encoder::copy_input(&dev, &enc.context, (w, h), &source, &held[1]).unwrap();
+        Encoder::copy_input(
+            &dev,
+            &enc.context,
+            (w, h),
+            DXGI_FORMAT_NV12,
+            &source,
+            &held[1],
+        )
+        .unwrap();
 
         let luma = |sample: &IMFSample| {
             // SAFETY: The sample is held through the whole readback.
@@ -2100,7 +2611,10 @@ mod hardware_tests {
         let e = Encoder::new(&warp, &EncoderOptions::new(1280, 720, 60))
             .err()
             .expect("WARP has no hardware encoder");
-        assert_eq!(e, EncoderError::NoEncoder);
+        assert_eq!(
+            e,
+            EncoderError::NoEncoder(mdcap_model::recording::Codec::H264)
+        );
         assert!(e.to_string().contains("No hardware H.264"));
     }
 
@@ -2178,12 +2692,18 @@ mod hardware_tests {
         let format = VideoFormat {
             codec: Codec::H264,
             colour: ColourBoxes {
-                colour: Some(Colour::bt709()),
+                colour: Some(Colour::desktop_sdr()),
                 ..Default::default()
             },
         };
-        let mut mux = FragmentWriter::new(format, None, Cutting::After(10_000_000)).unwrap();
-        let mut fragmented = Vec::new();
+        // Through the recorder's sink: it applies the in-place edits a batch can carry
+        // (durations, and the retirement of the H.264 colour box).
+        let mut mux = FragmentWriter::new(format, None, Cutting::After(10_000_000))
+            .unwrap()
+            .with_colour_edits();
+        let part = scratch("fragmented.part");
+        let _ = std::fs::remove_file(&part);
+        let mut sink = FragmentFile::create(&part).unwrap();
         for f in &out {
             let bytes = mux
                 .push_video(VideoSample {
@@ -2194,11 +2714,16 @@ mod hardware_tests {
                     cut_here: false,
                 })
                 .unwrap();
-            fragmented.extend_from_slice(&bytes);
+            sink.write_batch(FragmentBatch::take(&mut mux, bytes))
+                .unwrap();
         }
-        // Model a file containing only the complete fragments produced before finalization.
-        let prefix = fragmented.clone();
-        fragmented.extend_from_slice(&mux.finish(Some(times[count - 1] + 166_667)));
+        // The file as a kill would leave it: the complete fragments before finalization.
+        let prefix = std::fs::read(&part).unwrap();
+        let tail = mux.finish(Some(times[count - 1] + 166_667));
+        sink.write_batch(FragmentBatch::take(&mut mux, tail))
+            .unwrap();
+        drop(sink);
+        let fragmented = std::fs::read(&part).unwrap();
         let rewrite = mdcap_mux::movie::progressive(mux.movie()).unwrap();
         let finished = rewrite.assemble(&fragmented).unwrap();
         let (pk, pf) = (scratch("prefix.mp4"), scratch("finished.mp4"));
@@ -2227,7 +2752,7 @@ mod hardware_tests {
             .unwrap();
         assert!(level >= enc.level());
         assert_vui_colour(&info);
-        // Probe the elementary stream too, where MP4 colour boxes cannot supply the values.
+        // Log the encoder's original VUI. The recorder normalizes it when muxing.
         let raw = scratch("stream.h264");
         std::fs::write(
             &raw,
@@ -2238,7 +2763,6 @@ mod hardware_tests {
         .unwrap();
         let vui = stream_info(&raw);
         println!("H.264 elementary stream:\n{vui}");
-        assert_vui_colour(&vui);
         assert_eq!(checked_decoded_frames(&pf, w as usize), count);
         let p = packets(&pf);
         assert_eq!(p.len(), count);

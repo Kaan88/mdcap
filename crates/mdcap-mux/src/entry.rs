@@ -84,6 +84,37 @@ impl Colour {
             full_range: false,
         }
     }
+    /// Desktop sRGB transfer with BT.709 primaries and limited-range matrix.
+    pub fn desktop_sdr() -> Self {
+        Self {
+            transfer: 13,
+            ..Self::bt709()
+        }
+    }
+
+    /// Checks explicit bitstream values against the file description.
+    pub fn check_bitstream(self, coded: Option<Self>) -> Result<(), crate::Error> {
+        if let Some(coded) = coded {
+            if coded.full_range != self.full_range {
+                return Err(crate::Error::ColourConflict(
+                    "range",
+                    u16::from(coded.full_range),
+                    u16::from(self.full_range),
+                ));
+            }
+            for (field, actual, expected) in [
+                ("primaries", coded.primaries, self.primaries),
+                ("transfer", coded.transfer, self.transfer),
+                ("matrix", coded.matrix, self.matrix),
+            ] {
+                if actual != 2 && actual != expected {
+                    return Err(crate::Error::ColourConflict(field, actual, expected));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// HDR10: BT.2020 primaries, the PQ transfer (SMPTE ST 2084), the BT.2020 non-constant
     /// luminance matrix, limited range.
     pub fn hdr10() -> Colour {

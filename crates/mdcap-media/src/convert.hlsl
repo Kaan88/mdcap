@@ -10,7 +10,7 @@ Texture2D<float4> src : register(t0);
 
 cbuffer Params : register(b0) {
     float inv_white;  // 1 / SDR white as an scRGB multiple (1.0 is 80 nits)
-    float hdr;        // 1 when the source is FP16 scRGB
+    float input_mode; // BGRA SDR, scRGB to SDR, scRGB to PQ, packed PQ
     float2 size;      // source size in pixels
 };
 
@@ -23,11 +23,26 @@ float3 encode_srgb(float3 value) {
                 step(0.0031308, value));
 }
 
-// The picture as the SDR sRGB-encoded numbers the application drew.
+float3 scrgb_to_pq(float3 value) {
+    // scRGB is linear BT.709 with 1.0 == 80 nits. ST 2084 uses 10,000 nits.
+    const float3x3 to_bt2020 = float3x3(
+        0.627404, 0.329283, 0.043313,
+        0.069097, 0.919540, 0.011362,
+        0.016391, 0.088013, 0.895595);
+    float3 p = pow(saturate(mul(to_bt2020, value) * 0.008), 2610.0 / 16384.0);
+    return pow((3424.0 / 4096.0 + (2413.0 / 128.0) * p)
+             / (1.0 + (2392.0 / 128.0) * p), 2523.0 / 32.0);
+}
+
+bool keep_hdr() { return input_mode >= 2.0; }
+
+// Nonlinear source RGB in the recorded colour space.
 float3 fetch(int2 p) {
     p = clamp(p, int2(0, 0), int2(size) - 1);
     float3 c = src.Load(int3(p, 0)).rgb;
-    if (hdr < 0.5)
+    if (input_mode == 2.0)
+        return scrgb_to_pq(c);
+    if (input_mode != 1.0)
         return c;
     c *= inv_white;
     float peak = max(c.r, max(c.g, c.b));
@@ -36,10 +51,15 @@ float3 fetch(int2 p) {
     return encode_srgb(saturate(c));
 }
 
-float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float luma(float3 c) {
+    return dot(c, keep_hdr() ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722));
+}
 
 float luma_pass(float4 position : SV_Position) : SV_Target {
     float y = luma(fetch(int2(position.xy)));
+    // P010 stores the code in the high ten bits of each UNORM16 pixel.
+    if (keep_hdr())
+        return round(64.0 + 876.0 * y) * (64.0 / 65535.0);
     return (16.0 + 219.0 * y) / 255.0;
 }
 
@@ -51,6 +71,10 @@ float2 chroma_pass(float4 position : SV_Position) : SV_Target {
     int2 o = int2(position.xy) * 2;
     float3 c = (row(o) + row(o + int2(0, 1))) / 8.0;
     float y = luma(c);
+    if (keep_hdr()) {
+        float2 cc = (c.br - y) / float2(1.8814, 1.4746);
+        return round(512.0 + 896.0 * cc) * (64.0 / 65535.0);
+    }
     float cb = (c.b - y) / 1.8556;
     float cr = (c.r - y) / 1.5748;
     return float2(128.0 + 224.0 * cb, 128.0 + 224.0 * cr) / 255.0;

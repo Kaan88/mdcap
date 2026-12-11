@@ -291,7 +291,10 @@ fn render_click(
                 println!(
                     "R17 render: {capacity} buffer frames, period {:.3} ms, maximum stream latency {:?} ms",
                     period as f64 / 10_000.0,
-                    client.GetStreamLatency().ok().map(|latency| latency as f64 / 10_000.0),
+                    client
+                        .GetStreamLatency()
+                        .ok()
+                        .map(|latency| latency as f64 / 10_000.0),
                 );
             }
             let write = |first: u64, count: u32, click: Option<u64>| {
@@ -427,7 +430,16 @@ fn audio_track(movie: &Movie) -> &mdcap_mux::movie::Track {
 
 fn ffmpeg(path: &Path, args: &[&str]) -> Vec<u8> {
     let output = media_tool("ffmpeg.exe")
-        .args(["-v", "error", "-threads", "2", "-filter_threads", "1", "-i"])
+        .args([
+            "-v",
+            "error",
+            "-copyts",
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
+            "-i",
+        ])
         .arg(path)
         .args(args)
         .arg("-")
@@ -460,7 +472,9 @@ fn frame_luma(path: &Path, x: i32, y: i32) -> Vec<(u64, f64)> {
             "-map",
             "0:v:0",
             "-vf",
-            &format!("crop=2:2:{x}:{y},scale=1:1,format=gray,signalstats,metadata=print:file=-"),
+            &format!("crop=2:2:{x}:{y},scale=1:1,format=gray,settb=1/90000,signalstats,metadata=print:file=-"),
+            "-fps_mode",
+            "passthrough",
             "-f",
             "null",
             "-",
@@ -509,13 +523,14 @@ fn click_onset(pcm: &[i16], rate: u32) -> Option<ClickMatch> {
         .collect();
     let template_energy: f64 = weights.iter().map(|w| w * w).sum();
     let score = |samples: &[i16]| {
-        let (dot, energy) = samples.iter().zip(&weights).fold(
-            (0.0, 0.0),
-            |(dot, energy), (&sample, &weight)| {
-                let sample = f64::from(sample);
-                (dot + sample * weight, energy + sample * sample)
-            },
-        );
+        let (dot, energy) =
+            samples
+                .iter()
+                .zip(&weights)
+                .fold((0.0, 0.0), |(dot, energy), (&sample, &weight)| {
+                    let sample = f64::from(sample);
+                    (dot + sample * weight, energy + sample * sample)
+                });
         // Reject quiet windows even if encoder ringing happens to correlate with the marker.
         if energy >= 600.0_f64.powi(2) * width as f64 {
             dot.abs() / (energy * template_energy).sqrt()
@@ -593,7 +608,11 @@ fn click_signature_survives_aac_at_different_block_offsets() {
         for packet in packets.into_iter().filter(|p| p.start_sample >= 0) {
             decoded.extend(
                 decoder
-                    .decode(&packet.data, packet.time_100ns, to_100ns(AAC_BLOCK as u64, RATE))
+                    .decode(
+                        &packet.data,
+                        packet.time_100ns,
+                        to_100ns(AAC_BLOCK as u64, RATE),
+                    )
                     .unwrap(),
             );
         }
@@ -601,11 +620,19 @@ fn click_signature_survives_aac_at_different_block_offsets() {
         let mono: Vec<_> = decoded
             .iter()
             .flat_map(|block| {
-                block.samples.as_chunks::<2>().0.iter().map(|&[l, r]| ((l + r) * 16_384.0) as i16)
+                block
+                    .samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[l, r]| ((l + r) * 16_384.0) as i16)
             })
             .collect();
         let marker = click_onset(&mono, RATE).expect("AAC should preserve the click signature");
-        assert!(marker.sample.abs_diff(start) <= 4, "expected {start}, found {marker:?}");
+        assert!(
+            marker.sample.abs_diff(start) <= 4,
+            "expected {start}, found {marker:?}"
+        );
     }
 }
 
@@ -634,6 +661,13 @@ fn check_av(
     );
     let frames = frame_luma(path, x, y);
     assert_eq!(frames.len(), video.samples.len());
+    assert_eq!(video.timescale, mdcap_mux::fragment::VIDEO_TIMESCALE);
+    for ((pts, _), sample) in frames.iter().zip(&video.samples) {
+        assert!(
+            pts.abs_diff(sample.time.saturating_add_signed(i64::from(sample.cto))) <= 1,
+            "{label}: decoded movie PTS {pts}, indexed sample {sample:?}"
+        );
+    }
     let flash = frames
         .iter()
         .position(|&(_, luma)| luma > 235.0)
@@ -675,7 +709,7 @@ fn check_av(
          search_peak={search_peak}, waveform correlation={:.3}",
         marker.peak, marker.correlation,
     );
-    let flash = to_100ns(video.samples[flash].time, video.timescale);
+    let flash = to_100ns(frames[flash].0, video.timescale);
     let click = to_100ns(click as u64, RATE);
     let offset = (click - flash) as f64 / 10_000.0;
     let error = offset - reference.offset_ms();
@@ -971,9 +1005,8 @@ fn live_r16b_window_minimize_restore_resume() {
 
     let resumed = Instant::now();
     desire(&mut recorder, selection, DesiredState::Running);
-    let running = recorder.until(|s| {
-        s.phase == Phase::Running && s.elapsed_100ns > paused.elapsed_100ns + 3_000_000
-    });
+    let running = recorder
+        .until(|s| s.phase == Phase::Running && s.elapsed_100ns > paused.elapsed_100ns + 3_000_000);
     assert_eq!(running.reason, None);
     desire(&mut recorder, selection, DesiredState::Stopped);
     let active_wall = resumed.elapsed();
@@ -1001,16 +1034,22 @@ fn live_r16b_window_minimize_restore_resume() {
         u64::from(video.samples[resumed_index - 1].duration)
     );
     assert!(luma[resumed_index - 1].1 < 235.0);
-    assert!(luma[resumed_index].1 > 235.0, "first resumed picture was stale");
+    assert!(
+        luma[resumed_index].1 > 235.0,
+        "first resumed picture was stale"
+    );
     let decoded = decoded_sound(&clip);
     assert_eq!(decoded.len() as u64, audio.end());
     assert!(
         click_onset(&decoded, RATE).is_none(),
         "the pause-only signal leaked into the clip"
     );
-    assert!(audio.samples.windows(2).all(|pair| {
-        pair[0].time + u64::from(pair[0].duration) == pair[1].time
-    }));
+    assert!(
+        audio
+            .samples
+            .windows(2)
+            .all(|pair| { pair[0].time + u64::from(pair[0].duration) == pair[1].time })
+    );
     check_duration(&clip, done.durable.end_100ns);
     recorder.assert_pause_counters(1, true);
     println!("pause wall ≥3 s; active after resume {active_after:.3} s; gapless A/V");
@@ -1435,9 +1474,14 @@ fn loopback_click_qpc(entries: Vec<mdcap_audio::Entry>, rate: u32) -> i64 {
     for entry in entries {
         if let mdcap_audio::Entry::Packet(packet) = entry {
             stamps.push((pcm.len(), packet.qpc));
-            pcm.extend(packet.samples.as_chunks::<2>().0.iter().map(|&[l, r]| {
-                ((l + r) * 16_384.0) as i16
-            }));
+            pcm.extend(
+                packet
+                    .samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[l, r]| ((l + r) * 16_384.0) as i16),
+            );
         }
     }
     let click = click_onset(&pcm, rate)
@@ -1475,8 +1519,14 @@ fn loopback_click_uses_its_own_packet_stamp_and_mix_rate() {
             [sample; 2]
         })
         .collect();
-    let entries = vec![packet(1_000_000, vec![0.0; 882]), packet(2_000_000, samples)];
-    assert_eq!(loopback_click_qpc(entries, rate), 2_000_000 + to_100ns(60, rate));
+    let entries = vec![
+        packet(1_000_000, vec![0.0; 882]),
+        packet(2_000_000, samples),
+    ];
+    assert_eq!(
+        loopback_click_qpc(entries, rate),
+        2_000_000 + to_100ns(60, rate)
+    );
 }
 
 fn live_r17_switch(take: u32) {
@@ -2281,4 +2331,405 @@ fn live_m3_application_sound_continues_across_a_default_render_change() {
         recorded > 400.0,
         "the application's tone must still be recorded after the change: {recorded}"
     );
+}
+
+/// The payload of a box directly inside a video sample entry.
+fn entry_box<'a>(entry: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut rest = &entry[86..];
+    while rest.len() >= 8 {
+        let size = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        assert!(size >= 8 && size <= rest.len());
+        let (child, tail) = rest.split_at(size);
+        if &child[4..8] == kind {
+            return Some(&child[8..]);
+        }
+        rest = tail;
+    }
+    None
+}
+
+/// The file's own statements of SDR colour, read without a player: the `colr` box says
+/// sRGB transfer with BT.709 primaries and matrix in limited range, and the stored
+/// parameter sets say the same (H.264, which the muxer writes) or nothing that differs.
+fn check_sdr_signalling(entry: &[u8]) {
+    use mdcap_mux::entry::Colour;
+    let srgb = Colour::desktop_sdr();
+    assert_eq!(
+        entry_box(entry, b"colr"),
+        Some(&b"nclx\0\x01\0\x0d\0\x01\0"[..]),
+        "colr"
+    );
+    match &entry[4..8] {
+        b"avc1" | b"avc3" => {
+            let config = mdcap_mux::avc::DecoderConfig::from_entry(entry).unwrap();
+            let sets = mdcap_mux::avc::access_unit(&config.parameter_sets).sps;
+            assert!(!sets.is_empty());
+            for sps in sets {
+                assert_eq!(
+                    mdcap_mux::avc::parse_sps(&sps).unwrap().colour,
+                    Some(srgb),
+                    "stored SPS VUI"
+                );
+            }
+        }
+        b"hvc1" => {
+            // hvcC: 22 fixed bytes, then arrays of (type, count, (length, unit)...).
+            let config = entry_box(entry, b"hvcC").expect("hvcC");
+            let mut at = 23;
+            let mut found = 0;
+            for _ in 0..config[22] {
+                let kind = config[at] & 0x3f;
+                let count = u16::from_be_bytes([config[at + 1], config[at + 2]]);
+                at += 3;
+                for _ in 0..count {
+                    let len = usize::from(u16::from_be_bytes([config[at], config[at + 1]]));
+                    let unit = &config[at + 2..at + 2 + len];
+                    at += 2 + len;
+                    if kind == 33 {
+                        let sps = mdcap_mux::hevc::parse_sps(unit).unwrap();
+                        srgb.check_bitstream(sps.colour).expect("stored SPS VUI");
+                        found += 1;
+                    }
+                }
+            }
+            assert!(found > 0, "hvcC holds no SPS");
+        }
+        b"av01" => {
+            let config = entry_box(entry, b"av1C").expect("av1C");
+            let obus = mdcap_mux::av1::obus(&config[4..]);
+            let sequence = mdcap_mux::av1::parse_sequence_header(obus[0].payload).unwrap();
+            srgb.check_bitstream(Some(sequence.colour))
+                .expect("stored sequence header");
+        }
+        other => panic!("unexpected sample entry {other:?}"),
+    }
+}
+
+/// Whether the adapter that captures `display` registers a hardware encoder for `codec`.
+fn hardware_encoder(
+    display: &mdcap_capture::Display,
+    codec: mdcap_model::recording::Codec,
+) -> bool {
+    let source = WgcSource::prepare(SourceOptions {
+        target: MediaTarget::Display(display.rect),
+        pixel: Pixel::Fp16,
+        pointer: false,
+        hide_border: false,
+    })
+    .expect("capture source of the test display");
+    mdcap_media::encoder::hardware_encoder_registered(source.device(), codec).unwrap()
+}
+
+fn check_codec(
+    path: &Path,
+    video: &mdcap_mux::movie::Track,
+    codec: &str,
+    entry: &[u8; 4],
+    hdr: bool,
+) {
+    assert_eq!(&video.entry[4..8], entry);
+    if !hdr {
+        check_sdr_signalling(&video.entry);
+    }
+    let probe = media_tool("ffprobe.exe")
+        .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+            "stream=codec_name,codec_tag_string,pix_fmt,color_range,color_space,color_transfer,color_primaries,nb_read_frames",
+            "-of", "default=nw=1"])
+        .arg(path).output().unwrap();
+    assert!(
+        probe.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let stream = checked(probe);
+    let colour = if hdr {
+        [
+            "pix_fmt=yuv420p10le",
+            "color_space=bt2020nc",
+            "color_transfer=smpte2084",
+            "color_primaries=bt2020",
+        ]
+    } else {
+        [
+            "pix_fmt=yuv420p",
+            "color_space=bt709",
+            "color_transfer=iec61966-2-1",
+            "color_primaries=bt709",
+        ]
+    };
+    for field in colour.into_iter().chain([
+        "color_range=tv",
+        &format!("codec_name={codec}"),
+        &format!("codec_tag_string={}", std::str::from_utf8(entry).unwrap()),
+        &format!("nb_read_frames={}", video.samples.len()),
+    ]) {
+        assert!(
+            stream.lines().any(|line| line == field),
+            "expected {field}: {stream}"
+        );
+    }
+}
+
+/// The hash of every decoded picture of the first video stream, in order. With `limit`,
+/// decoding stops after that many pictures (a killed file ends in a torn fragment).
+fn picture_hashes(path: &Path, limit: Option<usize>) -> Vec<String> {
+    let mut ffmpeg = media_tool("ffmpeg.exe");
+    ffmpeg
+        .args(["-v", "error", "-xerror", "-threads", "1", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0"]);
+    if let Some(limit) = limit {
+        ffmpeg.args(["-frames:v", &limit.to_string()]);
+    }
+    let output = ffmpeg
+        .args(["-fps_mode", "passthrough", "-f", "framehash", "-"])
+        .output()
+        .unwrap();
+    checked(output)
+        .lines()
+        .filter(|line| line.starts_with("0,"))
+        .map(|line| line.rsplit_once(',').unwrap().1.trim().to_owned())
+        .collect()
+}
+
+fn live_codec(codec: mdcap_model::recording::Codec, ffmpeg_name: &str, entry: &[u8; 4]) {
+    let display = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id != 0)
+        .unwrap();
+    // A machine without this hardware encoder has nothing to show for the row. The batch
+    // reads this line and records the row as skipped.
+    if !hardware_encoder(&display, codec) {
+        println!(
+            "SKIP: no hardware {} encoder on the capture adapter",
+            codec.name()
+        );
+        return;
+    }
+    let window = TestWindow::open(display.rect.x + 40, display.rect.y + 40, true);
+    let region = Rect::new(20, 20, 640, 480);
+    let requested = (ffmpeg_name, entry);
+    // Exercise the finished rewrite and a full minute followed by a hard process kill.
+    for kill in [false, true] {
+        let mut recorder = Recorder::spawn();
+        let selection = recorder.arm(display.id, Some(region));
+        recorder.accept_with(
+            selection,
+            Options {
+                codec,
+                countdown: false,
+                cursor: false,
+                sound: Sound::System,
+                frame_rate: FrameRate::Fps60,
+                ..Options::default()
+            },
+        );
+        let started = recorder.until(|s| s.phase == Phase::Running);
+        // An encoder that is there may still not start (a size or rate it refuses, a
+        // first key the muxer cannot use). That is the fallback doing its work: the take
+        // then has to be a whole H.264 take with the reason on the bar, checked below
+        // exactly like a requested one, sound from the gate included.
+        let (ffmpeg_name, entry) = match &started.video_warning {
+            None => requested,
+            Some(reason) => {
+                assert_ne!(codec, mdcap_model::recording::Codec::H264, "{reason}");
+                assert!(
+                    reason.starts_with(codec.name()) && reason.ends_with("· H.264"),
+                    "{reason}"
+                );
+                println!("REVIEW: {} did not start here: {reason}", codec.name());
+                ("h264", b"avc3")
+            }
+        };
+        recorder.until(|s| s.durable.fragments >= 2);
+        for seconds in [10, 20, 30, 40, 50, 60]
+            .into_iter()
+            .take(if kill { 6 } else { 0 })
+        {
+            recorder.until(|s| s.elapsed_100ns >= seconds * 10_000_000);
+        }
+        let probe = FlashProbe::start(display.rect.x + 132, display.rect.y + 132);
+        let reference = Click::start(false).flash(&window, probe);
+        let after_flash = recorder.request(Command::Snapshot).elapsed_100ns;
+        let durable = recorder.until(|s| s.durable.end_100ns > after_flash);
+        let (path, movie) = if kill {
+            recorder.child.kill().unwrap();
+            recorder.child.wait().unwrap();
+            let part = find_file(&recorder.root, PART_FILE).unwrap();
+            let index = read_fragmented_index(&mut File::open(&part).unwrap()).unwrap();
+            let video = index.movie.video().unwrap();
+            assert!(index.whole_end >= durable.durable.bytes);
+            assert!(video.end_100ns() >= 600_000_000);
+            // Decode the original killed file up to the last complete fragment before repair.
+            let killed = picture_hashes(&part, Some(video.samples.len()));
+            assert_eq!(killed.len(), video.samples.len());
+            let prefix = recorder.root.join("killed-prefix.mp4");
+            io::copy(
+                &mut File::open(&part).unwrap().take(index.whole_end),
+                &mut File::create(&prefix).unwrap(),
+            )
+            .unwrap();
+            // The prefix must decode before recovery, to the pictures of the killed file.
+            // The recovered clip must keep that same end.
+            assert!(picture_hashes(&prefix, None) == killed, "prefix pictures");
+            check_codec(&prefix, video, ffmpeg_name, entry, false);
+            check_av(
+                &prefix,
+                &index.movie,
+                120,
+                None,
+                0,
+                &reference,
+                "killed prefix",
+            );
+            let report =
+                recover_recordings(&recorder.root, &SystemFreeSpace, Instant::now() + TIMEOUT)
+                    .unwrap();
+            assert_eq!(report.recovered.len(), 1, "{report:?}");
+            let path = find_file(&recorder.root, CLIP_FILE).unwrap();
+            let movie = read_index(&mut File::open(&path).unwrap()).unwrap();
+            assert_eq!(
+                movie.video().unwrap().samples.len(),
+                index.movie.video().unwrap().samples.len()
+            );
+            assert_eq!(
+                movie.video().unwrap().end_100ns(),
+                index.movie.video().unwrap().end_100ns()
+            );
+            // Recovery keeps every picture as it was: the same hashes in the same order.
+            let recovered = picture_hashes(&path, None);
+            assert_eq!(recovered.len(), killed.len());
+            if let Some(at) = (0..killed.len()).find(|&at| recovered[at] != killed[at]) {
+                panic!(
+                    "picture {at} differs after recovery: {} before, {} after",
+                    killed[at], recovered[at]
+                );
+            }
+            (path, movie)
+        } else {
+            recorder.request(Command::SetDesired {
+                selection,
+                desired: DesiredState::Stopped,
+            });
+            recorder.until(|s| s.phase == Phase::Finished);
+            let path = find_file(&recorder.root, CLIP_FILE).unwrap();
+            let movie = read_index(&mut File::open(&path).unwrap()).unwrap();
+            (path, movie)
+        };
+        check_codec(&path, movie.video().unwrap(), ffmpeg_name, entry, false);
+        check_av(
+            &path,
+            &movie,
+            120,
+            None,
+            0,
+            &reference,
+            if kill { "recovered" } else { "finished" },
+        );
+    }
+}
+
+#[test]
+#[ignore = "laptop batch: desktop, audible endpoint, AV1 hardware MFT, FFmpeg and FFprobe"]
+fn live_codec_av1() {
+    live_codec(mdcap_model::recording::Codec::Av1, "av1", b"av01");
+}
+
+#[test]
+#[ignore = "laptop batch: desktop, audible endpoint, HEVC hardware MFT, FFmpeg and FFprobe"]
+fn live_codec_hevc() {
+    live_codec(mdcap_model::recording::Codec::Hevc, "hevc", b"hvc1");
+}
+
+#[test]
+#[ignore = "laptop batch: desktop, audible endpoint, H.264 hardware MFT, FFmpeg and FFprobe"]
+fn live_codec_h264() {
+    live_codec(mdcap_model::recording::Codec::H264, "h264", b"avc3");
+}
+
+#[test]
+#[ignore = "reference hardware only: HDR enabled, HEVC Main10 and AV1 hardware MFTs, FFprobe"]
+fn live_codec_hdr10() {
+    use mdcap_model::recording::Codec;
+    let (display, expected) = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.id != 0)
+        .find_map(|d| {
+            let source = WgcSource::prepare(SourceOptions {
+                target: MediaTarget::Display(d.rect),
+                pixel: Pixel::Fp16,
+                pointer: false,
+                hide_border: false,
+            })
+            .ok()?;
+            source
+                .hdr10_colour()
+                .ok()
+                .flatten()
+                .map(|colour| (d, colour))
+        })
+        .expect("reference run requires an HDR display with mastering metadata");
+    for (codec, ffmpeg_name, entry) in
+        [(Codec::Hevc, "hevc", b"hvc1"), (Codec::Av1, "av1", b"av01")]
+    {
+        let mut recorder = Recorder::spawn();
+        let selection = recorder.arm(display.id, Some(Rect::new(20, 20, 640, 480)));
+        recorder.accept_with(
+            selection,
+            Options {
+                codec,
+                keep_hdr: true,
+                countdown: false,
+                cursor: false,
+                ..Options::default()
+            },
+        );
+        let durable = recorder.until(|s| s.durable.fragments >= 2);
+        assert_eq!(durable.video_warning, None);
+        recorder.request(Command::SetDesired {
+            selection,
+            desired: DesiredState::Stopped,
+        });
+        recorder.until(|s| s.phase == Phase::Finished);
+        let path = find_file(&recorder.root, CLIP_FILE).unwrap();
+        let movie = read_index(&mut File::open(&path).unwrap()).unwrap();
+        let video = movie.video().unwrap();
+        let payload = |kind: &[u8; 4]| {
+            let mut rest = &video.entry[86..];
+            while !rest.is_empty() {
+                let size = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+                assert!(size >= 8);
+                let (child, tail) = rest.split_at(size);
+                if &child[4..8] == kind {
+                    return &child[8..];
+                }
+                rest = tail;
+            }
+            panic!("missing MP4 box {}", std::str::from_utf8(kind).unwrap());
+        };
+        let mdcv = payload(b"mdcv");
+        assert_eq!(mdcv.len(), 24);
+        let xy = |offset| {
+            (
+                u16::from_be_bytes(mdcv[offset..offset + 2].try_into().unwrap()),
+                u16::from_be_bytes(mdcv[offset + 2..offset + 4].try_into().unwrap()),
+            )
+        };
+        let display = expected.mastering.unwrap();
+        assert_eq!([xy(0), xy(4), xy(8)], display.primaries);
+        assert_eq!(xy(12), display.white_point);
+        assert_eq!(
+            u32::from_be_bytes(mdcv[16..20].try_into().unwrap()),
+            display.max_luminance
+        );
+        assert_eq!(
+            u32::from_be_bytes(mdcv[20..24].try_into().unwrap()),
+            display.min_luminance
+        );
+        assert_eq!(payload(b"clli"), [0, 0, 0, 0]);
+        assert_eq!(payload(b"colr"), b"nclx\0\x09\0\x10\0\x09\0");
+        check_codec(&path, video, ffmpeg_name, entry, true);
+    }
 }

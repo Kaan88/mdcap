@@ -95,7 +95,7 @@ leaves the 30-minute take off.
 | Stage | Estimate | Evidence |
 |---|---:|---|
 | release build | 20 min local cold, 15 min laptop cold | One locked workspace release build before live stages, with a 90-minute limit. Individual Cargo test targets may still need their release harness compiled. |
-| regression | 28 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 48 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change, M3 application loopback and live controls repeat three times. Some tests also repeat takes internally. |
+| regression | 32 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 48 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change, M3 application loopback and live controls repeat three times. The codec rows (`live_codec_*`) come from `scripts/live-batch-tests.csv`. Some tests also repeat takes internally. |
 | r26 | 32 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, start-gate refusal and three mid-take disk-pressure cases, ten-minute idle and full media verification. |
 | r26 / long-take | Optional, 30 min plus publish and decode | Thirty-minute display take with private-byte and handle-count trends. |
 | gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |
@@ -307,6 +307,46 @@ them:
 The limited worker does not unregister its scheduled task; the launcher's host side does.
 A run in a profile that had no `%LOCALAPPDATA%\mdcap` folder removes the empty `setup.lock`
 and the folder that ordinary `mdcap-app` starts create there, and nothing else.
+
+### Codec recording rows
+
+| Exact test | Hardware | Evidence |
+|---|---|---|
+| `audio::live_codec_av1` | AV1 hardware MFT | Finished MP4, then a 60-second take killed during recording. |
+| `audio::live_codec_hevc` | HEVC hardware MFT | Finished MP4, then a 60-second take killed during recording. |
+| `audio::live_codec_h264` | H.264 hardware MFT | Finished MP4, then a 60-second take killed during recording. |
+| `audio::live_codec_hdr10` | Reference desktop with HDR on and HEVC Main10 and 10-bit AV1 MFTs | FFprobe checks both codecs for 10-bit PQ/BT.2020. The MP4 is checked for `colr`, `mdcv` and `clli`. |
+
+The three SDR rows require FFmpeg, FFprobe, and one active render endpoint. The AV1 and
+HEVC rows first ask the capture adapter whether it registers that hardware encoder and
+print a `SKIP:` line when it does not (a GTX 1060 has HEVC and no AV1), which the batch
+records as skipped. When the encoder is there and the take still falls back, the row
+checks the fallback instead of failing: the reason on the bar names the codec and H.264,
+and the take is held to every check below as an H.264 take, sound included. The row
+prints the reason on a `REVIEW:` line, so the batch reports it as REVIEW with that reason
+and not as a plain PASS. The rows read
+the `colr` box (`nclx` 1/13/1, limited range) and the colour in the stored parameter sets
+from the file itself, besides FFprobe's view. They assert the
+codec recorded, decode through the last whole fragment before recovery, and compare the
+recovered end with the killed prefix. The decoded pictures of the killed file, of its
+whole-fragment prefix and of the recovered clip have to be the same hashes in the same
+order. They use R15's compositor-stamped flash and
+render-clock click, with a 20 ms tolerance.
+
+`record::tests::live_forced_codec_fallback_records_h264_with_sound_from_the_gate` forces the
+fallback on any machine: HEVC is requested and its startup is made to fail inside the
+recorder. The take has to report Running with the reason already on the bar, and leave one
+H.264 clip whose sound starts on the gate and runs to the end of the picture.
+
+Both HDR-scoped assertions are selected individually in R26. Without `-DesignHardware`,
+R26 records a skip for each before checking tools or audio endpoints. Select the codec rows
+from the regression phase alone for a focused run.
+
+```powershell
+.\scripts\live-batch.ps1 -Phase regression -Only '*audio-live_codec_*' -DryRun
+.\scripts\live-batch.ps1 -Phase regression -Only '*live_codec_hdr10*' -DesignHardware -DryRun
+.\scripts\live-batch.ps1 -Phase r26 -Only '*hdr*','*a_real_wgc_display_frame_converts*' -DryRun
+```
 
 ### Laptop through SSH
 

@@ -1,6 +1,6 @@
 # Recorder plan, first version
 
-Slim version of the 37-step plan. Scope of v1: H.264 only, whole-system and application sound, WGC source for display, region and window (provisional for display/region until R5's gate passes), HDR display recorded as SDR (BT.709 limited NV12, 4:2:0), simple trim (cut start and end, sound in the preview, keyframe export), no length cap (auto-stop at about 1 GB free), crash-safe file and recovery in full.
+Current recorder: hardware H.264, AV1 and HEVC over WGC for displays, regions and windows. Display and region takes can keep HDR in 10-bit AV1 or HEVC. Whole-system and application sound, crash recovery, and codec-preserving MP4 trim export use the shared recording timeline. See [the codec and HDR implementation](#av1-hevc-and-hdr10-recording).
 
 Done: step 0 (measurements; S6 report: WGC provisional for display/region, firm for windows), step 1 (state machine `mdcap-model/recording.rs`, protocol `mdcap-proto/recording.rs`), step 3a (muxer `mdcap-mux`: pause/checkpoint contract in its NOTES.md, `sink::FragmentFile`, scan, progressive rewrite, keyframe cut).
 
@@ -14,7 +14,7 @@ Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(
 
 ## Slim first version
 
-Record H.264 only. Export H.264 MP4 with a preceding-keyframe start and a decode-safe frame-boundary end. AV1, HEVC, middle cuts and other export formats are deferred until after v1.
+The first version shipped H.264. The recorder now also supports AV1 and HEVC. MP4 trim export starts at a preceding key frame and ends on a decode-safe frame boundary. Middle cuts and other export formats remain deferred.
 
 ## Steps
 
@@ -343,14 +343,136 @@ Critical path: R1, R2, R3a, R5, R7, R8, R14b, R14c, R14d, R15, R16, R26 (with R5
 ## v1 scope vs DESIGN.md (owner sign-off needed)
 
 v1 omits these items that DESIGN.md or FEATURES.md list for M3; each needs the owner's acceptance:
-- Codec choice UI (AV1, HEVC); v1 is H.264 only, and `Options` rejects others.
+- Codec and Keep HDR controls in the picker and settings UI.
 - Middle cuts, exact (re-encoded) export, single-frame export and animated WebP (v1: one kept range, keyframe export).
-- Keep-HDR (HDR10) recording.
 
 ## Later (deferred)
 
-- HEVC and AV1, codec choice UI, level-6.0 fallbacks.
-- HDR10 (P010, PQ/BT.2020 colour boxes).
+- H.264 level-6.0 rate alternatives.
+
+## AV1, HEVC and HDR10 recording
+
+The recorder uses the selected hardware Media Foundation codec on the capture adapter.
+It caches codec registration per adapter LUID and WDDM driver version when Windows supplies
+the version. Size, rate, profile and NV12 or P010 input are negotiated for each take.
+H.264 at 60 remains the default until the planned AV1 switch.
+
+### Startup and fallback
+
+The codec is settled during media preparation (`record/startup.rs`), while the recorder
+still reports `Starting`. Nothing of the take exists yet: no MP4 writer, no file, no sound
+gate and no timeline.
+
+- **AV1 and HEVC** have to return a usable key picture from a streaming transform within
+  two seconds (`SETTLE_DEADLINE`). The transform is fed the converter's startup picture
+  again at every frame interval for as long as it takes input, because an asynchronous
+  transform may need several inputs before its first output. Outputs are taken on every
+  turn. A key request that comes back as an ordinary picture is repeated on a later
+  input. A key is usable when the take's writer accepts it as a first sample: the headers
+  parse, they agree with the colour the file will state, and the picture is whole.
+- When that fails, or the encoder is missing or refuses the format, the take is prepared
+  as **H.264 SDR** and the bar shows the reason. When H.264 cannot be opened either, the
+  recording reports that error.
+- **H.264**, chosen or as the fallback, is opened and nothing more: no probe and no
+  first-key gate. Its start is the start of the H.264-only recorder.
+
+Only then are the writer and the take's one file created. The worker reports `StartReady`
+after that, so `Running` is never published while the codec is open. Admission then starts
+the same way for every codec: the gate is the moment of `start`, the capture and the sound
+start on it, pictures are fed continuously and a missed key request is retried. A late
+first picture does not move the gate. Since nothing exists before the codec is settled, a
+fallback has nothing to undo, and it cannot lose or repeat sound or pictures or leave a
+second file. The recording encoder is a fresh transform with nothing in flight, so its
+first picture is requested as a key exactly as for H.264.
+
+After the gate there is no fallback. An encoder that fails during a take ends the take as
+a failure with its durable prefix kept, as it always has for H.264.
+
+One path publishes `Running` before preparation, as it does on main: a followed window
+that was minimized while the take was prepared is prepared when the user resumes it. The
+gate, the bar's time and the file still start only after the codec is settled.
+
+A driver that refuses a media type carrying the sRGB transfer function does not cost
+H.264: the encoder is negotiated again on a fresh transform with the media types of the
+H.264-only recorder (BT.709 transfer). The NV12 samples are the same and the muxer writes
+the colour description of the SPS either way. Apart from that order of colour requests,
+H.264 is opened as it always was: the adapter's first encoder only, no codec transfer
+control, and the first key's SPS checked for High profile and the level. Encoder
+registration is enumerated on every opening and never cached.
+
+The current picker reads its saved choices from `record-choices.txt` in the library root.
+Set `codec=av1`, `codec=hevc`, or `codec=h264`, and `keep_hdr=on` or `keep_hdr=off`.
+Older choice files use the defaults for absent fields. The settings store also understands
+`record_codec` and `record_hdr`. The take's metadata records the requested codec, and the
+MP4 video sample entry identifies the codec actually used.
+
+Keep HDR uses the selected display's HDR mode. WGC supplies FP16 scRGB, which the GPU
+converts from linear BT.709 at 80 nits per scRGB unit to BT.2020/PQ and limited-range P010.
+The converter also accepts packed R10G10B10A2 carrying PQ BT.2020. HEVC uses Main10 and AV1
+uses 10-bit Main. The MP4 carries `colr` (`nclx`), `mdcv` from the DXGI display's chromaticities
+and luminance limits, and `clli` with unknown MaxCLL and MaxFALL. DXGI's peak and full-frame
+values are panel limits. Computing content light levels would require measuring the take.
+A display in SDR mode or without readable mastering data uses the SDR path with its own
+bar warning. The colour to record, that warning and the mode a later change is measured
+against all come from one reading of the display, so a switch during preparation is seen
+as a change. On a take that records HDR, a detected HDR-mode change stops admission and
+finishes through the normal safe stop. A Keep HDR request that ended up as an SDR take
+(the display in SDR mode, unusable metadata, or the codec falling back to H.264) is not
+watched for it: it follows the SDR white level and keeps recording, like any SDR take. The bar reports why. SDR retains the desktop's sRGB code values
+and asks Media Foundation to signal sRGB with limited-range BT.709 primaries and matrix.
+An explicit colour conflict blocks AV1 or HEVC publication. H.264 and BGRA8 followed-window
+targets reject Keep HDR with a specific message.
+
+[DXGI display characteristics](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_6/ns-dxgi1_6-dxgi_output_desc1)
+and [HDR10 metadata fields](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/ns-dxgi1_5-dxgi_hdr_metadata_hdr10).
+
+The H.264 muxer validates the SPS syntax and rewrites the video signal description. All other
+SPS syntax bits, PPS bytes and picture data are preserved. It uses `avc3` for the in-band
+sets and writes the same SPS to `avcC`. When a syntax check fails, it logs the fallback and
+keeps the encoder SPS. The `colr` box says sRGB and is written only when every SPS was
+rewritten to say the same. With an SPS that had to be kept, the file states no colour of
+its own: the encoder's BT.709 is never written over sRGB-coded pixels.
+When a later SPS conflicts with the initial colour tag, the disk worker durably retires
+that tag before writing affected sample data. Recovery and progressive rewriting preserve
+the result. The tag is written only by a writer whose consumer applies such edits
+(`with_colour_edits`, which the recorder's output sets). A consumer that only appends the
+returned bytes gets no `colr` box, so none can go stale.
+
+An alternative_transfer_characteristics SEI names the transfer function a decoder should
+prefer over the VUI. In recorded H.264 it is made to say sRGB along with the SPS, and an
+SEI unit that cannot be read whole is left out of the sample. In HEVC, and in H.264
+outside the recorder's sRGB path, such a message that contradicts the file is a colour
+conflict and an unreadable SEI is an error: at startup that is a fallback with its reason. [In-band AVC parameter sets](https://www.w3.org/TR/mse-byte-stream-format-isobmff/).
+
+An HEVC parameter set is taken only with a whole, valid two-byte header (layer 0 and a
+nonzero temporal ID). A malformed one is an error. An AV1 sync sample has to hold a whole
+shown key frame: its frame header is read to its end and its tile groups have to cover
+every tile in order, so a key cut at an OBU boundary is refused.
+
+The same fragment and recovery paths handle `avc1/avcC`, `avc3/avcC`, `hvc1/hvcC` and `av01/av1C`.
+New video fragments begin at independently decodable keys. A take uses one sample description,
+so HEVC parameter sets are merged by ID, slice references are checked against the frozen
+sets, and changed HEVC definitions or AV1 sequence headers are refused before they can invalidate
+the durable prefix. S4 encoder fixtures also exercise a torn final fragment and the progressive
+rewrite with an independent parser.
+
+### Trim editor hook
+
+After the Media Feature Pack check and MP4 index load, inspect bytes 4–7 of the video sample
+entry to map `avc1` or `avc3`, `av01`, and `hvc1` (or `hev1` for imported clips) to
+`mdcap_model::recording::Codec`. On an MTA worker, call
+`mdcap_media::decoder::playback_capability(codec)`. If it returns `ExtensionRequired`, show
+“Playback needs the AV1 Video Extension” or the corresponding HEVC message, and present
+H.264 as the compatibility export choice.
+`Available` means an MFT activated in this user session. Opening the stream still has to
+negotiate its profile and bit depth. A registered decoder that fails to activate returns
+`ActivationFailed` with its HRESULT. Report that as a decoder failure in the editor.
+
+The current preview worker takes H.264 Annex B packets. An AV1/HEVC preview needs a codec-aware
+MF decode path. Current trim export copies compressed samples and retains their sample entry.
+The H.264 export choice must route to a transcoder with a source decoder. When no source
+decoder is available, keep that export disabled until the extension or another decoder is
+available. Codec-preserving trim export can still copy indexed packets.
 - Application sound picker UI and browser isolation check.
 - Preserve the AAC priming packet with edit-list timing across recording, recovery, rewrite,
   trim, export and editor playback.

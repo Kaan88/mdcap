@@ -98,6 +98,7 @@ fn populated_status(phase: Phase) -> Status {
         sound_level: None,
         controls_unavailable: false,
         sound_warning: None,
+        video_warning: None,
         sound_application: None,
 
         kept_100ns: None,
@@ -152,8 +153,8 @@ fn application_notice_uses_application_wording_and_keeps_the_source_name() {
 #[test]
 fn the_sound_notice_names_the_source_that_was_lost() {
     use mdcap_model::recording::{
-        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
-        APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_LATE,
+        APPLICATION_SOUND_PENDING, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
         DEVICE_SOUND_WARNING,
     };
 
@@ -822,10 +823,13 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
         sound_level: None,
         controls_unavailable: false,
         sound_warning: None,
+        video_warning: None,
     };
     for (line, expected) in [
         (
-            frame!("\trecord-reply\t7\t9\t3\tretry-later\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n"),
+            frame!(
+                "\trecord-reply\t7\t9\t3\tretry-later\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n"
+            ),
             FromRecorder::Reply(Reply {
                 request: RequestId {
                     client: 7,
@@ -837,14 +841,18 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
             }),
         ),
         (
-            frame!("\trecord-status\t12\t17\t4\t2\trunning\tcheckpointing\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n"),
+            frame!(
+                "\trecord-status\t12\t17\t4\t2\trunning\tcheckpointing\t-\t102\t100\t2048\t2\t6\t77\treason\twrite\tdisk\\tbusy\t-1\n"
+            ),
             FromRecorder::Status(Status {
                 desired: Some(DesiredState::Unknown("checkpointing".into())),
                 ..status.clone()
             }),
         ),
         (
-            frame!("\trecord-status\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\tretention-policy\tnew-payload\t42\n"),
+            frame!(
+                "\trecord-status\t12\t17\t4\t2\trunning\trunning\t-\t102\t100\t2048\t2\t6\t77\tretention-policy\tnew-payload\t42\n"
+            ),
             FromRecorder::Status(Status {
                 reason: Some(Reason::Unknown {
                     kind: "retention-policy".into(),
@@ -1057,7 +1065,8 @@ fn malformed_discard_answers_get_correlated_errors_without_discarding() {
         format!("\t4\t1\t{confirmation}"),
         format!("\t4\t1\t{confirmation}\t2"),
     ]) {
-        let line = format!("{VERSION}\trecord-command\t12\t2\t9\t{sequence}\tanswer-discard{payload}\n");
+        let line =
+            format!("{VERSION}\trecord-command\t12\t2\t9\t{sequence}\tanswer-discard{payload}\n");
         let (response, effect) = exchange_request(&mut recorder, line.as_bytes());
         assert_eq!(effect, None);
         assert_eq!(
@@ -1074,8 +1083,9 @@ fn malformed_discard_answers_get_correlated_errors_without_discarding() {
         );
     }
     assert_eq!(recorder.status(), &before);
-    let valid =
-        format!("{VERSION}\trecord-command\t12\t2\t9\t4\tanswer-discard\t4\t1\t{confirmation}\t1\n");
+    let valid = format!(
+        "{VERSION}\trecord-command\t12\t2\t9\t4\tanswer-discard\t4\t1\t{confirmation}\t1\n"
+    );
     let (reply, effect) = recorder.request(decode_request(&valid).unwrap());
     assert_eq!(reply.result, Ok(()));
     assert_eq!(effect, Some(Effect::Discard));
@@ -1159,13 +1169,19 @@ fn unreadable_request_ids_get_protocol_errors_without_ids() {
             frame!("\trecord-command\t12\t2\tbad\t3\tsnapshot\n"),
             "client_session_nonce",
         ),
-        (frame!("\trecord-command\t12\t2\t9\tbad\tsnapshot\n"), "request"),
+        (
+            frame!("\trecord-command\t12\t2\t9\tbad\tsnapshot\n"),
+            "request",
+        ),
     ] {
         let detail = format!("the {field} field is not a whole number");
         let (response, effect) = handle_request(&mut recorder, frame.as_bytes());
         assert_eq!(effect, None);
         let encoded = response.encode().unwrap();
-        assert_eq!(encoded, format!("{VERSION}\trecord-protocol-error\t{detail}\n"));
+        assert_eq!(
+            encoded,
+            format!("{VERSION}\trecord-protocol-error\t{detail}\n")
+        );
         assert_eq!(
             FromRecorder::decode(&encoded),
             Ok(FromRecorder::ProtocolError(detail))
@@ -1193,7 +1209,11 @@ fn unreadable_frames_get_protocol_errors_without_ids() {
             FrameError::Protocol(ProtoError::WrongVersion("v2".into())),
         ),
         (
-            &[frame!("\trecord-command\t12\t2\t9\t3\t").as_bytes(), b"\xff\n"].concat(),
+            &[
+                frame!("\trecord-command\t12\t2\t9\t3\t").as_bytes(),
+                b"\xff\n",
+            ]
+            .concat(),
             FrameError::InvalidUtf8,
         ),
         (too_long.as_bytes(), FrameError::TooLong),
@@ -1220,7 +1240,8 @@ fn unreadable_frames_get_protocol_errors_without_ids() {
 fn unknown_desired_state_on_the_wire_leaves_a_running_recording_untouched() {
     let mut recorder = running_recorder();
     let before = recorder.status().clone();
-    let frame = frame!("\trecord-command\t12\t2\t9\t3\tset-desired\t4\t1\tcheckpointing\n").as_bytes();
+    let frame =
+        frame!("\trecord-command\t12\t2\t9\t3\tset-desired\t4\t1\tcheckpointing\n").as_bytes();
     assert_eq!(
         exchange_request(&mut recorder, frame),
         (
@@ -1276,6 +1297,7 @@ fn sound_warning_round_trips_with_a_stop_reason_and_optional_kept_duration() {
         response_round_trip(FromRecorder::Status(Status {
             reason: Some(Reason::TargetClosed),
             sound_warning: Some("loopback\tended\nbefore Stop".into()),
+            video_warning: Some("AV1 unavailable · using H.264".into()),
             kept_100ns,
             ..populated_status(Phase::Finished)
         }));
@@ -1368,6 +1390,7 @@ fn a_durable_pending_discard_carries_diagnostics_without_a_kept_duration() {
     let message = FromRecorder::Status(Status {
         controls_unavailable: true,
         sound_warning: Some("audio warning".into()),
+        video_warning: None,
         reason: Some(Reason::DiscardPending {
             operation: "request discard".into(),
             detail: "journal busy".into(),
@@ -1425,12 +1448,13 @@ fn unsupported_options_are_rejected_through_the_codec() {
     ));
     let (reply, effect) = exchange_request(
         &mut recorder,
-        frame!("\trecord-command\t12\t2\t9\t2\taccept\t4\t1\tav1\t60\t0\t0\t1\t0\toff\n").as_bytes(),
+        frame!("\trecord-command\t12\t2\t9\t2\taccept\t4\t1\th264\t60\t0\t1\t1\t0\toff\n")
+            .as_bytes(),
     );
     assert!(matches!(
         reply,
         FromRecorder::Reply(Reply {
-            result: Err(ControlError::InvalidOptions),
+            result: Err(ControlError::HdrNeedsCodec),
             ..
         })
     ));

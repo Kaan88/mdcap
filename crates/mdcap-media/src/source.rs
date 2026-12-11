@@ -49,11 +49,12 @@ use windows::{
             },
             Dxgi::{
                 Common::{
-                    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    DXGI_SAMPLE_DESC,
+                    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
                 },
                 CreateDXGIFactory1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-                IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+                DXGI_OUTPUT_DESC1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput,
+                IDXGIOutput6,
             },
         },
         System::{
@@ -319,11 +320,30 @@ pub fn qpc_ticks(hundred_ns: i64, frequency: i64) -> i64 {
 
 pub(crate) struct Found {
     pub(crate) adapter: IDXGIAdapter1,
+    output: IDXGIOutput,
     pub(crate) bounds: Rect,
     pub(crate) monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    device_name: [u16; 32],
 }
 
 pub(crate) fn find_output(target: Target) -> Result<Found, SourceError> {
+    find_matching_output(|bounds, _| match target {
+        Target::Display(want) | Target::DisplayRegion { display: want, .. } => {
+            i64::from(want == bounds)
+        }
+        Target::Region(want) => bounds
+            .intersect(want)
+            .map_or(0, |i| i64::from(i.w) * i64::from(i.h)),
+    })?
+    .ok_or_else(|| match target {
+        Target::Display(_) | Target::DisplayRegion { .. } => SourceError::GeometryChanged,
+        Target::Region(_) => other("No attached display matches the capture target"),
+    })
+}
+
+fn find_matching_output(
+    score: impl Fn(Rect, [u16; 32]) -> i64,
+) -> Result<Option<Found>, SourceError> {
     let mut best: Option<(i64, Found)> = None;
     // SAFETY: The DXGI interfaces are used on this thread only.
     unsafe {
@@ -342,31 +362,86 @@ pub(crate) fn find_output(target: Target) -> Result<Found, SourceError> {
                 }
                 let r = desc.DesktopCoordinates;
                 let bounds = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
-                let score = match target {
-                    Target::Display(want) | Target::DisplayRegion { display: want, .. } => {
-                        i64::from(want == bounds)
-                    }
-                    Target::Region(want) => bounds
-                        .intersect(want)
-                        .map_or(0, |i| i64::from(i.w) * i64::from(i.h)),
-                };
+                let score = score(bounds, desc.DeviceName);
                 if score > best.as_ref().map_or(0, |(s, _)| *s) {
                     best = Some((
                         score,
                         Found {
                             adapter: adapter.clone(),
+                            output,
                             bounds,
                             monitor: desc.Monitor,
+                            device_name: desc.DeviceName,
                         },
                     ));
                 }
             }
         }
     }
-    best.map(|(_, f)| f).ok_or_else(|| match target {
-        Target::Display(_) | Target::DisplayRegion { .. } => SourceError::GeometryChanged,
-        Target::Region(_) => other("No attached display matches the capture target"),
-    })
+    Ok(best.map(|(_, found)| found))
+}
+
+/// One reading of a display's HDR state.
+#[derive(Debug)]
+pub struct HdrSnapshot {
+    /// Windows is outputting HDR10 on the display.
+    pub hdr_mode: bool,
+    /// The HDR10 description to record with: `None` in SDR mode, an error when the display
+    /// is in HDR mode without usable mastering data.
+    pub colour: Result<Option<mdcap_mux::entry::ColourBoxes>, SourceError>,
+}
+
+fn output_colour(output: &IDXGIOutput) -> Result<DXGI_OUTPUT_DESC1, SourceError> {
+    let output: IDXGIOutput6 = output.cast().map_err(stage("HDR display interface"))?;
+    // SAFETY: Read-only query on a live DXGI output.
+    unsafe { output.GetDesc1() }.map_err(stage("HDR display description"))
+}
+
+fn hdr10_colour(
+    desc: &DXGI_OUTPUT_DESC1,
+) -> Result<Option<mdcap_mux::entry::ColourBoxes>, SourceError> {
+    use mdcap_mux::entry::{Colour, ColourBoxes, LightLevel, Mastering};
+
+    if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+        return Ok(None);
+    }
+    let xy = |xy: [f32; 2]| {
+        let [x, y] = xy;
+        (x > 0.0 && y > 0.0 && x + y <= 1.001)
+            .then(|| ((x * 50_000.0).round() as u16, (y * 50_000.0).round() as u16))
+    };
+    let [Some(green), Some(blue), Some(red), Some(white_point)] = [
+        desc.GreenPrimary,
+        desc.BluePrimary,
+        desc.RedPrimary,
+        desc.WhitePoint,
+    ]
+    .map(xy) else {
+        return Err(other(
+            "The HDR display did not report valid mastering chromaticities",
+        ));
+    };
+    let (min, max) = (desc.MinLuminance, desc.MaxLuminance);
+    if !(min >= 0.0 && min < max && (1.0..=10_000.0).contains(&max)) {
+        return Err(other(
+            "The HDR display did not report valid mastering luminance",
+        ));
+    }
+    Ok(Some(ColourBoxes {
+        colour: Some(Colour::hdr10()),
+        mastering: Some(Mastering {
+            primaries: [green, blue, red],
+            white_point,
+            max_luminance: (max * 10_000.0).round() as u32,
+            min_luminance: (min * 10_000.0).round() as u32,
+        }),
+        // DXGI reports display limits, while MaxCLL and MaxFALL describe the content.
+        // Zero signals unknown while the recording is still being written.
+        light: Some(LightLevel {
+            max_content: 0,
+            max_frame_average: 0,
+        }),
+    }))
 }
 
 pub(crate) fn pin_capture_runtime() -> Result<(), SourceError> {
@@ -559,6 +634,8 @@ pub struct WgcSource {
     arrived: mpsc::Receiver<()>,
     closed: Arc<AtomicBool>,
     item_size: (u32, u32),
+    output: IDXGIOutput,
+    device_name: [u16; 32],
     crop: Option<(Crop, Vec<ID3D11Texture2D>, usize)>,
     frequency: i64,
     border: BorderOutcome,
@@ -659,6 +736,8 @@ impl WgcSource {
                 arrived,
                 closed,
                 item_size: (size.Width as u32, size.Height as u32),
+                output: found.output,
+                device_name: found.device_name,
                 crop,
                 frequency,
                 border: BorderOutcome::default(),
@@ -668,6 +747,34 @@ impl WgcSource {
                 _thread: thread,
             })
         }
+    }
+
+    /// Queries the original monitor through a fresh DXGI factory. The capture factory's
+    /// output description can be stale after a display mode change.
+    pub fn hdr_mode_probe(&self) -> impl Fn() -> Result<bool, SourceError> + Send + use<> {
+        let device_name = self.device_name;
+        move || {
+            let found = find_matching_output(|_, candidate| i64::from(candidate == device_name))?
+                .ok_or(SourceError::GeometryChanged)?;
+            Ok(output_colour(&found.output)?.ColorSpace
+                == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+        }
+    }
+
+    /// Reads the display's HDR mode and its HDR10 metadata in one query. Decisions that
+    /// must agree with each other (what to record and what a later change is measured
+    /// against) are taken from the same reading.
+    pub fn hdr_snapshot(&self) -> Result<HdrSnapshot, SourceError> {
+        let desc = output_colour(&self.output)?;
+        Ok(HdrSnapshot {
+            hdr_mode: desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            colour: hdr10_colour(&desc),
+        })
+    }
+
+    /// Returns metadata for the display when Windows is outputting HDR10.
+    pub fn hdr10_colour(&self) -> Result<Option<mdcap_mux::entry::ColourBoxes>, SourceError> {
+        hdr10_colour(&output_colour(&self.output)?)
     }
 
     /// Opens admission to the prepared session. Call once on the opening thread.
@@ -1032,6 +1139,37 @@ impl WgcSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr10_metadata_uses_display_units_and_leaves_content_levels_unknown() {
+        let mut desc = DXGI_OUTPUT_DESC1 {
+            RedPrimary: [0.68, 0.32],
+            GreenPrimary: [0.265, 0.69],
+            BluePrimary: [0.15, 0.06],
+            WhitePoint: [0.3127, 0.3290],
+            MinLuminance: 0.005,
+            MaxLuminance: 1_000.0,
+            MaxFullFrameLuminance: 400.0,
+            ..Default::default()
+        };
+        assert_eq!(hdr10_colour(&desc).unwrap(), None);
+        desc.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let colour = hdr10_colour(&desc).unwrap().unwrap();
+        let display = colour.mastering.unwrap();
+        assert_eq!(
+            display.primaries,
+            [(13_250, 34_500), (7_500, 3_000), (34_000, 16_000)]
+        );
+        assert_eq!(display.white_point, (15_635, 16_450));
+        assert_eq!(
+            (display.min_luminance, display.max_luminance),
+            (50, 10_000_000)
+        );
+        let light = colour.light.unwrap();
+        assert_eq!((light.max_content, light.max_frame_average), (0, 0));
+        desc.MaxLuminance = f32::NAN;
+        assert!(hdr10_colour(&desc).is_err());
+    }
 
     #[test]
     fn refresh_error_reports_target_closure_when_liveness_changed() {

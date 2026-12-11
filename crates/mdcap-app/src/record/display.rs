@@ -1,43 +1,64 @@
 //! DisplayConfig monitoring runs independently of capture admission.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 use mdcap_capture::{RecordingDisplay, RecordingDisplaySample};
 use mdcap_media::convert::SdrWhite;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const INTERVAL: Duration = Duration::from_secs(1);
+const CLOSED: u8 = 1;
+const HDR_MODE_CHANGED: u8 = 2;
+
+pub(super) type HdrProbe = (Box<dyn Fn() -> Option<bool> + Send>, Option<bool>);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Change {
     White(SdrWhite),
     Closed,
+    HdrModeChanged,
 }
 
 pub(super) struct DisplayWatch {
     changes: mpsc::Receiver<Change>,
-    closed: Arc<AtomicBool>,
+    terminal: Arc<AtomicU8>,
     // Closing this sender cancels the helper between queries. A Windows call in progress
     // can finish on the helper without delaying Stop or the capture loop.
     _stop: mpsc::Sender<()>,
 }
 
 impl DisplayWatch {
-    pub(super) fn start(display: RecordingDisplay) -> io::Result<Self> {
+    pub(super) fn start(
+        display: Option<RecordingDisplay>,
+        hdr: Option<HdrProbe>,
+    ) -> io::Result<Self> {
         let (updates, changes) = mpsc::sync_channel(1);
         let (stop, stopped) = mpsc::channel();
-        let closed = Arc::new(AtomicBool::new(false));
-        let terminal = Arc::clone(&closed);
+        let terminal = Arc::new(AtomicU8::new(0));
+        let publish = Arc::clone(&terminal);
         thread::Builder::new()
             .name("record-display".into())
             .spawn(move || {
                 let mut missed = false;
+                let mut hdr = hdr;
                 while stopped.recv_timeout(INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    if let Some(change) = observe(display.sample(), &mut missed) {
+                    if let Some((probe, baseline)) = &mut hdr
+                        && observe_hdr(baseline, probe())
+                    {
+                        publish.store(HDR_MODE_CHANGED, Ordering::Release);
+                        break;
+                    }
+                    if let Some(change) = display
+                        .as_ref()
+                        .and_then(|d| observe(d.sample(), &mut missed))
+                    {
                         if change == Change::Closed {
-                            terminal.store(true, Ordering::Release);
+                            publish.store(CLOSED, Ordering::Release);
                             break;
                         }
-                        if matches!(updates.try_send(change), Err(mpsc::TrySendError::Disconnected(_))) {
+                        if matches!(
+                            updates.try_send(change),
+                            Err(mpsc::TrySendError::Disconnected(_))
+                        ) {
                             break;
                         }
                     }
@@ -45,17 +66,22 @@ impl DisplayWatch {
             })?;
         Ok(Self {
             changes,
-            closed,
+            terminal,
             _stop: stop,
         })
     }
 
     pub(super) fn change(&self) -> Option<Change> {
-        if self.closed.load(Ordering::Acquire) {
-            return Some(Change::Closed);
+        match self.terminal.load(Ordering::Acquire) {
+            CLOSED => Some(Change::Closed),
+            HDR_MODE_CHANGED => Some(Change::HdrModeChanged),
+            _ => self.changes.try_recv().ok(),
         }
-        self.changes.try_recv().ok()
     }
+}
+
+fn observe_hdr(baseline: &mut Option<bool>, mode: Option<bool>) -> bool {
+    mode.is_some_and(|mode| baseline.replace(mode).is_some_and(|old| old != mode))
 }
 
 fn observe(sample: RecordingDisplaySample, missed: &mut bool) -> Option<Change> {
@@ -92,12 +118,24 @@ mod tests {
     }
 
     #[test]
+    fn hdr_mode_change_detects_both_directions_with_an_unknown_initial_sample() {
+        let mut initial = None;
+        assert!(!observe_hdr(&mut initial, None));
+        assert!(!observe_hdr(&mut initial, Some(false)));
+        assert!(!observe_hdr(&mut initial, None));
+        assert!(observe_hdr(&mut initial, Some(true)));
+        assert!(!observe_hdr(&mut initial, Some(true)));
+        assert!(observe_hdr(&mut initial, Some(false)));
+    }
+
+    #[test]
     fn closure_takes_precedence_over_a_queued_white_update() {
         let (send, changes) = mpsc::sync_channel(1);
-        send.send(Change::White(SdrWhite::from_scrgb(3.0).unwrap())).unwrap();
+        send.send(Change::White(SdrWhite::from_scrgb(3.0).unwrap()))
+            .unwrap();
         let watch = DisplayWatch {
             changes,
-            closed: Arc::new(AtomicBool::new(true)),
+            terminal: Arc::new(AtomicU8::new(1)),
             _stop: mpsc::channel().0,
         };
         assert_eq!(watch.change(), Some(Change::Closed));
