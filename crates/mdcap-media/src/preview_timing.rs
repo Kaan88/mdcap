@@ -36,4 +36,3 @@ pub fn composition_timing() -> Option<(Instant, Duration)> {
     };
     Some((phase, duration(period)?))
 }
-

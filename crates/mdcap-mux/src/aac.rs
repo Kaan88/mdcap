@@ -102,7 +102,9 @@ pub fn esds(asc: &[u8]) -> Vec<u8> {
 /// with [`parse_config`]. Anything else, or a box that does not hold one, gives
 /// [`Error::BadAudioConfig`].
 pub fn config_from_entry(entry: &[u8]) -> Result<Vec<u8>, Error> {
-    entry_config(entry).map(<[u8]>::to_vec).ok_or(Error::BadAudioConfig)
+    entry_config(entry)
+        .map(<[u8]>::to_vec)
+        .ok_or(Error::BadAudioConfig)
 }
 
 fn entry_config(entry: &[u8]) -> Option<&[u8]> {
@@ -114,12 +116,14 @@ fn entry_config(entry: &[u8]) -> Option<&[u8]> {
     // The sample entry's own fields (8) and the audio fields of version 0 (20); versions 1
     // and 2 (QuickTime) carry 16 and 36 bytes more.
     let version = u16::from_be_bytes(entry.get(16..18)?.try_into().ok()?);
-    let mut at = 8 + 28 + match version {
-        0 => 0,
-        1 => 16,
-        2 => 36,
-        _ => return None,
-    };
+    let mut at = 8
+        + 28
+        + match version {
+            0 => 0,
+            1 => 16,
+            2 => 36,
+            _ => return None,
+        };
     while at + 8 <= entry.len() {
         let len = u32::from_be_bytes(entry.get(at..at + 4)?.try_into().ok()?) as usize;
         if len < 8 || at + len > entry.len() {
@@ -228,7 +232,11 @@ mod tests {
 
     #[test]
     fn the_config_reads_back_from_the_sample_entry() {
-        for asc in [&[0x11, 0x90][..], &[0x12, 0x10], &[0x17, 0x80, 0x5d, 0xc0, 0x10]] {
+        for asc in [
+            &[0x11, 0x90][..],
+            &[0x12, 0x10],
+            &[0x17, 0x80, 0x5d, 0xc0, 0x10],
+        ] {
             let (entry, _) = crate::entry::audio(asc).unwrap();
             assert_eq!(config_from_entry(&entry).unwrap(), asc);
         }
@@ -236,14 +244,20 @@ mod tests {
         let mut entry = vec![0, 0, 0, 0];
         entry.extend_from_slice(b"mp4a");
         entry.extend_from_slice(&[0; 28]);
-        let es = [3, 27, 0, 1, 0x80, 0, 2, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0x11, 0x90, 6, 1, 2];
+        let es = [
+            3, 27, 0, 1, 0x80, 0, 2, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2,
+            0x11, 0x90, 6, 1, 2,
+        ];
         entry.extend_from_slice(&((12 + es.len()) as u32).to_be_bytes());
         entry.extend_from_slice(b"esds\0\0\0\0");
         entry.extend_from_slice(&es);
         let len = entry.len() as u32;
         entry[..4].copy_from_slice(&len.to_be_bytes());
         assert_eq!(config_from_entry(&entry).unwrap(), [0x11, 0x90]);
-        assert_eq!(config_from_entry(&entry[..entry.len() - 1]), Err(Error::BadAudioConfig));
+        assert_eq!(
+            config_from_entry(&entry[..entry.len() - 1]),
+            Err(Error::BadAudioConfig)
+        );
         entry[4..8].copy_from_slice(b"avc1");
         assert_eq!(config_from_entry(&entry), Err(Error::BadAudioConfig));
     }

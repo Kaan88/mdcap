@@ -270,8 +270,20 @@ pub struct RecordingControls<'a> {
     pub pressed: Option<usize>,
 }
 
-fn fitting_status<'a>(full: &'a str, short: &'a str, minimal: &'a str, width: f32, mut measure: impl FnMut(&str) -> f32) -> &'a str {
-    if measure(full) <= width { full } else if measure(short) <= width { short } else { minimal }
+fn fitting_status<'a>(
+    full: &'a str,
+    short: &'a str,
+    minimal: &'a str,
+    width: f32,
+    mut measure: impl FnMut(&str) -> f32,
+) -> &'a str {
+    if measure(full) <= width {
+        full
+    } else if measure(short) <= width {
+        short
+    } else {
+        minimal
+    }
 }
 
 /// Logical size and button bounds shared by the painter and the window's hit testing.
@@ -283,7 +295,11 @@ pub fn recording_control_buttons(width: i32, height: i32) -> [Rect; 3] {
         [
             Rect::new(4, 48, width - 8, 36),
             Rect::new(4, 92, width - 8, 36),
-            if height >= 176 { Rect::new(4, 136, width - 8, 36) } else { Rect::new(0, 0, 0, 0) },
+            if height >= 176 {
+                Rect::new(4, 136, width - 8, 36)
+            } else {
+                Rect::new(0, 0, 0, 0)
+            },
         ]
     } else {
         let left = width - 200;
@@ -298,7 +314,10 @@ pub fn recording_control_buttons(width: i32, height: i32) -> [Rect; 3] {
 /// Device-pixel button rectangles, using the same rounded edges as the painter.
 pub fn recording_control_buttons_px(width: i32, height: i32, dpi: u32) -> [Rect; 3] {
     let s = scale(dpi);
-    let logical = recording_control_buttons((width as f32 / s) as i32, (height as f32 / s).round() as i32);
+    let logical = recording_control_buttons(
+        (width as f32 / s) as i32,
+        (height as f32 / s).round() as i32,
+    );
     logical.map(|r| {
         let x = (r.x as f32 * s).round() as i32;
         let y = (r.y as f32 * s).round() as i32;
@@ -333,7 +352,13 @@ impl Draw {
         }
         self.recording_control_paints += 1;
         let mut sprites = Vec::new();
-        self.piece(&mut sprites, rect, rect, dpi, Art::RecordingControls(state, dpi, rect.w, rect.h));
+        self.piece(
+            &mut sprites,
+            rect,
+            rect,
+            dpi,
+            Art::RecordingControls(state, dpi, rect.w, rect.h),
+        );
         sprites.pop()
     }
 
@@ -719,7 +744,13 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
         }
         Art::RecordingControls(state, dpi, width, height) => {
             p.frame(r, 8.0, pal.popup, pal.popup_line);
-            let left = (r.w - if state.confirm || state.pause_label.is_none() { 200.0 } else { 285.0 }).max(0.0);
+            let left = (r.w
+                - if state.confirm || state.pause_label.is_none() {
+                    200.0
+                } else {
+                    285.0
+                })
+            .max(0.0);
             let compact = r.w < 360.0;
             let meter = !compact && !state.confirm && left > 330.0 && state.sound_level.is_some();
             let text_y = if compact { r.y + 22.0 } else { r.cy() };
@@ -730,8 +761,15 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                     RECORD_RED,
                 );
             }
-            let text_width = (if compact { r.w } else { left } - if meter { 70.0 } else { 38.0 }).max(0.0);
-            let text = fitting_status(state.text, state.short_text, state.minimal_text, text_width, |text| p.measure(Face::Ui, 12.0, text));
+            let text_width =
+                (if compact { r.w } else { left } - if meter { 70.0 } else { 38.0 }).max(0.0);
+            let text = fitting_status(
+                state.text,
+                state.short_text,
+                state.minimal_text,
+                text_width,
+                |text| p.measure(Face::Ui, 12.0, text),
+            );
             p.text(
                 Face::Ui,
                 12.0,
@@ -741,9 +779,7 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                 pal.text,
                 text_width,
             );
-            if meter
-                && let Some(level) = state.sound_level
-            {
+            if meter && let Some(level) = state.sound_level {
                 for (i, h) in [5.0, 9.0, 13.0, 9.0, 5.0].into_iter().enumerate() {
                     p.rbox(
                         BoxRect::new(r.x + left - 32.0 + i as f32 * 5.0, r.cy() - h / 2.0, 3.0, h),
@@ -758,7 +794,13 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
             }
 
             for i in 0..3 {
-                if i == 2 && (state.confirm || state.pause_label.is_none() || recording_control_buttons_px(width, height, dpi)[2].is_empty()) { continue; }
+                if i == 2
+                    && (state.confirm
+                        || state.pause_label.is_none()
+                        || recording_control_buttons_px(width, height, dpi)[2].is_empty())
+                {
+                    continue;
+                }
                 let hit = recording_control_buttons_px(width, height, dpi)[i];
                 let s = scale(dpi);
                 let slot = BoxRect::new(
@@ -1027,8 +1069,24 @@ mod tests {
         for width in [650, 450, 449, 360] {
             let height = recording_controls_height(width);
             for confirm in [false, true] {
-            let view = RecordingControls { text: if confirm { "Discard recording?" } else { "Paused – window hidden  Sound lost  1:02:03  1.2 GB  Drops 12  Safe up to 1:02:00  Sound 45%" }, short_text: "Paused 1:02:03 Sound 45%", minimal_text: "1:02:03 Sound 45%", sound_level: Some(45), confirm, pause_label: Some("Resume"), hover: None, pressed: None };
-                assert!(draw.recording_controls(Rect::new(0, 0, width, height), 96, &view).is_some());
+                let view = RecordingControls {
+                    text: if confirm {
+                        "Discard recording?"
+                    } else {
+                        "Paused – window hidden  Sound lost  1:02:03  1.2 GB  Drops 12  Safe up to 1:02:00  Sound 45%"
+                    },
+                    short_text: "Paused 1:02:03 Sound 45%",
+                    minimal_text: "1:02:03 Sound 45%",
+                    sound_level: Some(45),
+                    confirm,
+                    pause_label: Some("Resume"),
+                    hover: None,
+                    pressed: None,
+                };
+                assert!(
+                    draw.recording_controls(Rect::new(0, 0, width, height), 96, &view)
+                        .is_some()
+                );
             }
         }
     }
@@ -1038,9 +1096,15 @@ mod tests {
         let logical = recording_control_buttons(650, 44);
         for (actual, logical) in bounds.into_iter().zip(logical) {
             assert_eq!(actual.x, (logical.x as f32 * 1.25).round() as i32);
-            assert_eq!(actual.right(), ((logical.x + logical.w) as f32 * 1.25).round() as i32);
+            assert_eq!(
+                actual.right(),
+                ((logical.x + logical.w) as f32 * 1.25).round() as i32
+            );
             assert_eq!(actual.y, (logical.y as f32 * 1.25).round() as i32);
-            assert_eq!(actual.bottom(), ((logical.y + logical.h) as f32 * 1.25).round() as i32);
+            assert_eq!(
+                actual.bottom(),
+                ((logical.y + logical.h) as f32 * 1.25).round() as i32
+            );
         }
     }
     #[test]
@@ -1050,30 +1114,70 @@ mod tests {
     }
     #[test]
     fn status_uses_measured_short_form_before_sound_is_clipped() {
-        let full = "Paused – window hidden  1:02:03  1.2 GB  Drops 12  Safe up to 1:02:00  Sound 45%";
+        let full =
+            "Paused – window hidden  1:02:03  1.2 GB  Drops 12  Safe up to 1:02:00  Sound 45%";
         let short = "Paused  1:02:03 Sound 45%";
-        assert_eq!(fitting_status(full, short, "1:02:03 Sound 45%", 295.0, |s| s.len() as f32 * 6.0), short);
+        assert_eq!(
+            fitting_status(full, short, "1:02:03 Sound 45%", 295.0, |s| s.len() as f32
+                * 6.0),
+            short
+        );
     }
     #[test]
     fn painted_hover_is_contained_in_the_device_hit_rectangle() {
         let mut draw = Draw::recording(true);
         for dpi in [106, 120, 144, 168] {
-          for logical_width in [300, 650, 651, 652, 653] {
-            let w = (logical_width * dpi + 48) / 96;
-            let h = (recording_controls_height(logical_width) * dpi + 48) / 96;
-            let mut view = RecordingControls { text: "0:12", short_text: "0:12", minimal_text: "0:12", sound_level: None, confirm: false, pause_label: Some("Pause"), hover: None, pressed: None };
-            let base = draw.recording_controls(Rect::new(0, 0, w, h), dpi as u32, &view).unwrap();
-            view.hover = Some(2);
-            let hover = draw.recording_controls(Rect::new(0, 0, w, h), dpi as u32, &view).unwrap();
-            let hit = recording_control_buttons_px(w, h, dpi as u32)[2];
-            let mut changed = 0;
-            let mut min_x = w; let mut min_y = h; let mut max_x = 0; let mut max_y = 0;
-            for (i, (a, b)) in base.bgra.as_chunks::<4>().0.iter().zip(hover.bgra.as_chunks::<4>().0.iter()).enumerate() {
-                if a != b { let p = Pt::new(i as i32 % w, i as i32 / w); assert!(hit.contains(p), "{dpi} {p:?} {hit:?}"); min_x = min_x.min(p.x); min_y = min_y.min(p.y); max_x = max_x.max(p.x); max_y = max_y.max(p.y); changed += 1; }
+            for logical_width in [300, 650, 651, 652, 653] {
+                let w = (logical_width * dpi + 48) / 96;
+                let h = (recording_controls_height(logical_width) * dpi + 48) / 96;
+                let mut view = RecordingControls {
+                    text: "0:12",
+                    short_text: "0:12",
+                    minimal_text: "0:12",
+                    sound_level: None,
+                    confirm: false,
+                    pause_label: Some("Pause"),
+                    hover: None,
+                    pressed: None,
+                };
+                let base = draw
+                    .recording_controls(Rect::new(0, 0, w, h), dpi as u32, &view)
+                    .unwrap();
+                view.hover = Some(2);
+                let hover = draw
+                    .recording_controls(Rect::new(0, 0, w, h), dpi as u32, &view)
+                    .unwrap();
+                let hit = recording_control_buttons_px(w, h, dpi as u32)[2];
+                let mut changed = 0;
+                let mut min_x = w;
+                let mut min_y = h;
+                let mut max_x = 0;
+                let mut max_y = 0;
+                for (i, (a, b)) in base
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(hover.bgra.as_chunks::<4>().0.iter())
+                    .enumerate()
+                {
+                    if a != b {
+                        let p = Pt::new(i as i32 % w, i as i32 / w);
+                        assert!(hit.contains(p), "{dpi} {p:?} {hit:?}");
+                        min_x = min_x.min(p.x);
+                        min_y = min_y.min(p.y);
+                        max_x = max_x.max(p.x);
+                        max_y = max_y.max(p.y);
+                        changed += 1;
+                    }
+                }
+                assert!(changed > 0);
+                assert_eq!(
+                    (min_x, min_y, max_x + 1, max_y + 1),
+                    (hit.x, hit.y, hit.right(), hit.bottom()),
+                    "{dpi}"
+                );
             }
-            assert!(changed > 0);
-            assert_eq!((min_x, min_y, max_x + 1, max_y + 1), (hit.x, hit.y, hit.right(), hit.bottom()), "{dpi}");
-          }
         }
     }
     #[test]

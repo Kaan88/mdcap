@@ -91,7 +91,10 @@ fn the_example_lines_are_exact() {
         after: After::AsSetting,
         hotkey_qpc: 123_456_789,
     };
-    assert_eq!(shot.encode(), frame!("\tshot\tselect\tas-setting\t123456789\n"));
+    assert_eq!(
+        shot.encode(),
+        frame!("\tshot\tselect\tas-setting\t123456789\n")
+    );
     assert_eq!(
         ToChild::decode(frame!("\tshot\tselect\tas-setting\t123456789\n")),
         Ok(shot)
@@ -110,14 +113,20 @@ fn the_example_lines_are_exact() {
         visible_ms: 54,
     };
     assert_eq!(visible.encode(), frame!("\tvisible\t29\t54\n"));
-    assert_eq!(FromChild::decode(frame!("\tvisible\t29\t54\n")), Ok(visible));
+    assert_eq!(
+        FromChild::decode(frame!("\tvisible\t29\t54\n")),
+        Ok(visible)
+    );
 
     let done = FromChild::Done {
         id: String::from("0d6f8c1a"),
         outcome: Outcome::Copied,
     };
     assert_eq!(done.encode(), frame!("\tdone\t0d6f8c1a\tcopied\n"));
-    assert_eq!(FromChild::decode(frame!("\tdone\t0d6f8c1a\tcopied\n")), Ok(done));
+    assert_eq!(
+        FromChild::decode(frame!("\tdone\t0d6f8c1a\tcopied\n")),
+        Ok(done)
+    );
 
     let failed = FromChild::Failed {
         reason: String::from("clipboard busy"),
@@ -451,7 +460,10 @@ fn a_broken_escape_is_a_bad_field() {
 
 #[test]
 fn crlf_ending_is_accepted() {
-    assert_eq!(FromChild::decode(frame!("\tready\r\n")), Ok(FromChild::Ready));
+    assert_eq!(
+        FromChild::decode(frame!("\tready\r\n")),
+        Ok(FromChild::Ready)
+    );
     assert_eq!(
         ToChild::decode(frame!("\tshot\tselect\tas-setting\t123456789\r\n")),
         Ok(ToChild::Shot {
@@ -483,7 +495,10 @@ fn extra_trailing_fields_are_ignored() {
             hotkey_qpc: 1,
         })
     );
-    assert_eq!(FromChild::decode(frame!("\tready\t2027\n")), Ok(FromChild::Ready));
+    assert_eq!(
+        FromChild::decode(frame!("\tready\t2027\n")),
+        Ok(FromChild::Ready)
+    );
     assert_eq!(
         FromChild::decode(frame!("\tvisible\t29\t54\tgpu\n")),
         Ok(FromChild::Visible {

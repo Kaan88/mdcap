@@ -775,9 +775,15 @@ fn every_unreadable_line_is_reported_in_line_order() {
 fn preset_and_delay_rows_are_refused_in_this_version() {
     for text in ["preset:Wide", "PRESET: 720p", "delay:5", "Delay:0"] {
         let err = Mode::parse_available(text).unwrap_err();
-        assert!(err.contains("not available in this version"), "{text}: {err}");
+        assert!(
+            err.contains("not available in this version"),
+            "{text}: {err}"
+        );
         let row = Row::parse(&format!("F5={text}"));
-        assert!(row.unwrap_err().contains("not available in this version"), "{text}");
+        assert!(
+            row.unwrap_err().contains("not available in this version"),
+            "{text}"
+        );
     }
     // The wire form still reads them, and the real modes still parse.
     assert_eq!(Mode::parse("delay:5"), Ok(Mode::SelectAfterDelay(5)));

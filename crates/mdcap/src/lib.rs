@@ -20,8 +20,8 @@ pub mod logline;
 pub mod menu;
 pub mod pe;
 pub mod standby;
-pub mod take;
 pub mod status;
+pub mod take;
 pub mod takeover;
 
 #[cfg(windows)]

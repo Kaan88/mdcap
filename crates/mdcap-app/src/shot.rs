@@ -858,13 +858,16 @@ impl RecordingOutput {
     }
 
     fn enqueue(&self, message: FromChild, flushed: Option<mpsc::SyncSender<()>>) -> io::Result<()> {
-        self.0.send((message, flushed)).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        self.0
+            .send((message, flushed))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
     fn publish(&self, message: FromChild, deadline: std::time::Instant) -> io::Result<()> {
         let (flushed, written) = mpsc::sync_channel(1);
         self.enqueue(message, Some(flushed))?;
-        written.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        written
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             .map_err(|error| match error {
                 mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
                 mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
@@ -878,11 +881,15 @@ fn recording_output(
     let (sender, receiver) = mpsc::channel();
     let (finished, done) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let result = receiver.into_iter().try_for_each(|(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
-            write(message)?;
-            if let Some(flushed) = flushed { let _ = flushed.send(()); }
-            Ok(())
-        });
+        let result = receiver.into_iter().try_for_each(
+            |(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
+                write(message)?;
+                if let Some(flushed) = flushed {
+                    let _ = flushed.send(());
+                }
+                Ok(())
+            },
+        );
         let _ = finished.send(result);
     });
     (RecordingOutput(sender), done)
@@ -964,7 +971,11 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
                 "record picker: the resident did not read the last lines within {} s \
                  (the pick {}); exiting",
                 OUTPUT_DRAIN.as_secs(),
-                if result.is_ok() { "had ended normally" } else { "had failed" }
+                if result.is_ok() {
+                    "had ended normally"
+                } else {
+                    "had failed"
+                }
             );
             warm_start::remove_live_markers();
             std::process::exit(mdcap_proto::exit::FAILED);
@@ -1940,7 +1951,10 @@ fn paint(
     let hint = aim.hint.filter(|hint| {
         matches!(
             *hint,
-            "No previous region" | "Live capture unavailable" | "Colour copy failed" | "Colour copied"
+            "No previous region"
+                | "Live capture unavailable"
+                | "Colour copy failed"
+                | "Colour copied"
         )
     });
     let mut sprites: Vec<_> = aim
@@ -3770,7 +3784,10 @@ mod tests {
         };
         // An unblocked writer confirms at once.
         sender
-            .publish(line.clone(), std::time::Instant::now() + Duration::from_secs(2))
+            .publish(
+                line.clone(),
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
             .unwrap();
         // Behind a blocked write the confirmation never comes: the caller gets its deadline
         // back and has not been held past it.
@@ -4183,13 +4200,26 @@ mod tests {
     #[test]
     fn named_standby_requires_isolated_paths_and_no_clipboard() {
         let args = [
-            "--standby", "--recorder-instance", "batch-idle", "--library", "batch library",
-            "--folder", "batch exports", "--no-clipboard",
+            "--standby",
+            "--recorder-instance",
+            "batch-idle",
+            "--library",
+            "batch library",
+            "--folder",
+            "batch exports",
+            "--no-clipboard",
         ];
         let parsed = parse(args.map(OsString::from).into()).unwrap();
         assert_eq!(parsed.recorder_instance.as_deref(), Some("batch-idle"));
         assert!(parse(args[..7].iter().map(OsString::from).collect()).is_err());
-        assert!(parse(vec!["--standby".into(), "--recorder-instance".into(), "batch-idle".into()]).is_err());
+        assert!(
+            parse(vec![
+                "--standby".into(),
+                "--recorder-instance".into(),
+                "batch-idle".into()
+            ])
+            .is_err()
+        );
     }
 
     #[test]

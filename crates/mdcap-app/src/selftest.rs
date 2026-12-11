@@ -418,7 +418,11 @@ fn recorder_launch() -> ResultBox<()> {
     match start_recorder_process(&executable, &args, RecorderOwner::User) {
         Ok(process) => println!(
             "user launch: started{}",
-            if process.used_breakaway_fallback() { " inside the job" } else { "" }
+            if process.used_breakaway_fallback() {
+                " inside the job"
+            } else {
+                ""
+            }
         ),
         Err(error) => println!("user launch: refused here ({error})"),
     }
@@ -426,7 +430,11 @@ fn recorder_launch() -> ResultBox<()> {
         .map_err(|error| format!("a self-test recorder cannot be started here: {error}"))?;
     println!(
         "test launch: started{}",
-        if process.used_breakaway_fallback() { " inside the job" } else { "" }
+        if process.used_breakaway_fallback() {
+            " inside the job"
+        } else {
+            ""
+        }
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !process.has_exited() {

@@ -73,7 +73,13 @@ impl Dropped {
     /// `rotate` is called only when the file must be rotated and says whether the rotation
     /// worked (the old copy removed and the file renamed). If it did not, the line is dropped
     /// rather than written past the cap, so a file that cannot be rotated never grows past it.
-    pub fn decide(&mut self, size: u64, adding: u64, cap: u64, rotate: impl FnOnce() -> bool) -> Write {
+    pub fn decide(
+        &mut self,
+        size: u64,
+        adding: u64,
+        cap: u64,
+        rotate: impl FnOnce() -> bool,
+    ) -> Write {
         if must_rotate(size, adding, cap) && !rotate() {
             self.0 = self.0.saturating_add(1);
             return Write::Drop;
@@ -117,7 +123,10 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_rotated_drops_lines_and_the_next_write_reports_them() {
         let mut d = Dropped::default();
-        assert_eq!(d.decide(10, 5, 100, || panic!("no rotation needed")), Write::Append(None));
+        assert_eq!(
+            d.decide(10, 5, 100, || panic!("no rotation needed")),
+            Write::Append(None)
+        );
         assert_eq!(d.decide(99, 5, 100, || false), Write::Drop);
         assert_eq!(d.decide(99, 5, 100, || false), Write::Drop);
         assert_eq!(d.0, 2);

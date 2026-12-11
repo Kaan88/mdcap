@@ -211,17 +211,28 @@ impl RecordingView {
     }
 
     /// Dispatch only the take and direction represented by the menu that was shown.
-    pub fn dispatch_displayed_toggle(&self, displayed: Option<(SessionToken, Selection, DesiredState)>, send: impl FnOnce(SessionToken, Selection, DesiredState)) {
+    pub fn dispatch_displayed_toggle(
+        &self,
+        displayed: Option<(SessionToken, Selection, DesiredState)>,
+        send: impl FnOnce(SessionToken, Selection, DesiredState),
+    ) {
         if let Some((session, selection, desired)) = displayed
             && self.matches_pause_action(&(session, selection, desired.clone()))
-        { send(session, selection, desired); }
+        {
+            send(session, selection, desired);
+        }
     }
-    pub fn matches_pause_action(&self, displayed: &(SessionToken, Selection, DesiredState)) -> bool {
+    pub fn matches_pause_action(
+        &self,
+        displayed: &(SessionToken, Selection, DesiredState),
+    ) -> bool {
         self.pause_action().as_ref() == Some(displayed)
     }
     pub fn pause_action(&self) -> Option<(SessionToken, Selection, DesiredState)> {
         let status = self.snapshot()?;
-        if status.discard_confirmation.is_some() || status.desired == Some(DesiredState::Stopped) { return None; }
+        if status.discard_confirmation.is_some() || status.desired == Some(DesiredState::Stopped) {
+            return None;
+        }
         let desired = match status.phase {
             Phase::Running => DesiredState::Paused,
             Phase::Paused => DesiredState::Running,
@@ -272,25 +283,23 @@ impl RecordingView {
         let diagnostic = |operation: &str, detail: &str, code: Option<i32>| {
             format!("{operation}: {detail} (code {code:?})")
         };
-        let notice =
-            if status.controls_unavailable
-                && matches!(
-                    status.phase,
-                    Phase::Starting | Phase::Running | Phase::Paused
-                )
-                && !self.notices.contains(&(status.session.0, 7))
-            {
-                Some((
-                    7,
-                    Notice {
-                        text:
-                            "Recording controls could not be shown. Use the tray to stop recording."
-                                .into(),
-                        detail: None,
-                    },
-                ))
-            } else {
-                match (&status.phase, &status.reason, status.kept_100ns) {
+        let notice = if status.controls_unavailable
+            && matches!(
+                status.phase,
+                Phase::Starting | Phase::Running | Phase::Paused
+            )
+            && !self.notices.contains(&(status.session.0, 7))
+        {
+            Some((
+                7,
+                Notice {
+                    text: "Recording controls could not be shown. Use the tray to stop recording."
+                        .into(),
+                    detail: None,
+                },
+            ))
+        } else {
+            match (&status.phase, &status.reason, status.kept_100ns) {
             (Phase::Finished, Some(Reason::ControlsUnavailable), _) => Some((
                 11,
                 Notice {
@@ -449,9 +458,8 @@ impl RecordingView {
             )),
             _ => None,
         }
-            };
+        };
         let mut take_notice = |(kind, notice)| {
-
             let key = (status.session.0, kind);
             if self.notices.contains(&key) {
                 None
@@ -628,12 +636,21 @@ impl RecordingView {
 
 fn sound_notice(detail: &str) -> (u8, Notice) {
     if detail == DEVICE_SOUND_WARNING {
-        (9, Notice { text: detail.into(), detail: None })
+        (
+            9,
+            Notice {
+                text: detail.into(),
+                detail: None,
+            },
+        )
     } else {
-        (9, Notice {
-            text: "System sound is missing or incomplete in this recording.".into(),
-            detail: Some(detail.into()),
-        })
+        (
+            9,
+            Notice {
+                text: "System sound is missing or incomplete in this recording.".into(),
+                detail: Some(detail.into()),
+            },
+        )
     }
 }
 
@@ -644,7 +661,10 @@ mod tests {
         let mut view = RecordingView::default();
         let mut current = status(Phase::Finalizing);
         current.sound_warning = Some(DEVICE_SOUND_WARNING.into());
-        assert_eq!(view.update(current.clone(), 0).unwrap().text, DEVICE_SOUND_WARNING);
+        assert_eq!(
+            view.update(current.clone(), 0).unwrap().text,
+            DEVICE_SOUND_WARNING
+        );
         current.phase = Phase::Finished;
         current.sequence += 1;
         current.sound_warning = Some("No system sound endpoint opened".into());
@@ -658,8 +678,14 @@ mod tests {
         paused.reason = Some(Reason::TargetMinimized);
         paused.elapsed_100ns = 10_000_000;
         let notice = view.update(paused.clone(), 0).expect("paused notice");
-        assert_eq!(notice.text, "Recording paused: the window was minimized or hidden. Restore it, then Resume.");
-        assert_eq!(view.tip(), Some("mdcap: Paused (window minimized or hidden) 00:00:01"));
+        assert_eq!(
+            notice.text,
+            "Recording paused: the window was minimized or hidden. Restore it, then Resume."
+        );
+        assert_eq!(
+            view.tip(),
+            Some("mdcap: Paused (window minimized or hidden) 00:00:01")
+        );
         assert!(view.update(paused.clone(), 1_000).is_none());
         let mut resumed = paused.clone();
         resumed.phase = Phase::Running;
@@ -669,7 +695,10 @@ mod tests {
         paused.sequence = resumed.sequence + 1;
         paused.elapsed_100ns = 20_000_000;
         assert!(view.update(paused, 3_000).is_none());
-        assert_eq!(view.tip(), Some("mdcap: Paused (window minimized or hidden) 00:00:02"));
+        assert_eq!(
+            view.tip(),
+            Some("mdcap: Paused (window minimized or hidden) 00:00:02")
+        );
     }
 
     use super::*;
@@ -739,7 +768,10 @@ mod tests {
         view.recorder_gone();
         assert!(!view.active());
         assert_eq!(view.tip(), None);
-        assert_eq!(view.take().action(view.env(false, false, false)), RecordAction::Start);
+        assert_eq!(
+            view.take().action(view.env(false, false, false)),
+            RecordAction::Start
+        );
     }
     #[test]
     fn active_disconnect_marks_recording_status_unknown_until_reattached() {
@@ -794,7 +826,10 @@ mod tests {
     #[test]
     fn the_view_trusts_a_snapshot_only_while_its_connection_is_up() {
         let mut view = RecordingView::default();
-        assert_eq!(view.take().action(view.env(false, false, false)), RecordAction::Start);
+        assert_eq!(
+            view.take().action(view.env(false, false, false)),
+            RecordAction::Start
+        );
         view.update(status(Phase::Running), 0);
         assert!(view.snapshot().is_some());
         assert!(view.take().is_live());

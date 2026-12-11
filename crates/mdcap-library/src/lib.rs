@@ -2297,9 +2297,9 @@ pub use completion::{
     has_export_receipts, mark_export_pending, note_thumbnail_failure, note_thumbnail_timeout,
     pending_completions, recording_in_progress, sweep_export_stages, thumbnail_needed,
 };
-mod recording;
 #[cfg(windows)]
 pub mod presence;
+mod recording;
 #[cfg(windows)]
 pub mod retention;
 mod verified_rewrite;
@@ -2649,15 +2649,14 @@ mod tests {
     }
 
     fn test_root(label: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!(
-                "test-{label}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ))
+        std::env::temp_dir().join(format!(
+            "test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
     }
 
     fn sample(bounds: Rect, coverage: &[Rect]) -> Shot<'_> {
@@ -3614,15 +3613,14 @@ mod tests {
 
     #[test]
     fn two_writers_resume_ids_and_leave_a_torn_tail_readable() {
-        let path = std::env::temp_dir()
-            .join(format!(
-                "library-test-{}-{:?}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+        let path = std::env::temp_dir().join(format!(
+            "library-test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&path).unwrap();
         fs::write(
             path.join("journal.txt"),

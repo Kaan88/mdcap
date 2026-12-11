@@ -1225,8 +1225,10 @@ mod tests {
                 }
                 println!(
                     "sample={sample} output={rect:?} dpi={} per_output_diff={per_output_misses} virtual_crop_diff={virtual_crop_misses} first_blit_us={} virtual_blit_us={} last_blit_us={}",
-                    display.dpi, clock.us(first.blit_started, first.held),
-                    clock.us(whole.blit_started, whole.held), clock.us(second.blit_started, second.held)
+                    display.dpi,
+                    clock.us(first.blit_started, first.held),
+                    clock.us(whole.blit_started, whole.held),
+                    clock.us(second.blit_started, second.held)
                 );
                 if per_output_misses == 0 {
                     matches_checked += 1;
@@ -1239,7 +1241,9 @@ mod tests {
             "stable per-output BitBlts disagreed with the virtual-desktop crop"
         );
         if matches_checked != expected {
-            println!("R26_RESULT=REVIEW {matches_checked}/{expected} per-output pairs were stable; inspect changed samples");
+            println!(
+                "R26_RESULT=REVIEW {matches_checked}/{expected} per-output pairs were stable; inspect changed samples"
+            );
         }
     }
 

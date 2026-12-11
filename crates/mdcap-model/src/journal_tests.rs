@@ -1,7 +1,6 @@
 use super::{
     CaptureKind, Finished, LineError, Record, VERSION, compact, decode_line, encode, header,
-    header_version, needs_newline_before_append, repair, replay, with_checksum,
-    without_damage,
+    header_version, needs_newline_before_append, repair, replay, with_checksum, without_damage,
 };
 use crate::ids::CaptureId;
 use std::collections::HashSet;
@@ -789,7 +788,11 @@ fn repair_drops_only_the_unreadable_lines_and_keeps_deleted_ids() {
     assert_eq!(after.highest_id, Some(id(2)));
     // Every kept line is one of the original's, in order.
     let mut original = text.lines();
-    assert!(repaired.lines().all(|kept| original.any(|line| line == kept)));
+    assert!(
+        repaired
+            .lines()
+            .all(|kept| original.any(|line| line == kept))
+    );
     // A journal with no damage is returned as it was; one without a header gets one.
     assert_eq!(without_damage(&repaired), repaired);
     let headless = without_damage(&encode(&created(1, CaptureKind::Screenshot)));

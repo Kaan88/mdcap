@@ -1031,7 +1031,8 @@ impl CaptureSource for WindowSource {
     }
 
     fn take_window_event(&mut self) -> Option<WindowEvent> {
-        self.take_event().or(self.minimized.then_some(WindowEvent::Minimized))
+        self.take_event()
+            .or(self.minimized.then_some(WindowEvent::Minimized))
     }
 
     /// As for the display source; while the window is minimized no picture comes (`Ok(None)`)
@@ -1646,7 +1647,10 @@ mod tests {
     fn r16b_canvas_checks_the_reserved_extent_and_even_padding() {
         assert_eq!(canvas_size((401, 307)).unwrap(), (402, 308));
         for invalid in [(0, 1), (u32::MAX, 1), (8192, 8192), (8193, 4095)] {
-            assert!(matches!(canvas_size(invalid), Err(SourceError::GeometryChanged)));
+            assert!(matches!(
+                canvas_size(invalid),
+                Err(SourceError::GeometryChanged)
+            ));
         }
     }
 

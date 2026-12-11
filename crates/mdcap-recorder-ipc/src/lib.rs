@@ -429,7 +429,13 @@ impl Signal {
     /// Wait once for this event, with a bounded deadline.
     pub fn wait_timeout(&self, ms: u32) -> io::Result<bool> {
         let result = unsafe { WaitForSingleObject(self.0.0, ms) };
-        if result == WAIT_OBJECT_0 { Ok(true) } else if result == WAIT_TIMEOUT { Ok(false) } else { Err(io::Error::last_os_error()) }
+        if result == WAIT_OBJECT_0 {
+            Ok(true)
+        } else if result == WAIT_TIMEOUT {
+            Ok(false)
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
     /// Wait for this signal or for the indicated process to exit.
     pub fn wait_timeout_or_process_exit(&self, pid: u32, ms: u32) -> io::Result<Option<bool>> {
@@ -439,7 +445,15 @@ impl Signal {
         };
         let handles = [self.0.0, process.0];
         let result = unsafe { WaitForMultipleObjects(&handles, false, ms) };
-        if result == WAIT_TIMEOUT { Ok(Some(false)) } else if result == WAIT_OBJECT_0 { Ok(Some(true)) } else if result.0 == WAIT_OBJECT_0.0 + 1 { Ok(None) } else { Err(io::Error::last_os_error()) }
+        if result == WAIT_TIMEOUT {
+            Ok(Some(false))
+        } else if result == WAIT_OBJECT_0 {
+            Ok(Some(true))
+        } else if result.0 == WAIT_OBJECT_0.0 + 1 {
+            Ok(None)
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 }
 
@@ -600,8 +614,7 @@ pub fn published_recorder_identity(mutex_name: &str) -> io::Result<Option<(u32, 
     };
     let name = identity_name(mutex_name);
     // SAFETY: opens an existing named mapping read-only; the handle is owned locally.
-    let mapping = match unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())) }
-    {
+    let mapping = match unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())) } {
         Ok(handle) => Handle(handle),
         Err(error) => {
             let error = os_error(error);
@@ -1105,9 +1118,21 @@ mod tests {
 
     #[test]
     fn fallback_only_for_denied_breakaway_outside_kill_on_close_job() {
-        assert!(may_retry_without_breakaway(false, true, RecorderOwner::User));
-        assert!(!may_retry_without_breakaway(true, true, RecorderOwner::User));
-        assert!(!may_retry_without_breakaway(false, false, RecorderOwner::User));
+        assert!(may_retry_without_breakaway(
+            false,
+            true,
+            RecorderOwner::User
+        ));
+        assert!(!may_retry_without_breakaway(
+            true,
+            true,
+            RecorderOwner::User
+        ));
+        assert!(!may_retry_without_breakaway(
+            false,
+            false,
+            RecorderOwner::User
+        ));
     }
 
     #[test]
@@ -1235,7 +1260,12 @@ mod tests {
             "--exact".into(),
             "tests::survival_probe_recorder".into(),
         ];
-        let _recorder = start_recorder_process(&std::env::current_exe().unwrap(), &args, RecorderOwner::User).unwrap();
+        let _recorder = start_recorder_process(
+            &std::env::current_exe().unwrap(),
+            &args,
+            RecorderOwner::User,
+        )
+        .unwrap();
         while Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -1369,7 +1399,11 @@ mod tests {
             "--exact".into(),
             "tests::launcher_probe_child".into(),
         ];
-        let process = start_recorder_process(&std::env::current_exe().unwrap(), &args, RecorderOwner::User);
+        let process = start_recorder_process(
+            &std::env::current_exe().unwrap(),
+            &args,
+            RecorderOwner::User,
+        );
         if std::env::var_os("MDCAP_LAUNCH_DENIED").is_some() {
             assert!(process.is_err());
             std::fs::write(prefix.with_extension("result"), "denied").unwrap();
@@ -1694,10 +1728,12 @@ mod identity_tests {
             use windows::Win32::System::Memory::{FILE_MAP_WRITE, OpenFileMappingW};
             let wide_name = identity_name(&name);
             // SAFETY: opens the named mapping; a returned handle is owned and closed.
-            let writable = unsafe {
-                OpenFileMappingW(FILE_MAP_WRITE.0, false, PCWSTR(wide_name.as_ptr()))
-            };
-            assert!(writable.map(Handle).is_err(), "the identity block opened for writing");
+            let writable =
+                unsafe { OpenFileMappingW(FILE_MAP_WRITE.0, false, PCWSTR(wide_name.as_ptr())) };
+            assert!(
+                writable.map(Handle).is_err(),
+                "the identity block opened for writing"
+            );
         }
         // It is a kernel object: gone with its owner, never stale.
         drop(published);
@@ -1713,10 +1749,18 @@ mod owner_tests {
     fn only_a_tests_recorder_may_stay_in_a_kill_on_close_job() {
         // Breakaway denied inside a kill-on-close job: a user's recording is refused, a
         // self-test's recorder is started in the job.
-        assert!(!may_retry_without_breakaway(true, true, RecorderOwner::User));
+        assert!(!may_retry_without_breakaway(
+            true,
+            true,
+            RecorderOwner::User
+        ));
         assert!(may_retry_without_breakaway(true, true, RecorderOwner::Test));
         // A job that does not kill on close may keep either.
-        assert!(may_retry_without_breakaway(false, true, RecorderOwner::User));
+        assert!(may_retry_without_breakaway(
+            false,
+            true,
+            RecorderOwner::User
+        ));
         // Any other failure is never retried.
         for owner in [RecorderOwner::User, RecorderOwner::Test] {
             assert!(!may_retry_without_breakaway(true, false, owner));

@@ -560,14 +560,39 @@ mod tests {
         let bounds = Rect::new(0, 0, 400, 300);
         let mut aim = Aim::new(bounds, Pt::new(40, 40), &[], &[], &Mode::Select);
         for label in [
-            "Freeform", "Ellipse", "Pen", "Highlighter", "Step marker", "Callout", "Spotlight",
-            "Magnifier", "Measure", "Colour picker", "Crop tool", "Delete annotation", "Save as",
-            "Pin", "Recognise text", "Select text", "Undo", "Redo", "Line", "Redact",
-            "Window alone and arrow", "Full screen shortcut", "Set drawing colour",
-            mdcap_capture::HINT_SOUND, mdcap_capture::HINT_RATE, mdcap_capture::HINT_POINTER,
+            "Freeform",
+            "Ellipse",
+            "Pen",
+            "Highlighter",
+            "Step marker",
+            "Callout",
+            "Spotlight",
+            "Magnifier",
+            "Measure",
+            "Colour picker",
+            "Crop tool",
+            "Delete annotation",
+            "Save as",
+            "Pin",
+            "Recognise text",
+            "Select text",
+            "Undo",
+            "Redo",
+            "Line",
+            "Redact",
+            "Window alone and arrow",
+            "Full screen shortcut",
+            "Set drawing colour",
+            mdcap_capture::HINT_SOUND,
+            mdcap_capture::HINT_RATE,
+            mdcap_capture::HINT_POINTER,
             mdcap_capture::HINT_COUNTDOWN,
         ] {
-            assert_eq!(aim.event(Event::Key(Key::Unavailable(label))), None, "{label}");
+            assert_eq!(
+                aim.event(Event::Key(Key::Unavailable(label))),
+                None,
+                "{label}"
+            );
             assert_eq!(aim.hint, None, "{label}");
         }
         // "x" cannot start a size; a digit starts one without any flash; "x" then separates.

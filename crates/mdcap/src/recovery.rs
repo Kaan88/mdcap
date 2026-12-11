@@ -76,7 +76,9 @@ impl Batch {
             ),
         };
         if self.controls_unavailable {
-            if !text.is_empty() { text.push(' '); }
+            if !text.is_empty() {
+                text.push(' ');
+            }
             text.push_str("Recording stopped because its controls were unavailable.");
         }
         if warnings != 0 {

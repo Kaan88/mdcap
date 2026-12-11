@@ -40,7 +40,10 @@ fn controls_stop_notice_survives_until_tray_acknowledges() {
     let root = Library::new();
     let marker = root.path.join("controls-failsafe-notice");
     fs::write(&marker, b"controls-unavailable-stop\n").unwrap();
-    assert!(root.run_startup(false).contains(&Event::ControlsUnavailableStop));
+    assert!(
+        root.run_startup(false)
+            .contains(&Event::ControlsUnavailableStop)
+    );
     assert!(marker.exists());
     assert!(root.startup().contains(&Event::ControlsUnavailableStop));
     assert!(!marker.exists());
@@ -52,12 +55,20 @@ fn unrelated_controls_marker_is_not_removed_or_reported_and_offers_are_acknowled
     for directory in [false, true] {
         let root = Library::new();
         let marker = root.path.join("controls-failsafe-notice");
-        if directory { fs::create_dir(&marker).unwrap(); } else { fs::write(&marker, b"controls-unavailable-stop?").unwrap(); }
+        if directory {
+            fs::create_dir(&marker).unwrap();
+        } else {
+            fs::write(&marker, b"controls-unavailable-stop?").unwrap();
+        }
         let recording = take(&root.path, FIXTURE);
         let id = recording.id;
         recording.release();
         let events = root.startup();
-        assert!(events.iter().any(|event| matches!(event, Event::Recovered(found, _) if *found == id)));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Recovered(found, _) if *found == id))
+        );
         assert!(!events.contains(&Event::ControlsUnavailableStop));
         assert!(marker.exists());
         assert!(root.startup().is_empty());
@@ -70,12 +81,20 @@ fn locked_controls_notice_does_not_prevent_offer_acknowledgement() {
     let root = Library::new();
     let marker = root.path.join("controls-failsafe-notice");
     fs::write(&marker, b"controls-unavailable-stop\n").unwrap();
-    let locked = fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&marker).unwrap();
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(&marker)
+        .unwrap();
     let recording = take(&root.path, FIXTURE);
     let id = recording.id;
     recording.release();
     let first = root.startup();
-    assert!(first.iter().any(|event| matches!(event, Event::Recovered(found, _) if *found == id)));
+    assert!(
+        first
+            .iter()
+            .any(|event| matches!(event, Event::Recovered(found, _) if *found == id))
+    );
     assert!(first.contains(&Event::ControlsUnavailableStop));
     assert!(first.iter().any(|event| matches!(event, Event::Diagnostic(detail) if detail.contains("could not remove controls notice"))));
     assert!(marker.exists());

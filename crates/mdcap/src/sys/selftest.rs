@@ -340,8 +340,14 @@ fn steps(run: &mut Run, menu: bool) -> Vec<Owned> {
     let mut captures = 5u64;
     // 4b. Each new case of the second round, acted out by the fake child.
     let cases: [(&str, &str); 3] = [
-        ("grandchild", "a child whose grandchild holds its output open is still replaced when it exits"),
-        ("no-newline", "a last done line without a newline is still read"),
+        (
+            "grandchild",
+            "a child whose grandchild holds its output open is still replaced when it exits",
+        ),
+        (
+            "no-newline",
+            "a last done line without a newline is still read",
+        ),
         ("done:opened-in-editor", "done with opened-in-editor"),
     ];
     for (word, what) in cases {
@@ -349,7 +355,9 @@ fn steps(run: &mut Run, menu: bool) -> Vec<Owned> {
         let old = pid;
         post_hotkey(hwnd, 1);
         let want = captures + 1;
-        let (ok, s) = run.wait(5_000, |s| s.captures == want && s.standby == "ready" && s.standby_pid != old);
+        let (ok, s) = run.wait(5_000, |s| {
+            s.captures == want && s.standby == "ready" && s.standby_pid != old
+        });
         run.check(ok, what);
         if ok {
             captures = want;
@@ -381,14 +389,20 @@ fn steps(run: &mut Run, menu: bool) -> Vec<Owned> {
         }) && roles.lines().any(|l| l.starts_with("pin --add fake-")),
         &format!("the editor and pin roles were started with their arguments: {:?}", roles.lines().collect::<Vec<_>>()),
     );
-    run.check(run.log_text().contains("role: started ui --open"), "the role start was logged");
+    run.check(
+        run.log_text().contains("role: started ui --open"),
+        "the role start was logged",
+    );
 
     // Linger: the capture is over at done; the next key goes to the new child at once.
     run.control("linger");
     post_hotkey(hwnd, 1);
     let want = captures + 1;
     let (ok, s) = run.wait(3_000, |s| s.captures == want && s.standby == "ready");
-    run.check(ok, "after done the next standby child is ready while the old one lingers");
+    run.check(
+        ok,
+        "after done the next standby child is ready while the old one lingers",
+    );
     if let Some(s) = &s {
         pid = s.standby_pid;
         children.extend(open(pid));
@@ -406,22 +420,39 @@ fn steps(run: &mut Run, menu: bool) -> Vec<Owned> {
     while super::now_ms() < until && !run.log_text().contains("after done; killed") {
         std::thread::sleep(Duration::from_millis(200));
     }
-    run.check(run.log_text().contains("still running 10 s after done; killed"), "a child still alive 10 s after done was killed");
+    run.check(
+        run.log_text()
+            .contains("still running 10 s after done; killed"),
+        "a child still alive 10 s after done was killed",
+    );
 
     // No visible within 5 s: killed, replaced, warned; the next capture clears the warning.
     run.control("no-visible");
     let old = pid;
     post_hotkey(hwnd, 1);
-    let (ok, s) = run.wait(9_000, |s| s.warning && s.standby == "ready" && s.standby_pid != old && s.failures == 1);
-    run.check(ok, "a child with no visible in 5 s was killed and replaced, and the tray warns");
+    let (ok, s) = run.wait(9_000, |s| {
+        s.warning && s.standby == "ready" && s.standby_pid != old && s.failures == 1
+    });
+    run.check(
+        ok,
+        "a child with no visible in 5 s was killed and replaced, and the tray warns",
+    );
     if !ok {
         println!("  last status: {s:?}");
     }
-    run.check(run.log_text().contains("no visible) within 5 s"), "the missing visible was logged");
+    run.check(
+        run.log_text().contains("no visible) within 5 s"),
+        "the missing visible was logged",
+    );
     post_hotkey(hwnd, 1);
     let want = captures + 1;
-    let (ok, s) = run.wait(5_000, |s| s.captures == want && !s.warning && s.failures == 0 && s.standby == "ready");
-    run.check(ok, "the next capture clears the warning and the failure count");
+    let (ok, s) = run.wait(5_000, |s| {
+        s.captures == want && !s.warning && s.failures == 0 && s.standby == "ready"
+    });
+    run.check(
+        ok,
+        "the next capture clears the warning and the failure count",
+    );
     if let Some(s) = &s {
         pid = s.standby_pid;
         children.extend(open(pid));
@@ -431,7 +462,10 @@ fn steps(run: &mut Run, menu: bool) -> Vec<Owned> {
         let shown = super::single::send(hwnd, &crate::args::Request::Menu);
         // A request while the menu's own loop holds the resident is queued and served.
         std::thread::sleep(Duration::from_millis(80));
-        run.check(run.status().is_some(), "a --status sent while the menu is open is answered");
+        run.check(
+            run.status().is_some(),
+            "a --status sent while the menu is open is answered",
+        );
         std::thread::sleep(Duration::from_millis(800));
         let log = run.log_text();
         let line = log
