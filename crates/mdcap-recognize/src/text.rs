@@ -1,8 +1,10 @@
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use crate::{Control, Error, GrayImage, Rect};
 
 /// A replaceable OCR backend. The recognizer calls this on a worker thread.
+/// Backends must observe the stop signal and retain ownership of outstanding
+/// native work until it reaches a terminal state.
 pub trait OcrEngine: Send + Sync + 'static {
     fn recognize(
         &self,
@@ -31,6 +33,8 @@ pub struct TextLine {
     words: Vec<Word>,
     spans: Vec<Option<Range<usize>>>,
     bounds: Rect,
+    redaction_bounds: Vec<Rect>,
+    reliable_spans: bool,
 }
 
 impl TextLine {
@@ -70,12 +74,52 @@ impl TextLine {
                 });
         }
         indexed.sort_by_key(|(_, span)| span.as_ref().map_or(usize::MAX, |span| span.start));
-        let (words, spans) = indexed.into_iter().unzip();
+        let (words, spans): (Vec<_>, Vec<_>) = indexed.into_iter().unzip();
+        let mut by_text = HashMap::new();
+        for word in &words {
+            let (bounds, count) = by_text
+                .entry(word.text.as_str())
+                .or_insert((word.bounds, 0));
+            *bounds = bounds.union(word.bounds);
+            *count += 1;
+        }
+        // Identical words can exchange boxes when the native order is visual.
+        // For redaction use the union of their boxes at each plausible span.
+        // An extra occurrence outside the assigned word spans makes the
+        // alignment incomplete, so any match must cover the whole line.
+        let reliable_spans = spans.iter().all(Option::is_some)
+            && by_text.iter().all(|(&word, &(_, count))| {
+                text.match_indices(word)
+                    .filter(|&(start, matched)| {
+                        let end = start + matched.len();
+                        let index =
+                            spans.partition_point(|span| span.as_ref().unwrap().end <= start);
+                        // A substring inside another assigned word is already
+                        // covered by that word's box.
+                        !spans
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|span| {
+                                span.start <= start
+                                    && span.end >= end
+                                    && (span.start < start || span.end > end)
+                            })
+                    })
+                    .take(count + 1)
+                    .count()
+                    == count
+            });
+        let redaction_bounds = words
+            .iter()
+            .map(|word| by_text[word.text.as_str()].0)
+            .collect();
         Some(Self {
             text,
             words,
             spans,
             bounds,
+            redaction_bounds,
+            reliable_spans,
         })
     }
 
@@ -93,19 +137,39 @@ impl TextLine {
     }
 
     pub(crate) fn bounds_for(&self, range: Range<usize>) -> Rect {
-        if self.spans.iter().any(Option::is_none) {
+        if !self.reliable_spans {
             return self.bounds;
         }
-        self.spans
+        let first = self
+            .spans
+            .partition_point(|s| s.as_ref().unwrap().end <= range.start);
+        let mut covered = range.start;
+        let mut bounds: Option<Rect> = None;
+        for (span, &word_bounds) in self.spans[first..]
             .iter()
-            .zip(&self.words)
-            .filter(|(span, _)| {
-                span.as_ref()
-                    .is_some_and(|s| s.start < range.end && range.start < s.end)
-            })
-            .map(|(_, word)| word.bounds)
-            .reduce(Rect::union)
-            .unwrap_or(self.bounds)
+            .zip(&self.redaction_bounds[first..])
+        {
+            let span = span.as_ref().unwrap();
+            if span.start >= range.end {
+                break;
+            }
+            if span.start > covered
+                && !self.text[covered..span.start]
+                    .chars()
+                    .all(char::is_whitespace)
+            {
+                return self.bounds;
+            }
+            bounds = Some(bounds.map_or(word_bounds, |b| b.union(word_bounds)));
+            covered = span.end.min(range.end);
+        }
+        if !self.text[covered..range.end]
+            .chars()
+            .all(char::is_whitespace)
+        {
+            return self.bounds;
+        }
+        bounds.unwrap_or(self.bounds)
     }
 
     fn copy_words(&self, first: usize, last: usize) -> String {
@@ -186,6 +250,9 @@ impl Text {
         for line in &mut self.lines {
             for word in &mut line.words {
                 word.bounds = map(word.bounds);
+            }
+            for bounds in &mut line.redaction_bounds {
+                *bounds = map(*bounds);
             }
             if let Some(bounds) = line
                 .words

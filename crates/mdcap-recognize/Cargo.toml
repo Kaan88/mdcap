@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 base64 = "0.22"
 idna = "1"
+percent-encoding = "2"
 regex = "1"
 rxing = { version = "0.9.4", default-features = false, features = ["decoders", "full_barcode_format_support", "multi_barcode_readers", "encoding_rs"] }
 serde_json = "1"

@@ -11,11 +11,13 @@ mod winrt;
 mod worker;
 
 pub use codes::{Code, CodeFormat, InspectedLink, LinkFlag, LinkScheme, inspect_link};
-pub use sensitive::{SensitiveDetector, SensitiveKind, SensitiveRegion};
+pub use sensitive::{
+    SensitiveDetector, SensitiveError, SensitiveKind, SensitiveRegion, SensitiveReport,
+};
 pub use text::{Direction, OcrEngine, Text, TextLine, Word, WordIndex};
 #[cfg(windows)]
 pub use winrt::WindowsOcr;
-pub use worker::{Control, Job, Recognition, Recognizer, Request};
+pub use worker::{Control, Job, Recognition, Recognizer, Request, WorkerState};
 
 use std::sync::Arc;
 
@@ -48,12 +50,16 @@ impl Rect {
 pub enum Error {
     InvalidImage,
     Busy,
+    Stalled,
     Cancelled,
     TimedOut,
     WorkerUnavailable,
     NoOcrLanguage,
     /// The engine's maximum supported width or height in pixels.
     OcrImageTooLarge(u32),
+    /// Windows reported an error while collecting lines or words. The OCR text
+    /// is unreliable and is withheld.
+    PartialOcr(String),
     Backend(String),
 }
 
@@ -62,11 +68,13 @@ impl std::fmt::Display for Error {
         match self {
             Self::InvalidImage => f.write_str("invalid recognition image"),
             Self::Busy => f.write_str("a recognition job is still running"),
+            Self::Stalled => f.write_str("the recognition worker has stopped responding"),
             Self::Cancelled => f.write_str("recognition cancelled"),
             Self::TimedOut => f.write_str("recognition deadline elapsed"),
             Self::WorkerUnavailable => f.write_str("recognition worker unavailable"),
             Self::NoOcrLanguage => f.write_str("no Windows OCR language installed"),
             Self::OcrImageTooLarge(max) => write!(f, "OCR image dimension exceeds {max} pixels"),
+            Self::PartialOcr(message) => write!(f, "incomplete OCR output: {message}"),
             Self::Backend(message) => write!(f, "OCR engine: {message}"),
         }
     }
@@ -87,16 +95,19 @@ impl GrayImage {
     /// Limit transient allocations in the decoders, including for non-OCR engines.
     pub const MAX_PIXELS: usize = 32 * 1024 * 1024;
 
-    pub fn new(width: u32, height: u32, pixels: impl Into<Arc<[u8]>>) -> Result<Self, Error> {
-        let pixels = pixels.into();
+    pub fn new(
+        width: u32,
+        height: u32,
+        pixels: impl AsRef<[u8]> + Into<Arc<[u8]>>,
+    ) -> Result<Self, Error> {
         let count = width as u64 * height as u64;
-        if count == 0 || count > Self::MAX_PIXELS as u64 || count != pixels.len() as u64 {
+        if count == 0 || count > Self::MAX_PIXELS as u64 || count != pixels.as_ref().len() as u64 {
             return Err(Error::InvalidImage);
         }
         Ok(Self {
             width,
             height,
-            pixels,
+            pixels: pixels.into(),
         })
     }
 
@@ -112,6 +123,32 @@ impl GrayImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MustNotConvert(Vec<u8>);
+
+    impl AsRef<[u8]> for MustNotConvert {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl From<MustNotConvert> for Arc<[u8]> {
+        fn from(_: MustNotConvert) -> Self {
+            panic!("rejected images must not be converted")
+        }
+    }
+
+    #[test]
+    fn rejects_dimensions_and_large_length_mismatches_before_conversion() {
+        assert!(matches!(
+            GrayImage::new(u32::MAX, u32::MAX, MustNotConvert(Vec::new())),
+            Err(Error::InvalidImage)
+        ));
+        assert!(matches!(
+            GrayImage::new(1, 1, MustNotConvert(vec![0; GrayImage::MAX_PIXELS + 1])),
+            Err(Error::InvalidImage)
+        ));
+    }
 
     #[test]
     fn validates_image_dimensions_and_stride() {

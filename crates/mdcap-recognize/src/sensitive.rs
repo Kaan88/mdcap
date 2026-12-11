@@ -1,6 +1,11 @@
+mod iban_registry;
+
 use std::{
+    cmp::Reverse,
+    collections::HashSet,
     net::{Ipv4Addr, Ipv6Addr},
     ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::LazyLock,
 };
 
@@ -9,7 +14,7 @@ use regex::{Regex, RegexBuilder};
 
 use crate::{Error, Rect, Text};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SensitiveKind {
     Email,
@@ -35,6 +40,59 @@ pub struct SensitiveRegion {
     pub line: usize,
 }
 
+const MAX_CUSTOM_RULES: usize = 32;
+const MAX_CUSTOM_PATTERN_BYTES: usize = 64 * 1024;
+const MAX_INPUT_BYTES: usize = 256 * 1024;
+const MAX_OCR_LINES: usize = 8192;
+const MAX_WORDS_PER_LINE: usize = 2048;
+const MAX_MATCHES: usize = 8192;
+const ENTROPY_SAMPLE_BYTES: usize = 192;
+
+#[derive(Debug)]
+pub enum SensitiveError {
+    TooManyRules,
+    PatternBytes,
+    InvalidPattern { index: usize, source: regex::Error },
+    InputLimit,
+    MatchLimit,
+    OcrUnavailable,
+    Interrupted(Error),
+}
+
+impl std::fmt::Display for SensitiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyRules => write!(
+                f,
+                "at most {MAX_CUSTOM_RULES} custom redaction rules are supported"
+            ),
+            Self::PatternBytes => write!(
+                f,
+                "custom redaction rules exceed {MAX_CUSTOM_PATTERN_BYTES} bytes"
+            ),
+            Self::InvalidPattern { index, source } => {
+                write!(f, "invalid redaction rule {}: {source}", index + 1)
+            }
+            Self::InputLimit => f.write_str("too much OCR text to check for sensitive content"),
+            Self::MatchLimit => f.write_str("too many sensitive text matches to check the image"),
+            Self::OcrUnavailable => {
+                f.write_str("complete OCR output is required to check for sensitive text")
+            }
+            Self::Interrupted(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SensitiveError {}
+
+#[derive(Debug)]
+pub struct SensitiveReport {
+    pub regions: Vec<SensitiveRegion>,
+    /// A failed detector makes the suggestions incomplete. Report that to the
+    /// user before offering to apply the available regions.
+    pub failed_detectors: Vec<SensitiveKind>,
+}
+
 #[derive(Default)]
 pub struct SensitiveDetector {
     custom: Vec<Regex>,
@@ -43,78 +101,167 @@ pub struct SensitiveDetector {
 impl SensitiveDetector {
     /// Compile user rules once on settings changes. Match each logical OCR line
     /// independently using Rust regex syntax. Empty matches are ignored.
-    pub fn new(patterns: &[impl AsRef<str>]) -> Result<Self, regex::Error> {
-        let custom = patterns
-            .iter()
-            .map(|pattern| {
-                RegexBuilder::new(pattern.as_ref())
-                    .size_limit(256 * 1024)
-                    .build()
-            })
-            .collect::<Result<_, _>>()?;
+    pub fn new(patterns: &[impl AsRef<str>]) -> Result<Self, SensitiveError> {
+        if patterns.len() > MAX_CUSTOM_RULES {
+            return Err(SensitiveError::TooManyRules);
+        }
+        let mut custom = Vec::with_capacity(patterns.len());
+        let mut bytes = 0usize;
+        for (index, pattern) in patterns.iter().enumerate() {
+            let pattern = pattern.as_ref();
+            bytes = bytes.saturating_add(pattern.len());
+            if bytes > MAX_CUSTOM_PATTERN_BYTES {
+                return Err(SensitiveError::PatternBytes);
+            }
+            let regex = RegexBuilder::new(pattern)
+                .size_limit(128 * 1024)
+                .dfa_size_limit(128 * 1024)
+                .build()
+                .map_err(|source| SensitiveError::InvalidPattern { index, source })?;
+            custom.push(regex);
+        }
         Ok(Self { custom })
     }
 
-    pub fn detect(&self, text: &Text) -> Vec<SensitiveRegion> {
+    pub fn detect(&self, text: &Text) -> Result<SensitiveReport, SensitiveError> {
         self.detect_with(text, || Ok(()))
-            .expect("unbounded detector has no stop signal")
     }
 
     pub(crate) fn detect_with(
         &self,
         text: &Text,
         check: impl Fn() -> Result<(), Error>,
-    ) -> Result<Vec<SensitiveRegion>, Error> {
-        let mut regions = Vec::new();
-        for (index, line) in text.lines().iter().enumerate() {
-            let mut matches = Vec::new();
-            let source = line.text();
-            for rule in BUILTIN.iter() {
-                check()?;
-                for captures in rule.regex.captures_iter(source) {
-                    check()?;
-                    let candidate = captures.get(1).or_else(|| captures.get(0)).unwrap();
-                    if let Some(range) = (rule.validate)(source, candidate.range()) {
-                        add_match(&mut matches, rule.kind, range);
-                    }
-                }
-            }
-            for (rule, regex) in self.custom.iter().enumerate() {
-                check()?;
-                for hit in regex.find_iter(source).filter(|hit| !hit.is_empty()) {
-                    check()?;
-                    add_match(&mut matches, SensitiveKind::Custom(rule), hit.range());
-                }
-            }
-            matches.sort_by_key(|(_, range)| (range.start, range.end));
-            for (kind, range) in matches {
-                let region = SensitiveRegion {
-                    kind,
-                    bounds: line.bounds_for(range),
-                    line: index,
-                };
-                if !regions.contains(&region) {
-                    regions.push(region);
-                }
-            }
+    ) -> Result<SensitiveReport, SensitiveError> {
+        self.detect_with_rules(text, &BUILTIN, || {
+            check().map_err(SensitiveError::Interrupted)
+        })
+    }
+
+    fn detect_with_rules(
+        &self,
+        text: &Text,
+        rules: &[Rule],
+        check: impl Fn() -> Result<(), SensitiveError>,
+    ) -> Result<SensitiveReport, SensitiveError> {
+        let mut report = SensitiveReport {
+            regions: Vec::new(),
+            failed_detectors: Vec::new(),
+        };
+        let mut disabled = HashSet::new();
+        let mut bytes = 0usize;
+        let mut total_matches = 0;
+        if text.lines().len() > MAX_OCR_LINES {
+            return Err(SensitiveError::InputLimit);
         }
-        Ok(regions)
+        for (index, line) in text.lines().iter().enumerate() {
+            check()?;
+            let source = line.text();
+            bytes = bytes.saturating_add(source.len());
+            if bytes > MAX_INPUT_BYTES || line.words().len() > MAX_WORDS_PER_LINE {
+                return Err(SensitiveError::InputLimit);
+            }
+            let mut matches = Vec::new();
+            let mut record = |kind, range| {
+                total_matches += 1;
+                if total_matches > MAX_MATCHES {
+                    return Err(SensitiveError::MatchLimit);
+                }
+                matches.push((kind, range));
+                Ok(())
+            };
+            for (slot, rule) in rules.iter().enumerate() {
+                if disabled.contains(&slot) {
+                    continue;
+                }
+                check()?;
+                let scan = catch_unwind(AssertUnwindSafe(|| {
+                    for captures in rule.regex.captures_iter(source) {
+                        check()?;
+                        let candidate = captures.get(1).or_else(|| captures.get(0)).unwrap();
+                        if let Some(range) = (rule.validate)(source, candidate.range()) {
+                            record(rule.kind, range)?;
+                        }
+                    }
+                    Ok(())
+                }));
+                record_scan(scan, slot, rule.kind, &mut disabled, &mut report)?;
+            }
+            for (index, regex) in self.custom.iter().enumerate() {
+                let slot = rules.len() + index;
+                if disabled.contains(&slot) {
+                    continue;
+                }
+                let kind = SensitiveKind::Custom(index);
+                check()?;
+                let scan = catch_unwind(AssertUnwindSafe(|| {
+                    for hit in regex.find_iter(source) {
+                        check()?;
+                        if !hit.is_empty() {
+                            record(kind, hit.range())?;
+                        }
+                    }
+                    Ok(())
+                }));
+                record_scan(scan, slot, kind, &mut disabled, &mut report)?;
+            }
+            append_regions(line, index, matches, &mut report.regions, &check)?;
+        }
+        Ok(report)
     }
 }
 
-fn add_match(
-    matches: &mut Vec<(SensitiveKind, Range<usize>)>,
+fn record_scan(
+    scan: std::thread::Result<Result<(), SensitiveError>>,
+    slot: usize,
     kind: SensitiveKind,
-    range: Range<usize>,
-) {
-    if !matches
-        .iter()
-        .any(|(_, previous)| previous.start <= range.start && previous.end >= range.end)
-    {
-        matches.push((kind, range));
+    disabled: &mut HashSet<usize>,
+    report: &mut SensitiveReport,
+) -> Result<(), SensitiveError> {
+    match scan {
+        Ok(result) => result,
+        Err(payload) => {
+            // A custom panic payload can panic on drop. Keep it away from the
+            // worker and keep detector input out of the returned diagnostic.
+            std::mem::forget(payload);
+            disabled.insert(slot);
+            if !report.failed_detectors.contains(&kind) {
+                report.failed_detectors.push(kind);
+            }
+            Ok(())
+        }
     }
 }
 
+fn append_regions(
+    line: &crate::TextLine,
+    index: usize,
+    mut matches: Vec<(SensitiveKind, Range<usize>)>,
+    output: &mut Vec<SensitiveRegion>,
+    check: &impl Fn() -> Result<(), SensitiveError>,
+) -> Result<(), SensitiveError> {
+    // Largest end first for each start, so contained matches need only a
+    // high-water mark. Overlapping matches still contribute their full boxes.
+    matches.sort_by_key(|(_, range)| (range.start, Reverse(range.end)));
+    let mut covered_until = 0;
+    let mut seen = HashSet::new();
+    for (kind, range) in matches {
+        check()?;
+        if range.end <= covered_until {
+            continue;
+        }
+        covered_until = range.end;
+        let bounds = line.bounds_for(range);
+        let key = [bounds.left, bounds.top, bounds.right, bounds.bottom].map(f32::to_bits);
+        if seen.insert((kind, key)) {
+            output.push(SensitiveRegion {
+                kind,
+                bounds,
+                line: index,
+            });
+        }
+    }
+    Ok(())
+}
 struct Rule {
     regex: Regex,
     kind: SensitiveKind,
@@ -130,14 +277,14 @@ static BUILTIN: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule(GitHubToken, r"\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59})\b", accept),
         rule(SlackToken, r"\b(?:xox[bp]-[0-9]{8,16}-(?:[0-9]{8,16}-){0,2}[A-Za-z0-9]{24,64}|xox[asr]-[0-9]{8,16}-(?:[0-9]{8,16}-){0,2}[A-Za-z0-9]{24,64}|xapp-[0-9]+-[A-Z0-9]+-[0-9]+-[A-Za-z0-9]{24,128})", token_boundary),
         rule(Jwt, r"\beyJ[A-Za-z0-9_-]{5,512}\.[A-Za-z0-9_-]{3,8192}\.[A-Za-z0-9_-]{8,1024}", jwt),
-        rule(Iban, r"(?i)\b[A-Z]{2}[0-9]{2}", iban),
+        rule(Iban, r"\b[A-Za-z]{2}[0-9]{2}", iban),
         rule(Ipv6, r"[A-Fa-f0-9:][A-Fa-f0-9:.]*:[A-Fa-f0-9:.]*", ipv6),
         rule(Ipv4, r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b", ipv4),
-        rule(Card, r"[0-9](?:[ \u{00a0}\u{202f}-]?[0-9]){12,18}", card),
+        rule(Card, r"[0-9]+", card),
         rule(Phone, r"(?:(?:\+|00)[0-9]{1,3}[ .-]?)?(?:\([0-9]{2,4}\)|[0-9]{2,5})(?:[ .-][0-9]{2,5}){1,4}", phone),
         rule(Phone, r"(?:\+|00)[1-9][0-9]{7,14}\b", phone),
         rule(Phone, r"(?i)\b(?:tel|phone|mobile|fax)\s*[:=]\s*([0-9]{8,15})\b", phone),
-        rule(GenericSecret, r"[A-Za-z0-9_+/-]{24,192}={0,2}", generic_secret),
+        rule(GenericSecret, r"[A-Za-z0-9_+/-]{24,}={0,2}", generic_secret),
     ].into()
 });
 
@@ -216,33 +363,23 @@ fn jwt(text: &str, range: Range<usize>) -> Option<Range<usize>> {
 }
 
 fn iban(text: &str, head: Range<usize>) -> Option<Range<usize>> {
-    // Country lengths from the ISO 13616 registry published by Swift.
-    let len = match text[head.start..head.start + 2]
-        .to_ascii_uppercase()
-        .as_str()
+    let header = text.as_bytes().get(head.clone())?;
+    let &[a, b, d1, d2] = header else { return None };
+    if !a.is_ascii_alphabetic()
+        || !b.is_ascii_alphabetic()
+        || !d1.is_ascii_digit()
+        || !d2.is_ascii_digit()
     {
-        "NO" => 15,
-        "BE" => 16,
-        "DK" | "FI" | "FO" | "GL" | "NL" | "SD" => 18,
-        "MK" | "SI" => 19,
-        "AT" | "BA" | "EE" | "KZ" | "LT" | "LU" | "MN" | "XK" => 20,
-        "CH" | "HR" | "LI" | "LV" => 21,
-        "BH" | "BG" | "CR" | "DE" | "GB" | "GE" | "IE" | "ME" | "RS" | "VA" => 22,
-        "AE" | "GI" | "IL" | "IQ" | "SO" | "TL" => 23,
-        "AD" | "CZ" | "ES" | "MD" | "PK" | "RO" | "SA" | "SE" | "SK" | "TN" | "VG" => 24,
-        "LY" | "PT" | "ST" => 25,
-        "IS" | "TR" => 26,
-        "BI" | "DJ" | "FR" | "GR" | "IT" | "MC" | "MR" | "SM" => 27,
-        "AL" | "AZ" | "CY" | "DO" | "GT" | "HN" | "HU" | "LB" | "PL" | "SV" => 28,
-        "BR" | "EG" | "PS" | "QA" | "UA" => 29,
-        "JO" | "KW" | "MU" => 30,
-        "MT" | "SC" => 31,
-        "LC" | "NI" => 32,
-        "RU" => 33,
-        _ => return None,
-    };
+        return None;
+    }
+    let country = [a.to_ascii_uppercase(), b.to_ascii_uppercase()];
+    let table = iban_registry::LENGTHS;
+    let len = table[table
+        .binary_search_by_key(&country, |&(code, _)| code)
+        .ok()?]
+    .1;
     let mut compact = [0; 34];
-    compact[..4].copy_from_slice(text[head.clone()].as_bytes());
+    compact[..4].copy_from_slice(header);
     let mut count = 4;
     for (i, c) in text[head.end..].char_indices().take(64) {
         if matches!(c, ' ' | '\u{00a0}' | '\u{202f}') && count % 4 == 0 {
@@ -303,45 +440,67 @@ fn ipv6(text: &str, range: Range<usize>) -> Option<Range<usize>> {
     .then_some(range)
 }
 
-fn card(text: &str, range: Range<usize>) -> Option<Range<usize>> {
-    let tail = &text[range.end..];
-    let separators = [' ', '\u{00a0}', '\u{202f}', '.'];
-    if !boundary(text, &range, |c| {
-        c.is_alphanumeric() || matches!(c, '_' | '+' | '-')
-    }) || text[..range.start].ends_with('.')
-        || tail.starts_with(separators)
-            && tail
-                .trim_start_matches(separators)
-                .starts_with(|c: char| c.is_ascii_digit())
+fn card(text: &str, first_group: Range<usize>) -> Option<Range<usize>> {
+    let start = first_group.start;
+    if text[..start]
+        .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '+' | '-' | '.' | '/'))
     {
         return None;
     }
-    let digits: Vec<_> = text[range.clone()]
-        .bytes()
-        .filter(u8::is_ascii_digit)
-        .collect();
-    let unique = digits
-        .iter()
-        .fold(0u16, |mask, digit| mask | (1 << (digit - b'0')))
-        .count_ones();
+    let mut digits = [0; 19];
+    let mut count = 0;
+    let mut endpoint = None;
+    let mut chars = text[start..].char_indices().peekable();
+    while let Some((offset, c)) = chars.next() {
+        if matches!(c, ' ' | '\u{00a0}' | '\u{202f}' | '-')
+            && chars.peek().is_some_and(|&(_, next)| next.is_ascii_digit())
+        {
+            continue;
+        }
+        if !c.is_ascii_digit() || count == digits.len() {
+            break;
+        }
+        digits[count] = c as u8 - b'0';
+        count += 1;
+        let end = start + offset + 1;
+        let trailing = &text[end..];
+        // Never end inside a contiguous group or a dashed run. Whitespace
+        // can introduce a new numeric column or an expiry date.
+        if count >= 13
+            && !trailing
+                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '+' | '-' | '/'))
+            && !trailing
+                .strip_prefix('.')
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+            && luhn(&digits[..count])
+        {
+            endpoint = Some(end);
+        }
+    }
+    endpoint.map(|end| start..end)
+}
+
+fn luhn(digits: &[u8]) -> bool {
+    if digits[0] == 0 || digits.iter().all(|digit| *digit == digits[0]) {
+        return false;
+    }
     let sum: u32 = digits
         .iter()
         .rev()
         .enumerate()
-        .map(|(i, d)| {
-            let d = u32::from(d - b'0');
+        .map(|(i, &digit)| {
+            let digit = u32::from(digit);
             if i % 2 == 0 {
-                d
-            } else if d >= 5 {
-                d * 2 - 9
+                digit
+            } else if digit >= 5 {
+                digit * 2 - 9
             } else {
-                d * 2
+                digit * 2
             }
         })
         .sum();
-    (unique >= 2 && digits[0] != b'0' && sum.is_multiple_of(10)).then_some(range)
+    sum.is_multiple_of(10)
 }
-
 fn phone(text: &str, range: Range<usize>) -> Option<Range<usize>> {
     if !boundary(text, &range, |c| {
         c.is_alphanumeric() || matches!(c, '_' | '+' | '-')
@@ -412,18 +571,20 @@ fn generic_secret(text: &str, range: Range<usize>) -> Option<Range<usize>> {
         || label.ends_with("_secret")
         || label.ends_with("_api_key");
     if !labelled
-        && (value.bytes().all(|b| b.is_ascii_hexdigit())
+        && (value.len() > ENTROPY_SAMPLE_BYTES
+            || value.bytes().all(|b| b.is_ascii_hexdigit())
             || value.split('-').map(str::len).eq([8, 4, 4, 4, 12])
             || text[..range.start].ends_with('.')
             || text[range.end..].starts_with('.'))
     {
         return None;
     }
+    let sample = &value[..value.len().min(ENTROPY_SAMPLE_BYTES)];
     let mut counts = [0u16; 128];
-    for b in value.bytes() {
+    for b in sample.bytes() {
         counts[b as usize] += 1;
     }
-    let length = value.len() as f32;
+    let length = sample.len() as f32;
     let entropy: f32 = counts
         .into_iter()
         .filter(|&count| count != 0)
@@ -432,9 +593,9 @@ fn generic_secret(text: &str, range: Range<usize>) -> Option<Range<usize>> {
             -p * p.log2()
         })
         .sum();
-    let upper = value.bytes().any(|b| b.is_ascii_uppercase());
-    let lower = value.bytes().any(|b| b.is_ascii_lowercase());
-    let digits = value.bytes().filter(u8::is_ascii_digit).count();
+    let upper = sample.bytes().any(|b| b.is_ascii_uppercase());
+    let lower = sample.bytes().any(|b| b.is_ascii_lowercase());
+    let digits = sample.bytes().filter(u8::is_ascii_digit).count();
     ((labelled && digits >= 1 && entropy >= 3.5)
         || (value.len() >= 32 && upper && lower && digits >= 4 && entropy >= 4.25))
         .then_some(range)
@@ -518,6 +679,8 @@ mod tests {
         for (kind, line) in cases {
             let got: Vec<_> = detector
                 .detect(&text(&line))
+                .unwrap()
+                .regions
                 .into_iter()
                 .map(|region| region.kind)
                 .collect();
@@ -551,7 +714,10 @@ mod tests {
         ];
         let detector = SensitiveDetector::default();
         for line in lines {
-            assert!(detector.detect(&text(line)).is_empty(), "{line}");
+            assert!(
+                detector.detect(&text(line)).unwrap().regions.is_empty(),
+                "{line}"
+            );
         }
     }
 
@@ -559,7 +725,7 @@ mod tests {
     fn maps_multiword_and_custom_matches_to_word_unions() {
         let detector = SensitiveDetector::new(&[r"CASE-[0-9]+", r"^"]).unwrap();
         let line = "ref CASE-239 card 4111 1111 1111 1111 end";
-        let results = detector.detect(&text(line));
+        let results = detector.detect(&text(line)).unwrap().regions;
         assert_eq!(results.len(), 2);
         assert_eq!(
             results[0],
@@ -588,5 +754,189 @@ mod tests {
             }
         );
         assert!(SensitiveDetector::new(&["["]).is_err());
+    }
+
+    #[test]
+    fn contextual_redaction_covers_both_plausible_boxes_for_reverse_order_words() {
+        let source = "source 1234 bridge target 1234 end";
+        let mut words = text(source).lines()[0].words().to_vec();
+        words.reverse();
+        let line = TextLine::new(source.into(), words).unwrap();
+        let ocr = Text::new(None, Direction::RightToLeft, vec![line]);
+        let report = SensitiveDetector::new(&["target 1234"])
+            .unwrap()
+            .detect(&ocr)
+            .unwrap();
+        assert_eq!(
+            report.regions,
+            [SensitiveRegion {
+                kind: SensitiveKind::Custom(0),
+                line: 0,
+                bounds: Rect {
+                    left: 35.,
+                    top: 20.,
+                    right: 150.,
+                    bottom: 35.
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn card_ends_at_pan_before_expiry_and_can_start_after_a_numeric_column() {
+        let detector = SensitiveDetector::default();
+        for (before, pan, after) in [
+            ("Card ", "4111 1111 1111 1111", " 04/29"),
+            ("9 ", "4111 1111 1111 1111", " 04/29"),
+            ("99 ", "3782-822463-10005", " 07/30"),
+            ("Count 8 ", "4000-0000-0000-0002", " 06/29 27"),
+        ] {
+            let report = detector
+                .detect(&text(&format!("{before}{pan}{after}")))
+                .unwrap();
+            assert!(
+                report.regions.iter().any(|r| r.kind == SensitiveKind::Card
+                    && r.bounds.left == before.len() as f32 * 5.
+                    && r.bounds.right == (before.len() + pan.len()) as f32 * 5.),
+                "{before}{pan}{after}: {:?}",
+                report.regions
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_case_folds_and_multibyte_characters_do_not_escape_the_iban_header() {
+        let detector = SensitiveDetector::default();
+        for a in ['K', '\u{212a}', '\u{017f}', 'İ', 'ß', '🤍', 'é', '中', 'א'] {
+            for b in ['Z', '\u{212a}', '\u{017f}', '\u{0307}', 'ø', '🤍'] {
+                let ocr = text(&format!("{a}{b}12 0123 4567 8901 email user@example.test"));
+                let report = detector.detect(&ocr).unwrap();
+                assert!(report.failed_detectors.is_empty(), "{a}{b}");
+                assert!(
+                    report
+                        .regions
+                        .iter()
+                        .any(|r| r.kind == SensitiveKind::Email)
+                );
+                assert!(!report.regions.iter().any(|r| r.kind == SensitiveKind::Iban));
+            }
+        }
+    }
+
+    #[test]
+    fn swift_release_103_covers_every_registered_length_and_checksums() {
+        let detector = SensitiveDetector::default();
+        assert_eq!(iban_registry::EXAMPLES.len(), 89);
+        assert_eq!(iban_registry::LENGTHS.len(), 89);
+        for compact in iban_registry::EXAMPLES
+            .iter()
+            .copied()
+            .chain(["BY13NBRB3600900000002Z00AB00"])
+        {
+            let printed = (0..compact.len())
+                .step_by(4)
+                .map(|i| &compact[i..(i + 4).min(compact.len())])
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut wrong = printed.clone().into_bytes();
+            wrong[3] = if wrong[3] == b'9' { b'8' } else { wrong[3] + 1 };
+            let wrong = String::from_utf8(wrong).unwrap();
+            for (input, expected) in [
+                (compact, true),
+                (printed.as_str(), true),
+                (wrong.as_str(), false),
+            ] {
+                let report = detector.detect(&text(input)).unwrap();
+                assert_eq!(
+                    report.regions.iter().any(|r| r.kind == SensitiveKind::Iban),
+                    expected,
+                    "{input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn labelled_opaque_token_region_reaches_the_last_character() {
+        let opaque = "V7m9xN4pQ5rM8sK2tF6aH1cR3zL0jWqE".repeat(30);
+        let line = format!("prefix access_token={opaque} suffix");
+        let report = SensitiveDetector::default().detect(&text(&line)).unwrap();
+        let region = report
+            .regions
+            .iter()
+            .find(|r| r.kind == SensitiveKind::GenericSecret)
+            .unwrap();
+        assert_eq!(
+            region.bounds.right,
+            (line.len() - " suffix".len()) as f32 * 5.
+        );
+    }
+
+    #[test]
+    fn a_panicking_detector_is_reported_and_other_matches_survive() {
+        let rules = [
+            rule(SensitiveKind::Iban, "bad", |_, _| {
+                panic!("injected validator failure")
+            }),
+            rule(SensitiveKind::Email, r"good@example\.test", accept),
+        ];
+        let report = SensitiveDetector::default()
+            .detect_with_rules(&text("bad good@example.test"), &rules, || Ok(()))
+            .unwrap();
+        assert_eq!(report.failed_detectors, [SensitiveKind::Iban]);
+        assert_eq!(report.regions.len(), 1);
+        assert_eq!(report.regions[0].kind, SensitiveKind::Email);
+    }
+
+    #[test]
+    fn aggregate_rule_input_and_match_limits_return_explicit_errors() {
+        assert!(matches!(
+            SensitiveDetector::new(&["a"; MAX_CUSTOM_RULES + 1]),
+            Err(SensitiveError::TooManyRules)
+        ));
+        assert!(matches!(
+            SensitiveDetector::new(&[format!(
+                "(?:a){{1}}{}",
+                " ".repeat(MAX_CUSTOM_PATTERN_BYTES)
+            )]),
+            Err(SensitiveError::PatternBytes)
+        ));
+        let detector = SensitiveDetector::new(&["x", "x"]).unwrap();
+        assert!(matches!(
+            detector.detect(&text(&"x".repeat(MAX_MATCHES))),
+            Err(SensitiveError::MatchLimit)
+        ));
+        assert!(matches!(
+            detector.detect(&text(&"x".repeat(MAX_INPUT_BYTES + 1))),
+            Err(SensitiveError::InputLimit)
+        ));
+    }
+
+    #[test]
+    fn region_conversion_observes_cancellation_and_indexes_duplicate_boxes() {
+        let ocr = text("abcdefghi");
+        let line = &ocr.lines()[0];
+        let candidates = || {
+            (0..9)
+                .map(|i| (SensitiveKind::Custom(0), i..i + 1))
+                .collect()
+        };
+        let mut output = Vec::new();
+        let calls = std::cell::Cell::new(0);
+        let stopped = append_regions(line, 0, candidates(), &mut output, &|| {
+            let count = calls.get() + 1;
+            calls.set(count);
+            if count == 5 {
+                Err(SensitiveError::Interrupted(Error::Cancelled))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            stopped,
+            Err(SensitiveError::Interrupted(Error::Cancelled))
+        ));
+        assert_eq!(output.len(), 1);
+        assert_eq!(calls.get(), 5);
     }
 }

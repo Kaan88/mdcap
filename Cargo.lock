@@ -1455,6 +1455,7 @@ dependencies = [
  "ab_glyph",
  "base64",
  "idna",
+ "percent-encoding",
  "regex",
  "rxing",
  "serde_json",

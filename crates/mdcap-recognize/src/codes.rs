@@ -1,3 +1,4 @@
+use percent_encoding::percent_decode_str;
 use rxing::{
     BarcodeFormat, BinaryBitmap, DecodeHints, Luma8Source, LuminanceSource, MultiFormatReader,
     RXingResult,
@@ -102,13 +103,21 @@ pub fn inspect_link(text: &str) -> Option<InspectedLink> {
                 flags.push(LinkFlag::Punycode);
             }
             let (unicode, _) = idna::domain_to_unicode(labels);
-            let unicode_authority = authority
+            let authority_host = authority
                 .split(['/', '?', '#'])
                 .next()?
                 .rsplit('@')
                 .next()?;
+            let source_host = if authority_host.starts_with('[') {
+                authority_host.split_once(']')?.0
+            } else {
+                authority_host.split(':').next()?
+            };
+            // URL parsing already rejects malformed percent escapes in the
+            // host. Decode that component before inspecting IDNA mappings.
+            let decoded_host = percent_decode_str(source_host).decode_utf8().ok()?;
             if unicode.split('.').any(looks_confusable)
-                || (!unicode_authority.is_ascii() && unicode.is_ascii())
+                || (!decoded_host.is_ascii() && unicode.is_ascii())
             {
                 flags.push(LinkFlag::LookAlike);
             }
@@ -612,6 +621,7 @@ mod tests {
         );
         for bad in [
             "javascript:alert(1)",
+            "data:text/plain,hello",
             "file:///C:/hi",
             "//example.com",
             "https:example.com",
@@ -627,6 +637,35 @@ mod tests {
         ] {
             assert!(inspect_link(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn percent_encoded_idn_and_literal_host_get_identical_warnings() {
+        let literal = inspect_link("https://user@ａｐｐｌｅ.com:8443/").unwrap();
+        let encoded =
+            percent_encoding::utf8_percent_encode("ａｐｐｌｅ", percent_encoding::NON_ALPHANUMERIC);
+        let escaped = inspect_link(&format!("https://user@{encoded}.com:8443/")).unwrap();
+        assert_eq!(escaped, literal);
+        assert_eq!(escaped.host.as_deref(), Some("apple.com"));
+        assert_eq!(escaped.flags, [LinkFlag::UserInfo, LinkFlag::LookAlike]);
+        let userinfo_only = inspect_link(&format!("https://{encoded}@apple.com:8443/")).unwrap();
+        assert_eq!(userinfo_only.flags, [LinkFlag::UserInfo]);
+        assert!(inspect_link("https://apple%ff.com/").is_none());
+    }
+
+    #[test]
+    fn long_target_keeps_the_canonical_host_and_complete_path() {
+        let path = "a".repeat(4096);
+        let link = inspect_link(&format!("https://user@example.test/{path}?final=1")).unwrap();
+        assert_eq!(link.host.as_deref(), Some("example.test"));
+        assert_eq!(
+            link.target,
+            format!("https://user@example.test/{path}?final=1")
+        );
+        assert_eq!(
+            Url::parse(&link.target).unwrap().host_str(),
+            link.host.as_deref()
+        );
     }
 
     #[test]

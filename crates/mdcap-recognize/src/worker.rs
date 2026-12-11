@@ -1,30 +1,47 @@
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     },
     time::{Duration, Instant},
 };
 
-use crate::{Code, Error, GrayImage, OcrEngine, SensitiveDetector, SensitiveRegion, Text, codes};
+use crate::{
+    Code, Error, GrayImage, OcrEngine, SensitiveDetector, SensitiveError, SensitiveReport, Text,
+    codes,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const STOP_GRACE: Duration = Duration::from_millis(100);
 
 /// A cooperative stop signal for engines. Check it before and during expensive work.
 pub struct Control {
-    cancelled: AtomicBool,
+    cancelled: OnceLock<Instant>,
     deadline: Instant,
 }
 
 impl Control {
     pub fn check(&self) -> Result<(), Error> {
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.cancelled.get().is_some() {
             Err(Error::Cancelled)
         } else if Instant::now() >= self.deadline {
             Err(Error::TimedOut)
         } else {
             Ok(())
+        }
+    }
+
+    fn state(&self, now: Instant) -> WorkerState {
+        let stop_at = self
+            .cancelled
+            .get()
+            .copied()
+            .unwrap_or(self.deadline)
+            .min(self.deadline);
+        if now.saturating_duration_since(stop_at) >= STOP_GRACE {
+            WorkerState::Stalled
+        } else {
+            WorkerState::Busy
         }
     }
 }
@@ -41,15 +58,24 @@ pub struct Recognition {
     /// Code results remain available if OCR fails before the job deadline.
     pub text: Result<Text, Error>,
     pub codes: Vec<Code>,
-    pub sensitive: Vec<SensitiveRegion>,
+    /// Detector or OCR failures and limit errors must be shown to the user.
+    pub sensitive: Result<SensitiveReport, SensitiveError>,
 }
 
-/// Own one per UI process. It has no idle thread and permits one running
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerState {
+    Idle,
+    Busy,
+    /// The task has not stopped after its deadline or a cancellation request.
+    Stalled,
+}
+
+/// Own one per recognition host. It has no idle Rust thread and permits one running
 /// request at a time, including during cooperative cancellation.
 pub struct Recognizer {
     engine: Arc<dyn OcrEngine>,
     detector: Arc<SensitiveDetector>,
-    busy: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<Arc<Control>>>>,
 }
 
 impl Recognizer {
@@ -57,8 +83,16 @@ impl Recognizer {
         Self {
             engine: Arc::new(engine),
             detector: Arc::new(detector),
-            busy: Arc::new(AtomicBool::new(false)),
+            active: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn state(&self) -> WorkerState {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(WorkerState::Idle, |control| control.state(Instant::now()))
     }
 
     pub fn start(&self, request: Request) -> Result<Job, Error> {
@@ -66,14 +100,21 @@ impl Recognizer {
             .checked_add(request.timeout)
             .ok_or(Error::TimedOut)?;
         let control = Arc::new(Control {
-            cancelled: AtomicBool::new(false),
+            cancelled: OnceLock::new(),
             deadline,
         });
         control.check()?;
-        if self.busy.swap(true, Ordering::AcqRel) {
-            return Err(Error::Busy);
+        {
+            let mut active = self.active.lock().unwrap();
+            if let Some(current) = active.as_ref() {
+                return Err(match current.state(Instant::now()) {
+                    WorkerState::Stalled => Error::Stalled,
+                    WorkerState::Busy | WorkerState::Idle => Error::Busy,
+                });
+            }
+            *active = Some(control.clone());
         }
-        let permit = Permit(self.busy.clone());
+        let permit = Permit(self.active.clone());
         let engine = self.engine.clone();
         let detector = self.detector.clone();
         let (send, receive) = mpsc::channel();
@@ -90,11 +131,11 @@ impl Recognizer {
     }
 }
 
-struct Permit(Arc<AtomicBool>);
+struct Permit(Arc<Mutex<Option<Arc<Control>>>>);
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.lock().unwrap().take();
     }
 }
 
@@ -109,8 +150,8 @@ fn run(
     control.check()?;
     let codes = codes::decode(&request.image, control)?;
     let sensitive = match &text {
-        Ok(text) => detector.detect_with(text, || control.check())?,
-        Err(_) => Vec::new(),
+        Ok(text) => detector.detect_with(text, || control.check()),
+        Err(_) => Err(SensitiveError::OcrUnavailable),
     };
     control.check()?;
     Ok(Recognition {
@@ -129,13 +170,13 @@ pub struct Job {
 
 impl Job {
     pub fn cancel(&self) {
-        self.control.cancelled.store(true, Ordering::Relaxed);
+        self.control.cancelled.get_or_init(Instant::now);
     }
 
     /// Nonblocking, single-consumer result retrieval. Discard the handle once
     /// this returns a value.
     pub fn poll(&self) -> Option<Result<Recognition, Error>> {
-        if self.control.cancelled.load(Ordering::Relaxed) {
+        if self.control.cancelled.get().is_some() {
             return Some(Err(Error::Cancelled));
         }
         match self.receive.try_recv() {
@@ -173,7 +214,6 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     struct Blocking {
         started: mpsc::Sender<std::thread::ThreadId>,
@@ -230,8 +270,8 @@ mod tests {
             running.recv_timeout(Duration::from_secs(2)).unwrap(),
             std::thread::current().id()
         );
-        let result = job.wait();
         let busy = recognizer.start(request(Duration::from_secs(2)));
+        let result = job.wait();
         release.send(()).unwrap();
         assert!(matches!(result, Err(Error::TimedOut)));
         assert!(matches!(busy, Err(Error::Busy)));
@@ -239,6 +279,30 @@ mod tests {
             recognizer.start(request(Duration::ZERO)),
             Err(Error::TimedOut)
         ));
+    }
+
+    #[test]
+    fn an_unresponsive_engine_exposes_a_stalled_state_and_rejects_retries() {
+        let (recognizer, running, release) = blocking();
+        let job = recognizer.start(request(Duration::from_secs(10))).unwrap();
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(recognizer.state(), WorkerState::Busy);
+        job.cancel();
+        assert!(matches!(job.poll(), Some(Err(Error::Cancelled))));
+
+        let limit = Instant::now() + Duration::from_secs(2);
+        while recognizer.state() == WorkerState::Busy && Instant::now() < limit {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        assert_eq!(recognizer.state(), WorkerState::Stalled);
+        for _ in 0..3 {
+            assert!(matches!(
+                recognizer.start(request(Duration::from_secs(1))),
+                Err(Error::Stalled)
+            ));
+        }
+        assert!(running.try_recv().is_err());
+        release.send(()).unwrap();
     }
 
     #[test]
@@ -262,5 +326,9 @@ mod tests {
         let result = next.wait().unwrap();
         assert!(matches!(result.text, Err(Error::NoOcrLanguage)));
         assert!(result.codes.is_empty());
+        assert!(matches!(
+            result.sensitive,
+            Err(SensitiveError::OcrUnavailable)
+        ));
     }
 }

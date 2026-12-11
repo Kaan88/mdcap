@@ -434,19 +434,24 @@ capture is read in the background.
 - On Ctrl+T or **Select Text**, snapshot the current selection from the frozen image or the
   editor preview. Use the same SDR appearance the user sees, composite any transparency and
   convert the crop to top-down, tightly packed luminance. Prepare large images on a background
-  thread. Keep the source generation and crop origin with the job. Each process that uses
-  recognition owns one `Recognizer`, constructed with `WindowsOcr` and a `SensitiveDetector`.
+  thread. Keep the source generation and crop origin with the job. At integration, send the
+  request and crop pixels to the restartable `mdcap-app codec` helper. The helper owns one
+  `Recognizer`, constructed with `WindowsOcr` and a `SensitiveDetector`. The current library
+  can be exercised in-process by headless tests.
 - Start a `Request` with the image, preferred BCP 47 tag and a wall-clock timeout. Query
   `WindowsOcr::installed_languages` on a background thread when populating language choices.
   Windows OCR tries the requested installed tag, then related tags, the Windows profile,
-  then another installed language. The result reports the language used. If the image exceeds
+  then another installed language. The result reports the language used. If Windows fails
+  while enumerating OCR lines or words, show the incomplete OCR error and retain any decoded
+  codes. If the image exceeds
   the Windows OCR dimension limit, the UI can retry with a scaled image and apply the inverse
   scale to the results. QR and barcode results can still be returned if OCR reports an error.
-- Poll `Job::poll` from the UI's normal update loop, requesting a future wakeup while a job
-  is pending. Cancel or drop the job when the crop or source changes or the view closes.
-  Accept only a result for the current source generation. A timed-out or cancelled job
-  returns promptly to the UI. A native decoder call can take longer to unwind, so a
-  replacement request can briefly receive `Busy`. Retry on a later wakeup.
+- Poll the helper reply from the UI's normal update loop and cancel the job when the crop
+  or source changes or the view closes. Accept only a result for the current source generation.
+  Inside the helper, `Job::poll` reports a timeout or cancellation promptly. The worker retains
+  its slot until the native operation reaches a terminal state. If `Recognizer::state` reports
+  `Stalled`, show that recognition stopped responding and stop retrying against that process.
+  End and restart the helper before issuing another recognition request.
 - Offset word and line rectangles and code quads by the crop origin, then apply the same
   display transform as the image. Boxes are in original image pixels, including when Windows
   reports rotated text. `Text::lines` is in reading order, using whitespace gutters and the
@@ -461,9 +466,13 @@ capture is read in the background.
   unavailable depending on the decoder.
 - **Redact all** turns each suggested region into a regular redaction object in the source
   image coordinate system. Use one undo transaction and allow individual removal. Keep the
-  normal export path that burns redactions into output pixels. Suggestions use whole OCR
-  word boxes or their union within a line. User regexes are compiled when settings change
-  and run on each logical line. OCR misses and unusual formats still need visual review.
+  normal export path that burns redactions into output pixels. Suggestions cover every
+  plausible word box when OCR alignment is ambiguous and can cover the entire line when
+  alignment is incomplete. User regexes are compiled when settings change and run on each
+  logical line. If a detector fails, show which checks failed and identify the remaining
+  suggestions as incomplete. If input or match limits are exceeded, show the redaction
+  error and keep the OCR and code results available. OCR misses and unusual formats still
+  need visual review.
 
 ## Pins
 
@@ -924,7 +933,7 @@ about 2.5 MiB private with the icon registered, and 0 ms of processor time over 
 | `mdcap-app shot` | For one capture, then exits | The screen copy, the overlay, annotating in place, copy and save, the GPU step and the rebuild |
 | `mdcap-app ui` | Only while the main window is open | The main window: library, editor, trim, settings |
 | `mdcap-app record` | For one recording | Capture session, encoder, sound, muxer. Separate so that the interface dying cannot end a recording, and a driver fault in the encoder cannot take the resident program with it |
-| `mdcap-app codec` | On demand, exits when idle | WebP, AVIF and JPEG XL encoders, animated WebP, later a recognition model. The only place third-party encoder code runs |
+| `mdcap-app codec` | On demand, exits when idle | WebP, AVIF and JPEG XL encoders, animated WebP, and recognition when wired to the overlay and editor. The only place third-party encoder code runs |
 
 **The standby child.** Decision of 2026-12-04, from S1. The resident keeps one `mdcap-app shot`
 started and asleep on an event, with no window, device or bitmap yet; measured at about 1.5 MiB

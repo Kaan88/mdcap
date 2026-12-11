@@ -58,34 +58,52 @@ impl OcrEngine for WindowsOcr {
         )?;
         control.check()?;
         let operation = engine.RecognizeAsync(&bitmap)?;
-        while operation.Status()?.0 == 0 {
-            // Windows.Foundation.AsyncStatus.Started
-            if let Err(error) = control.check() {
+        finish_native(
+            || operation.Status().map(|status| status.0 != 0), // AsyncStatus.Started is zero.
+            || {
                 let _ = operation.Cancel();
-                return Err(error);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        control.check()?;
+            },
+            || control.check(),
+            || std::thread::sleep(Duration::from_millis(5)),
+        )?;
         let result = operation.GetResults()?;
         let mut lines = Vec::new();
-        for line in result.Lines()? {
-            control.check()?;
-            let mut words = Vec::new();
-            for word in line.Words()? {
-                let rect = word.BoundingRect()?;
-                words.push(Word {
-                    text: word.Text()?.to_string(),
-                    bounds: Rect {
-                        left: rect.X,
-                        top: rect.Y,
-                        right: rect.X + rect.Width,
-                        bottom: rect.Y + rect.Height,
+        let native_lines = result.Lines().map_err(partial_ocr)?;
+        read_items(
+            native_lines.Size(),
+            |i| native_lines.GetAt(i),
+            |line| {
+                control.check()?;
+                let mut words = Vec::new();
+                let native_words = line.Words().map_err(partial_ocr)?;
+                read_items(
+                    native_words.Size(),
+                    |i| native_words.GetAt(i),
+                    |word| {
+                        control.check()?;
+                        let rect = word.BoundingRect().map_err(partial_ocr)?;
+                        words.push(Word {
+                            text: word.Text().map_err(partial_ocr)?.to_string(),
+                            bounds: Rect {
+                                left: rect.X,
+                                top: rect.Y,
+                                right: rect.X + rect.Width,
+                                bottom: rect.Y + rect.Height,
+                            },
+                        });
+                        Ok(())
                     },
-                });
-            }
-            lines.extend(TextLine::new(line.Text()?.to_string(), words));
-        }
+                )?;
+                let value = line.Text().map_err(partial_ocr)?.to_string();
+                if !value.is_empty() && words.is_empty() {
+                    return Err(Error::PartialOcr(
+                        "Windows returned text without word boxes".into(),
+                    ));
+                }
+                lines.extend(TextLine::new(value, words));
+                Ok(())
+            },
+        )?;
         let mut text = Text::new(Some(selected.LanguageTag()?.to_string()), direction, lines);
         if let Some(angle) = result
             .TextAngle()
@@ -96,6 +114,51 @@ impl OcrEngine for WindowsOcr {
             text.map_bounds(|rect| rotate_bounds(rect, width, height, angle as f32));
         }
         Ok(text)
+    }
+}
+
+fn partial_ocr(error: WinError) -> Error {
+    Error::PartialOcr(error.to_string())
+}
+
+fn read_items<T>(
+    count: windows::core::Result<u32>,
+    mut get: impl FnMut(u32) -> windows::core::Result<T>,
+    mut visit: impl FnMut(T) -> Result<(), Error>,
+) -> Result<(), Error> {
+    for i in 0..count.map_err(partial_ocr)? {
+        visit(get(i).map_err(partial_ocr)?)?;
+    }
+    Ok(())
+}
+
+fn finish_native(
+    mut terminal: impl FnMut() -> windows::core::Result<bool>,
+    cancel: impl FnOnce(),
+    check: impl Fn() -> Result<(), Error>,
+    mut pause: impl FnMut(),
+) -> Result<(), Error> {
+    let mut stop = None;
+    let mut cancel = Some(cancel);
+    loop {
+        match terminal() {
+            Ok(true) => return stop.map_or_else(&check, Err),
+            Ok(false) => {
+                if stop.is_none() {
+                    stop = check().err();
+                }
+            }
+            // A status read error leaves the operation's state unknown.
+            Err(error) => {
+                stop.get_or_insert_with(|| Error::from(error));
+            }
+        }
+        if stop.is_some()
+            && let Some(cancel) = cancel.take()
+        {
+            cancel();
+        }
+        pause();
     }
 }
 
@@ -219,6 +282,66 @@ mod tests {
     use super::*;
     use crate::{Recognizer, Request, SensitiveDetector};
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
+
+    #[test]
+    fn a_failed_winrt_size_or_index_read_is_reported_as_partial_ocr() {
+        let failure = || WinError::from(windows::core::HRESULT(0x80004005_u32 as i32));
+        let mut visited = Vec::new();
+        let result = read_items(
+            Ok(3),
+            |i| if i == 1 { Err(failure()) } else { Ok(i) },
+            |value| {
+                visited.push(value);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Error::PartialOcr(_))));
+        assert_eq!(visited, [0]);
+        let result = read_items::<()>(
+            Err(failure()),
+            |_| panic!("size failed"),
+            |_| panic!("size failed"),
+        );
+        assert!(matches!(result, Err(Error::PartialOcr(_))));
+    }
+
+    #[test]
+    fn native_cancel_waits_for_terminal_status_even_if_a_status_read_fails() {
+        let failure = || WinError::from(windows::core::HRESULT(0x80004005_u32 as i32));
+        let mut statuses = [Ok(false), Err(failure()), Ok(false), Ok(true)].into_iter();
+        let mut cancels = 0;
+        let mut pauses = 0;
+        let result = finish_native(
+            || statuses.next().unwrap(),
+            || cancels += 1,
+            || Err(Error::Cancelled),
+            || pauses += 1,
+        );
+        assert_eq!(result, Err(Error::Cancelled));
+        assert_eq!(cancels, 1);
+        assert_eq!(pauses, 3);
+        assert!(statuses.next().is_none());
+    }
+
+    #[test]
+    fn reprojects_off_center_bounds_in_a_non_square_image() {
+        let rotated = rotate_bounds(
+            Rect {
+                left: 50.,
+                top: 25.,
+                right: 90.,
+                bottom: 45.,
+            },
+            300,
+            100,
+            15.,
+        );
+        let actual = [rotated.left, rotated.top, rotated.right, rotated.bottom];
+        let expected = [54.7015_f32, 0., 98.5149, 29.6412];
+        for (a, e) in actual.into_iter().zip(expected) {
+            assert!((a - e).abs() < 0.01, "{actual:?}");
+        }
+    }
 
     #[test]
     fn language_preference_prioritizes_exact_then_script_then_base() {
