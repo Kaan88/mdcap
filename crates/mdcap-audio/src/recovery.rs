@@ -22,18 +22,22 @@ use windows::{
     core::{BOOL, GUID, Owned, PCWSTR, implement},
 };
 
-struct Event(Owned<HANDLE>);
+pub(super) struct Event(Owned<HANDLE>);
 
 // SAFETY: The event remains owned for every wait and signal. Windows permits both across threads.
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
 impl Event {
-    fn new() -> windows::core::Result<Self> {
+    pub(super) fn new() -> windows::core::Result<Self> {
         unsafe { Ok(Self(Owned::new(CreateEventW(None, false, false, None)?))) }
     }
 
-    fn signal(&self) {
+    pub(super) fn handle(&self) -> HANDLE {
+        *self.0
+    }
+
+    pub(super) fn signal(&self) {
         unsafe {
             let _ = SetEvent(*self.0);
         }

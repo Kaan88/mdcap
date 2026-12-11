@@ -1,7 +1,8 @@
 # Cutting a Windows release
 
 Use an x64 Windows build machine with the Rust MSVC toolchain, Visual Studio
-Build Tools with the Windows SDK (`rc.exe`), and Inno Setup 6. The build reads
+Build Tools with the Windows SDK (`rc.exe`), and Inno Setup 6. Install NASM for
+the Windows AVIF decoder tests. The build reads
 both executable versions from Cargo, links the Visual C++ runtime statically
 and embeds the owner's icon at `packaging/windows/mdcap.ico`.
 
@@ -18,12 +19,13 @@ and embeds the owner's icon at `packaging/windows/mdcap.ico`.
    ```
 
 4. In `dist/`, check the setup EXE, portable ZIP, release notes, `hub.txt`
-   and `SHA256SUMS`. The ZIP should contain `mdcap.exe`, `mdcap-app.exe`
-   and `README.txt`. Compare the manifest's setup hash and byte count to
+   and `SHA256SUMS`. The ZIP should contain `mdcap.exe`, `mdcap-app.exe`,
+   `README.txt` and `THIRD-PARTY-NOTICES.txt`. Compare the manifest's setup hash and byte count to
    the actual file. Compare the manifest shape with Hub's checked-in setup
    samples. The script verifies normal and delay-load imports with
    `dumpbin /imports`. It requires `RUSTFLAGS` and
-   `CARGO_ENCODED_RUSTFLAGS` to be unset. [Hub manifest rules](https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md)
+   `CARGO_ENCODED_RUSTFLAGS` to be unset. It cleans the release builds of both libwebp bindings
+   before rebuilding the locked vendored C sources. [Hub manifest rules](https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md)
 5. Test on a separate Windows 11 laptop. Cover interactive and silent first
    install, silent updates with the resident idle and already stopped, the
    startup task checked and unchecked, and install/uninstall attempts

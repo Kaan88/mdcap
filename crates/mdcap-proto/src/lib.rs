@@ -57,6 +57,7 @@ macro_rules! frame {
     };
 }
 
+pub mod codec;
 pub mod recording;
 pub mod recovery;
 

@@ -36,6 +36,14 @@ impl TestWindow {
     }
 
     pub(super) fn open(x: i32, y: i32, topmost: bool) -> Self {
+        Self::open_as(x, y, topmost, w!("mdcap R14d recorder test"))
+    }
+
+    /// A window of another class than mdcap's own, which the recorder treats as an
+    /// application's window (its own "mdcap ..." classes are passed over).
+    pub(super) fn open_as(x: i32, y: i32, topmost: bool, class: windows::core::PCWSTR) -> Self {
+        // The class name is a static literal: only its address crosses the thread.
+        let class = class.0 as usize;
         let (send, ready) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
             // SAFETY: This thread owns the test window and pumps its messages.
@@ -44,7 +52,7 @@ impl TestWindow {
                     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 assert!(!previous.0.is_null());
                 let instance = GetModuleHandleW(None).unwrap().into();
-                let class = w!("mdcap R14d recorder test");
+                let class = windows::core::PCWSTR(class as *const u16);
                 RegisterClassW(&WNDCLASSW {
                     style: CS_HREDRAW | CS_VREDRAW,
                     lpfnWndProc: Some(paint),
