@@ -35,7 +35,27 @@ $checkedUnicode = $false
 $checkedAdobe = $false
 Push-Location $root
 try {
-    foreach ($pkg in Get-MdcapReleaseDependencies $Cargo) {
+    $release = @(Get-MdcapReleaseDependencies $Cargo)
+    # The shipped set must not under-claim. It is closed under the dependencies every
+    # build of a package needs (normal, not optional, not for one target only), which
+    # includes what each procedural macro is built from. And it holds macros at all.
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($pkg in $release) { [void]$names.Add($pkg.name) }
+    if (!@($release | Where-Object { $_.targets.kind -contains 'proc-macro' }).Count) {
+        throw 'The release dependency list holds no procedural macro. Their generated code is shipped.'
+    }
+    foreach ($pkg in $release) {
+        foreach ($dep in $pkg.dependencies) {
+            if ($null -eq $dep.kind -and !$dep.optional -and !$dep.target -and $dep.source -and !$names.Contains($dep.name)) {
+                throw "The release dependency list has $($pkg.name) without its dependency $($dep.name)."
+            }
+        }
+    }
+    # A dependency of the tests alone is not shipped and must not reach the notices.
+    foreach ($testOnly in 'mp4parse-patched') {
+        if ($names.Contains($testOnly)) { throw "The test-only package $testOnly is in the release dependency list." }
+    }
+    foreach ($pkg in $release) {
         $dir = Split-Path -Parent $pkg.manifest_path
         foreach ($path in Get-MdcapCrateFiles $dir) {
             $relative = $path.Substring($dir.Length + 1).Replace('\','/')

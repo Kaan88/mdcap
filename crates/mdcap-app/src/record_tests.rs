@@ -1873,12 +1873,17 @@ impl MediaTake {
                 selection: take.selection,
                 target: Target::Window {
                     handle: 1,
-                    process: ProcessIdentity { pid: 1, created_at: 1 },
+                    process: ProcessIdentity {
+                        pid: 1,
+                        created_at: 1,
+                    },
                 },
             });
             let selection = take.selection;
             take.drive(|s, _| s.phase == Phase::Armed && s.selection == Some(selection));
-            take.host.worker.fixture_window(take.selection, state, false);
+            take.host
+                .worker
+                .fixture_window(take.selection, state, false);
         }
         take.send(Command::Accept {
             selection: take.selection,
@@ -1886,11 +1891,18 @@ impl MediaTake {
                 frame_rate: FrameRate::Fps30,
                 cursor: false,
                 countdown: false,
+                // The forced fallback asks for a codec that then cannot start.
+                codec: if fault == Some(video::InjectedFault::SlowCodecFallback) {
+                    mdcap_model::recording::Codec::Hevc
+                } else {
+                    Options::default().codec
+                },
                 sound: if matches!(
                     fault,
                     Some(
                         video::InjectedFault::InvalidAudioConfig
                             | video::InjectedFault::FinalAudioFailure
+                            | video::InjectedFault::SlowCodecFallback
                     )
                 ) {
                     mdcap_model::recording::Sound::System
@@ -2075,8 +2087,14 @@ fn r16b_event_driven_window_defers_and_closes_without_a_pipeline() {
     let mut take = MediaTake::start_window(None, Err(Reason::TargetMinimized));
     let paused = take.drive(|s, settled| settled && s.phase == Phase::Paused);
     assert_eq!(paused.reason, Some(Reason::TargetMinimized));
-    assert!(!files(&take.root).iter().any(|path| path.ends_with(mdcap_library::PART_FILE)));
-    take.host.worker.fixture_window(take.selection, Err(Reason::TargetClosed), true);
+    assert!(
+        !files(&take.root)
+            .iter()
+            .any(|path| path.ends_with(mdcap_library::PART_FILE))
+    );
+    take.host
+        .worker
+        .fixture_window(take.selection, Err(Reason::TargetClosed), true);
     let done = take.settled();
     assert_eq!(done.phase, Phase::Discarded);
     assert_eq!(done.reason, Some(Reason::TargetClosed));
@@ -2087,10 +2105,15 @@ fn r16b_event_driven_window_defers_and_closes_without_a_pipeline() {
 fn r16b_deferred_resume_starts_once_and_drops_a_stale_minimize() {
     let mut take = MediaTake::start_window(None, Err(Reason::TargetMinimized));
     let paused = take.drive(|s, settled| settled && s.phase == Phase::Paused);
-    let resume = Command::SetDesired { selection: take.selection, desired: DesiredState::Running };
+    let resume = Command::SetDesired {
+        selection: take.selection,
+        desired: DesiredState::Running,
+    };
     take.send(resume.clone());
     take.drive(|s, settled| settled && s.phase == Phase::Paused && s.sequence > paused.sequence);
-    take.host.worker.fixture_window(take.selection, Ok(()), false);
+    take.host
+        .worker
+        .fixture_window(take.selection, Ok(()), false);
     take.send(resume);
     let barrier = take.host.resumed_at.unwrap();
     take.host.worker_update(WorkerUpdate {
@@ -2108,7 +2131,9 @@ fn r16b_deferred_resume_starts_once_and_drops_a_stale_minimize() {
         minimized_at: Some(barrier + 1),
     });
     take.drive(|s, settled| settled && s.phase == Phase::Paused && s.durable.end_100ns > 0);
-    take.host.worker.fixture_window(take.selection, Err(Reason::TargetClosed), true);
+    take.host
+        .worker
+        .fixture_window(take.selection, Err(Reason::TargetClosed), true);
     let done = take.settled();
     assert_eq!(done.phase, Phase::Finished);
     assert_eq!(done.reason, Some(Reason::TargetClosed));
@@ -2119,7 +2144,9 @@ fn r16b_deferred_resume_starts_once_and_drops_a_stale_minimize() {
 fn r16b_local_resume_ignores_a_queued_minimize_edge() {
     let mut take = MediaTake::start_window(None, Err(Reason::TargetMinimized));
     take.drive(|s, settled| settled && s.phase == Phase::Paused);
-    take.host.worker.fixture_window(take.selection, Ok(()), false);
+    take.host
+        .worker
+        .fixture_window(take.selection, Ok(()), false);
     take.mailbox.send(WorkerUpdate {
         selection: take.selection,
         event: Some(WorkerEvent::TargetMinimized),
@@ -2174,6 +2201,57 @@ fn paused_worker_checkpoints_then_resumes_stops_or_discards() {
         }
         take.complete();
     }
+}
+
+#[test]
+fn running_is_published_only_after_the_codec_has_settled() {
+    // Preparation is busy for `CODEC_SETTLE` while the requested codec fails, then H.264
+    // takes over. The worker reports `StartReady` only after that.
+    let accepted = Instant::now();
+    let mut take = MediaTake::start(None, Some(video::InjectedFault::SlowCodecFallback));
+    let seen = std::cell::RefCell::new(Vec::new());
+    let running = take.drive(|status, _| {
+        seen.borrow_mut()
+            .push((status.phase, status.video_warning.clone(), Instant::now()));
+        status.phase == Phase::Running
+    });
+    let seen = seen.into_inner();
+    let (_, _, published) = *seen.last().unwrap();
+    // Every status before Running was Starting, for at least the whole settle.
+    assert!(published.duration_since(accepted) >= video::CODEC_SETTLE);
+    for (phase, _, at) in &seen[..seen.len() - 1] {
+        assert_eq!(*phase, Phase::Starting, "{:?}", at.duration_since(accepted));
+    }
+    // The first Running status already carries the fallback and has recorded nothing:
+    // the take's clock starts after it.
+    assert_eq!(
+        running.video_warning.as_deref(),
+        Some(video::CODEC_FALLBACK)
+    );
+    assert_eq!(running.elapsed_100ns, 0);
+    assert_eq!(running.durable, Default::default());
+    assert_eq!(
+        files(&take.root)
+            .iter()
+            .filter(|path| path.ends_with(mdcap_library::PART_FILE))
+            .count(),
+        1
+    );
+    take.drive(|status, _| status.durable.fragments > 0);
+    take.stop();
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Finished);
+    assert_eq!(done.video_warning.as_deref(), Some(video::CODEC_FALLBACK));
+    // One clip, and nothing left of a second file.
+    let media: Vec<_> = files(&take.root)
+        .into_iter()
+        .filter(|path| {
+            path.ends_with(mdcap_library::PART_FILE) || path.ends_with(mdcap_library::CLIP_FILE)
+        })
+        .collect();
+    assert_eq!(media.len(), 1, "{media:?}");
+    assert!(media[0].ends_with(mdcap_library::CLIP_FILE));
+    take.complete();
 }
 
 #[test]
@@ -2459,6 +2537,7 @@ fn faults_keep_prefix_and_report_reason(display: Option<u64>, fault: video::Inje
         | InjectedFault::NoInitialIdr
         | InjectedFault::InvalidAudioConfig
         | InjectedFault::FinalAudioFailure
+        | InjectedFault::SlowCodecFallback
         | InjectedFault::MissingMediaFoundation => unreachable!(),
     }
     let done = take.settled();
@@ -2853,7 +2932,8 @@ fn live_slow_disk_recovers_checkpoints_and_counts_admission_drops() {
         let pressure = take.drive(|s, _| s.dropped_frames > 0 || s.phase == Phase::Failed);
         assert_eq!(pressure.phase, Phase::Running, "{pressure:?}");
         let resumed = take.drive(|s, _| {
-            s.durable.end_100ns > 120_000_000.max(pressure.elapsed_100ns) || s.phase == Phase::Failed
+            s.durable.end_100ns > 120_000_000.max(pressure.elapsed_100ns)
+                || s.phase == Phase::Failed
         });
         assert_eq!(resumed.phase, Phase::Running, "{resumed:?}");
         take.stop();
@@ -2887,6 +2967,66 @@ fn live_an_encoder_without_an_initial_idr_fails_instead_of_discarding() {
     assert_eq!(done.durable.end_100ns, 0);
     drop(take.host);
     std::fs::remove_dir_all(take.root).unwrap();
+}
+
+/// A forced codec fallback on the real capture, encoder and sound path: HEVC is asked
+/// for and cannot start on any machine, so the take has to be H.264 with the reason on
+/// the bar from its first Running status, and sound and picture from the one gate.
+#[test]
+#[ignore = "requires a Windows desktop, a default audio endpoint and hardware H.264"]
+fn live_forced_codec_fallback_records_h264_with_sound_from_the_gate() {
+    use mdcap_mux::movie::{Kind, to_100ns};
+
+    let mut take = MediaTake::start(
+        Some(live_fault_display()),
+        Some(video::InjectedFault::SlowCodecFallback),
+    );
+    let running = take.drive(|s, _| matches!(s.phase, Phase::Running | Phase::Failed));
+    assert_eq!(running.phase, Phase::Running, "{running:?}");
+    assert_eq!(
+        running.video_warning.as_deref(),
+        Some("HEVC first picture timed out · H.264")
+    );
+    assert_eq!(running.durable, Default::default());
+    take.drive(|s, _| s.durable.end_100ns >= 30_000_000 || s.phase == Phase::Failed);
+    take.stop();
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Finished, "{done:?}");
+    assert_eq!(
+        done.video_warning.as_deref(),
+        Some("HEVC first picture timed out · H.264")
+    );
+    assert_eq!(done.sound_warning, None);
+    // One clip and no second file.
+    let media: Vec<_> = files(&take.root)
+        .into_iter()
+        .filter(|path| {
+            path.ends_with(mdcap_library::PART_FILE) || path.ends_with(mdcap_library::CLIP_FILE)
+        })
+        .collect();
+    assert_eq!(media.len(), 1, "{media:?}");
+    let movie = take.movie();
+    let picture = movie.video().unwrap();
+    assert_eq!(&picture.entry[4..8], b"avc3");
+    let sound = movie
+        .tracks
+        .iter()
+        .find(|track| track.kind == Kind::Audio)
+        .expect("sound track");
+    // The sound starts on the gate with the picture's timeline and runs to its end,
+    // block after block.
+    assert_eq!(sound.samples[0].time, 0);
+    assert!(
+        sound
+            .samples
+            .windows(2)
+            .all(|pair| pair[1].time == pair[0].time + u64::from(pair[0].duration))
+    );
+    let tick = to_100ns(1, picture.timescale);
+    assert!(to_100ns(sound.end(), sound.timescale) >= picture.end_100ns() - tick);
+    assert!(picture.end_100ns() as u64 >= 30_000_000);
+    assert!(to_100ns(picture.samples[0].time, picture.timescale) < 5_000_000);
+    take.complete();
 }
 
 #[test]

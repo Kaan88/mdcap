@@ -4,7 +4,7 @@ use std::{io, path::Path};
 
 use mdcap_model::{
     keytable::{KeyTable, Problem},
-    recording::FrameRate,
+    recording::{Codec, FrameRate},
     settings::{Backdrop, FolderCopyMode, RecordingSound, ScreenshotAfter, Settings, Theme},
 };
 use mdcap_settings::{Loaded, Store};
@@ -42,6 +42,8 @@ const BACKDROP: u32 = 15;
 const STARTUP: u32 = 16;
 const OPEN_FILE: u32 = 17;
 const NEW_KEY: u32 = 18;
+const CODEC: u32 = 105;
+const KEEP_HDR: u32 = 107;
 const KEY_FIRST: u32 = 1000;
 const REMOVE_FIRST: u32 = 100_000;
 
@@ -197,9 +199,22 @@ fn pages(
                     "Stop without opening the editor",
                     s.silent_recording_stop,
                 )),
-                unavailable(105, "Video codec", "H.264 • AV1 and HEVC not yet available"),
+                item(Row::choice(
+                    CODEC,
+                    "Video codec",
+                    &["H.264", "AV1", "HEVC"],
+                    match s.recording.codec {
+                        Codec::H264 => 0,
+                        Codec::Av1 => 1,
+                        Codec::Hevc => 2,
+                    },
+                )),
                 unavailable(106, "Frame rate mode", "Variable"),
-                unavailable(107, "HDR recording", "SDR"),
+                item(Row::toggle(
+                    KEEP_HDR,
+                    "Keep HDR (AV1 or HEVC)",
+                    s.recording.keep_hdr,
+                )),
                 unavailable(108, "Recording quality", "High"),
             ],
         ),
@@ -1028,6 +1043,19 @@ fn apply(settings: &mut Settings, snapshot: &Settings, id: u32, value: Value) ->
         }
         (POINTER, Value::Bool(on)) => settings.recording.cursor = on,
         (COUNTDOWN, Value::Bool(on)) => settings.recording.countdown = on,
+        (CODEC, Value::Choice(index)) => {
+            let codec = [Codec::H264, Codec::Av1, Codec::Hevc][index];
+            if codec == Codec::H264 && settings.recording.keep_hdr {
+                return Err(invalid("Turn off Keep HDR before choosing H.264."));
+            }
+            settings.recording.codec = codec;
+        }
+        (KEEP_HDR, Value::Bool(on)) => {
+            if on && settings.recording.codec == Codec::H264 {
+                return Err(invalid("Choose AV1 or HEVC before turning on Keep HDR."));
+            }
+            settings.recording.keep_hdr = on;
+        }
         (SILENT, Value::Bool(on)) => settings.silent_recording_stop = on,
         (THEME, Value::Choice(index)) => {
             settings.theme = [Theme::System, Theme::Light, Theme::Dark][index]
@@ -1111,6 +1139,8 @@ fn setting_field(id: u32) -> Option<&'static str> {
         SOUND => "record_sound",
         POINTER => "record_pointer",
         COUNTDOWN => "record_countdown",
+        CODEC => "record_codec",
+        KEEP_HDR => "record_hdr",
         SILENT => "silent_recording_stop",
         THEME => "theme",
         BACKDROP => "backdrop",

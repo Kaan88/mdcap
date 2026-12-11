@@ -11,12 +11,16 @@ pub enum Error {
     MissingParameterSets,
     /// A parameter set or sequence header could not be read; the text says which.
     BadCodecHeader(&'static str),
+    ColourConflict(&'static str, u16, u16),
     /// The AAC AudioSpecificConfig could not be read or is not AAC-LC.
     BadAudioConfig,
     /// The recording encoder emitted reordered timestamps.
     ReorderedVideo,
     /// The key frame restarting a checkpoint precedes that checkpoint.
-    ResumeKeyOutsideCheckpoint { checkpoint_end: i64, key_time: i64 },
+    ResumeKeyOutsideCheckpoint {
+        checkpoint_end: i64,
+        key_time: i64,
+    },
     /// A requested checkpoint splits an AAC packet, in audio track ticks.
     CheckpointInsideAudioPacket {
         checkpoint: u64,
@@ -38,6 +42,9 @@ impl fmt::Display for Error {
         match self {
             Error::MissingParameterSets => write!(f, "a key frame carried no parameter sets"),
             Error::BadCodecHeader(what) => write!(f, "codec header not readable: {what}"),
+            Error::ColourConflict(field, actual, expected) => {
+                write!(f, "Encoder colour {field} {actual}, expected {expected}")
+            }
             Error::BadAudioConfig => write!(f, "the AAC configuration is not AAC-LC"),
             Error::ReorderedVideo => write!(
                 f,

@@ -639,7 +639,10 @@ fn cut_inside_written_aac_packet(w: &mut FragmentWriter) -> Vec<u8> {
     let aac = include_bytes!("../tests/fixtures/aac-lc.raw");
     let mut file = w.push_video(key_at(&key, 0)).unwrap();
     for block in 0..3 {
-        assert_eq!(w.push_audio(aac, active_time(block)), AudioOutcome::Accepted);
+        assert_eq!(
+            w.push_audio(aac, active_time(block)),
+            AudioOutcome::Accepted
+        );
     }
     file.extend(
         w.push_video(VideoSample {
@@ -1197,7 +1200,10 @@ fn compare_index_modes(record: impl Fn(FragmentWriter) -> Vec<u8>) {
     let full = record(h264_writer(true));
     let tail = record(h264_writer(true).with_index_tail());
     assert_eq!(full.len(), tail.len());
-    assert!(full == tail, "full and bounded sample indexes produced different bytes");
+    assert!(
+        full == tail,
+        "full and bounded sample indexes produced different bytes"
+    );
 }
 
 fn second_checkpoint_recording(mut w: FragmentWriter, resume_block: u64) -> Vec<u8> {
@@ -1235,7 +1241,9 @@ fn second_checkpoint_recording(mut w: FragmentWriter, resume_block: u64) -> Vec<
     assert_eq!((frags[2].trafs[0].0, frags[2].trafs[0].1), (1, 7680));
     assert!(frags[2].trafs[0].2.is_empty());
     assert_eq!((frags[2].trafs[1].0, frags[2].trafs[1].1), (2, 1024));
-    let resume = w.push_video(key_at(&key, active_time(resume_block))).unwrap();
+    let resume = w
+        .push_video(key_at(&key, active_time(resume_block)))
+        .unwrap();
     let late = resume_block > 4;
     assert_eq!(apply_duration_patches(&mut w, &mut file), usize::from(late));
     file.extend(resume);
@@ -1779,4 +1787,518 @@ fn held_samples_stay_far_below_the_scan_fragment_cap() {
 #[test]
 fn forced_half_capacity_cut_matches_the_full_index() {
     compare_index_modes(|writer| forced_cut_recording(writer, MAX_HELD_SAMPLES / 2));
+}
+
+#[test]
+fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_output() {
+    s4_prefix_and_progressive(false);
+}
+
+/// The same files through FFprobe: both decode to the pinned presentation times. It fails
+/// when FFprobe cannot be run. The live batch lists it with that tool.
+#[test]
+#[ignore = "requires ffprobe on PATH"]
+fn ffprobe_reads_the_s4_killed_prefix_and_progressive_output_at_the_same_times() {
+    s4_prefix_and_progressive(true);
+}
+
+fn s4_prefix_and_progressive(external: bool) {
+    use mp4parse::{CodecType, SampleEntry, VideoCodecSpecific};
+    use std::io::Cursor;
+
+    let av1 = include_bytes!("../tests/fixtures/s4-nvidia-av1-key.obu").as_slice();
+    let hevc = include_bytes!("../tests/fixtures/s4-nvidia-hevc-key.hevc").as_slice();
+    for (codec, frame, expected) in [
+        (Codec::Av1, av1, CodecType::AV1),
+        (Codec::Hevc, hevc, CodecType::HEVC),
+    ] {
+        let mut writer = FragmentWriter::new_at(
+            VideoFormat {
+                codec,
+                colour: ColourBoxes {
+                    colour: Some(Colour::bt709()),
+                    ..Default::default()
+                },
+            },
+            None,
+            Cutting::After(10_000_000),
+            0,
+        )
+        .unwrap();
+        let mut file = Vec::new();
+        // Reuse a real closed key at each checkpoint. Stop writing with one sample held.
+        for n in 0..3 {
+            let time = 1_370_000 + n * 10_000_000;
+            file.extend(
+                writer
+                    .push_video(VideoSample {
+                        data: frame,
+                        time,
+                        decode_time: Some(time),
+                        key: true,
+                        cut_here: false,
+                    })
+                    .unwrap(),
+            );
+        }
+        let inspect = |file: &[u8]| {
+            let context =
+                mp4parse::read_mp4(&mut Cursor::new(file), mp4parse::ParseStrictness::Normal)
+                    .unwrap();
+            let [SampleEntry::Video(video)] =
+                &context.tracks[0].stsd.as_ref().unwrap().descriptions[..]
+            else {
+                panic!("missing video sample entry for {codec:?}");
+            };
+            assert_eq!(video.codec_type, expected);
+            assert_eq!((video.width, video.height), (1280, 720));
+            match &video.codec_specific {
+                VideoCodecSpecific::AV1Config(config) => {
+                    assert_eq!((config.profile, config.bit_depth), (0, 8));
+                    assert_eq!(
+                        config.config_obus(),
+                        hex_fixture("0a0c0000004aa67fd9fc00219804")
+                    );
+                }
+                VideoCodecSpecific::HEVCConfig(config) => {
+                    // Configuration version, profile idc, four-byte NAL lengths, three arrays.
+                    assert_eq!(
+                        (config[0], config[1] & 31, config[21] & 3, config[22]),
+                        (1, 1, 3, 3)
+                    );
+                    let mut arrays = &config[23..];
+                    // NAL bytes extracted from the S4 Annex B header independently.
+                    for (kind, expected) in [
+                        (32, "40010c01ffff016000000300900000030000030078ac09"),
+                        (
+                            33,
+                            "420101016000000300900000030000030078a00280802e1f1396b4a421192e301010000003001000000303c080",
+                        ),
+                        (34, "4401c0f7c0cc90"),
+                    ] {
+                        assert_eq!(arrays[0], 0x80 | kind);
+                        assert_eq!(&arrays[1..3], &[0, 1]);
+                        let len = u16::from_be_bytes([arrays[3], arrays[4]]) as usize;
+                        assert_eq!(&arrays[5..5 + len], hex_fixture(expected));
+                        arrays = &arrays[5 + len..];
+                    }
+                    assert!(arrays.is_empty());
+                }
+                other => panic!("unexpected decoder record {other:?}"),
+            }
+        };
+        inspect(&file);
+        let index = crate::reader_frag::read_fragmented_index(&mut Cursor::new(&file)).unwrap();
+        assert_eq!(index.fragments, 2);
+        assert_eq!(index.whole_end, file.len() as u64);
+        assert_eq!(index.movie.video().unwrap().end_100ns(), 21_370_000);
+        let progressive = movie::progressive(&index.movie)
+            .unwrap()
+            .assemble(&file)
+            .unwrap();
+        inspect(&progressive);
+        if external {
+            check_external_movie_pts(&file, &progressive);
+        }
+        assert_eq!(
+            crate::reader::read_index(&mut Cursor::new(&progressive))
+                .unwrap()
+                .video()
+                .unwrap()
+                .samples
+                .len(),
+            2
+        );
+        // A third moof with a torn mdat can neither advance the end nor replace the entry.
+        let mut tail = writer.finish(Some(31_370_000));
+        tail.pop();
+        file.extend(tail);
+        let recovery = crate::reader_frag::read_fragmented_index(&mut Cursor::new(file)).unwrap();
+        assert_eq!(recovery.whole_end, index.whole_end);
+        assert_eq!(recovery.movie, index.movie);
+    }
+}
+
+#[test]
+fn configuration_changes_cannot_invalidate_the_flushed_sample_entry() {
+    for codec in [Codec::Av1, Codec::Hevc] {
+        let [initial, changed] = [false, true].map(|ten| frames(codec, 1, 1, 60, ten).remove(0));
+        let mut writer = FragmentWriter::new(
+            VideoFormat {
+                codec,
+                colour: ColourBoxes::default(),
+            },
+            None,
+            Cutting::After(1),
+        )
+        .unwrap();
+        let mut push = |data, time| {
+            writer.push_video(VideoSample {
+                data,
+                time,
+                key: true,
+                decode_time: Some(time),
+                cut_here: false,
+            })
+        };
+        assert!(!push(&initial.data, 0).unwrap().is_empty());
+        assert!(matches!(
+            push(&changed.data, 10_000_000),
+            Err(Error::BadCodecHeader(_))
+        ));
+        let prefix = push(&initial.data, 20_000_000).unwrap();
+        assert_eq!(read_fragments(&prefix).len(), 1);
+    }
+}
+
+fn check_external_movie_pts(prefix: &[u8], progressive: &[u8]) {
+    use std::{ffi::OsString, process::Command};
+
+    // This check never passes by not running: without FFprobe it fails.
+    let exe = std::env::var_os("MDCAP_TEST_FFPROBE").unwrap_or_else(|| OsString::from("ffprobe"));
+    match Command::new(&exe).arg("-version").output() {
+        Ok(output) if output.status.success() => {}
+        other => panic!("this test requires ffprobe (MDCAP_TEST_FFPROBE or the path): {other:?}"),
+    }
+    let temp = TestDir::new();
+    for (name, clip) in [("prefix", prefix), ("rewrite", progressive)] {
+        let path = temp.path().join(format!("{name}.mp4"));
+        std::fs::write(&path, clip).unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let times: Vec<i64> = stdout
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split(',').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(times, [12_330, 102_330], "{name}");
+    }
+}
+
+fn hex_fixture(hex: &str) -> Vec<u8> {
+    assert!(hex.len().is_multiple_of(2));
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn conflicting_main10_does_not_publish_an_initialization_segment() {
+    let frame = include_bytes!("../tests/fixtures/main10-conflicting-vui.hevc");
+    for (full_range, field, actual, expected) in [(false, "range", 1, 0), (true, "transfer", 1, 16)]
+    {
+        let colour = Colour {
+            full_range,
+            ..Colour::hdr10()
+        };
+        let mut writer = FragmentWriter::new(
+            VideoFormat {
+                codec: Codec::Hevc,
+                colour: ColourBoxes {
+                    colour: Some(colour),
+                    ..Default::default()
+                },
+            },
+            None,
+            Cutting::Caller,
+        )
+        .unwrap();
+        assert_eq!(
+            writer.push_video(VideoSample {
+                data: frame,
+                time: 0,
+                decode_time: None,
+                key: true,
+                cut_here: false,
+            }),
+            Err(Error::ColourConflict(field, actual, expected))
+        );
+        assert_eq!(writer.bytes_written(), 0);
+        assert!(writer.movie().video().is_none());
+    }
+}
+
+#[test]
+fn a_preferred_transfer_that_contradicts_the_file_is_refused_in_hevc_and_plain_h264() {
+    let sei = |header: &[u8], messages: &[(u32, &[u8])]| [header, &sei_rbsp(messages)].concat();
+    let sdr = Colour::desktop_sdr();
+    let hevc_key = |prefix_sei: Option<Vec<u8>>| {
+        let (vps, sps, pps) = (hevc_vps(), hevc_sps(64, 64, 8), hevc_pps());
+        let mut units = vec![vps, sps, pps];
+        units.extend(prefix_sei);
+        units.push(vec![0x26, 0x01, 0xaf, 1]);
+        annex_b(&units.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    };
+    let writer = |codec, colour| {
+        FragmentWriter::new(
+            VideoFormat {
+                codec,
+                colour: ColourBoxes {
+                    colour: Some(colour),
+                    ..Default::default()
+                },
+            },
+            None,
+            Cutting::Caller,
+        )
+        .unwrap()
+    };
+    fn sample(data: &[u8], time: i64, key: bool) -> VideoSample<'_> {
+        VideoSample {
+            data,
+            time,
+            decode_time: None,
+            key,
+            cut_here: false,
+        }
+    }
+    let conflict = |actual, expected| {
+        Err(Error::ColourConflict(
+            "alternative transfer",
+            actual,
+            expected,
+        ))
+    };
+
+    // HEVC: a first key that prefers HLG cannot commit an sRGB or an HDR10 entry.
+    for (colour, expected) in [(sdr, 13), (Colour::hdr10(), 16)] {
+        let mut hevc = writer(Codec::Hevc, colour);
+        let hlg = hevc_key(Some(sei(&[0x4e, 0x01], &[(147, &[18])])));
+        assert_eq!(
+            hevc.push_video(sample(&hlg, 0, true)),
+            conflict(18, expected)
+        );
+        assert_eq!(hevc.bytes_written(), 0);
+        assert!(hevc.movie().video().is_none());
+    }
+    // One that states the file's transfer, or none, or leaves it unspecified, is taken.
+    // A later picture cannot bring the contradiction in either: in a prefix or a suffix
+    // SEI, after other messages.
+    for (preferred, header) in [
+        (None, [0x4e, 0x01]),
+        (Some(13), [0x50, 0x01]),
+        (Some(2), [0x4e, 0x01]),
+    ] {
+        let mut hevc = writer(Codec::Hevc, sdr);
+        let key = hevc_key(preferred.map(|t| sei(&[0x4e, 0x01], &[(1, &[7]), (147, &[t])])));
+        assert!(!hevc.push_video(sample(&key, 0, true)).unwrap().is_empty());
+        let agreeing = annex_b(&[
+            &sei(&header, &[(5, &[9; 20]), (147, &[13])]),
+            &[0x02, 0x01, 0xc0, 1],
+        ]);
+        assert!(
+            hevc.push_video(sample(&agreeing, 10_000_000, false))
+                .is_ok()
+        );
+        let late = annex_b(&[
+            &sei(&header, &[(5, &[9; 20]), (147, &[1])]),
+            &[0x02, 0x01, 0xc0, 1],
+        ]);
+        assert_eq!(
+            hevc.push_video(sample(&late, 20_000_000, false)),
+            conflict(1, 13)
+        );
+    }
+    // An SEI that cannot be read whole is refused: what it prefers is unknown.
+    let mut hevc = writer(Codec::Hevc, sdr);
+    let torn = hevc_key(Some(vec![0x4e, 0x01, 147, 9, 18, 0x80]));
+    assert_eq!(
+        hevc.push_video(sample(&torn, 0, true)),
+        Err(Error::BadCodecHeader("unreadable HEVC SEI"))
+    );
+    assert_eq!(hevc.bytes_written(), 0);
+
+    // H.264 outside the recorder's own sRGB path is checked the same way.
+    let bt709 = Colour::bt709();
+    let avc_key = |preferred: u8| {
+        annex_b(&[
+            &h264_sps_with_transfer(64, 64, true, Some(1)),
+            &h264_pps(),
+            &sei(&[0x06], &[(147, &[preferred])]),
+            &[0x65, 1],
+        ])
+    };
+    let mut avc = writer(Codec::H264, bt709);
+    assert_eq!(
+        avc.push_video(sample(&avc_key(18), 0, true)),
+        conflict(18, 1)
+    );
+    assert_eq!(avc.bytes_written(), 0);
+    assert!(
+        !avc.push_video(sample(&avc_key(1), 0, true))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn h264_encoder_transfer_is_normalized_before_writing_avcc_and_samples() {
+    for transfer in [0, 1, 13] {
+        let data = annex_b(&[
+            &h264_sps_with_transfer(64, 64, true, Some(transfer)),
+            &h264_pps(),
+            &[0x65, 1],
+        ]);
+        let mut writer = FragmentWriter::new(
+            VideoFormat {
+                codec: Codec::H264,
+                colour: ColourBoxes {
+                    colour: Some(Colour::desktop_sdr()),
+                    ..Default::default()
+                },
+            },
+            None,
+            Cutting::Caller,
+        )
+        .unwrap()
+        .with_colour_edits();
+        let init = writer.push_video(VideoSample {
+            data: &data,
+            time: 0,
+            key: true,
+            decode_time: None,
+            cut_here: false,
+        });
+        assert!(
+            init.unwrap()
+                .windows(15)
+                .any(|w| w == b"colrnclx\0\x01\0\x0d\0\x01\0")
+        );
+        assert_eq!(&writer.movie().video().unwrap().entry[4..8], b"avc3");
+        assert_eq!(
+            writer.video[0].data,
+            avc::length_prefixed(&[
+                &h264_sps_with_transfer(64, 64, true, Some(13)),
+                &h264_pps(),
+                &[0x65, 1],
+            ])
+        );
+    }
+}
+
+#[test]
+fn wrong_transfer_in_av1_cannot_commit_srgb_entry() {
+    let frame = [
+        av1_sequence_header_obu(64, 64, false),
+        av1_key_frame(64, 64, &[1]),
+    ]
+    .concat();
+    let mut writer = FragmentWriter::new(
+        VideoFormat {
+            codec: Codec::Av1,
+            colour: ColourBoxes {
+                colour: Some(Colour::desktop_sdr()),
+                ..Default::default()
+            },
+        },
+        None,
+        Cutting::Caller,
+    )
+    .unwrap();
+    assert_eq!(
+        writer.push_video(VideoSample {
+            data: &frame,
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: false,
+        }),
+        Err(Error::ColourConflict("transfer", 1, 13))
+    );
+    assert_eq!(writer.bytes_written(), 0);
+}
+
+#[test]
+fn av1_split_key_requires_an_entire_tile_group() {
+    let header = [
+        av1_sequence_header_obu(64, 64, false),
+        obu(3, &av1_key_frame_header(64, 64, 0).finish()),
+    ]
+    .concat();
+    let torn = [header.clone(), vec![0x22, 8, 1]].concat();
+    let complete = [header.clone(), obu(4, &[1, 2])].concat();
+    let mut writer = FragmentWriter::new(
+        VideoFormat {
+            codec: Codec::Av1,
+            colour: ColourBoxes::default(),
+        },
+        None,
+        Cutting::Caller,
+    )
+    .unwrap();
+    let mut push = |data| {
+        writer.push_video(VideoSample {
+            data,
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: false,
+        })
+    };
+    assert!(matches!(push(&torn), Err(Error::BadCodecHeader(_))));
+    assert!(matches!(push(&header), Err(Error::BadCodecHeader(_))));
+    assert!(!push(&complete).unwrap().is_empty());
+}
+
+#[test]
+fn hevc_first_configuration_keeps_unused_pps_and_checks_later_slice_ids() {
+    let vps = hevc_vps();
+    let sps = hevc_sps(64, 64, 8);
+    let pps0 = hevc_pps();
+    let pps1 = [0x44, 0x01, 0x58]; // ue(1), ue(0)
+    let first = annex_b(&[&vps, &sps, &pps0, &pps1, &[0x26, 1, 0xa0, 1]]);
+    let second = annex_b(&[&[0x02, 1, 0xa0, 1]]); // first slice, PPS 1
+    let missing = annex_b(&[&[0x02, 1, 0xb0, 1]]); // first slice, PPS 2
+    let conflicting = annex_b(&[&[0x44, 0x01, 0x59], &[0x26, 1, 0xa0, 1]]);
+    let mut writer = FragmentWriter::new(
+        VideoFormat {
+            codec: Codec::Hevc,
+            colour: ColourBoxes::default(),
+        },
+        None,
+        Cutting::Caller,
+    )
+    .unwrap();
+    let mut push = |data, time, key| {
+        writer.push_video(VideoSample {
+            data,
+            time,
+            key,
+            decode_time: None,
+            cut_here: false,
+        })
+    };
+    let head = push(&first, 0, true).unwrap();
+    assert!(head.windows(5).any(|w| w == [0, 3, 0x44, 1, 0x58]));
+    assert!(push(&second, 1_000_000, false).is_ok());
+    assert!(matches!(
+        push(&missing, 2_000_000, false),
+        Err(Error::BadCodecHeader(_))
+    ));
+    assert!(matches!(
+        push(&conflicting, 3_000_000, true),
+        Err(Error::BadCodecHeader(_))
+    ));
 }

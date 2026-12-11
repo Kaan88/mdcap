@@ -18,8 +18,9 @@ function Invoke-R26 {
     } elseif (Test-BatchStageSelected 'r26' 'hdr-display' $Only) {
         Add-BatchRow 'r26' 'hdr-display' SKIPPED 'this PC only (DESIGN reference hardware)' 0
     }
-    $hdrTest = $regression | Where-Object Scope -eq 'hdr'
-    Invoke-BatchTest $hdrTest 'r26'
+    foreach ($hdrTest in $regression | Where-Object Scope -eq 'hdr') {
+        Invoke-BatchTest $hdrTest 'r26'
+    }
     foreach ($diskMode in @('disk-start-refused', 'low-disk', 'short-scratch', 'enospc')) {
         if (!(Test-BatchStageSelected 'r26' $diskMode $Only)) { continue }
         if ($RequestControl -or $baseline.Administrator) {

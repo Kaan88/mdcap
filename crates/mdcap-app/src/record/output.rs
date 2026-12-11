@@ -31,8 +31,9 @@ impl Output {
         events: mpsc::Receiver<RecEvent>,
     ) -> Self {
         Self {
-            // Finalization scans the durable file for its index.
-            mux: mux.with_index_tail(),
+            // Finalization scans the durable file for its index. Every batch goes through
+            // the file worker's sink, which applies the edits a batch can carry.
+            mux: mux.with_index_tail().with_colour_edits(),
             file,
             events,
             durable: DurableProgress::default(),
@@ -329,8 +330,8 @@ mod tests {
             .map(|track| track.samples.len())
             .collect();
         assert!(output.close(&mut |_| {}, false).finished);
-        let index =
-            read_fragmented_index(&mut std::fs::File::open(recording.part_path()).unwrap()).unwrap();
+        let index = read_fragmented_index(&mut std::fs::File::open(recording.part_path()).unwrap())
+            .unwrap();
         drop(recording);
         std::fs::remove_dir_all(&root).unwrap();
 

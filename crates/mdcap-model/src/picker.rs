@@ -4,7 +4,7 @@
 use crate::{
     geom::{Pt, Rect},
     overlay::RegionDisplay,
-    recording::{FrameRate, Options, ProcessIdentity, Sound, Target},
+    recording::{Codec, ControlError, FrameRate, Options, ProcessIdentity, Sound, Target},
 };
 
 /// The smallest region side the recorder is offered, in physical pixels.
@@ -37,6 +37,8 @@ pub struct Decision {
 pub enum Reject {
     /// The options include something version 1 cannot record.
     Options,
+    HdrNeedsCodec,
+    HdrNeedsDisplay,
     /// Empty, or a side under `MIN_SIDE`.
     TooSmall,
     /// The region lies on no display.
@@ -54,6 +56,8 @@ impl Reject {
     pub fn hint(self) -> &'static str {
         match self {
             Reject::Options => "Option not available yet",
+            Reject::HdrNeedsCodec => "Keep HDR requires AV1 or HEVC",
+            Reject::HdrNeedsDisplay => "Keep HDR requires a display or region target",
             Reject::TooSmall => "Selection too small",
             Reject::NoDisplay => "Selection is off screen",
             Reject::DisplayUnavailable => "Display not available",
@@ -72,9 +76,13 @@ pub fn decide(
     displays: &[RegionDisplay],
     options: Options,
 ) -> Result<Decision, Reject> {
-    if !options.supported_by_v1() {
-        return Err(Reject::Options);
-    }
+    options
+        .validate_for(matches!(picked, Picked::Window { .. }))
+        .map_err(|error| match error {
+            ControlError::HdrNeedsCodec => Reject::HdrNeedsCodec,
+            ControlError::HdrNeedsDisplay => Reject::HdrNeedsDisplay,
+            _ => Reject::Options,
+        })?;
     let target = match picked {
         Picked::Window { handle, process } => {
             if handle == 0 {
@@ -169,7 +177,7 @@ pub fn countdown_wait_ms(elapsed_ms: u64) -> u64 {
 /// The choices kept between recordings, as the text of one small file.
 pub fn choices_to_text(options: &Options) -> String {
     format!(
-        "frame_rate={}\nsound={}\ncursor={}\ncountdown={}\n",
+        "frame_rate={}\nsound={}\ncursor={}\ncountdown={}\ncodec={}\nkeep_hdr={}\n",
         match options.frame_rate {
             FrameRate::Display => "display",
             other => frame_rate_label(other),
@@ -181,6 +189,12 @@ pub fn choices_to_text(options: &Options) -> String {
         },
         if options.cursor { "on" } else { "off" },
         if options.countdown { "on" } else { "off" },
+        match options.codec {
+            Codec::Av1 => "av1",
+            Codec::Hevc => "hevc",
+            Codec::H264 => "h264",
+        },
+        if options.keep_hdr { "on" } else { "off" },
     )
 }
 
@@ -189,6 +203,8 @@ pub fn choices_from_text(text: &str) -> Options {
     let saved = saved_choices_from_text(text);
     let defaults = Options::default();
     Options {
+        codec: saved.codec.unwrap_or(defaults.codec),
+        keep_hdr: saved.keep_hdr.unwrap_or(defaults.keep_hdr),
         frame_rate: saved.frame_rate.unwrap_or(defaults.frame_rate),
         sound: saved.sound.unwrap_or(defaults.sound),
         cursor: saved.cursor.unwrap_or(defaults.cursor),
@@ -200,6 +216,8 @@ pub fn choices_from_text(text: &str) -> Options {
 /// Valid entries actually present in the legacy picker file.
 #[derive(Default)]
 pub struct SavedChoices {
+    pub codec: Option<Codec>,
+    pub keep_hdr: Option<bool>,
     pub frame_rate: Option<FrameRate>,
     pub sound: Option<Sound>,
     pub cursor: Option<bool>,
@@ -219,6 +237,10 @@ pub fn saved_choices_from_text(text: &str) -> SavedChoices {
             _ => None,
         };
         match (key.trim(), value) {
+            ("codec", "av1") => saved.codec = Some(Codec::Av1),
+            ("codec", "hevc") => saved.codec = Some(Codec::Hevc),
+            ("codec", "h264") => saved.codec = Some(Codec::H264),
+            ("keep_hdr", _) if on.is_some() => saved.keep_hdr = on,
             ("frame_rate", "30") => saved.frame_rate = Some(FrameRate::Fps30),
             ("frame_rate", "60") => saved.frame_rate = Some(FrameRate::Fps60),
             ("frame_rate", "120") => saved.frame_rate = Some(FrameRate::Fps120),
@@ -236,7 +258,6 @@ pub fn saved_choices_from_text(text: &str) -> SavedChoices {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recording::Codec;
 
     fn displays() -> [RegionDisplay; 2] {
         [
@@ -337,19 +358,51 @@ mod tests {
         let d = displays();
         let pick = Picked::Region(Rect::new(0, 0, 100, 100));
         let base = Options::default();
+        for codec in [Codec::Av1, Codec::Hevc] {
+            assert!(
+                decide(
+                    pick,
+                    &d,
+                    Options {
+                        codec,
+                        keep_hdr: true,
+                        ..base
+                    }
+                )
+                .is_ok()
+            );
+        }
+        assert_eq!(
+            decide(
+                pick,
+                &d,
+                Options {
+                    keep_hdr: true,
+                    ..base
+                }
+            ),
+            Err(Reject::HdrNeedsCodec)
+        );
+        let window = Picked::Window {
+            handle: 1,
+            process: ProcessIdentity {
+                pid: 1,
+                created_at: 1,
+            },
+        };
+        assert_eq!(
+            decide(
+                window,
+                &d,
+                Options {
+                    codec: Codec::Av1,
+                    keep_hdr: true,
+                    ..base
+                }
+            ),
+            Err(Reject::HdrNeedsDisplay)
+        );
         for bad in [
-            Options {
-                codec: Codec::Av1,
-                ..base
-            },
-            Options {
-                codec: Codec::Hevc,
-                ..base
-            },
-            Options {
-                keep_hdr: true,
-                ..base
-            },
             Options {
                 constant_frame_rate: true,
                 ..base
@@ -458,6 +511,8 @@ mod tests {
     #[test]
     fn saved_choices_round_trip_and_bad_text_falls_back() {
         let o = Options {
+            codec: Codec::Av1,
+            keep_hdr: true,
             frame_rate: FrameRate::Display,
             sound: Sound::System,
             cursor: false,

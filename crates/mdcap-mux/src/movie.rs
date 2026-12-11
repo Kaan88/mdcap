@@ -53,7 +53,7 @@ pub struct Track {
     /// Picture size in pixels; zero for audio.
     pub width: u32,
     pub height: u32,
-    /// The sample entry (`avc1`, `hvc1`, `av01`, `mp4a`), the whole box.
+    /// The sample entry (`avc1`, `avc3`, `hvc1`, `av01`, `mp4a`), the whole box.
     pub entry: Vec<u8>,
     pub samples: Vec<Sample>,
 }

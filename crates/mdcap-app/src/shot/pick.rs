@@ -334,15 +334,15 @@ impl Session {
                     aim.wants_last = false;
                 }
                 match aim.event(event) {
-                Some(Action::Copy) => self.try_accept(aim, now_ms, probe, link),
-                Some(Action::Cancel | Action::DisplaysChanged | Action::Discard) => {
-                    self.cancel(link)
-                }
-                Some(_) => {
-                    aim.hint = Some("Not for recording");
-                    None
-                }
-                None => None,
+                    Some(Action::Copy) => self.try_accept(aim, now_ms, probe, link),
+                    Some(Action::Cancel | Action::DisplaysChanged | Action::Discard) => {
+                        self.cancel(link)
+                    }
+                    Some(_) => {
+                        aim.hint = Some("Not for recording");
+                        None
+                    }
+                    None => None,
                 }
             }
         };
@@ -469,10 +469,8 @@ fn load_choices(store: &mdcap_settings::Store, root: &Path) -> Options {
         recording.sound = RecordingSound::Off;
     }
     let mut options = recording.options(None).unwrap_or_default();
-    // This picker has no encoder for these modes. Keep the settings on disk.
-    options.codec = mdcap_model::recording::Codec::H264;
+    // The recorder still requires variable frame timing.
     options.constant_frame_rate = false;
-    options.keep_hdr = false;
     if application {
         options.sound = mdcap_model::recording::Sound::RegionApplication;
     }
@@ -494,6 +492,9 @@ fn save_choices(store: &mdcap_settings::Store, initial: Options, options: &Optio
     }
     if initial.sound != options.sound {
         fields.push("record_sound");
+    }
+    if fields.is_empty() {
+        return;
     }
     if let Err(error) = store.update_resetting(&fields, |settings| {
         let recording = &mut settings.recording;
@@ -1560,8 +1561,14 @@ mod tests {
     }
     #[test]
     fn external_cancel_crossing_confirmation_is_cancelled() {
-        let decision = Outcome::Decision(Decision { target: Target::Display(1), options: Options::default() });
-        assert_eq!(resolve_link(LinkEvent::Cancelled, Some(decision)), Ok(Outcome::Cancelled));
+        let decision = Outcome::Decision(Decision {
+            target: Target::Display(1),
+            options: Options::default(),
+        });
+        assert_eq!(
+            resolve_link(LinkEvent::Cancelled, Some(decision)),
+            Ok(Outcome::Cancelled)
+        );
     }
 
     #[test]

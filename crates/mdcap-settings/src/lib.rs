@@ -538,6 +538,18 @@ fn legacy_choices(
                 }
             };
         }
+        if let Some(codec) = old.codec
+            && !snapshot.has("record_codec")
+        {
+            settings.recording.codec = codec;
+            explicit.push("record_codec");
+        }
+        if let Some(keep_hdr) = old.keep_hdr
+            && !snapshot.has("record_hdr")
+        {
+            settings.recording.keep_hdr = keep_hdr;
+            explicit.push("record_hdr");
+        }
         import!(
             "record_rate",
             "legacy_edited_rate",

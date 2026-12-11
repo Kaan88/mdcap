@@ -1,12 +1,13 @@
 [package]
 name = "mdcap-media"
-description = "The Windows video edge of the recorder: capture sources, window following, GPU conversion and the H.264 encoder"
+description = "The Windows video edge of the recorder: capture sources, window following, GPU conversion and hardware video encoders"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
 mdcap-model = { path = "../mdcap-model" }
+mdcap-mux = { path = "../mdcap-mux" }
 
 [target.'cfg(windows)'.dependencies]
 # The IMFAsyncCallback implementation macro expands through windows-core.
@@ -47,7 +48,6 @@ windows = { workspace = true, features = [
 # The R5 gate program: a standalone exe that checks border, pointer and exclusion on the desktop.
 [dev-dependencies]
 mdcap-clip = { path = "../mdcap-clip" }
-mdcap-mux = { path = "../mdcap-mux" }
 
 [target.'cfg(windows)'.dev-dependencies.windows]
 workspace = true
