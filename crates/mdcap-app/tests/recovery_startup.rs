@@ -2,9 +2,13 @@
 #![cfg(windows)]
 
 use std::{
+    cell::RefCell,
     fs,
     io::{BufRead, BufReader, Write},
-    os::windows::process::CommandExt,
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -12,7 +16,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use mdcap::sys::{child::Job, recovery::StartupRecovery};
@@ -21,6 +25,16 @@ use mdcap_model::{geom::Rect, ids::CaptureId, names::Fields};
 use mdcap_proto::{
     args::RECOVER_RECORDINGS,
     recovery::{ACKNOWLEDGED, Event, OFFER_ACK_ARG},
+};
+use windows::Win32::{
+    Foundation::{ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, WAIT_OBJECT_0},
+    System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+        Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    },
 };
 
 const FIXTURE: &[u8] =
@@ -81,19 +95,28 @@ fn locked_controls_notice_does_not_prevent_offer_acknowledgement() {
 struct Library {
     path: PathBuf,
     instance: String,
+    completions: RefCell<Vec<OwnedHandle>>,
 }
 
 impl Library {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let instance = format!(
-            "r14e-{}-{}",
+            "r14e-{}-{}-{}",
             std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let path = std::env::temp_dir().join(&instance);
-        fs::create_dir(&path).unwrap();
-        Self { path, instance }
+        fs::create_dir(&path).unwrap_or_else(|error| panic!("create {}: {error}", path.display()));
+        Self {
+            path,
+            instance,
+            completions: RefCell::default(),
+        }
     }
 
     fn startup(&self) -> Vec<Event> {
@@ -130,8 +153,39 @@ impl Library {
                 event => events.push(event),
             }
         }
-        assert!(child.wait().unwrap().success(), "{events:?}");
+        let status = child.wait().unwrap();
+        self.track_completions(child.id());
+        assert!(status.success(), "{events:?}");
         events
+    }
+
+    fn track_completions(&self, startup_pid: u32) {
+        // The startup helper has exited, so it cannot launch any more completions.
+        // Those already gone are absent from the snapshot or have signalled handles.
+        // SAFETY: the successful snapshot handle is transferred to OwnedHandle once.
+        let snapshot = unsafe {
+            OwnedHandle::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap().0)
+        };
+        let snapshot_handle = HANDLE(snapshot.as_raw_handle());
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the snapshot is owned and entry is a correctly sized writable buffer.
+        unsafe { Process32FirstW(snapshot_handle, &mut entry) }.unwrap();
+        loop {
+            if entry.th32ParentProcessID == startup_pid
+                && let Some(process) = process_for_wait(entry.th32ProcessID)
+            {
+                self.completions.borrow_mut().push(process);
+            }
+            // SAFETY: the snapshot and output buffer are still valid.
+            match unsafe { Process32NextW(snapshot_handle, &mut entry) } {
+                Ok(()) => {}
+                Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
+                Err(error) => panic!("enumerate startup completion processes: {error}"),
+            }
+        }
     }
 
     fn recorder(&self, namespace: bool) -> Recorder {
@@ -158,7 +212,33 @@ impl Library {
 
 impl Drop for Library {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        // A completion helper waits for its thumbnail child before exiting.
+        for process in self.completions.get_mut() {
+            // SAFETY: process owns the handle through the wait.
+            let result = unsafe {
+                WaitForSingleObject(HANDLE(process.as_raw_handle()), TIMEOUT.as_millis() as u32)
+            };
+            if result != WAIT_OBJECT_0 {
+                if !thread::panicking() {
+                    panic!("completion still using {}: {result:?}", self.path.display());
+                }
+                return;
+            }
+        }
+        if let Err(error) = fs::remove_dir_all(&self.path)
+            && !thread::panicking()
+        {
+            panic!("remove {}: {error}", self.path.display());
+        }
+    }
+}
+
+fn process_for_wait(pid: u32) -> Option<OwnedHandle> {
+    // SAFETY: only synchronization access is requested and successful handles are owned once.
+    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(handle) => Some(unsafe { OwnedHandle::from_raw_handle(handle.0) }),
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => None,
+        Err(error) => panic!("open startup process {pid} for waiting: {error}"),
     }
 }
 
@@ -200,6 +280,7 @@ fn a_legacy_resident_can_keep_stdin_open_without_waiting_or_consuming_offers() {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(status) = child.0.try_wait().unwrap() {
+                root.track_completions(child.0.id());
                 assert!(status.success());
                 break;
             }
@@ -349,8 +430,12 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
         assert!(!worker.standby_ready(app, &job).unwrap());
         let deadline = Instant::now() + TIMEOUT;
         let mut offered = false;
+        let mut startup = None;
         loop {
             let mut update = worker.poll();
+            if let Some(pid) = update.started {
+                startup = Some((pid, process_for_wait(pid)));
+            }
             assert!(update.log.is_empty(), "{:?}", update.log);
             if update.ready {
                 let offer = update.offer(None);
@@ -362,6 +447,10 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
                 worker.acknowledge().unwrap();
             }
             if let Some(exit) = update.exit {
+                // Keep the helper's process object alive through the snapshot so Windows
+                // cannot reuse its PID while we look up the completion children.
+                let (pid, _process) = startup.take().unwrap();
+                root.track_completions(pid);
                 assert_eq!(exit, 0);
                 assert_eq!(offered, expect_offer);
                 break;
