@@ -1662,7 +1662,7 @@ fn a_broken_pipe_during_discard_confirmation_keeps_the_recording() {
             })
         })
     };
-    let mut first_status = {
+    let first_status = {
         let conn = connect_pipe(&pipe);
         let mut reader = BufReader::new(PipeReader(conn.clone()));
         let mut client = TestClient::new(1);
@@ -1697,7 +1697,7 @@ fn a_broken_pipe_during_discard_confirmation_keeps_the_recording() {
         status
     };
 
-    {
+    let finished = {
         let conn = connect_pipe(&pipe);
         let mut reader = BufReader::new(PipeReader(conn.clone()));
         let mut client = TestClient::new(2);
@@ -1717,19 +1717,30 @@ fn a_broken_pipe_during_discard_confirmation_keeps_the_recording() {
             assert!(Instant::now() < deadline, "{running:?}");
             thread::sleep(Duration::from_millis(20));
         }
-        exchange(Command::SetDesired {
+        let stopping = exchange(Command::SetDesired {
             selection: SELECTION,
             desired: DesiredState::Stopped,
         });
-        loop {
-            first_status = exchange(Command::Snapshot);
-            if first_status.phase == Phase::Finished {
-                break;
+        // The recorder flushes its final status and closes the pipe. A new snapshot
+        // request can race with that close even when publication succeeded.
+        let (send, status) = mpsc::channel();
+        let reading = thread::spawn(move || {
+            let mut current = stopping;
+            while current.phase != Phase::Finished {
+                let FromRecorder::Status(pushed) = read_pipe(&mut reader) else {
+                    panic!("expected a recording status during Stop");
+                };
+                current = pushed;
             }
-            assert!(Instant::now() < deadline, "{first_status:?}");
-            thread::sleep(Duration::from_millis(20));
+            let _ = send.send(current);
+        });
+        let final_status = status.recv_timeout(Duration::from_secs(20));
+        if final_status.is_err() {
+            conn.shutdown();
         }
-    }
+        reading.join().unwrap();
+        final_status.unwrap()
+    };
     assert_eq!(server.join().unwrap(), exit::OK);
     let clip = files(&root)
         .into_iter()
@@ -1739,7 +1750,7 @@ fn a_broken_pipe_during_discard_confirmation_keeps_the_recording() {
         mdcap_mux::reader::read_index(&mut std::fs::File::open(root.join(clip)).unwrap()).unwrap();
     assert_eq!(
         movie.video().unwrap().end_100ns() as u64,
-        first_status.durable.end_100ns
+        finished.durable.end_100ns
     );
     assert!(
         mdcap_library::unfinished_recordings(&root)
