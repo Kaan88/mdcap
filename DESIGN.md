@@ -15,9 +15,8 @@ rectangle, window with rounded corners and full screen, the loupe with `C` to co
 the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, last region with
 `L` and `Ctrl+Shift+PrtSc`, the quiet thumbnail, live mode on `Tab`, the library and its
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
-and the picture rebuild described below. **Not built yet:** every annotation tool, size
-presets, freeform, scrolling, "window alone", the pointer layer, Save as, pin, text
-recognition, the main library window and screenshot editor (the thumbnail click remains a stub).
+and the picture rebuild described below. Later milestones cover size presets, freeform,
+scrolling, "window alone", the pointer layer, additional Save As formats, pins, and text recognition.
 Tray **Record** and the configured recording hotkeys open the standby recording picker for
 region, window and display targets. Stop from the controls, tray or recording key publishes to
 the per-user library. Completion copies the clip to Videos and opens it in the trim editor.
@@ -33,10 +32,11 @@ documentation and experience. The spikes' results and what is left of them are u
 (drawn with the toolkit; stills, nothing takes input).
 
 **Main window status.** The tray opens one window per library and instance. The recent strip
-opens screenshots and recordings. The screenshot viewer supports zoom, pan, fit, Copy and Save
-As PNG, and opens from the quiet thumbnail and capture Edit actions. The recording pane plays
-with sound, seeks, saves one kept range (`cuts.txt`), and exports MP4. Annotation objects remain
-pending.
+opens screenshots and recordings. The screenshot editor supports zoom, pan, fit, seven annotation
+tools, crop, an eyedropper, Copy, Save As PNG, and file handoff. It opens from the quiet thumbnail
+and capture Edit actions. Objects reopen from their committed revision. An uncertain selection,
+base or annotation revision cannot be shared. The recording pane plays with sound, seeks, saves
+one kept range (`cuts.txt`), and exports MP4. Native annotation checks are in the laptop batch.
 
 **What the spikes changed.** The decisions below were taken on 2026-12-04 from the spike
 measurements; each is the owner's to overturn, and each says what it costs where it is described.
@@ -375,18 +375,40 @@ The toolbar appears under the selection (above it, or inside it, when there is n
 - **Text** (`Ctrl+T`): recognised text of the selection, see below.
 - **Edit** (`Ctrl+E`): the main window opens with this capture.
 - Dragging from the selection's grip drops the picture into another program as a file.
-- `Esc`: closes. The capture is still in the library (marked "not used") and is cleaned sooner
-  than the others; `Shift+Esc` discards it at once: a `Deleted` record is written to the journal
+- `Esc`: closes. An annotated selection is kept for editing. An unused capture stays in the
+  library and is cleaned sooner. `Shift+Esc` discards it at once. A `Deleted` record is written to the journal
   and flushed first (its id stays used), then the original and the capture's other files are
   removed; if removing fails, a marker lets the next recovery finish it.
 
-In M1 the toolbar holds only copy, save and close, as the toolkit's icon buttons with tooltips.
+The screenshot toolbar includes the baseline drawing tools, Copy, Copy file, Save, drag and
+Close. Starting annotation freezes the visible SDR raster, selection rectangle, physical coverage
+and rounded corners together. Pending last-region lookup cannot move that selection. Copy and
+Save wait for the current stroke to end. Esc cancels a stroke or closes the annotation session.
+In live mode, the first confirmation freezes the frame. The next confirmation can share it
+after the frozen preview has appeared.
+
+**What was shown is recorded, not assumed.** The overlay keeps, for every display, what its
+window shows: the key-time picture, the exact bytes of a replacement it uploaded (a rebuilt
+HDR preview, a frozen live frame), or *unknown*. That record is changed only by the outcome of
+an upload. When an upload fails, every display of that call gets the key-time picture back; a
+display where that fails too is unknown. The frozen selection, the loupe and the colour picker
+read this record and nothing else, so bytes that were uploaded earlier and are no longer on
+screen cannot reach the clipboard. While a selected display is unknown, sharing is blocked: a
+confirmation first tries to put the key-time picture back and then asks to be confirmed again,
+and if that fails it says that sharing is blocked. Closing and discarding always work.
 
 Whatever the user does, the capture is in the library with its annotations.
 
 ## Annotating
 
 The same tools on the overlay and in the main window's editor, from one model.
+
+M2 implements arrow, line, rectangle, ellipse, pen, multiply highlighter and Unicode text.
+The options row exposes colour, stroke width and text size. Select an object to move, resize,
+recolour or delete it. The editor also has Crop and an eyedropper. Text entry uses a native
+edit control with IME and releases the overlay shortcuts until the dialog closes. Object
+edits and crop are undoable within the editing session, and the saved objects reopen for editing
+after restart. The other tool options and the M4 objects below remain planned.
 
 | Tool | Key | Options |
 |---|---|---|
@@ -419,8 +441,59 @@ Rules:
   are made from pixels reduced far enough that the content cannot be recovered; "solid" is
   offered first because it is the only one that is certain. A capture with redactions can be
   marked "sealed": the original is then destroyed and only the redacted picture remains.
-- Objects are drawn by the toolkit's painter (paths, strokes, dashes, text), so a picture looks
-  the same on the overlay, in the editor and in the saved file.
+- One image-space composition supplies the overlay, editor, clipboard, flat PNGs, drag files and
+  thumbnails. Output checks the decoded base, selection and current object revision against
+  the preview. The editor saves revisions serially on a worker and offers output once the
+  visible revision has been acknowledged.
+- **Revisions are named by their content.** A journal record that commits annotations carries
+  the SHA-256 digest and the length of the bytes: the selection's own `used` record for what
+  the overlay drew (`initial_objects=<digest>:<length>`, staged as `objects.initial` before the
+  record is written), and an `annotated` record for every editor save
+  (`objects=<digest>:<length>` and `replaces=`, the content of the promoted file it supersedes,
+  or `none`). One rule reads a capture's annotation files, and the reader, the editor's save,
+  recovery and retention all use it:
+  - The current revision is the file the latest intact record names, and only when the file
+    holds exactly those bytes. `objects.pending` with those bytes is the current revision until
+    it is promoted to `objects.txt`.
+  - A file that no committed record explains makes the capture **view-only**: an `objects.txt`
+    beside a journal that commits only the overlay's objects, a promoted file with other bytes
+    than the latest record names, an `objects.initial` that is not the selection record's. The
+    reason names the file. This holds through Repair library, because it is read from the disk
+    and not from a marker: a lost record can never turn an editor revision back into the
+    overlay's.
+  - An `objects.pending` no record commits is a save that never committed, and the previous
+    revision stays current, unless the journal holds a damaged line that may have been that
+    save's record. A damaged line proves nothing about its own id field, so every damaged line
+    counts except one whose whole record word cannot commit annotations. Then the capture is
+    view-only, and Repair writes an `annotation-uncertain` marker for it before dropping the
+    line.
+  - Nothing is replaced or deleted on a guess. Promotion deletes the old `objects.txt` through
+    a handle whose bytes were read and are what the record says the revision replaces, then
+    renames without replacing. `objects.initial` is never overwritten. The editor's next save
+    replaces an uncommitted `objects.pending` only when it decodes as an annotation document.
+- **A save holds the journal lock only to publish.** The new revision is encoded, written to a
+  private temporary file and flushed first. The lock is then taken for the final check (the
+  journal is still the file and length that was read, so the current revision is still the
+  content that was compared) and for publication: at most two renames and one append. An
+  interrupted save is settled when the capture is next opened and when the library recovers at
+  start: a committed `objects.pending` is promoted.
+- **A save conflict keeps the user's edits.** When another window saved a different revision
+  first, the edits stay on screen, the conflicting save is not tried again, and the editor
+  offers **Discard my changes and reload** (`Ctrl+R`). Sharing and opening another capture are
+  refused until then. Closing says once what it will do and closes on the second request; a
+  save that fails for another reason while the window is closing is treated the same way.
+- **Outgoing files live outside the captures.** "Copy as file" and every drag stage their PNG in
+  `<library>\handoff\` as `mdcap-<capture id>-<digest>.png`, where the digest is of the file's
+  own bytes. A capture's retention never looks there and an outgoing file never keeps a
+  capture. Whoever stages a file holds it open without sharing deletion until the clipboard has
+  been set or the shell's drag loop has returned. The handoff sweeper (run when a file is
+  staged, when the editor starts and by `mdcap-app clean`) deletes a file only when its bytes
+  still have the digest in its name, it is not held, it is not among the files the clipboard
+  advertises now (`CF_HDROP`, read after the candidates were opened for deletion), and it is
+  older than one hour or the directory is over 256 MiB (oldest first, never a file staged in
+  the last minute). An unreadable clipboard deletes nothing. Everything else in the directory is
+  reported and left. Staging holds the journal lock only for its final check and one rename; the
+  base is decoded again and compared through a handle that stays open meanwhile.
 
 ## Text, codes and sensitive text
 
@@ -784,19 +857,27 @@ The original recording stays in the library; an export is a new file.
     2026\12\04\
       140213-a41f\             one folder per capture
         meta.txt               time, kind, display, scale, region, source program and window title, HDR, SDR white level;
-                               which picture was saved and why (tile counts, window classes, fallback reason)
+                               which picture was saved and why (tile counts, window classes, fallback reason);
+                               `delivery=` and `hdr_original=`, written after they happened: how the capture
+                               finally left (copied, saved, opened in the editor) and what became of the JPEG XR.
+                               The selection's journal record is not written again for these
         original.png           the GDI copy at the key, every display (SDR); always kept
         exact.png              the rebuilt selection, when the GPU step gave one, or the live selection in live mode
                                (written and flushed before the clipboard); this is what was copied and saved
         original.jxr           beside them, when the selection holds values above SDR white: its HDR pixels, lossless
         pointer.png            the pointer's picture; its place is in meta.txt
-        objects.txt            the annotations, a versioned text format
+        objects.initial        what the overlay drew, committed by the selection record's content digest
+        objects.txt            the promoted editor revision; current only with the bytes the latest
+                               `annotated` record names (objects.pending is the staging slot)
         thumb.png
       150955-07c2\
         meta.txt
         clip.mp4               a recording (clip.part.mp4 while it is being written)
         cuts.txt               the trim, as a list of kept ranges
         strip.png              frames for the timeline
+    handoff\
+      mdcap-<id>-<digest>.png  an outgoing file ("Copy as file", a drag), named for its own bytes;
+                               swept by its own rule, never by capture retention
 ```
 
 - **Text formats, written by hand**, so a record can be read and repaired with an editor.
@@ -804,7 +885,8 @@ The original recording stays in the library; an export is a new file.
   "in the library" when its line is in the journal and its original is on disk; both are written
   and flushed before the clipboard is touched, and before the GPU step starts. The order: the
   fast (uncompressed) `original.png` and the journal line, about 110 ms after the key; then the
-  GPU step; then the clipboard and the folder copy; then `exact.png` and `original.jxr`; last,
+  GPU step; then the confirmed selection, any exact SDR image and its initial objects; then
+  the clipboard and folder copy and the HDR original when available; last,
   after the capture is finished, the compressed `original.png`, which replaces the fast one only
   when its pixels are verified equal.
 - **Limits:** age (default 90 days) and total size (default 20 GB), whichever is reached first;
@@ -846,14 +928,23 @@ The original recording stays in the library; an export is a new file.
   - *Protected:* the five newest captures, starred captures, captures younger than the minimum
     age, unfinished recordings, recordings that still owe their export, and every capture
     something in `tmp` is named for (being written, recording, recovery offer, export,
-    discard). Their files are never opened.
+    discard). A screenshot whose `objects.pending` exists (a committed revision awaiting
+    promotion, or an edit that never committed and exists only there), whose
+    `objects.initial` awaits its selection record, or which has an unresolved annotation
+    journal record is also protected, and the report names the file. Recovery promotes a
+    committed revision at the next start or open, after which the capture is an ordinary
+    one again. The editor's foreground presence keeps cleanup paused for its lifetime.
   - *Ownership:* a folder is deleted only when it is the single directory in the whole library
     named for the capture's id, at `YYYY\MM\DD\HHMMSS-<id>`; its `meta.txt` states the same
     id, kind and time as the journal's checksummed `created` record and the same rectangle (for
     a screenshot the `region=` committed in that record, so a capture from before that field
     is never cleaned automatically); and every entry in it is a plain single-name file with
-    exactly a name mdcap's writers use for that kind. Otherwise the capture is kept and named
-    in the report, and the pass goes on with the others.
+    exactly a name mdcap's writers use for that kind. A name is not enough for an annotation
+    file: each must hold exactly the bytes a committed record of the capture names, by the
+    same rule the reader uses (see [Annotating](#annotating)), so cleanup never deletes a
+    file the reader would call foreign. Otherwise the capture is kept and named in the
+    report with the file, and the pass goes on with the others. Outgoing files are not in
+    capture folders at all: `handoff\` belongs to its own sweeper.
   - *Not managed:* a capture whose folder fails the ownership check will never be cleaned,
     so its bytes are not part of the size the limit applies to; the pass reports "not
     managed by cleanup: N captures, X GB". Folders still on disk that are named for a capture
@@ -966,6 +1057,9 @@ picture can be had as well.
   one becomes 255 and the hue is kept, and the sRGB curve is applied. This replaces the smooth
   roll-off draft 3 planned: an 8-bit SDR value cannot be brighter than white and keep white at
   255. How real highlights look this way has not been judged by eye.
+- The SDR raster visible when annotation starts stays fixed even if a key-time HDR frame arrives
+  later. A verified HDR frame may still supply the separate `original.jxr`. If the frame or its
+  coverage cannot be verified, the capture keeps its frozen SDR raster and records the HDR fallback.
 - **HDR original.** `original.jxr` covers the selection and is written only when tiles taken from
   the float frame (below) hold values above SDR white. All displays in it are put at one
   reference white: the SDR white of the first HDR display the selection touches, in Windows'
@@ -1085,15 +1179,19 @@ and the reason in its status line. View-only are an unused original (the whole d
 capture that was never confirmed, including a crash-recovered one), a crop taken by an earlier
 mdcap version whose desktop origin or corner geometry is not in the journal (decision of
 2026-12-11: these stay view-only; the status line says so and, when the journal's flat copy
-still exists, that the copy in its folder is unaffected), and a capture whose own `used` or
-`deleted` record is the damaged journal line. Nothing else in a damaged journal locks a capture:
-a line with no readable id, and a torn `starred`, `annotated`, `exported` or `finished` record,
-cannot change pixels, and a selection record lost without a trace is caught because the
+still exists, that the copy in its folder is unaffected), and a capture whose own `used`,
+`deleted` or `annotated` record is damaged. A damaged annotation record stays unsettled
+independently of the selection even after Repair library. A later intact object revision settles
+it. A capture with an annotation file that no intact record explains is view-only too, damage
+or not (see [Annotating](#annotating)). Damaged star, export, or recording-completion records
+leave the screenshot pixels unchanged, and a line without a readable id locks no capture
+whose files its intact records explain completely. A selection record lost without a trace is caught because the
 capture's `meta.txt` must agree with the journal's selection. The partial-history warning stays
 for the whole library, with **Repair library** beside "Recent". Repair is an explicit action,
 not a background compaction: it rewrites the user's journal, so it runs only when asked. Under
-the journal lock it removes exactly the unreadable lines (every other line is kept byte for
-byte, deleted ids included), checks that the result replays to the same captures, writes and
+the journal lock it removes unreadable lines, writes markers for unresolved annotation
+revisions (also for each capture whose staged annotation file only the dropped lines kept
+in doubt), and keeps readable lines byte for byte. It checks that the result replays to the same captures, writes and
 verifies `journal-damaged-<time>.txt` as a copy of the journal as it was, and only then replaces
 `journal.txt` by an atomic rename.
 Save As asks before replacing a file, keeps the chosen name (a name that does not end in `.png`
@@ -1111,8 +1209,8 @@ it" instead of waiting. The window waits while the resident reports a capture (a
 times a second for the first two seconds, then once a second), and at most five seconds for a
 resident that does not answer. The endpoint name is a fixed FNV-1a hash, the same in every
 build. A killed window's `main-window-<pid>.txt` is removed by the next window that starts.
-Its image-space transform is shared by the raster and future annotation objects. The grid, settings,
-annotation objects and crop-edit controls below describe later work. A repair stages its
+Its image-space transform is shared by the raster, annotation objects and crop controls.
+The grid and settings below describe later work. A repair stages its
 temporary files in the library's `tmp` directory (dead ones there are removed by file identity
 once a minute old), reuses the backup of an earlier failed attempt on the same journal, and
 never brings a capture back: a damaged deletion record is written again and the title bar says
@@ -1750,7 +1848,7 @@ All five were run on 2026-12-04; their reports are `spikes\s1-overlay\REPORT.md`
 |---|---|---|
 | M0 | The five spikes. **Done** apart from the hand checks listed in the Status column under [Spikes](#spikes-what-must-be-proved-first) | Deciding what stays in the design |
 | M1 | First, as its first proof: the HDR-original check behind the overlay (a float frame arrives on a still desktop, the overlay stays out of it, and what it costs). Then: the lean resident `mdcap.exe` with the standby `shot` child, tray with the native menu, hotkeys, the GDI-first frozen overlay, rectangle, window and full screen, copy and save, the library's journal, pictures on the clipboard, the notice pill. Built in M1 ahead of plan: the folder copy, the loupe, rounded window corners, `Shift+Esc`, last region, the quiet thumbnail and live mode | Daily screenshots instead of Snipping Tool |
-| M2 | Main window, recent strip, screenshot viewer and recording trim/export are implemented. Baseline annotation, object re-editing and the remaining sharing actions follow. | Bug reports with arrows |
+| M2 | Main window, recent strip, screenshot viewer and recording trim/export. Baseline annotation in the overlay and editor, object re-editing, editor crop and eyedropper, and shared compositing for screenshot handoff. Live annotation acceptance is in the laptop batch. Folder-copy settings and additional Save As formats follow. | Bug reports with arrows |
 | M3 | Recording of regions, windows and screens in H.264, AV1 or HEVC, with system sound, the bar, crash-safe files, and start/end trim and MP4 export. | Bug clips |
 | M4 | Elements, freeform, presets, delay, pins, the pointer layer; redaction, steps, callouts, spotlight, magnifier, measure | The full overlay |
 | M5 | The helper: WebP, AVIF, JPEG XL, animated WebP. Text recognition, QR, sensitive text. HDR originals and HDR export. Scrolling capture | Everything decided so far |

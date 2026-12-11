@@ -38,6 +38,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ids::CaptureId;
+use crate::revision::Revision;
 
 /// The journal format this version writes.
 pub const VERSION: u32 = 1;
@@ -160,7 +161,72 @@ pub struct Capture {
     pub extras: Extras,
 }
 
+/// Which annotation revision a capture's intact records commit.
+///
+/// The overlay's first objects are committed by the selection's own `used` record
+/// (`initial_objects=<revision>`); every editor save is an `annotated` record with
+/// `objects=<revision>` and `replaces=<revision or none>`, the content of the promoted file
+/// the new revision supersedes. A [`Revision`] is a content digest and a length, so a reader
+/// uses a file only when it holds exactly the committed bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnotationState {
+    /// No record ever committed annotations.
+    None,
+    /// The selection record committed the overlay's objects and no editor save followed.
+    Initial(Revision),
+    /// The latest editor save.
+    Edited {
+        /// The content that is current.
+        current: Revision,
+        /// The content of the promoted file this save replaces; `None` when there was none.
+        replaces: Option<Revision>,
+    },
+    /// The records say there are annotations but name no readable revision.
+    Unreadable,
+}
+
+/// The revision an `annotated` record's extra fields commit, when they are exactly the two
+/// fields this version writes.
+pub fn edited_revision(extra: &[String]) -> Option<(Revision, Option<Revision>)> {
+    let one = |key: &str| {
+        let mut values = extra
+            .iter()
+            .filter_map(move |field| field.strip_prefix(key)?.strip_prefix('='));
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    let current = Revision::parse(one("objects")?)?;
+    let replaces = match one("replaces")? {
+        "none" => None,
+        text => Some(Revision::parse(text)?),
+    };
+    Some((current, replaces))
+}
+
 impl Capture {
+    /// The annotation revision the intact records of this capture commit.
+    pub fn annotation_state(&self) -> AnnotationState {
+        if !self.extras.annotated.is_empty() {
+            return match edited_revision(&self.extras.annotated) {
+                Some((current, replaces)) => AnnotationState::Edited { current, replaces },
+                None => AnnotationState::Unreadable,
+            };
+        }
+        let mut initial = self
+            .extras
+            .used
+            .iter()
+            .filter_map(|field| field.strip_prefix("initial_objects="));
+        match (initial.next(), initial.next()) {
+            (Some(text), None) => {
+                Revision::parse(text).map_or(AnnotationState::Unreadable, AnnotationState::Initial)
+            }
+            (Some(_), Some(_)) => AnnotationState::Unreadable,
+            (None, _) if self.annotated => AnnotationState::Unreadable,
+            (None, _) => AnnotationState::None,
+        }
+    }
+
     /// A new, used capture with no marks and no folder copy.
     ///
     /// The program sets `kind` and the other fields as it learns them; every later change is a
@@ -243,6 +309,8 @@ pub enum Record {
         /// Fields a newer version added, kept exactly as they were.
         extra: Vec<String>,
     },
+    /// Repair retained uncertainty about the object revision.
+    AnnotationUncertain { id: CaptureId },
     /// A flat copy or an export was written to this path.
     Exported {
         /// The capture's id.
@@ -308,12 +376,24 @@ pub struct Replayed {
     /// readable) and no intact `created` or `used` record of the capture follows it. Those
     /// are the only records that say which pixels a capture is or whether it exists.
     ///
-    /// Everything else casts no doubt: a damaged `starred`, `annotated`, `exported` or
+    /// Selection uncertainty is independent of annotation uncertainty. A damaged `starred`, `annotated`, `exported` or
     /// `finished` record cannot change pixels, and a line with no readable id is not held
     /// against every capture before it. A reader that outputs pixels does not rely on this
     /// set alone for that case; it also requires the capture's own metadata to agree with
     /// the journal's selection record, which a lost `used` record cannot satisfy.
     pub uncertain: HashSet<CaptureId>,
+    /// Captures with an unresolved damaged annotation record.
+    pub annotation_uncertain: HashSet<CaptureId>,
+    /// How many damaged lines may have been an annotation or selection record of a capture
+    /// they do not reliably name.
+    ///
+    /// A line whose checksum fails proves nothing about its own id field, and a line torn
+    /// inside the id names no capture at all. Only a damaged line whose whole record word is
+    /// one that cannot commit annotations (`created`, `starred`, `exported`, `finished`,
+    /// `deleted`) is left out. While this is not zero, a staged annotation file that no
+    /// intact record explains cannot be told from a committed revision whose record was
+    /// lost, so a reader treats that capture as view-only.
+    pub stray_damage: usize,
     /// The live captures whose star a damaged line may have set.
     ///
     /// A damaged line that readably was a `starred` record of a capture, with no intact
@@ -420,6 +500,7 @@ pub fn encode(record: &Record) -> String {
             format!("annotated\t{}\t{}", id.to_text(), flag(*annotated)),
             extra,
         ),
+        Record::AnnotationUncertain { id } => format!("annotation-uncertain\t{}\t1", id.to_text()),
         Record::Exported { id, path, extra } => with_extra(
             format!("exported\t{}\t{}", id.to_text(), escape(path)),
             extra,
@@ -503,6 +584,17 @@ pub fn decode_line(line: &str) -> Result<Record, LineError> {
                 extra,
             })
         }
+        "annotation-uncertain" => {
+            extras_from(&fields, 3)?;
+            if fields[2] != "1" {
+                return Err(LineError::Field(
+                    "invalid annotation uncertainty marker".into(),
+                ));
+            }
+            Ok(Record::AnnotationUncertain {
+                id: parse_id(fields[1])?,
+            })
+        }
         "exported" => {
             let extra = extras_from(&fields, 3)?;
             Ok(Record::Exported {
@@ -569,6 +661,7 @@ pub fn replay(text: &str) -> Replayed {
     // Where each capture's use was last settled by an intact record, and where damage fell.
     let mut settled: HashMap<CaptureId, usize> = HashMap::new();
     let mut damage_for: HashMap<CaptureId, usize> = HashMap::new();
+    let mut annotation_uncertain = HashSet::new();
     // The same for the star: the last intact `starred` record, and a damaged one.
     let mut star_settled: HashMap<CaptureId, usize> = HashMap::new();
     let mut star_damage: HashMap<CaptureId, usize> = HashMap::new();
@@ -598,6 +691,12 @@ pub fn replay(text: &str) -> Replayed {
                     Record::Used { .. } => {
                         settled.insert(id, line_number);
                     }
+                    Record::Annotated { extra, .. } if edited_revision(extra).is_some() => {
+                        annotation_uncertain.remove(&id);
+                    }
+                    Record::AnnotationUncertain { .. } => {
+                        annotation_uncertain.insert(id);
+                    }
                     Record::Starred { .. } => {
                         star_settled.insert(id, line_number);
                     }
@@ -622,6 +721,14 @@ pub fn replay(text: &str) -> Replayed {
                 if let Some(id) = damaged_pixel_record(raw) {
                     damage_for.insert(id, line_number);
                 }
+                if let Some(id) = damaged_record(raw, "annotated")
+                    .or_else(|| damaged_record(raw, "annotation-uncertain"))
+                {
+                    annotation_uncertain.insert(id);
+                }
+                if stray_annotation_damage(raw) {
+                    replayed.stray_damage += 1;
+                }
                 if let Some(id) = damaged_star(raw) {
                     star_damage.insert(id, line_number);
                 }
@@ -630,6 +737,11 @@ pub fn replay(text: &str) -> Replayed {
     }
     replayed.duplicates = fold.duplicates;
     let mut captures = fold.finish();
+    replayed.annotation_uncertain = captures
+        .iter()
+        .map(|c| c.id)
+        .filter(|id| annotation_uncertain.contains(id))
+        .collect();
     replayed.uncertain = captures
         .iter()
         .map(|capture| capture.id)
@@ -706,6 +818,13 @@ impl Fold {
             Record::Used { id, used, extra } => {
                 self.change(id, |capture| {
                     capture.used = used;
+                    if capture.extras.annotated.is_empty()
+                        && extra
+                            .iter()
+                            .any(|field| field.starts_with("initial_objects="))
+                    {
+                        capture.annotated = true;
+                    }
                     capture.extras.used = extra;
                 });
             }
@@ -725,6 +844,7 @@ impl Fold {
                     capture.extras.annotated = extra;
                 });
             }
+            Record::AnnotationUncertain { .. } => {}
             Record::Exported { id, path, extra } => {
                 self.change(id, |capture| {
                     capture.copied_to = Some(path);
@@ -776,6 +896,7 @@ fn record_id(record: &Record) -> CaptureId {
         | Record::Used { id, .. }
         | Record::Starred { id, .. }
         | Record::Annotated { id, .. }
+        | Record::AnnotationUncertain { id }
         | Record::Exported { id, .. }
         | Record::Finished { id, .. }
         | Record::Deleted { id, .. } => *id,
@@ -812,11 +933,38 @@ fn damaged_pixel_record(line: &str) -> Option<CaptureId> {
 /// A damaged line that readably was a `starred` record of one capture: the word and a
 /// complete id field are there. Whether it set or cleared the star cannot be trusted.
 fn damaged_star(line: &str) -> Option<CaptureId> {
+    damaged_record(line, "starred")
+}
+
+fn damaged_record(line: &str, kind: &str) -> Option<CaptureId> {
     let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
-    let known = fields.next()? == "starred";
+    let known = fields.next()? == kind;
     let id = fields.next()?;
     fields.next()?;
     CaptureId::parse(id).filter(|parsed| known && parsed.to_text() == id)
+}
+
+/// Whether a damaged line may have been an annotation or selection record of some capture.
+///
+/// A torn line is a prefix of a good record, so a whole record word (the tab after it is
+/// there) is the word that was written. The words of records that cannot commit annotations
+/// rule the line out; every other damaged line counts, whatever its id field reads as,
+/// because a failed checksum vouches for no field.
+fn stray_annotation_damage(line: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    // The version line, whole or torn: no record starts with this character.
+    if line.starts_with('#') {
+        return false;
+    }
+    let (kind, whole) = match line.split_once('\t') {
+        Some((kind, _)) => (kind, true),
+        None => (line, false),
+    };
+    !(whole
+        && matches!(
+            kind,
+            "created" | "starred" | "exported" | "finished" | "deleted"
+        ))
 }
 
 /// A damaged line that readably was the `deleted` record of one capture.
@@ -860,6 +1008,17 @@ pub struct Repaired {
 /// It is deliberately not [`compact`]: compaction rewrites every record and forgets deleted
 /// ids, which is more than a repair needs to risk.
 pub fn repair(text: &str) -> Repaired {
+    repair_marking(text, &[])
+}
+
+/// [`repair`], which also writes an `annotation-uncertain` marker for each capture in
+/// `doubtful` that is still live.
+///
+/// The caller names the captures whose annotation files on disk no intact record explains
+/// while the journal holds [`Replayed::stray_damage`]. Dropping the damaged lines would
+/// otherwise turn "a record of this revision may have been lost" into "this file was never
+/// committed", and a reader would then use the older revision without saying so.
+pub fn repair_marking(text: &str, doubtful: &[CaptureId]) -> Repaired {
     let before = replay(text);
     let alive: HashSet<CaptureId> = before.captures.iter().map(|capture| capture.id).collect();
     let mut repaired = Repaired {
@@ -916,6 +1075,19 @@ pub fn repair(text: &str) -> Repaired {
         }));
     }
     repaired.starred = starred;
+    let mut uncertain: Vec<_> = before
+        .annotation_uncertain
+        .into_iter()
+        .chain(doubtful.iter().copied().filter(|id| alive.contains(id)))
+        .filter(|id| !repaired.deleted.contains(id))
+        .collect();
+    uncertain.sort();
+    uncertain.dedup();
+    for id in uncertain {
+        repaired
+            .text
+            .push_str(&encode(&Record::AnnotationUncertain { id }));
+    }
     repaired
 }
 
@@ -970,6 +1142,9 @@ pub fn compact(replayed: &Replayed) -> String {
                 annotated: capture.annotated,
                 extra: capture.extras.annotated.clone(),
             }));
+        }
+        if replayed.annotation_uncertain.contains(&capture.id) {
+            text.push_str(&encode(&Record::AnnotationUncertain { id: capture.id }));
         }
         if capture.copied_to.is_some() || !capture.extras.exported.is_empty() {
             text.push_str(&encode(&Record::Exported {
@@ -1042,7 +1217,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 /// Text as it is written inside a field.
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -1057,7 +1232,7 @@ fn escape(text: &str) -> String {
 }
 
 /// A text field read back, with its escapes resolved.
-fn unescape(text: &str) -> Result<String, LineError> {
+pub fn unescape(text: &str) -> Result<String, LineError> {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {

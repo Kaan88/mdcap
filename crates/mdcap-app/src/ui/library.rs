@@ -108,7 +108,7 @@ pub(super) struct History {
     pub reading: bool,
     pub refresh_requested: bool,
     /// Finished thumbnails with the entry each was made from. `None` is a placeholder.
-    pub thumbnails: HashMap<CaptureId, (HistoryEntry, Option<Image>)>,
+    pub thumbnails: HashMap<CaptureId, (HistoryEntry, Option<Thumbnail>)>,
     pub batch: Option<ThumbnailBatch>,
     pub batches: u64,
     offset: usize,
@@ -180,7 +180,11 @@ impl History {
 
     /// A batch reported. Its results are kept when they were made from the current snapshot.
     /// False for a report that is not the running batch's.
-    pub fn finish_batch(&mut self, id: u64, results: Vec<(HistoryEntry, Option<Image>)>) -> bool {
+    pub fn finish_batch(
+        &mut self,
+        id: u64,
+        results: Vec<(HistoryEntry, Option<Thumbnail>)>,
+    ) -> bool {
         if self.batch.as_ref().is_none_or(|batch| batch.id != id) {
             return false;
         }
@@ -240,6 +244,7 @@ impl History {
             p.rbox(r, 4., pal.field);
             let recording = capture.kind == CaptureKind::Recording;
             if let Some((_, Some(thumbnail))) = self.thumbnails.get(&capture.id) {
+                let thumbnail = &thumbnail.image;
                 let aspect = thumbnail.width as f32 / thumbnail.height as f32;
                 let width = r.w.min(r.h * aspect);
                 let height = width / aspect;
@@ -308,26 +313,42 @@ impl History {
 
 /// One strip thumbnail. A screenshot's is decoded under a permit of `gate` and stops between
 /// rows once `cancel` is set; a recording's is a small bounded file.
+#[derive(Clone)]
+pub(super) struct Thumbnail {
+    pub image: Image,
+    pub base: Option<mdcap_library::annotations::BaseDigest>,
+}
+
 pub(super) fn thumbnail(
+    root: &Path,
     entry: &HistoryEntry,
     gate: &DecodeGate,
     cancel: &AtomicBool,
-) -> Option<Image> {
-    let picture = if entry.capture.kind == CaptureKind::Recording {
-        mdcap_library::thumbnail_picture(entry).ok()?
+) -> Option<Thumbnail> {
+    let (picture, base) = if entry.capture.kind == CaptureKind::Recording {
+        (mdcap_library::thumbnail_picture(entry).ok()?, None)
     } else {
         let _permit = gate.acquire(cancel)?;
-        mdcap_library::screenshot_picture(entry, &|| super::check_load(cancel)).ok()?
+        let source = mdcap_library::screenshot_source(entry).ok()?;
+        let verified = mdcap_library::annotations::output_checked(root, &source, None, &|| {
+            super::check_load(cancel)
+        })
+        .ok()?;
+        let base = verified.base_digest().ok();
+        (verified.into_image(), base)
     };
-    picture.scaled_to_fit(248, 144)
+    Some(Thumbnail {
+        image: picture.scaled_to_fit(248, 144)?,
+        base,
+    })
 }
 
 /// Run a batch's jobs in order, stopping at the first one that finds the batch cancelled.
 pub(super) fn thumbnails(
     jobs: Vec<HistoryEntry>,
     cancel: &AtomicBool,
-    mut make: impl FnMut(&HistoryEntry) -> Option<Image>,
-) -> Vec<(HistoryEntry, Option<Image>)> {
+    mut make: impl FnMut(&HistoryEntry) -> Option<Thumbnail>,
+) -> Vec<(HistoryEntry, Option<Thumbnail>)> {
     let mut results = Vec::with_capacity(jobs.len());
     for entry in jobs {
         if cancel.load(Ordering::Relaxed) {
@@ -404,6 +425,20 @@ pub(super) enum Tool {
     ZoomIn,
     Save,
     Copy,
+    CopyFile,
+    Drag,
+    /// Give up the edits that could not be saved and load the capture as it is now.
+    Reload,
+}
+
+/// Why the visible edits are not saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveFailure {
+    /// Another window saved a different revision first. Saving again cannot succeed, so it
+    /// is not tried again; the edits stay on screen until the user decides.
+    Conflict,
+    /// Anything else. The next edit and the next close try again.
+    Other,
 }
 
 pub(super) struct Viewer {
@@ -411,16 +446,180 @@ pub(super) struct Viewer {
     pub image: std::sync::Arc<Image>,
     viewport: Viewport,
     pub note: String,
+    pub edit: crate::annotation::Session,
+    pub saved: mdcap_library::annotations::Document,
+    pub saving: bool,
+    /// The last save failed and the edits on screen are still the user's own.
+    pub save_failure: Option<SaveFailure>,
+    /// The user was told that closing now discards those edits; the next close does.
+    pub discard_on_close: bool,
+    annotation_error: Option<String>,
+    preview: mdcap_library::annotations::PreviewCache,
 }
 
 impl Viewer {
     pub fn new(image: Image, source: mdcap_library::ScreenshotSource) -> Self {
-        Self {
+        let (saved, annotation_error) = match mdcap_library::annotations::load(source.entry()) {
+            Ok(document) => (document, None),
+            Err(error) => (Default::default(), Some(error.to_string())),
+        };
+        let mut viewer = Self {
             image: std::sync::Arc::new(image),
             source,
             viewport: Viewport::default(),
             note: String::new(),
+            edit: crate::annotation::Session::new(saved.clone()),
+            saved,
+            saving: false,
+            save_failure: None,
+            discard_on_close: false,
+            annotation_error,
+            preview: Default::default(),
+        };
+        if let Err(error) = viewer.render() {
+            viewer.annotation_error = Some(error.to_string());
         }
+        viewer
+    }
+
+    pub fn can_edit(&self) -> bool {
+        self.output() == Output::Allowed && self.annotation_error.is_none()
+    }
+
+    pub fn render(&mut self) -> io::Result<()> {
+        if !self.edit.document.is_empty() || self.preview.image().is_some() {
+            self.preview.update(&self.image, &self.edit.document)?;
+        }
+        Ok(())
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.saving || self.saved != self.edit.document
+    }
+
+    /// Whether the edits on screen can no longer be saved and wait for the user's decision.
+    pub fn conflicted(&self) -> bool {
+        self.save_failure == Some(SaveFailure::Conflict)
+    }
+
+    /// Whether a save of the visible edits may be started now. A conflicting save is never
+    /// repeated: it cannot succeed, and repeating it is what kept the window from closing.
+    pub fn may_save(&self) -> bool {
+        !self.saving
+            && !self.conflicted()
+            && self.saved != self.edit.document
+            && !self.edit.active()
+    }
+
+    /// Records a failed save. The edits stay on screen. `closing` says the window was
+    /// waiting for this save in order to close; that close is not repeated, and the note
+    /// says what the next one will do.
+    pub fn save_failed(&mut self, conflict: bool, error: &str, closing: bool) {
+        self.save_failure = Some(if conflict {
+            SaveFailure::Conflict
+        } else {
+            SaveFailure::Other
+        });
+        self.discard_on_close = closing;
+        self.note = if conflict {
+            format!(
+                "Another window changed these annotations. Your changes are kept here but \
+                 cannot be saved. Use \"Discard my changes and reload\"{}.",
+                if closing {
+                    ", or close again to discard them"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!(
+                "Annotation save failed: {error}{}",
+                if closing {
+                    ". Close again to discard your changes"
+                } else {
+                    ""
+                }
+            )
+        };
+    }
+
+    /// Answers a request to close the window: whether closing may go on. Edits that could
+    /// not be saved never keep the window open for good and are never dropped unannounced:
+    /// the first close says what closing will do, the second one does it.
+    pub fn close_requested(&mut self) -> bool {
+        if self.save_failure.is_none() {
+            return true;
+        }
+        if self.discard_on_close {
+            self.abandon_edits();
+            return true;
+        }
+        if self.conflicted() {
+            self.discard_on_close = true;
+            self.note = "Your changes conflict with another window and are not saved. Close \
+                         again to discard them."
+                .into();
+            return false;
+        }
+        // Any other failure is tried once more by the close itself.
+        true
+    }
+
+    /// Gives up the unsaved edits: the viewer shows the last revision it saved or loaded.
+    pub fn abandon_edits(&mut self) {
+        self.edit = crate::annotation::Session::new(self.saved.clone());
+        self.save_failure = None;
+        self.discard_on_close = false;
+        let _ = self.render();
+    }
+
+    fn reload_button(w: f32) -> Rect {
+        Rect::new(w - 440., chrome::TITLE_H + 6., 244., 32.)
+    }
+
+    pub fn rendered(&self) -> &Image {
+        self.preview.image().unwrap_or(&self.image)
+    }
+
+    pub fn panel(w: f32) -> Rect {
+        Rect::new(
+            WIDTH + 8.,
+            TOP + 2.,
+            (w - WIDTH - 16.).max(0.),
+            crate::annotation::PANEL_H,
+        )
+    }
+
+    pub fn point(&self, canvas: Rect, (x, y): (f32, f32), clamp: bool) -> Option<[f32; 2]> {
+        let image = self.rendered();
+        let r = self.viewport.image_rect(canvas, image);
+        if !clamp && !r.contains(x, y) {
+            return None;
+        }
+        let crop = self.edit.document.crop;
+        Some([
+            ((x - r.x) * image.width as f32 / r.w).clamp(0., image.width as f32)
+                + crop.map_or(0., |c| c.x as f32),
+            ((y - r.y) * image.height as f32 / r.h).clamp(0., image.height as f32)
+                + crop.map_or(0., |c| c.y as f32),
+        ])
+    }
+
+    pub fn tolerance(&self, canvas: Rect) -> f32 {
+        7. / self.viewport.scale(canvas, self.rendered())
+    }
+
+    pub fn pixel(&self, point: [f32; 2]) -> Option<[u8; 3]> {
+        let crop = self.edit.document.crop;
+        let x = (point[0] as u32).saturating_sub(crop.map_or(0, |c| c.x));
+        let y = (point[1] as u32).saturating_sub(crop.map_or(0, |c| c.y));
+        let image = self.rendered();
+        if x >= image.width || y >= image.height {
+            return None;
+        }
+        let at = ((y * image.width + x) * 4) as usize;
+        let [r, g, b, a] = image.rgba[at..][..4].try_into().ok()?;
+        (a != 0).then_some([r, g, b])
     }
 
     /// Whether Copy and Save As are offered, and if not, why.
@@ -437,12 +636,16 @@ impl Viewer {
                     .view_only_reason()
                     .unwrap_or_else(|| reason.to_string())
             ),
-            Output::Allowed => self.note.clone(),
+            Output::Allowed => self
+                .annotation_error
+                .as_ref()
+                .map_or_else(|| self.note.clone(), |error| format!("View only: {error}")),
         }
     }
 
     pub fn canvas(w: f32, h: f32) -> Rect {
-        Rect::new(WIDTH, TOP, (w - WIDTH).max(0.), (h - TOP - FOOT).max(0.))
+        let top = TOP + crate::annotation::PANEL_H + 4.;
+        Rect::new(WIDTH, top, (w - WIDTH).max(0.), (h - top - FOOT).max(0.))
     }
 
     fn buttons(w: f32) -> [(Tool, &'static str, Rect); 5] {
@@ -456,7 +659,10 @@ impl Viewer {
         ]
     }
 
-    pub fn hit(w: f32, x: f32, y: f32) -> Option<Tool> {
+    pub fn hit(&self, w: f32, x: f32, y: f32) -> Option<Tool> {
+        if self.save_failure.is_some() && Self::reload_button(w).contains(x, y) {
+            return Some(Tool::Reload);
+        }
         Self::buttons(w)
             .into_iter()
             .find(|(_, _, r)| r.contains(x, y))
@@ -468,7 +674,7 @@ impl Viewer {
     }
 
     pub fn zoom(&mut self, canvas: Rect, at: (f32, f32), factor: f32) {
-        let scale = self.viewport.scale(canvas, &self.image);
+        let scale = self.viewport.scale(canvas, self.rendered());
         let zoom = (scale * factor).clamp(scale.min(0.02), 8.);
         let ratio = zoom / scale;
         let (dx, dy) = (at.0 - canvas.cx(), at.1 - canvas.cy());
@@ -496,7 +702,7 @@ impl Viewer {
     }
 
     fn clamp_pan(&mut self, canvas: Rect) {
-        let placed = self.viewport.image_rect(canvas, &self.image);
+        let placed = self.viewport.image_rect(canvas, self.rendered());
         let x = (canvas.w + placed.w) / 2. - 32.;
         let y = (canvas.h + placed.h) / 2. - 32.;
         self.viewport.pan.0 = self.viewport.pan.0.clamp(-x.max(0.), x.max(0.));
@@ -505,12 +711,37 @@ impl Viewer {
 
     pub fn draw(&self, p: &mut Painter, pal: &Palette, w: f32, h: f32) {
         let canvas = Self::canvas(w, h);
-        let placed = self.viewport.image_rect(canvas, &self.image);
+        let image = self.rendered();
+        let placed = self.viewport.image_rect(canvas, image);
         let clip = p.clip(canvas);
         p.shadow(placed, 0., pal.dark);
-        paint_image(p, canvas, placed, &self.image, pal.field);
+        paint_image(p, canvas, placed, image, pal.field);
+        if let Some((low, high)) = self.edit.handle() {
+            let scale = self.viewport.scale(canvas, image);
+            let crop = self.edit.document.crop;
+            let point = |[x, y]: [f32; 2]| {
+                (
+                    placed.x + (x - crop.map_or(0., |c| c.x as f32)) * scale,
+                    placed.y + (y - crop.map_or(0., |c| c.y as f32)) * scale,
+                )
+            };
+            let (x, y) = point(low);
+            let (right, bottom) = point(high);
+            p.frame_dashed(
+                Rect::new(x, y, (right - x).max(1.), (bottom - y).max(1.)),
+                0.,
+                1.,
+                3.,
+                2.,
+                pal.accent,
+            );
+            p.rbox(Rect::new(right - 4., bottom - 4., 8., 8.), 1., pal.accent);
+        }
         p.restore(clip);
-        let view_only = matches!(self.output(), Output::ViewOnly(_));
+        if self.can_edit() {
+            self.edit.draw_panel(p, pal, Self::panel(w), true);
+        }
+        let view_only = !self.can_edit();
         for (tool, label, r) in Self::buttons(w) {
             let primary = matches!(tool, Tool::Copy);
             if view_only && matches!(tool, Tool::Copy | Tool::Save) {
@@ -519,13 +750,24 @@ impl Viewer {
                 draw_dialog_button(p, pal, r, label, primary, false, false);
             }
         }
+        if self.save_failure.is_some() {
+            draw_dialog_button(
+                p,
+                pal,
+                Self::reload_button(w),
+                "Discard my changes and reload",
+                false,
+                false,
+                false,
+            );
+        }
         let status = Rect::new(0., h - FOOT, w, FOOT);
         p.fill(status, pal.bar);
         let detail = format!(
             "{} × {}   PNG   {:.0}%     {}",
-            self.image.width,
-            self.image.height,
-            self.viewport.scale(canvas, &self.image) * 100.,
+            image.width,
+            image.height,
+            self.viewport.scale(canvas, image) * 100.,
             self.status()
         );
         p.text(Face::Ui, 12., 16., status.cy(), &detail, pal.muted, w - 32.);
@@ -533,11 +775,44 @@ impl Viewer {
 }
 
 pub(super) fn copy(image: &Image) -> Result<(), String> {
-    let pixels = mdcap_clip::Pixels::new(image.width, image.height, &image.rgba)
-        .ok_or_else(|| "Invalid screenshot pixels".to_string())?;
     let png = mdcap_library::png(image).map_err(|e| e.to_string())?;
-    mdcap_capture::publish_clipboard(&mdcap_clip::Formats::picture_with_png(&pixels, png))
+    mdcap_capture::publish_clipboard(&crate::annotation::picture_formats(image, png)?)
         .map_err(|e| e.to_string())
+}
+
+pub(super) fn output_pixels(
+    root: &Path,
+    source: &mdcap_library::ScreenshotSource,
+    expected: Option<(&Image, &mdcap_library::annotations::Document)>,
+) -> io::Result<mdcap_library::annotations::VerifiedOutput> {
+    let cancel = AtomicBool::new(false);
+    let _permit = DECODE_GATE
+        .acquire(&cancel)
+        .expect("output is not cancellable");
+    mdcap_library::annotations::output_checked(root, source, expected, &|| Ok(()))
+}
+
+pub(super) fn copy_colour(value: &str) -> Result<(), String> {
+    mdcap_capture::publish_clipboard(&mdcap_clip::Formats::text(value)).map_err(|e| e.to_string())
+}
+
+/// Stages the outgoing file in the library's handoff area and offers it. The file is
+/// pinned against the sweeper until the clipboard names it, or until the shell's drag loop
+/// has returned.
+pub(super) fn handoff(
+    root: &Path,
+    prepared: &mdcap_library::annotations::VerifiedOutput,
+    drag: bool,
+) -> Result<String, String> {
+    let staged = mdcap_library::handoff::stage(root, prepared, &crate::annotation::advertised)
+        .map_err(|e| e.to_string())?;
+    if drag {
+        mdcap_capture::drag_file(staged.path()).map_err(|e| e.to_string())?;
+        Ok("File offered to the drop target".into())
+    } else {
+        crate::annotation::copy_file(staged.path())?;
+        Ok("Copied as file".into())
+    }
 }
 
 /// The Save As destination and whether the user agreed to replace a file that is there.
@@ -655,18 +930,249 @@ mod tests {
             capture: Capture::new(CaptureId::new(n, 0), n, CaptureKind::Screenshot),
             directory: None,
             journal_uncertain: false,
+            annotation_uncertain: false,
+            stray_damage: false,
         }
     }
 
-    fn picture() -> Option<Image> {
-        Image::new(1, 1, vec![1, 2, 3, 255])
+    fn picture() -> Option<Thumbnail> {
+        Some(Thumbnail {
+            image: Image::new(1, 1, vec![1, 2, 3, 255])?,
+            base: None,
+        })
+    }
+
+    #[test]
+    fn a_save_conflict_keeps_the_edits_and_never_loops_on_close() {
+        use crate::annotation::{Command, Tool as Pen};
+        let directory = crate::annotation::TestDirectory::new("conflict");
+        let library = directory.path().join("library");
+        let bounds = mdcap_model::geom::Rect::new(0, 0, 40, 30);
+        let stored = mdcap_library::store(
+            &library,
+            &mdcap_library::Shot {
+                time_ms: 10,
+                fields: mdcap_model::names::Fields {
+                    year: 2026,
+                    month: 12,
+                    day: 11,
+                    ..Default::default()
+                },
+                bounds,
+                pointer: None,
+                displays: "",
+                coverage: &[bounds],
+                cursor: None,
+            },
+            &vec![0x00405060; 40 * 30],
+        )
+        .unwrap();
+        mdcap_library::finish(
+            &library,
+            &stored,
+            Some(bounds),
+            "confirmed-key",
+            None,
+            "gdi",
+            &[
+                "selection_rounding=none".into(),
+                "picture_file=original.png".into(),
+            ],
+        )
+        .unwrap();
+        let open = || {
+            let (image, source) = mdcap_library::load_stored_screenshot(&library, &stored).unwrap();
+            Viewer::new(image, source)
+        };
+        let draw = |viewer: &mut Viewer, to: [f32; 2]| {
+            viewer.edit.command(Command::Tool(Pen::Line));
+            viewer.edit.press([2., 2.], 5.);
+            viewer.edit.moved(to, false);
+            viewer.edit.release();
+            viewer.render().unwrap();
+        };
+        // Two windows open the same capture and both draw.
+        let (mut mine, mut theirs) = (open(), open());
+        draw(&mut theirs, [30., 20.]);
+        mdcap_library::annotations::save(
+            &library,
+            &theirs.source,
+            &theirs.saved,
+            &theirs.edit.document,
+        )
+        .unwrap();
+        draw(&mut mine, [10., 25.]);
+        let edits = mine.edit.document.clone();
+        assert!(mine.may_save());
+        let error = mdcap_library::annotations::save(
+            &library,
+            &mine.source,
+            &mine.saved,
+            &mine.edit.document,
+        )
+        .unwrap_err();
+        assert!(mdcap_library::annotations::is_conflict(&error));
+        mine.save_failed(true, &error.to_string(), false);
+        assert_eq!(mine.edit.document, edits);
+        assert!(mine.dirty() && mine.conflicted());
+        // The same save is not started again, whatever asks for it.
+        assert!(!mine.may_save());
+        assert!(mine.note.contains("Discard my changes and reload"));
+        // The explicit way out is offered where the pointer can reach it.
+        let button = Viewer::reload_button(1200.);
+        assert!(matches!(
+            mine.hit(1200., button.cx(), button.cy()),
+            Some(Tool::Reload)
+        ));
+        assert!(theirs.hit(1200., button.cx(), button.cy()).is_none());
+        // Closing: told once, then it closes without the edits and without another save.
+        assert!(!mine.close_requested());
+        assert!(mine.note.contains("Close again"));
+        assert_eq!(mine.edit.document, edits);
+        assert!(mine.close_requested());
+        assert!(!mine.dirty() && mine.save_failure.is_none());
+        assert_ne!(mine.edit.document, edits);
+
+        // The other way out: discard and reload shows the other window's revision.
+        let mut mine = open();
+        assert_eq!(mine.saved, theirs.edit.document);
+        draw(&mut mine, [5., 5.]);
+        mine.save_failed(true, "conflict", false);
+        mine.abandon_edits();
+        assert!(!mine.dirty() && !mine.conflicted());
+        assert_eq!(mine.edit.document, theirs.edit.document);
+        assert!(mine.close_requested());
+
+        // A failure that is not a conflict is tried again; one that fails a close is not
+        // repeated behind the user's back either.
+        draw(&mut mine, [8., 12.]);
+        mine.save_failed(false, "disk full", false);
+        assert!(mine.may_save() && mine.close_requested() && mine.dirty());
+        mine.save_failed(false, "disk full", true);
+        assert!(mine.note.contains("Close again to discard"));
+        assert!(mine.close_requested() && !mine.dirty());
+    }
+
+    #[test]
+    fn annotated_handoffs_match_the_compositor() {
+        use crate::annotation::{file_formats, note_thumbnail, picture_formats};
+        use mdcap_clip::FormatId;
+        use mdcap_library::annotations::{self, Document, Geometry, Object};
+        use mdcap_model::{geom::Rect as Area, names::Fields};
+        use std::fs;
+
+        let directory = crate::annotation::TestDirectory::new("handoff");
+        let root = directory.path();
+        let library = root.join("library");
+        let bounds = Area::new(-23, 15, 340, 186);
+        let fields = Fields {
+            year: 2026,
+            month: 12,
+            day: 11,
+            width: 340,
+            height: 186,
+            ..Fields::default()
+        };
+        let stored = mdcap_library::store(
+            &library,
+            &mdcap_library::Shot {
+                time_ms: 10,
+                fields: fields.clone(),
+                bounds,
+                pointer: None,
+                displays: "",
+                coverage: &[Area::new(-23, 15, 337, 186)],
+                cursor: None,
+            },
+            &vec![0x0072a5b2; 340 * 186],
+        )
+        .unwrap();
+        mdcap_library::finish(
+            &library,
+            &stored,
+            Some(bounds),
+            "confirmed-key",
+            None,
+            "gdi",
+            &[
+                "selection_rounding=none".into(),
+                "picture_file=original.png".into(),
+            ],
+        )
+        .unwrap();
+        let (base, source) = mdcap_library::load_stored_screenshot(&library, &stored).unwrap();
+        let document = Document {
+            crop: None,
+            objects: vec![Object {
+                colour: [231, 17, 42],
+                shape: Geometry::Arrow {
+                    from: [5., 40.],
+                    to: [300., 153.],
+                    width: 8.,
+                },
+            }],
+        };
+        annotations::save(&library, &source, &Document::default(), &document).unwrap();
+        let expected = annotations::composite(base.clone(), &document).unwrap();
+        let png = mdcap_library::png(&expected).unwrap();
+        let (_, source) = mdcap_library::load_stored_screenshot(&library, &stored).unwrap();
+        let viewer = Viewer::new(base, source);
+        assert_eq!(viewer.rendered().rgba, expected.rgba);
+        let prepared =
+            output_pixels(&library, &viewer.source, Some((&viewer.image, &document))).unwrap();
+        let outbound = prepared.image();
+        let outbound_png = mdcap_library::png(outbound).unwrap();
+        let formats = picture_formats(outbound, outbound_png.clone()).unwrap();
+        assert_eq!(formats[0], (FormatId::Png, png.clone()));
+        let expected_pixels =
+            mdcap_clip::Pixels::new(expected.width, expected.height, &expected.rgba).unwrap();
+        assert_eq!(
+            formats[1],
+            (FormatId::DibV5, mdcap_clip::dibv5(&expected_pixels))
+        );
+        assert_eq!(
+            formats[2],
+            (FormatId::Dib, mdcap_clip::dib(&expected_pixels))
+        );
+        let save_as = root.join("Save As.png");
+        save(outbound, &save_as, &library, false).unwrap();
+        assert_eq!(fs::read(save_as).unwrap(), png);
+        let folder_copy =
+            mdcap_library::save(&library, &root.join("Pictures"), &fields, &outbound_png).unwrap();
+        assert_eq!(fs::read(folder_copy).unwrap(), png);
+        let staged =
+            mdcap_library::handoff::stage(&library, &prepared, &|| Ok(Vec::new())).unwrap();
+        let prepared = staged.path();
+        assert!(prepared.starts_with(library.join(mdcap_library::handoff::DIR)));
+        let formats = file_formats(prepared).unwrap();
+        assert_eq!(formats[0].0, FormatId::HDrop);
+        let words: Vec<_> = formats[0].1[20..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .take_while(|word| *word != 0)
+            .collect();
+        let path = String::from_utf16(&words).unwrap();
+        assert_eq!(fs::read(path).unwrap(), png);
+        assert_eq!(fs::read(prepared).unwrap(), png);
+        let cancel = AtomicBool::new(false);
+        let thumb = thumbnail(&library, viewer.source.entry(), &DECODE_GATE, &cancel).unwrap();
+        assert_eq!(
+            thumb.image.rgba,
+            expected.scaled_to_fit(248, 144).unwrap().rgba
+        );
+        let quiet = note_thumbnail(outbound).unwrap();
+        assert_eq!(quiet.rgba, expected.scaled_to_fit(308, 171).unwrap().rgba);
+        drop(viewer);
     }
 
     #[test]
     fn a_view_only_screenshot_shows_its_reason_and_offers_no_output() {
         use mdcap_model::{geom::Rect as Area, names::Fields};
-        let root = std::env::temp_dir().join(format!("mdcap-view-only-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let directory = crate::annotation::TestDirectory::new("view-only");
+        let root = directory.path().to_path_buf();
         let bounds = Area::new(0, 0, 2, 1);
         let shot = mdcap_library::Shot {
             time_ms: 10,

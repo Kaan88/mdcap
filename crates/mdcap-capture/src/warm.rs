@@ -1147,11 +1147,11 @@ pub fn fp16_fixture() -> Result<String, String> {
     for &colour in &rebuilt.rgb {
         bitmap.extend_from_slice(&(colour | 0xff00_0000).to_le_bytes());
     }
-    let overlay = crate::Overlay::open(&a, &[rect], clock, crate::EarlyKeys::register(false))
+    let mut overlay = crate::Overlay::open(&a, &[rect], clock, crate::EarlyKeys::register(false))
         .map_err(|e| e.to_string())?;
     let paint = recomposited.now();
     overlay
-        .repaint(rect, &[rect], &bitmap)
+        .present(vec![(rect, std::rc::Rc::new(bitmap))])
         .map_err(|e| e.to_string())?;
     let repaint = recomposited.us(paint, recomposited.now());
     let key_to_repaint = clock.ms(a.held, clock.now());
@@ -1225,8 +1225,10 @@ mod tests {
                 }
                 println!(
                     "sample={sample} output={rect:?} dpi={} per_output_diff={per_output_misses} virtual_crop_diff={virtual_crop_misses} first_blit_us={} virtual_blit_us={} last_blit_us={}",
-                    display.dpi, clock.us(first.blit_started, first.held),
-                    clock.us(whole.blit_started, whole.held), clock.us(second.blit_started, second.held)
+                    display.dpi,
+                    clock.us(first.blit_started, first.held),
+                    clock.us(whole.blit_started, whole.held),
+                    clock.us(second.blit_started, second.held)
                 );
                 if per_output_misses == 0 {
                     matches_checked += 1;
@@ -1239,7 +1241,9 @@ mod tests {
             "stable per-output BitBlts disagreed with the virtual-desktop crop"
         );
         if matches_checked != expected {
-            println!("R26_RESULT=REVIEW {matches_checked}/{expected} per-output pairs were stable; inspect changed samples");
+            println!(
+                "R26_RESULT=REVIEW {matches_checked}/{expected} per-output pairs were stable; inspect changed samples"
+            );
         }
     }
 

@@ -62,6 +62,20 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
             return exit::FAILED;
         }
     };
+    // Outgoing files have their own lifetime and their own sweeper. It is not part of the
+    // retention pass and does not depend on how that pass ends.
+    let outgoing = mdcap_library::handoff::sweep(&root, &crate::annotation::advertised);
+    if outgoing.removed != 0 {
+        say(&format!(
+            "Library cleanup removed {} outgoing files that were no longer offered",
+            outgoing.removed
+        ));
+    }
+    for name in &outgoing.foreign {
+        say(&format!(
+            "Library cleanup left {name:?} in the handoff folder: mdcap did not write it"
+        ));
+    }
     let report = retention::clean(&root, limits, &SystemFreeSpace);
     if !report.deleted.is_empty() {
         say(&format!(

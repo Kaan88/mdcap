@@ -3,6 +3,9 @@
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
+mod annotation;
+#[cfg(windows)]
 mod cleanup;
 #[cfg(windows)]
 mod completion;
