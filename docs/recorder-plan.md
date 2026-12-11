@@ -280,18 +280,22 @@ values are panel limits. Computing content light levels would require measuring 
 A display in SDR mode or without readable mastering data uses the SDR path with its own
 bar warning. On any Keep HDR take, a detected HDR-mode change stops admission and finishes
 through the normal safe stop. The bar reports why. SDR retains the desktop's sRGB code values
-and asks Media Foundation to signal sRGB with limited-range BT.709 primaries and matrix. An
-explicit VUI or sequence-header conflict blocks publication. H.264 and BGRA8 followed-window
+and asks Media Foundation to signal sRGB with limited-range BT.709 primaries and matrix.
+An explicit colour conflict blocks AV1 or HEVC publication. H.264 and BGRA8 followed-window
 targets reject Keep HDR with a specific message.
 
-On the review PC, a headless H.264 hardware encode of a generated texture emitted VUI
-transfer code 0 after the media types and codec controls requested sRGB. This adapter's
-output fails the colour check before MP4 publication. Test other drivers before relying
-on H.264 as a fallback on those systems.
 [DXGI display characteristics](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_6/ns-dxgi1_6-dxgi_output_desc1)
 and [HDR10 metadata fields](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/ns-dxgi1_5-dxgi_hdr_metadata_hdr10).
 
-The same fragment and recovery paths handle `avc1/avcC`, `hvc1/hvcC` and `av01/av1C`.
+The H.264 muxer validates the SPS syntax and rewrites the video signal description. All other
+SPS syntax bits, PPS bytes and picture data are preserved. It uses `avc3` for the in-band
+sets and writes the same SPS to `avcC`. When a syntax check fails, it logs the fallback and
+keeps the encoder SPS. MP4 colour follows a known, shared SPS description when available.
+When a later SPS conflicts with the initial colour tag, the disk worker durably retires
+that tag before writing affected sample data. Recovery and progressive rewriting preserve
+the result. [In-band AVC parameter sets](https://www.w3.org/TR/mse-byte-stream-format-isobmff/).
+
+The same fragment and recovery paths handle `avc1/avcC`, `avc3/avcC`, `hvc1/hvcC` and `av01/av1C`.
 New video fragments begin at independently decodable keys. A take uses one sample description,
 so HEVC parameter sets are merged by ID, slice references are checked against the frozen
 sets, and changed HEVC definitions or AV1 sequence headers are refused before they can invalidate
@@ -301,7 +305,7 @@ rewrite with an independent parser.
 ### Trim editor hook
 
 After the Media Feature Pack check and MP4 index load, inspect bytes 4–7 of the video sample
-entry to map `avc1`, `av01`, and `hvc1` (or `hev1` for imported clips) to
+entry to map `avc1` or `avc3`, `av01`, and `hvc1` (or `hev1` for imported clips) to
 `mdcap_model::recording::Codec`. On an MTA worker, call
 `mdcap_media::decoder::playback_capability(codec)`. If it returns `ExtensionRequired`, show
 “Playback needs the AV1 Video Extension” or the corresponding HEVC message, and present

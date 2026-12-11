@@ -1834,7 +1834,7 @@ fn live_codec_hevc() {
 #[test]
 #[ignore = "laptop batch: desktop, audible endpoint, H.264 hardware MFT, FFmpeg and FFprobe"]
 fn live_codec_h264() {
-    live_codec(mdcap_model::recording::Codec::H264, "h264", b"avc1");
+    live_codec(mdcap_model::recording::Codec::H264, "h264", b"avc3");
 }
 
 #[test]

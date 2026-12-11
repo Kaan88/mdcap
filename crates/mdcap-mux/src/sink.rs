@@ -8,10 +8,11 @@ use std::path::Path;
 
 use crate::fragment::{FragmentWriter, VideoDurationPatch};
 
-/// The append bytes and any prior-duration edits produced by one muxer operation.
+/// The append bytes and any pending edits produced by one muxer operation.
 pub struct FragmentBatch {
     bytes: Vec<u8>,
     patches: Vec<VideoDurationPatch>,
+    remove_avc_colr: Option<u64>,
 }
 
 impl FragmentBatch {
@@ -19,6 +20,7 @@ impl FragmentBatch {
         Self {
             bytes,
             patches: writer.take_video_duration_patches(),
+            remove_avc_colr: writer.take_avc_colour_removal(),
         }
     }
 
@@ -28,7 +30,7 @@ impl FragmentBatch {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty() && self.patches.is_empty()
+        self.bytes.is_empty() && self.patches.is_empty() && self.remove_avc_colr.is_none()
     }
 }
 
@@ -75,6 +77,23 @@ impl FragmentFile {
             ));
         }
         self.queued_patches.extend(batch.patches);
+        if let Some(offset) = batch.remove_avc_colr {
+            // The first byte already hides the colour box, even if a kill interrupts the
+            // rename. Keep its size and payload so no previously written offsets move.
+            // Flush the rename before publishing any newly incompatible samples.
+            let edit = if offset.checked_add(4).is_some_and(|end| end <= self.end) {
+                self.file
+                    .seek(SeekFrom::Start(offset))
+                    .and_then(|_| self.file.write_all(b"free"))
+                    .and_then(|_| self.file.sync_data())
+            } else {
+                Err(io::Error::other("H.264 colour edit lies outside the file"))
+            };
+            if let Err(error) = edit {
+                self.append_failed = true;
+                return Err(error);
+            }
+        }
         if batch.bytes.is_empty() {
             return Ok(WriteReport::default());
         }

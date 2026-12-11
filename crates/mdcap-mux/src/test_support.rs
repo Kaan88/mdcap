@@ -152,9 +152,21 @@ pub fn h264_sps_with_transfer(w: u32, h: u32, high: bool, transfer: Option<u8>) 
         b.bits(8, 1);
         b.bits(8, u64::from(transfer));
         b.bits(8, 1);
-        b.bits(5, 0); // remaining optional VUI fields
+        b.bits(6, 0); // remaining optional VUI fields
     }
     [vec![0x67], escape(&b.finish())].concat()
+}
+
+pub fn headless_avc_units() -> Vec<&'static [u8]> {
+    let mut bytes = include_bytes!("../tests/fixtures/nvidia-srgb-review.aunits").as_slice();
+    let mut units = Vec::new();
+    while !bytes.is_empty() {
+        let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let (unit, rest) = bytes[4..].split_at(size);
+        units.push(unit);
+        bytes = rest;
+    }
+    units
 }
 
 pub fn h264_pps() -> Vec<u8> {

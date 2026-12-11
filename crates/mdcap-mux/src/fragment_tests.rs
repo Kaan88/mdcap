@@ -2032,7 +2032,7 @@ fn conflicting_main10_does_not_publish_an_initialization_segment() {
 }
 
 #[test]
-fn h264_vui_must_agree_with_desktop_srgb() {
+fn h264_encoder_transfer_is_normalized_before_writing_avcc_and_samples() {
     for transfer in [0, 1, 13] {
         let data = annex_b(&[
             &h264_sps_with_transfer(64, 64, true, Some(transfer)),
@@ -2058,19 +2058,20 @@ fn h264_vui_must_agree_with_desktop_srgb() {
             decode_time: None,
             cut_here: false,
         });
-        if transfer == 13 {
-            assert!(
-                init.unwrap()
-                    .windows(15)
-                    .any(|w| w == b"colrnclx\0\x01\0\x0d\0\x01\0")
-            );
-        } else {
-            assert_eq!(
-                init,
-                Err(Error::ColourConflict("transfer", u16::from(transfer), 13))
-            );
-            assert_eq!(writer.bytes_written(), 0);
-        }
+        assert!(
+            init.unwrap()
+                .windows(15)
+                .any(|w| w == b"colrnclx\0\x01\0\x0d\0\x01\0")
+        );
+        assert_eq!(&writer.movie().video().unwrap().entry[4..8], b"avc3");
+        assert_eq!(
+            writer.video[0].data,
+            avc::length_prefixed(&[
+                &h264_sps_with_transfer(64, 64, true, Some(13)),
+                &h264_pps(),
+                &[0x65, 1],
+            ])
+        );
     }
 }
 

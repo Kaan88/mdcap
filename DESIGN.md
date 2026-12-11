@@ -650,8 +650,10 @@ keeping a reference in view.
   levels. Followed windows use WGC's BGRA8 output and reject Keep HDR. Live HDR verification
   is a reference-hardware batch item. Unavailable mastering metadata uses SDR with a
   bar warning. A display HDR-mode change during Keep HDR finishes the recording safely.
-  SDR uses sRGB transfer with BT.709 primaries and matrix, in limited range. The recorder
-  refuses encoder output that explicitly contradicts the MP4 colour description.
+  SDR uses sRGB transfer with BT.709 primaries and matrix, in limited range. AV1 and HEVC
+  refuse explicit colour conflicts. The H.264 muxer rewrites the SPS colour fields and
+  carries the corrected SPS in `avcC` and in `avc3` samples. If the SPS cannot be verified,
+  the muxer keeps the original bytes and uses matching MP4 colour when known.
 
 ### The file survives
 

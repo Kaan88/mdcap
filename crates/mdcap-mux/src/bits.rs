@@ -73,6 +73,9 @@ impl<'a> Bits<'a> {
     pub fn new(data: &'a [u8]) -> Bits<'a> {
         Bits { data, pos: 0 }
     }
+    pub fn position(&self) -> usize {
+        self.pos
+    }
     pub fn bit(&mut self) -> Option<u32> {
         let byte = *self.data.get(self.pos / 8)?;
         let v = (byte >> (7 - self.pos % 8)) & 1;

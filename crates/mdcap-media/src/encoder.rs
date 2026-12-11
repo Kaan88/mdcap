@@ -883,7 +883,11 @@ fn packet(
             if let Some(level) = level {
                 let (sps, _) = parameter_sets(&data);
                 let sps = sps.ok_or(EncoderError::MissingParameterSets(time))?;
-                verify_h264_format(Some(u32::from(sps[1])), Some(u32::from(sps[3])), level)?;
+                if matches!(sps[1], 44 | 66 | 77 | 88 | 100 | 110 | 122 | 244) {
+                    verify_h264_format(Some(u32::from(sps[1])), Some(u32::from(sps[3])), level)?;
+                }
+                // For an extension profile, keep relying on media-type negotiation. The
+                // muxer preserves the original SPS when its colour edit cannot be verified.
             }
             Ok((data, true))
         }
@@ -2028,6 +2032,7 @@ mod tests {
         for (profile, level, mismatch) in [
             (100, 41, None),
             (100, 42, None),
+            (118, 42, None), // extension SPS is passed through to the muxer
             (77, 41, Some("H.264 profile")),
             (100, 40, Some("H.264 level")),
         ] {
@@ -2631,7 +2636,7 @@ mod hardware_tests {
             .unwrap();
         assert!(level >= enc.level());
         assert_vui_colour(&info);
-        // Probe the elementary stream too, where MP4 colour boxes cannot supply the values.
+        // Log the encoder's original VUI. The recorder normalizes it when muxing.
         let raw = scratch("stream.h264");
         std::fs::write(
             &raw,
@@ -2642,7 +2647,6 @@ mod hardware_tests {
         .unwrap();
         let vui = stream_info(&raw);
         println!("H.264 elementary stream:\n{vui}");
-        assert_vui_colour(&vui);
         assert_eq!(checked_decoded_frames(&pf, w as usize), count);
         let p = packets(&pf);
         assert_eq!(p.len(), count);

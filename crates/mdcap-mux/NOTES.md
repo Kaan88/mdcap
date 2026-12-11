@@ -12,6 +12,14 @@ available, both outputs decode to the same pinned PTS on the movie timeline.
 Main10 with full range, BT.2020 primaries and matrix, and BT.709 transfer. The writer
 refuses its conflicting signal before emitting any MP4 initialization data.
 
+`tests/fixtures/nvidia-srgb-review.aunits` contains nine 320 × 180 NV12 test-pattern
+frames encoded at 60 fps by this PC's hardware H.264 MFT. Each unmodified Annex B access
+unit is preceded by its four-byte big-endian length. Frames 0, 3 and 6 are IDRs. The raw SPS
+transfer code is 0. Tests verify SPS syntax round trips on these bytes and on controlled
+HRD, cropping and scaling-list cases. FFprobe reports sRGB, BT.709 primaries and matrix,
+and limited range in recovered and progressive clips. FFmpeg's decoded frame hashes match
+the original Annex B stream.
+
 The public entry points are documented in `src/lib.rs`. The S4 tests used compressed output from the GeForce RTX 4070 Ti SUPER's three Media Foundation encoders and stereo output from Microsoft's AAC encoder. The recorder kept its own journal of timestamps and clean-point flags. The checks below compare the files with that journal, FFprobe, FFmpeg and the Media Foundation source reader. [Measured runs and reproduction command](../../spikes/s4-encoder/REPORT.md#muxer-against-the-real-encoder)
 
 | Original question | Status and evidence |

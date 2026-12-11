@@ -137,6 +137,10 @@ pub struct FragmentWriter {
     format: VideoFormat,
     hevc_sets: hevc::ParameterSets,
     av1_sequence: Option<Vec<u8>>,
+    avc_srgb: bool,
+    avc_logged_fallback: bool,
+    avc_colr_offset: Option<u64>,
+    remove_avc_colr: Option<u64>,
     visible_size: Option<(u32, u32)>,
     audio_config: Option<Vec<u8>>,
     audio_rate: u32,
@@ -172,6 +176,8 @@ impl FragmentWriter {
     /// A writer for one video track and, when `audio_config` (an AAC-LC AudioSpecificConfig) is
     /// given, one sound track. A configuration that is not AAC-LC gives
     /// [`Error::BadAudioConfig`]. A cutting length of zero or less cuts at every key frame.
+    /// H.264 with desktop sRGB colour uses `avc3` and normalizes SPS colour. Write it through
+    /// [`crate::sink::FragmentFile`] so a late SPS fallback can safely retire the `colr` box.
     pub fn new(
         format: VideoFormat,
         audio_config: Option<&[u8]>,
@@ -187,6 +193,11 @@ impl FragmentWriter {
             format,
             hevc_sets: Default::default(),
             av1_sequence: None,
+            avc_srgb: format.codec == Codec::H264
+                && format.colour.colour == Some(crate::entry::Colour::desktop_sdr()),
+            avc_logged_fallback: false,
+            avc_colr_offset: None,
+            remove_avc_colr: None,
             visible_size: None,
             audio_config: audio_config.map(|c| c.to_vec()),
             audio_rate,
@@ -303,6 +314,10 @@ impl FragmentWriter {
         std::mem::take(&mut self.video_duration_patches)
     }
 
+    pub(crate) fn take_avc_colour_removal(&mut self) -> Option<u64> {
+        self.remove_avc_colr.take()
+    }
+
     /// Takes one video sample and returns the bytes to write now: nothing, the header (with the
     /// first key frame), or a whole fragment (when this key frame starts the next one). Samples
     /// before the first key frame, while waiting to resume, or after a rejected sample are
@@ -349,6 +364,7 @@ impl FragmentWriter {
                     let (kind, ckind) = match self.format.codec {
                         Codec::Av1 => (b"av01", b"av1C"),
                         Codec::Hevc => (b"hvc1", b"hvcC"),
+                        Codec::H264 if self.avc_srgb => (b"avc3", b"avcC"),
                         Codec::H264 => (b"avc1", b"avcC"),
                     };
                     let coded = (cfg.1, cfg.2);
@@ -377,6 +393,9 @@ impl FragmentWriter {
             };
             self.start(entry, w, h, s.decode_time.unwrap_or(s.time));
             out = movie::init_segment(&self.movie);
+            if self.avc_srgb && self.format.colour.colour.is_some() {
+                self.avc_colr_offset = Some(avc_colr_offset(&out));
+            }
             self.written = out.len() as u64;
             data
         };
@@ -830,11 +849,67 @@ impl FragmentWriter {
 
 type Config = (Vec<u8>, u32, u32);
 
+fn avc_colr_offset(init: &[u8]) -> u64 {
+    use crate::boxes::child;
+    // This is our own init segment; the video track is the first trak.
+    let mut data = init;
+    for name in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+        data = child(data, name).expect("writer emitted the video sample description");
+    }
+    let entry = child(&data[8..], b"avc3").expect("writer emitted avc3");
+    let colr = child(&entry[78..], b"colr").expect("writer emitted nclx");
+    (colr.as_ptr() as usize - init.as_ptr() as usize - 4) as u64
+}
+
+fn sps_colour(sets: &[Vec<u8>]) -> Option<entry::Colour> {
+    let mut colours = sets.iter().map(|sps| avc::parse_sps(sps).ok()?.colour);
+    let first = colours.next()??;
+    colours.all(|colour| colour == Some(first)).then_some(first)
+}
+
 impl FragmentWriter {
+    fn record_avc(&mut self, data: &[u8]) -> Result<(Vec<u8>, Option<Config>), Error> {
+        let (au, subset_sps) = avc::recording_access_unit(data, &mut self.avc_logged_fallback);
+        // The subset SPS can carry its own extension VUI. Keep it intact and let the
+        // bitstream describe the colour rather than assuming the base SPS covers it.
+        let colour = if subset_sps {
+            None
+        } else {
+            sps_colour(&au.sps)
+        };
+        if self.started {
+            if (!au.sps.is_empty() || subset_sps)
+                && colour != self.format.colour.colour
+                && let Some(offset) = self.avc_colr_offset.take()
+            {
+                // The init segment is already on disk. Retire its colour box before any
+                // sample with a different or unknown SPS colour can become durable.
+                let entry = &mut self.movie.tracks[0].entry;
+                let colr = crate::boxes::children(&entry[86..])
+                    .into_iter()
+                    .find(|b| &b.kind == b"colr")
+                    .expect("active colour box");
+                let at = 86 + colr.start + 4;
+                entry[at..at + 4].copy_from_slice(b"free");
+                self.format.colour.colour = None;
+                self.remove_avc_colr = Some(offset);
+                eprintln!("record: omitting H.264 MP4 colour after an SPS colour change");
+            }
+            return Ok((au.sample, None));
+        }
+        let raster = self
+            .visible_size
+            .map(|(w, h)| (w.next_multiple_of(2), h.next_multiple_of(2)));
+        let (config, info) = avc::recording_config(&au.sps, &au.pps, raster)?;
+        self.format.colour.colour = colour;
+        Ok((au.sample, Some((config, info.width, info.height))))
+    }
+
     /// Extracts the sample and the initial decoder configuration. Later samples must
     /// remain compatible with the sample entry already written to disk.
     fn convert(&mut self, data: &[u8], key: bool) -> Result<(Vec<u8>, Option<Config>), Error> {
         Ok(match self.format.codec {
+            Codec::H264 if self.avc_srgb => self.record_avc(data)?,
             Codec::H264 => {
                 let au = avc::access_unit(data);
                 if let Some(colour) = self.format.colour.colour {
@@ -924,3 +999,7 @@ impl FragmentWriter {
 #[cfg(test)]
 #[path = "fragment_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "avc_recording_tests.rs"]
+mod avc_recording_tests;
