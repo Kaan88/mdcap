@@ -294,6 +294,7 @@ function Invoke-BatchTest($Test, [string]$Stage) {
         $reason = if ($tools.Count) { 'Missing ' + ($tools -join ', ') }
         elseif ($endpoints -lt [int]$Test.Endpoints) { "$($Test.Endpoints) active render endpoint(s) required; found $endpoints" }
         if ($Test.Scope -eq 'hdr' -and !$DesignHardware) { $reason = 'this PC only (requires the reference HDR desktop)' }
+        if ($Test.Scope -eq 'laptop' -and (!$OnAcOnly -or $DesignHardware)) { $reason = 'laptop interactive desktop only' }
         $r17 = $Test.Test -match '::live_r17_'
         $endpoint = $null
         $verified = $null

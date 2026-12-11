@@ -79,6 +79,14 @@ leaves the 30-minute take off.
 
 ### Laptop through SSH
 
+The laptop regression inventory includes
+`elements::uia::tests::live_own_window_control_rectangles`. It opens a small
+nonactivating Win32 window in the test process and checks that the UI Automation
+walker returns the button's physical rectangle. It queries only that window
+and does not move the mouse or take focus. The fixture requires the unlocked
+interactive desktop and runs under the laptop batch's `-OnAcOnly` option.
+To select it, use `-Phase regression -Only '*live_own_window_control_rectangles*'`.
+
 From the reference PC, use the following after the session is authorized.
 The defaults target `kaank@192.168.1.161`, with
 `desktop-k1f333g\kaank` signed in to the laptop desktop.

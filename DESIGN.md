@@ -281,8 +281,11 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
    [Colour and HDR](#colour-and-hdr)). With the GPU step on, the frame was there 345 ms after the
    key (median of twenty, 319 to 424, measured in M1). When the rebuild is ready while the overlay
    is still up, the frozen picture on screen is repainted from it.
-6. In the background, with a time limit: the element rectangles under each window are asked from
-   UI Automation, and text recognition starts on a request.
+6. As soon as the frozen copy and its window metadata are available, start the element scan
+   from the metadata worker. Show the overlay on its normal schedule. Each completed window
+   wakes the interface, which drains the available rectangles and redraws the outline. A window
+   without a completed scan remains available as a window pick. Closing the overlay cancels
+   the scan. Text recognition starts on a request. See [the capture library hook](crates/mdcap-capture/NOTES.md).
 7. When the capture is finished the child exits, which returns all the memory it used, and the
    resident starts the next standby child.
 
@@ -1151,7 +1154,8 @@ mdcap exits.
 | Interface (each `mdcap-app` role) | The window loop and drawing; in `shot`, the GDI copy on the key, before any window. Never blocks: no file, no clipboard wait, no call into another program |
 | Capture (`shot`, `record`) | The GPU device, duplication and Windows.Graphics.Capture, created behind the overlay; in `shot`, one GPU step per display after the original is durable, and the rebuild with its 150 ms limit |
 | Library | The journal and files; one writer, so order is certain |
-| Workers | The toolkit's `pool`: PNG encoding, thumbnails, recognition, UI Automation queries, helper requests |
+| Element scan (`shot`) | A watchdog walks the frozen window list frontmost first. Dedicated MTA workers make the UI Automation calls and the watchdog abandons a window at its deadline. |
+| Workers | The toolkit's `pool`: PNG encoding, thumbnails, recognition, helper requests |
 
 ### Toolkit
 
