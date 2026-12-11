@@ -86,7 +86,8 @@ fn pages(
 ) -> Vec<Page> {
     use FolderCopyMode::{All, Explicit, Off};
     let item = Item::new;
-    let mut keys = vec![
+    let mut keys =
+        vec![
         item(
             Row::toggle(
                 TAKEOVER,
@@ -618,7 +619,7 @@ impl PageState {
     pub(super) fn reload(&mut self, update: Update) {
         if self
             .committed_at
-            .is_none_or(|commit| update.started >= commit)
+            .is_none_or(|commit| update.observed >= commit)
         {
             self.loaded(update.loaded);
             self.request_windows_state();
@@ -630,7 +631,12 @@ impl PageState {
             return false;
         };
         match self.change(id, Value::Text(text.clone())) {
-            Ok(()) => self.status.clear(),
+            Ok(()) => {
+                if !self.saving {
+                    self.draft.remove(&id);
+                }
+                self.status.clear();
+            }
             Err(error) => self.status = error.to_string(),
         }
         true
@@ -1120,7 +1126,7 @@ pub(super) struct EditReply {
 }
 
 pub(super) struct Update {
-    started: std::time::Instant,
+    observed: std::time::Instant,
     loaded: io::Result<Loaded>,
 }
 
@@ -1196,7 +1202,6 @@ impl Watch {
                     if result == WAIT_OBJECT_0 {
                         break;
                     }
-                    let started = std::time::Instant::now();
                     let loaded = if result == WAIT_TIMEOUT {
                         timeout = INFINITE;
                         let loaded = library.as_deref().map_or_else(
@@ -1220,7 +1225,10 @@ impl Watch {
                     } else {
                         Err(io::Error::last_os_error())
                     };
-                    if !proxy.send(Msg::SettingsChanged(Update { started, loaded })) {
+                    if !proxy.send(Msg::SettingsChanged(Update {
+                        observed: std::time::Instant::now(),
+                        loaded,
+                    })) {
                         break;
                     }
                     if result != WAIT_TIMEOUT {
