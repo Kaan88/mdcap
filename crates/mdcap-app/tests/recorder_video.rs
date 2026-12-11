@@ -72,12 +72,12 @@ fn the_shared_screenshot_executable_delay_loads_media_foundation() {
 
 #[path = "recorder_video/audio.rs"]
 mod audio;
-#[path = "recorder_video/window.rs"]
-mod window;
-#[path = "recorder_video/r26.rs"]
-mod r26;
 #[path = "recorder_video/r19c.rs"]
 mod r19c;
+#[path = "recorder_video/r26.rs"]
+mod r26;
+#[path = "recorder_video/window.rs"]
+mod window;
 
 struct Reader(PipeConn);
 
@@ -470,7 +470,7 @@ fn check_packets(clip: &Path, track: &mdcap_mux::movie::Track) {
         track
             .entry
             .windows(15)
-            .any(|field| field == b"colrnclx\0\x01\0\x01\0\x01\0")
+            .any(|field| field == b"colrnclx\0\x01\0\x0d\0\x01\0")
     );
     let packets = checked(
         media_tool("ffprobe.exe")
@@ -512,7 +512,7 @@ fn check_packets(clip: &Path, track: &mdcap_mux::movie::Track) {
         "time_base=1/90000",
         "color_range=tv",
         "color_space=bt709",
-        "color_transfer=bt709",
+        "color_transfer=iec61966-2-1",
         "color_primaries=bt709",
     ] {
         assert!(stream.lines().any(|line| line == field), "{stream}");
@@ -846,7 +846,10 @@ fn live_controls_are_excluded_and_do_not_activate() {
             Graphics::Gdi::*,
             System::LibraryLoader::GetModuleHandleW,
             UI::{
-                HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext},
+                HiDpi::{
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+                    SetThreadDpiAwarenessContext,
+                },
                 WindowsAndMessaging::*,
             },
         },
@@ -884,7 +887,11 @@ fn live_controls_are_excluded_and_do_not_activate() {
     unsafe fn click(hwnd: HWND, button: usize) {
         unsafe {
             let r = rect(hwnd);
-            let buttons = mdcap_draw::recording_control_buttons_px(r.right-r.left, r.bottom-r.top, GetDpiForWindow(hwnd));
+            let buttons = mdcap_draw::recording_control_buttons_px(
+                r.right - r.left,
+                r.bottom - r.top,
+                GetDpiForWindow(hwnd),
+            );
             let slot = buttons[button];
             assert!(slot.w > 0 && slot.h > 0, "button unavailable: {slot:?}");
             let x = slot.x + slot.w / 2;
@@ -1041,7 +1048,10 @@ fn live_controls_are_excluded_and_do_not_activate() {
             let len = GetClassNameW(actual, &mut class) as usize;
             let mut pid = 0;
             GetWindowThreadProcessId(actual, Some(&mut pid));
-            panic!("foreground changed from {foreground:?} to {actual:?}, class {:?}, pid {pid}", String::from_utf16_lossy(&class[..len]));
+            panic!(
+                "foreground changed from {foreground:?} to {actual:?}, class {:?}, pid {pid}",
+                String::from_utf16_lossy(&class[..len])
+            );
         }
         assert_eq!(
             SendMessageW(
@@ -1055,7 +1065,10 @@ fn live_controls_are_excluded_and_do_not_activate() {
         click(region_bar, 2);
         region_recorder.until(|s| s.phase == Phase::Paused);
         let deadline = Instant::now() + TIMEOUT;
-        while !region_recorder.log().contains("record: pause source frames") {
+        while !region_recorder
+            .log()
+            .contains("record: pause source frames")
+        {
             assert!(Instant::now() < deadline, "pause checkpoint did not finish");
             thread::sleep(Duration::from_millis(20));
         }
@@ -1064,7 +1077,10 @@ fn live_controls_are_excluded_and_do_not_activate() {
         let paused = region_recorder.request(Command::Snapshot);
         assert_eq!(paused.phase, Phase::Paused);
         thread::sleep(Duration::from_secs(1));
-        assert_eq!(region_recorder.request(Command::Snapshot).elapsed_100ns, paused.elapsed_100ns);
+        assert_eq!(
+            region_recorder.request(Command::Snapshot).elapsed_100ns,
+            paused.elapsed_100ns
+        );
         click(region_bar, 2);
         let resumed = region_recorder.until(|s| s.phase == Phase::Running);
         region_recorder.until(|s| s.elapsed_100ns > resumed.elapsed_100ns);

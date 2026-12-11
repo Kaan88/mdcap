@@ -1873,12 +1873,17 @@ impl MediaTake {
                 selection: take.selection,
                 target: Target::Window {
                     handle: 1,
-                    process: ProcessIdentity { pid: 1, created_at: 1 },
+                    process: ProcessIdentity {
+                        pid: 1,
+                        created_at: 1,
+                    },
                 },
             });
             let selection = take.selection;
             take.drive(|s, _| s.phase == Phase::Armed && s.selection == Some(selection));
-            take.host.worker.fixture_window(take.selection, state, false);
+            take.host
+                .worker
+                .fixture_window(take.selection, state, false);
         }
         take.send(Command::Accept {
             selection: take.selection,
@@ -2075,8 +2080,14 @@ fn r16b_event_driven_window_defers_and_closes_without_a_pipeline() {
     let mut take = MediaTake::start_window(None, Err(Reason::TargetMinimized));
     let paused = take.drive(|s, settled| settled && s.phase == Phase::Paused);
     assert_eq!(paused.reason, Some(Reason::TargetMinimized));
-    assert!(!files(&take.root).iter().any(|path| path.ends_with(mdcap_library::PART_FILE)));
-    take.host.worker.fixture_window(take.selection, Err(Reason::TargetClosed), true);
+    assert!(
+        !files(&take.root)
+            .iter()
+            .any(|path| path.ends_with(mdcap_library::PART_FILE))
+    );
+    take.host
+        .worker
+        .fixture_window(take.selection, Err(Reason::TargetClosed), true);
     let done = take.settled();
     assert_eq!(done.phase, Phase::Discarded);
     assert_eq!(done.reason, Some(Reason::TargetClosed));
@@ -2087,10 +2098,15 @@ fn r16b_event_driven_window_defers_and_closes_without_a_pipeline() {
 fn r16b_deferred_resume_starts_once_and_drops_a_stale_minimize() {
     let mut take = MediaTake::start_window(None, Err(Reason::TargetMinimized));
     let paused = take.drive(|s, settled| settled && s.phase == Phase::Paused);
-    let resume = Command::SetDesired { selection: take.selection, desired: DesiredState::Running };
+    let resume = Command::SetDesired {
+        selection: take.selection,
+        desired: DesiredState::Running,
+    };
     take.send(resume.clone());
     take.drive(|s, settled| settled && s.phase == Phase::Paused && s.sequence > paused.sequence);
-    take.host.worker.fixture_window(take.selection, Ok(()), false);
+    take.host
+        .worker
+        .fixture_window(take.selection, Ok(()), false);
     take.send(resume);
     let barrier = take.host.resumed_at.unwrap();
     take.host.worker_update(WorkerUpdate {
@@ -2108,7 +2124,9 @@ fn r16b_deferred_resume_starts_once_and_drops_a_stale_minimize() {
         minimized_at: Some(barrier + 1),
     });
     take.drive(|s, settled| settled && s.phase == Phase::Paused && s.durable.end_100ns > 0);
-    take.host.worker.fixture_window(take.selection, Err(Reason::TargetClosed), true);
+    take.host
+        .worker
+        .fixture_window(take.selection, Err(Reason::TargetClosed), true);
     let done = take.settled();
     assert_eq!(done.phase, Phase::Finished);
     assert_eq!(done.reason, Some(Reason::TargetClosed));
@@ -2119,7 +2137,9 @@ fn r16b_deferred_resume_starts_once_and_drops_a_stale_minimize() {
 fn r16b_local_resume_ignores_a_queued_minimize_edge() {
     let mut take = MediaTake::start_window(None, Err(Reason::TargetMinimized));
     take.drive(|s, settled| settled && s.phase == Phase::Paused);
-    take.host.worker.fixture_window(take.selection, Ok(()), false);
+    take.host
+        .worker
+        .fixture_window(take.selection, Ok(()), false);
     take.mailbox.send(WorkerUpdate {
         selection: take.selection,
         event: Some(WorkerEvent::TargetMinimized),
@@ -2853,7 +2873,8 @@ fn live_slow_disk_recovers_checkpoints_and_counts_admission_drops() {
         let pressure = take.drive(|s, _| s.dropped_frames > 0 || s.phase == Phase::Failed);
         assert_eq!(pressure.phase, Phase::Running, "{pressure:?}");
         let resumed = take.drive(|s, _| {
-            s.durable.end_100ns > 120_000_000.max(pressure.elapsed_100ns) || s.phase == Phase::Failed
+            s.durable.end_100ns > 120_000_000.max(pressure.elapsed_100ns)
+                || s.phase == Phase::Failed
         });
         assert_eq!(resumed.phase, Phase::Running, "{resumed:?}");
         take.stop();
@@ -2877,12 +2898,10 @@ fn live_an_encoder_without_an_initial_idr_fails_instead_of_discarding() {
         Some(live_fault_display()),
         Some(video::InjectedFault::NoInitialIdr),
     );
-    take.drive(|s, _| s.elapsed_100ns > 5_000_000);
-    take.stop();
     let done = take.settled();
     assert_eq!(done.phase, Phase::Failed);
     assert!(
-        matches!(done.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("initial IDR"))
+        matches!(done.reason, Some(Reason::Diagnostic { detail, .. }) if detail.contains("usable first key"))
     );
     assert_eq!(done.durable.end_100ns, 0);
     drop(take.host);

@@ -42,6 +42,11 @@ impl Output {
         }
     }
 
+    pub(super) fn replace_empty_mux(&mut self, mux: FragmentWriter) {
+        assert!(!self.has_video() && self.startup_audio.is_empty());
+        self.mux = mux.with_index_tail();
+    }
+
     pub(super) fn durable(&self) -> DurableProgress {
         self.durable
     }
@@ -329,8 +334,8 @@ mod tests {
             .map(|track| track.samples.len())
             .collect();
         assert!(output.close(&mut |_| {}, false).finished);
-        let index =
-            read_fragmented_index(&mut std::fs::File::open(recording.part_path()).unwrap()).unwrap();
+        let index = read_fragmented_index(&mut std::fs::File::open(recording.part_path()).unwrap())
+            .unwrap();
         drop(recording);
         std::fs::remove_dir_all(&root).unwrap();
 

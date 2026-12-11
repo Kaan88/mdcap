@@ -100,7 +100,7 @@ impl Fixture {
 }
 
 impl CapturePipeline for Fixture {
-    fn start(&mut self) -> Result<(), Reason> {
+    fn start(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
         self.started = true;
         self.picture()?;
         self.next_frame = Instant::now() + PERIOD;

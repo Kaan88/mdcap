@@ -415,7 +415,16 @@ fn audio_track(movie: &Movie) -> &mdcap_mux::movie::Track {
 
 fn ffmpeg(path: &Path, args: &[&str]) -> Vec<u8> {
     let output = media_tool("ffmpeg.exe")
-        .args(["-v", "error", "-threads", "2", "-filter_threads", "1", "-i"])
+        .args([
+            "-v",
+            "error",
+            "-copyts",
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
+            "-i",
+        ])
         .arg(path)
         .args(args)
         .arg("-")
@@ -448,7 +457,9 @@ fn frame_luma(path: &Path, x: i32, y: i32) -> Vec<(u64, f64)> {
             "-map",
             "0:v:0",
             "-vf",
-            &format!("crop=2:2:{x}:{y},scale=1:1,format=gray,signalstats,metadata=print:file=-"),
+            &format!("crop=2:2:{x}:{y},scale=1:1,format=gray,settb=1/90000,signalstats,metadata=print:file=-"),
+            "-fps_mode",
+            "passthrough",
             "-f",
             "null",
             "-",
@@ -635,6 +646,13 @@ fn check_av(
     );
     let frames = frame_luma(path, x, y);
     assert_eq!(frames.len(), video.samples.len());
+    assert_eq!(video.timescale, mdcap_mux::fragment::VIDEO_TIMESCALE);
+    for ((pts, _), sample) in frames.iter().zip(&video.samples) {
+        assert!(
+            pts.abs_diff(sample.time.saturating_add_signed(i64::from(sample.cto))) <= 1,
+            "{label}: decoded movie PTS {pts}, indexed sample {sample:?}"
+        );
+    }
     let flash = frames
         .iter()
         .position(|&(_, luma)| luma > 235.0)
@@ -676,7 +694,7 @@ fn check_av(
          search_peak={search_peak}, waveform correlation={:.3}",
         marker.peak, marker.correlation,
     );
-    let flash = to_100ns(video.samples[flash].time, video.timescale);
+    let flash = to_100ns(frames[flash].0, video.timescale);
     let click = to_100ns(click as u64, RATE);
     let offset = (click - flash) as f64 / 10_000.0;
     let error = offset - reference.offset_ms();
@@ -1662,7 +1680,7 @@ fn check_codec(
         [
             "pix_fmt=yuv420p",
             "color_space=bt709",
-            "color_transfer=bt709",
+            "color_transfer=iec61966-2-1",
             "color_primaries=bt709",
         ]
     };
@@ -1823,18 +1841,23 @@ fn live_codec_h264() {
 #[ignore = "reference hardware only: HDR enabled, HEVC Main10 and AV1 hardware MFTs, FFprobe"]
 fn live_codec_hdr10() {
     use mdcap_model::recording::Codec;
-    let display = mdcap_capture::displays()
+    let (display, expected) = mdcap_capture::displays()
         .unwrap()
         .into_iter()
         .filter(|d| d.id != 0)
-        .find(|d| {
-            WgcSource::prepare(SourceOptions {
+        .find_map(|d| {
+            let source = WgcSource::prepare(SourceOptions {
                 target: MediaTarget::Display(d.rect),
                 pixel: Pixel::Fp16,
                 pointer: false,
                 hide_border: false,
             })
-            .is_ok_and(|source| source.hdr10_colour().is_ok_and(|colour| colour.is_some()))
+            .ok()?;
+            source
+                .hdr10_colour()
+                .ok()
+                .flatten()
+                .map(|colour| (d, colour))
         })
         .expect("reference run requires an HDR display with mastering metadata");
     for (codec, ffmpeg_name, entry) in
@@ -1862,14 +1885,40 @@ fn live_codec_hdr10() {
         let path = find_file(&recorder.root, CLIP_FILE).unwrap();
         let movie = read_index(&mut File::open(&path).unwrap()).unwrap();
         let video = movie.video().unwrap();
-        assert!(video.entry.windows(4).any(|w| w == b"mdcv"));
-        assert!(video.entry.windows(4).any(|w| w == b"clli"));
-        assert!(
-            video
-                .entry
-                .windows(15)
-                .any(|w| w == b"colrnclx\0\x09\0\x10\0\x09\0")
+        let payload = |kind: &[u8; 4]| {
+            let mut rest = &video.entry[86..];
+            while !rest.is_empty() {
+                let size = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+                assert!(size >= 8);
+                let (child, tail) = rest.split_at(size);
+                if &child[4..8] == kind {
+                    return &child[8..];
+                }
+                rest = tail;
+            }
+            panic!("missing MP4 box {}", std::str::from_utf8(kind).unwrap());
+        };
+        let mdcv = payload(b"mdcv");
+        assert_eq!(mdcv.len(), 24);
+        let xy = |offset| {
+            (
+                u16::from_be_bytes(mdcv[offset..offset + 2].try_into().unwrap()),
+                u16::from_be_bytes(mdcv[offset + 2..offset + 4].try_into().unwrap()),
+            )
+        };
+        let display = expected.mastering.unwrap();
+        assert_eq!([xy(0), xy(4), xy(8)], display.primaries);
+        assert_eq!(xy(12), display.white_point);
+        assert_eq!(
+            u32::from_be_bytes(mdcv[16..20].try_into().unwrap()),
+            display.max_luminance
         );
+        assert_eq!(
+            u32::from_be_bytes(mdcv[20..24].try_into().unwrap()),
+            display.min_luminance
+        );
+        assert_eq!(payload(b"clli"), [0, 0, 0, 0]);
+        assert_eq!(payload(b"colr"), b"nclx\0\x09\0\x10\0\x09\0");
         check_codec(&path, video, ffmpeg_name, entry, true);
     }
 }

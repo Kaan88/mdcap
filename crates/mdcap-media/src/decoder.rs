@@ -728,6 +728,9 @@ pub enum PlaybackCapability {
         export_codec: Codec,
     },
     DecoderUnavailable,
+    ActivationFailed {
+        code: HRESULT,
+    },
 }
 
 /// Checks if Media Foundation can activate a decoder for the MP4's video entry.
@@ -744,14 +747,21 @@ pub fn playback_capability(codec: Codec) -> Result<PlaybackCapability> {
         | MFT_ENUM_FLAG_ASYNCMFT
         | MFT_ENUM_FLAG_HARDWARE
         | MFT_ENUM_FLAG_FIELDOFUSE;
+    let mut first_error = None;
     for &subtype in subtypes {
         for candidate in enumerate(subtype, flags, None)? {
             let activation = Activation(candidate);
             // SAFETY: The temporary transform is released before activation shuts down.
-            if unsafe { activation.0.ActivateObject::<IMFTransform>() }.is_ok() {
-                return Ok(PlaybackCapability::Available);
+            match unsafe { activation.0.ActivateObject::<IMFTransform>() } {
+                Ok(_) => return Ok(PlaybackCapability::Available),
+                Err(error) => {
+                    first_error.get_or_insert(error.code());
+                }
             }
         }
+    }
+    if let Some(code) = first_error {
+        return Ok(PlaybackCapability::ActivationFailed { code });
     }
     let extension = match codec {
         Codec::Av1 => "AV1 Video Extension",

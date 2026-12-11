@@ -122,6 +122,36 @@ impl<'a> Bits<'a> {
             (-(k / 2)) as i32
         })
     }
+    /// Common AVC/HEVC VUI prefix through video_signal_type.
+    pub fn vui_colour(&mut self) -> Option<Option<crate::entry::Colour>> {
+        if self.flag()? && self.bits(8)? == 255 {
+            self.skip(32)?;
+        }
+        if self.flag()? {
+            self.bit()?;
+        }
+        if !self.flag()? {
+            return Some(None);
+        }
+        self.skip(3)?;
+        let full_range = self.flag()?;
+        let (primaries, transfer, matrix) = if self.flag()? {
+            (
+                self.bits(8)? as u16,
+                self.bits(8)? as u16,
+                self.bits(8)? as u16,
+            )
+        } else {
+            (2, 2, 2)
+        };
+        Some(Some(crate::entry::Colour {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        }))
+    }
+
     /// Reads AV1's `uvlc()`.
     pub fn uvlc(&mut self) -> Option<u32> {
         let mut zeros = 0;

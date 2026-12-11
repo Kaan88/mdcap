@@ -1800,7 +1800,7 @@ fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_
         (Codec::Av1, av1, CodecType::AV1),
         (Codec::Hevc, hevc, CodecType::HEVC),
     ] {
-        let mut writer = FragmentWriter::new(
+        let mut writer = FragmentWriter::new_at(
             VideoFormat {
                 codec,
                 colour: ColourBoxes {
@@ -1810,12 +1810,13 @@ fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_
             },
             None,
             Cutting::After(10_000_000),
+            0,
         )
         .unwrap();
         let mut file = Vec::new();
         // Reuse a real closed key at each checkpoint. Stop writing with one sample held.
         for n in 0..3 {
-            let time = n * 10_000_000;
+            let time = 1_370_000 + n * 10_000_000;
             file.extend(
                 writer
                     .push_video(VideoSample {
@@ -1844,7 +1845,7 @@ fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_
                     assert_eq!((config.profile, config.bit_depth), (0, 8));
                     assert_eq!(
                         config.config_obus(),
-                        av1::temporal_unit(frame).sequence_header.unwrap()
+                        hex_fixture("0a0c0000004aa67fd9fc00219804")
                     );
                 }
                 VideoCodecSpecific::HEVCConfig(config) => {
@@ -1854,21 +1855,20 @@ fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_
                         (1, 1, 3, 3)
                     );
                     let mut arrays = &config[23..];
-                    let original = hevc::access_unit(frame);
-                    for (kind, expected) in
-                        [(32, original.vps), (33, original.sps), (34, original.pps)]
-                    {
+                    // NAL bytes extracted from the S4 Annex B header independently.
+                    for (kind, expected) in [
+                        (32, "40010c01ffff016000000300900000030000030078ac09"),
+                        (
+                            33,
+                            "420101016000000300900000030000030078a00280802e1f1396b4a421192e301010000003001000000303c080",
+                        ),
+                        (34, "4401c0f7c0cc90"),
+                    ] {
                         assert_eq!(arrays[0], 0x80 | kind);
-                        assert_eq!(
-                            u16::from_be_bytes([arrays[1], arrays[2]]) as usize,
-                            expected.len()
-                        );
-                        arrays = &arrays[3..];
-                        for nal in expected {
-                            let len = u16::from_be_bytes([arrays[0], arrays[1]]) as usize;
-                            assert_eq!(&arrays[2..2 + len], nal);
-                            arrays = &arrays[2 + len..];
-                        }
+                        assert_eq!(&arrays[1..3], &[0, 1]);
+                        let len = u16::from_be_bytes([arrays[3], arrays[4]]) as usize;
+                        assert_eq!(&arrays[5..5 + len], hex_fixture(expected));
+                        arrays = &arrays[5 + len..];
                     }
                     assert!(arrays.is_empty());
                 }
@@ -1879,12 +1879,13 @@ fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_
         let index = crate::reader_frag::read_fragmented_index(&mut Cursor::new(&file)).unwrap();
         assert_eq!(index.fragments, 2);
         assert_eq!(index.whole_end, file.len() as u64);
-        assert_eq!(index.movie.video().unwrap().end_100ns(), 20_000_000);
+        assert_eq!(index.movie.video().unwrap().end_100ns(), 21_370_000);
         let progressive = movie::progressive(&index.movie)
             .unwrap()
             .assemble(&file)
             .unwrap();
         inspect(&progressive);
+        check_external_movie_pts(&file, &progressive);
         assert_eq!(
             crate::reader::read_index(&mut Cursor::new(&progressive))
                 .unwrap()
@@ -1895,7 +1896,7 @@ fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_
             2
         );
         // A third moof with a torn mdat can neither advance the end nor replace the entry.
-        let mut tail = writer.finish(Some(30_000_000));
+        let mut tail = writer.finish(Some(31_370_000));
         tail.pop();
         file.extend(tail);
         let recovery = crate::reader_frag::read_fragmented_index(&mut Cursor::new(file)).unwrap();
@@ -1934,4 +1935,238 @@ fn configuration_changes_cannot_invalidate_the_flushed_sample_entry() {
         let prefix = push(&initial.data, 20_000_000).unwrap();
         assert_eq!(read_fragments(&prefix).len(), 1);
     }
+}
+
+fn check_external_movie_pts(prefix: &[u8], progressive: &[u8]) {
+    use std::{ffi::OsString, process::Command};
+
+    // Keep the structural test runnable on hosts without FFprobe.
+    let exe = std::env::var_os("MDCAP_TEST_FFPROBE").unwrap_or_else(|| OsString::from("ffprobe"));
+    match Command::new(&exe).arg("-version").output() {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("MDCAP_TEST_FFPROBE").is_none() =>
+        {
+            return;
+        }
+        result => assert!(result.unwrap().status.success()),
+    }
+    let temp = TestDir::new();
+    for (name, clip) in [("prefix", prefix), ("rewrite", progressive)] {
+        let path = temp.path().join(format!("{name}.mp4"));
+        std::fs::write(&path, clip).unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let times: Vec<i64> = stdout
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split(',').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(times, [12_330, 102_330], "{name}");
+    }
+}
+
+fn hex_fixture(hex: &str) -> Vec<u8> {
+    assert!(hex.len().is_multiple_of(2));
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn conflicting_main10_does_not_publish_an_initialization_segment() {
+    let frame = include_bytes!("../tests/fixtures/main10-conflicting-vui.hevc");
+    for (full_range, field, actual, expected) in [(false, "range", 1, 0), (true, "transfer", 1, 16)]
+    {
+        let colour = Colour {
+            full_range,
+            ..Colour::hdr10()
+        };
+        let mut writer = FragmentWriter::new(
+            VideoFormat {
+                codec: Codec::Hevc,
+                colour: ColourBoxes {
+                    colour: Some(colour),
+                    ..Default::default()
+                },
+            },
+            None,
+            Cutting::Caller,
+        )
+        .unwrap();
+        assert_eq!(
+            writer.push_video(VideoSample {
+                data: frame,
+                time: 0,
+                decode_time: None,
+                key: true,
+                cut_here: false,
+            }),
+            Err(Error::ColourConflict(field, actual, expected))
+        );
+        assert_eq!(writer.bytes_written(), 0);
+        assert!(writer.movie().video().is_none());
+    }
+}
+
+#[test]
+fn h264_vui_must_agree_with_desktop_srgb() {
+    for transfer in [0, 1, 13] {
+        let data = annex_b(&[
+            &h264_sps_with_transfer(64, 64, true, Some(transfer)),
+            &h264_pps(),
+            &[0x65, 1],
+        ]);
+        let mut writer = FragmentWriter::new(
+            VideoFormat {
+                codec: Codec::H264,
+                colour: ColourBoxes {
+                    colour: Some(Colour::desktop_sdr()),
+                    ..Default::default()
+                },
+            },
+            None,
+            Cutting::Caller,
+        )
+        .unwrap();
+        let init = writer.push_video(VideoSample {
+            data: &data,
+            time: 0,
+            key: true,
+            decode_time: None,
+            cut_here: false,
+        });
+        if transfer == 13 {
+            assert!(
+                init.unwrap()
+                    .windows(15)
+                    .any(|w| w == b"colrnclx\0\x01\0\x0d\0\x01\0")
+            );
+        } else {
+            assert_eq!(
+                init,
+                Err(Error::ColourConflict("transfer", u16::from(transfer), 13))
+            );
+            assert_eq!(writer.bytes_written(), 0);
+        }
+    }
+}
+
+#[test]
+fn wrong_transfer_in_av1_cannot_commit_srgb_entry() {
+    let frame = [av1_sequence_header_obu(64, 64, false), obu(6, &[0x10, 1])].concat();
+    let mut writer = FragmentWriter::new(
+        VideoFormat {
+            codec: Codec::Av1,
+            colour: ColourBoxes {
+                colour: Some(Colour::desktop_sdr()),
+                ..Default::default()
+            },
+        },
+        None,
+        Cutting::Caller,
+    )
+    .unwrap();
+    assert_eq!(
+        writer.push_video(VideoSample {
+            data: &frame,
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: false,
+        }),
+        Err(Error::ColourConflict("transfer", 1, 13))
+    );
+    assert_eq!(writer.bytes_written(), 0);
+}
+
+#[test]
+fn av1_split_key_requires_an_entire_tile_group() {
+    let header = [av1_sequence_header_obu(64, 64, false), obu(3, &[0x10, 1])].concat();
+    let torn = [header.clone(), vec![0x22, 8, 1]].concat();
+    let complete = [header.clone(), obu(4, &[1, 2])].concat();
+    let mut writer = FragmentWriter::new(
+        VideoFormat {
+            codec: Codec::Av1,
+            colour: ColourBoxes::default(),
+        },
+        None,
+        Cutting::Caller,
+    )
+    .unwrap();
+    let mut push = |data| {
+        writer.push_video(VideoSample {
+            data,
+            time: 0,
+            decode_time: None,
+            key: true,
+            cut_here: false,
+        })
+    };
+    assert!(matches!(push(&torn), Err(Error::BadCodecHeader(_))));
+    assert!(matches!(push(&header), Err(Error::BadCodecHeader(_))));
+    assert!(!push(&complete).unwrap().is_empty());
+}
+
+#[test]
+fn hevc_first_configuration_keeps_unused_pps_and_checks_later_slice_ids() {
+    let vps = hevc_vps();
+    let sps = hevc_sps(64, 64, 8);
+    let pps0 = hevc_pps();
+    let pps1 = [0x44, 0x01, 0x58]; // ue(1), ue(0)
+    let first = annex_b(&[&vps, &sps, &pps0, &pps1, &[0x26, 1, 0xa0, 1]]);
+    let second = annex_b(&[&[0x02, 1, 0xa0, 1]]); // first slice, PPS 1
+    let missing = annex_b(&[&[0x02, 1, 0xb0, 1]]); // first slice, PPS 2
+    let conflicting = annex_b(&[&[0x44, 0x01, 0x59], &[0x26, 1, 0xa0, 1]]);
+    let mut writer = FragmentWriter::new(
+        VideoFormat {
+            codec: Codec::Hevc,
+            colour: ColourBoxes::default(),
+        },
+        None,
+        Cutting::Caller,
+    )
+    .unwrap();
+    let mut push = |data, time, key| {
+        writer.push_video(VideoSample {
+            data,
+            time,
+            key,
+            decode_time: None,
+            cut_here: false,
+        })
+    };
+    let head = push(&first, 0, true).unwrap();
+    assert!(head.windows(5).any(|w| w == [0, 3, 0x44, 1, 0x58]));
+    assert!(push(&second, 1_000_000, false).is_ok());
+    assert!(matches!(
+        push(&missing, 2_000_000, false),
+        Err(Error::BadCodecHeader(_))
+    ));
+    assert!(matches!(
+        push(&conflicting, 3_000_000, true),
+        Err(Error::BadCodecHeader(_))
+    ));
 }

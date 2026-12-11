@@ -288,12 +288,17 @@ function Invoke-BatchTest($Test, [string]$Stage) {
         Test-BatchStageSelected $Stage (Get-BatchTestStageName $Test $_) $Only
     })
     if (!$repeats.Count) { return }
+    if ($Test.Scope -eq 'hdr' -and !$DesignHardware) {
+        foreach ($repeat in $repeats) {
+            Add-BatchRow $Stage (Get-BatchTestStageName $Test $repeat) SKIPPED 'this PC only (requires the reference HDR desktop)' 0
+        }
+        return
+    }
     try {
         $tools = @($Test.Tools -split ' ' | Where-Object { $_ -and !(Get-BatchTool $_) })
         $endpoints = if ([int]$Test.Endpoints -gt 0) { @([LiveBatchAudio]::Endpoints()).Count } else { 0 }
         $reason = if ($tools.Count) { 'Missing ' + ($tools -join ', ') }
         elseif ($endpoints -lt [int]$Test.Endpoints) { "$($Test.Endpoints) active render endpoint(s) required; found $endpoints" }
-        if ($Test.Scope -eq 'hdr' -and !$DesignHardware) { $reason = 'this PC only (requires the reference HDR desktop)' }
         $r17 = $Test.Test -match '::live_r17_'
         $endpoint = $null
         $verified = $null

@@ -171,6 +171,30 @@ fn startup_waits_for_both_target_and_durable_reservation() {
 }
 
 #[test]
+fn codec_and_hdr_warnings_survive_the_hdr_mode_stop() {
+    let mut take = Fixture::new();
+    take.running();
+    for warning in [
+        "HDR metadata unavailable · SDR",
+        "AV1 unavailable · H.264",
+        "AV1 unavailable · H.264",
+    ] {
+        take.worker(WorkerEvent::VideoWarning(warning.into()))
+            .unwrap();
+    }
+    assert_eq!(
+        take.worker(WorkerEvent::HdrModeChanged),
+        Ok(Some(Effect::Stop))
+    );
+    assert_eq!(take.status().phase, Phase::Stopping);
+    assert_eq!(take.status().reason, Some(Reason::HdrModeChanged));
+    assert_eq!(
+        take.status().video_warning.as_deref(),
+        Some("HDR metadata unavailable · SDR | AV1 unavailable · H.264")
+    );
+}
+
+#[test]
 fn retarget_rejects_stale_commands_and_worker_replies() {
     let mut take = Fixture::new();
     take.arm();

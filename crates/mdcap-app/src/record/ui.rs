@@ -280,6 +280,15 @@ fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
         sound
     )
 }
+
+fn hdr_stop_message(status: &Status) -> Option<&'static str> {
+    use mdcap_model::recording::{Phase, Reason};
+    (status.reason == Some(Reason::HdrModeChanged)).then_some(if status.phase == Phase::Finished {
+        "HDR mode changed · saved"
+    } else {
+        "HDR mode changed · stopping"
+    })
+}
 fn action_at(
     x: i32,
     y: i32,
@@ -1011,13 +1020,16 @@ unsafe fn paint(hwnd: HWND) {
             if let Some(s) = slot {
                 let status = s.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let confirm = status.discard_confirmation;
-                let text = if confirm.is_some() {
+                let hdr_notice = hdr_stop_message(&status);
+                let text = if let Some(notice) = hdr_notice {
+                    notice.to_owned()
+                } else if confirm.is_some() {
                     "Discard recording?".to_string()
                 } else {
                     status_text(&status, s.sound_enabled, false)
                 };
-                let short = if confirm.is_some() { text.clone() } else { status_text(&status, s.sound_enabled, true) };
-                let minimal = if confirm.is_some() {
+                let short = if confirm.is_some() || hdr_notice.is_some() { text.clone() } else { status_text(&status, s.sound_enabled, true) };
+                let minimal = if confirm.is_some() || hdr_notice.is_some() {
                     text.clone()
                 } else if let Some(warning) = &status.video_warning {
                     warning.clone()
@@ -1442,6 +1454,21 @@ mod tests {
         assert!(edges[2].is_none());
         assert_eq!(edges[3], Some(Rect::new(400, 0, 2, 1040)));
     }
+    #[test]
+    fn hdr_stop_message_takes_precedence_until_the_clip_is_saved() {
+        use mdcap_model::recording::{Phase, Reason, Recorder, SessionToken};
+        let mut status = Recorder::new(SessionToken(1)).status().clone();
+        status.phase = Phase::Stopping;
+        status.reason = Some(Reason::HdrModeChanged);
+        status.video_warning = Some("HEVC unavailable · H.264 SDR".into());
+        assert_eq!(
+            hdr_stop_message(&status),
+            Some("HDR mode changed · stopping")
+        );
+        status.phase = Phase::Finished;
+        assert_eq!(hdr_stop_message(&status), Some("HDR mode changed · saved"));
+    }
+
     #[test]
     fn status_text_reflects_sound_level() {
         let mut status =

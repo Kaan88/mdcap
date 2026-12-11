@@ -517,6 +517,7 @@ impl Line {
                 self.field(free_bytes);
             }
             Some(Reason::TargetClosed) => self.field("target-closed"),
+            Some(Reason::HdrModeChanged) => self.field("hdr-mode-changed"),
             Some(Reason::TargetMinimized) => self.field("target-minimized"),
             Some(Reason::ControlsUnavailable) => self.field("controls-unavailable-stop"),
             Some(Reason::Unknown { kind, fields }) => {
@@ -791,6 +792,7 @@ impl<'line> Fields<'_, 'line> {
                     })
                 }
                 Some("target-closed") => Some(Reason::TargetClosed),
+                Some("hdr-mode-changed") => Some(Reason::HdrModeChanged),
                 Some("target-minimized") => Some(Reason::TargetMinimized),
                 Some("controls-unavailable-stop") => Some(Reason::ControlsUnavailable),
                 Some("disk-low") if self.0.first().is_some_and(|f| f.parse::<u64>().is_ok()) => {
@@ -862,6 +864,7 @@ fn is_known_reason_kind(kind: &str) -> bool {
             | "discard-pending"
             | "disk-low"
             | "target-closed"
+            | "hdr-mode-changed"
             | "target-minimized"
             | "controls-unavailable-stop"
     )

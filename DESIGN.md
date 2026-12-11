@@ -183,7 +183,7 @@ installed one before the first release) and what mdcap does about it.
 | Colour picker | A colour picker on the overlay and in the editor, with a loupe |
 | Edit window shows the last capture | The main window shows all of them: strip, grid, search by date, application and window title |
 | Automatic save to `Pictures\Screenshots` | The library keeps everything; a flat copy goes to a folder of the owner's choice |
-| Screen recording to MP4, with pause | Region, window or screen with GPU H.264, up to the display's rate, pause, and crash-safe files. AV1 and HEVC are post-v1. |
+| Screen recording to MP4, with pause | Region, window or screen with GPU H.264, AV1 or HEVC, up to the display's rate, pause, and crash-safe files. |
 | Microphone and system sound | System sound in v1. Per-app sound is post-v1. |
 | Trim; export as GIF | Start/end trim and H.264 MP4 export in v1. Middle cuts and animated WebP are post-v1. |
 | HDR screenshots (often wrong) | HDR captured as HDR, converted to SDR by the rule in [Colour and HDR](#colour-and-hdr), original kept |
@@ -566,7 +566,8 @@ keeping a reference in view.
   measurements now running (2026-12-05).
 - **Codec:** AV1, HEVC and H.264 use Media Foundation's hardware encoders with constant
   quality and a bit-rate ceiling. The recorder probes the capture adapter and tests AV1 or
-  HEVC startup before admitting frames. An unavailable or failed encoder falls back to H.264
+  HEVC startup and the actual encoder's first captured key before admitting either track.
+  An unavailable or failed encoder falls back to H.264
   SDR, with the reason on the bar. If H.264 cannot start, mdcap reports the error. See spike S4.
   The shared application delay-loads Media Foundation. Screenshots can start on Windows N.
   The recorder and recording editor check for the Media Feature Pack before using media codecs
@@ -647,7 +648,10 @@ keeping a reference in view.
   HEVC Main10 or 10-bit AV1. WGC supplies scRGB, converted to P010 with PQ and BT.2020.
   The MP4 uses the display's mastering characteristics and signals unknown content light
   levels. Followed windows use WGC's BGRA8 output and reject Keep HDR. Live HDR verification
-  is a reference-hardware batch item.
+  is a reference-hardware batch item. Unavailable mastering metadata uses SDR with a
+  bar warning. A display HDR-mode change during Keep HDR finishes the recording safely.
+  SDR uses sRGB transfer with BT.709 primaries and matrix, in limited range. The recorder
+  refuses encoder output that explicitly contradicts the MP4 colour description.
 
 ### The file survives
 
@@ -1438,7 +1442,7 @@ All five were run on 2026-12-04; their reports are `spikes\s1-overlay\REPORT.md`
 | M0 | The five spikes. **Done** apart from the hand checks listed in the Status column under [Spikes](#spikes-what-must-be-proved-first) | Deciding what stays in the design |
 | M1 | First, as its first proof: the HDR-original check behind the overlay (a float frame arrives on a still desktop, the overlay stays out of it, and what it costs). Then: the lean resident `mdcap.exe` with the standby `shot` child, tray with the native menu, hotkeys, the GDI-first frozen overlay, rectangle, window and full screen, copy and save, the library's journal, pictures on the clipboard, the notice pill. Built in M1 ahead of plan: the folder copy, the loupe, rounded window corners, `Shift+Esc`, last region, the quiet thumbnail and live mode | Daily screenshots instead of Snipping Tool |
 | M2 | Annotation on the overlay (baseline tools), the main window with strip and editor, re-editing, the folder copy, drag out, copy as file, path and link | Bug reports with arrows |
-| M3 | Recording of regions, windows and screens in H.264, with system sound, the bar, crash-safe files, and start/end trim and MP4 export. AV1 and HEVC are post-v1. | Bug clips |
+| M3 | Recording of regions, windows and screens in H.264, AV1 or HEVC, with system sound, the bar, crash-safe files, and start/end trim and MP4 export. | Bug clips |
 | M4 | Elements, freeform, presets, delay, pins, the pointer layer; redaction, steps, callouts, spotlight, magnifier, measure | The full overlay |
 | M5 | The helper: WebP, AVIF, JPEG XL, animated WebP. Text recognition, QR, sensitive text. HDR originals and HDR export. Scrolling capture | Everything decided so far |
 | M6 | Settings complete, grid and search, updater, installer, accessibility, pieces offered to the toolkit | A release |

@@ -63,6 +63,7 @@ pub const IDLE_EXIT: Duration = Duration::from_secs(60);
 pub const ABANDON: Duration = Duration::from_secs(30);
 /// How often the control loop looks at the clock when no input arrives.
 const TICK: Duration = Duration::from_millis(500);
+const HDR_STOP_NOTICE: Duration = Duration::from_millis(1_500);
 const CONTROLS_GRACE: Duration = Duration::from_secs(10);
 /// Replies queued for one client before it counts as stuck and is dropped.
 pub const MAX_QUEUED: usize = 32;
@@ -439,6 +440,9 @@ impl<W: Effects> Host<W> {
     fn local(&mut self, action: ui::Action) -> Vec<Out> {
         use mdcap_model::recording::{Request, RequestId};
         let status = self.recorder.status();
+        if status.reason == Some(Reason::HdrModeChanged) {
+            return Vec::new();
+        }
         let Some(selection) = status.selection else {
             return Vec::new();
         };
@@ -463,7 +467,11 @@ impl<W: Effects> Host<W> {
             },
             ui::Action::Pause | ui::Action::Resume => Command::SetDesired {
                 selection,
-                desired: if action == ui::Action::Pause { DesiredState::Paused } else { DesiredState::Running },
+                desired: if action == ui::Action::Pause {
+                    DesiredState::Paused
+                } else {
+                    DesiredState::Running
+                },
             },
             ui::Action::Discard => Command::RequestDiscard { selection },
             ui::Action::Answer(confirm, confirmation) => Command::AnswerDiscard {
@@ -500,7 +508,11 @@ impl<W: Effects> Host<W> {
         }
         // Native edges queued before Resume cannot close the new admission. The result
         // of the fresh availability check on Resume itself carries no event timestamp.
-        if update.minimized_at.zip(self.resumed_at).is_some_and(|(event, resume)| event <= resume) {
+        if update
+            .minimized_at
+            .zip(self.resumed_at)
+            .is_some_and(|(event, resume)| event <= resume)
+        {
             return Vec::new();
         }
         let effect = update
@@ -516,9 +528,15 @@ impl<W: Effects> Host<W> {
         let status = self.recorder.status();
         if status.selection == Some(selection)
             && status.reason == Some(Reason::TargetMinimized)
-            && let WorkerEvent::Warning(Some(Reason::Diagnostic { operation, detail, code })) = &event
+            && let WorkerEvent::Warning(Some(Reason::Diagnostic {
+                operation,
+                detail,
+                code,
+            })) = &event
         {
-            eprintln!("record: warning during automatic pause: {operation}: {detail} (code {code:?})");
+            eprintln!(
+                "record: warning during automatic pause: {operation}: {detail} (code {code:?})"
+            );
         }
         let editor = match event {
             WorkerEvent::Published => Some(true),
@@ -868,7 +886,11 @@ pub fn run(args: Vec<OsString>) -> i32 {
         let value = args.next().and_then(Result::ok);
         match (arg.as_deref(), value) {
             (Ok("--library"), Some(value)) => library = Some(PathBuf::from(value)),
-            (Ok("--instance"), Some(value)) if instance.is_none() && mdcap::args::valid_instance(&value) => instance = Some(value),
+            (Ok("--instance"), Some(value))
+                if instance.is_none() && mdcap::args::valid_instance(&value) =>
+            {
+                instance = Some(value)
+            }
             (Ok("--stop-on-picker-loss"), Some(value)) if value == "1" => {
                 stop_on_picker_loss = true
             }
@@ -1085,6 +1107,7 @@ fn serve_inner<W: Effects>(
     let mut controls_attempted = false;
     let mut notice_write: Option<(mpsc::Receiver<io::Result<()>>, Instant)> = None;
     let mut notice_started = false;
+    let mut hdr_notice_until = None;
     loop {
         // `inputs` is still held here, so the channel never disconnects.
         let input = received.recv_timeout(next_tick.saturating_duration_since(Instant::now()));
@@ -1185,6 +1208,11 @@ fn serve_inner<W: Effects>(
             }
         }
         let status = host.recorder.status().clone();
+        if status.reason == Some(Reason::HdrModeChanged) && controls.is_some() {
+            // Stop and publication can complete before the bar gets another paint.
+            hdr_notice_until.get_or_insert(now + HDR_STOP_NOTICE);
+        }
+        let showing_hdr_notice = hdr_notice_until.is_some_and(|until| now < until);
         if matches!(
             status.phase,
             Phase::Starting | Phase::Running | Phase::Paused
@@ -1253,12 +1281,17 @@ fn serve_inner<W: Effects>(
             if let Some(controls) = &controls {
                 controls.update(status.clone());
             }
+        } else if showing_hdr_notice {
+            if let Some(controls) = &controls {
+                controls.update(status);
+            }
         } else {
             controls.take();
             controls_starting = None;
             controls_attempted = false;
         }
-        if notice_write.is_none()
+        if !showing_hdr_notice
+            && notice_write.is_none()
             && (host.should_exit(Instant::now())
                 || (completion.is_some() && host.completion.is_some() && host.pending == 0))
         {

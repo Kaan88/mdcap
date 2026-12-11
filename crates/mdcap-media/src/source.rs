@@ -323,9 +323,27 @@ pub(crate) struct Found {
     output: IDXGIOutput,
     pub(crate) bounds: Rect,
     pub(crate) monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    device_name: [u16; 32],
 }
 
 pub(crate) fn find_output(target: Target) -> Result<Found, SourceError> {
+    find_matching_output(|bounds, _| match target {
+        Target::Display(want) | Target::DisplayRegion { display: want, .. } => {
+            i64::from(want == bounds)
+        }
+        Target::Region(want) => bounds
+            .intersect(want)
+            .map_or(0, |i| i64::from(i.w) * i64::from(i.h)),
+    })?
+    .ok_or_else(|| match target {
+        Target::Display(_) | Target::DisplayRegion { .. } => SourceError::GeometryChanged,
+        Target::Region(_) => other("No attached display matches the capture target"),
+    })
+}
+
+fn find_matching_output(
+    score: impl Fn(Rect, [u16; 32]) -> i64,
+) -> Result<Option<Found>, SourceError> {
     let mut best: Option<(i64, Found)> = None;
     // SAFETY: The DXGI interfaces are used on this thread only.
     unsafe {
@@ -344,14 +362,7 @@ pub(crate) fn find_output(target: Target) -> Result<Found, SourceError> {
                 }
                 let r = desc.DesktopCoordinates;
                 let bounds = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
-                let score = match target {
-                    Target::Display(want) | Target::DisplayRegion { display: want, .. } => {
-                        i64::from(want == bounds)
-                    }
-                    Target::Region(want) => bounds
-                        .intersect(want)
-                        .map_or(0, |i| i64::from(i.w) * i64::from(i.h)),
-                };
+                let score = score(bounds, desc.DeviceName);
                 if score > best.as_ref().map_or(0, |(s, _)| *s) {
                     best = Some((
                         score,
@@ -360,16 +371,20 @@ pub(crate) fn find_output(target: Target) -> Result<Found, SourceError> {
                             output,
                             bounds,
                             monitor: desc.Monitor,
+                            device_name: desc.DeviceName,
                         },
                     ));
                 }
             }
         }
     }
-    best.map(|(_, f)| f).ok_or_else(|| match target {
-        Target::Display(_) | Target::DisplayRegion { .. } => SourceError::GeometryChanged,
-        Target::Region(_) => other("No attached display matches the capture target"),
-    })
+    Ok(best.map(|(_, found)| found))
+}
+
+fn output_colour(output: &IDXGIOutput) -> Result<DXGI_OUTPUT_DESC1, SourceError> {
+    let output: IDXGIOutput6 = output.cast().map_err(stage("HDR display interface"))?;
+    // SAFETY: Read-only query on a live DXGI output.
+    unsafe { output.GetDesc1() }.map_err(stage("HDR display description"))
 }
 
 fn hdr10_colour(
@@ -610,6 +625,7 @@ pub struct WgcSource {
     closed: Arc<AtomicBool>,
     item_size: (u32, u32),
     output: IDXGIOutput,
+    device_name: [u16; 32],
     crop: Option<(Crop, Vec<ID3D11Texture2D>, usize)>,
     frequency: i64,
     border: BorderOutcome,
@@ -711,6 +727,7 @@ impl WgcSource {
                 closed,
                 item_size: (size.Width as u32, size.Height as u32),
                 output: found.output,
+                device_name: found.device_name,
                 crop,
                 frequency,
                 border: BorderOutcome::default(),
@@ -722,12 +739,21 @@ impl WgcSource {
         }
     }
 
+    /// Queries the original monitor through a fresh DXGI factory. The capture factory's
+    /// output description can be stale after a display mode change.
+    pub fn hdr_mode_probe(&self) -> impl Fn() -> Result<bool, SourceError> + Send + use<> {
+        let device_name = self.device_name;
+        move || {
+            let found = find_matching_output(|_, candidate| i64::from(candidate == device_name))?
+                .ok_or(SourceError::GeometryChanged)?;
+            Ok(output_colour(&found.output)?.ColorSpace
+                == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+        }
+    }
+
     /// Returns metadata for the display when Windows is outputting HDR10.
     pub fn hdr10_colour(&self) -> Result<Option<mdcap_mux::entry::ColourBoxes>, SourceError> {
-        let output: IDXGIOutput6 = self.output.cast().map_err(stage("HDR display interface"))?;
-        // SAFETY: Read-only query on the output bound to this capture.
-        let desc = unsafe { output.GetDesc1() }.map_err(stage("HDR display description"))?;
-        hdr10_colour(&desc)
+        hdr10_colour(&output_colour(&self.output)?)
     }
 
     /// Opens admission to the prepared session. Call once on the opening thread.

@@ -2,12 +2,13 @@
 //! read for the profile, tier, level, chroma format, bit depth and size, and the `hvcC`
 //! configuration record built from the video, sequence and picture parameter sets.
 //!
-//! Deliberately not here: slice parsing, VUI, and range extension details beyond what `hvcC`
-//! needs.
+//! Parameter set IDs, slice references and VUI colour are checked before muxing.
 
 use crate::Error;
 use crate::avc::{length_prefixed, nal_units};
 use crate::bits::{Bits, Out, unescape};
+use crate::entry::Colour;
+use std::collections::BTreeMap;
 
 /// One HEVC access unit taken apart: the sample data (length-prefixed, without parameter sets,
 /// delimiters, end markers or filler) and the parameter sets it carried.
@@ -49,6 +50,9 @@ pub fn access_unit(stream: &[u8]) -> AccessUnit {
 /// What the HEVC sequence parameter set says that the file needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sps {
+    pub id: u32,
+    pub vps_id: u32,
+    pub colour: Option<Colour>,
     pub max_sub_layers: u8,
     pub temporal_id_nested: bool,
     /// general_profile_space (2 bits), general_tier_flag (1) and general_profile_idc (5), as
@@ -67,7 +71,7 @@ pub struct Sps {
 }
 
 /// Reads an HEVC sequence parameter set (the NAL unit, two header bytes included) as far as the
-/// bit depths. Anything malformed or cut short gives [`Error::BadCodecHeader`].
+/// video signal description. Anything malformed or cut short gives [`Error::BadCodecHeader`].
 pub fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
     let bad = Error::BadCodecHeader("HEVC sequence parameter set");
     if nal.len() < 3 || nal_type(nal) != 33 {
@@ -78,8 +82,11 @@ pub fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
 
 fn read_sps(rbsp: &[u8]) -> Option<Sps> {
     let mut b = Bits::new(rbsp);
-    b.bits(4)?;
+    let vps_id = b.bits(4)?;
     let sub = b.bits(3)?;
+    if sub > 6 {
+        return None;
+    }
     let nested = b.flag()?;
     let profile_byte = b.bits(8)? as u8;
     let compatibility = b.bits(32)?;
@@ -102,7 +109,10 @@ fn read_sps(rbsp: &[u8]) -> Option<Sps> {
             b.skip(8)?;
         }
     }
-    b.ue()?;
+    let id = b.ue()?;
+    if id > 15 {
+        return None;
+    }
     let chroma_format = b.ue()?;
     if chroma_format > 3 {
         return None;
@@ -124,12 +134,48 @@ fn read_sps(rbsp: &[u8]) -> Option<Sps> {
         2 => (2, 1),
         _ => (1, 1),
     };
-    let depth_l = 8 + b.ue()?;
-    let depth_c = 8 + b.ue()?;
+    let depth_l = b.ue()?.checked_add(8)?;
+    let depth_c = b.ue()?.checked_add(8)?;
     if depth_l > 16 || depth_c > 16 {
         return None;
     }
+    let poc_bits = b.ue()?.checked_add(4)?;
+    if poc_bits > 16 {
+        return None;
+    }
+    let first_layer = if b.flag()? { 0 } else { sub };
+    for _ in first_layer..=sub {
+        b.ue()?;
+        b.ue()?;
+        b.ue()?;
+    }
+    for _ in 0..6 {
+        b.ue()?;
+    }
+    if b.flag()? && b.flag()? {
+        skip_scaling_lists(&mut b)?;
+    }
+    b.skip(2)?; // AMP and SAO
+    if b.flag()? {
+        b.skip(8)?;
+        b.ue()?;
+        b.ue()?;
+        b.bit()?;
+    }
+    skip_short_term_sets(&mut b)?;
+    if b.flag()? {
+        let count = b.ue()?;
+        if count > 32 {
+            return None;
+        }
+        b.skip((count * (poc_bits + 1)) as usize)?;
+    }
+    b.skip(2)?; // temporal MVP and strong intra smoothing
+    let colour = if b.flag()? { b.vui_colour()? } else { None };
     Some(Sps {
+        id,
+        vps_id,
+        colour,
         max_sub_layers: sub as u8 + 1,
         temporal_id_nested: nested,
         profile_byte,
@@ -144,6 +190,227 @@ fn read_sps(rbsp: &[u8]) -> Option<Sps> {
     })
 }
 
+fn skip_scaling_lists(b: &mut Bits<'_>) -> Option<()> {
+    for size in 0..4 {
+        for _ in 0..if size == 3 { 2 } else { 6 } {
+            if b.flag()? {
+                if size > 1 {
+                    b.se()?;
+                }
+                for _ in 0..(1 << (4 + 2 * size)).min(64) {
+                    b.se()?;
+                }
+            } else {
+                b.ue()?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn skip_short_term_sets(b: &mut Bits<'_>) -> Option<()> {
+    let count = b.ue()?;
+    if count > 64 {
+        return None;
+    }
+    let mut previous = 0;
+    for i in 0..count {
+        let entries = if i > 0 && b.flag()? {
+            b.bit()?;
+            b.ue()?;
+            let mut entries = 0;
+            for _ in 0..=previous {
+                if b.flag()? || b.flag()? {
+                    entries += 1;
+                }
+            }
+            entries
+        } else {
+            let entries = b.ue()?.checked_add(b.ue()?)?;
+            if entries > 64 {
+                return None;
+            }
+            for _ in 0..entries {
+                b.ue()?;
+                b.bit()?;
+            }
+            entries
+        };
+        if entries > 64 {
+            return None;
+        }
+        previous = entries;
+    }
+    Some(())
+}
+
+const BAD_REFERENCE: Error =
+    Error::BadCodecHeader("HEVC slice or parameter set references an undefined ID");
+
+/// Complete parameter sets for a single-layer recording.
+#[derive(Debug, Default)]
+pub struct ParameterSets {
+    vps: BTreeMap<u32, Vec<u8>>,
+    sps: BTreeMap<u32, (Sps, Vec<u8>)>,
+    pps: BTreeMap<u32, (u32, Vec<u8>)>,
+}
+
+fn insert<T: PartialEq>(map: &mut BTreeMap<u32, T>, id: u32, def: T) -> Result<(), Error> {
+    use std::collections::btree_map::Entry;
+    match map.entry(id) {
+        Entry::Occupied(entry) if entry.get() != &def => {
+            Err(Error::BadCodecHeader("conflicting HEVC parameter set ID"))
+        }
+        Entry::Occupied(_) => Ok(()),
+        Entry::Vacant(entry) => {
+            entry.insert(def);
+            Ok(())
+        }
+    }
+}
+
+impl ParameterSets {
+    /// Merges definitions by ID, including sets absent from an inline key.
+    pub fn merge(&mut self, stream: &[u8]) -> Result<(), Error> {
+        for nal in nal_units(stream) {
+            let kind = nal_type(nal);
+            if !(32..=34).contains(&kind) {
+                continue;
+            }
+            if nal.len() < 3 || nal[0] & 1 != 0 || nal[1] >> 3 != 0 {
+                return Err(Error::BadCodecHeader(
+                    "invalid single-layer HEVC parameter set",
+                ));
+            }
+            // Annex B trailing_zero_8bits are outside the definition.
+            let nal = &nal[..=nal.iter().rposition(|&byte| byte != 0).unwrap()];
+            let rbsp = unescape(&nal[2..]);
+            let mut bits = Bits::new(&rbsp);
+            match kind {
+                32 => insert(
+                    &mut self.vps,
+                    bits.bits(4).ok_or(BAD_REFERENCE)?,
+                    nal.to_vec(),
+                )?,
+                33 => {
+                    let sps = parse_sps(nal)?;
+                    insert(&mut self.sps, sps.id, (sps, nal.to_vec()))?;
+                }
+                34 => {
+                    let pps = bits.ue().filter(|&id| id <= 63).ok_or(BAD_REFERENCE)?;
+                    let sps = bits.ue().filter(|&id| id <= 15).ok_or(BAD_REFERENCE)?;
+                    insert(&mut self.pps, pps, (sps, nal.to_vec()))?;
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn nals(&self) -> impl Iterator<Item = &[u8]> {
+        self.vps
+            .values()
+            .map(Vec::as_slice)
+            .chain(self.sps.values().map(|(_, nal)| nal.as_slice()))
+            .chain(self.pps.values().map(|(_, nal)| nal.as_slice()))
+    }
+
+    fn check_definitions(&self) -> Result<(), Error> {
+        if self.vps.is_empty() || self.sps.is_empty() || self.pps.is_empty() {
+            return Err(Error::MissingParameterSets);
+        }
+        if self
+            .sps
+            .values()
+            .any(|(sps, _)| !self.vps.contains_key(&sps.vps_id))
+            || self
+                .pps
+                .values()
+                .any(|(sps, _)| !self.sps.contains_key(sps))
+        {
+            return Err(BAD_REFERENCE);
+        }
+        Ok(())
+    }
+
+    /// Resolves every slice against the decoder configuration.
+    pub fn active_sps(&self, stream: &[u8]) -> Result<Sps, Error> {
+        let mut active = None;
+        for nal in nal_units(stream)
+            .into_iter()
+            .filter(|nal| nal_type(nal) < 32)
+        {
+            let (head, body) = nal.split_at_checked(2).ok_or(BAD_REFERENCE)?;
+            if head[0] & 1 != 0 || head[1] >> 3 != 0 {
+                return Err(BAD_REFERENCE);
+            }
+            let rbsp = unescape(&body[..body.len().min(16)]);
+            let mut bits = Bits::new(&rbsp);
+            bits.bit().ok_or(BAD_REFERENCE)?;
+            if (16..=23).contains(&nal_type(nal)) {
+                bits.bit().ok_or(BAD_REFERENCE)?;
+            }
+            let pps = bits.ue().ok_or(BAD_REFERENCE)?;
+            let (sps, _) = self.pps.get(&pps).ok_or(BAD_REFERENCE)?;
+            let (sps, _) = self.sps.get(sps).ok_or(BAD_REFERENCE)?;
+            if !self.vps.contains_key(&sps.vps_id)
+                || active.is_some_and(|old: Sps| old.id != sps.id)
+            {
+                return Err(BAD_REFERENCE);
+            }
+            active = Some(*sps);
+        }
+        active.ok_or(Error::BadCodecHeader("HEVC sample contains no slices"))
+    }
+
+    pub fn check_colour(&self, colour: Colour) -> Result<(), Error> {
+        for (sps, _) in self.sps.values() {
+            colour.check_bitstream(sps.colour)?;
+        }
+        Ok(())
+    }
+
+    pub fn config(&self, active: Sps) -> Result<Vec<u8>, Error> {
+        self.check_definitions()?;
+        for (sps, _) in self.sps.values() {
+            let compatible = Sps {
+                id: sps.id,
+                vps_id: sps.vps_id,
+                colour: sps.colour,
+                ..active
+            };
+            if *sps != compatible {
+                return Err(Error::BadCodecHeader(
+                    "HEVC parameter sets require different sample descriptions",
+                ));
+            }
+        }
+        write_config(
+            active,
+            [
+                self.vps.values().map(Vec::as_slice).collect(),
+                self.sps.values().map(|(_, n)| n.as_slice()).collect(),
+                self.pps.values().map(|(_, n)| n.as_slice()).collect(),
+            ],
+        )
+    }
+
+    pub fn contains(&self, other: &Self) -> bool {
+        other
+            .vps
+            .iter()
+            .all(|(id, def)| self.vps.get(id) == Some(def))
+            && other
+                .sps
+                .iter()
+                .all(|(id, def)| self.sps.get(id) == Some(def))
+            && other
+                .pps
+                .iter()
+                .all(|(id, def)| self.pps.get(id) == Some(def))
+    }
+}
+
 /// Builds the payload of an `hvcC` box (the HEVCDecoderConfigurationRecord of ISO/IEC 14496-15)
 /// with four-byte NAL lengths and one array each for the video, sequence and picture parameter
 /// sets, marked complete. Frame rate fields are zero (unknown): the file's times are per sample.
@@ -152,6 +419,14 @@ pub fn config(vps: &[Vec<u8>], sps: &[Vec<u8>], pps: &[Vec<u8>]) -> Result<(Vec<
         return Err(Error::MissingParameterSets);
     }
     let info = parse_sps(&sps[0])?;
+    let mut sets = ParameterSets::default();
+    for nal in vps.iter().chain(sps).chain(pps) {
+        sets.merge(&[&[0, 0, 0, 1][..], nal].concat())?;
+    }
+    Ok((sets.config(info)?, info))
+}
+
+fn write_config(info: Sps, lists: [Vec<&[u8]>; 3]) -> Result<Vec<u8>, Error> {
     let mut o = Out::new();
     o.u8(1);
     o.u8(info.profile_byte);
@@ -167,15 +442,18 @@ pub fn config(vps: &[Vec<u8>], sps: &[Vec<u8>], pps: &[Vec<u8>]) -> Result<(Vec<
     o.u16(0);
     o.u8(((info.max_sub_layers & 7) << 3) | ((info.temporal_id_nested as u8) << 2) | 3);
     o.u8(3);
-    for (kind, list) in [(32u8, vps), (33, sps), (34, pps)] {
+    for (kind, list) in (32..=34).zip(lists) {
         o.u8(0x80 | kind);
         o.u16(list.len() as u16);
         for n in list {
-            o.u16(n.len() as u16);
+            o.u16(
+                u16::try_from(n.len())
+                    .map_err(|_| Error::BadCodecHeader("oversized HEVC parameter set"))?,
+            );
             o.bytes(n);
         }
     }
-    Ok((o.buf, info))
+    Ok(o.buf)
 }
 
 #[cfg(test)]

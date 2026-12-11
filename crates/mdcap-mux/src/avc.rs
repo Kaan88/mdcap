@@ -142,6 +142,7 @@ pub fn access_unit(stream: &[u8]) -> AccessUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sps {
     pub profile: u8,
+    pub colour: Option<crate::entry::Colour>,
     pub constraints: u8,
     pub level: u8,
     pub chroma_format: u32,
@@ -181,8 +182,8 @@ fn read_sps(rbsp: &[u8]) -> Option<Sps> {
         if chroma_format == 3 {
             b.bit()?;
         }
-        depth_l = 8 + b.ue()?;
-        depth_c = 8 + b.ue()?;
+        depth_l = b.ue()?.checked_add(8)?;
+        depth_c = b.ue()?.checked_add(8)?;
         b.bit()?;
         if b.flag()? {
             for i in 0..if chroma_format != 3 { 8 } else { 12 } {
@@ -245,8 +246,10 @@ fn read_sps(rbsp: &[u8]) -> Option<Sps> {
     };
     let width = (w_mbs * 16).checked_sub(cx * (l + r))?;
     let height = (h_units * 16 * field).checked_sub(cy * (t + bo))?;
+    let colour = if b.flag()? { b.vui_colour()? } else { None };
     Some(Sps {
         profile,
+        colour,
         constraints,
         level,
         chroma_format,

@@ -107,6 +107,7 @@ impl EncoderOptions {
 pub enum EncoderError {
     /// The capture adapter has no hardware H.264 encoder. Shown to the user as is.
     NoEncoder(Codec),
+    Bitstream(mdcap_mux::Error),
     /// The size, rate or settings are beyond H.264 or were refused by the encoder.
     Unsupported(String),
     /// An output came out of order or with a decode time unlike its presentation time.
@@ -157,6 +158,7 @@ impl fmt::Display for EncoderError {
                     "The video encoder did not supply the codec headers for the key at {time} (100 ns)"
                 )
             }
+            Self::Bitstream(error) => error.fmt(f),
             Self::Other(t) => f.write_str(t),
         }
     }
@@ -602,7 +604,7 @@ fn video_type(o: &EncoderOptions, subtype: GUID) -> windows::core::Result<IMFMed
             (
                 MFVideoTransferMatrix_BT709,
                 MFVideoPrimaries_BT709,
-                MFVideoTransFunc_709,
+                MFVideoTransFunc_sRGB,
             )
         };
         ty.SetUINT32(&MF_MT_YUV_MATRIX, matrix.0 as u32)?;
@@ -888,9 +890,16 @@ fn packet(
         OutputFormat::Hevc { hdr10 }
             if annex_b_nals(&bytes).any(|nal| matches!(hevc_kind(nal), 16..=20)) =>
         {
-            hevc_key(bytes, header, time, hdr10).map(|bytes| (bytes, true))
+            hevc_key(bytes, header, hdr10).map(|bytes| (bytes, true))
         }
-        OutputFormat::Av1 { hdr10, clean: true } => av1_key(bytes, header, time, hdr10),
+        OutputFormat::Av1 { hdr10, clean } => {
+            let obus = mdcap_mux::av1::checked_obus(&bytes).map_err(EncoderError::Bitstream)?;
+            if clean {
+                av1_key(&obus, &bytes, header, time, hdr10)
+            } else {
+                Ok((bytes, false))
+            }
+        }
         _ => Ok((bytes, false)),
     }
 }
@@ -899,53 +908,32 @@ fn hevc_kind(nal: &[u8]) -> u8 {
     (nal[0] >> 1) & 0x3f
 }
 
-fn hevc_key(
-    bytes: Vec<u8>,
-    header: &[u8],
-    time: i64,
-    hdr10: bool,
-) -> Result<Vec<u8>, EncoderError> {
+fn hevc_key(bytes: Vec<u8>, header: &[u8], hdr10: bool) -> Result<Vec<u8>, EncoderError> {
     use mdcap_mux::hevc;
     // An IDR or BLA is a closed random-access point. CRA can have leading pictures and
     // cannot serve as a checkpoint for this recorder's decode-order contract.
-    let parameters = |kind| {
-        let from_nals = || {
-            annex_b_nals(&bytes)
-                .take_while(|nal| hevc_kind(nal) >= 32)
-                .filter(|nal| hevc_kind(nal) == kind)
-                .collect::<Vec<_>>()
-        };
-        let inline = from_nals();
-        if inline.is_empty() {
-            annex_b_nals(header)
-                .filter(|nal| hevc_kind(nal) == kind)
-                .collect()
-        } else {
-            inline
-        }
+    let mut sets = hevc::ParameterSets::default();
+    sets.merge(header).map_err(EncoderError::Bitstream)?;
+    sets.merge(&bytes).map_err(EncoderError::Bitstream)?;
+    let info = sets.active_sps(&bytes).map_err(EncoderError::Bitstream)?;
+    let (depth, colour) = if hdr10 {
+        (10, mdcap_mux::entry::Colour::hdr10())
+    } else {
+        (8, mdcap_mux::entry::Colour::desktop_sdr())
     };
-    let (vps, sps, pps) = (parameters(32), parameters(33), parameters(34));
-    if vps.is_empty() || sps.is_empty() || pps.is_empty() {
-        return Err(EncoderError::MissingParameterSets(time));
-    }
-    let depth = if hdr10 { 10 } else { 8 };
-    for nal in &sps {
-        let info = hevc::parse_sps(nal).map_err(|e| EncoderError::Unsupported(e.to_string()))?;
-        if (hdr10 && info.profile_byte & 0x1f != 2)
-            || info.chroma_format != 1
-            || info.bit_depth_luma != depth
-            || info.bit_depth_chroma != depth
-        {
-            return Err(EncoderError::Unsupported(format!(
-                "HEVC did not emit {depth}-bit 4:2:0 in the requested profile"
-            )));
-        }
+    sets.check_colour(colour).map_err(EncoderError::Bitstream)?;
+    if (hdr10 && info.profile_byte & 0x1f != 2)
+        || info.chroma_format != 1
+        || info.bit_depth_luma != depth
+        || info.bit_depth_chroma != depth
+    {
+        return Err(EncoderError::Unsupported(format!(
+            "HEVC did not emit {depth}-bit 4:2:0 in the requested profile"
+        )));
     }
     let mut complete = Vec::with_capacity(bytes.len() + header.len());
-    for nal in vps
-        .into_iter()
-        .chain(sps)
-        .chain(pps)
+    for nal in sets
+        .nals()
         .chain(annex_b_nals(&bytes).filter(|nal| !matches!(hevc_kind(nal), 32..=34)))
     {
         complete.extend_from_slice(&[0, 0, 0, 1]);
@@ -955,13 +943,13 @@ fn hevc_key(
 }
 
 fn av1_key(
-    bytes: Vec<u8>,
+    obus: &[mdcap_mux::av1::Obu<'_>],
+    bytes: &[u8],
     header: &[u8],
     time: i64,
     hdr10: bool,
 ) -> Result<(Vec<u8>, bool), EncoderError> {
     use mdcap_mux::av1;
-    let obus = av1::obus(&bytes);
     let frame = obus.iter().find(|obu| matches!(obu.kind, 3 | 6));
     let Some(frame_bits) = frame.and_then(|obu| obu.payload.first()) else {
         return Err(EncoderError::Unsupported(
@@ -972,20 +960,22 @@ fn av1_key(
         .iter()
         .take_while(|obu| !matches!(obu.kind, 3 | 6))
         .find(|obu| obu.kind == av1::OBU_SEQUENCE_HEADER);
-    let sequence = inline
-        .copied()
-        .or_else(|| {
-            av1::obus(header)
-                .into_iter()
-                .find(|obu| obu.kind == av1::OBU_SEQUENCE_HEADER)
-        })
-        .ok_or(EncoderError::MissingParameterSets(time))?;
+    let sequence = if let Some(inline) = inline {
+        *inline
+    } else {
+        av1::checked_obus(header)
+            .map_err(EncoderError::Bitstream)?
+            .into_iter()
+            .find(|obu| obu.kind == av1::OBU_SEQUENCE_HEADER)
+            .ok_or(EncoderError::MissingParameterSets(time))?
+    };
+    av1::check_key_payload(obus).map_err(EncoderError::Bitstream)?;
     let info = av1::parse_sequence_header(sequence.payload)
         .map_err(|e| EncoderError::Unsupported(e.to_string()))?;
     let reduced = sequence.payload[0] & 0x08 != 0;
     if !reduced && frame_bits & 0xf0 != 0x10 {
         // show_existing_frame == 0, frame_type == KEY_FRAME and show_frame == 1.
-        return Ok((bytes, false));
+        return Ok((bytes.to_vec(), false));
     }
     if info.profile != 0
         || info.high_bitdepth != hdr10
@@ -999,10 +989,10 @@ fn av1_key(
         ));
     }
     if inline.is_some() {
-        return Ok((bytes, true));
+        return Ok((bytes.to_vec(), true));
     }
     let mut complete = av1::temporal_unit(sequence.whole).sample;
-    complete.extend_from_slice(&bytes);
+    complete.extend_from_slice(bytes);
     Ok((complete, true))
 }
 
@@ -1099,6 +1089,22 @@ impl Encoder {
                 .map_err(shut)?;
             let api: ICodecAPI = mft.cast().map_err(stage("Codec API")).map_err(shut)?;
             let configure = || -> Result<InputSamples, EncoderError> {
+                if !o.hdr10 {
+                    // Some encoders expose transfer controls in addition to the media type.
+                    // The emitted SPS or sequence header is still checked against the file.
+                    let srgb = eAVEncVideoColorTransferFunction_22_8bit_sRGB.0 as u32;
+                    for key in [
+                        CODECAPI_AVEncVideoInputColorTransferFunction,
+                        CODECAPI_AVEncVideoOutputColorTransferFunction,
+                    ] {
+                        if let Err(error) = set(&api, &key, srgb.into(), "sRGB transfer")
+                            && classify_failure(error, device_removed(device))
+                                == EncoderError::DeviceLost
+                        {
+                            return Err(EncoderError::DeviceLost);
+                        }
+                    }
+                }
                 for (key, value, name) in codec_settings(o) {
                     set(&api, &key, value.into(), name)?;
                 }
@@ -1629,7 +1635,9 @@ mod tests {
         assert_eq!(hevc::access_unit(&complete), hevc::access_unit(hevc_frame));
         assert_eq!(
             packet(format, picture.to_vec(), &[], 0),
-            Err(EncoderError::MissingParameterSets(0))
+            Err(EncoderError::Bitstream(mdcap_mux::Error::BadCodecHeader(
+                "HEVC slice or parameter set references an undefined ID"
+            )))
         );
 
         let av1_frame = include_bytes!("../../mdcap-mux/tests/fixtures/s4-nvidia-av1-key.obu");
@@ -1647,6 +1655,35 @@ mod tests {
             packet(format, av1_frame.to_vec(), &[], 0).unwrap(),
             (av1_frame.to_vec(), true)
         );
+    }
+
+    #[test]
+    fn hevc_repeated_pps_does_not_hide_another_negotiated_id() {
+        let frame = include_bytes!("../../mdcap-mux/tests/fixtures/s4-nvidia-hevc-key.hevc");
+        let pps1 = [0, 0, 0, 1, 0x44, 1, 0x58];
+        let (completed, key) = packet(
+            OutputFormat::Hevc { hdr10: false },
+            frame.to_vec(),
+            &pps1,
+            0,
+        )
+        .unwrap();
+        assert!(key);
+        let sets = mdcap_mux::hevc::access_unit(&completed);
+        assert_eq!(sets.pps.len(), 2);
+        assert_eq!(sets.pps[1], pps1[4..]);
+        let conflict = [0, 0, 0, 1, 0x44, 1, 0xc0];
+        assert!(matches!(
+            packet(
+                OutputFormat::Hevc { hdr10: false },
+                frame.to_vec(),
+                &conflict,
+                0
+            ),
+            Err(EncoderError::Bitstream(mdcap_mux::Error::BadCodecHeader(
+                "conflicting HEVC parameter set ID"
+            )))
+        ));
     }
 
     #[test]
@@ -2271,7 +2308,7 @@ mod hardware_tests {
         for field in [
             "color_range=tv",
             "color_primaries=bt709",
-            "color_transfer=bt709",
+            "color_transfer=iec61966-2-1",
             "color_space=bt709",
             "chroma_location=left",
         ] {
@@ -2545,7 +2582,7 @@ mod hardware_tests {
         let format = VideoFormat {
             codec: Codec::H264,
             colour: ColourBoxes {
-                colour: Some(Colour::bt709()),
+                colour: Some(Colour::desktop_sdr()),
                 ..Default::default()
             },
         };

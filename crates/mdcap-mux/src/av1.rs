@@ -33,40 +33,66 @@ pub struct Obu<'a> {
 /// (as allowed for the last OBU). A forbidden bit set, or a size past the end, stops the list
 /// there; what was read before is returned.
 pub fn obus(data: &[u8]) -> Vec<Obu<'_>> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < data.len() {
-        let h = data[pos];
-        if h & 0x80 != 0 {
-            break;
-        }
-        let ext = (h >> 2) & 1 == 1;
-        let has_size = (h >> 1) & 1 == 1;
-        let hlen = if ext { 2 } else { 1 };
-        if pos + hlen > data.len() {
-            break;
-        }
-        let (size, slen) = if has_size {
-            let Some((s, n)) = leb128(&data[pos + hlen..]) else {
-                break;
-            };
-            (s as usize, n)
-        } else {
-            (data.len() - pos - hlen, 0)
-        };
-        let body = pos + hlen + slen;
-        let Some(end) = body.checked_add(size).filter(|&e| e <= data.len()) else {
-            break;
-        };
-        out.push(Obu {
-            kind: (h >> 3) & 0x0f,
-            whole: &data[pos..end],
-            header: &data[pos..pos + hlen],
-            payload: &data[body..end],
-        });
-        pos = end;
+    let mut rest = data;
+    std::iter::from_fn(|| take_obu(&mut rest)).collect()
+}
+
+/// Parses the entire encoder packet. A malformed tail makes the whole packet unusable.
+pub fn checked_obus(mut data: &[u8]) -> Result<Vec<Obu<'_>>, Error> {
+    let mut obus = Vec::new();
+    while !data.is_empty() {
+        obus.push(
+            take_obu(&mut data).ok_or(Error::BadCodecHeader("truncated or malformed AV1 OBU"))?,
+        );
     }
-    out
+    Ok(obus)
+}
+
+fn take_obu<'a>(data: &mut &'a [u8]) -> Option<Obu<'a>> {
+    let h = *data.first()?;
+    if h & 0x81 != 0 {
+        return None;
+    }
+    let hlen = if h & 4 != 0 { 2 } else { 1 };
+    let (header, rest) = data.split_at_checked(hlen)?;
+    if header.get(1).is_some_and(|ext| ext & 7 != 0) {
+        return None;
+    }
+    let (size, len) = if h & 2 != 0 {
+        let (size, len) = leb128(rest)?;
+        (usize::try_from(size).ok()?, len)
+    } else {
+        (rest.len(), 0)
+    };
+    let (whole, rest) = data.split_at_checked(hlen.checked_add(len)?.checked_add(size)?)?;
+    *data = rest;
+    Some(Obu {
+        kind: (h >> 3) & 15,
+        whole,
+        header,
+        payload: &whole[hlen + len..],
+    })
+}
+
+pub fn check_key_payload(obus: &[Obu<'_>]) -> Result<(), Error> {
+    let present = obus
+        .iter()
+        .position(|o| matches!(o.kind, 3 | 6))
+        .is_some_and(|at| {
+            let frame = &obus[at];
+            if frame.kind == 6 {
+                frame.payload.len() > 1
+            } else {
+                !frame.payload.is_empty()
+                    && obus[at + 1..]
+                        .iter()
+                        .take_while(|o| !matches!(o.kind, 2 | 3 | 6))
+                        .any(|o| o.kind == 4 && !o.payload.is_empty())
+            }
+        });
+    present
+        .then_some(())
+        .ok_or(Error::BadCodecHeader("AV1 key has no frame payload"))
 }
 
 /// One AV1 temporal unit made into an MP4 sample: the sample data, and the sequence header OBU
@@ -80,15 +106,19 @@ pub struct TemporalUnit {
 /// Makes a temporal unit into a sample: temporal delimiters, padding and tile lists are left
 /// out, and an OBU written without its size field gets one.
 pub fn temporal_unit(data: &[u8]) -> TemporalUnit {
+    pack_obus(&obus(data))
+}
+
+pub(crate) fn pack_obus(obus: &[Obu<'_>]) -> TemporalUnit {
     let mut tu = TemporalUnit::default();
-    for o in obus(data) {
+    for o in obus {
         if matches!(
             o.kind,
             OBU_TEMPORAL_DELIMITER | OBU_REDUNDANT_FRAME_HEADER | OBU_PADDING | OBU_TILE_LIST
         ) {
             continue;
         }
-        let whole = sized(&o);
+        let whole = sized(o);
         if o.kind == OBU_SEQUENCE_HEADER && tu.sequence_header.is_none() {
             tu.sequence_header = Some(whole.clone());
         }

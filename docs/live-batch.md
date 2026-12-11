@@ -91,12 +91,14 @@ requested codec, decode through the last whole fragment before recovery, and com
 recovered end with the killed prefix. They use R15's compositor-stamped flash and
 render-clock click, with a 20 ms tolerance. A codec fallback fails that codec's evidence row.
 
-The HDR10 row uses the existing `hdr` scope and is skipped unless `-DesignHardware` is set.
-Select the codec rows from the regression phase alone for a focused run.
+Both HDR-scoped assertions are selected individually in R26. Without `-DesignHardware`,
+R26 records a skip for each before checking tools or audio endpoints. Select the codec rows
+from the regression phase alone for a focused run.
 
 ```powershell
 .\scripts\live-batch.ps1 -Phase regression -Only '*audio-live_codec_*' -DryRun
 .\scripts\live-batch.ps1 -Phase regression -Only '*live_codec_hdr10*' -DesignHardware -DryRun
+.\scripts\live-batch.ps1 -Phase r26 -Only '*hdr*','*a_real_wgc_display_frame_converts*' -DryRun
 ```
 
 ### Laptop through SSH

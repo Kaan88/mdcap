@@ -38,7 +38,7 @@ pub(super) use window::ticks as availability_ticks;
 const WORKER_EXIT_WAIT: Duration = Duration::from_millis(250);
 
 trait CapturePipeline {
-    fn start(&mut self) -> Result<(), Reason>;
+    fn start(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason>;
     fn admitting(&self) -> bool;
     fn step_wait(&self) -> Option<Duration> {
         Some(admission_wait(self.admitting()))
@@ -536,7 +536,7 @@ impl Session {
                 if self.admitted {
                     pipeline.resume(notify)?;
                 } else {
-                    pipeline.start()?;
+                    pipeline.start(notify)?;
                     self.admitted = true;
                 }
                 self.running = Some(selection);
@@ -719,7 +719,7 @@ impl Session {
         };
         let mut pipeline =
             Pipeline::prepare(target, options, recording, &self.hooks, prepared_window)?;
-        if let Some(warning) = pipeline.video_warning.take() {
+        for warning in pipeline.video_warnings.drain(..) {
             notify(WorkerEvent::VideoWarning(warning));
         }
         if matches!(target.source, PreparedSource::Window(_)) {

@@ -6,7 +6,11 @@ AV1 sample. The HEVC fixture combines `killed.header` (the MFT's Annex B paramet
 with the first IDR's payload, replacing the sample's four-byte NAL length with a start code.
 The fixtures contain the synthetic S4 test pattern. An ordinary test feeds both through
 the writer and recovery scanner, and parses the initial and rewritten video descriptions
-with `mp4parse-patched` for independent AV1 and HEVC sample-entry verification.
+with `mp4parse-patched` against pinned sequence and parameter-set bytes. With FFprobe
+available, both outputs decode to the same pinned PTS on the movie timeline.
+`main10-conflicting-vui.hevc` is a 64 × 64 black image encoded by FFmpeg/libx265 as
+Main10 with full range, BT.2020 primaries and matrix, and BT.709 transfer. The writer
+refuses its conflicting signal before emitting any MP4 initialization data.
 
 The public entry points are documented in `src/lib.rs`. The S4 tests used compressed output from the GeForce RTX 4070 Ti SUPER's three Media Foundation encoders and stereo output from Microsoft's AAC encoder. The recorder kept its own journal of timestamps and clean-point flags. The checks below compare the files with that journal, FFprobe, FFmpeg and the Media Foundation source reader. [Measured runs and reproduction command](../../spikes/s4-encoder/REPORT.md#muxer-against-the-real-encoder)
 

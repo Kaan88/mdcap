@@ -135,7 +135,7 @@ pub enum AudioDrop {
 /// Writes a fragmented MP4 from encoded samples; see the module doc.
 pub struct FragmentWriter {
     format: VideoFormat,
-    hevc_sets: [Vec<Vec<u8>>; 3],
+    hevc_sets: hevc::ParameterSets,
     av1_sequence: Option<Vec<u8>>,
     visible_size: Option<(u32, u32)>,
     audio_config: Option<Vec<u8>>,
@@ -340,23 +340,11 @@ impl FragmentWriter {
         if self.explicit_origin && dts < self.origin {
             return Err(Error::Malformed("video DTS precedes the recording origin"));
         }
-        if self.format.codec == Codec::Av1 {
-            // AV1-ISOBMFF 2.4 requires a sequence header before the first frame header
-            // in every sync sample.
-            if s.key
-                && av1::obus(s.data)
-                    .iter()
-                    .find(|o| matches!(o.kind, 1 | 3 | 6 | 7))
-                    .is_none_or(|o| o.kind != av1::OBU_SEQUENCE_HEADER)
-            {
-                return Err(Error::MissingParameterSets);
-            }
-        }
         let mut out = Vec::new();
         let data = if self.started {
-            self.convert(s.data)?.0
+            self.convert(s.data, s.key)?.0
         } else {
-            let (data, entry, w, h) = match self.convert(s.data) {
+            let (data, entry, w, h) = match self.convert(s.data, s.key) {
                 Ok((d, Some(cfg))) => {
                     let (kind, ckind) = match self.format.codec {
                         Codec::Av1 => (b"av01", b"av1C"),
@@ -845,10 +833,15 @@ type Config = (Vec<u8>, u32, u32);
 impl FragmentWriter {
     /// Extracts the sample and the initial decoder configuration. Later samples must
     /// remain compatible with the sample entry already written to disk.
-    fn convert(&mut self, data: &[u8]) -> Result<(Vec<u8>, Option<Config>), Error> {
+    fn convert(&mut self, data: &[u8], key: bool) -> Result<(Vec<u8>, Option<Config>), Error> {
         Ok(match self.format.codec {
             Codec::H264 => {
                 let au = avc::access_unit(data);
+                if let Some(colour) = self.format.colour.colour {
+                    for sps in &au.sps {
+                        colour.check_bitstream(avc::parse_sps(sps)?.colour)?;
+                    }
+                }
                 let cfg = if self.started || au.sps.is_empty() {
                     None
                 } else {
@@ -859,28 +852,50 @@ impl FragmentWriter {
             }
             Codec::Hevc => {
                 let au = hevc::access_unit(data);
-                let sets = [au.vps, au.sps, au.pps];
+                let mut sets = hevc::ParameterSets::default();
+                sets.merge(data)?;
                 let cfg = if self.started {
-                    if sets
-                        .iter()
-                        .zip(&self.hevc_sets)
-                        .any(|(sets, entry)| sets.iter().any(|set| !entry.contains(set)))
-                    {
+                    if !self.hevc_sets.contains(&sets) {
                         return Err(Error::BadCodecHeader(
                             "HEVC parameter sets changed after hvcC",
                         ));
                     }
+                    self.hevc_sets.active_sps(data)?;
                     None
                 } else {
-                    let [vps, sps, pps] = &sets;
-                    let (c, i) = hevc::config(vps, sps, pps)?;
+                    let active = sets.active_sps(data)?;
+                    if let Some(colour) = self.format.colour.colour {
+                        sets.check_colour(colour)?;
+                    }
+                    let configuration = sets.config(active)?;
                     self.hevc_sets = sets;
-                    Some((c, i.width, i.height))
+                    Some((configuration, active.width, active.height))
                 };
                 (au.sample, cfg)
             }
             Codec::Av1 => {
-                let tu = av1::temporal_unit(data);
+                let obus = av1::checked_obus(data)?;
+                if key {
+                    if obus
+                        .iter()
+                        .find(|o| matches!(o.kind, 1 | 3 | 6 | 7))
+                        .is_none_or(|o| o.kind != av1::OBU_SEQUENCE_HEADER)
+                    {
+                        return Err(Error::MissingParameterSets);
+                    }
+                    av1::check_key_payload(&obus)?;
+                }
+                let mut sequence = obus
+                    .iter()
+                    .filter(|obu| obu.kind == av1::OBU_SEQUENCE_HEADER);
+                if let Some(first) = sequence.next()
+                    && sequence.any(|obu| obu.payload != first.payload)
+                {
+                    return Err(Error::BadCodecHeader(
+                        "conflicting AV1 sequence headers in one sample",
+                    ));
+                }
+                let tu = av1::pack_obus(&obus);
                 let cfg = match tu.sequence_header {
                     Some(o) if self.started => {
                         if self.av1_sequence.as_ref() != Some(&o) {
@@ -893,20 +908,7 @@ impl FragmentWriter {
                     Some(o) => {
                         let (c, i) = av1::config(&o)?;
                         if let Some(colour) = self.format.colour.colour {
-                            let coded = i.colour;
-                            if coded.full_range != colour.full_range
-                                || [
-                                    (coded.primaries, colour.primaries),
-                                    (coded.transfer, colour.transfer),
-                                    (coded.matrix, colour.matrix),
-                                ]
-                                .into_iter()
-                                .any(|(coded, entry)| coded != 2 && coded != entry)
-                            {
-                                return Err(Error::BadCodecHeader(
-                                    "AV1 sequence colour differs from nclx",
-                                ));
-                            }
+                            colour.check_bitstream(Some(i.colour))?;
                         }
                         self.av1_sequence = Some(o);
                         Some((c, i.width, i.height))

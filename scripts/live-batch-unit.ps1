@@ -199,6 +199,25 @@ Assert-Equal $picked[0].Item 'mdcap-app-audio-live_r17_default_render_change_kee
 Assert-Equal $picked[1].Item 'low-disk' 'Only selects a specific disk stage'
 
 & {
+    $Only = @('r26/*hdr*', 'r26/*a_real_wgc_display_frame_converts*')
+    $DesignHardware = $false
+    $regression = $inventory
+    Assert-Equal @($regression | Where-Object Scope -eq 'hdr').Count 2 'two reference HDR assertions'
+    $plan = @(Get-BatchStagePlan @('r26') $regression $Only)
+    Assert-Equal $plan.Count 3 'R26 selects the HDR gate and both assertions'
+    $skips = [Collections.Generic.List[string]]::new()
+    function Add-BatchRow($Phase, $Item, $Status, $Reason, $Seconds) {
+        Assert-Equal $Status 'SKIPPED' 'HDR gate skips on laptop'
+        $skips.Add($Item)
+    }
+    function Invoke-BatchStage {}
+    function Get-BatchTool { throw 'HDR selection must skip before probing tools or endpoints' }
+    Invoke-R26
+    Assert-Equal ($skips -join ',') (($plan | ForEach-Object { $_.Item }) -join ',') 'each selected HDR row skips independently'
+}
+
+
+& {
     function Get-ItemProperty {
         [CmdletBinding()] param([string]$LiteralPath)
         switch -Wildcard ($LiteralPath) {

@@ -107,6 +107,10 @@ pub fn annex_b(units: &[&[u8]]) -> Vec<u8> {
 }
 
 pub fn h264_sps(w: u32, h: u32, high: bool) -> Vec<u8> {
+    h264_sps_with_transfer(w, h, high, None)
+}
+
+pub fn h264_sps_with_transfer(w: u32, h: u32, high: bool, transfer: Option<u8>) -> Vec<u8> {
     let mut b = BitW::default();
     b.bits(8, if high { 100 } else { 66 });
     b.bits(8, if high { 0 } else { 0xc0 });
@@ -138,7 +142,18 @@ pub fn h264_sps(w: u32, h: u32, high: bool) -> Vec<u8> {
     } else {
         b.bit(0);
     }
-    b.bit(0);
+    b.bit(u32::from(transfer.is_some()));
+    if let Some(transfer) = transfer {
+        b.bits(2, 0); // aspect and overscan absent
+        b.bit(1); // video signal type present
+        b.bits(3, 5);
+        b.bit(0); // limited range
+        b.bit(1); // colour description present
+        b.bits(8, 1);
+        b.bits(8, u64::from(transfer));
+        b.bits(8, 1);
+        b.bits(5, 0); // remaining optional VUI fields
+    }
     [vec![0x67], escape(&b.finish())].concat()
 }
 
@@ -179,7 +194,14 @@ pub fn hevc_sps(w: u32, h: u32, depth: u32) -> Vec<u8> {
     }
     b.ue(depth - 8);
     b.ue(depth - 8);
-    b.ue(4);
+    b.ue(4); // POC bits minus four
+    b.bit(0); // ordering info for the top sublayer
+    for _ in 0..9 {
+        b.ue(0);
+    } // ordering info and block sizes
+    b.bits(4, 0); // scaling lists, AMP, SAO, PCM
+    b.ue(0); // short-term reference sets
+    b.bits(4, 0); // long-term refs, temporal MVP, smoothing, VUI
     [vec![0x42, 0x01], escape(&b.finish())].concat()
 }
 
@@ -265,7 +287,15 @@ pub fn frames(codec: Codec, n: usize, gop: usize, fps: i64, ten: bool) -> Vec<Fr
                 (annex_b(&r), crate::avc::length_prefixed(&[&slice]))
             }
             Codec::Hevc => {
-                let slice = [vec![if key { 0x26 } else { 0x02 }, 0x01], body].concat();
+                let slice = [
+                    vec![
+                        if key { 0x26 } else { 0x02 },
+                        0x01,
+                        if key { 0xa0 } else { 0xc0 },
+                    ],
+                    body,
+                ]
+                .concat();
                 let mut u: Vec<Vec<u8>> = vec![vec![0x46, 0x01, 0x50]];
                 if key {
                     u.extend([

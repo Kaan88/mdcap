@@ -235,15 +235,21 @@ pub enum Reason {
         code: Option<i32>,
     },
     /// Free space fell below the recorder's floor. The recording ended normally and was kept.
-    DiskLow { free_bytes: u64 },
+    DiskLow {
+        free_bytes: u64,
+    },
     /// The capture target changed or closed.
     TargetClosed,
+    HdrModeChanged,
     /// The recorded window was minimized. The recording is paused until an explicit resume.
     TargetMinimized,
     /// The controls failed and no tray reattached before the grace period elapsed.
     ControlsUnavailable,
     /// The reason kind and raw payload fields reported by a newer recorder.
-    Unknown { kind: String, fields: Vec<String> },
+    Unknown {
+        kind: String,
+        fields: Vec<String>,
+    },
 }
 
 pub const MEDIA_FEATURE_PACK_REQUIRED: &str = "Media Feature Pack required";
@@ -261,7 +267,10 @@ impl Reason {
     pub fn is_stop_notice(&self) -> bool {
         matches!(
             self,
-            Self::DiskLow { .. } | Self::TargetClosed | Self::ControlsUnavailable
+            Self::DiskLow { .. }
+                | Self::TargetClosed
+                | Self::HdrModeChanged
+                | Self::ControlsUnavailable
         )
     }
 
@@ -270,6 +279,7 @@ impl Reason {
             self,
             Self::DiskLow { .. }
                 | Self::TargetClosed
+                | Self::HdrModeChanged
                 | Self::TargetMinimized
                 | Self::ControlsUnavailable
         )
@@ -414,6 +424,7 @@ pub enum WorkerEvent {
     },
     /// The capture target changed or closed. Stops the recording and keeps the prefix.
     TargetClosed,
+    HdrModeChanged,
     /// The window became minimized, hidden or cloaked. Requires an explicit Resume.
     TargetMinimized,
     /// Stop and keep the take after the controls grace period expires.
@@ -952,6 +963,7 @@ impl Recorder {
                 Ok(Some(self.stop_with(Reason::DiskLow { free_bytes })))
             }
             TargetClosed if is_active(phase) => Ok(Some(self.stop_with(Reason::TargetClosed))),
+            HdrModeChanged if is_active(phase) => Ok(Some(self.stop_with(Reason::HdrModeChanged))),
             ControlsUnavailableStop if is_active(phase) => {
                 Ok(Some(self.stop_with(Reason::ControlsUnavailable)))
             }
@@ -976,7 +988,13 @@ impl Recorder {
                 Ok(None)
             }
             VideoWarning(detail) if self.options.is_some() => {
-                self.status.video_warning = Some(detail);
+                let warning = self.status.video_warning.get_or_insert_with(String::new);
+                if !warning.split(" | ").any(|old| old == detail) {
+                    if !warning.is_empty() {
+                        warning.push_str(" | ");
+                    }
+                    warning.push_str(&detail);
+                }
                 Ok(None)
             }
             SoundWarning(detail) if self.options.is_some() => {
@@ -995,6 +1013,7 @@ impl Recorder {
             }
             DiskLow { .. }
             | TargetClosed
+            | HdrModeChanged
             | TargetMinimized
             | ControlsUnavailableStop
             | SoundLevel(_)

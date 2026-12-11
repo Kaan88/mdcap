@@ -738,6 +738,9 @@ mod tests {
                     for v in [c[0], c[1], c[2], 1.] {
                         data.extend_from_slice(&half(v));
                     }
+                } else if format == DXGI_FORMAT_R10G10B10A2_UNORM {
+                    let [r, g, b] = c.map(|v| (v * 1023.).round() as u32);
+                    data.extend_from_slice(&(r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes());
                 } else {
                     for v in [c[2], c[1], c[0], 1.] {
                         data.push((v * 255. + 0.5) as u8);
@@ -941,25 +944,41 @@ mod tests {
             }
             Err(error) => panic!("{error}"),
         };
-        // Black, 80 nits and 1,000 nits expressed in scRGB, then in limited-range PQ.
-        for (linear, code) in [(0., 64u16), (1., 490), (12.5, 723)] {
-            let s = source(&dev, DXGI_FORMAT_R16G16B16A16_FLOAT, 64, 64, |_, _| {
-                [linear; 3]
-            });
-            let a = conv.convert_texture(&s.0, s.1, s.2, white(80.)).unwrap();
-            let b = conv.convert_texture(&s.0, s.1, s.2, white(240.)).unwrap();
-            for frame in [a, b] {
+        // References use BT.709/BT.2020 chromaticities with D65, ST 2084, and
+        // H.273 limited-range Y'CbCr (64–940 luma, 64–960 chroma).
+        let sc_rgb = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let pq = DXGI_FORMAT_R10G10B10A2_UNORM;
+        for (format, rgb, codes) in [
+            (sc_rgb, [0.; 3], [64, 512, 512]),
+            (sc_rgb, [1.; 3], [490, 512, 512]),
+            (sc_rgb, [12.5; 3], [723, 512, 512]),
+            (sc_rgb, [1., 0., 0.], [325, 448, 598]),
+            (sc_rgb, [0., 1., 0.], [450, 432, 476]),
+            (sc_rgb, [0., 0., 1.], [226, 650, 535]),
+            (pq, [1., 0., 0.], [294, 387, 960]),
+            (pq, [0., 1., 0.], [658, 189, 100]),
+            (pq, [0., 0., 1.], [116, 960, 476]),
+        ] {
+            let s = source(&dev, format, 64, 64, |_, _| rgb);
+            for nits in [80., 240.] {
+                let frame = conv.convert_texture(&s.0, s.1, s.2, white(nits)).unwrap();
                 let p = read_planes(&dev, &ctx, &frame, DXGI_FORMAT_P010);
-                for &word in p.y.as_chunks::<2>().0 {
+                let check = |word, code| {
                     let word = u16::from_le_bytes(word);
                     assert_eq!(word & 63, 0);
                     assert!(
                         (word >> 6).abs_diff(code) <= 1,
-                        "luma {} vs {code}",
+                        "{rgb:?}: code {} vs {code}",
                         word >> 6
                     );
+                };
+                for &word in p.y.as_chunks::<2>().0 {
+                    check(word, codes[0]);
                 }
-                assert!(p.uv.as_chunks::<2>().0.iter().all(|&word| word == [0, 128]));
+                for words in p.uv.as_chunks::<4>().0 {
+                    check([words[0], words[1]], codes[1]);
+                    check([words[2], words[3]], codes[2]);
+                }
             }
         }
     }
