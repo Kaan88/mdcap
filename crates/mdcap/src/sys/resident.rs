@@ -589,6 +589,10 @@ struct ModalService(HWND);
 
 thread_local! {
     static MODAL_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// How many of the resident's own message boxes are open (they can nest).
+    static BOXES_OPEN: Cell<u32> = const { Cell::new(0) };
+    /// Whether the log already says that an editor waits for the open box.
+    static BOX_WAIT_LOGGED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One more modal loop runs; whether the timer must be started.
@@ -1316,11 +1320,14 @@ impl App {
     ///
     /// One decision for the resident's own editor launches, for the completion helper's
     /// question and for a main window that wants to show itself: free exactly when Record
-    /// itself would be free to start, and no request is waiting to be served.
+    /// itself would be free to start, no request is waiting to be served, and the resident
+    /// has no message box of its own open: an editor that came to the front then would
+    /// cover a question the user is still to answer.
     fn editor_free(&self) -> bool {
         let queued = REQUESTS.with_borrow(|requests| !requests.is_empty());
         !queued
             && !QUITTING.get()
+            && BOXES_OPEN.get() == 0
             && self.recording.action(self.record_edge()) == RecordAction::Start
     }
 
@@ -1342,6 +1349,11 @@ impl App {
                 self.recording_notice(crate::take::UNREACHABLE);
             }
             self.recontact(now);
+        }
+        // Said once per box. The line reaches the file only through the service step, so it
+        // also shows that the step runs inside the box's message loop.
+        if BOXES_OPEN.get() > 0 && !BOX_WAIT_LOGGED.replace(true) {
+            self.log.line(EDITOR_WAITS_FOR_BOX);
         }
         false
     }
@@ -1940,6 +1952,10 @@ impl Resident {
     }
 }
 
+/// The log line when an editor is held back by the resident's open message box. The live
+/// batch reads it.
+const EDITOR_WAITS_FOR_BOX: &str = "editor: waiting for the open message box";
+
 /// The log line for a press of Record. `scripts/live-batch-product-record.ps1` reads it.
 fn record_key_line(source: &str, action: RecordAction) -> String {
     format!("{source}: record key: {}", action_word(action))
@@ -2008,9 +2024,22 @@ unsafe fn fill(menu: HMENU, items: &[Item]) {
 }
 
 /// A native message box owned by our window; the button pressed.
+///
+/// While the box is open no editor is admitted (see [`App::editor_free`]): a main window
+/// coming to the front would cover a question the user has not answered. The editors wait
+/// and are looked at again by the service step, which keeps running inside the box's loop.
 fn ask(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    struct Open;
+    impl Drop for Open {
+        fn drop(&mut self) {
+            BOXES_OPEN.set(BOXES_OPEN.get().saturating_sub(1));
+            BOX_WAIT_LOGGED.set(false);
+        }
+    }
     let (t, c) = (wide(text), wide("mdcap"));
     let _service = ModalService::start(hwnd);
+    BOXES_OPEN.set(BOXES_OPEN.get() + 1);
+    let _open = Open;
     // SAFETY: strings outlive the call; the app is not borrowed while the box runs its loop.
     unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), style) }
 }
@@ -2864,6 +2893,30 @@ mod tests {
             pick_dispatched_line(&Mode::RecordLastRegion.to_text()),
             "record: pick dispatched (record-last-region)"
         );
+    }
+
+    #[test]
+    fn no_editor_is_admitted_while_the_resident_has_a_message_box_open() {
+        let mut app = ready_standby();
+        app.instance = Some(format!("box-open-{}", std::process::id()));
+        assert!(app.editor_question());
+        // The box opens (as `ask` counts it): every editor waits, and the log says so once.
+        BOXES_OPEN.set(1);
+        assert!(!app.editor_free());
+        assert!(!app.editor_question());
+        assert!(BOX_WAIT_LOGGED.get());
+        assert!(!app.editor_question());
+        // A queued editor is not started either.
+        app.start_role(Role::Editor("a".into()));
+        app.open_pending_editor();
+        assert_eq!(app.pending_editors.len(), 1);
+        // The box closes: the same question is answered yes and the queue drains.
+        BOXES_OPEN.set(0);
+        BOX_WAIT_LOGGED.set(false);
+        assert!(app.editor_question());
+        app.open_pending_editor();
+        assert!(app.pending_editors.is_empty());
+        assert_eq!(EDITOR_WAITS_FOR_BOX, "editor: waiting for the open message box");
     }
 
     #[test]

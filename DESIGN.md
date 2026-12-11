@@ -894,7 +894,9 @@ annotation objects and crop-edit controls below describe later work. A repair st
 temporary files in the library's `tmp` directory (dead ones there are removed by file identity
 once a minute old), reuses the backup of an earlier failed attempt on the same journal, and
 never brings a capture back: a damaged deletion record is written again and the title bar says
-the capture stays deleted. Such a capture is still listed until then, so the repair first asks,
+the capture stays deleted. Nor does it ever decide that a capture is not starred: a damaged
+`starred` record is read as a star (a star is what protects a capture from cleaning), the repair
+writes that star out, and the title bar says which captures are kept starred. Such a capture is still listed until then, so the repair first asks,
 naming the captures, and writes nothing without a yes; until the user agrees their files stay,
 because the library's cleaning removes only what the journal says is gone. The recorder's identity
 block is readable by the same user only and writable by nobody else.
@@ -1020,7 +1022,8 @@ process alive five seconds after it went silent: a recorder closes its pipe befo
 so one that is merely exiting ends the take without any notice. With no process that can be verified, the
 notice says how to end the recorder in Task Manager instead. Editors that wait for the desktop
 are queued, not replaced, and started one at a time. An editor may open exactly when Record would
-start. The model reads no clock and
+start and the resident has no message box of its own open: a main window that came to the front
+then would cover a question the user has not answered, so it waits until the box is closed. The model reads no clock and
 does no I/O; it is tested against a simulated recorder whose snapshots and picker lines arrive
 late, reordered across the two channels, or never.
 

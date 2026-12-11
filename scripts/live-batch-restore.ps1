@@ -1,4 +1,28 @@
-. (Join-Path $PSScriptRoot 'live-batch-product-profile.ps1')
+# The profile journal's functions. The remote host side loads this file alone, for disk
+# cleanup only, and never restores a profile.
+$productProfile = Join-Path $PSScriptRoot 'live-batch-product-profile.ps1'
+if ([IO.File]::Exists($productProfile)) { . $productProfile }
+
+# End what the run journalled as started and is still running, each by its process id and
+# creation time. The worker does this itself; the remote launcher's host side calls it again
+# with administrator rights when the run is finished, for anything the limited worker could
+# not end. Returns one line per process ended.
+function Stop-BatchJournalledProcesses([string]$RunDirectory) {
+    foreach ($name in 'restore.json', 'restored.json') {
+        $journal = Join-Path $RunDirectory $name
+        if (![IO.File]::Exists($journal)) { continue }
+        $state = [IO.File]::ReadAllText($journal) | ConvertFrom-Json
+        $product = $state.PSObject.Properties['Product']
+        if (!$product -or !$product.Value) { continue }
+        foreach ($process in @($product.Value.Processes)) {
+            $id = [uint32]$process.ProcessId
+            $created = [long]$process.Created
+            if (![LiveBatchInput]::IsProcess($id, $created)) { continue }
+            [LiveBatchInput]::Terminate($id, $created)
+            "Ended leftover $($process.Role) process $id."
+        }
+    }
+}
 
 function Assert-PlainBatchPath([string]$Path) {
     # A journal scopes cleanup by name. Reject any existing reparse point on that path.

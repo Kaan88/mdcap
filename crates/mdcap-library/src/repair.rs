@@ -45,6 +45,10 @@ pub enum Repair {
         /// Captures whose deletion record was among the unreadable lines. Their deletion was
         /// written again: they stay deleted instead of coming back.
         kept_deleted: Vec<CaptureId>,
+        /// Captures whose star record was among the unreadable lines. Whether they were
+        /// starred cannot be known, so they are kept starred: a star protects a capture
+        /// from cleaning, and a repair never decides that a capture has none.
+        kept_starred: Vec<CaptureId>,
     },
     /// Nothing was written. The repair would delete these captures, which the library still
     /// lists: their deletion record is among the unreadable lines, and a repair writes it
@@ -182,6 +186,7 @@ fn repair_journal_with(
         backup,
         dropped: before.damaged,
         kept_deleted: repaired.deleted,
+        kept_starred: repaired.starred,
     })
 }
 
@@ -765,6 +770,51 @@ mod tests {
             "the repair resurrected a deleted capture"
         );
         assert_eq!(after.highest_id, Some(CaptureId::new(2, 0)));
+        assert_eq!(repair_journal(&root, &[]).unwrap(), Repair::Clean);
+    }
+
+    #[test]
+    fn a_damaged_star_stays_a_star_through_the_repair() {
+        let root = temp_root("starred");
+        let starred = journal::encode(&Record::Starred {
+            id: CaptureId::new(1, 0),
+            starred: true,
+            extra: vec![],
+        });
+        // Capture 1 was starred; the record is torn inside its checksum.
+        let text = format!(
+            "{}{}{}{}\n",
+            journal::header(),
+            journal::encode(&created(1)),
+            journal::encode(&created(2)),
+            &starred[..starred.len() - 5],
+        );
+        fs::write(root.join("journal.txt"), &text).unwrap();
+        // Before the repair the library already reads it as starred.
+        let before = journal::replay(&text);
+        assert!(before.get(CaptureId::new(1, 0)).unwrap().starred);
+        let Repair::Repaired {
+            dropped,
+            kept_starred,
+            kept_deleted,
+            ..
+        } = repair_journal(&root, &[]).unwrap()
+        else {
+            panic!("the journal was damaged");
+        };
+        assert_eq!(dropped, 1);
+        assert!(kept_deleted.is_empty());
+        assert_eq!(kept_starred, [CaptureId::new(1, 0)]);
+        // The repaired journal is clean and still says starred: the repair did not turn the
+        // doubt into an unstarred capture that cleaning could remove.
+        let after = journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
+        assert_eq!(after.damaged, 0);
+        assert!(after.star_assumed.is_empty());
+        assert!(
+            after.get(CaptureId::new(1, 0)).unwrap().starred,
+            "the repair unstarred a capture whose star record was damaged"
+        );
+        assert!(!after.get(CaptureId::new(2, 0)).unwrap().starred);
         assert_eq!(repair_journal(&root, &[]).unwrap(), Repair::Clean);
     }
 }

@@ -844,6 +844,59 @@ fn a_damaged_deletion_never_brings_the_capture_back() {
     assert_eq!(again.text, fixed.text);
 }
 
+#[test]
+fn a_damaged_star_is_read_as_starred_and_a_repair_keeps_it_so() {
+    let star = |n: u64, starred: bool| {
+        encode(&Record::Starred {
+            id: id(n),
+            starred,
+            extra: vec![],
+        })
+    };
+    // Capture 1's star record is torn; capture 2 was unstarred by an intact record after a
+    // torn one; capture 3 was never starred.
+    let text = format!(
+        "{}{}{}{}{}\n{}\n{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&created(3, CaptureKind::Screenshot)),
+        after_id(&star(1, true)),
+        after_id(&star(2, true)),
+        star(2, false),
+    );
+    let before = replay(&text);
+    assert_eq!(before.damaged, 2);
+    // Doubt is read towards keeping: starred, and named as assumed.
+    assert!(before.get(id(1)).unwrap().starred);
+    assert!(before.star_assumed.contains(&id(1)));
+    // A later intact record settles it; no doubt is left.
+    assert!(!before.get(id(2)).unwrap().starred);
+    assert!(!before.star_assumed.contains(&id(2)));
+    assert!(!before.get(id(3)).unwrap().starred);
+    // It casts no doubt on the pixels.
+    assert!(before.uncertain.is_empty());
+
+    let fixed = repair(&text);
+    assert_eq!(fixed.dropped, 2);
+    assert_eq!(fixed.starred, vec![id(1)]);
+    let after = replay(&fixed.text);
+    assert_eq!(after.damaged, 0);
+    assert!(after.star_assumed.is_empty());
+    // The clean journal must not read as "not starred".
+    assert!(
+        after.get(id(1)).unwrap().starred,
+        "the repair turned a damaged star into a definite unstarred capture"
+    );
+    assert!(!after.get(id(2)).unwrap().starred);
+    assert_eq!(after.captures, before.captures);
+    // Whatever the torn line would have said, even a readable "false" with a torn checksum.
+    let torn_false = &star(3, false)[..star(3, false).len() - 4];
+    let doubt = replay(&format!("{}{torn_false}\n", fixed.text));
+    assert!(doubt.get(id(3)).unwrap().starred);
+    assert_eq!(doubt.star_assumed.len(), 1);
+}
+
 /// A record torn right after its id's tab: the word and the whole id are readable.
 fn after_id(line: &str) -> &str {
     let word = line.find('\t').unwrap();

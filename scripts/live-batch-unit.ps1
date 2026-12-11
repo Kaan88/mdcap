@@ -836,6 +836,72 @@ try {
         Assert-Equal ((Get-BatchMdcapData).Path) (Join-Path $env:LOCALAPPDATA 'mdcap') 'the journalled folder is the per-user data folder'
     }
     & {
+        # Run B on the laptop: a helper the run had already closed was still openable (a
+        # handle to it was held), and ending it again was refused with "access denied".
+        # An exited process is not running, and ending it is not an error.
+        $start = New-Object Diagnostics.ProcessStartInfo
+        $start.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $start.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 120"'
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $gone = [Diagnostics.Process]::Start($start)
+        $live = [Diagnostics.Process]::Start($start)
+        $other = [Diagnostics.Process]::Start($start)
+        try {
+            $goneCreated = [LiveBatchInput]::Created([uint32]$gone.Id)
+            $liveCreated = [LiveBatchInput]::Created([uint32]$live.Id)
+            $otherCreated = [LiveBatchInput]::Created([uint32]$other.Id)
+            Assert-Equal ([LiveBatchInput]::IsProcess([uint32]$gone.Id, $goneCreated)) $true 'a running process is itself'
+            $gone.Kill()
+            [void]$gone.WaitForExit(10000)
+            # $gone is still held, so the exited process can still be opened.
+            Assert-Equal ([LiveBatchInput]::Created([uint32]$gone.Id)) $goneCreated 'an exited process that is still held keeps its identity'
+            Assert-Equal ([LiveBatchInput]::IsProcess([uint32]$gone.Id, $goneCreated)) $false 'an exited process is not running'
+            [LiveBatchInput]::Terminate([uint32]$gone.Id, $goneCreated)
+            $run = Join-Path $scratch 'leftovers'
+            [void][IO.Directory]::CreateDirectory($run)
+            $journalled = @{ Version = 1; Product = @{ Processes = @(
+                @{ Role = 'helper-window'; ProcessId = [string]$gone.Id; Created = [string]$goneCreated }
+                @{ Role = 'main-window'; ProcessId = [string]$live.Id; Created = [string]$liveCreated }
+                @{ Role = 'recorder'; ProcessId = [string]$other.Id; Created = [string]($otherCreated + 1) }
+            ) } }
+            [IO.File]::WriteAllText((Join-Path $run 'restored.json'), ($journalled | ConvertTo-Json -Depth 6))
+            $ended = @(Stop-BatchJournalledProcesses $run)
+            Assert-Equal ($ended -join '|') "Ended leftover main-window process $($live.Id)." 'only the journalled process that still runs is ended'
+            Assert-Equal ($live.WaitForExit(10000)) $true 'the leftover is gone'
+            Assert-Equal ($other.HasExited) $false 'a process with another creation time is never touched'
+            Assert-Equal (@(Stop-BatchJournalledProcesses $run).Count) 0 'a second pass finds nothing'
+            Assert-Equal (@(Stop-BatchJournalledProcesses (Join-Path $scratch 'no-run')).Count) 0 'no journal, nothing to do'
+            [LiveBatchTree]::Remove($run)
+        } finally {
+            foreach ($process in $gone, $live, $other) {
+                try { if (!$process.HasExited) { $process.Kill() } } catch { }
+                $process.Dispose()
+            }
+        }
+    }
+    & {
+        # The nested-modal case: the editor waits for the box, and the box's button is
+        # clicked through the same verified path as every other click.
+        $drive = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'live-batch-product-drive.ps1') -Raw
+        $from = $drive.IndexOf('function Invoke-ProductNestedCase')
+        $case = $drive.Substring($from, $drive.IndexOf('function Test-ProductTakeShown') - $from)
+        Assert-Equal ($case -match "editor: waiting for the open message box\$") $true 'the case waits for the resident line'
+        Assert-Equal ($case.IndexOf('Test-ProductTakeShown') -lt $case.IndexOf('Invoke-ProductDialogButton')) $true 'the take must not be shown before Cancel'
+        Assert-Equal ($case.IndexOf('Invoke-ProductDialogButton') -lt $case.LastIndexOf('Wait-ProductMainWindowSelection')) $true 'the editor is awaited after Cancel'
+        $resident = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'crates\mdcap\src\sys\resident.rs') -Raw
+        Assert-Equal ($resident.Contains('"editor: waiting for the open message box"')) $true 'the resident writes the line the case reads'
+        $hostScript = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'live-batch-remote-host.ps1') -Raw
+        Assert-Equal ($hostScript -match 'Stop-BatchJournalledProcesses') $true 'the host ends what the worker could not'
+        # The host loads the restore script alone; it must load without the profile script.
+        $alone = Join-Path $scratch 'host-alone'
+        [void][IO.Directory]::CreateDirectory($alone)
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'live-batch-restore.ps1') -Destination (Join-Path $alone 'host-restore.ps1')
+        $loaded = & { . (Join-Path $alone 'host-restore.ps1'); [bool](Get-Command Stop-BatchJournalledProcesses -ErrorAction SilentlyContinue) }
+        Assert-Equal $loaded $true 'the restore script loads on the host without the profile script'
+        [LiveBatchTree]::Remove($alone)
+    }
+    & {
         # The limited worker must not try to delete its own task: it cannot, and the error
         # looked like a leftover task. The host removes it.
         $worker = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'live-batch-task.ps1') -Raw

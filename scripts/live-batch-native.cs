@@ -693,14 +693,24 @@ public static class LiveBatchInput {
     }
     public static string ClassName(IntPtr hwnd) { return ClassOf(hwnd); }
     /// Whether this id is still the process with this creation time.
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+
+    // Whether the process with this id and creation time is still running. A process that
+    // has exited stays openable for as long as anyone holds a handle to it, with its
+    // creation time intact; it is not running, and ending it again is refused by Windows
+    // with "access denied". So an exited process counts as gone here.
     public static bool IsProcess(uint processId, long created) {
         IntPtr process = OpenProcess(0x1000, false, processId);
         if (process == IntPtr.Zero) return false;
         try {
             long actual, exited, kernel, user;
             if (!GetProcessTimes(process, out actual, out exited, out kernel, out user)) return false;
-            return actual == created;
+            return actual == created && !Exited(process);
         } finally { CloseHandle(process); }
+    }
+    static bool Exited(IntPtr process) {
+        uint code;
+        return GetExitCodeProcess(process, out code) && code != 259; // STILL_ACTIVE
     }
 
     static void Send(Input input, string what) {
@@ -868,9 +878,14 @@ public static class LiveBatchInput {
     public static void Resume(uint processId, long created) {
         Identified(processId, created, 0x0800, "resume", NtResumeProcess);
     }
+    // End the identified process. One that has already exited, or exits while this runs, is
+    // success: TerminateProcess answers "access denied" for it, which is not a failure to end.
     public static void Terminate(uint processId, long created) {
+        if (!IsProcess(processId, created)) return;
         Identified(processId, created, 0x0001, "end", delegate(IntPtr process) {
-            return TerminateProcess(process, 1) ? 0 : Marshal.GetLastWin32Error();
+            if (Exited(process) || TerminateProcess(process, 1)) return 0;
+            int error = Marshal.GetLastWin32Error();
+            return Exited(process) ? 0 : error;
         });
     }
 }

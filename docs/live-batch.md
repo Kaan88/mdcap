@@ -187,7 +187,7 @@ is; a mode without a registered row fails the stage with the rows it found.
 | `cancel` | Tray Record; Escape | `Done(Cancelled)`, no recording, no copy |
 | `back-to-back` | Two tray takes; the second starts as soon as the menu offers Record | Two IDs, two copies; the window opened for the first take shows the second (`selected=` status file) |
 | `quick-double-press` | Record hotkey twice, 150 ms apart; 14 s wait | One start, a Stop decision, `Done(Cancelled)`, no recording and no notice |
-| `nested-modal` | Hotkey take; tray menu → the Windows keys item, whose message box is left open; bar Stop; then Cancel in the box | The take finishes and the editor shows it while the box is still open |
+| `nested-modal` | Hotkey take; tray menu → the Windows keys item, whose message box is left open; bar Stop; then Cancel in the box | The take finishes with the box open; the resident log says `editor: waiting for the open message box` (written by the service step inside the box's loop) and no main window shows the take; after Cancel the editor shows it. mdcap does not put a window over its own unanswered box |
 | `open-mdcap` | Tray menu → Open mdcap | Exactly one main window of the library |
 | `end-recording` | Hotkey take; the recorder is suspended (`NtSuspendProcess` on the process found by executable, arguments, library and session, and checked by creation time); Record hotkey; End recording → No; End recording → Yes | No End item before the notice; the "not responding" notice; No leaves the recorder alive; Yes ends it; `record: ended recorder pid`, `recording recovery: started`; the tray menu gains "Open recovered recording"; the take's clip decodes |
 

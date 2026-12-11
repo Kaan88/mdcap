@@ -2352,7 +2352,14 @@ impl Shell {
                 backup,
                 dropped,
                 kept_deleted,
+                kept_starred,
             }) => {
+                // A damaged star is never read as "not starred": say that it was kept.
+                let starred = match kept_starred.len() {
+                    0 => String::new(),
+                    1 => String::from(" 1 capture whose star was damaged is kept starred."),
+                    n => format!(" {n} captures whose star was damaged are kept starred."),
+                };
                 // A damaged deletion is never undone by a repair: say that it was kept.
                 let deleted = match kept_deleted.len() {
                     0 => String::new(),
@@ -2360,7 +2367,7 @@ impl Shell {
                     n => format!(" {n} captures whose deletion was damaged stay deleted."),
                 };
                 Some(format!(
-                    "Library repaired: {dropped} damaged journal records removed.{deleted} \
+                    "Library repaired: {dropped} damaged journal records removed.{deleted}{starred} \
                      The journal as it was is kept as {}.",
                     backup.file_name().unwrap_or_default().to_string_lossy()
                 ))
@@ -5868,6 +5875,47 @@ pub(crate) mod tests {
             panic!("the confirmed repair did not run");
         };
         assert_eq!(kept_deleted, [CaptureId::new(1, 0)]);
+        // The Repair action on a library whose star record is damaged: one click, and the
+        // capture is still starred afterwards, which the title bar says.
+        let root = std::env::temp_dir().join(format!(
+            "mdcap-repair-consent-star-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let created = journal::encode(&Record::Created {
+            id: CaptureId::new(1, 0),
+            time_ms: 1,
+            kind: CaptureKind::Screenshot,
+            width: 3,
+            height: 2,
+            app: String::new(),
+            title: String::from("starred shot"),
+            taken: "gdi-sdr".into(),
+            extra: vec![],
+        });
+        std::fs::write(
+            root.join("journal.txt"),
+            format!(
+                "{}{created}starred\t{}\ttrue\t00\n",
+                journal::header(),
+                CaptureId::new(1, 0).to_text()
+            ),
+        )
+        .unwrap();
+        let done = repair_with_consent(&root, |_| panic!("a star needs no question"));
+        let note = Shell::repair_note(&done.as_ref().map(Clone::clone).map_err(|e| e.to_string()));
+        let Ok(Repair::Repaired { kept_starred, .. }) = done else {
+            panic!("the repair did not run");
+        };
+        assert_eq!(kept_starred, [CaptureId::new(1, 0)]);
+        assert!(
+            note.unwrap()
+                .contains("1 capture whose star was damaged is kept starred.")
+        );
+        let after = journal::replay(&std::fs::read_to_string(root.join("journal.txt")).unwrap());
+        assert_eq!(after.damaged, 0);
+        assert!(after.captures[0].starred, "Repair left a damaged star unstarred");
         // The question lists what it is about and says what No means.
         let many: Vec<_> = (1..=11).map(|n| capture(n, "")).collect();
         let question = keep_deleted_question(&many);
@@ -5884,15 +5932,18 @@ pub(crate) mod tests {
             backup: PathBuf::from("C:\\lib\\journal-damaged-7.txt"),
             dropped: 2,
             kept_deleted: vec![],
+            kept_starred: vec![],
         }))
         .unwrap();
-        assert!(!note.contains("deleted"));
+        assert!(!note.contains("deleted") && !note.contains("starred"));
         let kept = Shell::repair_note(&Ok(Repair::Repaired {
             backup: PathBuf::from("C:\\lib\\journal-damaged-7.txt"),
             dropped: 2,
             kept_deleted: vec![CaptureId::new(1, 0)],
+            kept_starred: vec![CaptureId::new(2, 0), CaptureId::new(3, 0)],
         }))
         .unwrap();
+        assert!(kept.contains("2 captures whose star was damaged are kept starred."));
         assert!(kept.contains("1 capture whose deletion was damaged stays deleted."));
         assert!(note.starts_with("Library repaired: 2 damaged journal records removed."));
         assert!(note.contains("journal-damaged-7.txt") && !note.contains("C:\\lib"));

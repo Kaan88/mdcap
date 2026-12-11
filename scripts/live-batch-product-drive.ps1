@@ -327,8 +327,8 @@ function Get-ProductRecordCases {
             Steps = 'Press the Record hotkey twice quickly while the picker is open and nothing is selected. Wait fifteen seconds.'
             Drive = 'SendInput the Record hotkey twice 150 ms apart; wait 14 s for a notice that must not come.' }
         @{ Name = 'nested-modal'; Kind = 'nested'; Count = 1; Route = 'hotkey'; Mode = 'record'; Target = 'region'; Stop = 'bar'
-            Steps = 'Start a take. Open the tray menu, choose the Windows screenshot keys item and leave its message box open. Stop with the bar, wait for the editor, then answer Cancel.'
-            Drive = 'Hotkey take; tray menu, click the Windows keys item; with its message box open click the bar Stop and wait for the editor; click Cancel.' }
+            Steps = 'Start a take. Open the tray menu, choose the Windows screenshot keys item and leave its message box open. Stop with the bar. The editor must wait while the box is open. Answer Cancel; the editor then opens.'
+            Drive = 'Hotkey take; tray menu, click the Windows keys item; with its message box open click the bar Stop; the take finishes, the resident logs that the editor waits for the box and no window shows the take; click Cancel; the editor shows the take.' }
         @{ Name = 'open-mdcap'; Kind = 'open'; Count = 0
             Steps = 'Choose Open mdcap in the tray menu.'
             Drive = 'Open the tray menu, click Open mdcap; exactly one main window of the library stays.' }
@@ -848,17 +848,37 @@ function Invoke-ProductNestedCase($Driver, $Case, [int]$Standby, [string]$Journa
     $at = Get-ProductRectCenter $keys.Left $keys.Top $keys.Right $keys.Bottom
     Send-ProductClick $at.X $at.Y "$($Case.Name): click on the Windows keys item" (Get-ProductMenuExpect $Driver $menu.Window "the tray menu's Windows keys item")
     $dialog = Wait-ProductDialog $Driver $Case.Name
+    $held = $false
     try {
+        $skip = @(Get-Content -LiteralPath $Driver.Log).Count
         Invoke-ProductBarControl $running.Bar $running.ProcessId 'stop' "$($Case.Name) stop with the message box open"
         Wait-ProductFinished $Journal $Before 1 $Case.Name
         $id = @(Get-ProductRecordJournal $Journal | Where-Object { $_[0] -eq 'created' -and $_[3] -eq 'recording' -and $_[1] -notin $Before })[-1][1]
-        # The automatic editor opens while the box is still up: the resident's service step
-        # keeps running inside the box's message loop.
-        [void](Wait-ProductMainWindowSelection $Driver.SessionId $Driver.App $Driver.Library $id 30000)
-        if (![LiveBatchInput]::Exists($dialog)) { throw "$($Case.Name): the message box closed by itself before the editor opened." }
+        # mdcap does not put a main window over its own unanswered message box: the editor
+        # of the finished take waits. The resident says so in its log, and that line reaches
+        # the file only through its service step, which therefore runs inside the box's
+        # message loop.
+        [void](Wait-ProductLog $Driver $skip 'editor: waiting for the open message box$' "$($Case.Name): the editor waiting for the message box" 30000)
+        Start-Sleep -Seconds 3
+        if (![LiveBatchInput]::Exists($dialog)) { throw "$($Case.Name): the message box closed by itself." }
+        if (Test-ProductTakeShown $Driver $id) { throw "$($Case.Name): a main window showed the take while the message box was still open." }
+        $held = $true
     } finally {
+        # Nothing of mdcap's came over the box, so its button is still the window at its
+        # point; the click is verified like every other and is refused otherwise.
         if ([LiveBatchInput]::Exists($dialog)) { Invoke-ProductDialogButton $Driver $dialog 2 "$($Case.Name) Cancel" }
     }
+    if ($held) {
+        [void](Wait-ProductMainWindowSelection $Driver.SessionId $Driver.App $Driver.Library $id 30000)
+    }
+}
+
+# Whether any main window of the library says it shows this capture.
+function Test-ProductTakeShown($Driver, [string]$Id) {
+    foreach ($window in @(Get-ProductMainWindows $Driver.SessionId $Driver.App $Driver.Library)) {
+        if ((Get-ProductMainWindowSelection $Driver.Library $window.ProcessId) -ceq $Id) { return $true }
+    }
+    return $false
 }
 
 function Invoke-ProductOpenCase($Driver, $Case) {
