@@ -100,10 +100,23 @@ struct Stalled {
     inputs: Arc<AtomicU32>,
 }
 
-/// An H.264 transform that returns each input as a key picture at its own time.
-#[derive(Default)]
+/// A transform that returns each input as a key picture at its own time.
 struct KeyPerInput {
+    /// The encoded key it returns for every input.
+    key: Vec<u8>,
     ready: VecDeque<EncodedFrame>,
+    /// Every call that submits to the transform or takes from it.
+    used: Arc<AtomicU32>,
+}
+
+impl KeyPerInput {
+    fn h264(used: &Arc<AtomicU32>) -> Self {
+        Self {
+            key: [HEADER, IDR].concat(),
+            ready: VecDeque::new(),
+            used: used.clone(),
+        }
+    }
 }
 
 impl VideoEncoder for Stalled {
@@ -166,6 +179,7 @@ impl VideoEncoder for KeyPerInput {
     }
 
     fn poll(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), EncoderError> {
+        self.used.fetch_add(1, Ordering::AcqRel);
         out.extend(self.ready.drain(..));
         Ok(())
     }
@@ -188,7 +202,7 @@ impl VideoEncoder for KeyPerInput {
     ) -> Result<Submit, EncoderError> {
         self.poll(out)?;
         self.ready.push_back(EncodedFrame {
-            data: [HEADER, IDR].concat(),
+            data: self.key.clone(),
             time,
             key: true,
             key_requested: key,
@@ -296,6 +310,7 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
     // The sound capture runs from here on, through the whole of the preparation.
     let (sound, gates) = audio::clocked_audio(clock);
     let av1_inputs = Arc::new(AtomicU32::new(0));
+    let h264_used = Arc::new(AtomicU32::new(0));
     let mut opened = Vec::new();
 
     let preparing = audio::qpc(clock);
@@ -313,45 +328,17 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
         || Ok(Some(sound)),
         &recording,
         &fail::Hooks::default(),
+        // The production opening of the video path. Only the transforms are stand-ins:
+        // H.264 answers every input, the other codecs take input and never answer.
         |source, options, colour| {
-            opened.push(options.codec);
-            let converter = Converter::with_hdr10(
-                source.device(),
-                source.context(),
-                SIZE.0,
-                SIZE.1,
-                2,
-                options.hdr10,
-            )
-            .map_err(VideoStartError::Convert)?;
-            let format = VideoFormat {
-                codec: match options.codec {
-                    RecordingCodec::Av1 => Codec::Av1,
-                    RecordingCodec::Hevc => Codec::Hevc,
-                    RecordingCodec::H264 => Codec::H264,
-                },
-                colour,
-            };
-            if options.codec != RecordingCodec::H264 {
-                // The production wait, with its production deadline, on a transform that
-                // takes input for all of it and never answers.
-                let picture = converter
-                    .startup_texture()
-                    .map_err(VideoStartError::Convert)?;
-                first_key(
-                    &mut Stalled {
+            open_video(source, options, colour, |_, options| {
+                opened.push(options.codec);
+                Ok(match options.codec {
+                    RecordingCodec::H264 => Box::new(KeyPerInput::h264(&h264_used)),
+                    _ => Box::new(Stalled {
                         inputs: av1_inputs.clone(),
-                    },
-                    &picture,
-                    Duration::from_nanos(1_000_000_000 / u64::from(options.fps)),
-                    SETTLE_DEADLINE,
-                    |_| unreachable!("the stalled transform returns nothing"),
-                )?;
-            }
-            Ok(VideoPath {
-                converter,
-                encoder: Box::new(KeyPerInput::default()),
-                format,
+                    }),
+                })
             })
         },
     )
@@ -360,7 +347,8 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
 
     let deadline = SETTLE_DEADLINE.as_nanos() as i64 / 100;
     if codec == RecordingCodec::H264 {
-        // No codec check of any kind stands between H.264 and its gate.
+        // No codec check of any kind stands between H.264 and its gate: one transform
+        // is opened, once, and nothing is asked of it before the take starts.
         assert_eq!(opened, [RecordingCodec::H264]);
         assert!(settled - preparing < deadline, "{}", settled - preparing);
         assert_eq!(av1_inputs.load(Ordering::Acquire), 0);
@@ -368,6 +356,7 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
     } else {
         // The codec was serviced for its whole deadline and then gave way to H.264, with
         // the reason for the bar.
+        // H.264 is not checked as the fallback either: it is opened and left alone.
         assert_eq!(opened, [codec, RecordingCodec::H264]);
         assert!(settled - preparing >= deadline, "{}", settled - preparing);
         assert!(settled - preparing < 3 * deadline, "the wait is bounded");
@@ -377,6 +366,11 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
             [format!("{} first picture timed out · H.264", codec.name())]
         );
     }
+    assert_eq!(
+        h264_used.load(Ordering::Acquire),
+        0,
+        "H.264 was probed before the take started"
+    );
     // Nothing of the take exists yet. `StartReady`, and with it Running, follow only now.
     assert!(gates.lock().unwrap().is_empty(), "no sound gate");
     assert_eq!(*started.lock().unwrap(), None, "the capture is not started");
@@ -471,4 +465,164 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
     );
     drop(file);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// AV1 and HEVC are proven on a transform of their own. The recording gets a second,
+/// fresh transform that nothing was asked of.
+#[test]
+fn a_codec_that_settles_records_on_a_fresh_transform() {
+    let clock = Clock::new().unwrap();
+    let (device, context) = testing::device().expect("a Direct3D 11 device");
+    let picture = testing::picture(&device, SIZE.0, SIZE.1).unwrap();
+    let source = TimedSource {
+        device,
+        context,
+        picture,
+        clock,
+        next: None,
+        first_after: Duration::ZERO,
+        border: BorderOutcome::default(),
+        started: Arc::default(),
+        delivered: Arc::default(),
+    };
+    let mut options = EncoderOptions::new(SIZE.0, SIZE.1, 60);
+    options.codec = RecordingCodec::Av1;
+    let uses: Vec<Arc<AtomicU32>> = Vec::new();
+    let uses = std::cell::RefCell::new(uses);
+    let key = include_bytes!("../../../mdcap-mux/tests/fixtures/s4-nvidia-av1-key.obu");
+    let colour = ColourBoxes {
+        colour: Some(Colour::desktop_sdr()),
+        ..Default::default()
+    };
+    let path = open_video(&source, &options, colour, |_, options| {
+        assert_eq!(options.codec, RecordingCodec::Av1);
+        let used = Arc::new(AtomicU32::new(0));
+        uses.borrow_mut().push(used.clone());
+        Ok(Box::new(KeyPerInput {
+            key: key.to_vec(),
+            ready: VecDeque::new(),
+            used,
+        }))
+    })
+    .unwrap();
+    assert_eq!(path.format.codec, Codec::Av1);
+    let uses = uses.into_inner();
+    assert_eq!(uses.len(), 2, "a probe and the recording transform");
+    assert!(uses[0].load(Ordering::Acquire) > 0, "the probe was run");
+    assert_eq!(uses[1].load(Ordering::Acquire), 0);
+    assert_eq!(*source.started.lock().unwrap(), None);
+    // A key the take's writer would refuse does not settle the codec.
+    let refused = open_video(&source, &options, colour, |_, _| {
+        Ok(Box::new(KeyPerInput {
+            key: key[..key.len() - 40].to_vec(),
+            ready: VecDeque::new(),
+            used: Arc::default(),
+        }))
+    });
+    assert!(matches!(refused, Err(VideoStartError::Bitstream(_))));
+}
+
+/// A Keep HDR request that ends up as an SDR take is an SDR take: nothing watches the
+/// display's HDR mode, so a mode change cannot stop it.
+#[test]
+fn a_keep_hdr_request_that_records_sdr_does_not_watch_the_hdr_mode() {
+    let hdr = ColourBoxes {
+        colour: Some(Colour::hdr10()),
+        ..Default::default()
+    };
+    let snapshots = [
+        // HDR display, HEVC cannot start: H.264 SDR.
+        Ok(HdrSnapshot {
+            hdr_mode: true,
+            colour: Ok(Some(hdr)),
+        }),
+        // The display is in SDR mode, or its metadata cannot be used.
+        Ok(HdrSnapshot {
+            hdr_mode: false,
+            colour: Ok(None),
+        }),
+        Ok(HdrSnapshot {
+            hdr_mode: true,
+            colour: Err(SourceError::GeometryChanged),
+        }),
+    ];
+    for (index, snapshot) in snapshots.into_iter().enumerate() {
+        let root = scratch(&format!("keep-hdr-sdr-{index}"));
+        let options = Options {
+            codec: RecordingCodec::Hevc,
+            keep_hdr: true,
+            countdown: false,
+            ..Options::default()
+        };
+        let recording = reserve(
+            &root,
+            None,
+            Rect::new(0, 0, SIZE.0 as i32, SIZE.1 as i32),
+            options,
+            mdcap_capture::Source::default(),
+        )
+        .unwrap();
+        let clock = Clock::new().unwrap();
+        let (device, context) = testing::device().expect("a Direct3D 11 device");
+        let picture = testing::picture(&device, SIZE.0, SIZE.1).unwrap();
+        let source = TimedSource {
+            device,
+            context,
+            picture,
+            clock,
+            next: None,
+            first_after: Duration::ZERO,
+            border: BorderOutcome::default(),
+            started: Arc::default(),
+            delivered: Arc::default(),
+        };
+        let probed = Arc::new(AtomicU32::new(0));
+        let asked = probed.clone();
+        let keep_hdr = KeepHdr::from_snapshot(
+            snapshot,
+            Box::new(move || {
+                asked.fetch_add(1, Ordering::AcqRel);
+                Some(false)
+            }),
+        );
+        let wanted_hdr = keep_hdr.colour.is_some();
+        let used = Arc::new(AtomicU32::new(0));
+        let mut opened = Vec::new();
+        let pipeline = Pipeline::with_source(
+            SourceSetup {
+                source: Box::new(source),
+                display_capture: true,
+                refresh: 60,
+                white: 1.0,
+                watched: None,
+                keep_hdr: Some(keep_hdr),
+            },
+            options,
+            clock,
+            || Ok(None),
+            &recording,
+            &fail::Hooks::default(),
+            |source, options, colour| {
+                opened.push((options.codec, options.hdr10));
+                open_video(source, options, colour, |_, options| match options.codec {
+                    RecordingCodec::H264 => Ok(Box::new(KeyPerInput::h264(&used)) as _),
+                    codec => Err(EncoderError::NoEncoder(codec)),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            opened,
+            [
+                (RecordingCodec::Hevc, wanted_hdr),
+                (RecordingCodec::H264, false)
+            ]
+        );
+        assert!(pipeline.display.is_none(), "case {index}: an HDR watch");
+        // The watch would sample once a second.
+        thread::sleep(Duration::from_millis(1200));
+        assert_eq!(probed.load(Ordering::Acquire), 0, "case {index}");
+        drop(Box::new(pipeline).into_output().close(&mut |_| {}, true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

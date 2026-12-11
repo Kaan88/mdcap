@@ -24,10 +24,9 @@
 //! releases its sample, independently of when the encoded output arrives.
 
 use mdcap_model::recording::Codec;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::LUID;
@@ -37,7 +36,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIAdapter, IDXGIDevice,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
@@ -469,11 +468,16 @@ impl Drop for MfLife {
     }
 }
 
-fn adapter(device: &ID3D11Device) -> Result<IDXGIAdapter, EncoderError> {
+/// The adapter of a D3D11 device.
+fn adapter_luid(device: &ID3D11Device) -> Result<LUID, EncoderError> {
     // SAFETY: Read-only queries on a live device.
     unsafe {
         let dxgi: IDXGIDevice = device.cast().map_err(stage("DXGI device"))?;
-        dxgi.GetAdapter().map_err(stage("DXGI adapter"))
+        let adapter = dxgi.GetAdapter().map_err(stage("DXGI adapter"))?;
+        Ok(adapter
+            .GetDesc()
+            .map_err(stage("Adapter description"))?
+            .AdapterLuid)
     }
 }
 
@@ -485,59 +489,17 @@ pub(crate) fn subtype(codec: Codec) -> GUID {
     }
 }
 
-type AdapterCodec = (u32, i32, i64, Codec);
-static CAPABILITIES: LazyLock<Mutex<HashMap<AdapterCodec, bool>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn adapter_codec(
-    adapter: &IDXGIAdapter,
+/// Whether the adapter of `device` registers a hardware encoder for `codec` right now.
+/// Nothing is remembered: every call and every opening enumerates again, so an answer
+/// from one moment (a driver being replaced, a device that just arrived) cannot make a
+/// codec unavailable later. Raster, rate, depth and streaming are negotiated on opening.
+pub fn hardware_encoder_registered(
+    device: &ID3D11Device,
     codec: Codec,
-) -> Result<(LUID, Option<AdapterCodec>), EncoderError> {
-    // SAFETY: Read-only queries on the capture adapter. WDDM reports its package version
-    // through IDXGIDevice. Without a version, enumerate without caching.
-    unsafe {
-        let luid = adapter
-            .GetDesc()
-            .map_err(stage("Adapter description"))?
-            .AdapterLuid;
-        let key = adapter
-            .CheckInterfaceSupport(&IDXGIDevice::IID)
-            .ok()
-            .map(|version| (luid.LowPart, luid.HighPart, version, codec));
-        Ok((luid, key))
-    }
-}
-
-fn cached_capability(key: Option<AdapterCodec>) -> Option<bool> {
-    key.and_then(|key| {
-        CAPABILITIES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .copied()
-    })
-}
-
-fn cache_capability(key: Option<AdapterCodec>, found: bool) {
-    if let Some(key) = key {
-        CAPABILITIES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, found);
-    }
-}
-
-/// Hardware registration on this adapter. Raster, rate, input depth and streaming
-/// are negotiated with a fresh transform when opening a recording.
-pub fn probe_encoder(device: &ID3D11Device, codec: Codec) -> Result<bool, EncoderError> {
-    let (luid, key) = adapter_codec(&adapter(device)?, codec)?;
-    if let Some(found) = cached_capability(key) {
-        return Ok(found);
-    }
+) -> Result<bool, EncoderError> {
+    let luid = adapter_luid(device)?;
     let _mf = MfLife::start()?;
-    let found = !hardware_encoders(luid, codec)?.is_empty();
-    cache_capability(key, found);
-    Ok(found)
+    Ok(!hardware_encoders(luid, codec)?.is_empty())
 }
 
 /// The hardware encoders of one adapter, best first. Media Foundation must be started.
@@ -585,8 +547,8 @@ fn hardware_encoders(luid: LUID, codec: Codec) -> Result<Vec<IMFActivate>, Encod
 enum ColourRequest {
     /// The file's own signalling in the media types and the codec controls.
     Signalled,
-    /// The media types of the H.264-only recorder: BT.709 transfer and no codec transfer
-    /// control. The NV12 samples are the same. The muxer writes the H.264 colour description.
+    /// The media types of the H.264-only recorder: BT.709 transfer. The NV12 samples are
+    /// the same. The muxer writes the H.264 colour description.
     Legacy,
 }
 
@@ -928,11 +890,7 @@ fn packet(
             if let Some(level) = level {
                 let (sps, _) = parameter_sets(&data);
                 let sps = sps.ok_or(EncoderError::MissingParameterSets(time))?;
-                if matches!(sps[1], 44 | 66 | 77 | 88 | 100 | 110 | 122 | 244) {
-                    verify_h264_format(Some(u32::from(sps[1])), Some(u32::from(sps[3])), level)?;
-                }
-                // For an extension profile, keep relying on media-type negotiation. The
-                // muxer preserves the original SPS when its colour edit cannot be verified.
+                verify_h264_format(Some(u32::from(sps[1])), Some(u32::from(sps[3])), level)?;
             }
             Ok((data, true))
         }
@@ -1071,15 +1029,18 @@ impl Encoder {
     }
 
     fn open(device: &ID3D11Device, o: &EncoderOptions, level: u32) -> Result<Self, EncoderError> {
-        let (luid, key) = adapter_codec(&adapter(device)?, o.codec)?;
-        if cached_capability(key) == Some(false) {
-            return Err(EncoderError::NoEncoder(o.codec));
-        }
         let mf = Rc::new(MfLife::start()?);
-        let candidates = hardware_encoders(luid, o.codec)?;
-        cache_capability(key, !candidates.is_empty());
+        let candidates = hardware_encoders(adapter_luid(device)?, o.codec)?;
+        // H.264 opens the adapter's first encoder and no other, as it always has. Its one
+        // difference is the order of colour requests in `negotiate`. AV1 and HEVC may try
+        // every registered encoder: their failure is only a fallback to H.264.
+        let tried = if o.codec == Codec::H264 {
+            1
+        } else {
+            candidates.len()
+        };
         let mut failure = EncoderError::NoEncoder(o.codec);
-        for activate in candidates {
+        for activate in candidates.into_iter().take(tried) {
             let opened = negotiate(colour_requests(o), |colour| {
                 Self::activate(device, o, level, activate.clone(), mf.clone(), colour)
                     .map_err(|error| classify_failure(error, device_removed(device)))
@@ -1136,9 +1097,11 @@ impl Encoder {
                 .map_err(shut)?;
             let api: ICodecAPI = mft.cast().map_err(stage("Codec API")).map_err(shut)?;
             let configure = || -> Result<InputSamples, EncoderError> {
-                if !o.hdr10 && colour == ColourRequest::Signalled {
+                if !o.hdr10 && o.codec != Codec::H264 {
                     // Some encoders expose transfer controls in addition to the media type.
-                    // The emitted SPS or sequence header is still checked against the file.
+                    // The emitted sequence header is still checked against the file. H.264
+                    // gets no such control: the muxer writes its SPS colour, and its
+                    // transform is configured as it always was.
                     let srgb = eAVEncVideoColorTransferFunction_22_8bit_sRGB.0 as u32;
                     for key in [
                         CODECAPI_AVEncVideoInputColorTransferFunction,
@@ -2173,7 +2136,7 @@ mod tests {
         for (profile, level, mismatch) in [
             (100, 41, None),
             (100, 42, None),
-            (118, 42, None), // extension SPS is passed through to the muxer
+            (118, 42, Some("H.264 profile")),
             (77, 41, Some("H.264 profile")),
             (100, 40, Some("H.264 level")),
         ] {

@@ -891,24 +891,24 @@ impl FragmentWriter {
             subset_sps,
             alternative_transfer,
         } = avc::recording_access_unit(data, &mut self.avc_logged_fallback);
-        // A preferred transfer function in an SEI now says sRGB. The file's colour box may
-        // stand only where every statement in the bitstream agrees with it.
-        let agrees = |colour: &entry::Colour| {
-            !alternative_transfer || colour.transfer == u16::from(avc::SRGB_TRANSFER)
-        };
+        // The pixels are sRGB coded. The file's colour box says so, and it stands only
+        // where every SPS was rewritten to say the same. An SPS that had to be kept as
+        // the encoder wrote it may say BT.709 or nothing: the file then states no colour
+        // of its own, and never the encoder's description of sRGB-coded pixels. A
+        // preferred transfer function in an SEI was made to say sRGB (see `avc`).
+        let srgb = entry::Colour::desktop_sdr();
+        debug_assert!(!alternative_transfer || srgb.transfer == u16::from(avc::SRGB_TRANSFER));
         // The subset SPS can carry its own extension VUI. Keep it intact and let the
         // bitstream describe the colour rather than assuming the base SPS covers it.
         let colour = if subset_sps {
             None
         } else {
-            sps_colour(&au.sps).filter(agrees)
+            sps_colour(&au.sps).filter(|colour| *colour == srgb)
         };
         if self.started {
             let sets_changed =
                 (!au.sps.is_empty() || subset_sps) && colour != self.format.colour.colour;
-            if (sets_changed || !self.format.colour.colour.as_ref().is_none_or(agrees))
-                && let Some(offset) = self.avc_colr_offset.take()
-            {
+            if sets_changed && let Some(offset) = self.avc_colr_offset.take() {
                 // The init segment is already on disk. Retire its colour box before any
                 // sample with a different or unknown SPS colour can become durable.
                 let entry = &mut self.movie.tracks[0].entry;

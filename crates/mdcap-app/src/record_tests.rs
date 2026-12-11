@@ -1891,11 +1891,18 @@ impl MediaTake {
                 frame_rate: FrameRate::Fps30,
                 cursor: false,
                 countdown: false,
+                // The forced fallback asks for a codec that then cannot start.
+                codec: if fault == Some(video::InjectedFault::SlowCodecFallback) {
+                    mdcap_model::recording::Codec::Hevc
+                } else {
+                    Options::default().codec
+                },
                 sound: if matches!(
                     fault,
                     Some(
                         video::InjectedFault::InvalidAudioConfig
                             | video::InjectedFault::FinalAudioFailure
+                            | video::InjectedFault::SlowCodecFallback
                     )
                 ) {
                     mdcap_model::recording::Sound::System
@@ -2960,6 +2967,66 @@ fn live_an_encoder_without_an_initial_idr_fails_instead_of_discarding() {
     assert_eq!(done.durable.end_100ns, 0);
     drop(take.host);
     std::fs::remove_dir_all(take.root).unwrap();
+}
+
+/// A forced codec fallback on the real capture, encoder and sound path: HEVC is asked
+/// for and cannot start on any machine, so the take has to be H.264 with the reason on
+/// the bar from its first Running status, and sound and picture from the one gate.
+#[test]
+#[ignore = "requires a Windows desktop, a default audio endpoint and hardware H.264"]
+fn live_forced_codec_fallback_records_h264_with_sound_from_the_gate() {
+    use mdcap_mux::movie::{Kind, to_100ns};
+
+    let mut take = MediaTake::start(
+        Some(live_fault_display()),
+        Some(video::InjectedFault::SlowCodecFallback),
+    );
+    let running = take.drive(|s, _| matches!(s.phase, Phase::Running | Phase::Failed));
+    assert_eq!(running.phase, Phase::Running, "{running:?}");
+    assert_eq!(
+        running.video_warning.as_deref(),
+        Some("HEVC first picture timed out · H.264")
+    );
+    assert_eq!(running.durable, Default::default());
+    take.drive(|s, _| s.durable.end_100ns >= 30_000_000 || s.phase == Phase::Failed);
+    take.stop();
+    let done = take.settled();
+    assert_eq!(done.phase, Phase::Finished, "{done:?}");
+    assert_eq!(
+        done.video_warning.as_deref(),
+        Some("HEVC first picture timed out · H.264")
+    );
+    assert_eq!(done.sound_warning, None);
+    // One clip and no second file.
+    let media: Vec<_> = files(&take.root)
+        .into_iter()
+        .filter(|path| {
+            path.ends_with(mdcap_library::PART_FILE) || path.ends_with(mdcap_library::CLIP_FILE)
+        })
+        .collect();
+    assert_eq!(media.len(), 1, "{media:?}");
+    let movie = take.movie();
+    let picture = movie.video().unwrap();
+    assert_eq!(&picture.entry[4..8], b"avc3");
+    let sound = movie
+        .tracks
+        .iter()
+        .find(|track| track.kind == Kind::Audio)
+        .expect("sound track");
+    // The sound starts on the gate with the picture's timeline and runs to its end,
+    // block after block.
+    assert_eq!(sound.samples[0].time, 0);
+    assert!(
+        sound
+            .samples
+            .windows(2)
+            .all(|pair| pair[1].time == pair[0].time + u64::from(pair[0].duration))
+    );
+    let tick = to_100ns(1, picture.timescale);
+    assert!(to_100ns(sound.end(), sound.timescale) >= picture.end_100ns() - tick);
+    assert!(picture.end_100ns() as u64 >= 30_000_000);
+    assert!(to_100ns(picture.samples[0].time, picture.timescale) < 5_000_000);
+    take.complete();
 }
 
 #[test]

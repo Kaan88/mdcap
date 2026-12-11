@@ -245,7 +245,17 @@ impl Pipeline {
             },
             recording,
             hooks,
-            open_video,
+            |source, options, colour| {
+                #[cfg(test)]
+                if options.codec != RecordingCodec::H264
+                    && hooks.has_fault(fail::InjectedFault::SlowCodecFallback)
+                {
+                    return Err(VideoStartError::NoPicture);
+                }
+                open_video(source, options, colour, |device, options| {
+                    Encoder::new(device, options).map(|encoder| Box::new(encoder) as _)
+                })
+            },
         )
     }
 
@@ -287,7 +297,7 @@ impl Pipeline {
             .filter_map(|hdr| hdr.warning)
             .map(str::to_owned)
             .collect();
-        let (video, _, fallback) = choose_video(requested, |options| {
+        let (video, settled, fallback) = choose_video(requested, |options| {
             let colour = hdr_colour
                 .filter(|_| options.hdr10)
                 .unwrap_or_else(sdr_colour);
@@ -324,7 +334,12 @@ impl Pipeline {
         .and_then(|mux| mux.with_nominal_frame_duration((HNS_PER_SEC / u64::from(fps)) as i64))
         .map_err(|e| diagnostic("prepare MP4", e))?
         .with_visible_size(visible.0, visible.1);
-        let hdr_probe = keep_hdr.map(|hdr| (hdr.probe, hdr.mode));
+        // The HDR mode is watched only by a take that records HDR. A Keep HDR request
+        // that ended up as SDR, for the display's sake or the codec's, is an SDR take
+        // like any other: it follows the SDR white level and keeps recording.
+        let hdr_probe = keep_hdr
+            .filter(|_| settled.hdr10)
+            .map(|hdr| (hdr.probe, hdr.mode));
         let display = if watched.is_some() || hdr_probe.is_some() {
             Some(
                 DisplayWatch::start(watched, hdr_probe)
@@ -1190,10 +1205,15 @@ fn sdr_colour() -> ColourBoxes {
 /// nothing more, as it always was. AV1 and HEVC first have to return a usable key picture
 /// from a transform of their own. The recording then starts on a fresh transform with
 /// nothing in flight, so its first picture is requested as a key exactly as for H.264.
-fn open_video(
+/// `open_encoder` opens one transform. The recorder passes the hardware encoder.
+pub(super) fn open_video(
     source: &dyn CaptureSource,
     options: &EncoderOptions,
     colour: ColourBoxes,
+    mut open_encoder: impl FnMut(
+        &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        &EncoderOptions,
+    ) -> Result<RecordingEncoder, EncoderError>,
 ) -> Result<VideoPath, VideoStartError> {
     let (width, height) = source.size();
     let converter = Converter::with_hdr10(
@@ -1205,7 +1225,7 @@ fn open_video(
         options.hdr10,
     )
     .map_err(VideoStartError::Convert)?;
-    let open = || Encoder::new(source.device(), options).map_err(VideoStartError::Encoder);
+    let mut open = || open_encoder(source.device(), options).map_err(VideoStartError::Encoder);
     let format = VideoFormat {
         codec: match options.codec {
             RecordingCodec::Av1 => Codec::Av1,
@@ -1220,7 +1240,7 @@ fn open_video(
             .startup_texture()
             .map_err(VideoStartError::Convert)?;
         first_key(
-            &mut probe,
+            &mut *probe,
             &picture,
             Duration::from_nanos(1_000_000_000 / u64::from(options.fps)),
             SETTLE_DEADLINE,
@@ -1229,7 +1249,7 @@ fn open_video(
     }
     Ok(VideoPath {
         converter,
-        encoder: Box::new(open()?),
+        encoder: open()?,
         format,
     })
 }
@@ -1395,8 +1415,7 @@ mod tests {
             })),
             (Some(hdr), None, Some(true))
         );
-        // SDR at the reading: recorded as SDR against an SDR baseline, so a display that
-        // enters HDR during preparation is a change the watch reports.
+        // SDR at the reading: an SDR take, whose HDR mode is not watched at all.
         assert_eq!(
             plan(Ok(HdrSnapshot {
                 hdr_mode: false,

@@ -394,8 +394,11 @@ gate, the bar's time and the file still start only after the codec is settled.
 
 A driver that refuses a media type carrying the sRGB transfer function does not cost
 H.264: the encoder is negotiated again on a fresh transform with the media types of the
-H.264-only recorder (BT.709 transfer, no codec transfer control). The NV12 samples are the
-same and the muxer writes the colour description of the SPS either way.
+H.264-only recorder (BT.709 transfer). The NV12 samples are the same and the muxer writes
+the colour description of the SPS either way. Apart from that order of colour requests,
+H.264 is opened as it always was: the adapter's first encoder only, no codec transfer
+control, and the first key's SPS checked for High profile and the level. Encoder
+registration is enumerated on every opening and never cached.
 
 The current picker reads its saved choices from `record-choices.txt` in the library root.
 Set `codec=av1`, `codec=hevc`, or `codec=h264`, and `keep_hdr=on` or `keep_hdr=off`.
@@ -412,8 +415,10 @@ values are panel limits. Computing content light levels would require measuring 
 A display in SDR mode or without readable mastering data uses the SDR path with its own
 bar warning. The colour to record, that warning and the mode a later change is measured
 against all come from one reading of the display, so a switch during preparation is seen
-as a change. On any Keep HDR take, a detected HDR-mode change stops admission and finishes
-through the normal safe stop. The bar reports why. SDR retains the desktop's sRGB code values
+as a change. On a take that records HDR, a detected HDR-mode change stops admission and
+finishes through the normal safe stop. A Keep HDR request that ended up as an SDR take
+(the display in SDR mode, unusable metadata, or the codec falling back to H.264) is not
+watched for it: it follows the SDR white level and keeps recording, like any SDR take. The bar reports why. SDR retains the desktop's sRGB code values
 and asks Media Foundation to signal sRGB with limited-range BT.709 primaries and matrix.
 An explicit colour conflict blocks AV1 or HEVC publication. H.264 and BGRA8 followed-window
 targets reject Keep HDR with a specific message.
@@ -424,7 +429,9 @@ and [HDR10 metadata fields](https://learn.microsoft.com/en-us/windows/win32/api/
 The H.264 muxer validates the SPS syntax and rewrites the video signal description. All other
 SPS syntax bits, PPS bytes and picture data are preserved. It uses `avc3` for the in-band
 sets and writes the same SPS to `avcC`. When a syntax check fails, it logs the fallback and
-keeps the encoder SPS. MP4 colour follows a known, shared SPS description when available.
+keeps the encoder SPS. The `colr` box says sRGB and is written only when every SPS was
+rewritten to say the same. With an SPS that had to be kept, the file states no colour of
+its own: the encoder's BT.709 is never written over sRGB-coded pixels.
 When a later SPS conflicts with the initial colour tag, the disk worker durably retires
 that tag before writing affected sample data. Recovery and progressive rewriting preserve
 the result. The tag is written only by a writer whose consumer applies such edits
@@ -433,8 +440,7 @@ returned bytes gets no `colr` box, so none can go stale.
 
 An alternative_transfer_characteristics SEI names the transfer function a decoder should
 prefer over the VUI. In recorded H.264 it is made to say sRGB along with the SPS, and an
-SEI unit that cannot be read whole is left out of the sample. Where the SPS could not be
-rewritten, the `colr` box stays only if the SEI agrees with it. In HEVC, and in H.264
+SEI unit that cannot be read whole is left out of the sample. In HEVC, and in H.264
 outside the recorder's sRGB path, such a message that contradicts the file is a colour
 conflict and an unreadable SEI is an error: at startup that is a fallback with its reason. [In-band AVC parameter sets](https://www.w3.org/TR/mse-byte-stream-format-isobmff/).
 

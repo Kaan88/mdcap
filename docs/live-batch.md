@@ -317,12 +317,24 @@ and the folder that ordinary `mdcap-app` starts create there, and nothing else.
 | `audio::live_codec_h264` | H.264 hardware MFT | Finished MP4, then a 60-second take killed during recording. |
 | `audio::live_codec_hdr10` | Reference desktop with HDR on and HEVC Main10 and 10-bit AV1 MFTs | FFprobe checks both codecs for 10-bit PQ/BT.2020. The MP4 is checked for `colr`, `mdcv` and `clli`. |
 
-The three SDR rows require FFmpeg, FFprobe, and one active render endpoint. They assert the
-requested codec, decode through the last whole fragment before recovery, and compare the
+The three SDR rows require FFmpeg, FFprobe, and one active render endpoint. The AV1 and
+HEVC rows first ask the capture adapter whether it registers that hardware encoder and
+print a `SKIP:` line when it does not (a GTX 1060 has HEVC and no AV1), which the batch
+records as skipped. When the encoder is there and the take still falls back, the row
+checks the fallback instead of failing: the reason on the bar names the codec and H.264,
+and the take is held to every check below as an H.264 take, sound included. The rows read
+the `colr` box (`nclx` 1/13/1, limited range) and the colour in the stored parameter sets
+from the file itself, besides FFprobe's view. They assert the
+codec recorded, decode through the last whole fragment before recovery, and compare the
 recovered end with the killed prefix. The decoded pictures of the killed file, of its
 whole-fragment prefix and of the recovered clip have to be the same hashes in the same
 order. They use R15's compositor-stamped flash and
-render-clock click, with a 20 ms tolerance. A codec fallback fails that codec's evidence row.
+render-clock click, with a 20 ms tolerance.
+
+`record::tests::live_forced_codec_fallback_records_h264_with_sound_from_the_gate` forces the
+fallback on any machine: HEVC is requested and its startup is made to fail inside the
+recorder. The take has to report Running with the reason already on the bar, and leave one
+H.264 clip whose sound starts on the gate and runs to the end of the picture.
 
 Both HDR-scoped assertions are selected individually in R26. Without `-DesignHardware`,
 R26 records a skip for each before checking tools or audio endpoints. Select the codec rows

@@ -1791,6 +1791,18 @@ fn forced_half_capacity_cut_matches_the_full_index() {
 
 #[test]
 fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_output() {
+    s4_prefix_and_progressive(false);
+}
+
+/// The same files through FFprobe: both decode to the pinned presentation times. It fails
+/// when FFprobe cannot be run. The live batch lists it with that tool.
+#[test]
+#[ignore = "requires ffprobe on PATH"]
+fn ffprobe_reads_the_s4_killed_prefix_and_progressive_output_at_the_same_times() {
+    s4_prefix_and_progressive(true);
+}
+
+fn s4_prefix_and_progressive(external: bool) {
     use mp4parse::{CodecType, SampleEntry, VideoCodecSpecific};
     use std::io::Cursor;
 
@@ -1885,7 +1897,9 @@ fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_
             .assemble(&file)
             .unwrap();
         inspect(&progressive);
-        check_external_movie_pts(&file, &progressive);
+        if external {
+            check_external_movie_pts(&file, &progressive);
+        }
         assert_eq!(
             crate::reader::read_index(&mut Cursor::new(&progressive))
                 .unwrap()
@@ -1940,16 +1954,11 @@ fn configuration_changes_cannot_invalidate_the_flushed_sample_entry() {
 fn check_external_movie_pts(prefix: &[u8], progressive: &[u8]) {
     use std::{ffi::OsString, process::Command};
 
-    // Keep the structural test runnable on hosts without FFprobe.
+    // This check never passes by not running: without FFprobe it fails.
     let exe = std::env::var_os("MDCAP_TEST_FFPROBE").unwrap_or_else(|| OsString::from("ffprobe"));
     match Command::new(&exe).arg("-version").output() {
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && std::env::var_os("MDCAP_TEST_FFPROBE").is_none() =>
-        {
-            return;
-        }
-        result => assert!(result.unwrap().status.success()),
+        Ok(output) if output.status.success() => {}
+        other => panic!("this test requires ffprobe (MDCAP_TEST_FFPROBE or the path): {other:?}"),
     }
     let temp = TestDir::new();
     for (name, clip) in [("prefix", prefix), ("rewrite", progressive)] {

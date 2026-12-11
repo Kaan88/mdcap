@@ -1,28 +1,39 @@
+# The packages compiled into the shipped Windows x64 executables: what Cargo resolves for
+# `cargo build --release -p mdcap -p mdcap-app` (scripts/release.ps1), following normal
+# dependencies only, for the release target and its default features. Development
+# dependencies are not followed, and neither are the features they alone turn on in a
+# crate the release shares with them, so a test-only dependency cannot change this list.
 function Get-MdcapReleaseDependencies([string]$Cargo) {
-    $raw = & $Cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
+    $shipped = @('mdcap', 'mdcap-app')
+    $target = 'x86_64-pc-windows-msvc'
+    $tree = & $Cargo tree --locked --offline --edges normal --target $target --prefix none --format '{p}' @($shipped | ForEach-Object { '--package'; $_ })
     if ($LASTEXITCODE -ne 0) { throw 'Cargo could not resolve the locked Windows release dependency graph.' }
-    $metadata = $raw | ConvertFrom-Json
-    $packages = @{}
-    $nodes = @{}
-    foreach ($pkg in $metadata.packages) { $packages[$pkg.id] = $pkg }
-    foreach ($node in $metadata.resolve.nodes) { $nodes[$node.id] = $node }
-
-    $queue = [Collections.Generic.Queue[string]]::new()
-    foreach ($pkg in $metadata.packages | Where-Object { $_.name -in @('mdcap', 'mdcap-app') -and !$_.source }) {
-        $queue.Enqueue($pkg.id)
+    $built = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($line in $tree) {
+        if (!$line) { continue }
+        # "name vVERSION", then an optional source in parentheses and Cargo's own marks.
+        if ($line -cnotmatch '^(\S+) v(\S+)(?: \(.*\))?$') { throw "Unexpected cargo tree line: $line" }
+        [void]$built.Add("$($Matches[1]) $($Matches[2])")
     }
-    $seen = [Collections.Generic.HashSet[string]]::new()
-    while ($queue.Count) {
-        $id = $queue.Dequeue()
-        if (!$seen.Add($id)) { continue }
-        foreach ($edge in $nodes[$id].deps) {
-            if (@($edge.dep_kinds | Where-Object { $null -eq $_.kind }).Count) { $queue.Enqueue($edge.pkg) }
+    foreach ($name in $shipped) {
+        if (!@($built | Where-Object { $_.StartsWith("$name ", [StringComparison]::Ordinal) }).Count) {
+            throw "The release dependency graph does not contain $name."
         }
     }
+
+    $raw = & $Cargo metadata --locked --offline --format-version 1 --filter-platform $target
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo could not read the locked package metadata.' }
     $deps = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
-    foreach ($id in $seen) {
-        $pkg = $packages[$id]
-        if ($pkg.source) { $deps.Add("$($pkg.name) $($pkg.version) $($pkg.source)", $pkg) }
+    $found = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($pkg in ($raw | ConvertFrom-Json).packages) {
+        $key = "$($pkg.name) $($pkg.version)"
+        if (!$built.Contains($key)) { continue }
+        # One name and version from two sources cannot be told apart in the tree.
+        if (!$found.Add($key)) { throw "Two locked packages are named $key." }
+        if ($pkg.source) { $deps.Add("$key $($pkg.source)", $pkg) }
+    }
+    foreach ($key in $built) {
+        if (!$found.Contains($key)) { throw "The release dependency $key is missing from the package metadata." }
     }
     $deps.Values
 }
