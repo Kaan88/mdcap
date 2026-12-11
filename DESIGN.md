@@ -387,6 +387,16 @@ Save wait for the current stroke to end. Esc cancels a stroke or closes the anno
 In live mode, the first confirmation freezes the frame. The next confirmation can share it
 after the frozen preview has appeared.
 
+**What was shown is recorded, not assumed.** The overlay keeps, for every display, what its
+window shows: the key-time picture, the exact bytes of a replacement it uploaded (a rebuilt
+HDR preview, a frozen live frame), or *unknown*. That record is changed only by the outcome of
+an upload. When an upload fails, every display of that call gets the key-time picture back; a
+display where that fails too is unknown. The frozen selection, the loupe and the colour picker
+read this record and nothing else, so bytes that were uploaded earlier and are no longer on
+screen cannot reach the clipboard. While a selected display is unknown, sharing is blocked: a
+confirmation first tries to put the key-time picture back and then asks to be confirmed again,
+and if that fails it says that sharing is blocked. Closing and discarding always work.
+
 Whatever the user does, the capture is in the library with its annotations.
 
 ## Annotating
@@ -432,12 +442,58 @@ Rules:
   offered first because it is the only one that is certain. A capture with redactions can be
   marked "sealed": the original is then destroyed and only the redacted picture remains.
 - One image-space composition supplies the overlay, editor, clipboard, flat PNGs, drag files and
-  thumbnails. The journal binds the initial objects to the same selection record after their
-  asset is durable. Output checks the decoded base, selection and current object revision against
-  the preview. Repair retains annotation uncertainty until an intact revision settles it. File
-  handoffs are keyed to their revision, checked again at staging, and retained for up to 48 hours
-  between uses before a later staging sweep. The editor saves revisions serially on a worker and
-  offers output once the visible revision has been acknowledged.
+  thumbnails. Output checks the decoded base, selection and current object revision against
+  the preview. The editor saves revisions serially on a worker and offers output once the
+  visible revision has been acknowledged.
+- **Revisions are named by their content.** A journal record that commits annotations carries
+  the SHA-256 digest and the length of the bytes: the selection's own `used` record for what
+  the overlay drew (`initial_objects=<digest>:<length>`, staged as `objects.initial` before the
+  record is written), and an `annotated` record for every editor save
+  (`objects=<digest>:<length>` and `replaces=`, the content of the promoted file it supersedes,
+  or `none`). One rule reads a capture's annotation files, and the reader, the editor's save,
+  recovery and retention all use it:
+  - The current revision is the file the latest intact record names, and only when the file
+    holds exactly those bytes. `objects.pending` with those bytes is the current revision until
+    it is promoted to `objects.txt`.
+  - A file that no committed record explains makes the capture **view-only**: an `objects.txt`
+    beside a journal that commits only the overlay's objects, a promoted file with other bytes
+    than the latest record names, an `objects.initial` that is not the selection record's. The
+    reason names the file. This holds through Repair library, because it is read from the disk
+    and not from a marker: a lost record can never turn an editor revision back into the
+    overlay's.
+  - An `objects.pending` no record commits is a save that never committed, and the previous
+    revision stays current, unless the journal holds a damaged line that may have been that
+    save's record. A damaged line proves nothing about its own id field, so every damaged line
+    counts except one whose whole record word cannot commit annotations. Then the capture is
+    view-only, and Repair writes an `annotation-uncertain` marker for it before dropping the
+    line.
+  - Nothing is replaced or deleted on a guess. Promotion deletes the old `objects.txt` through
+    a handle whose bytes were read and are what the record says the revision replaces, then
+    renames without replacing. `objects.initial` is never overwritten. The editor's next save
+    replaces an uncommitted `objects.pending` only when it decodes as an annotation document.
+- **A save holds the journal lock only to publish.** The new revision is encoded, written to a
+  private temporary file and flushed first. The lock is then taken for the final check (the
+  journal is still the file and length that was read, so the current revision is still the
+  content that was compared) and for publication: at most two renames and one append. An
+  interrupted save is settled when the capture is next opened and when the library recovers at
+  start: a committed `objects.pending` is promoted.
+- **A save conflict keeps the user's edits.** When another window saved a different revision
+  first, the edits stay on screen, the conflicting save is not tried again, and the editor
+  offers **Discard my changes and reload** (`Ctrl+R`). Sharing and opening another capture are
+  refused until then. Closing says once what it will do and closes on the second request; a
+  save that fails for another reason while the window is closing is treated the same way.
+- **Outgoing files live outside the captures.** "Copy as file" and every drag stage their PNG in
+  `<library>\handoff\` as `mdcap-<capture id>-<digest>.png`, where the digest is of the file's
+  own bytes. A capture's retention never looks there and an outgoing file never keeps a
+  capture. Whoever stages a file holds it open without sharing deletion until the clipboard has
+  been set or the shell's drag loop has returned. The handoff sweeper (run when a file is
+  staged, when the editor starts and by `mdcap-app clean`) deletes a file only when its bytes
+  still have the digest in its name, it is not held, it is not among the files the clipboard
+  advertises now (`CF_HDROP`, read after the candidates were opened for deletion), and it is
+  older than one hour or the directory is over 256 MiB (oldest first, never a file staged in
+  the last minute). An unreadable clipboard deletes nothing. Everything else in the directory is
+  reported and left. Staging holds the journal lock only for its final check and one rename; the
+  base is decoded again and compared through a handle that stays open meanwhile.
 
 ## Text, codes and sensitive text
 
@@ -788,19 +844,27 @@ The original recording stays in the library; an export is a new file.
     2026\12\04\
       140213-a41f\             one folder per capture
         meta.txt               time, kind, display, scale, region, source program and window title, HDR, SDR white level;
-                               which picture was saved and why (tile counts, window classes, fallback reason)
+                               which picture was saved and why (tile counts, window classes, fallback reason);
+                               `delivery=` and `hdr_original=`, written after they happened: how the capture
+                               finally left (copied, saved, opened in the editor) and what became of the JPEG XR.
+                               The selection's journal record is not written again for these
         original.png           the GDI copy at the key, every display (SDR); always kept
         exact.png              the rebuilt selection, when the GPU step gave one, or the live selection in live mode
                                (written and flushed before the clipboard); this is what was copied and saved
         original.jxr           beside them, when the selection holds values above SDR white: its HDR pixels, lossless
         pointer.png            the pointer's picture; its place is in meta.txt
-        objects.txt            the versioned annotation document selected by the journal
+        objects.initial        what the overlay drew, committed by the selection record's content digest
+        objects.txt            the promoted editor revision; current only with the bytes the latest
+                               `annotated` record names (objects.pending is the staging slot)
         thumb.png
       150955-07c2\
         meta.txt
         clip.mp4               a recording (clip.part.mp4 while it is being written)
         cuts.txt               the trim, as a list of kept ranges
         strip.png              frames for the timeline
+    handoff\
+      mdcap-<id>-<digest>.png  an outgoing file ("Copy as file", a drag), named for its own bytes;
+                               swept by its own rule, never by capture retention
 ```
 
 - **Text formats, written by hand**, so a record can be read and repaired with an editor.
@@ -851,18 +915,23 @@ The original recording stays in the library; an export is a new file.
   - *Protected:* the five newest captures, starred captures, captures younger than the minimum
     age, unfinished recordings, recordings that still owe their export, and every capture
     something in `tmp` is named for (being written, recording, recovery offer, export,
-    discard). Screenshots with a pending edit, an initial object revision awaiting a
-    selection commit, or an unresolved annotation journal record are also protected.
-    The editor's foreground presence keeps cleanup paused for its lifetime.
+    discard). A screenshot whose `objects.pending` exists (a committed revision awaiting
+    promotion, or an edit that never committed and exists only there), whose
+    `objects.initial` awaits its selection record, or which has an unresolved annotation
+    journal record is also protected, and the report names the file. Recovery promotes a
+    committed revision at the next start or open, after which the capture is an ordinary
+    one again. The editor's foreground presence keeps cleanup paused for its lifetime.
   - *Ownership:* a folder is deleted only when it is the single directory in the whole library
     named for the capture's id, at `YYYY\MM\DD\HHMMSS-<id>`; its `meta.txt` states the same
     id, kind and time as the journal's checksummed `created` record and the same rectangle (for
     a screenshot the `region=` committed in that record, so a capture from before that field
     is never cleaned automatically); and every entry in it is a plain single-name file with
-    exactly a name mdcap's writers use for that kind. An initial annotation file must match
-    the selection's journal revision, and a staged handoff must have its matching identity
-    receipt. Otherwise the capture is kept and named in the report, and the pass goes on
-    with the others.
+    exactly a name mdcap's writers use for that kind. A name is not enough for an annotation
+    file: each must hold exactly the bytes a committed record of the capture names, by the
+    same rule the reader uses (see [Annotating](#annotating)), so cleanup never deletes a
+    file the reader would call foreign. Otherwise the capture is kept and named in the
+    report with the file, and the pass goes on with the others. Outgoing files are not in
+    capture folders at all: `handoff\` belongs to its own sweeper.
   - *Not managed:* a capture whose folder fails the ownership check will never be cleaned,
     so its bytes are not part of the size the limit applies to; the pass reports "not
     managed by cleanup: N captures, X GB". Folders still on disk that are named for a capture
@@ -1100,13 +1169,16 @@ mdcap version whose desktop origin or corner geometry is not in the journal (dec
 still exists, that the copy in its folder is unaffected), and a capture whose own `used`,
 `deleted` or `annotated` record is damaged. A damaged annotation record stays unsettled
 independently of the selection even after Repair library. A later intact object revision settles
-it. Lines without a readable id and damaged star, export, or recording-completion records leave
-the screenshot pixels unchanged. A selection record lost without a trace is caught because the
+it. A capture with an annotation file that no intact record explains is view-only too, damage
+or not (see [Annotating](#annotating)). Damaged star, export, or recording-completion records
+leave the screenshot pixels unchanged, and a line without a readable id locks no capture
+whose files its intact records explain completely. A selection record lost without a trace is caught because the
 capture's `meta.txt` must agree with the journal's selection. The partial-history warning stays
 for the whole library, with **Repair library** beside "Recent". Repair is an explicit action,
 not a background compaction: it rewrites the user's journal, so it runs only when asked. Under
 the journal lock it removes unreadable lines, writes markers for unresolved annotation
-revisions, and keeps readable lines byte for byte. It checks that the result replays to the same captures, writes and
+revisions (also for each capture whose staged annotation file only the dropped lines kept
+in doubt), and keeps readable lines byte for byte. It checks that the result replays to the same captures, writes and
 verifies `journal-damaged-<time>.txt` as a copy of the journal as it was, and only then replaces
 `journal.txt` by an atomic rename.
 Save As asks before replacing a file, keeps the chosen name (a name that does not end in `.png`
