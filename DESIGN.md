@@ -941,7 +941,11 @@ The original recording stays in the library; an export is a new file.
     `objects.initial` awaits its selection record, or which has an unresolved annotation
     journal record is also protected, and the report names the file. Recovery promotes a
     committed revision at the next start or open, after which the capture is an ordinary
-    one again. The editor's foreground presence keeps cleanup paused for its lifetime.
+    one again. An edit that never committed, and overlay objects whose selection record
+    never came, hold their capture for good: nothing expires them, because cleanup never
+    deletes a file it cannot prove mdcap wrote and such a file may be the only copy of a
+    drawing. The status lists each such capture instead (see below). The editor's
+    foreground presence keeps cleanup paused for its lifetime.
   - *Ownership:* a folder is deleted only when it is the single directory in the whole library
     named for the capture's id, at `YYYY\MM\DD\HHMMSS-<id>`; its `meta.txt` states the same
     id, kind and time as the journal's checksummed `created` record and the same rectangle (for
@@ -990,13 +994,16 @@ The original recording stays in the library; an export is a new file.
 - **Cleanup status for the interface:** every pass that has something to say writes the
   sealed `retention-status` in the library: when it ran, how it ended (`ok`, `deferred`,
   `waiting`, `stopped`), the reason, and the counts (deleted, kept, not managed with bytes,
-  left-over folders, still over the limit, low disk). A pass that made way for foreground
-  work leaves the last status alone. `mdcap_library::retention::read_status(root)` reads
+  left-over folders, still over the limit, low disk), then the captures an annotation file
+  holds (`held=` with their count, and one `held_capture=<id> <file> interrupted drawing
+  save` line each, for the first thousand). A status of the first version, without them, is
+  still read. A pass that made way for foreground work leaves the last status alone. `mdcap_library::retention::read_status(root)` reads
   it without a lock. **Hook for the Settings page (branch `settings-ui`, not built here):**
   when the status is `stopped`, Settings ▸ Library and the main window (beside the Repair
   notice) show "Cleanup paused: <reason>"; `waiting` is shown as plain information, not as
-  a warning; the not-managed and left-over counts belong beside the library's size. When the
-  reason is the clock, the page offers "The clock is right", a dialog that shows the current
+  a warning; the not-managed and left-over counts belong beside the library's size, and the
+  held captures are listed there as "Held: interrupted drawing save" with the file name.
+  When the reason is the clock, the page offers "The clock is right", a dialog that shows the current
   date and time and on yes runs `mdcap-app clean --confirm-clock` (or calls
   `retention::confirm_clock`). Nothing in a library has to be deleted by hand.
 - **Foreground work never waits for cleanup.** No role takes a lock, a lease or a file

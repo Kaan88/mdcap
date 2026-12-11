@@ -86,6 +86,12 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
     for kept in &report.kept {
         say(&format!("Library cleanup kept {kept}"));
     }
+    for held in &report.held {
+        say(&format!(
+            "Library cleanup holds {}: {}, {}",
+            held.id, held.reason, held.file
+        ));
+    }
     if report.skipped > report.kept.len() {
         say(&format!(
             "Library cleanup kept {} more captures",

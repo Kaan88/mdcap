@@ -439,6 +439,91 @@ fn annotation_revisions_wait_for_a_commit_and_for_the_editor_to_close() {
     assert_eq!(unresolved.unmanaged, 0);
 }
 
+fn confirm_shot(root: &Path, shot: &crate::Stored) {
+    crate::finish(
+        root,
+        shot,
+        Some(Rect::new(0, 0, 2, 2)),
+        "confirmed-key",
+        None,
+        "gdi",
+        &[
+            "selection_rounding=none".into(),
+            "picture_file=original.png".into(),
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn every_capture_held_by_an_interrupted_drawing_save_is_listed_in_the_status() {
+    use crate::annotations;
+    let lib = Library::new("retention-held-status");
+    let objects = annotation_document();
+    // More held captures than the report's few kept reasons: the status lists each one.
+    let mut held = Vec::new();
+    for second in 1..=10 {
+        let shot = real_shot(&lib.root, NOW - 100 * DAY_MS, second);
+        confirm_shot(&lib.root, &shot);
+        // An edit that never reached the journal, written by the editor's staging step.
+        fs::write(
+            shot.directory.join(annotations::PENDING),
+            b"an edit that never reached the journal",
+        )
+        .unwrap();
+        held.push((shot.id, annotations::PENDING));
+    }
+    // The overlay staged its objects and the selection record that commits them never came.
+    let interrupted = real_shot(&lib.root, NOW - 100 * DAY_MS, 11);
+    annotations::stage_initial(&interrupted, &objects)
+        .unwrap()
+        .unwrap();
+    held.push((interrupted.id, annotations::INITIAL));
+    let ordinary = real_shot(&lib.root, NOW - 100 * DAY_MS, 12);
+    confirm_shot(&lib.root, &ordinary);
+    lib.recent();
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(report.deleted, [ordinary.id], "{report:?}");
+    let want: Vec<_> = held
+        .iter()
+        .map(|&(id, file)| Held {
+            id,
+            file: file.into(),
+            reason: INTERRUPTED_SAVE.into(),
+        })
+        .collect();
+    let mut listed = report.held.clone();
+    listed.sort_by_key(|held| held.id);
+    assert_eq!(listed, want);
+    let status = read_status(&lib.root).unwrap().unwrap();
+    assert_eq!(status.held, 11);
+    let mut listed = status.held_captures.clone();
+    listed.sort_by_key(|held| held.id);
+    assert_eq!(listed, want);
+    for (id, _) in &held {
+        assert!(lib.live(*id));
+    }
+    // The file says so in words a person reads.
+    let text = fs::read_to_string(lib.root.join(STATUS_FILE)).unwrap();
+    assert!(
+        text.contains(&format!(
+            "held_capture={} {} interrupted drawing save\n",
+            interrupted.id,
+            annotations::INITIAL
+        )),
+        "{text}"
+    );
+    // A status the previous version wrote is still read, with nothing held.
+    let old = sealed(&format!(
+        "mdcap-retention-status 1\ntime={NOW}\noutcome=ok\nreason=\ndeleted=1\nkept=0\n\
+         unmanaged=0\nunmanaged_bytes=0\norphans=0\nstill_over=0\nlow_disk=0\n"
+    ));
+    fs::write(lib.root.join(STATUS_FILE), old).unwrap();
+    let status = read_status(&lib.root).unwrap().unwrap();
+    assert_eq!((status.deleted, status.held), (1, 0));
+    assert!(status.held_captures.is_empty());
+}
+
 #[test]
 fn retention_deletes_only_annotation_files_a_committed_record_explains() {
     use crate::annotations;
@@ -1118,6 +1203,8 @@ fn a_pass_leaves_its_status_and_one_that_yields_leaves_the_last_one() {
             orphans: 0,
             still_over: false,
             low_disk: false,
+            held: 0,
+            held_captures: vec![],
         }
     );
     assert!(status.unmanaged_bytes >= 64 * 1024);

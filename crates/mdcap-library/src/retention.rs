@@ -134,7 +134,16 @@ const WORKER_FILE: &str = "retention-worker.lock";
 
 const INTENT_HEAD: &str = "mdcap-retention-intent 1";
 const CLOCK_HEAD: &str = "mdcap-retention-clock 2";
-const STATUS_HEAD: &str = "mdcap-retention-status 1";
+const STATUS_HEAD: &str = "mdcap-retention-status 2";
+/// The first version, without the held captures. A library keeps the last status it was
+/// given, so this one is still read.
+const STATUS_HEAD_1: &str = "mdcap-retention-status 1";
+/// The most held captures the status names one by one; it counts all of them.
+const MAX_HELD_LISTED: usize = 1000;
+
+/// Why a capture is held for an annotation file that a drawing save left: the editor's
+/// staging slot is in use, or the overlay's objects wait for their selection record.
+pub const INTERRUPTED_SAVE: &str = "interrupted drawing save";
 
 const ALL: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
 const NO_FOLLOW: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0;
@@ -178,6 +187,20 @@ pub enum Outcome {
     Uncertain,
 }
 
+/// A capture cleanup keeps for good until something settles it, and the file that keeps it.
+///
+/// Nothing expires it: cleanup never deletes a file it cannot prove mdcap wrote, and an
+/// annotation file no record commits may be the only copy of a drawing. Settings lists these
+/// so that the user can open the capture (which settles a committed save) or delete it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub id: CaptureId,
+    /// The file in the capture's folder that holds it.
+    pub file: String,
+    /// Why, in words for the user: [`INTERRUPTED_SAVE`].
+    pub reason: String,
+}
+
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -191,6 +214,8 @@ pub struct Report {
     pub kept: Vec<String>,
     /// How many captures were kept for a reason in `kept`.
     pub skipped: usize,
+    /// Every capture held by an interrupted drawing save.
+    pub held: Vec<Held>,
     /// How many captures cleanup cannot manage because their folder is not provably theirs.
     /// Their bytes are not part of the size the limit applies to.
     pub unmanaged: usize,
@@ -825,6 +850,10 @@ pub struct Status {
     pub still_over: bool,
     /// Whether free space was below the recorder's start guard.
     pub low_disk: bool,
+    /// How many captures an interrupted drawing save holds.
+    pub held: u64,
+    /// Those captures, the first [`MAX_HELD_LISTED`] of them, with the file that holds each.
+    pub held_captures: Vec<Held>,
 }
 
 impl Status {
@@ -846,10 +875,24 @@ impl Status {
             orphans: report.orphans as u64,
             still_over: report.still_over,
             low_disk: report.low_disk,
+            held: report.held.len() as u64,
+            held_captures: report.held.iter().take(MAX_HELD_LISTED).cloned().collect(),
         }
     }
 
     fn encode(&self) -> String {
+        let mut text = self.encode_as(STATUS_HEAD);
+        text.push_str(&format!("held={}\n", self.held));
+        for held in &self.held_captures {
+            text.push_str(&format!(
+                "held_capture={} {} {}\n",
+                held.id, held.file, held.reason
+            ));
+        }
+        text
+    }
+
+    fn encode_as(&self, head: &str) -> String {
         let outcome = match self.outcome {
             Outcome::Done | Outcome::Foreground => "ok",
             Outcome::OutOfBudget => "deferred",
@@ -857,7 +900,7 @@ impl Status {
             Outcome::Uncertain => "stopped",
         };
         format!(
-            "{STATUS_HEAD}\ntime={}\noutcome={outcome}\nreason={}\ndeleted={}\nkept={}\n\
+            "{head}\ntime={}\noutcome={outcome}\nreason={}\ndeleted={}\nkept={}\n\
              unmanaged={}\nunmanaged_bytes={}\norphans={}\nstill_over={}\nlow_disk={}\n",
             self.time_ms,
             self.reason,
@@ -873,7 +916,8 @@ impl Status {
 
     fn parse(body: &str) -> Option<Status> {
         let mut lines = body.lines();
-        if lines.next()? != STATUS_HEAD {
+        let head = lines.next()?;
+        if head != STATUS_HEAD && head != STATUS_HEAD_1 {
             return None;
         }
         let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix('=');
@@ -887,7 +931,7 @@ impl Status {
         };
         let reason = field("reason")?.to_owned();
         let mut number = |key: &str| -> Option<u64> { field(key)?.parse().ok() };
-        let status = Status {
+        let mut status = Status {
             time_ms,
             outcome,
             reason,
@@ -898,7 +942,21 @@ impl Status {
             orphans: number("orphans")?,
             still_over: number("still_over")? == 1,
             low_disk: number("low_disk")? == 1,
+            held: 0,
+            held_captures: Vec::new(),
         };
+        if head == STATUS_HEAD_1 {
+            return (status.encode_as(STATUS_HEAD_1) == body).then_some(status);
+        }
+        status.held = lines.next()?.strip_prefix("held=")?.parse().ok()?;
+        for line in lines {
+            let mut words = line.strip_prefix("held_capture=")?.splitn(3, ' ');
+            status.held_captures.push(Held {
+                id: CaptureId::parse(words.next()?)?,
+                file: words.next()?.to_owned(),
+                reason: words.next()?.to_owned(),
+            });
+        }
         (status.encode() == body).then_some(status)
     }
 }
@@ -1418,22 +1476,29 @@ fn sidecars(root: &Path, folder: &Folder) -> Result<crate::annotations::Sidecars
 /// of that edit. Or the overlay's objects are staged and no selection record commits them
 /// yet. A held capture is not a candidate at all, so it does not stop the size rule for the
 /// captures after it the way a folder with a foreign file does.
-fn annotation_held(capture: &Capture, folder: &Folder) -> Option<String> {
+fn annotation_held(capture: &Capture, folder: &Folder) -> Option<(&'static str, String)> {
     use crate::annotations::{INITIAL, PENDING};
     if capture.kind != CaptureKind::Screenshot {
         return None;
     }
     let has = |name: &str| folder.members.iter().any(|member| member.name == name);
     if has(PENDING) {
-        return Some(format!("{PENDING} holds annotations that are not promoted"));
+        return Some((
+            PENDING,
+            format!("{PENDING} holds annotations that are not promoted"),
+        ));
     }
     let committed = capture
         .extras
         .used
         .iter()
         .any(|field| field.starts_with("initial_objects="));
-    (has(INITIAL) && !committed)
-        .then(|| format!("{INITIAL} awaits the selection record that commits it"))
+    (has(INITIAL) && !committed).then(|| {
+        (
+            INITIAL,
+            format!("{INITIAL} awaits the selection record that commits it"),
+        )
+    })
 }
 
 fn read_member(root: &Path, folder: &Folder, member: &Member, limit: u64) -> io::Result<Vec<u8>> {
@@ -2079,8 +2144,13 @@ fn pass(
             .as_ref()
             .ok()
             .and_then(|folder| annotation_held(capture, folder));
-        if let Some(reason) = &pending {
+        if let Some((file, reason)) = &pending {
             report.keep(capture.id, reason);
+            report.held.push(Held {
+                id: capture.id,
+                file: (*file).into(),
+                reason: INTERRUPTED_SAVE.into(),
+            });
         }
         let held = index < KEEP_NEWEST
             || marked.contains(&capture.id)
