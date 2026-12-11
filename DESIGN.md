@@ -729,6 +729,19 @@ keeping a reference in view.
   clock, inside the 20 ms budget, which those tests check for display and region takes, live,
   finished and recovered. The recorder cannot see another program's render clock, so it does not
   correct for the offset. Each take's log records the loopback delivery delay and clock fit.
+  Laptop run D (11 December 2026, Realtek output, 60 Hz) put every system-loopback take
+  +15.5 to +16.3 ms from the render clock, whatever the flash's composition delay (9 to
+  21 ms), and the R17 take on the virtual cable +94.9 ms with the clip 0.7 ms from an
+  independent loopback tap. The offset belongs to the sound endpoint, not to a video frame.
+  Its loopback stamps also lead delivery there by 10 to 20 ms: Windows stamps the packet
+  with the time its sound reaches the output. Application takes were +19.6 to +23.9 ms,
+  the same endpoint offset plus process loopback's own run-to-run few ms (S5). The live
+  application test therefore holds the clip to an independent process-loopback stamp
+  and reports the distance to the render clock for review. Run E measured the clip
+  0.7 to 2.4 ms from that stamp, the process stamp 1.9 to 8.5 ms after the system mix's
+  and the system mix's 16.6 to 17.0 ms after the render clock; the test's limits are 6,
+  15 and (against the render clock) 40 ms. Sound that arrives during a pause but is
+  stamped after the resume point is kept for the resumed span.
   The owner accepted the current AAC priming behavior based on R15's measurements. Drop the
   negative-start priming packet and leave the first AAC block (about 21 ms) silent.
   Preserving the packet with edit-list timing is a possible future improvement.
