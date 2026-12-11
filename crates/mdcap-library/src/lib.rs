@@ -783,17 +783,6 @@ fn store_with(
     fast: bool,
     checkpoint: impl Fn(Stage) -> io::Result<()>,
 ) -> io::Result<Stored> {
-    store_with_lock(root, shot, pixels, fast, checkpoint, lock)
-}
-
-fn store_with_lock(
-    root: &Path,
-    shot: &Shot<'_>,
-    pixels: &[u32],
-    fast: bool,
-    checkpoint: impl Fn(Stage) -> io::Result<()>,
-    acquire_journal: impl Fn(&Path) -> io::Result<File>,
-) -> io::Result<Stored> {
     let started = Instant::now();
     fs::create_dir_all(root)?;
     let f = &shot.fields;
@@ -808,7 +797,7 @@ fn store_with_lock(
         marker: reservation_path,
         file: reservation,
     } = {
-        let _lock = acquire_journal(root)?;
+        let _lock = lock(root)?;
         reserve(root, &day, shot.time_ms, f, "pending", || {
             checkpoint(Stage::HighWater)
         })?
@@ -844,7 +833,7 @@ fn store_with_lock(
     checkpoint(Stage::Flushed)?;
     let flushed = Instant::now();
     {
-        let _lock = acquire_journal(root)?;
+        let _lock = lock(root)?;
         let (mut journal, bytes) = journal_tail(root)?;
         append(
             &mut journal,
@@ -2088,7 +2077,7 @@ fn open_journal_lock(root: &Path) -> io::Result<File> {
 }
 
 fn lock(root: &Path) -> io::Result<File> {
-    lock_until(root, Instant::now() + Duration::from_secs(2))
+    lock_until(root, recording::deadline_now() + Duration::from_secs(2))
 }
 
 fn lock_until(root: &Path, deadline: Instant) -> io::Result<File> {
@@ -2096,11 +2085,14 @@ fn lock_until(root: &Path, deadline: Instant) -> io::Result<File> {
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(
-                    Duration::from_millis(10)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                )
+            Err(std::fs::TryLockError::WouldBlock) if recording::deadline_now() < deadline => {
+                let delay = Duration::from_millis(10)
+                    .min(deadline.saturating_duration_since(recording::deadline_now()));
+                #[cfg(test)]
+                if recording::test_deadline_clock::retry_lock(deadline, delay) {
+                    continue;
+                }
+                std::thread::sleep(delay);
             }
             Err(error) => return Err(error.into()),
         }
