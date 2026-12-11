@@ -269,7 +269,13 @@ mod tests {
         edit.render(rect).unwrap();
         let tile = edit.preview().unwrap();
         assert_eq!(tile.rect, rect);
-        for (bgra, rgba) in tile.bgra.chunks_exact(4).zip(expected.rgba.chunks_exact(4)) {
+        for (bgra, rgba) in tile
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.rgba.as_chunks::<4>().0)
+        {
             let alpha = u16::from(rgba[3]);
             assert_eq!(bgra[3], rgba[3]);
             for channel in 0..3 {

@@ -72,7 +72,9 @@ fn template() -> Vec<u32> {
     if !data.len().is_multiple_of(2) {
         data.push(0);
     }
-    data.chunks_exact(2)
+    data.as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u32::from(pair[0]) | u32::from(pair[1]) << 16)
         .collect()
 }

@@ -527,8 +527,10 @@ fn render(base: &mut Image, gfx: &mut Gfx, object: &Object, crop: Crop) {
     {
         let start = ((row + y as usize) * base.width as usize + x as usize) * 4;
         for (pixel, cover) in base.rgba[start..start + mask.len()]
-            .chunks_exact_mut(4)
-            .zip(mask.chunks_exact(4))
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask.as_chunks::<4>().0)
         {
             if cover[0] == 0 || pixel[3] == 0 {
                 continue;

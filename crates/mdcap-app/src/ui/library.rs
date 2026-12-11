@@ -655,6 +655,18 @@ pub(super) fn copy(image: &Image) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+pub(super) fn output_pixels(
+    root: &Path,
+    source: &mdcap_library::ScreenshotSource,
+    document: Option<&mdcap_library::annotations::Document>,
+) -> io::Result<Image> {
+    let cancel = AtomicBool::new(false);
+    let _permit = DECODE_GATE
+        .acquire(&cancel)
+        .expect("output is not cancellable");
+    mdcap_library::annotations::output_checked(root, source, document, &|| Ok(()))
+}
+
 pub(super) fn copy_colour(value: &str) -> Result<(), String> {
     mdcap_capture::publish_clipboard(&mdcap_clip::Formats::text(value)).map_err(|e| e.to_string())
 }
@@ -887,8 +899,11 @@ mod tests {
         let formats = file_formats(&prepared).unwrap();
         assert_eq!(formats[0].0, FormatId::HDrop);
         let words: Vec<_> = formats[0].1[20..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .take_while(|word| *word != 0)
             .collect();
         let path = String::from_utf16(&words).unwrap();

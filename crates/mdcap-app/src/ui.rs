@@ -2546,7 +2546,7 @@ impl Shell {
         track_worker(std::thread::spawn(move || {
             let result = (|| {
                 let source = mdcap_library::screenshot_source(&entry).map_err(|e| e.to_string())?;
-                let image = mdcap_library::annotations::output(&root, &source)
+                let image = library::output_pixels(&root, &source, None)
                     .map_err(|e| e.to_string())?;
                 library::handoff(&root, &source, &image, true)
             })();
@@ -2794,12 +2794,7 @@ impl Shell {
                 track_worker(std::thread::spawn(move || {
                     let what = if job.is_some() { "Save" } else { "Copy" };
                     let (result, stale) = guarded_output(what, move || {
-                        let verified = mdcap_library::annotations::output_checked(
-                            &root,
-                            &source,
-                            Some(&document),
-                            &|| Ok(()),
-                        );
+                        let verified = library::output_pixels(&root, &source, Some(&document));
                         let stale = verified.is_err();
                         let result = verified
                             .map_err(|error| match &job {
