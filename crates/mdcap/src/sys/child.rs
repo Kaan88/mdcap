@@ -129,10 +129,53 @@ impl Job {
 
     /// A job that kills its processes when its last handle closes.
     pub fn new() -> windows::core::Result<Job> {
+        Self::with_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+    }
+
+    fn with_limits(limits: JOB_OBJECT_LIMIT) -> windows::core::Result<Job> {
         // SAFETY: no security attributes or name are supplied.
         let job = Self(Owned(unsafe { CreateJobObjectW(None, PCWSTR::null())? }));
-        job.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+        job.set_limits(limits)?;
         Ok(job)
+    }
+
+    /// Keeps a fixture's detached descendants in the job until they exit.
+    #[cfg(feature = "test-hooks")]
+    pub fn new_fixture() -> windows::core::Result<Job> {
+        Self::with_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+
+    /// Waits for all fixture processes using one deadline and the kernel's live count.
+    #[cfg(feature = "test-hooks")]
+    pub fn wait_for_fixture_exit(
+        &self,
+        deadline: std::time::Instant,
+    ) -> windows::core::Result<bool> {
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+        };
+        loop {
+            let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: the live job handle and correctly sized output buffer stay valid.
+            unsafe {
+                QueryInformationJobObject(
+                    Some(self.0.raw()),
+                    JobObjectBasicAccountingInformation,
+                    (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    None,
+                )?;
+            }
+            if accounting.ActiveProcesses == 0 {
+                return Ok(true);
+            }
+            let delay = deadline.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                return Ok(false);
+            }
+            std::thread::sleep(delay.min(Duration::from_millis(10)));
+        }
     }
 }
 
@@ -242,6 +285,22 @@ impl Child {
     /// resident thread because Windows cancels I/O still pending when the issuer exits.
     pub fn start_recovery(app: &Path, job: &Job, args: &[&str]) -> Result<Child, String> {
         Self::start_with_args(app, job, args, BELOW_NORMAL_PRIORITY_CLASS)
+    }
+
+    /// Starts a recovery fixture and arms its overlapped stdout read on the calling thread.
+    #[cfg(feature = "test-hooks")]
+    pub fn start_recovery_fixture(
+        app: &Path,
+        job: &Job,
+        args: &[&str],
+        input_open: bool,
+    ) -> Result<Child, String> {
+        let mut child = Self::start_recovery(app, job, args)?;
+        if !input_open {
+            child.close_input();
+        }
+        child.read();
+        Ok(child)
     }
 
     fn start_with_args(

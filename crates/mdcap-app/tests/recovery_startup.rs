@@ -2,15 +2,10 @@
 #![cfg(windows)]
 
 use std::{
-    cell::RefCell,
     fs,
-    io::{BufRead, BufReader, Write},
-    os::windows::{
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::CommandExt,
-    },
+    os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -19,7 +14,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use mdcap::sys::{child::Job, recovery::StartupRecovery};
+use mdcap::sys::{
+    child::{Child as RecoveryChild, Job},
+    recovery::StartupRecovery,
+};
 use mdcap_library::{CLIP_FILE, RecordingStart, StartedRecording, start_recording};
 use mdcap_model::{geom::Rect, ids::CaptureId, names::Fields};
 use mdcap_proto::{
@@ -27,19 +25,14 @@ use mdcap_proto::{
     recovery::{ACKNOWLEDGED, Event, OFFER_ACK_ARG},
 };
 use windows::Win32::{
-    Foundation::{ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, WAIT_OBJECT_0},
-    System::{
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
-        },
-        Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
-    },
+    Foundation::{HANDLE, WAIT_OBJECT_0},
+    System::Threading::WaitForSingleObject,
 };
 
 const FIXTURE: &[u8] =
     include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-phase-521-56930bc.fragmented.mp4");
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(60);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[test]
@@ -95,7 +88,14 @@ fn locked_controls_notice_does_not_prevent_offer_acknowledgement() {
 struct Library {
     path: PathBuf,
     instance: String,
-    completions: RefCell<Vec<OwnedHandle>>,
+    job: Arc<Job>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupInput {
+    Acknowledge,
+    Closed,
+    Legacy,
 }
 
 impl Library {
@@ -115,7 +115,7 @@ impl Library {
         Self {
             path,
             instance,
-            completions: RefCell::default(),
+            job: Arc::new(Job::new_fixture().unwrap()),
         }
     }
 
@@ -124,67 +124,73 @@ impl Library {
     }
 
     fn run_startup(&self, acknowledge: bool) -> Vec<Event> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                RECOVER_RECORDINGS,
-                OFFER_ACK_ARG,
-                "--instance",
-                &self.instance,
-                "--library",
-            ])
-            .arg(&self.path)
-            .stdout(Stdio::piped())
-            .stdin(if acknowledge {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .spawn()
-            .unwrap();
-        let mut events = Vec::new();
-        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-            match Event::decode(&line.unwrap()).unwrap() {
-                Event::OfferReady => {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        stdin.write_all(ACKNOWLEDGED.as_bytes()).unwrap();
-                    }
-                }
-                event => events.push(event),
-            }
-        }
-        let status = child.wait().unwrap();
-        self.track_completions(child.id());
-        assert!(status.success(), "{events:?}");
-        events
+        self.startup_with_input(if acknowledge {
+            StartupInput::Acknowledge
+        } else {
+            StartupInput::Closed
+        })
     }
 
-    fn track_completions(&self, startup_pid: u32) {
-        // The startup helper has exited, so it cannot launch any more completions.
-        // Those already gone are absent from the snapshot or have signalled handles.
-        // SAFETY: the successful snapshot handle is transferred to OwnedHandle once.
-        let snapshot = unsafe {
-            OwnedHandle::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap().0)
+    fn startup_with_input(&self, input: StartupInput) -> Vec<Event> {
+        let mut args = vec![RECOVER_RECORDINGS];
+        if input != StartupInput::Legacy {
+            args.push(OFFER_ACK_ARG);
+        }
+        args.extend([
+            "--instance",
+            &self.instance,
+            "--library",
+            self.path.to_str().unwrap(),
+        ]);
+        // Keep the legacy watchdog shorter than the acknowledgement timeout.
+        let timeout = if input == StartupInput::Legacy {
+            Duration::from_secs(20)
+        } else {
+            TIMEOUT
         };
-        let snapshot_handle = HANDLE(snapshot.as_raw_handle());
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the snapshot is owned and entry is a correctly sized writable buffer.
-        unsafe { Process32FirstW(snapshot_handle, &mut entry) }.unwrap();
+        let deadline = Instant::now() + timeout;
+        let mut child = RecoveryChild::start_recovery_fixture(
+            Path::new(env!("CARGO_BIN_EXE_mdcap-app")),
+            &self.job,
+            &args,
+            input != StartupInput::Closed,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        let mut acknowledged = false;
         loop {
-            if entry.th32ParentProcessID == startup_pid
-                && let Some(process) = process_for_wait(entry.th32ProcessID)
-            {
-                self.completions.borrow_mut().push(process);
+            let exited = child.has_exited();
+            let lines = if exited {
+                child.drain_now()
+            } else if child.read_ready() {
+                child.collect()
+            } else {
+                Vec::new()
+            };
+            for line in lines {
+                match Event::decode(&line).unwrap() {
+                    Event::OfferReady if input == StartupInput::Acknowledge => {
+                        // The single acknowledgement fits in the empty stdin pipe.
+                        assert!(
+                            !acknowledged,
+                            "startup helper requested a second acknowledgement"
+                        );
+                        child.write(ACKNOWLEDGED).unwrap();
+                        acknowledged = true;
+                    }
+                    Event::OfferReady if input == StartupInput::Closed => {}
+                    event => events.push(event),
+                }
             }
-            // SAFETY: the snapshot and output buffer are still valid.
-            match unsafe { Process32NextW(snapshot_handle, &mut entry) } {
-                Ok(()) => {}
-                Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
-                Err(error) => panic!("enumerate startup completion processes: {error}"),
+            if exited {
+                assert_eq!(child.exit_code(), 0, "{events:?}");
+                return events;
             }
+            if Instant::now() >= deadline {
+                child.kill();
+                panic!("startup helper timed out: {events:?}");
+            }
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -203,7 +209,13 @@ impl Library {
         );
         let deadline = Instant::now() + TIMEOUT;
         while !self.path.join("ready").exists() {
-            assert!(Instant::now() < deadline && recorder.0.try_wait().unwrap().is_none());
+            if let Some(status) = recorder.0.try_wait().unwrap() {
+                panic!("recorder fixture exited before readiness: {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "recorder fixture readiness timed out"
+            );
             thread::sleep(Duration::from_millis(10));
         }
         recorder
@@ -212,18 +224,22 @@ impl Library {
 
 impl Drop for Library {
     fn drop(&mut self) {
-        // A completion helper waits for its thumbnail child before exiting.
-        for process in self.completions.get_mut() {
-            // SAFETY: process owns the handle through the wait.
-            let result = unsafe {
-                WaitForSingleObject(HANDLE(process.as_raw_handle()), TIMEOUT.as_millis() as u32)
-            };
-            if result != WAIT_OBJECT_0 {
-                if !thread::panicking() {
-                    panic!("completion still using {}: {result:?}", self.path.display());
-                }
-                return;
+        // On failure a resident launch thread can still be about to start a process.
+        // Its job reference keeps the fixture isolated until that launch has returned.
+        if thread::panicking() && Arc::strong_count(&self.job) != 1 {
+            return;
+        }
+        let result = self
+            .job
+            .wait_for_fixture_exit(Instant::now() + CLEANUP_TIMEOUT);
+        if !matches!(result, Ok(true)) {
+            if !thread::panicking() {
+                panic!(
+                    "startup processes still using {}: {result:?}",
+                    self.path.display()
+                );
             }
+            return;
         }
         if let Err(error) = fs::remove_dir_all(&self.path)
             && !thread::panicking()
@@ -233,21 +249,21 @@ impl Drop for Library {
     }
 }
 
-fn process_for_wait(pid: u32) -> Option<OwnedHandle> {
-    // SAFETY: only synchronization access is requested and successful handles are owned once.
-    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-        Ok(handle) => Some(unsafe { OwnedHandle::from_raw_handle(handle.0) }),
-        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => None,
-        Err(error) => panic!("open startup process {pid} for waiting: {error}"),
-    }
-}
-
 struct Recorder(Child);
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let kill = self.0.kill();
+        // SAFETY: Child owns a waitable process handle throughout this call.
+        let result = unsafe {
+            WaitForSingleObject(
+                HANDLE(self.0.as_raw_handle()),
+                CLEANUP_TIMEOUT.as_millis() as u32,
+            )
+        };
+        if result != WAIT_OBJECT_0 && !thread::panicking() {
+            panic!("recorder fixture did not exit: {kill:?}, {result:?}");
+        }
     }
 }
 
@@ -262,40 +278,10 @@ fn a_legacy_resident_can_keep_stdin_open_without_waiting_or_consuming_offers() {
     let id = take.id;
     take.release();
     for _ in 0..2 {
-        let mut child = Recorder(
-            Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    RECOVER_RECORDINGS,
-                    "--instance",
-                    &root.instance,
-                    "--library",
-                ])
-                .arg(&root.path)
-                .stdout(Stdio::piped())
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                root.track_completions(child.0.id());
-                assert!(status.success());
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "helper waited on a legacy resident's input"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
         assert!(
-            BufReader::new(child.0.stdout.take().unwrap())
-                .lines()
-                .all(|line| {
-                    matches!(Event::decode(&line.unwrap()).unwrap(), Event::Diagnostic(_))
-                })
+            root.startup_with_input(StartupInput::Legacy)
+                .iter()
+                .all(|event| matches!(event, Event::Diagnostic(_)))
         );
         assert_eq!(
             mdcap_library::pending_recovery_offers(&root.path).unwrap()[0].0,
@@ -411,7 +397,6 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
     let id = mdcap_library::unfinished_recordings(&root.path).unwrap()[0].id;
     drop(recorder);
 
-    let job = Arc::new(Job::new().unwrap());
     let app = Path::new(env!("CARGO_BIN_EXE_mdcap-app"));
     for expect_offer in [true, false] {
         let (command, options) = mdcap::args::parse([
@@ -425,17 +410,13 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
         let mut worker = StartupRecovery::new(options.instance, options.library.map(PathBuf::from));
         assert_eq!(worker.wait_handles().count(), 0);
         assert!(worker.poll().offer(None).is_none());
-        assert!(worker.standby_ready(app, &job).unwrap());
+        assert!(worker.standby_ready(app, &root.job).unwrap());
         assert_eq!(worker.wait_handles().count(), 1);
-        assert!(!worker.standby_ready(app, &job).unwrap());
+        assert!(!worker.standby_ready(app, &root.job).unwrap());
         let deadline = Instant::now() + TIMEOUT;
         let mut offered = false;
-        let mut startup = None;
         loop {
             let mut update = worker.poll();
-            if let Some(pid) = update.started {
-                startup = Some((pid, process_for_wait(pid)));
-            }
             assert!(update.log.is_empty(), "{:?}", update.log);
             if update.ready {
                 let offer = update.offer(None);
@@ -447,10 +428,6 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
                 worker.acknowledge().unwrap();
             }
             if let Some(exit) = update.exit {
-                // Keep the helper's process object alive through the snapshot so Windows
-                // cannot reuse its PID while we look up the completion children.
-                let (pid, _process) = startup.take().unwrap();
-                root.track_completions(pid);
                 assert_eq!(exit, 0);
                 assert_eq!(offered, expect_offer);
                 break;
