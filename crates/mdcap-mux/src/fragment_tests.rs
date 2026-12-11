@@ -639,7 +639,10 @@ fn cut_inside_written_aac_packet(w: &mut FragmentWriter) -> Vec<u8> {
     let aac = include_bytes!("../tests/fixtures/aac-lc.raw");
     let mut file = w.push_video(key_at(&key, 0)).unwrap();
     for block in 0..3 {
-        assert_eq!(w.push_audio(aac, active_time(block)), AudioOutcome::Accepted);
+        assert_eq!(
+            w.push_audio(aac, active_time(block)),
+            AudioOutcome::Accepted
+        );
     }
     file.extend(
         w.push_video(VideoSample {
@@ -1197,7 +1200,10 @@ fn compare_index_modes(record: impl Fn(FragmentWriter) -> Vec<u8>) {
     let full = record(h264_writer(true));
     let tail = record(h264_writer(true).with_index_tail());
     assert_eq!(full.len(), tail.len());
-    assert!(full == tail, "full and bounded sample indexes produced different bytes");
+    assert!(
+        full == tail,
+        "full and bounded sample indexes produced different bytes"
+    );
 }
 
 fn second_checkpoint_recording(mut w: FragmentWriter, resume_block: u64) -> Vec<u8> {
@@ -1235,7 +1241,9 @@ fn second_checkpoint_recording(mut w: FragmentWriter, resume_block: u64) -> Vec<
     assert_eq!((frags[2].trafs[0].0, frags[2].trafs[0].1), (1, 7680));
     assert!(frags[2].trafs[0].2.is_empty());
     assert_eq!((frags[2].trafs[1].0, frags[2].trafs[1].1), (2, 1024));
-    let resume = w.push_video(key_at(&key, active_time(resume_block))).unwrap();
+    let resume = w
+        .push_video(key_at(&key, active_time(resume_block)))
+        .unwrap();
     let late = resume_block > 4;
     assert_eq!(apply_duration_patches(&mut w, &mut file), usize::from(late));
     file.extend(resume);
@@ -1779,4 +1787,151 @@ fn held_samples_stay_far_below_the_scan_fragment_cap() {
 #[test]
 fn forced_half_capacity_cut_matches_the_full_index() {
     compare_index_modes(|writer| forced_cut_recording(writer, MAX_HELD_SAMPLES / 2));
+}
+
+#[test]
+fn independent_parser_reads_s4_codec_entries_in_a_killed_prefix_and_progressive_output() {
+    use mp4parse::{CodecType, SampleEntry, VideoCodecSpecific};
+    use std::io::Cursor;
+
+    let av1 = include_bytes!("../tests/fixtures/s4-nvidia-av1-key.obu").as_slice();
+    let hevc = include_bytes!("../tests/fixtures/s4-nvidia-hevc-key.hevc").as_slice();
+    for (codec, frame, expected) in [
+        (Codec::Av1, av1, CodecType::AV1),
+        (Codec::Hevc, hevc, CodecType::HEVC),
+    ] {
+        let mut writer = FragmentWriter::new(
+            VideoFormat {
+                codec,
+                colour: ColourBoxes {
+                    colour: Some(Colour::bt709()),
+                    ..Default::default()
+                },
+            },
+            None,
+            Cutting::After(10_000_000),
+        )
+        .unwrap();
+        let mut file = Vec::new();
+        // Reuse a real closed key at each checkpoint. Stop writing with one sample held.
+        for n in 0..3 {
+            let time = n * 10_000_000;
+            file.extend(
+                writer
+                    .push_video(VideoSample {
+                        data: frame,
+                        time,
+                        decode_time: Some(time),
+                        key: true,
+                        cut_here: false,
+                    })
+                    .unwrap(),
+            );
+        }
+        let inspect = |file: &[u8]| {
+            let context =
+                mp4parse::read_mp4(&mut Cursor::new(file), mp4parse::ParseStrictness::Normal)
+                    .unwrap();
+            let [SampleEntry::Video(video)] =
+                &context.tracks[0].stsd.as_ref().unwrap().descriptions[..]
+            else {
+                panic!("missing video sample entry for {codec:?}");
+            };
+            assert_eq!(video.codec_type, expected);
+            assert_eq!((video.width, video.height), (1280, 720));
+            match &video.codec_specific {
+                VideoCodecSpecific::AV1Config(config) => {
+                    assert_eq!((config.profile, config.bit_depth), (0, 8));
+                    assert_eq!(
+                        config.config_obus(),
+                        av1::temporal_unit(frame).sequence_header.unwrap()
+                    );
+                }
+                VideoCodecSpecific::HEVCConfig(config) => {
+                    // Configuration version, profile idc, four-byte NAL lengths, three arrays.
+                    assert_eq!(
+                        (config[0], config[1] & 31, config[21] & 3, config[22]),
+                        (1, 1, 3, 3)
+                    );
+                    let mut arrays = &config[23..];
+                    let original = hevc::access_unit(frame);
+                    for (kind, expected) in
+                        [(32, original.vps), (33, original.sps), (34, original.pps)]
+                    {
+                        assert_eq!(arrays[0], 0x80 | kind);
+                        assert_eq!(
+                            u16::from_be_bytes([arrays[1], arrays[2]]) as usize,
+                            expected.len()
+                        );
+                        arrays = &arrays[3..];
+                        for nal in expected {
+                            let len = u16::from_be_bytes([arrays[0], arrays[1]]) as usize;
+                            assert_eq!(&arrays[2..2 + len], nal);
+                            arrays = &arrays[2 + len..];
+                        }
+                    }
+                    assert!(arrays.is_empty());
+                }
+                other => panic!("unexpected decoder record {other:?}"),
+            }
+        };
+        inspect(&file);
+        let index = crate::reader_frag::read_fragmented_index(&mut Cursor::new(&file)).unwrap();
+        assert_eq!(index.fragments, 2);
+        assert_eq!(index.whole_end, file.len() as u64);
+        assert_eq!(index.movie.video().unwrap().end_100ns(), 20_000_000);
+        let progressive = movie::progressive(&index.movie)
+            .unwrap()
+            .assemble(&file)
+            .unwrap();
+        inspect(&progressive);
+        assert_eq!(
+            crate::reader::read_index(&mut Cursor::new(&progressive))
+                .unwrap()
+                .video()
+                .unwrap()
+                .samples
+                .len(),
+            2
+        );
+        // A third moof with a torn mdat can neither advance the end nor replace the entry.
+        let mut tail = writer.finish(Some(30_000_000));
+        tail.pop();
+        file.extend(tail);
+        let recovery = crate::reader_frag::read_fragmented_index(&mut Cursor::new(file)).unwrap();
+        assert_eq!(recovery.whole_end, index.whole_end);
+        assert_eq!(recovery.movie, index.movie);
+    }
+}
+
+#[test]
+fn configuration_changes_cannot_invalidate_the_flushed_sample_entry() {
+    for codec in [Codec::Av1, Codec::Hevc] {
+        let [initial, changed] = [false, true].map(|ten| frames(codec, 1, 1, 60, ten).remove(0));
+        let mut writer = FragmentWriter::new(
+            VideoFormat {
+                codec,
+                colour: ColourBoxes::default(),
+            },
+            None,
+            Cutting::After(1),
+        )
+        .unwrap();
+        let mut push = |data, time| {
+            writer.push_video(VideoSample {
+                data,
+                time,
+                key: true,
+                decode_time: Some(time),
+                cut_here: false,
+            })
+        };
+        assert!(!push(&initial.data, 0).unwrap().is_empty());
+        assert!(matches!(
+            push(&changed.data, 10_000_000),
+            Err(Error::BadCodecHeader(_))
+        ));
+        let prefix = push(&initial.data, 20_000_000).unwrap();
+        assert_eq!(read_fragments(&prefix).len(), 1);
+    }
 }

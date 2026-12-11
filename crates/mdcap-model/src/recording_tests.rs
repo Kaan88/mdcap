@@ -532,11 +532,24 @@ fn discard_confirmation_blocks_pause_and_resume_but_not_stop() {
     for initially_paused in [false, true] {
         let mut take = Fixture::new();
         take.running();
-        if initially_paused { take.send(desire(DesiredState::Paused)).unwrap(); }
-        take.send(Command::RequestDiscard { selection: INITIAL }).unwrap();
-        let direction = if initially_paused { DesiredState::Running } else { DesiredState::Paused };
-        assert_eq!(take.send(desire(direction)), Err(ControlError::IllegalTransition));
-        assert_eq!(take.send(desire(DesiredState::Stopped)), Ok(Some(Effect::Stop)));
+        if initially_paused {
+            take.send(desire(DesiredState::Paused)).unwrap();
+        }
+        take.send(Command::RequestDiscard { selection: INITIAL })
+            .unwrap();
+        let direction = if initially_paused {
+            DesiredState::Running
+        } else {
+            DesiredState::Paused
+        };
+        assert_eq!(
+            take.send(desire(direction)),
+            Err(ControlError::IllegalTransition)
+        );
+        assert_eq!(
+            take.send(desire(DesiredState::Stopped)),
+            Ok(Some(Effect::Stop))
+        );
     }
 }
 
@@ -872,12 +885,17 @@ fn invalid_inputs_and_illegal_transitions_leave_the_snapshot_unchanged() {
             ..Options::default()
         },
     ] {
+        let error = if options.keep_hdr {
+            ControlError::HdrNeedsCodec
+        } else {
+            ControlError::InvalidOptions
+        };
         assert_eq!(
             take.send(Command::Accept {
                 selection: INITIAL,
                 options
             }),
-            Err(ControlError::InvalidOptions)
+            Err(error)
         );
     }
     assert_eq!(take.status(), &before);
@@ -1290,26 +1308,29 @@ fn verified_picker_loss_exits_only_a_failed_unaccepted_attempt() {
 }
 
 #[test]
-fn default_options_are_h264_and_v1_rejects_unsupported_choices() {
+fn default_options_are_h264_and_the_model_accepts_av1_and_hevc_with_hdr() {
     assert_eq!(Options::default().codec, Codec::H264);
     assert!(Options::default().supported_by_v1());
     let process = ProcessIdentity {
         pid: 9,
         created_at: 1,
     };
+    for codec in [Codec::Av1, Codec::Hevc] {
+        for keep_hdr in [false, true] {
+            let mut take = Fixture::new();
+            take.arm();
+            let options = Options {
+                codec,
+                keep_hdr,
+                ..Options::default()
+            };
+            assert!(
+                matches!(take.send(Command::Accept { selection: INITIAL, options }),
+                Ok(Some(Effect::Reserve { options: actual, .. })) if actual == options)
+            );
+        }
+    }
     let rejected = [
-        Options {
-            codec: Codec::Av1,
-            ..Options::default()
-        },
-        Options {
-            codec: Codec::Hevc,
-            ..Options::default()
-        },
-        Options {
-            keep_hdr: true,
-            ..Options::default()
-        },
         Options {
             sound: Sound::Application(process),
             ..Options::default()
@@ -1446,7 +1467,8 @@ fn r16b_late_diagnostic_preserves_the_pause_reason() {
         operation: "capture border".into(),
         detail: "border remains visible".into(),
         code: None,
-    }))).unwrap();
+    })))
+    .unwrap();
     assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
 }
 
@@ -1455,12 +1477,14 @@ fn r16b_discard_retires_the_pause_reason() {
     let mut take = Fixture::new();
     take.running();
     take.worker(WorkerEvent::TargetMinimized).unwrap();
-    take.send(Command::RequestDiscard { selection: INITIAL }).unwrap();
+    take.send(Command::RequestDiscard { selection: INITIAL })
+        .unwrap();
     take.send(Command::AnswerDiscard {
         selection: INITIAL,
         confirmation: take.status().discard_confirmation.unwrap(),
         confirm: true,
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(take.status().phase, Phase::Discarding);
     assert_eq!(take.status().reason, None);
 }
@@ -1471,12 +1495,18 @@ fn controls_failure_preserves_auto_pause_reason_until_the_fail_safe_stops() {
     take.running();
     take.worker(WorkerEvent::TargetMinimized).unwrap();
     take.worker(WorkerEvent::Warning(Some(Reason::Diagnostic {
-        operation: "recording controls".into(), detail: "presentation failed".into(), code: None,
-    }))).unwrap();
+        operation: "recording controls".into(),
+        detail: "presentation failed".into(),
+        code: None,
+    })))
+    .unwrap();
     assert!(take.status().controls_unavailable);
     assert_eq!(take.status().phase, Phase::Paused);
     assert_eq!(take.status().reason, Some(Reason::TargetMinimized));
-    assert_eq!(take.worker(WorkerEvent::ControlsUnavailableStop), Ok(Some(Effect::Stop)));
+    assert_eq!(
+        take.worker(WorkerEvent::ControlsUnavailableStop),
+        Ok(Some(Effect::Stop))
+    );
     assert_eq!(take.status().reason, Some(Reason::ControlsUnavailable));
 }
 
@@ -1509,8 +1539,14 @@ fn closing_an_auto_paused_window_finishes_the_kept_prefix() {
     };
     take.worker(WorkerEvent::Flushed(prefix)).unwrap();
     take.worker(WorkerEvent::TargetMinimized).unwrap();
-    assert_eq!(take.worker(WorkerEvent::TargetClosed), Ok(Some(Effect::Stop)));
-    assert_eq!(take.worker(WorkerEvent::Drained), Ok(Some(Effect::Finalize)));
+    assert_eq!(
+        take.worker(WorkerEvent::TargetClosed),
+        Ok(Some(Effect::Stop))
+    );
+    assert_eq!(
+        take.worker(WorkerEvent::Drained),
+        Ok(Some(Effect::Finalize))
+    );
     assert_eq!(take.worker(WorkerEvent::Published), Ok(None));
     assert_eq!(take.status().phase, Phase::Finished);
     assert_eq!(take.status().reason, Some(Reason::TargetClosed));
@@ -1621,10 +1657,7 @@ fn a_warning_while_finalizing_keeps_the_notice_of_why_the_recording_stopped() {
             detail: String::from("folder denied"),
             code: None,
         };
-        assert_eq!(
-            take.worker(WorkerEvent::Warning(Some(warning))),
-            Ok(None)
-        );
+        assert_eq!(take.worker(WorkerEvent::Warning(Some(warning))), Ok(None));
         assert_eq!(take.status().reason, notice);
     }
 }

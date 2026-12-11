@@ -135,6 +135,8 @@ pub enum AudioDrop {
 /// Writes a fragmented MP4 from encoded samples; see the module doc.
 pub struct FragmentWriter {
     format: VideoFormat,
+    hevc_sets: [Vec<Vec<u8>>; 3],
+    av1_sequence: Option<Vec<u8>>,
     visible_size: Option<(u32, u32)>,
     audio_config: Option<Vec<u8>>,
     audio_rate: u32,
@@ -183,6 +185,8 @@ impl FragmentWriter {
         };
         Ok(FragmentWriter {
             format,
+            hevc_sets: Default::default(),
+            av1_sequence: None,
             visible_size: None,
             audio_config: audio_config.map(|c| c.to_vec()),
             audio_rate,
@@ -253,7 +257,10 @@ impl FragmentWriter {
     /// to validate a pause. Select before writing any samples. Read back the file to build
     /// the full index for playback or progressive rewrite.
     pub fn with_index_tail(mut self) -> Self {
-        assert!(!self.started, "choose the index mode before writing samples");
+        assert!(
+            !self.started,
+            "choose the index mode before writing samples"
+        );
         self.keep_full_index = false;
         self
     }
@@ -347,9 +354,9 @@ impl FragmentWriter {
         }
         let mut out = Vec::new();
         let data = if self.started {
-            convert(self.format.codec, s.data, false)?.0
+            self.convert(s.data)?.0
         } else {
-            let (data, entry, w, h) = match convert(self.format.codec, s.data, true) {
+            let (data, entry, w, h) = match self.convert(s.data) {
                 Ok((d, Some(cfg))) => {
                     let (kind, ckind) = match self.format.codec {
                         Codec::Av1 => (b"av01", b"av1C"),
@@ -589,9 +596,9 @@ impl FragmentWriter {
             let frames = u64::from(self.audio_frame_samples);
             // A valid checkpoint follows the latest video sample or advances the sealed end.
             // Earlier packets can no longer straddle it, even if their MP4 duration was longer.
-            let expired = self.written_audio_requests.partition_point(|&start| {
-                start.saturating_add(frames) <= earliest_checkpoint
-            });
+            let expired = self
+                .written_audio_requests
+                .partition_point(|&start| start.saturating_add(frames) <= earliest_checkpoint);
             self.written_audio_requests.drain(..expired);
         }
     }
@@ -835,43 +842,81 @@ impl FragmentWriter {
 
 type Config = (Vec<u8>, u32, u32);
 
-/// Converts one encoded frame to sample data and, when it carried them, the codec
-/// configuration record with the picture size.
-fn convert(codec: Codec, data: &[u8], want: bool) -> Result<(Vec<u8>, Option<Config>), Error> {
-    Ok(match codec {
-        Codec::H264 => {
-            let au = avc::access_unit(data);
-            let cfg = if !want || au.sps.is_empty() {
-                None
-            } else {
-                let (c, i) = avc::config(&au.sps, &au.pps)?;
-                Some((c, i.width, i.height))
-            };
-            (au.sample, cfg)
-        }
-        Codec::Hevc => {
-            let au = hevc::access_unit(data);
-            let cfg = if !want || au.sps.is_empty() {
-                None
-            } else {
-                let (c, i) = hevc::config(&au.vps, &au.sps, &au.pps)?;
-                Some((c, i.width, i.height))
-            };
-            (au.sample, cfg)
-        }
-        Codec::Av1 => {
-            let tu = av1::temporal_unit(data);
-            let cfg = match &tu.sequence_header {
-                Some(_) if !want => None,
-                None => None,
-                Some(o) => {
-                    let (c, i) = av1::config(o)?;
+impl FragmentWriter {
+    /// Extracts the sample and the initial decoder configuration. Later samples must
+    /// remain compatible with the sample entry already written to disk.
+    fn convert(&mut self, data: &[u8]) -> Result<(Vec<u8>, Option<Config>), Error> {
+        Ok(match self.format.codec {
+            Codec::H264 => {
+                let au = avc::access_unit(data);
+                let cfg = if self.started || au.sps.is_empty() {
+                    None
+                } else {
+                    let (c, i) = avc::config(&au.sps, &au.pps)?;
                     Some((c, i.width, i.height))
-                }
-            };
-            (tu.sample, cfg)
-        }
-    })
+                };
+                (au.sample, cfg)
+            }
+            Codec::Hevc => {
+                let au = hevc::access_unit(data);
+                let sets = [au.vps, au.sps, au.pps];
+                let cfg = if self.started {
+                    if sets
+                        .iter()
+                        .zip(&self.hevc_sets)
+                        .any(|(sets, entry)| sets.iter().any(|set| !entry.contains(set)))
+                    {
+                        return Err(Error::BadCodecHeader(
+                            "HEVC parameter sets changed after hvcC",
+                        ));
+                    }
+                    None
+                } else {
+                    let [vps, sps, pps] = &sets;
+                    let (c, i) = hevc::config(vps, sps, pps)?;
+                    self.hevc_sets = sets;
+                    Some((c, i.width, i.height))
+                };
+                (au.sample, cfg)
+            }
+            Codec::Av1 => {
+                let tu = av1::temporal_unit(data);
+                let cfg = match tu.sequence_header {
+                    Some(o) if self.started => {
+                        if self.av1_sequence.as_ref() != Some(&o) {
+                            return Err(Error::BadCodecHeader(
+                                "AV1 sequence header changed after av1C",
+                            ));
+                        }
+                        None
+                    }
+                    Some(o) => {
+                        let (c, i) = av1::config(&o)?;
+                        if let Some(colour) = self.format.colour.colour {
+                            let coded = i.colour;
+                            if coded.full_range != colour.full_range
+                                || [
+                                    (coded.primaries, colour.primaries),
+                                    (coded.transfer, colour.transfer),
+                                    (coded.matrix, colour.matrix),
+                                ]
+                                .into_iter()
+                                .any(|(coded, entry)| coded != 2 && coded != entry)
+                            {
+                                return Err(Error::BadCodecHeader(
+                                    "AV1 sequence colour differs from nclx",
+                                ));
+                            }
+                        }
+                        self.av1_sequence = Some(o);
+                        Some((c, i.width, i.height))
+                    }
+                    None => None,
+                };
+                (tu.sample, cfg)
+            }
+        })
+    }
 }
 
 #[cfg(test)]

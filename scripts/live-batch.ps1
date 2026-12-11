@@ -18,7 +18,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$estimates = [ordered]@{ regression = 28; r26 = 32; 'gpu-held' = 37; r19c = 5 }
+$estimates = [ordered]@{ regression = 32; r26 = 32; 'gpu-held' = 37; r19c = 5 }
 $selected = @($estimates.Keys | Where-Object {
     (!$Phase -or $_ -in $Phase) -and $_ -notin $Skip
 })

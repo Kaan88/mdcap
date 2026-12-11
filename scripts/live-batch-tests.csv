@@ -55,3 +55,7 @@
 "crates/mdcap-recorder-ipc/src/lib.rs","mdcap-recorder-ipc","--lib","tests::survival_probe_recorder","1","","0","Recorder child of the existing process survival assertion",""
 "crates/mdcap-recorder-ipc/src/lib.rs","mdcap-recorder-ipc","--lib","tests::launcher_probe_parent","1","","0","Parent fixture of the recorder process isolation assertion",""
 "crates/mdcap-recorder-ipc/src/lib.rs","mdcap-recorder-ipc","--lib","tests::launcher_probe_child","1","","0","Child fixture of the recorder process isolation assertion",""
+"crates/mdcap-app/tests/recorder_video/audio.rs","mdcap-app","--test recorder_video","audio::live_codec_av1","1","ffmpeg ffprobe","1","",""
+"crates/mdcap-app/tests/recorder_video/audio.rs","mdcap-app","--test recorder_video","audio::live_codec_hevc","1","ffmpeg ffprobe","1","",""
+"crates/mdcap-app/tests/recorder_video/audio.rs","mdcap-app","--test recorder_video","audio::live_codec_h264","1","ffmpeg ffprobe","1","",""
+"crates/mdcap-app/tests/recorder_video/audio.rs","mdcap-app","--test recorder_video","audio::live_codec_hdr10","1","ffprobe","0","","hdr"

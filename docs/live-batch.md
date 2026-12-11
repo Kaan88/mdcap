@@ -71,11 +71,33 @@ leaves the 30-minute take off.
 | Stage | Estimate | Evidence |
 |---|---:|---|
 | release build | 20 min local cold, 15 min laptop cold | One locked workspace release build before live stages, with a 90-minute limit. Individual Cargo test targets may still need their release harness compiled. |
-| regression | 28 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 44 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change and live controls repeat three times. Some tests also repeat takes internally. |
+| regression | 32 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored assertions come from `scripts/live-batch-tests.csv`. The three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change and live controls repeat three times. Some tests also repeat takes internally. |
 | r26 | 32 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, start-gate refusal and three mid-take disk-pressure cases, ten-minute idle and full media verification. |
 | r26 / long-take | Optional, 30 min plus publish and decode | Thirty-minute display take with private-byte and handle-count trends. |
 | gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |
 | r19c | 5 min | Three live controls runs, minimize/restore, four PNGs from the live layered-window painter at current DPI, and two deferred-editor scenarios. The first waits while a second display take runs and opens after that take is discarded. In the second case the newer take finishes and only its editor opens. |
+
+### Codec recording rows
+
+| Exact test | Hardware | Evidence |
+|---|---|---|
+| `audio::live_codec_av1` | AV1 hardware MFT | Finished MP4, then a 60-second take killed during recording. |
+| `audio::live_codec_hevc` | HEVC hardware MFT | Finished MP4, then a 60-second take killed during recording. |
+| `audio::live_codec_h264` | H.264 hardware MFT | Finished MP4, then a 60-second take killed during recording. |
+| `audio::live_codec_hdr10` | Reference desktop with HDR on and HEVC Main10 and 10-bit AV1 MFTs | FFprobe checks both codecs for 10-bit PQ/BT.2020. The MP4 is checked for `colr`, `mdcv` and `clli`. |
+
+The three SDR rows require FFmpeg, FFprobe, and one active render endpoint. They assert the
+requested codec, decode through the last whole fragment before recovery, and compare the
+recovered end with the killed prefix. They use R15's compositor-stamped flash and
+render-clock click, with a 20 ms tolerance. A codec fallback fails that codec's evidence row.
+
+The HDR10 row uses the existing `hdr` scope and is skipped unless `-DesignHardware` is set.
+Select the codec rows from the regression phase alone for a focused run.
+
+```powershell
+.\scripts\live-batch.ps1 -Phase regression -Only '*audio-live_codec_*' -DryRun
+.\scripts\live-batch.ps1 -Phase regression -Only '*live_codec_hdr10*' -DesignHardware -DryRun
+```
 
 ### Laptop through SSH
 

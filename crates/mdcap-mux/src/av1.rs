@@ -120,6 +120,7 @@ pub struct SequenceHeader {
     pub subsampling_x: bool,
     pub subsampling_y: bool,
     pub chroma_sample_position: u8,
+    pub colour: crate::entry::Colour,
     /// The largest frame size, in pixels.
     pub width: u32,
     pub height: u32,
@@ -209,15 +210,16 @@ fn read_seq(p: &[u8]) -> Option<SequenceHeader> {
         tc = b.bits(8)?;
         mc = b.bits(8)?;
     }
-    let (sx, sy, mut csp);
+    let (sx, sy, mut csp, full_range);
     csp = 0;
     if mono {
-        b.bit()?;
+        full_range = b.flag()?;
         (sx, sy) = (true, true);
     } else if cp == 1 && tc == 13 && mc == 0 {
+        full_range = true;
         (sx, sy) = (false, false);
     } else {
-        b.bit()?;
+        full_range = b.flag()?;
         if profile == 0 {
             (sx, sy) = (true, true);
         } else if profile == 1 {
@@ -243,6 +245,12 @@ fn read_seq(p: &[u8]) -> Option<SequenceHeader> {
         subsampling_x: sx,
         subsampling_y: sy,
         chroma_sample_position: csp,
+        colour: crate::entry::Colour {
+            primaries: cp as u16,
+            transfer: tc as u16,
+            matrix: mc as u16,
+            full_range,
+        },
         width,
         height,
     })

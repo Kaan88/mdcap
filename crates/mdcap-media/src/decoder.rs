@@ -34,6 +34,8 @@ use windows::{
     core::{AgileReference, Error, GUID, HRESULT, IUnknown, Interface, Ref, Result, implement},
 };
 
+use mdcap_model::recording::Codec;
+
 pub use pixels::{Converter, Crop, PictureError, PicturePath};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +198,9 @@ struct OutputSample {
 impl Drop for OutputSample {
     fn drop(&mut self) {
         if let Some(spare) = &self.spare {
-            spare.borrow_mut().get_or_insert_with(|| self.sample.clone());
+            spare
+                .borrow_mut()
+                .get_or_insert_with(|| self.sample.clone());
         }
     }
 }
@@ -261,7 +265,8 @@ impl Factory {
         Ok(Self(Rc::new(Resources {
             hardware: hardware_device().ok().map(|(manager, adapter)| {
                 let candidates =
-                    enumerate(MFT_ENUM_FLAG_HARDWARE, Some(&adapter)).unwrap_or_default();
+                    enumerate(MFVideoFormat_H264, MFT_ENUM_FLAG_HARDWARE, Some(&adapter))
+                        .unwrap_or_default();
                 (manager, candidates)
             }),
             software: software_decoders(),
@@ -345,7 +350,8 @@ impl Decoder {
         // SAFETY: This worker owns the transform. Media types and the device remain set.
         unsafe {
             if !self.draining {
-                self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                self.transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
                 self.draining = true;
             }
             self.transform
@@ -393,7 +399,9 @@ impl Decoder {
                 match MF_EVENT_TYPE(kind as i32) {
                     NEED_INPUT if !self.draining => self.feed(&mut input)?,
                     HAVE_OUTPUT => {
-                        if let Some(frame) = self.output(&current).map_err(DecodeError::from_transform)? {
+                        if let Some(frame) =
+                            self.output(&current).map_err(DecodeError::from_transform)?
+                        {
                             return Ok(Some(frame));
                         }
                     }
@@ -464,7 +472,10 @@ impl Decoder {
                 result => return result,
             }
         }
-        Err(Error::new(MF_E_TRANSFORM_STREAM_CHANGE, "Repeated H.264 decoder output format changes"))
+        Err(Error::new(
+            MF_E_TRANSFORM_STREAM_CHANGE,
+            "Repeated H.264 decoder output format changes",
+        ))
     }
 
     fn output_once(&self) -> Result<Option<Decoded>> {
@@ -676,10 +687,14 @@ fn set_nv12(transform: &IMFTransform) -> Result<((u32, u32), usize)> {
     }
 }
 
-fn enumerate(flags: MFT_ENUM_FLAG, attrs: Option<&IMFAttributes>) -> Result<Vec<IMFActivate>> {
+fn enumerate(
+    subtype: GUID,
+    flags: MFT_ENUM_FLAG,
+    attrs: Option<&IMFAttributes>,
+) -> Result<Vec<IMFActivate>> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: subtype,
     };
     let (mut array, mut count) = (null_mut(), 0);
     // SAFETY: MF owns each entry until returned; take each reference and free the array once.
@@ -704,8 +719,53 @@ fn enumerate(flags: MFT_ENUM_FLAG, attrs: Option<&IMFAttributes>) -> Result<Vec<
     }
 }
 
+/// Capability of the Media Foundation decoder registrations visible to this user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackCapability {
+    Available,
+    ExtensionRequired {
+        extension: &'static str,
+        export_codec: Codec,
+    },
+    DecoderUnavailable,
+}
+
+/// Checks if Media Foundation can activate a decoder for the MP4's video entry.
+/// Use on an MTA worker after the application's Media Feature Pack check. A specific
+/// stream still needs to negotiate its profile and output format when opened.
+pub fn playback_capability(codec: Codec) -> Result<PlaybackCapability> {
+    let _mf = MediaFoundation::start()?;
+    let subtypes: &[_] = if codec == Codec::Hevc {
+        &[MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES]
+    } else {
+        &[crate::encoder::subtype(codec)]
+    };
+    let flags = MFT_ENUM_FLAG_SYNCMFT
+        | MFT_ENUM_FLAG_ASYNCMFT
+        | MFT_ENUM_FLAG_HARDWARE
+        | MFT_ENUM_FLAG_FIELDOFUSE;
+    for &subtype in subtypes {
+        for candidate in enumerate(subtype, flags, None)? {
+            let activation = Activation(candidate);
+            // SAFETY: The temporary transform is released before activation shuts down.
+            if unsafe { activation.0.ActivateObject::<IMFTransform>() }.is_ok() {
+                return Ok(PlaybackCapability::Available);
+            }
+        }
+    }
+    let extension = match codec {
+        Codec::Av1 => "AV1 Video Extension",
+        Codec::Hevc => "HEVC Video Extensions",
+        Codec::H264 => return Ok(PlaybackCapability::DecoderUnavailable),
+    };
+    Ok(PlaybackCapability::ExtensionRequired {
+        extension,
+        export_codec: Codec::H264,
+    })
+}
+
 fn software_decoders() -> Result<Vec<IMFActivate>> {
-    enumerate(MFT_ENUM_FLAG_SYNCMFT, None)
+    enumerate(MFVideoFormat_H264, MFT_ENUM_FLAG_SYNCMFT, None)
 }
 
 fn hardware_device() -> Result<(IMFDXGIDeviceManager, IMFAttributes)> {

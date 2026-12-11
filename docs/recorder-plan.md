@@ -245,15 +245,63 @@ Critical path: R1, R2, R3a, R5, R7, R8, R14b, R14c, R14d, R15, R16, R26 (with R5
 ## v1 scope vs DESIGN.md (owner sign-off needed)
 
 v1 omits these items that DESIGN.md or FEATURES.md list for M3; each needs the owner's acceptance:
-- Codec choice UI (AV1, HEVC); v1 is H.264 only, and `Options` rejects others.
+- Codec and Keep HDR controls in the picker and settings UI.
 - Middle cuts, exact (re-encoded) export, single-frame export and animated WebP (v1: one kept range, keyframe export).
 - Per-application sound (v1: whole system mix; `Sound::Application` rejected).
-- Keep-HDR (HDR10) recording.
 
 ## Later (deferred)
 
-- HEVC and AV1, codec choice UI, level-6.0 fallbacks.
-- HDR10 (P010, PQ/BT.2020 colour boxes).
+- H.264 level-6.0 rate alternatives.
+
+## AV1, HEVC and HDR10 recording
+
+The recorder uses the selected hardware Media Foundation codec on the capture adapter.
+It caches codec registration per adapter LUID and WDDM driver version when Windows supplies
+the version. Size, rate, profile and NV12 or P010 input are negotiated for each take.
+AV1 and HEVC must encode a clean startup picture that can initialize the MP4. If startup
+fails, the same capture uses H.264 SDR and the recording bar displays the fallback and its
+reason. If H.264 cannot start, the existing recording error is reported. H.264 at 60 remains
+the default until the planned AV1 switch.
+
+The current picker reads its saved choices from `record-choices.txt` in the library root.
+Set `codec=av1`, `codec=hevc`, or `codec=h264`, and `keep_hdr=on` or `keep_hdr=off`.
+Older choice files use the defaults for absent fields. The settings store also understands
+`record_codec` and `record_hdr`. The take's metadata records the requested codec, and the
+MP4 video sample entry identifies the codec actually used.
+
+Keep HDR uses the selected display's HDR mode. WGC supplies FP16 scRGB, which the GPU
+converts from linear BT.709 at 80 nits per scRGB unit to BT.2020/PQ and limited-range P010.
+The converter also accepts packed R10G10B10A2 carrying PQ BT.2020. HEVC uses Main10 and AV1
+uses 10-bit Main. The MP4 carries `colr` (`nclx`), `mdcv` from the DXGI display's chromaticities
+and luminance limits, and `clli` with unknown MaxCLL and MaxFALL. DXGI's peak and full-frame
+values are panel limits. Computing content light levels would require measuring the take.
+A display in SDR mode uses the existing tone-mapped SDR path. H.264 and BGRA8 followed-window
+targets reject Keep HDR with a specific message.
+[DXGI display characteristics](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_6/ns-dxgi1_6-dxgi_output_desc1)
+and [HDR10 metadata fields](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/ns-dxgi1_5-dxgi_hdr_metadata_hdr10).
+
+The same fragment and recovery paths handle `avc1/avcC`, `hvc1/hvcC` and `av01/av1C`.
+New video fragments begin at independently decodable keys. A take uses one sample description,
+so changed HEVC parameter sets or AV1 sequence headers are refused before they can invalidate
+the durable prefix. S4 encoder fixtures also exercise a torn final fragment and the progressive
+rewrite with an independent parser.
+
+### Trim editor hook
+
+After the Media Feature Pack check and MP4 index load, inspect bytes 4–7 of the video sample
+entry to map `avc1`, `av01`, and `hvc1` (or `hev1` for imported clips) to
+`mdcap_model::recording::Codec`. On an MTA worker, call
+`mdcap_media::decoder::playback_capability(codec)`. If it returns `ExtensionRequired`, show
+“Playback needs the AV1 Video Extension” or the corresponding HEVC message, and present
+H.264 as the compatibility export choice.
+`Available` means an MFT activated in this user session. Opening the stream still has to
+negotiate its profile and bit depth.
+
+The current preview worker takes H.264 Annex B packets. An AV1/HEVC preview needs a codec-aware
+MF decode path. Current trim export copies compressed samples and retains their sample entry.
+The H.264 export choice must route to a transcoder with a source decoder. When no source
+decoder is available, keep that export disabled until the extension or another decoder is
+available. Codec-preserving trim export can still copy indexed packets.
 - Per-app sound (process loopback), app picker, browser isolation check.
 - Preserve the AAC priming packet with edit-list timing across recording, recovery, rewrite,
   trim, export and editor playback.

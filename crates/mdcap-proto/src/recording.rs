@@ -452,6 +452,14 @@ impl Line {
             }
             tail.push_str("\tcontrols-unavailable");
         }
+        if let Some(warning) = &status.video_warning {
+            use std::fmt::Write;
+            if tail.is_empty() {
+                tail.push_str("\t-");
+            }
+            let (warning, _) = escaped_prefix(warning, 512);
+            let _ = write!(tail, "\tvideo-warning\t{}", escape(warning));
+        }
         self.field(status.session.0);
         self.field(status.sequence);
         match status.selection {
@@ -811,6 +819,26 @@ impl<'line> Fields<'_, 'line> {
                 | [_, "sound-warning", warning, ..] => super::unescape(warning),
                 _ => None,
             },
+            video_warning: match self.0 {
+                [_, tail @ ..] => {
+                    let tail = match tail {
+                        ["kept", _, rest @ ..] => rest,
+                        _ => tail,
+                    };
+                    let tail = match tail {
+                        ["sound-warning", _, rest @ ..] => rest,
+                        _ => tail,
+                    };
+                    match tail {
+                        ["video-warning", warning, ..]
+                        | ["controls-unavailable", "video-warning", warning, ..] => {
+                            super::unescape(warning)
+                        }
+                        _ => None,
+                    }
+                }
+                [] => None,
+            },
             kept_100ns: match self.0 {
                 [_, "kept", duration, ..] => duration.parse().ok().filter(|&end| end > 0),
                 _ => None,
@@ -883,6 +911,7 @@ wire_words!(ControlError,
     WrongSession => "wrong-session", StaleSelection => "stale-selection",
     StaleRequest => "stale-request", ConflictingRequest => "conflicting-request",
     IllegalTransition => "illegal-transition", InvalidTarget => "invalid-target",
+    HdrNeedsCodec => "hdr-needs-codec", HdrNeedsDisplay => "hdr-needs-display",
     InvalidOptions => "invalid-options", InvalidProgress => "invalid-progress",
     ConfirmationMismatch => "confirmation-mismatch"; Unknown
 );

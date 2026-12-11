@@ -24,7 +24,8 @@ use windows::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::{
-                GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+                TrackMouseEvent,
             },
             Shell::{
                 QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE,
@@ -116,7 +117,9 @@ mod live_batch;
 
 fn mouse_time() -> u32 {
     #[cfg(test)]
-    if let Some(value) = TEST_MOUSE_TIME.get() { return value; }
+    if let Some(value) = TEST_MOUSE_TIME.get() {
+        return value;
+    }
     unsafe { GetMessageTime() as u32 }
 }
 
@@ -181,9 +184,11 @@ impl Controls {
         let mut old = self.status.lock().unwrap_or_else(|e| e.into_inner());
         let controls_changed =
             old.discard_confirmation != status.discard_confirmation || old.phase != status.phase;
-        let repaint = old.sound_warning != status.sound_warning
+        let repaint = old.video_warning != status.video_warning
+            || old.sound_warning != status.sound_warning
             || old.sound_level.is_some() != status.sound_level.is_some()
-            || (status.phase == mdcap_model::recording::Phase::Paused && old.reason != status.reason);
+            || (status.phase == mdcap_model::recording::Phase::Paused
+                && old.reason != status.reason);
         *old = status;
         drop(old);
         if controls_changed || repaint {
@@ -244,7 +249,11 @@ fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
         (Phase::Paused, _) => "Paused  ",
         _ => "",
     };
-    let warning = if status.sound_warning.is_some() { "Sound warning  " } else { "" };
+    let warning = if status.sound_warning.is_some() {
+        "Sound warning  "
+    } else {
+        ""
+    };
     let sound = if !sound_enabled {
         "off".into()
     } else {
@@ -252,11 +261,18 @@ fn status_text(status: &Status, sound_enabled: bool, compact: bool) -> String {
             .sound_level
             .map_or_else(|| "--".into(), |level| format!("{level}%"))
     };
+    let video = status
+        .video_warning
+        .as_ref()
+        .map_or(String::new(), |detail| format!("{detail}  "));
     if compact {
-        return format!("{paused}{warning}{} Sound {sound}", format_time(status.elapsed_100ns));
+        return format!(
+            "{video}{paused}{warning}{} Sound {sound}",
+            format_time(status.elapsed_100ns)
+        );
     }
     format!(
-        "{paused}{warning}{}  {}  Drops {}  Safe up to {}  Sound {}",
+        "{video}{paused}{warning}{}  {}  Drops {}  Safe up to {}  Sound {}",
         format_time(status.elapsed_100ns),
         format_size(status.durable.bytes),
         status.dropped_frames,
@@ -285,14 +301,20 @@ fn action_at(
     }
 }
 fn pause_action(status: &Status) -> Option<Action> {
-    if status.discard_confirmation.is_some() { return None; }
+    if status.discard_confirmation.is_some() {
+        return None;
+    }
     match status.phase {
         mdcap_model::recording::Phase::Running => Some(Action::Pause),
         mdcap_model::recording::Phase::Paused => Some(Action::Resume),
         _ => None,
     }
 }
-fn accept_presented_confirmation(displayed: &mut Option<u64>, next: Option<u64>, presented: bool) -> bool {
+fn accept_presented_confirmation(
+    displayed: &mut Option<u64>,
+    next: Option<u64>,
+    presented: bool,
+) -> bool {
     if presented && *displayed != next {
         *displayed = next;
         true
@@ -301,8 +323,18 @@ fn accept_presented_confirmation(displayed: &mut Option<u64>, next: Option<u64>,
     }
 }
 
-fn checked_click(pressed: Option<Action>, hit: Option<Action>, displayed: Option<u64>, current: Option<u64>, failed: bool) -> Option<Action> {
-    if !failed && displayed == current { pressed.filter(|action| Some(*action) == hit) } else { None }
+fn checked_click(
+    pressed: Option<Action>,
+    hit: Option<Action>,
+    displayed: Option<u64>,
+    current: Option<u64>,
+    failed: bool,
+) -> Option<Action> {
+    if !failed && displayed == current {
+        pressed.filter(|action| Some(*action) == hit)
+    } else {
+        None
+    }
 }
 fn pause_press_allowed(press: u32, last_release: Option<u32>, interval: u32) -> bool {
     last_release.is_none_or(|last| press.wrapping_sub(last) >= interval)
@@ -335,7 +367,9 @@ fn bounds(target: Target) -> Option<(Rect, mdcap_capture::Display)> {
                 return None;
             }
             let hwnd = HWND(handle as usize as *mut _);
-            if IsIconic(hwnd).as_bool() { return None; }
+            if IsIconic(hwnd).as_bool() {
+                return None;
+            }
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != process.pid {
@@ -370,7 +404,10 @@ fn bounds(target: Target) -> Option<(Rect, mdcap_capture::Display)> {
 fn bar_position(target: Target, r: Rect, display: Rect, w: i32, h: i32, gap: i32) -> (i32, i32) {
     let clamp_x = |x: i32| x.clamp(display.x, (display.x + display.w - w).max(display.x));
     if matches!(target, Target::Display(_)) {
-        return (clamp_x(display.x + (display.w - w) / 2), (display.y + gap).min((display.y + display.h - h).max(display.y)));
+        return (
+            clamp_x(display.x + (display.w - w) / 2),
+            (display.y + gap).min((display.y + display.h - h).max(display.y)),
+        );
     }
     let below = r.y + r.h + gap;
     let above = r.y - gap - h;
@@ -628,7 +665,9 @@ unsafe fn hide_temporarily(s: &mut State) {
     s.pressed = None;
     unsafe {
         let _ = ShowWindow(s.bar, SW_HIDE);
-        for edge in &s.edges { let _ = ShowWindow(*edge, SW_HIDE); }
+        for edge in &s.edges {
+            let _ = ShowWindow(*edge, SW_HIDE);
+        }
     }
     s.shown = false;
 }
@@ -636,12 +675,16 @@ unsafe fn hide_temporarily(s: &mut State) {
 unsafe fn presentation_failed_at(s: &mut State, now: Instant) {
     let first = *s.presentation_failure_since.get_or_insert(now);
     if now.saturating_duration_since(first) >= PRESENTATION_RETRY {
-        unsafe { controls_failed(s); }
+        unsafe {
+            controls_failed(s);
+        }
     } else {
         // Force placement and edge presentation to be retried on the next timer tick.
         s.bar_rect = Rect::new(0, 0, 1, 1);
         s.edge_rects.clear();
-        unsafe { hide_temporarily(s); }
+        unsafe {
+            hide_temporarily(s);
+        }
     }
 }
 
@@ -692,7 +735,11 @@ unsafe fn place() {
             let unit = |v: i32| (v * dpi + 48) / 96;
             let w = unit(650).min(work.w);
             let full_height = mdcap_draw::recording_controls_height(w * 96 / dpi);
-            let h = unit(if full_height == 176 && unit(full_height) > work.h { 132 } else { full_height });
+            let h = unit(if full_height == 176 && unit(full_height) > work.h {
+                132
+            } else {
+                full_height
+            });
             let (x, y) = bar_position(s.target, r, work, w, h, unit(8));
             let new_bar = Rect::new(x, y, w, h);
             if s.bar_rect != new_bar {
@@ -905,13 +952,33 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         );
                         let started = s.press_started.take();
                         let previous = s.last_pause_click;
-                        let point = Pt::new((l.0 as u32 & 0xffff) as i16 as i32, ((l.0 as u32 >> 16) & 0xffff) as i16 as i32);
-                        let buttons = mdcap_draw::recording_control_buttons_px(s.displayed_rect.w, s.displayed_rect.h, s.displayed_scale.max(1) as u32);
-                        if buttons[2].contains(point) { s.last_pause_click = Some(mouse_time()); }
+                        let point = Pt::new(
+                            (l.0 as u32 & 0xffff) as i16 as i32,
+                            ((l.0 as u32 >> 16) & 0xffff) as i16 as i32,
+                        );
+                        let buttons = mdcap_draw::recording_control_buttons_px(
+                            s.displayed_rect.w,
+                            s.displayed_rect.h,
+                            s.displayed_scale.max(1) as u32,
+                        );
+                        if buttons[2].contains(point) {
+                            s.last_pause_click = Some(mouse_time());
+                        }
                         let status = s.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        if let Some(action) = checked_click(s.pressed.take(), hit, s.confirm_visible, status.discard_confirmation, s.failed) {
+                        if let Some(action) = checked_click(
+                            s.pressed.take(),
+                            hit,
+                            s.confirm_visible,
+                            status.discard_confirmation,
+                            s.failed,
+                        ) {
                             let toggle = matches!(action, Action::Pause | Action::Resume);
-                            if !toggle || (pause_action(&status) == Some(action) && started.is_some_and(|press| pause_press_allowed(press, previous, GetDoubleClickTime()))) {
+                            if !toggle
+                                || (pause_action(&status) == Some(action)
+                                    && started.is_some_and(|press| {
+                                        pause_press_allowed(press, previous, GetDoubleClickTime())
+                                    }))
+                            {
                                 (s.callback)(action);
                             }
                         }
@@ -950,7 +1017,12 @@ unsafe fn paint(hwnd: HWND) {
                     status_text(&status, s.sound_enabled, false)
                 };
                 let short = if confirm.is_some() { text.clone() } else { status_text(&status, s.sound_enabled, true) };
-                let minimal = if confirm.is_some() { text.clone() } else { format!("{}{}{} Sound {}", if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" }, if status.sound_warning.is_some() { "Sound warning  " } else { "" }, format_time(status.elapsed_100ns), if !s.sound_enabled { "off".into() } else { status.sound_level.map_or_else(|| "--".into(), |v| format!("{v}%")) }) };
+                let minimal = if confirm.is_some() {
+                    text.clone()
+                } else if let Some(warning) = &status.video_warning {
+                    warning.clone()
+                } else {
+                    format!("{}{}{} Sound {}", if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" }, if status.sound_warning.is_some() { "Sound warning  " } else { "" }, format_time(status.elapsed_100ns), if !s.sound_enabled { "off".into() } else { status.sound_level.map_or_else(|| "--".into(), |v| format!("{v}%")) }) };
                 let index = |action| match action {
                     Some(Action::Stop | Action::Answer(true, _)) => Some(0),
                     Some(Action::Discard | Action::Answer(false, _)) => Some(1),
@@ -995,7 +1067,13 @@ unsafe fn paint(hwnd: HWND) {
 unsafe fn present(hwnd: HWND, sprite: &mdcap_draw::Sprite) -> windows::core::Result<()> {
     #[cfg(test)]
     if let Some(ok) = TEST_PRESENT.get() {
-        return if ok { Ok(()) } else { Err(windows::core::Error::from_hresult(windows::core::HRESULT(-1))) };
+        return if ok {
+            Ok(())
+        } else {
+            Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                -1,
+            )))
+        };
     }
     unsafe {
         let rect = sprite.rect;
@@ -1056,14 +1134,36 @@ unsafe fn present(hwnd: HWND, sprite: &mdcap_draw::Sprite) -> windows::core::Res
 mod tests {
     use super::*;
     fn test_state() -> (State, mpsc::Receiver<Action>) {
-        let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3)).status().clone();
+        let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3))
+            .status()
+            .clone();
         let (tx, rx) = mpsc::channel();
         let state = State {
-            target: Target::Display(1), status: Arc::new(Mutex::new(status)), callback: Box::new(move |action| { let _ = tx.send(action); }),
-            bar: HWND::default(), edges: vec![], scale: 96, confirm_visible: None, pause_visible: None, last_pause_click: None, press_started: None, displayed_rect: Rect::new(0, 0, 650, 44), displayed_scale: 96,
-            flipped: Instant::now(), pressed: None, hover: None, draw: mdcap_draw::Draw::recording(true),
-            bar_rect: Rect::new(0, 0, 650, 44), edge_rects: vec![], shown: true,
-            closing: Arc::new(AtomicBool::new(false)), failed: false, presentation_failure_since: None, sound_enabled: false,
+            target: Target::Display(1),
+            status: Arc::new(Mutex::new(status)),
+            callback: Box::new(move |action| {
+                let _ = tx.send(action);
+            }),
+            bar: HWND::default(),
+            edges: vec![],
+            scale: 96,
+            confirm_visible: None,
+            pause_visible: None,
+            last_pause_click: None,
+            press_started: None,
+            displayed_rect: Rect::new(0, 0, 650, 44),
+            displayed_scale: 96,
+            flipped: Instant::now(),
+            pressed: None,
+            hover: None,
+            draw: mdcap_draw::Draw::recording(true),
+            bar_rect: Rect::new(0, 0, 650, 44),
+            edge_rects: vec![],
+            shown: true,
+            closing: Arc::new(AtomicBool::new(false)),
+            failed: false,
+            presentation_failure_since: None,
+            sound_enabled: false,
         };
         (state, rx)
     }
@@ -1071,22 +1171,40 @@ mod tests {
     fn transient_presentation_failure_retries_before_reporting_unavailable() {
         let (mut state, rx) = test_state();
         let now = Instant::now();
-        unsafe { presentation_failed_at(&mut state, now); }
+        unsafe {
+            presentation_failed_at(&mut state, now);
+        }
         assert!(!state.failed && !state.shown && rx.try_recv().is_err());
-        unsafe { presentation_failed_at(&mut state, now + Duration::from_secs(1)); }
+        unsafe {
+            presentation_failed_at(&mut state, now + Duration::from_secs(1));
+        }
         assert!(!state.failed && rx.try_recv().is_err());
-        unsafe { presentation_failed_at(&mut state, now + PRESENTATION_RETRY); }
+        unsafe {
+            presentation_failed_at(&mut state, now + PRESENTATION_RETRY);
+        }
         assert!(state.failed);
         assert_eq!(rx.try_recv().unwrap(), Action::Unavailable);
     }
     #[test]
     fn closing_controls_does_not_join_a_stuck_ui_thread() {
         let (release, blocked) = mpsc::channel::<()>();
-        let ui = thread::spawn(move || { let _ = blocked.recv(); });
-        let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3)).status().clone();
-        let controls = Controls { status: Arc::new(Mutex::new(status)), hwnd: 0, closing: Arc::new(AtomicBool::new(false)), thread: Some(ui) };
+        let ui = thread::spawn(move || {
+            let _ = blocked.recv();
+        });
+        let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3))
+            .status()
+            .clone();
+        let controls = Controls {
+            status: Arc::new(Mutex::new(status)),
+            hwnd: 0,
+            closing: Arc::new(AtomicBool::new(false)),
+            thread: Some(ui),
+        };
         let (done, completed) = mpsc::channel();
-        let dropper = thread::spawn(move || { drop(controls); let _ = done.send(()); });
+        let dropper = thread::spawn(move || {
+            drop(controls);
+            let _ = done.send(());
+        });
         let returned = completed.recv_timeout(Duration::from_millis(300)).is_ok();
         let _ = release.send(());
         dropper.join().unwrap();
@@ -1098,10 +1216,14 @@ mod tests {
         state.status.lock().unwrap().discard_confirmation = Some(7);
         STATE.replace(Some(state));
         TEST_PRESENT.set(Some(false));
-        unsafe { paint(HWND::default()); }
+        unsafe {
+            paint(HWND::default());
+        }
         STATE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().confirm_visible, None));
         TEST_PRESENT.set(Some(true));
-        unsafe { paint(HWND::default()); }
+        unsafe {
+            paint(HWND::default());
+        }
         STATE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().confirm_visible, Some(7)));
         TEST_PRESENT.set(None);
         STATE.replace(None);
@@ -1116,12 +1238,26 @@ mod tests {
         state.status.lock().unwrap().phase = mdcap_model::recording::Phase::Running;
         STATE.replace(Some(state));
         TEST_PRESENT.set(Some(false));
-        unsafe { paint(HWND::default()); }
-        STATE.with_borrow(|slot| { let s = slot.as_ref().unwrap(); assert_eq!(s.pause_visible, None); assert_eq!(s.displayed_rect.w, 650); });
+        unsafe {
+            paint(HWND::default());
+        }
+        STATE.with_borrow(|slot| {
+            let s = slot.as_ref().unwrap();
+            assert_eq!(s.pause_visible, None);
+            assert_eq!(s.displayed_rect.w, 650);
+        });
         STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().bar_rect = Rect::new(0, 0, 800, 44));
         TEST_PRESENT.set(Some(true));
-        unsafe { paint(HWND::default()); }
-        STATE.with_borrow(|slot| { let s = slot.as_ref().unwrap(); assert_eq!(s.pause_visible, Some(Action::Pause)); assert_eq!(s.displayed_rect.w, 800); assert_eq!(s.pressed, None); assert!(s.flipped.elapsed() < FLIP_GUARD); });
+        unsafe {
+            paint(HWND::default());
+        }
+        STATE.with_borrow(|slot| {
+            let s = slot.as_ref().unwrap();
+            assert_eq!(s.pause_visible, Some(Action::Pause));
+            assert_eq!(s.displayed_rect.w, 800);
+            assert_eq!(s.pressed, None);
+            assert!(s.flipped.elapsed() < FLIP_GUARD);
+        });
         TEST_PRESENT.set(None);
         STATE.replace(None);
     }
@@ -1133,8 +1269,14 @@ mod tests {
         state.pressed = Some(Action::Stop);
         STATE.replace(Some(state));
         TEST_PRESENT.set(Some(true));
-        unsafe { paint(HWND::default()); }
-        STATE.with_borrow(|slot| { let s = slot.as_ref().unwrap(); assert_eq!(s.pressed, Some(Action::Stop)); assert!(s.flipped.elapsed() >= FLIP_GUARD); });
+        unsafe {
+            paint(HWND::default());
+        }
+        STATE.with_borrow(|slot| {
+            let s = slot.as_ref().unwrap();
+            assert_eq!(s.pressed, Some(Action::Stop));
+            assert!(s.flipped.elapsed() >= FLIP_GUARD);
+        });
         TEST_PRESENT.set(None);
         STATE.replace(None);
     }
@@ -1150,9 +1292,26 @@ mod tests {
     #[test]
     fn compact_fallback_keeps_stop_and_pill_stays_inside_work_area() {
         assert!(usable_bar(Rect::new(0, 0, 300, 132), 96));
-        assert_eq!(action_at(50, 60, 96, 300, 132, None, Some(Action::Pause)), Some(Action::Stop));
-        assert_eq!(action_at(50, 125, 96, 300, 132, None, Some(Action::Pause)), Some(Action::Discard));
-        assert_eq!(bar_position(Target::Display(1), Rect::new(0, 0, 300, 132), Rect::new(0, 0, 300, 132), 300, 132, 8).1, 0);
+        assert_eq!(
+            action_at(50, 60, 96, 300, 132, None, Some(Action::Pause)),
+            Some(Action::Stop)
+        );
+        assert_eq!(
+            action_at(50, 125, 96, 300, 132, None, Some(Action::Pause)),
+            Some(Action::Discard)
+        );
+        assert_eq!(
+            bar_position(
+                Target::Display(1),
+                Rect::new(0, 0, 300, 132),
+                Rect::new(0, 0, 300, 132),
+                300,
+                132,
+                8
+            )
+            .1,
+            0
+        );
     }
 
     #[test]
@@ -1163,14 +1322,18 @@ mod tests {
         state.status.lock().unwrap().discard_confirmation = Some(8);
         STATE.replace(Some(state));
         let point = LPARAM((20 << 16) | 460);
-        unsafe { bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point); }
+        unsafe {
+            bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point);
+        }
         assert!(rx.try_recv().is_err());
         STATE.with_borrow_mut(|slot| {
             let state = slot.as_mut().unwrap();
             state.pressed = Some(Action::Answer(true, 7));
             state.status.lock().unwrap().discard_confirmation = Some(7);
         });
-        unsafe { bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point); }
+        unsafe {
+            bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point);
+        }
         assert_eq!(rx.try_recv().unwrap(), Action::Answer(true, 7));
         STATE.replace(None);
     }
@@ -1178,16 +1341,41 @@ mod tests {
     #[ignore = "requires an interactive Windows desktop"]
     fn minimized_window_hides_and_restores_recording_bar() {
         unsafe {
-            let hwnd = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!("mdcap minimize test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 500, 300, None, None, Some(GetModuleHandleW(None).unwrap().into()), None).unwrap();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("mdcap minimize test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                100,
+                100,
+                500,
+                300,
+                None,
+                None,
+                Some(GetModuleHandleW(None).unwrap().into()),
+                None,
+            )
+            .unwrap();
             let (pid, created_at) = mdcap_capture::process_identity().unwrap();
-            let target = Target::Window { handle: hwnd.0 as usize as u64, process: mdcap_model::recording::ProcessIdentity { pid, created_at } };
-            let status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3)).status().clone();
+            let target = Target::Window {
+                handle: hwnd.0 as usize as u64,
+                process: mdcap_model::recording::ProcessIdentity { pid, created_at },
+            };
+            let status =
+                mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3))
+                    .status()
+                    .clone();
             let (tx, rx) = mpsc::channel();
-            let controls = Controls::start(target, status, false, move |action| { let _ = tx.send(action); }).unwrap();
+            let controls = Controls::start(target, status, false, move |action| {
+                let _ = tx.send(action);
+            })
+            .unwrap();
             let bar = HWND(controls.hwnd as *mut _);
             let wait = |visible: bool| {
                 let deadline = Instant::now() + Duration::from_secs(4);
-                while IsWindowVisible(bar).as_bool() != visible && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
+                while IsWindowVisible(bar).as_bool() != visible && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(20));
+                }
                 IsWindowVisible(bar).as_bool() == visible
             };
             assert!(wait(true));
@@ -1270,7 +1458,9 @@ mod tests {
         status.sound_warning = Some("lost".into());
         for compact in [false, true] {
             let text = status_text(&status, true, compact);
-            assert!(text.contains("Paused") && text.contains("Sound warning") && text.contains("0:12"));
+            assert!(
+                text.contains("Paused") && text.contains("Sound warning") && text.contains("0:12")
+            );
             status.reason = Some(mdcap_model::recording::Reason::TargetMinimized);
             assert!(status_text(&status, true, compact).starts_with("Paused – window hidden"));
             status.reason = None;
@@ -1278,7 +1468,10 @@ mod tests {
     }
     #[test]
     fn paused_elapsed_label_uses_the_frozen_recorder_time() {
-        let mut status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1)).status().clone();
+        let mut status =
+            mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1))
+                .status()
+                .clone();
         status.phase = mdcap_model::recording::Phase::Paused;
         status.elapsed_100ns = 120_000_000;
         let before = status_text(&status, false, false);
@@ -1292,10 +1485,16 @@ mod tests {
     }
     #[test]
     fn buttons_confirm_and_cancel() {
-        assert_eq!(action_at(460, 20, 96, 650, 44, None, None), Some(Action::Stop));
+        assert_eq!(
+            action_at(460, 20, 96, 650, 44, None, None),
+            Some(Action::Stop)
+        );
         assert_eq!(action_at(532, 20, 96, 650, 44, None, None), None);
         assert_eq!(action_at(460, 0, 96, 650, 44, None, None), None);
-        assert_eq!(action_at(550, 20, 96, 650, 44, None, None), Some(Action::Discard));
+        assert_eq!(
+            action_at(550, 20, 96, 650, 44, None, None),
+            Some(Action::Discard)
+        );
         assert_eq!(
             action_at(690, 30, 144, 975, 66, Some(7), None),
             Some(Action::Answer(true, 7))
@@ -1305,7 +1504,10 @@ mod tests {
             Some(Action::Answer(false, 7))
         );
         assert_eq!(action_at(100, 20, 96, 650, 44, Some(7), None), None);
-        assert_eq!(action_at(160, 60, 96, 300, 132, None, None), Some(Action::Stop));
+        assert_eq!(
+            action_at(160, 60, 96, 300, 132, None, None),
+            Some(Action::Stop)
+        );
         assert_eq!(
             action_at(250, 100, 96, 300, 132, Some(7), None),
             Some(Action::Answer(false, 7))
@@ -1314,8 +1516,17 @@ mod tests {
     #[test]
     fn pause_state_and_shared_hit_bounds() {
         use mdcap_model::recording::Phase;
-        let mut status = mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1)).status().clone();
-        for (phase, expected) in [(Phase::Starting, None), (Phase::Running, Some(Action::Pause)), (Phase::Paused, Some(Action::Resume)), (Phase::Stopping, None), (Phase::Discarding, None)] {
+        let mut status =
+            mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(1))
+                .status()
+                .clone();
+        for (phase, expected) in [
+            (Phase::Starting, None),
+            (Phase::Running, Some(Action::Pause)),
+            (Phase::Paused, Some(Action::Resume)),
+            (Phase::Stopping, None),
+            (Phase::Discarding, None),
+        ] {
             status.phase = phase;
             assert_eq!(pause_action(&status), expected);
         }
@@ -1323,8 +1534,14 @@ mod tests {
         status.discard_confirmation = Some(5);
         assert_eq!(pause_action(&status), None);
         for (x, y, dpi, width, height) in [(400, 20, 96, 650, 44), (240, 462, 288, 480, 528)] {
-            assert_eq!(action_at(x, y, dpi, width, height, None, Some(Action::Pause)), Some(Action::Pause));
-            assert_eq!(action_at(x, y, dpi, width, height, Some(5), Some(Action::Pause)), None);
+            assert_eq!(
+                action_at(x, y, dpi, width, height, None, Some(Action::Pause)),
+                Some(Action::Pause)
+            );
+            assert_eq!(
+                action_at(x, y, dpi, width, height, Some(5), Some(Action::Pause)),
+                None
+            );
         }
     }
     #[test]
@@ -1342,7 +1559,11 @@ mod tests {
             bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point);
         }
         assert_eq!(rx.try_recv().unwrap(), Action::Pause);
-        STATE.with_borrow_mut(|slot| { let s = slot.as_mut().unwrap(); s.pause_visible = Some(Action::Resume); s.status.lock().unwrap().phase = mdcap_model::recording::Phase::Paused; });
+        STATE.with_borrow_mut(|slot| {
+            let s = slot.as_mut().unwrap();
+            s.pause_visible = Some(Action::Resume);
+            s.status.lock().unwrap().phase = mdcap_model::recording::Phase::Paused;
+        });
         unsafe {
             bar_proc(HWND::default(), WM_LBUTTONDOWN, WPARAM(0), point);
             bar_proc(HWND::default(), WM_LBUTTONUP, WPARAM(0), point);
@@ -1375,7 +1596,11 @@ mod tests {
         let interval = unsafe { GetDoubleClickTime() };
         click(1000, 1010);
         assert_eq!(rx.try_recv().unwrap(), Action::Pause);
-        STATE.with_borrow_mut(|slot| { let s = slot.as_mut().unwrap(); s.pause_visible = Some(Action::Resume); s.status.lock().unwrap().phase = mdcap_model::recording::Phase::Paused; });
+        STATE.with_borrow_mut(|slot| {
+            let s = slot.as_mut().unwrap();
+            s.pause_visible = Some(Action::Resume);
+            s.status.lock().unwrap().phase = mdcap_model::recording::Phase::Paused;
+        });
         click(1011, 1010 + interval + 100);
         assert!(rx.try_recv().is_err());
         click(1011 + interval + 100, 1020 + interval + 100);

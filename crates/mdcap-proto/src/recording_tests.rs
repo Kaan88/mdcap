@@ -77,6 +77,7 @@ fn populated_status(phase: Phase) -> Status {
         sound_level: None,
         controls_unavailable: false,
         sound_warning: None,
+        video_warning: None,
 
         kept_100ns: None,
     }
@@ -693,6 +694,7 @@ fn older_recorder_decoder_reads_new_error_state_and_reason_words() {
         sound_level: None,
         controls_unavailable: false,
         sound_warning: None,
+        video_warning: None,
     };
     for (line, expected) in [
         (
@@ -1147,6 +1149,7 @@ fn sound_warning_round_trips_with_a_stop_reason_and_optional_kept_duration() {
         response_round_trip(FromRecorder::Status(Status {
             reason: Some(Reason::TargetClosed),
             sound_warning: Some("loopback\tended\nbefore Stop".into()),
+            video_warning: Some("AV1 unavailable · using H.264".into()),
             kept_100ns,
             ..populated_status(Phase::Finished)
         }));
@@ -1239,6 +1242,7 @@ fn a_durable_pending_discard_carries_diagnostics_without_a_kept_duration() {
     let message = FromRecorder::Status(Status {
         controls_unavailable: true,
         sound_warning: Some("audio warning".into()),
+        video_warning: None,
         reason: Some(Reason::DiscardPending {
             operation: "request discard".into(),
             detail: "journal busy".into(),
@@ -1296,12 +1300,12 @@ fn unsupported_options_are_rejected_through_the_codec() {
     ));
     let (reply, effect) = exchange_request(
         &mut recorder,
-        b"v1\trecord-command\t12\t2\t9\t2\taccept\t4\t1\tav1\t60\t0\t0\t1\t0\toff\n",
+        b"v1\trecord-command\t12\t2\t9\t2\taccept\t4\t1\th264\t60\t0\t1\t1\t0\toff\n",
     );
     assert!(matches!(
         reply,
         FromRecorder::Reply(Reply {
-            result: Err(ControlError::InvalidOptions),
+            result: Err(ControlError::HdrNeedsCodec),
             ..
         })
     ));
