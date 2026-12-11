@@ -273,6 +273,24 @@ function Invoke-ProductRecordRoute([switch]$Interactive) {
         [IO.File]::WriteAllBytes($keysFile, $keyBytes)
         "wrote $keysFile" | Set-Content -LiteralPath (Join-Path $itemPath 'keys-written.txt') -Encoding UTF8
     }
+    # mdcap copies nothing out of the library and changes nothing in Windows without an
+    # explicit record in settings.txt. The route states the three records before the resident
+    # starts: without them no Videos copy would be made, and on a profile with no trace of
+    # mdcap the resident would write its new-installation choices, the key takeover and the
+    # Run entry among them. The file is new to the profile snapshot above, so the cleanup
+    # removes it whatever mdcap has added to it since.
+    $settingsFile = Join-Path $roaming 'settings.txt'
+    if (Test-Path -LiteralPath $settingsFile) {
+        $gaps = @(Get-ProductSettingsGaps ([IO.File]::ReadAllText($settingsFile)))
+        if ($gaps.Count) {
+            throw "The product route needs these records in $settingsFile (it does not edit a settings file that is already there): $($gaps -join ', ')."
+        }
+    } else {
+        $tableBytes = if (Test-Path -LiteralPath $keysFile) { [IO.File]::ReadAllBytes($keysFile) } else { $null }
+        [void][IO.Directory]::CreateDirectory($roaming)
+        [IO.File]::WriteAllBytes($settingsFile, (Get-ProductSettingsSeed $tableBytes))
+        "wrote $settingsFile" | Set-Content -LiteralPath (Join-Path $itemPath 'settings-written.txt') -Encoding UTF8
+    }
     $cases = @(Get-ProductRecordCases)
 
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId

@@ -147,6 +147,7 @@ ones. Before it creates anything it writes a journal into the run's
 | Journalled | When | Removed at the end |
 |---|---|---|
 | `%APPDATA%\mdcap\keys.txt`, if the stage writes it | Before it is written, with the length and SHA-256 it will have | Only while it still has those bytes |
+| `%APPDATA%\mdcap\settings.txt`, if the profile has none | With the snapshot of mdcap's data folders, as "not there before" | Always, as a file that was not there before, whatever mdcap added to it |
 | The test library | Before the resident starts, as "did not exist"; its capture ids after every case | Whole, only if it did not exist before and holds no capture the run did not record |
 | Each `Videos\Screen Recordings` copy | After the case that made it, with length and SHA-256 | Only while unchanged; the folder only when the run created it and it is empty |
 | Each flat screenshot copy in `Pictures\Screenshots` | After the case, if it was not there at the start and was created during the run | Only while unchanged; nothing that was there before is listed |
@@ -197,6 +198,15 @@ that sends, `[LiveBatchInput]` checks:
 A refused step fails with its name, what it expected and what it found, and
 sends nothing. Whatever a sequence pressed is released in a `finally`,
 followed by every modifier the system still reports down.
+
+**Settings.** mdcap copies nothing out of the library and changes nothing
+in Windows without an explicit record in `settings.txt`. When the profile has
+no `%APPDATA%\mdcap\settings.txt` the stage writes one before the resident
+starts: `folder_copy=all` (the Videos copy it checks), `windows_key_takeover=false`
+and `start_with_windows=false` (the resident must not take the laptop's keys or
+add a Run entry), and the key table, which a settings file carries in place of
+`keys.txt`. A settings file that is already there is not edited: the stage
+stops and names the records it lacks.
 
 **Keys.** When the profile has no `%APPDATA%\mdcap\keys.txt` the stage
 writes one (`Ctrl+Alt+Shift+F9` select, `F10` record, `F11`

@@ -369,6 +369,14 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
         [void](ConvertFrom-ProductKeyText (Select-ProductHotkey $defaults $mode).Text)
     }
     Assert-Equal (Select-ProductHotkey $defaults 'record').Text 'Ctrl+Alt+Shift+F10' 'the written table drives Record with a key Windows does not own'
+    # The settings file the route writes: the three records mdcap acts on only when stated,
+    # and the key table carried in it, escaped as the settings store reads it.
+    $table = [Text.Encoding]::UTF8.GetBytes("Ctrl+Alt+Shift+F9 = select`r`n50% = x`r`n")
+    $seed = [Text.Encoding]::UTF8.GetString((Get-ProductSettingsSeed $table))
+    Assert-Equal $seed "version=1`nfolder_copy=all`nwindows_key_takeover=false`nstart_with_windows=false`nkeys=Ctrl+Alt+Shift+F9 = select%0D%0A50%25 = x%0D%0A`n" 'the seeded settings state the copy, keep Windows out and carry the keys'
+    Assert-Equal ([Text.Encoding]::UTF8.GetString((Get-ProductSettingsSeed $null))) "version=1`nfolder_copy=all`nwindows_key_takeover=false`nstart_with_windows=false`n" 'without a key table no keys record is written'
+    Assert-Equal @(Get-ProductSettingsGaps $seed).Count 0 'the seed is fit for the route'
+    Assert-Equal (@(Get-ProductSettingsGaps "version=1`r`nfolder_copy=off`r`nwindows_key_takeover=false`r`n") -join ',') 'folder_copy=all,start_with_windows=false' 'an existing file is checked, not edited'
 }
 
 & {
