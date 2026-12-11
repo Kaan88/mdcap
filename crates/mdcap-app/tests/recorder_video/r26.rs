@@ -366,7 +366,7 @@ fn display_take(output: &Path, mode: &str) {
         track
             .entry
             .windows(15)
-            .any(|f| f == b"colrnclx\0\x01\0\x01\0\x01\0")
+            .any(|f| f == b"colrnclx\0\x01\0\x0d\0\x01\0")
     );
     if long {
         let window_start = memory.last().unwrap().0 - 600.;

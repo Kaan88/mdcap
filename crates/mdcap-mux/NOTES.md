@@ -1,5 +1,32 @@
 # mdcap-mux verification notes
 
+The two `tests/fixtures/s4-nvidia-*` files are first clean samples from the 1280 × 720,
+60 fps CFR killed takes in S4 run `mux-1796449631776`. FFmpeg's OBU muxer extracts the
+AV1 sample. The HEVC fixture combines `killed.header` (the MFT's Annex B parameter sets)
+with the first IDR's payload, replacing the sample's four-byte NAL length with a start code.
+The fixtures contain the synthetic S4 test pattern. An ordinary test feeds both through
+the writer and recovery scanner, and parses the initial and rewritten video descriptions
+with `mp4parse-patched` against pinned sequence and parameter-set bytes. With FFprobe
+available, both outputs decode to the same pinned PTS on the movie timeline.
+`main10-conflicting-vui.hevc` is a 64 × 64 black image encoded by FFmpeg/libx265 as
+Main10 with full range, BT.2020 primaries and matrix, and BT.709 transfer. The writer
+refuses its conflicting signal before emitting any MP4 initialization data.
+
+`tests/fixtures/nvidia-srgb-review.aunits` contains nine 320 × 180 NV12 test-pattern
+frames encoded at 60 fps by this PC's hardware H.264 MFT. Each unmodified Annex B access
+unit is preceded by its four-byte big-endian length. Frames 0, 3 and 6 are IDRs. The raw SPS
+transfer code is 0. Tests verify SPS syntax round trips on these bytes and on controlled
+HRD, cropping and scaling-list cases. FFprobe reports sRGB, BT.709 primaries and matrix,
+and limited range in recovered and progressive clips. FFmpeg's decoded frame hashes match
+the original Annex B stream. That decoded check is its own test
+(`decoded_h264_pixels_are_identical_in_progressive_and_recovered_files`). It is ignored in
+the ordinary suite, fails when FFmpeg or FFprobe cannot be run, and has a row with both
+tools in `scripts/live-batch-tests.csv`. The sample-level comparison runs everywhere.
+
+The AV1 key fixture is also the reference for the key frame check: its frame header (frame
+IDs, one tile, 14 bytes) is read to its end, and every shortening of its frame OBU is
+refused.
+
 The public entry points are documented in `src/lib.rs`. The S4 tests used compressed output from the GeForce RTX 4070 Ti SUPER's three Media Foundation encoders and stereo output from Microsoft's AAC encoder. The recorder kept its own journal of timestamps and clean-point flags. The checks below compare the files with that journal, FFprobe, FFmpeg and the Media Foundation source reader. [Measured runs and reproduction command](../../spikes/s4-encoder/REPORT.md#muxer-against-the-real-encoder)
 
 | Original question | Status and evidence |
@@ -7,7 +34,7 @@ The public entry points are documented in `src/lib.rs`. The S4 tests used compre
 | Box framing, full-box fields, sample tables and chunk offsets | **Verified on these files.** The crate's parser tests cover short, extended and end-of-file sizes. FFprobe found the expected packet positions, timestamps and sync flags in fragments and ordinary files. SHA-256 identified the selected video and audio packets after each rewrite. Both normal-stop indices produced identical files. |
 | Fragment headers, flags, defaults and data offsets | **Verified for the emitted layout.** Every `moof` has the next sequence number and an `mdat`. A committed `tfdt` bounds the preceding run on its track. Video can hold until that boundary even if a duration edit was lost, and audio can have a gap. Both decoders reached the retained prefix where available. |
 | `avcC` extension, cropping and its profile list | **Verified for High profile 100.** FFprobe and the real SPS agree on 8-bit 4:2:0 and both dimensions. The config contains the original SPS/PPS, four-byte NAL lengths and extension bytes `fd f8 f8 00`. **Still open** for the other high profiles, their complete applicability list and chroma/depth variants. |
-| `hvcC` field order, reserved bits, temporal fields, complete arrays and choice of `hvc1` | **Verified for the two Main encodes.** The decoder read both levels. The config has 4-byte lengths and complete VPS/SPS/PPS arrays identical to the MFT bytes. Video packets contain no repeated parameter sets. The crate's controlled test covers the packed temporal-fields byte. Multilayer, Main10 and changing parameter sets remain open. |
+| `hvcC` field order, reserved bits, temporal fields, complete arrays and choice of `hvc1` | **Verified for the two Main encodes.** The decoder read both levels. The config has 4-byte lengths and complete VPS/SPS/PPS arrays identical to the MFT bytes. Video packets contain no repeated parameter sets. The crate's controlled tests cover the packed temporal-fields byte and reject configuration changes mid-take. Live Main10 and multilayer playback remain open. |
 | `av1C` marker/version, depth/chroma fields, presentation delay and sample OBUs | **Verified and fixed.** Config headers were `81 0e 0c 00` and `81 09 0c 00`, followed by the MFT sequence OBU verbatim. The binding forbids tile-list OBUs and composition offsets. It discourages delimiters, padding and redundant frame headers. The writer strips those OBU types, rejects nonzero AV1 offsets and requires the sequence OBU before the first frame header of a sync sample. A regression uses a 343-byte real AV1 key unit. Other operating points, film grain, higher depths, and nonzero decoder presentation delay remain open. [AV1 sample format](https://aomediacodec.github.io/av1-isobmff/#av1sampleformat) |
 | `esds`, AAC AudioSpecificConfig and `mp4a` | **Verified for 48 kHz, stereo, AAC-LC.** FFmpeg decoded the raw MF access units with this descriptor and FFprobe recovered the expected profile, rate and channel count. The descriptor unit test checks tags 3/4/5/6, their lengths and fields. Version 0's sample-rate field held `48000 << 16`. Explicit-frequency configs, other channel layouts and the zero entry rate above 65535 Hz remain open for player testing. |
 | `colr`, `mdcv` and `clli` | **Verified for SDR.** Every sample entry carried limited-range BT.709 `nclx`. FFprobe reported matching primaries, transfer, matrix and range. FFmpeg's independent writer uses plain boxes, G/B/R primaries, 16-bit chromaticities and 32-bit luminances for `mdcv`, and two 16-bit values for `clli`. The crate has a field-level HDR test. **Still open** for actual full-range/HDR10 playback, BT.2020/PQ display and YouTube ingestion. [FFmpeg MOV writer](https://ffmpeg.org/doxygen/trunk/movenc_8c_source.html#l02943) |

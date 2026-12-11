@@ -1,4 +1,26 @@
 use super::*;
+
+#[test]
+fn mandatory_colour_edit_failure_prevents_the_append() {
+    let temp = crate::test_support::TestDir::new();
+    let path = temp.path().join("colour-edit.mp4");
+    let mut sink = FragmentFile::create(&path).unwrap();
+    sink.write_batch(FragmentBatch {
+        bytes: b"original".to_vec(),
+        patches: Vec::new(),
+        remove_avc_colr: None,
+    })
+    .unwrap();
+    assert!(
+        sink.write_batch(FragmentBatch {
+            bytes: b"incompatible samples".to_vec(),
+            patches: Vec::new(),
+            remove_avc_colr: Some(6),
+        })
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+}
 use crate::fragment::{AudioOutcome, Codec, Cutting, VideoFormat, VideoSample};
 use crate::movie::{self, progressive};
 use crate::scan::scan;
@@ -211,11 +233,13 @@ fn out_of_bounds_patch_is_reported_without_damaging_the_append() {
     sink.write_batch(FragmentBatch {
         bytes: vec![1, 2, 3, 4],
         patches: Vec::new(),
+        remove_avc_colr: None,
     })
     .unwrap();
     let report = sink
         .write_batch(FragmentBatch {
             bytes: vec![5, 6, 7, 8],
+            remove_avc_colr: None,
             patches: vec![VideoDurationPatch {
                 offset: 2,
                 duration: 9,

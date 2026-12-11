@@ -18,10 +18,11 @@ use crate::history::{HistoryEntry, ScreenshotSource, bounded_asset};
 use crate::{Record, append, journal, lock, replace_file, replace_small};
 
 const HEADER: &str = "mdcap-objects\t1";
-const OBJECTS: &str = "objects.txt";
-const PENDING: &str = "objects.pending";
-const INITIAL: &str = "objects.initial";
-const MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const OBJECTS: &str = "objects.txt";
+pub(super) const PENDING: &str = "objects.pending";
+pub(super) const INITIAL: &str = "objects.initial";
+pub(super) const SIDECARS: &[&str] = &[OBJECTS, PENDING, INITIAL];
+pub(super) const MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_POINTS: usize = 8192;
 pub const MAX_TEXT_BYTES: usize = 4096;
 
@@ -408,7 +409,11 @@ pub fn stage_initial(stored: &crate::Stored, document: &Document) -> io::Result<
     let bytes = encode(document);
     crate::write_new(&stored.directory.join(INITIAL), &bytes)?;
     crate::sync_dir(&stored.directory)?;
-    Ok(Some(format!("initial_{}", revision(&bytes))))
+    Ok(Some(initial_mark(&bytes)))
+}
+
+pub(super) fn initial_mark(bytes: &[u8]) -> String {
+    format!("initial_{}", revision(bytes))
 }
 
 fn mark(entry: &HistoryEntry) -> Option<&str> {
@@ -696,14 +701,14 @@ fn owned_handoff(path: &Path, file: &fs::File) -> io::Result<Option<(u64, u128)>
     Ok(identity.filter(|identity| Some(*identity) == crate::disk::stable_file_identity(file)))
 }
 
-fn receipt_identity(bytes: &[u8]) -> Option<(u64, u128)> {
+pub(super) fn receipt_identity(bytes: &[u8]) -> Option<(u64, u128)> {
     std::str::from_utf8(bytes).ok().and_then(|text| {
         let (volume, file) = text.split_once(' ')?;
         Some((volume.parse().ok()?, file.parse().ok()?))
     })
 }
 
-fn handoff_key(stem: &str) -> bool {
+pub(super) fn handoff_key(stem: &str) -> bool {
     let Some((revision, digest)) = stem
         .strip_prefix("handoff-")
         .and_then(|s| s.split_once('-'))
@@ -767,7 +772,7 @@ pub(super) fn sweep_handoffs(dir: &Path, discard: bool, keep: Option<&Path>) -> 
 }
 
 pub(super) fn remove_sidecars(dir: &Path) -> io::Result<()> {
-    for name in [OBJECTS, PENDING, INITIAL] {
+    for name in SIDECARS {
         let Ok(file) = crate::history::ordinary_asset(dir, name) else {
             continue;
         };

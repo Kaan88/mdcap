@@ -49,8 +49,8 @@ pub fn sound_notice(warning: &str) -> SoundNotice {
 /// The headline for an application sound warning, or `None` for any other warning.
 pub fn application_sound_notice(warning: &str) -> Option<&'static str> {
     use mdcap_model::recording::{
-        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
-        APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_INTERRUPTED, APPLICATION_SOUND_LATE,
+        APPLICATION_SOUND_PENDING, APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
     };
     [
         (
@@ -537,6 +537,14 @@ impl Line {
             }
             tail.push_str("\tcontrols-unavailable");
         }
+        if let Some(warning) = &status.video_warning {
+            use std::fmt::Write;
+            if tail.is_empty() {
+                tail.push_str("\t-");
+            }
+            let (warning, _) = escaped_prefix(warning, 512);
+            let _ = write!(tail, "\tvideo-warning\t{}", escape(warning));
+        }
         if let Some(name) = &status.sound_application {
             if tail.is_empty() {
                 tail.push_str("\t-");
@@ -601,6 +609,7 @@ impl Line {
                 self.field(free_bytes);
             }
             Some(Reason::TargetClosed) => self.field("target-closed"),
+            Some(Reason::HdrModeChanged) => self.field("hdr-mode-changed"),
             Some(Reason::TargetMinimized) => self.field("target-minimized"),
             Some(Reason::ControlsUnavailable) => self.field("controls-unavailable-stop"),
             Some(Reason::Unknown { kind, fields }) => {
@@ -898,6 +907,7 @@ impl<'line> Fields<'_, 'line> {
                     })
                 }
                 Some("target-closed") => Some(Reason::TargetClosed),
+                Some("hdr-mode-changed") => Some(Reason::HdrModeChanged),
                 Some("target-minimized") => Some(Reason::TargetMinimized),
                 Some("controls-unavailable-stop") => Some(Reason::ControlsUnavailable),
                 Some("disk-low") if self.0.first().is_some_and(|f| f.parse::<u64>().is_ok()) => {
@@ -926,6 +936,26 @@ impl<'line> Fields<'_, 'line> {
                 | [_, "sound-warning", warning, ..] => super::unescape(warning),
                 _ => None,
             },
+            video_warning: match self.0 {
+                [_, tail @ ..] => {
+                    let tail = match tail {
+                        ["kept", _, rest @ ..] => rest,
+                        _ => tail,
+                    };
+                    let tail = match tail {
+                        ["sound-warning", _, rest @ ..] => rest,
+                        _ => tail,
+                    };
+                    match tail {
+                        ["video-warning", warning, ..]
+                        | ["controls-unavailable", "video-warning", warning, ..] => {
+                            super::unescape(warning)
+                        }
+                        _ => None,
+                    }
+                }
+                [] => None,
+            },
             sound_application: {
                 let mut tail = self.0.get(1..).unwrap_or_default();
                 if let ["kept", _, rest @ ..] = tail {
@@ -935,6 +965,9 @@ impl<'line> Fields<'_, 'line> {
                     tail = rest;
                 }
                 if let ["controls-unavailable", rest @ ..] = tail {
+                    tail = rest;
+                }
+                if let ["video-warning", _, rest @ ..] = tail {
                     tail = rest;
                 }
                 match tail {
@@ -965,6 +998,7 @@ fn is_known_reason_kind(kind: &str) -> bool {
             | "discard-pending"
             | "disk-low"
             | "target-closed"
+            | "hdr-mode-changed"
             | "target-minimized"
             | "controls-unavailable-stop"
     )
@@ -1014,6 +1048,7 @@ wire_words!(ControlError,
     WrongSession => "wrong-session", StaleSelection => "stale-selection",
     StaleRequest => "stale-request", ConflictingRequest => "conflicting-request",
     IllegalTransition => "illegal-transition", InvalidTarget => "invalid-target",
+    HdrNeedsCodec => "hdr-needs-codec", HdrNeedsDisplay => "hdr-needs-display",
     InvalidOptions => "invalid-options", InvalidProgress => "invalid-progress",
     ConfirmationMismatch => "confirmation-mismatch"; Unknown
 );

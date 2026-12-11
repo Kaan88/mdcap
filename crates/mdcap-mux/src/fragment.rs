@@ -135,6 +135,13 @@ pub enum AudioDrop {
 /// Writes a fragmented MP4 from encoded samples; see the module doc.
 pub struct FragmentWriter {
     format: VideoFormat,
+    hevc_sets: hevc::ParameterSets,
+    av1_sequence: Option<Vec<u8>>,
+    avc_srgb: bool,
+    avc_logged_fallback: bool,
+    avc_colr_offset: Option<u64>,
+    remove_avc_colr: Option<u64>,
+    colour_edits: bool,
     visible_size: Option<(u32, u32)>,
     audio_config: Option<Vec<u8>>,
     audio_rate: u32,
@@ -170,6 +177,10 @@ impl FragmentWriter {
     /// A writer for one video track and, when `audio_config` (an AAC-LC AudioSpecificConfig) is
     /// given, one sound track. A configuration that is not AAC-LC gives
     /// [`Error::BadAudioConfig`]. A cutting length of zero or less cuts at every key frame.
+    /// H.264 with desktop sRGB colour uses `avc3` and normalizes SPS colour. Its `colr` box
+    /// may have to be retired in place later, so it is written only after
+    /// [`FragmentWriter::with_colour_edits`]. A consumer that only appends the returned bytes
+    /// gets no `colr` box: the SPS carries the colour and nothing can come to contradict it.
     pub fn new(
         format: VideoFormat,
         audio_config: Option<&[u8]>,
@@ -183,6 +194,14 @@ impl FragmentWriter {
         };
         Ok(FragmentWriter {
             format,
+            hevc_sets: Default::default(),
+            av1_sequence: None,
+            avc_srgb: format.codec == Codec::H264
+                && format.colour.colour == Some(crate::entry::Colour::desktop_sdr()),
+            avc_logged_fallback: false,
+            avc_colr_offset: None,
+            remove_avc_colr: None,
+            colour_edits: false,
             visible_size: None,
             audio_config: audio_config.map(|c| c.to_vec()),
             audio_rate,
@@ -249,11 +268,27 @@ impl FragmentWriter {
         Ok(self)
     }
 
+    /// Declares that every operation's bytes are written as a
+    /// [`crate::sink::FragmentBatch`] through [`crate::sink::FragmentFile`], which applies
+    /// the in-place retirement of an H.264 `colr` box. Only then does desktop sRGB H.264
+    /// carry that box. Select before writing any samples.
+    pub fn with_colour_edits(mut self) -> Self {
+        assert!(
+            !self.started,
+            "choose the colour mode before writing samples"
+        );
+        self.colour_edits = true;
+        self
+    }
+
     /// Keeps only the latest written sample per track and the AAC timestamps still needed
     /// to validate a pause. Select before writing any samples. Read back the file to build
     /// the full index for playback or progressive rewrite.
     pub fn with_index_tail(mut self) -> Self {
-        assert!(!self.started, "choose the index mode before writing samples");
+        assert!(
+            !self.started,
+            "choose the index mode before writing samples"
+        );
         self.keep_full_index = false;
         self
     }
@@ -296,6 +331,10 @@ impl FragmentWriter {
         std::mem::take(&mut self.video_duration_patches)
     }
 
+    pub(crate) fn take_avc_colour_removal(&mut self) -> Option<u64> {
+        self.remove_avc_colr.take()
+    }
+
     /// Takes one video sample and returns the bytes to write now: nothing, the header (with the
     /// first key frame), or a whole fragment (when this key frame starts the next one). Samples
     /// before the first key frame, while waiting to resume, or after a rejected sample are
@@ -333,27 +372,16 @@ impl FragmentWriter {
         if self.explicit_origin && dts < self.origin {
             return Err(Error::Malformed("video DTS precedes the recording origin"));
         }
-        if self.format.codec == Codec::Av1 {
-            // AV1-ISOBMFF 2.4 requires a sequence header before the first frame header
-            // in every sync sample.
-            if s.key
-                && av1::obus(s.data)
-                    .iter()
-                    .find(|o| matches!(o.kind, 1 | 3 | 6 | 7))
-                    .is_none_or(|o| o.kind != av1::OBU_SEQUENCE_HEADER)
-            {
-                return Err(Error::MissingParameterSets);
-            }
-        }
         let mut out = Vec::new();
         let data = if self.started {
-            convert(self.format.codec, s.data, false)?.0
+            self.convert(s.data, s.key)?.0
         } else {
-            let (data, entry, w, h) = match convert(self.format.codec, s.data, true) {
+            let (data, entry, w, h) = match self.convert(s.data, s.key) {
                 Ok((d, Some(cfg))) => {
                     let (kind, ckind) = match self.format.codec {
                         Codec::Av1 => (b"av01", b"av1C"),
                         Codec::Hevc => (b"hvc1", b"hvcC"),
+                        Codec::H264 if self.avc_srgb => (b"avc3", b"avcC"),
                         Codec::H264 => (b"avc1", b"avcC"),
                     };
                     let coded = (cfg.1, cfg.2);
@@ -382,6 +410,9 @@ impl FragmentWriter {
             };
             self.start(entry, w, h, s.decode_time.unwrap_or(s.time));
             out = movie::init_segment(&self.movie);
+            if self.avc_srgb && self.format.colour.colour.is_some() {
+                self.avc_colr_offset = Some(avc_colr_offset(&out));
+            }
             self.written = out.len() as u64;
             data
         };
@@ -589,9 +620,9 @@ impl FragmentWriter {
             let frames = u64::from(self.audio_frame_samples);
             // A valid checkpoint follows the latest video sample or advances the sealed end.
             // Earlier packets can no longer straddle it, even if their MP4 duration was longer.
-            let expired = self.written_audio_requests.partition_point(|&start| {
-                start.saturating_add(frames) <= earliest_checkpoint
-            });
+            let expired = self
+                .written_audio_requests
+                .partition_point(|&start| start.saturating_add(frames) <= earliest_checkpoint);
             self.written_audio_requests.drain(..expired);
         }
     }
@@ -835,45 +866,185 @@ impl FragmentWriter {
 
 type Config = (Vec<u8>, u32, u32);
 
-/// Converts one encoded frame to sample data and, when it carried them, the codec
-/// configuration record with the picture size.
-fn convert(codec: Codec, data: &[u8], want: bool) -> Result<(Vec<u8>, Option<Config>), Error> {
-    Ok(match codec {
-        Codec::H264 => {
-            let au = avc::access_unit(data);
-            let cfg = if !want || au.sps.is_empty() {
-                None
-            } else {
-                let (c, i) = avc::config(&au.sps, &au.pps)?;
-                Some((c, i.width, i.height))
-            };
-            (au.sample, cfg)
+fn avc_colr_offset(init: &[u8]) -> u64 {
+    use crate::boxes::child;
+    // This is our own init segment; the video track is the first trak.
+    let mut data = init;
+    for name in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+        data = child(data, name).expect("writer emitted the video sample description");
+    }
+    let entry = child(&data[8..], b"avc3").expect("writer emitted avc3");
+    let colr = child(&entry[78..], b"colr").expect("writer emitted nclx");
+    (colr.as_ptr() as usize - init.as_ptr() as usize - 4) as u64
+}
+
+fn sps_colour(sets: &[Vec<u8>]) -> Option<entry::Colour> {
+    let mut colours = sets.iter().map(|sps| avc::parse_sps(sps).ok()?.colour);
+    let first = colours.next()??;
+    colours.all(|colour| colour == Some(first)).then_some(first)
+}
+
+impl FragmentWriter {
+    fn record_avc(&mut self, data: &[u8]) -> Result<(Vec<u8>, Option<Config>), Error> {
+        let avc::RecordingUnit {
+            unit: au,
+            subset_sps,
+            alternative_transfer,
+        } = avc::recording_access_unit(data, &mut self.avc_logged_fallback);
+        // The pixels are sRGB coded. The file's colour box says so, and it stands only
+        // where every SPS was rewritten to say the same. An SPS that had to be kept as
+        // the encoder wrote it may say BT.709 or nothing: the file then states no colour
+        // of its own, and never the encoder's description of sRGB-coded pixels. A
+        // preferred transfer function in an SEI was made to say sRGB (see `avc`).
+        let srgb = entry::Colour::desktop_sdr();
+        debug_assert!(!alternative_transfer || srgb.transfer == u16::from(avc::SRGB_TRANSFER));
+        // The subset SPS can carry its own extension VUI. Keep it intact and let the
+        // bitstream describe the colour rather than assuming the base SPS covers it.
+        let colour = if subset_sps {
+            None
+        } else {
+            sps_colour(&au.sps).filter(|colour| *colour == srgb)
+        };
+        if self.started {
+            let sets_changed =
+                (!au.sps.is_empty() || subset_sps) && colour != self.format.colour.colour;
+            if sets_changed && let Some(offset) = self.avc_colr_offset.take() {
+                // The init segment is already on disk. Retire its colour box before any
+                // sample with a different or unknown SPS colour can become durable.
+                let entry = &mut self.movie.tracks[0].entry;
+                let colr = crate::boxes::children(&entry[86..])
+                    .into_iter()
+                    .find(|b| &b.kind == b"colr")
+                    .expect("active colour box");
+                let at = 86 + colr.start + 4;
+                entry[at..at + 4].copy_from_slice(b"free");
+                self.format.colour.colour = None;
+                self.remove_avc_colr = Some(offset);
+                eprintln!("record: omitting H.264 MP4 colour after a bitstream colour change");
+            }
+            return Ok((au.sample, None));
         }
-        Codec::Hevc => {
-            let au = hevc::access_unit(data);
-            let cfg = if !want || au.sps.is_empty() {
-                None
-            } else {
-                let (c, i) = hevc::config(&au.vps, &au.sps, &au.pps)?;
-                Some((c, i.width, i.height))
-            };
-            (au.sample, cfg)
-        }
-        Codec::Av1 => {
-            let tu = av1::temporal_unit(data);
-            let cfg = match &tu.sequence_header {
-                Some(_) if !want => None,
-                None => None,
-                Some(o) => {
-                    let (c, i) = av1::config(o)?;
-                    Some((c, i.width, i.height))
+        let raster = self
+            .visible_size
+            .map(|(w, h)| (w.next_multiple_of(2), h.next_multiple_of(2)));
+        let (config, info) = avc::recording_config(&au.sps, &au.pps, raster)?;
+        // Without in-place edits the box could outlive a later SPS that contradicts it.
+        self.format.colour.colour = colour.filter(|_| self.colour_edits);
+        Ok((au.sample, Some((config, info.width, info.height))))
+    }
+
+    /// Extracts the sample and the initial decoder configuration. Later samples must
+    /// remain compatible with the sample entry already written to disk.
+    fn convert(&mut self, data: &[u8], key: bool) -> Result<(Vec<u8>, Option<Config>), Error> {
+        Ok(match self.format.codec {
+            Codec::H264 if self.avc_srgb => self.record_avc(data)?,
+            Codec::H264 => {
+                let au = avc::access_unit(data);
+                if let Some(colour) = self.format.colour.colour {
+                    for sps in &au.sps {
+                        colour.check_bitstream(avc::parse_sps(sps)?.colour)?;
+                    }
+                    if let Some(other) = avc::alternative_transfers(data)?
+                        .into_iter()
+                        .find(|&t| t != 2 && u16::from(t) != colour.transfer)
+                    {
+                        return Err(Error::ColourConflict(
+                            "alternative transfer",
+                            u16::from(other),
+                            colour.transfer,
+                        ));
+                    }
                 }
-            };
-            (tu.sample, cfg)
-        }
-    })
+                let cfg = if self.started || au.sps.is_empty() {
+                    None
+                } else {
+                    let (c, i) = avc::config(&au.sps, &au.pps)?;
+                    Some((c, i.width, i.height))
+                };
+                (au.sample, cfg)
+            }
+            Codec::Hevc => {
+                let au = hevc::access_unit(data);
+                if let Some(colour) = self.format.colour.colour {
+                    hevc::check_alternative_transfer(data, colour)?;
+                }
+                let mut sets = hevc::ParameterSets::default();
+                sets.merge(data)?;
+                let cfg = if self.started {
+                    if !self.hevc_sets.contains(&sets) {
+                        return Err(Error::BadCodecHeader(
+                            "HEVC parameter sets changed after hvcC",
+                        ));
+                    }
+                    self.hevc_sets.active_sps(data)?;
+                    None
+                } else {
+                    let active = sets.active_sps(data)?;
+                    if let Some(colour) = self.format.colour.colour {
+                        sets.check_colour(colour)?;
+                    }
+                    let configuration = sets.config(active)?;
+                    self.hevc_sets = sets;
+                    Some((configuration, active.width, active.height))
+                };
+                (au.sample, cfg)
+            }
+            Codec::Av1 => {
+                let obus = av1::checked_obus(data)?;
+                if key {
+                    // AV1-ISOBMFF 2.4 requires a sequence header before the first frame
+                    // header in every sync sample.
+                    let sequence = obus
+                        .iter()
+                        .find(|o| matches!(o.kind, 1 | 3 | 6 | 7))
+                        .filter(|o| o.kind == av1::OBU_SEQUENCE_HEADER)
+                        .ok_or(Error::MissingParameterSets)?;
+                    if !av1::key_frame(&obus, sequence.payload)? {
+                        return Err(Error::BadCodecHeader(
+                            "AV1 sync sample does not begin with a shown key frame",
+                        ));
+                    }
+                }
+                let mut sequence = obus
+                    .iter()
+                    .filter(|obu| obu.kind == av1::OBU_SEQUENCE_HEADER);
+                if let Some(first) = sequence.next()
+                    && sequence.any(|obu| obu.payload != first.payload)
+                {
+                    return Err(Error::BadCodecHeader(
+                        "conflicting AV1 sequence headers in one sample",
+                    ));
+                }
+                let tu = av1::pack_obus(&obus);
+                let cfg = match tu.sequence_header {
+                    Some(o) if self.started => {
+                        if self.av1_sequence.as_ref() != Some(&o) {
+                            return Err(Error::BadCodecHeader(
+                                "AV1 sequence header changed after av1C",
+                            ));
+                        }
+                        None
+                    }
+                    Some(o) => {
+                        let (c, i) = av1::config(&o)?;
+                        if let Some(colour) = self.format.colour.colour {
+                            colour.check_bitstream(Some(i.colour))?;
+                        }
+                        self.av1_sequence = Some(o);
+                        Some((c, i.width, i.height))
+                    }
+                    None => None,
+                };
+                (tu.sample, cfg)
+            }
+        })
+    }
 }
 
 #[cfg(test)]
 #[path = "fragment_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "avc_recording_tests.rs"]
+mod avc_recording_tests;

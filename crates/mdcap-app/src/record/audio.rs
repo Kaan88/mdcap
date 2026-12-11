@@ -627,6 +627,73 @@ pub(super) fn fake_audio() -> (Audio, mpsc::SyncSender<Message>, mpsc::Receiver<
     (audio, send, gated)
 }
 
+/// The gates a [`clocked_audio`] worker received, each with its clock reading on arrival.
+#[cfg(test)]
+pub(super) type ClockedGates = Arc<std::sync::Mutex<Vec<(VideoGate, i64)>>>;
+
+/// A sound worker with the real worker's protocol on the real clock. Its capture is
+/// already running when it is created, as the loopback is during media preparation. From
+/// the gate on it delivers one AAC block per 1,024 samples of elapsed real time. A block's
+/// payload is its index, so a reader of the file can tell a lost block from a repeated one.
+#[cfg(test)]
+pub(super) fn clocked_audio(clock: Clock) -> (Audio, ClockedGates) {
+    let (gate, gated) = mpsc::channel();
+    let (control, controls) = mpsc::channel();
+    let (send, packets) = mpsc::sync_channel(PACKET_QUEUE);
+    let gates = ClockedGates::default();
+    let seen = gates.clone();
+    thread::spawn(move || {
+        let Ok(opened) = gated.recv() else { return };
+        seen.lock().unwrap().push((opened, qpc(clock)));
+        let block = AAC_BLOCK as u64;
+        let (mut next, mut stop) = (0u64, None);
+        loop {
+            // A second gate would be a second start of the same take.
+            for extra in gated.try_iter() {
+                seen.lock().unwrap().push((extra, qpc(clock)));
+            }
+            match controls.try_recv() {
+                Ok(Control::Stop(end)) => stop = Some(end),
+                Ok(Control::Cancel) | Err(mpsc::TryRecvError::Disconnected) => return,
+                _ => {}
+            }
+            let captured = qpc(clock) - opened.0;
+            while stop.map_or(block_time((next + 1) * block) <= captured, |end| {
+                next * block < end
+            }) {
+                let packet = AacPacket {
+                    data: next.to_be_bytes().to_vec(),
+                    start_sample: (next * block) as i64,
+                    time_100ns: block_time(next * block),
+                };
+                if send.send(Message::Packet(packet)).is_err() {
+                    return;
+                }
+                next += 1;
+            }
+            if let Some(end) = stop {
+                let _ = send.send(Message::Done(end, None));
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let audio = Audio {
+        gate: Some(gate),
+        control,
+        packets,
+        // AAC-LC, 48 kHz, stereo.
+        config: vec![0x11, 0x90],
+        level: Arc::new(Level::default()),
+        ring: Ring::new(4800),
+        device_changed: Arc::default(),
+        available: Arc::default(),
+        opened: Arc::default(),
+        application: None,
+    };
+    (audio, gates)
+}
+
 fn final_stop_warning(
     error: Option<String>,
     issue: Option<FinalCaptureIssue>,
@@ -876,7 +943,9 @@ impl Pcm {
                             eprintln!(
                                 "record: replacement loopback first active packet QPC {stamp}, device frame {}, \
                                  {} frames, period {:.3} ms, delivered {:+.3} ms after stamped end",
-                                packet.device_frame, packet.frames, self.period as f64 / 10_000.0,
+                                packet.device_frame,
+                                packet.frames,
+                                self.period as f64 / 10_000.0,
                                 delay as f64 / 10_000.0,
                             );
                         }
@@ -1288,8 +1357,8 @@ mod tests {
             generation: 1,
             format: Some(replacement_format),
         })
-            .chain((0..22).map(|i| mono(i * 441, reopen + i as i64 * 100_000)))
-            .collect();
+        .chain((0..22).map(|i| mono(i * 441, reopen + i as i64 * 100_000)))
+        .collect();
         pcm.captured(replacement, GATE + 9_700_000, u64::MAX, &mut sink)
             .unwrap();
         let end = pcm.boundary(46_080);

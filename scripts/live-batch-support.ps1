@@ -145,8 +145,20 @@ function Set-StageOutcome($Status, $Message) {
 
 function Get-BatchReviewReason([string[]]$Log) {
     foreach ($line in $Log) {
-        if ($line -cmatch '^REVIEW: (.*)$') { $Matches[1] }
+        # At the start of a line, or right after the name the test harness prints first
+        # when it runs its tests one at a time.
+        if ($line -cmatch '^(?:test \S+ \.\.\. )?REVIEW: (.*)$') { $Matches[1] }
     }
+}
+
+# What a stage that ran to its end is reported as, given the stdout of its commands. A
+# stage that passed and printed `REVIEW: ` lines is REVIEW with those lines, never a plain
+# PASS. This holds for every stage, the exact tests of the regression phase included: a
+# codec row whose take fell back says so here. SKIPPED, FAIL and ERROR are left alone.
+function Get-BatchStageOutcome([string]$Status, [string]$Reason, [string[]]$Log) {
+    $reviews = @(if ($Status -in 'PASS', 'REVIEW') { Get-BatchReviewReason $Log })
+    if (!$reviews.Count) { return [pscustomobject]@{ Status = $Status; Reason = $Reason } }
+    [pscustomobject]@{ Status = 'REVIEW'; Reason = ((@($Reason) + $reviews | Where-Object { $_ }) -join '; ') }
 }
 
 function Get-VerifiedVirtualRenderEndpoint([string]$EndpointId) {
@@ -177,13 +189,10 @@ function Invoke-BatchStage($Stage, $Item, [double]$Estimated, [scriptblock]$Acti
             throw 'The interactive desktop is locked or inaccessible.'
         }
         & $Action
-        if ($script:stageStatus -in 'PASS', 'REVIEW') {
-            $reviews = @(Get-ChildItem -LiteralPath $itemPath -Filter 'command-*.stdout.log' -File |
-                ForEach-Object { Get-BatchReviewReason @(Get-Content -LiteralPath $_.FullName) })
-            if ($reviews.Count) {
-                Set-StageOutcome REVIEW ((@($script:stageReason) + $reviews | Where-Object { $_ }) -join '; ')
-            }
-        }
+        $log = @(Get-ChildItem -LiteralPath $itemPath -Filter 'command-*.stdout.log' -File |
+            ForEach-Object { Get-Content -LiteralPath $_.FullName })
+        $outcome = Get-BatchStageOutcome $script:stageStatus $script:stageReason $log
+        Set-StageOutcome $outcome.Status $outcome.Reason
     } catch {
         $status = if ($_.Exception.Data['BatchStatus'] -eq 'ERROR') { 'ERROR' } else { 'FAIL' }
         $mode = $_.Exception.Data['BatchMode']
@@ -288,12 +297,17 @@ function Invoke-BatchTest($Test, [string]$Stage) {
         Test-BatchStageSelected $Stage (Get-BatchTestStageName $Test $_) $Only
     })
     if (!$repeats.Count) { return }
+    if ($Test.Scope -eq 'hdr' -and !$DesignHardware) {
+        foreach ($repeat in $repeats) {
+            Add-BatchRow $Stage (Get-BatchTestStageName $Test $repeat) SKIPPED 'this PC only (requires the reference HDR desktop)' 0
+        }
+        return
+    }
     try {
         $tools = @($Test.Tools -split ' ' | Where-Object { $_ -and !(Get-BatchTool $_) })
         $endpoints = if ([int]$Test.Endpoints -gt 0) { @([LiveBatchAudio]::Endpoints()).Count } else { 0 }
         $reason = if ($tools.Count) { 'Missing ' + ($tools -join ', ') }
         elseif ($endpoints -lt [int]$Test.Endpoints) { "$($Test.Endpoints) active render endpoint(s) required; found $endpoints" }
-        if ($Test.Scope -eq 'hdr' -and !$DesignHardware) { $reason = 'this PC only (requires the reference HDR desktop)' }
         $r17 = $Test.Test -match '::live_r17_'
         $endpoint = $null
         $verified = $null

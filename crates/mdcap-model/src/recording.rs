@@ -56,12 +56,22 @@ pub enum Target {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Codec {
     Av1,
     Hevc,
     #[default]
     H264,
+}
+
+impl Codec {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Av1 => "AV1",
+            Self::Hevc => "HEVC",
+            Self::H264 => "H.264",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,13 +119,23 @@ pub struct Options {
 }
 
 impl Options {
-    /// Version 1 records H.264 SDR at a variable frame rate.
-    /// The other choices are part of the vocabulary but are not executable yet.
+    /// Validates choices that do not depend on the display or encoder.
     pub fn supported_by_v1(&self) -> bool {
-        self.codec == Codec::H264
-            && !self.keep_hdr
-            && !self.constant_frame_rate
-            && !matches!(self.sound, Sound::Application(process) if process.pid == 0 || process.created_at == 0)
+        !(self.keep_hdr && self.codec == Codec::H264
+            || self.constant_frame_rate
+            || matches!(self.sound, Sound::Application(process) if process.pid == 0 || process.created_at == 0))
+    }
+
+    pub(crate) fn validate_for(&self, window: bool) -> Result<(), ControlError> {
+        if self.keep_hdr && self.codec == Codec::H264 {
+            Err(ControlError::HdrNeedsCodec)
+        } else if self.keep_hdr && window {
+            Err(ControlError::HdrNeedsDisplay)
+        } else if !self.supported_by_v1() {
+            Err(ControlError::InvalidOptions)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -257,15 +277,21 @@ pub enum Reason {
         code: Option<i32>,
     },
     /// Free space fell below the recorder's floor. The recording ended normally and was kept.
-    DiskLow { free_bytes: u64 },
+    DiskLow {
+        free_bytes: u64,
+    },
     /// The capture target changed or closed.
     TargetClosed,
+    HdrModeChanged,
     /// The recorded window was minimized. The recording is paused until an explicit resume.
     TargetMinimized,
     /// The controls failed and no tray reattached before the grace period elapsed.
     ControlsUnavailable,
     /// The reason kind and raw payload fields reported by a newer recorder.
-    Unknown { kind: String, fields: Vec<String> },
+    Unknown {
+        kind: String,
+        fields: Vec<String>,
+    },
 }
 
 pub const MEDIA_FEATURE_PACK_REQUIRED: &str = "Media Feature Pack required";
@@ -281,13 +307,23 @@ impl Reason {
 
     /// A typed notice from the worker rather than a diagnostic or an unreadable newer reason.
     pub fn is_stop_notice(&self) -> bool {
-        matches!(self, Self::DiskLow { .. } | Self::TargetClosed | Self::ControlsUnavailable)
+        matches!(
+            self,
+            Self::DiskLow { .. }
+                | Self::TargetClosed
+                | Self::HdrModeChanged
+                | Self::ControlsUnavailable
+        )
     }
 
     pub fn is_notice(&self) -> bool {
         matches!(
             self,
-            Self::DiskLow { .. } | Self::TargetClosed | Self::TargetMinimized | Self::ControlsUnavailable
+            Self::DiskLow { .. }
+                | Self::TargetClosed
+                | Self::HdrModeChanged
+                | Self::TargetMinimized
+                | Self::ControlsUnavailable
         )
     }
 }
@@ -322,6 +358,7 @@ pub struct Status {
     pub controls_unavailable: bool,
     /// Why requested sound is missing or incomplete.
     pub sound_warning: Option<String>,
+    pub video_warning: Option<String>,
     /// Display name of the application selected at media start.
     pub sound_application: Option<String>,
 }
@@ -345,6 +382,8 @@ pub enum ControlError {
     IllegalTransition,
     InvalidTarget,
     InvalidOptions,
+    HdrNeedsCodec,
+    HdrNeedsDisplay,
     InvalidProgress,
     ConfirmationMismatch,
     /// An error code returned by a newer recorder.
@@ -429,6 +468,7 @@ pub enum WorkerEvent {
     },
     /// The capture target changed or closed. Stops the recording and keeps the prefix.
     TargetClosed,
+    HdrModeChanged,
     /// The window became minimized, hidden or cloaked. Requires an explicit Resume.
     TargetMinimized,
     /// Stop and keep the take after the controls grace period expires.
@@ -438,6 +478,7 @@ pub enum WorkerEvent {
     SoundLevel(Option<u8>),
     /// Requested sound is unavailable or incomplete. Video can still be kept.
     SoundWarning(String),
+    VideoWarning(String),
     SoundApplication(String),
 }
 
@@ -490,6 +531,7 @@ impl Recorder {
                 sound_level: None,
                 controls_unavailable: false,
                 sound_warning: None,
+                video_warning: None,
                 sound_application: None,
             },
             initial_monitor: None,
@@ -736,10 +778,9 @@ impl Recorder {
         if !matches!(self.status.phase, Arming | Armed) {
             return Err(IllegalTransition);
         }
-        if !options.supported_by_v1() {
-            return Err(InvalidOptions);
-        }
+        options.validate_for(matches!(self.target, Some(Target::Window { .. })))?;
         self.options = Some(options);
+        self.status.video_warning = None;
         self.application = application;
         self.reservation_pending = true;
         self.status.phase = Starting;
@@ -1052,6 +1093,7 @@ impl Recorder {
                 Ok(Some(self.stop_with(Reason::DiskLow { free_bytes })))
             }
             TargetClosed if is_active(phase) => Ok(Some(self.stop_with(Reason::TargetClosed))),
+            HdrModeChanged if is_active(phase) => Ok(Some(self.stop_with(Reason::HdrModeChanged))),
             ControlsUnavailableStop if is_active(phase) => {
                 Ok(Some(self.stop_with(Reason::ControlsUnavailable)))
             }
@@ -1075,6 +1117,16 @@ impl Recorder {
                 }
                 Ok(None)
             }
+            VideoWarning(detail) if self.options.is_some() => {
+                let warning = self.status.video_warning.get_or_insert_with(String::new);
+                if !warning.split(" | ").any(|old| old == detail) {
+                    if !warning.is_empty() {
+                        warning.push_str(" | ");
+                    }
+                    warning.push_str(&detail);
+                }
+                Ok(None)
+            }
             SoundApplication(name) if self.options.is_some() => {
                 self.status.sound_application = Some(name);
                 Ok(None)
@@ -1093,7 +1145,12 @@ impl Recorder {
                 self.status.sound_level = level.map(|level| level.min(100));
                 Ok(None)
             }
-            DiskLow { .. } | TargetClosed | TargetMinimized | ControlsUnavailableStop | SoundLevel(_)
+            DiskLow { .. }
+            | TargetClosed
+            | HdrModeChanged
+            | TargetMinimized
+            | ControlsUnavailableStop
+            | SoundLevel(_)
                 if self.options.is_some() =>
             {
                 // Late events racing a stop, a discard, a failure or an earlier pause, and levels

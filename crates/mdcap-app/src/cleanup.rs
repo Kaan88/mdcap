@@ -1,0 +1,126 @@
+//! The one-shot library cleanup role: `mdcap-app clean [--confirm-clock] [--library DIR]`.
+//!
+//! It runs at background priority, takes the retention limits only from a settings file that
+//! leaves no doubt, and prints what the pass did in a few bounded lines. The rule it follows
+//! is in `mdcap_library::retention`: when anything is uncertain, nothing is deleted.
+//!
+//! The exit status is a failure only when a pass stopped because something is wrong. Making
+//! way for foreground work and waiting for a new clock baseline to hold are expected, and
+//! succeed. `--confirm-clock` runs no pass: it records that a person has checked the system
+//! clock, which is the way out of every "the clock is wrong" refusal.
+
+use std::{ffi::OsString, io, path::PathBuf};
+
+use mdcap_library::{
+    SystemFreeSpace, default_root,
+    retention::{self, Outcome},
+};
+use mdcap_proto::exit;
+
+pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
+    let mut library = None;
+    let mut confirm_clock = false;
+    let mut args = args.peekable();
+    while let Some(flag) = args.next() {
+        if flag == "--confirm-clock" && !confirm_clock {
+            confirm_clock = true;
+        } else if flag == "--library" && library.is_none() && args.peek().is_some() {
+            library = args.next().filter(|path| !path.is_empty());
+            if library.is_none() {
+                return exit::BAD_ARGUMENTS;
+            }
+        } else {
+            return exit::BAD_ARGUMENTS;
+        }
+    }
+    let root = library.map(PathBuf::from).map_or_else(default_root, Ok);
+    if confirm_clock {
+        return match root.and_then(|root| retention::confirm_clock(&root)) {
+            Ok(said) => {
+                say(&format!("Library cleanup: {said}"));
+                exit::OK
+            }
+            Err(error) => {
+                say(&format!(
+                    "Library cleanup: the clock was not confirmed: {error}"
+                ));
+                exit::FAILED
+            }
+        };
+    }
+    let limits = root.and_then(|root| {
+        retention::enter_background()?;
+        let limits = mdcap_settings::Store::per_user()?
+            .retention_for_cleanup()?
+            .map_err(|reason| io::Error::other(format!("settings need repair: {reason}")))?;
+        Ok((root, limits))
+    });
+    let (root, limits) = match limits {
+        Ok(ready) => ready,
+        Err(error) => {
+            say(&format!("Library cleanup deleted nothing: {error}"));
+            return exit::FAILED;
+        }
+    };
+    let report = retention::clean(&root, limits, &SystemFreeSpace);
+    if !report.deleted.is_empty() {
+        say(&format!(
+            "Library cleanup removed {} captures",
+            report.deleted.len()
+        ));
+    }
+    for kept in &report.kept {
+        say(&format!("Library cleanup kept {kept}"));
+    }
+    if report.skipped > report.kept.len() {
+        say(&format!(
+            "Library cleanup kept {} more captures",
+            report.skipped - report.kept.len()
+        ));
+    }
+    if report.unmanaged != 0 {
+        say(&format!(
+            "Library cleanup: not managed by cleanup: {} captures, {:.2} GB",
+            report.unmanaged,
+            report.unmanaged_bytes as f64 / 1e9
+        ));
+    }
+    if let Some(abandoned) = &report.abandoned {
+        say(&format!(
+            "Library cleanup gave up a deletion and left its files: {abandoned}"
+        ));
+    }
+    if report.orphans != 0 {
+        say(&format!(
+            "Library cleanup: {} folders of deleted captures are still on disk and were left",
+            report.orphans
+        ));
+    }
+    if report.low_disk_unreachable {
+        say("Library cleanup: the disk is low, but nothing cleanup may delete would free enough");
+    }
+    if report.still_over {
+        say("Library cleanup: the library stays over its size limit");
+    }
+    let why = report.stopped.as_deref().unwrap_or_default();
+    match report.outcome {
+        Outcome::Done => exit::OK,
+        Outcome::Uncertain => {
+            say(&format!("Library cleanup stopped: {why}"));
+            exit::FAILED
+        }
+        Outcome::Waiting => {
+            say(&format!("Library cleanup waiting: {why}"));
+            exit::OK
+        }
+        Outcome::Foreground | Outcome::OutOfBudget => {
+            say(&format!("Library cleanup deferred: {why}"));
+            exit::OK
+        }
+    }
+}
+
+/// One line, short enough that the resident can drain the child's pipe after it exits.
+fn say(message: &str) {
+    println!("{}", &message[..message.floor_char_boundary(200)]);
+}

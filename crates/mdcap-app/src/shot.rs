@@ -229,6 +229,9 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
         }
     };
     options.low_memory |= std::env::var_os("MDCAP_LOW_MEMORY").as_deref() == Some("1".as_ref());
+    // The library cleaner yields to a capture from its first moment. A standby child idles
+    // for hours and is foreground work only from its capture line on, so it announces there.
+    let foreground = (!options.standby).then(mdcap_library::presence::announce);
     let hidden = if options.precreate_overlay {
         match display_bounds().and_then(|displays| HiddenSurfaces::prepare(&displays)) {
             Ok(windows) => Some(windows),
@@ -290,6 +293,8 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
     } else {
         None
     };
+    // A standby child reaches this line only with its capture line.
+    let _foreground = foreground.unwrap_or_else(mdcap_library::presence::announce);
     let stored = Mutex::new(None);
     let live_workers = LiveWorkers::default();
     let recovery_root = options.library.clone();
@@ -675,6 +680,10 @@ type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
 
 struct Pick {
     action: Action,
+    /// Whether the user themselves closed the overlay (Esc, right click, the close button,
+    /// Alt+F4). False for every pick the program made up: a lost overlay or input channel, a
+    /// display change, a quiet or headless capture.
+    user_cancel: bool,
     rect: Option<Rect>,
     rounded: Option<mdcap_model::overlay::Rounded>,
     window: Option<(usize, u32)>,
@@ -727,6 +736,51 @@ impl Drop for Requests<'_> {
     }
 }
 
+/// Whether this action is the user closing the overlay with this input of theirs.
+fn user_cancel(action: Action, event: Event) -> bool {
+    action == Action::Cancel
+        && matches!(
+            event,
+            Event::Right
+                | Event::Up(..)
+                | Event::Key(mdcap_capture::Key::Escape | mdcap_capture::Key::Close)
+        )
+}
+
+/// Whether an event may count as the user's own input. A scripted event stands in for the
+/// user only in a test build; a release build never gives a capture the shorter life on a
+/// script's word.
+fn speaks_for_the_user(from_script: bool, test_build: bool) -> bool {
+    !from_script || test_build
+}
+
+/// The pick that stands in when the overlay's side is gone without having picked. It ends
+/// the capture like a cancel but is not the user's: nothing here says they meant to.
+fn lost_pick() -> Pick {
+    Pick {
+        action: Action::Cancel,
+        user_cancel: false,
+        rect: None,
+        rounded: None,
+        window: None,
+        repeat: None,
+        picture: live::PickedPicture::Key,
+        objects: Default::default(),
+        snapshot: None,
+    }
+}
+
+/// The line that gives a screenshot the shorter "not used" lifetime, for an explicit cancel
+/// by the user that left no selection and for nothing else.
+fn user_cancel_mark(
+    action: Action,
+    by_user: bool,
+    final_rect: Option<Rect>,
+) -> Option<&'static str> {
+    (by_user && action == Action::Cancel && final_rect.is_none())
+        .then_some(mdcap_library::USER_CANCEL)
+}
+
 fn quiet_pick(rect: Option<Rect>) -> Pick {
     Pick {
         action: if rect.is_some() {
@@ -734,6 +788,7 @@ fn quiet_pick(rect: Option<Rect>) -> Pick {
         } else {
             Action::NoWindow
         },
+        user_cancel: false,
         rect,
         rounded: None,
         window: None,
@@ -1352,6 +1407,7 @@ fn take(
             let pick = if options.headless {
                 Pick {
                     action: Action::Save,
+                    user_cancel: false,
                     rect: Some(capture.rect),
                     rounded: None,
                     window: None,
@@ -1857,7 +1913,9 @@ fn interact(
             } else {
                 action
             };
-            let mut pick = picked(action, aim, &live, &outputs);
+            let by_user = user_cancel(action, event)
+                && speaks_for_the_user(from_script, cfg!(debug_assertions));
+            let mut pick = picked(action, by_user, aim, &live, &outputs);
             if action.uses_selection() && pick.rect.is_some() && !live.transparent() {
                 let snapshot = match snapshot {
                     Some(snapshot) => snapshot,
@@ -1880,7 +1938,7 @@ fn interact(
             if live.freeze_for_output(&outputs) {
                 continue;
             }
-            let mut pick = picked(Action::Quiet, aim, &live, &outputs);
+            let mut pick = picked(Action::Quiet, false, aim, &live, &outputs);
             if !live.transparent() {
                 pick.freeze(annotate::Snapshot::take(
                     overlay,
@@ -1911,7 +1969,13 @@ fn needs_delivery_pixels(saving: bool, copying: bool, exact: bool) -> bool {
     saving || copying || exact
 }
 
-fn picked(action: Action, aim: &Aim<'_>, live: &live::LiveAim, outputs: &[Rect]) -> Pick {
+fn picked(
+    action: Action,
+    user_cancel: bool,
+    aim: &Aim<'_>,
+    live: &live::LiveAim,
+    outputs: &[Rect],
+) -> Pick {
     let rect = if action.uses_selection() {
         aim.selection.rect()
     } else {
@@ -1927,6 +1991,7 @@ fn picked(action: Action, aim: &Aim<'_>, live: &live::LiveAim, outputs: &[Rect])
     );
     Pick {
         action,
+        user_cancel,
         rect,
         rounded: aim.rounded,
         window: aim.window,
@@ -3016,19 +3081,7 @@ fn write_shot(
             Ok(request) => next = Some(request),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break (
-                    Pick {
-                        action: Action::Cancel,
-                        rect: None,
-                        rounded: None,
-                        window: None,
-                        repeat: None,
-                        picture: live::PickedPicture::Key,
-                        objects: Default::default(),
-                        snapshot: None,
-                    },
-                    Instant::now(),
-                );
+                break (lost_pick(), Instant::now());
             }
         }
     };
@@ -3363,6 +3416,9 @@ fn write_shot(
             outcome = Outcome::OpenedInEditor;
         }
         if !selection_committed {
+            provenance_update.extend(
+                user_cancel_mark(pick.action, pick.user_cancel, final_rect).map(String::from),
+            );
             mdcap_library::finish(
                 root,
                 stored,
@@ -3523,6 +3579,7 @@ mod tests {
             // A late selection may have different geometry. Confirmation uses the shown triple.
             let mut pick = Pick {
                 action,
+                user_cancel: false,
                 rect: Some(bounds),
                 rounded: None,
                 window: None,
@@ -4233,6 +4290,55 @@ mod tests {
             hdr::Interest::new(&monitors, None, Pt::new(10_000, 10_000)),
             hdr::Interest::Pointer(None)
         );
+    }
+
+    #[test]
+    fn only_the_users_own_cancel_marks_a_capture_as_cancelled() {
+        use mdcap_capture::{Key, Modifiers};
+        use mdcap_model::geom::Pt;
+        let at = Pt::new(1, 1);
+        let mark = |pick: &Pick| user_cancel_mark(pick.action, pick.user_cancel, None);
+        let cancel = |by_user: bool| Pick {
+            user_cancel: by_user,
+            ..lost_pick()
+        };
+        // The inputs with which a user closes the overlay.
+        for event in [
+            Event::Key(Key::Escape),
+            Event::Key(Key::Close),
+            Event::Right,
+            Event::Up(at, Modifiers::default()),
+        ] {
+            assert!(user_cancel(Action::Cancel, event), "{event:?}");
+            let pick = cancel(user_cancel(Action::Cancel, event));
+            assert_eq!(mark(&pick), Some(mdcap_library::USER_CANCEL));
+        }
+        // What is not the user: the overlay closing under them, a wake, a timer.
+        for event in [Event::Close, Event::Wake] {
+            assert!(!user_cancel(Action::Cancel, event), "{event:?}");
+        }
+        // The same inputs when they did something else than cancel.
+        for action in [
+            Action::Copy,
+            Action::Discard,
+            Action::DisplaysChanged,
+            Action::NoWindow,
+        ] {
+            assert!(!user_cancel(action, Event::Key(Key::Escape)), "{action:?}");
+        }
+        // A script speaks for the user in a test build only, and real input always does.
+        assert!(!speaks_for_the_user(true, false));
+        assert!(speaks_for_the_user(true, true));
+        assert!(speaks_for_the_user(false, false));
+        // The pick made up when the overlay or its input channel is lost ends the capture
+        // like a cancel and carries no mark; nor do the quiet and missed picks.
+        assert_eq!(lost_pick().action, Action::Cancel);
+        assert_eq!(mark(&lost_pick()), None);
+        assert_eq!(mark(&quiet_pick(None)), None);
+        assert_eq!(mark(&quiet_pick(Some(Rect::new(0, 0, 1, 1)))), None);
+        // A cancel that still left a selection to deliver is a use, not a cancel.
+        let left = Some(Rect::new(0, 0, 1, 1));
+        assert_eq!(user_cancel_mark(Action::Cancel, true, left), None);
     }
 
     #[test]

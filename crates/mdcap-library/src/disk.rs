@@ -5,7 +5,7 @@ use std::{
     io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        fs::OpenOptionsExt,
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
     path::{Path, PathBuf},
@@ -38,6 +38,10 @@ pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
         .write(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(path)?;
+    sync_directory_handle(&directory)
+}
+
+pub(super) fn sync_directory_handle(directory: &File) -> io::Result<()> {
     // SAFETY: The file owns a live directory handle for the duration of the call.
     unsafe { FlushFileBuffers(HANDLE(directory.as_raw_handle())) }.map_err(os_error)
 }
@@ -67,6 +71,39 @@ pub(super) fn file_identity(file: &File) -> io::Result<(u64, u128)> {
         info.VolumeSerialNumber,
         u128::from_le_bytes(info.FileId.Identifier),
     ))
+}
+
+fn query_info<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
+    let mut info = T::default();
+    // SAFETY: Callers select the class matching T. The handle and output buffer are live.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            class,
+            (&raw mut info).cast(),
+            size_of::<T>() as u32,
+        )
+    }
+    .map_err(os_error)?;
+    Ok(info)
+}
+
+pub(super) fn file_standard(file: &File) -> io::Result<FILE_STANDARD_INFO> {
+    query_info(file, FileStandardInfo)
+}
+
+pub(super) fn file_basic(file: &File) -> io::Result<FILE_BASIC_INFO> {
+    query_info(file, FileBasicInfo)
+}
+
+pub(super) fn file_allocated(file: &File, standard: &FILE_STANDARD_INFO) -> io::Result<u64> {
+    let attributes = file.metadata()?.file_attributes();
+    let bytes = if attributes & (FILE_ATTRIBUTE_SPARSE_FILE.0 | FILE_ATTRIBUTE_COMPRESSED.0) != 0 {
+        query_info::<FILE_COMPRESSION_INFO>(file, FileCompressionInfo)?.CompressedFileSize
+    } else {
+        standard.AllocationSize
+    };
+    u64::try_from(bytes).map_err(io::Error::other)
 }
 
 /// An identity for an existing name, even on volumes where renaming changes the ID.
@@ -114,6 +151,12 @@ pub(super) fn remove_identified(path: &Path, expected: (u64, u128)) -> io::Resul
     {
         return Ok(false);
     }
+    delete_on_close(&file)?;
+    Ok(true)
+}
+
+/// Mark the object already opened with DELETE access for deletion.
+pub(super) fn delete_on_close(file: &File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: The live handle has DELETE access and disposition is initialized and sized.
     unsafe {
@@ -124,8 +167,7 @@ pub(super) fn remove_identified(path: &Path, expected: (u64, u128)) -> io::Resul
             size_of::<FILE_DISPOSITION_INFO>() as u32,
         )
     }
-    .map_err(os_error)?;
-    Ok(true)
+    .map_err(os_error)
 }
 
 /// The file's identity when its volume keeps file IDs across a rename, so that a renamed file
