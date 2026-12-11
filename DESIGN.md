@@ -664,7 +664,11 @@ keeping a reference in view.
   with the time its sound reaches the output. Application takes were +19.6 to +23.9 ms,
   the same endpoint offset plus process loopback's own run-to-run few ms (S5). The live
   application test therefore holds the clip to an independent process-loopback stamp
-  (20 ms) and reports the distance to the render clock for review.
+  and reports the distance to the render clock for review. Run E measured the clip
+  0.7 to 2.4 ms from that stamp, the process stamp 1.9 to 8.5 ms after the system mix's
+  and the system mix's 16.6 to 17.0 ms after the render clock; the test's limits are 6,
+  15 and (against the render clock) 40 ms. Sound that arrives during a pause but is
+  stamped after the resume point is kept for the resumed span.
   The owner accepted the current AAC priming behavior based on R15's measurements. Drop the
   negative-start priming packet and leave the first AAC block (about 21 ms) silent.
   Preserving the packet with edit-list timing is a possible future improvement.

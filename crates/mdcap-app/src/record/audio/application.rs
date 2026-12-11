@@ -27,6 +27,15 @@ pub(in super::super) type Choice = Box<dyn FnOnce() -> Result<ApplicationIdentit
 const TICK: Duration = Duration::from_millis(20);
 /// How often a paused worker empties the capture ring.
 const PAUSED_TICK: Duration = Duration::from_millis(100);
+/// The furthest a loopback stamp may lead the packet's delivery, 100 ns. An endpoint
+/// stamps a packet with the time its sound reaches the output, which is at most its buffer
+/// later: 10 to 25 ms was measured, and 210 ms is the largest buffer accepted from the
+/// virtual device. The same on every machine, whatever window a device reports.
+const MAX_STAMP_LEAD: i64 = 2_100_000;
+/// How long packets delivered during a pause are kept, 100 ns. The resume point is read
+/// before the capture is refreshed and before this worker hears of it, and stamps lead
+/// delivery, so sound that belongs after the resume arrives while still paused.
+const PAUSE_BACKLOG: i64 = 10_000_000;
 
 fn hns(duration: Duration) -> i64 {
     (duration.as_nanos() / 100) as i64
@@ -133,6 +142,8 @@ pub(super) struct AppTrack {
     delay: Option<(i64, i64)>,
     before_epoch: u64,
     bad_stamps: u64,
+    /// Packets delivered during a pause, with their arrival time.
+    backlog: VecDeque<(i64, Entry)>,
 }
 
 impl AppTrack {
@@ -148,6 +159,7 @@ impl AppTrack {
             delay: None,
             before_epoch: 0,
             bad_stamps: 0,
+            backlog: VecDeque::new(),
         }
     }
 
@@ -240,14 +252,12 @@ impl AppTrack {
             };
             let frames = packet.samples.len() / CHANNELS;
             let length = frames as i64 * 10_000_000 / i64::from(RATE);
-            // A stamp from the future is not this packet's capture time.
+            // A stamp may lead its delivery by the endpoint's buffer. Further in the
+            // future it is not this packet's time, and the packet counts as stampless.
             let stamp = packet
                 .qpc
                 .and_then(|stamp| i64::try_from(stamp).ok())
-                // A stamp can lead its delivery: an endpoint stamps a packet with the time
-                // its sound reaches the output, up to its buffer later (20 ms on a laptop's
-                // Realtek output). Beyond the delivery window it is not a capture time.
-                .filter(|&stamp| stamp <= now + self.window);
+                .filter(|&stamp| stamp <= now + MAX_STAMP_LEAD);
             self.bad_stamps += u64::from(packet.qpc.is_some() && stamp.is_none());
             let (target, skip) = match stamp {
                 Some(stamp) if stamp + length <= self.epoch => {
@@ -303,9 +313,26 @@ impl AppTrack {
         Ok(())
     }
 
+    /// Keeps what the capture delivers during a pause for [`PAUSE_BACKLOG`]. Most of it is
+    /// the pause's own sound and is dropped at the resume; the last of it can be stamped
+    /// after the resume point and then belongs to the take.
+    pub(super) fn hold(&mut self, entries: Vec<Entry>, now: i64) {
+        self.backlog
+            .extend(entries.into_iter().map(|entry| (now, entry)));
+        while self
+            .backlog
+            .front()
+            .is_some_and(|&(arrived, _)| now - arrived > PAUSE_BACKLOG)
+        {
+            self.backlog.pop_front();
+        }
+    }
+
     /// Continues at the sealed cut: that sample is now due at `at` (or at its old due time
-    /// if that is later), and sound stamped earlier belongs to the pause.
-    pub(super) fn resume(&mut self, at: i64) {
+    /// if that is later), and sound stamped earlier belongs to the pause. Returns the
+    /// packets held during the pause that reach past `at`, to be placed first.
+    #[must_use]
+    pub(super) fn resume(&mut self, at: i64) -> Vec<Entry> {
         let cut = self.position();
         let at = at.max(self.due(cut));
         self.origin = at - mdcap_mux::movie::to_100ns(cut, RATE);
@@ -313,6 +340,22 @@ impl AppTrack {
         self.timeline.cut();
         let (placed, dropped) = self.counts();
         self.tally = (at, placed, dropped);
+        std::mem::take(&mut self.backlog)
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .filter(|entry| match entry {
+                // The pause's own sound, and stampless sound that nothing could place,
+                // go here, so they do not count as sound the take lost.
+                Entry::Packet(packet) => packet
+                    .qpc
+                    .and_then(|stamp| i64::try_from(stamp).ok())
+                    .is_some_and(|stamp| {
+                        let length = packet.frames as i64 * 10_000_000 / i64::from(RATE);
+                        stamp + length > at
+                    }),
+                _ => true,
+            })
+            .collect()
     }
 
     pub(super) fn summary(&self) -> String {
@@ -321,7 +364,7 @@ impl AppTrack {
         let stats = self.timeline.stats();
         format!(
             "application sound delivered {:+.1} to {:+.1} ms after the stamped packet end, \
-             window {:.0} ms; {} frames placed, {} holes ({} frames), {} frames trimmed, \
+             window {:.0} ms; {} frames placed, {} holes ({} frames){}, {} frames trimmed, \
              {} stampless frames dropped, {} bad stamps, {} jitter holds released, \
              {} forced decisions, {} frames before the gate or a resume, {:+.1} ppm slew",
             ms(lo),
@@ -330,6 +373,15 @@ impl AppTrack {
             stats.placed_frames,
             stats.gaps,
             stats.gap_frames,
+            self.timeline
+                .gaps()
+                .iter()
+                .map(|&(at, frames)| format!(
+                    " [{:.3} s: {:.1} ms]",
+                    at as f64 / f64::from(RATE),
+                    frames as f64 * 1_000.0 / f64::from(RATE)
+                ))
+                .collect::<String>(),
             stats.trimmed_frames,
             stats.unplaceable_frames,
             self.bad_stamps,
@@ -499,8 +551,9 @@ impl Worker<'_> {
                     }),
                     Some(_),
                 ) => {
-                    self.track.resume(at);
+                    let held = self.track.resume(at);
                     paused = None;
+                    self.feed(held, u64::MAX)?;
                     #[cfg(test)]
                     if let Some(ack) = ack {
                         let _ = ack.send(());
@@ -518,8 +571,10 @@ impl Worker<'_> {
                 }
                 (Some(Control::Stop(requested)), None) => break self.reach(requested)?,
                 (None, Some(_)) => {
-                    // Sound captured during the pause is not part of the take.
-                    self.take(Duration::ZERO);
+                    // Sound captured during the pause is not part of the take, except
+                    // the last of it, which the resume point decides.
+                    let entries = self.take(Duration::ZERO);
+                    self.track.hold(entries, qpc(self.clock));
                 }
                 (None, None) => {
                     let entries = self.take(TICK);
@@ -689,7 +744,8 @@ mod tests {
         // Ten seconds later the take resumes. Sound stamped during the pause is dropped;
         // a marker 30 ms after the resume lands 30 ms after the cut.
         let resume = pcm.track.due(cut) + 100_000_000;
-        pcm.track.resume(resume);
+        let held = pcm.track.resume(resume);
+        assert!(held.is_empty());
         assert_eq!(pcm.track.due(cut), resume);
         let entries = (-5..0)
             .map(|i| packet(Some(resume + i * 100_000), -0.9))
@@ -750,6 +806,90 @@ mod tests {
         let (first, last) = pcm.sounding(0.25);
         assert!(first.abs_diff(4_800) <= 2, "sound starts at {first}");
         assert!(last.abs_diff(4_800 + 40 * 480) <= 2, "sound ends at {last}");
+    }
+
+    #[test]
+    fn a_stamp_that_leads_delivery_beyond_the_bound_is_a_bad_stamp() {
+        let mut pcm = Pcm::new();
+        let now = GATE + 1_000_000;
+        // At the bound the stamp is the sound's time; one tick beyond it is not.
+        pcm.captured(vec![packet(Some(now + MAX_STAMP_LEAD), 0.5)], now, u64::MAX);
+        assert_eq!(pcm.track.bad_stamps, 0);
+        pcm.captured(
+            vec![packet(Some(now + MAX_STAMP_LEAD + 1), 0.5)],
+            now,
+            u64::MAX,
+        );
+        assert_eq!(pcm.track.bad_stamps, 1);
+        // The bound does not follow the window a device reports.
+        pcm.captured(
+            vec![Entry::DeliveryLatency(Duration::from_millis(60))],
+            now,
+            u64::MAX,
+        );
+        pcm.captured(
+            vec![packet(Some(now + MAX_STAMP_LEAD - 100_000), 0.5)],
+            now,
+            u64::MAX,
+        );
+        assert_eq!(pcm.track.bad_stamps, 1);
+    }
+
+    /// Review L5: the resume point is read before this worker hears of the resume, and
+    /// stamps lead delivery. Sound stamped after the resume point that was delivered
+    /// while still paused belongs to the take; discarding it left a hole at the start of
+    /// the resumed span.
+    #[test]
+    fn sound_delivered_during_the_pause_but_stamped_after_the_resume_is_kept() {
+        let mut pcm = Pcm::new();
+        let cut = AAC_BLOCK as u64;
+        let entries = (0..10)
+            .map(|i| packet(Some(GATE + i * 100_000), 0.5))
+            .collect();
+        pcm.captured(entries, GATE + 1_100_000, cut);
+        pcm.seal(cut);
+        // Two seconds into the pause the take resumes at `at`. The worker processes the
+        // resume 90 ms later; until then it is paused and holds what arrives, in ticks.
+        let at = pcm.track.due(cut) + 20_000_000;
+        for tick in [-9, -6, -3, 0, 3, 6] {
+            let now = at + tick * 100_000;
+            // Each packet is delivered 20 ms before its stamped start.
+            let entries = (0..3)
+                .map(|i| packet(Some(now + 200_000 + i * 100_000), 0.5))
+                .collect();
+            pcm.track.hold(entries, now);
+        }
+        let now = at + 900_000;
+        let held = pcm.track.resume(at);
+        // Only sound that reaches past the resume point comes back.
+        assert_eq!(held.len(), 9);
+        pcm.captured(held, now, u64::MAX);
+        let later = (0..20)
+            .map(|i| packet(Some(at + 1_100_000 + i * 100_000), 0.5))
+            .collect();
+        pcm.captured(later, at + 3_500_000, u64::MAX);
+        pcm.seal(cut + 12_288);
+        let resumed = &pcm.samples[cut as usize * 2..];
+        let first = resumed
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|f| f[0] > 0.25)
+            .unwrap();
+        assert!(first <= 60, "sound starts {first} samples after the resume");
+        assert_eq!(
+            pcm.track.timeline.stats().gap_frames,
+            0,
+            "a hole at the resume"
+        );
+        assert!(!pcm.track.untimed());
+        // The backlog is bounded: a long pause keeps its last second only.
+        let mut pcm = Pcm::new();
+        for tick in 0..100i64 {
+            let now = GATE + tick * 1_000_000;
+            pcm.track.hold(vec![packet(Some(now), 0.5)], now);
+        }
+        assert_eq!(pcm.track.backlog.len(), 11);
     }
 
     #[test]

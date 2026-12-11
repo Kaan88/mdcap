@@ -106,6 +106,7 @@ fn flash_reference(
         requested,
         shown,
         loopback_click: None,
+        limit_ms: AV_LIMIT_MS,
     }
 }
 
@@ -119,6 +120,8 @@ struct Reference {
     shown: i64,
     /// An independent WASAPI loopback timestamp, when the test measures one.
     loopback_click: Option<i64>,
+    /// How far the clip's A/V offset may be from this reference, in ms.
+    limit_ms: f64,
 }
 
 impl Reference {
@@ -638,6 +641,13 @@ fn click_signature_survives_aac_at_different_block_offsets() {
 
 /// Checks the clip against an independently captured flash and click. A render-clock
 /// reference also includes the endpoint's offset between the render and loopback stamps.
+/// The A/V limit against the render clock or a system loopback stamp.
+const AV_LIMIT_MS: f64 = 20.0;
+/// The limit when the reference is the test's own process-loopback stamp of the same
+/// click: the recorder places sound by those stamps, so only its own placement error is
+/// left (0.7 to 2.4 ms in laptop run E).
+const TAP_LIMIT_MS: f64 = 6.0;
+
 fn check_av(
     path: &Path,
     movie: &Movie,
@@ -719,7 +729,11 @@ fn check_av(
         reference.offset_ms(),
         (reference.shown - reference.requested) as f64 / 10_000.0,
     );
-    assert!(error.abs() <= 20.0, "{label}: A/V error {error:+.3} ms");
+    assert!(
+        error.abs() <= reference.limit_ms,
+        "{label}: A/V error {error:+.3} ms, limit {} ms",
+        reference.limit_ms
+    );
     error
 }
 
@@ -1966,19 +1980,19 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     let before = recorder.until(|status| status.durable.fragments >= 2);
     assert!(before.sound_warning.is_none(), "{:?}", before.sound_warning);
     system_ring.take();
-    let paused = pause_checkpoint(&mut recorder, selection, &before);
-    assert_eq!(paused.phase, Phase::Paused);
-    thread::sleep(Duration::from_millis(600));
-    desire(&mut recorder, selection, DesiredState::Running);
-    recorder.until(|status| status.phase == Phase::Running);
-    // The test's own process loopback on the same root, independent of the recorder: it
-    // gives the click's stamp on the clock the recorder places sound by.
+    // The test's own process loopback on the same root. It is opened before the pause so
+    // the time from the resume to the click is what it was without it.
     let own_tap =
         mdcap_audio::ApplicationLoopback::start(mdcap_audio::ApplicationTarget::Process {
             process: tapped.process,
             executable: Some(tapped.executable.clone()),
         });
     let own_tap_status = own_tap.wait_settled(Duration::from_secs(2));
+    let paused = pause_checkpoint(&mut recorder, selection, &before);
+    assert_eq!(paused.phase, Phase::Paused);
+    thread::sleep(Duration::from_millis(600));
+    desire(&mut recorder, selection, DesiredState::Running);
+    recorder.until(|status| status.phase == Phase::Running);
     let probe = FlashProbe::start(display.rect.x + 132, display.rect.y + 132);
     writeln!(helper.stdin.as_mut().unwrap(), "click").unwrap();
     let mut reference = flash_reference(&window, probe, signal().parse().unwrap(), || {
@@ -2001,11 +2015,14 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     // Three clocks saw the click: the renderer's own render clock, the system mix's
     // loopback stamps and the process loopback's stamps. The recorder sees only the last.
     // The first two differ by a constant of the endpoint (5 to 13 ms on the reference
-    // desktop, about 16 ms on the laptop's Realtek output, 95 ms on a virtual cable),
-    // and process loopback adds a few ms that change from run to run (S5). So the clip
-    // is held to the independent process loopback stamp, which is what the recorder can
-    // follow; the distance to the render clock is reported, and flagged for review
-    // beyond 20 ms, because no recorder can remove it.
+    // desktop, about 17 ms on the laptop's Realtek output, 95 ms on a virtual cable),
+    // and process loopback adds 2 to 9 ms that change from run to run. So the clip is
+    // held tightly to the test's own process-loopback stamp, which is what the recorder
+    // can follow. That tap runs the same capture code and reads the same Windows stamps
+    // as the recorder, so two limits that do not depend on it bound a fault they would
+    // share: the process stamp within 15 ms of the system mix's stamp, and the clip within
+    // 40 ms of the render clock. Between 20 and 40 ms from the render clock is reported
+    // for review: that much is the endpoint's and no recorder can remove it.
     let system_click = tapped_click(&tap, system_rate, reference.click);
     let ms = |stamp: Option<i64>| stamp.map(|stamp| (stamp - reference.click) as f64 / 10_000.0);
     println!(
@@ -2015,11 +2032,28 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
         ms(process_click),
         own_tap_status.phase,
     );
-    let loopback_click = process_click
-        .or(system_click)
-        .expect("an independent loopback stamp of the click");
+    if let (Some(process), Some(system)) = (process_click, system_click) {
+        let apart = (process - system) as f64 / 10_000.0;
+        assert!(
+            apart.abs() <= 15.0,
+            "the process loopback stamp of the click is {apart:+.3} ms from the system mix's"
+        );
+    }
+    let (loopback_click, tap_limit) = match (process_click, system_click) {
+        (Some(process), _) => (process, TAP_LIMIT_MS),
+        (None, Some(system)) => {
+            println!(
+                "REVIEW: the test's own process loopback ({:?}) did not capture the click; \
+                 the clip is checked against the system loopback stamp at {AV_LIMIT_MS} ms",
+                own_tap_status.phase
+            );
+            (system, AV_LIMIT_MS)
+        }
+        (None, None) => panic!("no independent loopback stamp of the click"),
+    };
     let render_to_loopback = (loopback_click - reference.click) as f64 / 10_000.0;
     reference.loopback_click = Some(loopback_click);
+    reference.limit_ms = tap_limit;
     // Compare the 200 ms between 300 and 100 ms before the same click.
     let control = system_tone_window(
         tap.clone(),
@@ -2068,7 +2102,7 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
             println!("{line}");
         }
     }
-    // Asserts the clip's click within 20 ms of the independent loopback stamp.
+    // Asserts the clip's click against the independent loopback stamp.
     let against_loopback = check_av(
         &clip,
         &movie,
@@ -2083,7 +2117,11 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
         "application loopback after pause: error against the render clock {against_render:+.3} ms \
          (loopback stamps {render_to_loopback:+.3} ms from it)"
     );
-    if against_render.abs() > 20.0 {
+    assert!(
+        against_render.abs() <= 40.0,
+        "application sound is {against_render:+.3} ms from the render clock"
+    );
+    if against_render.abs() > AV_LIMIT_MS {
         println!(
             "REVIEW: application sound is {against_render:+.3} ms from the render clock; \
              {render_to_loopback:+.3} ms of it is the endpoint's loopback stamp offset"
@@ -2103,6 +2141,21 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     assert!(
         included > 40.0 && excluded < included / 56.0,
         "included {included}, excluded {excluded}"
+    );
+    // The tone played through the pause, so the resumed span starts with it. A hole at
+    // the resume (sound delivered while paused but stamped after the resume point, once
+    // discarded) would show as a weaker tone in the first eighth of a second.
+    let resumed = tone_amplitude(
+        pcm[checkpoint + 1_200..checkpoint + 6_000]
+            .iter()
+            .copied()
+            .map(f64::from),
+        RATE,
+        250.0,
+    );
+    assert!(
+        resumed > included * 0.7,
+        "the tone must continue from the resume: {resumed} against {included}"
     );
     let exit_sample =
         click + mdcap_mux::movie::from_100ns(observed_exit - reference.click, RATE) as usize;
