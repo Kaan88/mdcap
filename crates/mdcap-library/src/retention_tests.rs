@@ -378,13 +378,18 @@ fn annotation_revisions_wait_for_a_commit_and_for_the_editor_to_close() {
         "{before_commit:?}"
     );
     assert_eq!(before_commit.unmanaged, 0);
+    // A capture held for its annotations is named with the file that holds it.
+    assert!(
+        before_commit.kept[0].contains(annotations::INITIAL),
+        "{before_commit:?}"
+    );
 
     confirm_annotated_shot(&lib.root, &shot, mark);
     let source = crate::stored_screenshot_source(&lib.root, &shot).unwrap();
     let mut edited = objects.clone();
     edited.objects[0].colour = [1, 2, 3];
     annotations::save(&lib.root, &source, &objects, &edited).unwrap();
-    let committed = shot.directory.join(annotations::OBJECTS);
+    let committed = shot.directory.join("objects.txt");
     let pending = shot.directory.join(annotations::PENDING);
     // The annotated journal entry landed and promotion of its pending file did not.
     fs::rename(&committed, &pending).unwrap();
@@ -394,7 +399,13 @@ fn annotation_revisions_wait_for_a_commit_and_for_the_editor_to_close() {
         "{before_promotion:?}"
     );
     assert_eq!(before_promotion.unmanaged, 0);
-    fs::rename(&pending, &committed).unwrap();
+    assert!(
+        before_promotion.kept[0].contains(annotations::PENDING),
+        "{before_promotion:?}"
+    );
+    // Recovery promotes the committed revision; no further edit is needed for that.
+    assert!(annotations::settle(&lib.root, shot.id, &shot.directory).unwrap());
+    assert!(committed.is_file() && !pending.exists());
 
     let scope = lib.root.as_os_str();
     let editor = crate::presence::announce_in(scope);
@@ -408,6 +419,17 @@ fn annotation_revisions_wait_for_a_commit_and_for_the_editor_to_close() {
     assert!(lib.live(shot.id) && committed.is_file());
     drop(editor);
 
+    // A save that never committed stays where it is and keeps its capture.
+    fs::write(&pending, b"an edit that never reached the journal").unwrap();
+    let uncommitted = sweep(&lib.root, AGE, &PLENTY);
+    assert!(
+        uncommitted.deleted.is_empty() && uncommitted.unmanaged == 0,
+        "{uncommitted:?}"
+    );
+    assert!(!annotations::settle(&lib.root, shot.id, &shot.directory).unwrap());
+    assert!(pending.is_file());
+    fs::remove_file(&pending).unwrap();
+
     lib.record(Record::AnnotationUncertain { id: shot.id });
     let unresolved = sweep(&lib.root, AGE, &PLENTY);
     assert!(
@@ -418,35 +440,81 @@ fn annotation_revisions_wait_for_a_commit_and_for_the_editor_to_close() {
 }
 
 #[test]
-fn retention_checks_handoff_identity_and_replays_owned_annotation_deletion() {
+fn retention_deletes_only_annotation_files_a_committed_record_explains() {
     use crate::annotations;
     let lib = Library::new("retention-annotation-ownership");
     let shot = real_shot(&lib.root, NOW - 100 * DAY_MS, 1);
+    // A second capture whose only annotations are the overlay's.
+    let initial_only = real_shot(&lib.root, NOW - 99 * DAY_MS, 2);
     lib.recent();
     let objects = annotation_document();
-    let mark = annotations::stage_initial(&shot, &objects)
-        .unwrap()
-        .unwrap();
-    confirm_annotated_shot(&lib.root, &shot, mark);
+    for stored in [&shot, &initial_only] {
+        let mark = annotations::stage_initial(stored, &objects)
+            .unwrap()
+            .unwrap();
+        confirm_annotated_shot(&lib.root, stored, mark);
+    }
     let source = crate::stored_screenshot_source(&lib.root, &shot).unwrap();
     let mut edited = objects.clone();
     edited.objects[0].colour = [1, 2, 3];
     annotations::save(&lib.root, &source, &objects, &edited).unwrap();
     let source = crate::stored_screenshot_source(&lib.root, &shot).unwrap();
     let verified = annotations::output_checked(&lib.root, &source, None, &|| Ok(())).unwrap();
-    let png = annotations::handoff(&lib.root, &verified).unwrap();
-    let receipt = png.with_extension("owned");
-    let owned = fs::read(&receipt).unwrap();
-    fs::write(&receipt, b"0 0").unwrap();
-    let replaced = sweep(&lib.root, AGE, &PLENTY);
-    assert_eq!(replaced.unmanaged, 1, "{replaced:?}");
-    assert!(png.is_file() && lib.live(shot.id));
+    // An outgoing file is staged in the library's handoff area, not in the capture.
+    let outgoing = crate::handoff::stage(&lib.root, &verified, &|| Ok(Vec::new()))
+        .unwrap()
+        .path()
+        .to_owned();
+    assert!(!outgoing.starts_with(&shot.directory));
 
-    fs::write(&receipt, owned).unwrap();
+    // A promoted file no record commits: well formed, with mdcap's name, and foreign.
+    let promoted = shot.directory.join("objects.txt");
+    let committed = fs::read(&promoted).unwrap();
+    let initial = fs::read(shot.directory.join(annotations::INITIAL)).unwrap();
+    fs::write(&promoted, &initial).unwrap();
+    fs::write(initial_only.directory.join("objects.txt"), &committed).unwrap();
+    let foreign = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(foreign.unmanaged, 2, "{foreign:?}");
+    assert!(foreign.deleted.is_empty());
+    assert!(
+        foreign
+            .kept
+            .iter()
+            .all(|reason| reason.contains("objects.txt")),
+        "{foreign:?}"
+    );
+    assert_eq!(fs::read(&promoted).unwrap(), initial);
+    assert!(lib.live(shot.id) && lib.live(initial_only.id));
+    // A damaged initial file is no more explained than a foreign promoted one.
+    fs::write(&promoted, &committed).unwrap();
+    fs::remove_file(initial_only.directory.join("objects.txt")).unwrap();
+    fs::write(initial_only.directory.join(annotations::INITIAL), b"other").unwrap();
+    let damaged = sweep_only(&lib, initial_only.id);
+    assert!(damaged.contains(annotations::INITIAL), "{damaged}");
+    fs::write(initial_only.directory.join(annotations::INITIAL), &initial).unwrap();
+
+    // With every file explained, both captures are cleaned. The crash and its replay
+    // delete exactly the annotation files that were verified.
     crash_at(&lib, Step::Journaled);
-    assert!(!lib.live(shot.id) && png.is_file() && lib.pending());
+    assert!(!lib.live(shot.id) && lib.pending());
     let recovered = sweep(&lib.root, AGE, &PLENTY);
     assert!(!shot.directory.exists() && !lib.pending(), "{recovered:?}");
+    assert!(!initial_only.directory.exists(), "{recovered:?}");
+    // Cleaning a capture never reaches its outgoing file.
+    assert!(outgoing.is_file());
+    assert_eq!(recovered.unmanaged, 0);
+}
+
+/// The reason one capture was kept by a pass that deletes nothing else of interest.
+fn sweep_only(lib: &Library, id: CaptureId) -> String {
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert!(lib.live(id), "{report:?}");
+    report
+        .kept
+        .iter()
+        .find(|reason| reason.starts_with(&id.to_string()))
+        .cloned()
+        .unwrap_or_else(|| panic!("{report:?}"))
 }
 
 #[test]

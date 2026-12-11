@@ -238,7 +238,12 @@ enum Msg {
         Vec<(mdcap_library::HistoryEntry, Option<library::Thumbnail>)>,
     ),
     Item(u64, Box<Msg>),
-    AnnotationsSaved(mdcap_library::annotations::Document, Result<(), String>),
+    /// The document that was saved, or why it was not and whether that was a conflict with
+    /// another window's revision.
+    AnnotationsSaved(
+        mdcap_library::annotations::Document,
+        Result<(), (bool, String)>,
+    ),
     ScreenshotOutput {
         result: Result<String, String>,
         stale: bool,
@@ -463,6 +468,13 @@ fn load_state(
             let Some(_permit) = library::DECODE_GATE.acquire(&cancel) else {
                 return Err(io::Error::other("Indexing cancelled"));
             };
+            // A save that was interrupted after its journal record left the committed
+            // revision in the staging slot. Promote it before reading.
+            if let Some(directory) = &entry.directory
+                && let Err(error) = mdcap_library::annotations::settle(root, capture.id, directory)
+            {
+                eprintln!("Cannot promote the saved annotations: {error}");
+            }
             return Ok(
                 match mdcap_library::load_screenshot(&entry, &|| check_load(&cancel)) {
                     Ok((image, source)) => {
@@ -1520,6 +1532,15 @@ impl Shell {
     }
 
     fn request_close(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Edits that could not be saved never keep the window open for good, and are never
+        // dropped without the user having been told: the first close says what closing
+        // will do, the second one does it.
+        if let State::Screenshot(viewer) = &mut self.state
+            && !viewer.close_requested()
+        {
+            cx.request_redraw_all();
+            return;
+        }
         if self.flush_annotations(cx) {
             self.begin_close(cx, false);
         } else {
@@ -1955,7 +1976,11 @@ impl Shell {
                     self.screenshot_strip_drag = Some((id, x, y));
                 } else if matches!(self.state, State::Screenshot(_)) {
                     let canvas = library::Viewer::canvas(w, h);
-                    if let Some(tool) = library::Viewer::hit(w, x, y) {
+                    let tool = match &self.state {
+                        State::Screenshot(viewer) => viewer.hit(w, x, y),
+                        _ => None,
+                    };
+                    if let Some(tool) = tool {
                         self.screenshot_tool(cx, tool, (canvas.cx(), canvas.cy()));
                     } else if let State::Screenshot(viewer) = &mut self.state
                         && canvas.contains(x, y)
@@ -2066,11 +2091,13 @@ impl Shell {
                     && !k.mods.alt
                     && !k.repeat
                     && matches!(self.state, State::Screenshot(_))
-                    && matches!(k.name, Some(KeyName::Char('c' | 's' | '0'))) =>
+                    && matches!(k.name, Some(KeyName::Char('c' | 's' | '0' | 'r'))) =>
             {
                 let tool = match k.name {
                     Some(KeyName::Char('c')) => library::Tool::Copy,
                     Some(KeyName::Char('s')) => library::Tool::Save,
+                    // Ctrl+R: "Discard my changes and reload", offered after a failed save.
+                    Some(KeyName::Char('r')) => library::Tool::Reload,
                     _ => library::Tool::Fit,
                 };
                 let canvas = library::Viewer::canvas(w, h);
@@ -2230,6 +2257,16 @@ impl Shell {
     }
 
     fn select(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        if let State::Screenshot(viewer) = &mut self.state
+            && viewer.conflicted()
+            && self.id != Some(id)
+        {
+            viewer.note = "Your changes conflict with another window. Discard them and reload \
+                           before opening another capture."
+                .into();
+            cx.request_redraw_all();
+            return;
+        }
         let clean = self.flush_annotations(cx);
         if !self.queue_selection(id) || !clean {
             return;
@@ -2561,7 +2598,8 @@ impl Shell {
         if let State::Screenshot(viewer) = &mut self.state {
             let cancelled = viewer.edit.active();
             viewer.edit.cancel();
-            if cancelled || viewer.saved != viewer.edit.document {
+            // A conflicting save is not repeated: it cannot succeed.
+            if !viewer.conflicted() && (cancelled || viewer.saved != viewer.edit.document) {
                 self.persist_annotations(cx);
             }
         }
@@ -2588,7 +2626,7 @@ impl Shell {
         let State::Screenshot(viewer) = &mut self.state else {
             return;
         };
-        if viewer.saving || viewer.saved == viewer.edit.document || viewer.edit.active() {
+        if !viewer.may_save() {
             return;
         }
         let Ok(root) = self.root.as_ref().cloned() else {
@@ -2601,7 +2639,7 @@ impl Shell {
         let proxy = self.item_sender(cx);
         track_worker(std::thread::spawn(move || {
             let result = mdcap_library::annotations::save(&root, &source, &previous, &next)
-                .map_err(|e| e.to_string());
+                .map_err(|e| (mdcap_library::annotations::is_conflict(&e), e.to_string()));
             proxy(Msg::AnnotationsSaved(next, result));
         }));
     }
@@ -2662,6 +2700,8 @@ impl Shell {
                     );
                 }
                 command => {
+                    // A further edit withdraws the "close again to discard" warning.
+                    viewer.discard_on_close = false;
                     viewer.edit.command(command);
                     if let Event::Key(k) = event
                         && command == Command::Tool(Tool::Eyedropper)
@@ -2774,6 +2814,19 @@ impl Shell {
                     },
                 );
             }
+            Tool::Reload => {
+                // The user's explicit choice: the edits that could not be saved are given
+                // up, and the capture is loaded as the library has it now.
+                if viewer.save_failure.is_none() || viewer.saving {
+                    return;
+                }
+                viewer.abandon_edits();
+                self.annotation_close = false;
+                self.refresh_history(cx);
+                if let Some(id) = self.id {
+                    self.reload(cx, id);
+                }
+            }
             Tool::Copy | Tool::Save | Tool::CopyFile | Tool::Drag => {
                 // A view-only picture has no output: the buttons are drawn disabled and the
                 // reason is in the status line, so nothing is attempted.
@@ -2785,6 +2838,13 @@ impl Shell {
                     return;
                 };
                 if viewer.edit.active() {
+                    return;
+                }
+                if viewer.conflicted() {
+                    viewer.note = "These changes conflict with another window and cannot be \
+                                   shared. Discard them and reload first."
+                        .into();
+                    cx.request_redraw_all();
                     return;
                 }
                 if viewer.dirty() {
@@ -2894,6 +2954,11 @@ impl App for Shell {
                 if let Err(error) = mdcap_library::sweep_save_as(&root) {
                     eprintln!("Cannot sweep Save As leftovers: {error}");
                 }
+                // Outgoing files nobody is offered any more. Never one the clipboard names.
+                let outgoing = mdcap_library::handoff::sweep(&root, &crate::annotation::advertised);
+                for name in outgoing.foreign {
+                    eprintln!("Left {name:?} in the handoff folder: mdcap did not write it");
+                }
             }));
         }
         self.refresh_history(cx);
@@ -2997,6 +3062,8 @@ impl App for Shell {
                 match result {
                     Ok(()) => {
                         viewer.saved = document;
+                        viewer.save_failure = None;
+                        viewer.discard_on_close = false;
                         if viewer.note.starts_with("Annotation save failed:")
                             || viewer.note == "Wait for the annotations to save before sharing"
                         {
@@ -3012,10 +3079,13 @@ impl App for Shell {
                             self.switch_if_saved(cx);
                         }
                     }
-                    Err(error) => {
-                        viewer.note = format!("Annotation save failed: {error}");
-                        self.annotation_close = false;
+                    Err((conflict, error)) => {
+                        // The edits stay on screen either way. A close that was waiting for
+                        // this save is not repeated behind the user's back: the next close
+                        // discards, and the note says so.
+                        let closing = std::mem::take(&mut self.annotation_close);
                         self.next_item = None;
+                        viewer.save_failed(conflict, &error, closing);
                     }
                 }
                 cx.request_redraw_all();
@@ -3837,6 +3907,7 @@ pub(crate) mod tests {
             directory: None,
             journal_uncertain: false,
             annotation_uncertain: false,
+            stray_damage: false,
         }
     }
 

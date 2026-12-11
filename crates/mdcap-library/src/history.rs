@@ -13,6 +13,10 @@ pub struct HistoryEntry {
     /// [`journal::Replayed::uncertain`]. Damage elsewhere in the journal does not set it.
     pub journal_uncertain: bool,
     pub annotation_uncertain: bool,
+    /// The journal holds a damaged line that may have been an annotation record of any
+    /// capture: see [`journal::Replayed::stray_damage`]. It makes a capture view-only only
+    /// when an annotation file in its folder is explained by no intact record.
+    pub stray_damage: bool,
 }
 
 /// A partial replay can still list captures. Screenshot output requires intact provenance.
@@ -32,6 +36,7 @@ pub fn history(root: &Path) -> io::Result<History> {
     let damaged = replay.damaged;
     let uncertain = replay.uncertain;
     let annotation_uncertain = replay.annotation_uncertain;
+    let stray_damage = replay.stray_damage != 0;
     let mut captures = replay.captures;
     captures.retain(|capture| match capture.kind {
         CaptureKind::Screenshot => true,
@@ -60,6 +65,7 @@ pub fn history(root: &Path) -> io::Result<History> {
             directory: directories.remove(&capture.id).flatten(),
             journal_uncertain: uncertain.contains(&capture.id),
             annotation_uncertain: annotation_uncertain.contains(&capture.id),
+            stray_damage,
             capture,
         })
         .collect();
@@ -96,6 +102,7 @@ pub fn history_entry(
     Ok(Some(HistoryEntry {
         journal_uncertain: replay.uncertain.contains(&capture.id),
         annotation_uncertain: replay.annotation_uncertain.contains(&capture.id),
+        stray_damage: replay.stray_damage != 0,
         capture,
         directory,
     }))
@@ -228,6 +235,7 @@ impl HistoryEntry {
             && other.capture.kind == CaptureKind::Screenshot
             && self.journal_uncertain == other.journal_uncertain
             && self.annotation_uncertain == other.annotation_uncertain
+            && self.stray_damage == other.stray_damage
             && self.capture.id == other.capture.id
             && self.capture.used == other.capture.used
             && self.capture.extras.used == other.capture.extras.used
@@ -566,8 +574,16 @@ pub fn verify_screenshot_output(root: &Path, source: &ScreenshotSource) -> io::R
 }
 
 pub(super) fn verified_entry(root: &Path, source: &ScreenshotSource) -> io::Result<HistoryEntry> {
+    verified_entry_in(root, &read_captures(root)?, source)
+}
+
+/// [`verified_entry`] against a journal the caller has already replayed.
+pub(super) fn verified_entry_in(
+    root: &Path,
+    replay: &journal::Replayed,
+    source: &ScreenshotSource,
+) -> io::Result<HistoryEntry> {
     let loaded = &source.entry;
-    let replay = read_captures(root)?;
     let capture = replay
         .get(loaded.capture.id)
         .ok_or_else(|| uncertain("the screenshot was removed"))?;
@@ -576,6 +592,7 @@ pub(super) fn verified_entry(root: &Path, source: &ScreenshotSource) -> io::Resu
         directory: loaded.directory.clone(),
         journal_uncertain: replay.uncertain.contains(&loaded.capture.id),
         annotation_uncertain: replay.annotation_uncertain.contains(&loaded.capture.id),
+        stray_damage: replay.stray_damage != 0,
     };
     if !loaded.same_screenshot(&current) {
         return Err(uncertain(
@@ -631,6 +648,7 @@ fn stored_screenshot_entry(root: &Path, stored: &crate::Stored) -> io::Result<Hi
         directory: Some(stored.directory.clone()),
         journal_uncertain: replay.uncertain.contains(&stored.id),
         annotation_uncertain: replay.annotation_uncertain.contains(&stored.id),
+        stray_damage: replay.stray_damage != 0,
     })
 }
 
@@ -656,6 +674,54 @@ pub fn screenshot_picture(
     check: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<Image> {
     load_screenshot(entry, check).map(|(image, _)| image)
+}
+
+/// The base image of a verified screenshot, decoded through one handle that stays open.
+///
+/// While the handle is open nobody can write the file it names, so the pixels are those of
+/// that file for as long as this value lives. The file may still be replaced by a rename
+/// (the compressed original replaces the fast one that way); [`PinnedBase::still_named`]
+/// tells whether the name still leads to the file that was decoded.
+pub(super) struct PinnedBase {
+    pub image: Image,
+    path: PathBuf,
+    file: File,
+}
+
+impl PinnedBase {
+    pub(super) fn decode(entry: &HistoryEntry, source: &ScreenshotSource) -> io::Result<Self> {
+        let geometry = &source.geometry;
+        let name = if geometry.exact {
+            "exact.png"
+        } else {
+            "original.png"
+        };
+        let path = entry.directory()?.join(name);
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
+        if !metadata.is_file() || is_reparse_point(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid {name}"),
+            ));
+        }
+        let file = disk::open_pinned(&path)?;
+        let mut image = decode_selection(file.try_clone()?, name, geometry, &|| Ok(()))?;
+        if let Some(rounded) = geometry.rounded {
+            rounded.apply(geometry.selection, &mut image.rgba);
+        }
+        Ok(Self { image, path, file })
+    }
+
+    /// Whether the file's name still leads to the file whose pixels were decoded.
+    pub(super) fn still_named(&self) -> io::Result<bool> {
+        let now = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(disk::named_identity(&now)? == disk::named_identity(&self.file)?)
+    }
 }
 
 /// Loads the displayed pixels and the provenance needed to revalidate them at output time.
@@ -1463,6 +1529,7 @@ mod tests {
             directory: Some(directory.clone()),
             journal_uncertain: false,
             annotation_uncertain: false,
+            stray_damage: false,
         };
         let base = Image::new(
             3,

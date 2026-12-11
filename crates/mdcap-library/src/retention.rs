@@ -1351,7 +1351,7 @@ fn high_water(root: &Path) -> Result<Option<CaptureId>, Stop> {
 // ---------------------------------------------------------------------------------------
 // Ownership.
 
-/// Fixed library filenames before adding annotation sidecars and revision-keyed handoffs.
+/// The fixed names mdcap's writers use, apart from a screenshot's annotation files.
 fn writer_names(kind: &CaptureKind) -> Option<&'static [&'static str]> {
     match kind {
         CaptureKind::Screenshot => Some(&[
@@ -1379,37 +1379,61 @@ fn writer_names(kind: &CaptureKind) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Whether mdcap's writers give a file of a capture of this kind this name. A screenshot's
+/// annotation files come from the one list the annotation store keeps.
 fn writer_name(kind: &CaptureKind, names: &[&str], name: &str) -> bool {
     names.contains(&name)
-        || (*kind == CaptureKind::Screenshot
-            && name != crate::annotations::PENDING
-            && crate::annotations::SIDECARS.contains(&name))
-        || handoff_member(kind, name).is_some()
+        || (*kind == CaptureKind::Screenshot && crate::annotations::SIDECARS.contains(&name))
 }
 
-fn handoff_member<'a>(kind: &CaptureKind, name: &'a str) -> Option<(&'a str, &'a str)> {
-    let (stem, extension) = name.rsplit_once('.')?;
-    (*kind == CaptureKind::Screenshot
-        && matches!(extension, "png" | "owned")
-        && crate::annotations::handoff_key(stem))
-    .then_some((stem, extension))
+/// The folder's annotation files as the annotation store's rule sees them. A file that
+/// cannot be read exactly as it was listed is an error: nothing is decided from it.
+fn sidecars(root: &Path, folder: &Folder) -> Result<crate::annotations::Sidecars, String> {
+    use crate::annotations::{MAX_BYTES, Seen};
+    let seen = |name: &str| -> Result<Option<Seen>, String> {
+        let Some(member) = folder.members.iter().find(|member| member.name == name) else {
+            return Ok(None);
+        };
+        if !member.stat.plain_file() || member.stat.size > MAX_BYTES {
+            return Ok(Some(Seen::Unverifiable));
+        }
+        let bytes = read_member(root, folder, member, MAX_BYTES)
+            .map_err(|error| format!("{name} cannot be verified: {error}"))?;
+        Ok(Some(Seen::Is(mdcap_model::revision::Revision::of(&bytes))))
+    };
+    let [objects, pending, initial] = crate::annotations::SIDECARS else {
+        unreachable!("the annotation store names three files");
+    };
+    Ok(crate::annotations::Sidecars {
+        initial: seen(initial)?,
+        objects: seen(objects)?,
+        pending: seen(pending)?,
+    })
 }
 
-fn initial_objects(capture: &Capture) -> Result<Option<&str>, String> {
-    single(
-        capture.extras.used.iter().map(String::as_str),
-        "initial_objects",
-        "the journal",
-    )
-}
-
-fn annotation_held(capture: &Capture, folder: &Folder) -> bool {
-    capture.kind == CaptureKind::Screenshot
-        && folder.members.iter().any(|member| {
-            member.name == crate::annotations::PENDING
-                || (member.name == crate::annotations::INITIAL
-                    && !matches!(initial_objects(capture), Ok(Some(_))))
-        })
+/// Why a screenshot is held back for its annotations, if it is.
+///
+/// Its staging slot is in use: either a committed revision awaits promotion (the next open
+/// or start promotes it) or an edit was never committed, and then the file is the only copy
+/// of that edit. Or the overlay's objects are staged and no selection record commits them
+/// yet. A held capture is not a candidate at all, so it does not stop the size rule for the
+/// captures after it the way a folder with a foreign file does.
+fn annotation_held(capture: &Capture, folder: &Folder) -> Option<String> {
+    use crate::annotations::{INITIAL, PENDING};
+    if capture.kind != CaptureKind::Screenshot {
+        return None;
+    }
+    let has = |name: &str| folder.members.iter().any(|member| member.name == name);
+    if has(PENDING) {
+        return Some(format!("{PENDING} holds annotations that are not promoted"));
+    }
+    let committed = capture
+        .extras
+        .used
+        .iter()
+        .any(|field| field.starts_with("initial_objects="));
+    (has(INITIAL) && !committed)
+        .then(|| format!("{INITIAL} awaits the selection record that commits it"))
 }
 
 fn read_member(root: &Path, folder: &Folder, member: &Member, limit: u64) -> io::Result<Vec<u8>> {
@@ -1428,38 +1452,22 @@ fn read_member(root: &Path, folder: &Folder, member: &Member, limit: u64) -> io:
     Ok(bytes)
 }
 
+/// Every annotation file in the folder must hold exactly the bytes a committed record of
+/// this capture names. The same rule decides what the reader uses, so cleanup never deletes
+/// a file the reader would call foreign, and never calls foreign a file the reader uses.
 fn verify_annotations(root: &Path, capture: &Capture, folder: &Folder) -> Result<(), String> {
-    let members: BTreeMap<_, _> = folder
-        .members
-        .iter()
-        .map(|member| (member.name.as_str(), member))
-        .collect();
-    if let Some(initial) = members.get(crate::annotations::INITIAL) {
-        let mark = initial_objects(capture)?.ok_or("the initial annotation is pending")?;
-        let bytes = read_member(root, folder, initial, crate::annotations::MAX_BYTES)
-            .map_err(|error| format!("{} cannot be verified: {error}", initial.name))?;
-        if crate::annotations::initial_mark(&bytes).strip_prefix("initial_objects=") != Some(mark) {
-            return Err("objects.initial does not match the journal revision".into());
-        }
+    let files = sidecars(root, folder)?;
+    let verdict = crate::annotations::classify(capture, false, false, &files);
+    if let Some(name) = verdict.strays.first() {
+        return Err(format!(
+            "the folder holds {name}, which no committed annotation revision explains"
+        ));
     }
-    for &name in members.keys() {
-        match handoff_member(&capture.kind, name) {
-            Some((stem, "png")) => {
-                let receipt = members
-                    .get(format!("{stem}.owned").as_str())
-                    .ok_or_else(|| format!("{name} has no ownership receipt"))?;
-                let bytes = read_member(root, folder, receipt, 128)
-                    .map_err(|error| format!("{} cannot be verified: {error}", receipt.name))?;
-                if crate::annotations::receipt_identity(&bytes) != Some(members[name].stat.identity)
-                {
-                    return Err(format!("{name} does not match its ownership receipt"));
-                }
-            }
-            Some((stem, "owned")) if !members.contains_key(format!("{stem}.png").as_str()) => {
-                return Err(format!("{name} has no handoff file"));
-            }
-            _ => {}
-        }
+    if verdict.pending != crate::annotations::Pending::Absent {
+        return Err(format!(
+            "{} holds annotations that are not promoted",
+            crate::annotations::PENDING
+        ));
     }
     Ok(())
 }
@@ -1704,14 +1712,6 @@ impl Intent {
                 written: written.parse().ok()?,
                 changed: changed.parse().ok()?,
             });
-        }
-        if seen.iter().any(|name| {
-            handoff_member(&kind, name).is_some_and(|(stem, extension)| {
-                let other = if extension == "png" { "owned" } else { "png" };
-                !seen.contains(format!("{stem}.{other}").as_str())
-            })
-        }) {
-            return None;
         }
         let intent = Intent {
             id,
@@ -2075,12 +2075,17 @@ fn pass(
             }
         }
         let time_ms = capture.time_ms.max(capture.id.time_ms());
+        let pending = located
+            .as_ref()
+            .ok()
+            .and_then(|folder| annotation_held(capture, folder));
+        if let Some(reason) = &pending {
+            report.keep(capture.id, reason);
+        }
         let held = index < KEEP_NEWEST
             || marked.contains(&capture.id)
             || journal.replayed.annotation_uncertain.contains(&capture.id)
-            || located
-                .as_ref()
-                .is_ok_and(|folder| annotation_held(capture, folder))
+            || pending.is_some()
             || time_ms > now
             || (capture.kind == CaptureKind::Recording
                 && (capture.finished.is_none()

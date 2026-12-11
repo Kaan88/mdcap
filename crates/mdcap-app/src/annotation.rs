@@ -29,6 +29,12 @@ pub(crate) fn note_thumbnail(image: &Image) -> Option<Image> {
     image.scaled_to_fit(308, 171)
 }
 
+/// The files the clipboard advertises now, for the handoff sweeper: a file that is still on
+/// the clipboard is never deleted, and an unreadable clipboard deletes nothing.
+pub(crate) fn advertised() -> std::io::Result<Vec<std::path::PathBuf>> {
+    mdcap_capture::clipboard_files().map_err(std::io::Error::other)
+}
+
 pub(crate) fn copy_file(path: &std::path::Path) -> Result<(), String> {
     mdcap_capture::publish_clipboard(&file_formats(path)?).map_err(|e| e.to_string())
 }

@@ -15,6 +15,15 @@ use std::{
 
 type Sample = Receiver<Result<LiveSample, String>>;
 
+/// One display's bytes of a frozen live sample, for the overlay to keep while it shows them.
+struct FrameBytes(Arc<LiveSample>, usize);
+
+impl AsRef<[u8]> for FrameBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.frames[self.1].bgra
+    }
+}
+
 pub(super) enum PickedPicture {
     Key,
     Refrozen(Arc<LiveSample>),
@@ -144,19 +153,24 @@ impl LiveAim {
                         });
                     }
                 };
-                let pictures = frames
-                    .frames
-                    .iter()
-                    .map(|f| (f.bounds, f.bgra.as_slice()))
-                    .collect::<Vec<_>>();
+                let frames = Arc::new(frames);
+                let pictures = (0..frames.frames.len())
+                    .map(|index| {
+                        let bytes: mdcap_capture::Raster =
+                            std::rc::Rc::new(FrameBytes(Arc::clone(&frames), index));
+                        (frames.frames[index].bounds, bytes)
+                    })
+                    .collect();
                 if let Err(error) = overlay
-                    .repaint_frames(&pictures)
+                    .present(pictures)
                     .and_then(|()| overlay.set_live(false))
                 {
+                    // The overlay put the key-time picture back on these displays (or
+                    // records them as unknown). No earlier frozen frame is on screen now.
+                    self.last_frozen = None;
                     self.view = View::Live;
                     return Err(error.to_string());
                 }
-                let frames = Arc::new(frames);
                 self.last_frozen = Some(Arc::clone(&frames));
                 self.view = View::Refrozen(frames);
                 Ok(true)
@@ -179,13 +193,6 @@ impl LiveAim {
                 .map_err(|restore| format!("{error}; restore frozen overlay: {restore}"))?;
         }
         Err(error)
-    }
-
-    pub(super) fn frames(&self) -> Option<&[LiveFrame]> {
-        match &self.view {
-            View::Refrozen(sample) | View::Starting(Some(sample)) => Some(&sample.frames),
-            _ => None,
-        }
     }
 
     pub(super) fn pick(&self, pieces: &[Rect], window: bool, displays: &[Rect]) -> PickedPicture {

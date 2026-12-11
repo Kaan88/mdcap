@@ -1545,11 +1545,7 @@ fn take(
             };
             if let Some(prepared) = drag {
                 let root = root.clone();
-                let drag = thread::spawn(move || -> Result<(), String> {
-                    let path = mdcap_library::annotations::handoff(&root, &prepared)
-                        .map_err(|error| error.to_string())?;
-                    mdcap_capture::drag_file(&path).map_err(|error| error.to_string())
-                });
+                let drag = thread::spawn(move || drag_out(&root, &prepared));
                 drag.join().map_err(|_| "File drag worker stopped")??;
             }
             let delivered = (|| -> ResultBox<()> {
@@ -1656,20 +1652,18 @@ fn interact(
     let mut events = None;
     let mut pressed = None;
     let mut hint_until = None;
-    let mut picture = hdr::Pictures::new();
     let mut live = live::LiveAim::default();
     let mut last_tab = None::<Instant>;
     let wake = Wake::current();
     let outputs: Vec<_> = aim.displays.iter().map(|d| d.rect).collect();
     let mut interest = hdr::DisplayInterest::new(display_interest(aim, &outputs));
     if repaint_failure && let Some(display) = aim.displays.first() {
-        let invalid = [(display.rect, Vec::new())];
         request.log(repaint_log(
-            overlay.repaint_displays(&invalid).map_err(Into::into),
+            present(overlay, vec![(display.rect, Vec::new())]),
             clock.ms(key, clock.now()),
         ));
     }
-    paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
     overlay.install_wheel()?;
     let mut last_pump = clock.now();
     let mut max_pump_us = 0;
@@ -1683,16 +1677,11 @@ fn interact(
         {
             match preview.pictures {
                 Ok(pictures) => {
-                    let result = repaint(overlay, &pictures);
-                    let repainted = result.is_ok();
+                    // Whether it arrived or not, the overlay records what each display
+                    // shows now. Nothing here remembers the bytes.
+                    let result = present(overlay, pictures);
                     request.log(repaint_log(result, clock.ms(key, clock.now())));
-                    if repainted {
-                        for (display, bytes) in pictures {
-                            picture.retain(|(r, _)| *r != display);
-                            picture.push((display, bytes));
-                        }
-                    }
-                    paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+                    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
                 }
                 Err(reason) => request.log(format!("preview skipped: {reason}")),
             }
@@ -1705,11 +1694,11 @@ fn interact(
             if !edit.locked() && aim.wants_last && aim.last.is_some() {
                 aim.pick_last();
                 aim.hint = None;
-                paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
             } else if aim.wants_last {
                 aim.wants_last = false;
                 aim.hint = Some("No previous region");
-                paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
             }
         }
         match completed.try_recv() {
@@ -1742,7 +1731,7 @@ fn interact(
                 "Colour copied"
             });
             hint_until = Some(elapsed.saturating_add(850));
-            paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+            paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
         }
         if live_enabled && !edit.locked() {
             let durable = stored_id
@@ -1763,13 +1752,13 @@ fn interact(
                         }
                     }
                     aim.hint = None;
-                    paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+                    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
                 }
                 Err(error) => {
                     request.log(format!("Live capture: {error}"));
                     aim.hint = Some("Live capture unavailable");
                     hint_until = Some(elapsed.saturating_add(850));
-                    paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+                    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
                 }
                 Ok(false) => {}
             }
@@ -1785,7 +1774,7 @@ fn interact(
         if hint_until.is_some_and(|until| elapsed >= until) {
             hint_until = None;
             aim.hint = None;
-            paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+            paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
         }
         let (event, from_script) = if let Some((_, event)) = events.as_mut().and_then(|events| {
             if events.front().is_some_and(|(ms, _)| *ms <= elapsed) {
@@ -1848,7 +1837,7 @@ fn interact(
             event
         };
         let editing = if !quiet && live.accepts_key_preview() && pressed.is_none() {
-            edit.event(event, overlay, aim, &outputs, &picture)?
+            edit.event(event, overlay, aim, &outputs)?
         } else {
             None
         };
@@ -1872,7 +1861,7 @@ fn interact(
             let action = confirm_action(open_editor, event, action);
             if action == Action::Colour {
                 if !live.transparent()
-                    && let Some(colour) = visible_pixel(overlay, aim, &picture, &live, aim.pointer)
+                    && let Some(colour) = visible_pixel(overlay, aim, aim.pointer)
                 {
                     let _ = request
                         .sender
@@ -1889,13 +1878,25 @@ fn interact(
                     aim.hint = Some("Live capture unavailable");
                 }
                 hint_until = Some(elapsed.saturating_add(850));
-                paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
                 continue;
             }
             if action.uses_selection() && live.freeze_for_output(&outputs) {
                 aim.hint = Some("Confirm again when the live frame is frozen");
                 hint_until = Some(elapsed.saturating_add(850));
-                paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                continue;
+            }
+            if action.uses_selection() && !live.transparent() && !picture_known(overlay) {
+                // A repaint failed earlier and the key-time picture could not be put back.
+                // Try once more; even when that works the user has to look at it first.
+                aim.hint = Some(if overlay.restore_unknown() {
+                    "The display was repainted. Confirm again"
+                } else {
+                    "Sharing is blocked: the display could not be repainted"
+                });
+                hint_until = Some(elapsed.saturating_add(1700));
+                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
                 continue;
             }
             request.log(format!(
@@ -1919,9 +1920,7 @@ fn interact(
             if action.uses_selection() && pick.rect.is_some() && !live.transparent() {
                 let snapshot = match snapshot {
                     Some(snapshot) => snapshot,
-                    None => {
-                        annotate::Snapshot::take(overlay, aim, &outputs, &picture, live.frames())?
-                    }
+                    None => annotate::Snapshot::take(overlay, aim, &outputs)?,
                 };
                 pick.freeze(snapshot);
             }
@@ -1938,19 +1937,19 @@ fn interact(
             if live.freeze_for_output(&outputs) {
                 continue;
             }
+            if !live.transparent() && !picture_known(overlay) && !overlay.restore_unknown() {
+                aim.hint = Some("Sharing is blocked: the display could not be repainted");
+                hint_until = Some(elapsed.saturating_add(1700));
+                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                continue;
+            }
             let mut pick = picked(Action::Quiet, false, aim, &live, &outputs);
             if !live.transparent() {
-                pick.freeze(annotate::Snapshot::take(
-                    overlay,
-                    aim,
-                    &outputs,
-                    &picture,
-                    live.frames(),
-                )?);
+                pick.freeze(annotate::Snapshot::take(overlay, aim, &outputs)?);
             }
             return Ok(pick);
         }
-        paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+        paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
     }
 }
 
@@ -2051,7 +2050,7 @@ fn paint(
     draw: &mut Draw,
     quiet: bool,
     pressed: Option<Button>,
-    (picture, live, edit): (&hdr::Pictures, &live::LiveAim, &annotate::Edit),
+    (live, edit): (&live::LiveAim, &annotate::Edit),
 ) -> ResultBox<()> {
     let selected = aim.selection.rect();
     let proposed = (selected.is_none() && !aim.dragging() && !live.transparent())
@@ -2073,6 +2072,8 @@ fn paint(
         "No previous region"
         | "Live capture unavailable"
         | "Confirm again when the live frame is frozen"
+        | "The display was repainted. Confirm again"
+        | "Sharing is blocked: the display could not be repainted"
         | "Colour copy failed"
         | "Colour copied" => hint,
         _ => "Not built yet",
@@ -2106,54 +2107,64 @@ fn paint(
         && !live.transparent()
         && let Some(display) = aim.displays.iter().find(|d| d.rect.contains(aim.pointer))
     {
-        let samples = mdcap_model::overlay::loupe_pixels(aim.pointer, |pt| {
-            visible_pixel(overlay, aim, picture, live, pt)
-        });
+        let samples =
+            mdcap_model::overlay::loupe_pixels(aim.pointer, |pt| visible_pixel(overlay, aim, pt));
         sprites.extend(draw.loupe(display.rect, aim.pointer, display.dpi, &samples));
     }
     if annotation && bar.is_some() {
         sprites.extend(edit.furniture(draw, aim));
     }
-    let tiles: Vec<_> = edit
-        .preview()
-        .into_iter()
-        .chain(sprites.iter().map(|sprite| Tile {
+    let tiles: Vec<_> = sprites
+        .iter()
+        .map(|sprite| Tile {
             rect: sprite.rect,
             bgra: &sprite.bgra,
-        }))
+        })
         .collect();
-    overlay.controls_with_preview(&tiles, 255, edit.preview().map(|_| edit.dirty()))?;
+    // The annotation layer is a bitmap the overlay keeps; only its changed rows are written.
+    let layer = edit.layer();
+    let mut rows = |y: i32, x: i32, out: &mut [u8]| {
+        if let Some(layer) = &layer {
+            layer.row(y, x, out);
+        }
+    };
+    let preview = layer.as_ref().map(|layer| mdcap_capture::PreviewLayer {
+        rect: layer.rect,
+        dirty: layer.dirty,
+        rows: &mut rows,
+    });
+    overlay.controls_with_preview(&tiles, 255, preview)?;
     Ok(())
 }
 
-fn visible_pixel(
-    overlay: &Overlay<'_>,
-    aim: &Aim<'_>,
-    picture: &hdr::Pictures,
-    live: &live::LiveAim,
-    at: Pt,
-) -> Option<u32> {
-    if !aim.displays.iter().any(|d| d.rect.contains(at)) {
-        return None;
-    }
-    if let Some(frames) = live.frames() {
-        return frames
-            .iter()
-            .find_map(|frame| sample_pixel(frame.bounds, &frame.bgra, at));
-    }
-    rebuilt_pixel(picture, at).or_else(|| overlay.original_pixel(at).map(|v| v & 0xff_ffff))
-}
-
-fn rebuilt_pixel(picture: &hdr::Pictures, at: Pt) -> Option<u32> {
-    picture
+/// The colour the overlay shows at a desktop position, from its own record of each display.
+fn visible_pixel(overlay: &Overlay<'_>, aim: &Aim<'_>, at: Pt) -> Option<u32> {
+    aim.displays
         .iter()
-        .find_map(|(r, bytes)| sample_pixel(*r, bytes, at))
+        .any(|d| d.rect.contains(at))
+        .then(|| overlay.shown_pixel(at))
+        .flatten()
 }
 
-fn sample_pixel(r: Rect, bytes: &[u8], at: Pt) -> Option<u32> {
-    r.contains(at).then_some(())?;
-    let i = ((at.y - r.y) as usize * r.w as usize + (at.x - r.x) as usize) * 4;
-    Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?) & 0xff_ffff)
+/// Whether the overlay knows what every display shows. See [`mdcap_capture::Shown`].
+fn picture_known(overlay: &Overlay<'_>) -> bool {
+    overlay
+        .shown()
+        .all(|(_, shown)| !matches!(shown, mdcap_capture::Shown::Unknown))
+}
+
+/// Hands replacement pictures to the overlay, which keeps the bytes it shows.
+fn present(overlay: &mut Overlay<'_>, pictures: hdr::Pictures) -> ResultBox<()> {
+    overlay.present(
+        pictures
+            .into_iter()
+            .map(|(display, bytes)| {
+                let bytes: mdcap_capture::Raster = std::rc::Rc::new(bytes);
+                (display, bytes)
+            })
+            .collect(),
+    )?;
+    Ok(())
 }
 
 struct LiveNotice {
@@ -2294,28 +2305,19 @@ fn quiet_thumbnail(
                 ThumbnailAction::Edit => return Ok(true),
                 ThumbnailAction::Drag => {
                     let root = root.to_owned();
-                    let (finished, wait) = mpsc::channel();
                     let wake = Wake::current();
                     drop(window);
-                    thread::spawn(move || {
-                        let result =
-                            mdcap_library::annotations::handoff(&root, &thumbnail.prepared)
-                                .map_err(|error| error.to_string())
-                                .and_then(|path| {
-                                    mdcap_capture::drag_file(&path)
-                                        .map_err(|error| error.to_string())
-                                });
-                        let _ = finished.send(result);
+                    let worker = thread::spawn(move || {
+                        let result = drag_out(&root, &thumbnail.prepared);
                         wake.post();
+                        result
                     });
-                    let until = Instant::now() + Duration::from_secs(7);
-                    while Instant::now() < until {
-                        if let Ok(result) = wait.try_recv() {
-                            result?;
-                            break;
-                        }
-                        next_event(Some(30))?;
-                    }
+                    // The shell's drag loop runs on the worker for as long as the user holds
+                    // the button; a release or Esc ends it there. This process, its
+                    // foreground presence and the pin on the outgoing file stay until it
+                    // has returned, exactly as for a drag from the overlay.
+                    wait_for_drag(&worker, || next_event(Some(30)).map(|_| ()))?;
+                    worker.join().map_err(|_| "File drag worker stopped")??;
                     return Ok(false);
                 }
             }
@@ -2324,13 +2326,39 @@ fn quiet_thumbnail(
     Ok(false)
 }
 
-fn event_closed(event: Event) -> bool {
-    matches!(event, Event::Close | Event::Key(mdcap_capture::Key::Escape))
+/// Stages the outgoing file and offers it to the shell's drag loop. The file stays pinned
+/// against the handoff sweeper until the loop has returned.
+fn drag_out(
+    root: &Path,
+    prepared: &mdcap_library::annotations::VerifiedOutput,
+) -> Result<(), String> {
+    let staged = mdcap_library::handoff::stage(root, prepared, &crate::annotation::advertised)
+        .map_err(|error| error.to_string())?;
+    mdcap_capture::drag_file(staged.path()).map_err(|error| error.to_string())
 }
 
-fn repaint(overlay: &Overlay<'_>, pictures: &hdr::Pictures) -> ResultBox<()> {
-    overlay.repaint_displays(pictures)?;
-    Ok(())
+/// Keeps the interface thread serving its messages until the drag worker is done. There is
+/// no time limit: only the worker's own end counts, whatever `pump` returns meanwhile.
+fn wait_for_drag<T, E>(
+    worker: &thread::JoinHandle<T>,
+    mut pump: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let mut failed = None;
+    while !worker.is_finished() {
+        match pump() {
+            Ok(()) => {}
+            // The message loop is gone. Wait without it rather than leave the drag behind.
+            Err(error) => {
+                failed.get_or_insert(error);
+                thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+fn event_closed(event: Event) -> bool {
+    matches!(event, Event::Close | Event::Key(mdcap_capture::Key::Escape))
 }
 
 fn repaint_log(result: ResultBox<()>, elapsed: u32) -> String {
@@ -3129,6 +3157,7 @@ fn write_shot(
         _ => {}
     }
     let mut picture_source = String::from("unused");
+    let mut hdr_original = None;
     let mut final_rect = pick.rect;
     let mut selection_committed = false;
     if let Some(mut rect) = pick.rect {
@@ -3378,8 +3407,14 @@ fn write_shot(
                     wake.post();
                 }
                 if copying_file && export.is_some() {
-                    let path = mdcap_library::annotations::handoff(root, &prepared)?;
-                    match send_clipboard(&crate::annotation::file_formats(&path)?) {
+                    // Pinned until the clipboard names it; from then on the sweeper sees it
+                    // advertised.
+                    let staged = mdcap_library::handoff::stage(
+                        root,
+                        &prepared,
+                        &crate::annotation::advertised,
+                    )?;
+                    match send_clipboard(&crate::annotation::file_formats(staged.path())?) {
                         Ok(()) => {
                             notice = "Copied as file".into();
                             outcome = Outcome::CopiedAndSaved;
@@ -3397,7 +3432,9 @@ fn write_shot(
                         " delivery_us={notified:?} enhancement_start_us={} ",
                         confirmed.elapsed().as_micros()
                     );
-                    picture_source.push_str(&hdr::publish(stored, exact, asset));
+                    let status = hdr::publish(stored, exact);
+                    let _ = write!(picture_source, "enhancement={asset} hdr={status}");
+                    hdr_original = Some(status);
                 }
                 if pick.action == Action::Quiet
                     && export.is_some()
@@ -3428,8 +3465,17 @@ fn write_shot(
                 &picture_source,
                 &provenance_update,
             )?;
-        } else if let Some(path) = export.as_deref() {
-            mdcap_library::record_export(root, stored, path)?;
+        } else {
+            // The selection record was committed before anything left mdcap and is not
+            // written again. What happened afterwards goes into the capture's metadata.
+            if let Err(error) =
+                mdcap_library::record_delivery(stored, outcome.to_text(), hdr_original.as_deref())
+            {
+                logs.push(format!("Delivery metadata: {error}"));
+            }
+            if let Some(path) = export.as_deref() {
+                mdcap_library::record_export(root, stored, path)?;
+            }
         }
     }
     logs.push(format!("picture={picture_source}"));
@@ -3648,6 +3694,33 @@ mod tests {
                 assert!(commit.stored.directory.join("original.jxr").is_file());
                 assert!(commit.stored.directory.join("exact.png").is_file());
             }
+            // The final outcome and the HDR original's fate are in the metadata, written
+            // after they happened, and the selection was committed to the journal once.
+            let meta = std::fs::read_to_string(commit.stored.directory.join("meta.txt")).unwrap();
+            let fact = |key: &str| {
+                meta.lines()
+                    .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            };
+            assert_eq!(fact("delivery"), Some(report.outcome.to_text()), "{meta}");
+            assert_eq!(
+                fact("outcome"),
+                Some(if hdr {
+                    "confirmed-live"
+                } else {
+                    "confirmed-key"
+                })
+            );
+            assert_eq!(fact("hdr_original"), hdr.then_some("original.jxr"));
+            let journal = std::fs::read_to_string(root.join("journal.txt")).unwrap();
+            assert_eq!(journal.matches("\tpicture_file=").count(), 1, "{journal}");
+            let files = |directory: &Path| -> Vec<String> {
+                std::fs::read_dir(directory)
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            };
+            let outgoing = root.join(mdcap_library::handoff::DIR);
             if let Some(path) = entry.capture.copied_to {
                 assert_eq!(std::fs::read(path).unwrap(), want_png);
             }
@@ -3670,30 +3743,78 @@ mod tests {
                         .take_while(|word| *word != 0)
                         .collect();
                     assert_eq!(payload[0].0, FormatId::HDrop);
-                    assert_eq!(
-                        std::fs::read(String::from_utf16(&words).unwrap()).unwrap(),
-                        want_png
-                    );
+                    let named = PathBuf::from(String::from_utf16(&words).unwrap());
+                    assert_eq!(std::fs::read(&named).unwrap(), want_png);
+                    // The clipboard names a file outside the capture's folder.
+                    assert_eq!(named.parent().unwrap(), outgoing);
                 }
                 Action::Drag => {
-                    let path = annotations::handoff(&root, &report.drag.unwrap()).unwrap();
-                    assert_eq!(std::fs::read(path).unwrap(), want_png);
+                    let staged =
+                        mdcap_library::handoff::stage(&root, &report.drag.unwrap(), &|| {
+                            Ok(Vec::new())
+                        })
+                        .unwrap();
+                    assert_eq!(std::fs::read(staged.path()).unwrap(), want_png);
                 }
                 _ => {}
             }
+            assert!(
+                files(&commit.stored.directory)
+                    .iter()
+                    .all(|name| !name.contains("handoff") && !name.ends_with(".owned")),
+            );
             if let Some(thumbnail) = report.thumbnail {
                 assert_eq!(
                     thumbnail.image.rgba,
                     crate::annotation::note_thumbnail(&flat).unwrap().rgba
                 );
-                let path = annotations::handoff(&root, &thumbnail.prepared).unwrap();
-                assert_eq!(std::fs::read(path).unwrap(), want_png);
+                let staged =
+                    mdcap_library::handoff::stage(&root, &thumbnail.prepared, &|| Ok(Vec::new()))
+                        .unwrap();
+                assert_eq!(std::fs::read(staged.path()).unwrap(), want_png);
             }
             assert_eq!(
                 std::fs::read(commit.stored.directory.join("original.png")).unwrap(),
                 original
             );
         }
+    }
+
+    #[test]
+    fn a_drag_is_waited_for_until_its_worker_ends_with_no_time_limit() {
+        let (release, held) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let _ = held.recv();
+            7
+        });
+        // The pump stands in for the interface thread's message loop. It is called for as
+        // long as the shell's drag loop runs, and nothing but the worker's end stops it.
+        let mut pumped = 0;
+        let waited = wait_for_drag(&worker, || -> Result<(), String> {
+            pumped += 1;
+            if pumped == 40 {
+                release.send(()).unwrap();
+            }
+            thread::sleep(Duration::from_millis(1));
+            Ok(())
+        });
+        assert!(waited.is_ok() && pumped >= 40 && worker.is_finished());
+        assert_eq!(worker.join().unwrap(), 7);
+        // A message loop that fails does not cut the drag short either.
+        let (release, held) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let _ = held.recv();
+        });
+        let mut pumped = 0;
+        let waited = wait_for_drag(&worker, || {
+            pumped += 1;
+            if pumped == 3 {
+                release.send(()).unwrap();
+            }
+            Err("the message loop ended")
+        });
+        assert_eq!(waited, Err("the message loop ended"));
+        assert!(worker.is_finished() && pumped >= 3);
     }
 
     #[test]
@@ -4158,14 +4279,6 @@ mod tests {
             None,
         );
         assert!(matches!(live, Err(error) if error.contains("Injected device loss")));
-    }
-
-    #[test]
-    fn loupe_reads_the_rebuilt_bgra_sample_in_device_coordinates() {
-        let point = Pt::new(-15, 9);
-        let picture = vec![(Rect::new(-16, 9, 2, 1), vec![9, 9, 9, 255, 99, 81, 65, 255])];
-        assert_eq!(rebuilt_pixel(&picture, point), Some(0x415163));
-        assert_eq!(rebuilt_pixel(&picture, Pt::new(-14, 9)), None);
     }
 
     #[test]

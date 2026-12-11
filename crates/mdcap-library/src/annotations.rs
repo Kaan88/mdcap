@@ -1,28 +1,17 @@
 //! Editable screenshot objects and the SDR compositor. Coordinates refer to the verified
 //! selection's device pixels, before the optional editor crop.
-use std::{
-    fmt::Write as _,
-    fs,
-    io::{self, Read},
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{fmt::Write as _, io, path::Path};
 
-use mdcap_model::geom::Rect;
+use mdcap_model::{geom::Rect, journal::AnnotationState};
 use mdshared_text::{Subpixel, TextEngine, text::Brush};
 use mdshared_text::{bitmap::Bitmap, image::Image};
 use mdshared_ui::gfx::{Gfx, Painter, Path as Shape};
 use parley::{FontContext, FontFamily, LayoutContext, StyleProperty};
 
-use crate::history::{HistoryEntry, ScreenshotSource, bounded_asset};
-use crate::{Record, append, journal, lock, replace_file, replace_small};
+use crate::history::{HistoryEntry, ScreenshotSource};
+use crate::journal;
 
 const HEADER: &str = "mdcap-objects\t1";
-pub(super) const OBJECTS: &str = "objects.txt";
-pub(super) const PENDING: &str = "objects.pending";
-pub(super) const INITIAL: &str = "objects.initial";
-pub(super) const SIDECARS: &[&str] = &[OBJECTS, PENDING, INITIAL];
-pub(super) const MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_POINTS: usize = 8192;
 pub const MAX_TEXT_BYTES: usize = 4096;
 
@@ -390,136 +379,14 @@ fn decode_object(fields: &[&str]) -> Option<Object> {
     })
 }
 
-// The journal selects the committed version. At a crash between journal flush and rename,
-// the pending file with that revision is authoritative. Anything else fails closed.
-fn revision(bytes: &[u8]) -> String {
-    let hash = bytes.iter().fold(0xcbf29ce484222325_u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-    });
-    format!("objects={hash:016x}")
-}
+mod store;
+pub use store::{Conflict, is_conflict, save, settle, stage_initial};
+pub(crate) use store::{INITIAL, MAX_BYTES, PENDING, SIDECARS, Seen, Sidecars, classify};
+pub(crate) use store::{Pending, doubtful_without_damage, remove_sidecars};
 
-/// Stages the initial objects before a selection exists. Its matching journal field
-/// belongs to the selection record itself, so replay cannot expose a bare selection.
-pub fn stage_initial(stored: &crate::Stored, document: &Document) -> io::Result<Option<String>> {
-    if document.is_empty() {
-        return Ok(None);
-    }
-    document.validate_edit()?;
-    let bytes = encode(document);
-    crate::write_new(&stored.directory.join(INITIAL), &bytes)?;
-    crate::sync_dir(&stored.directory)?;
-    Ok(Some(initial_mark(&bytes)))
-}
-
-pub(super) fn initial_mark(bytes: &[u8]) -> String {
-    format!("initial_{}", revision(bytes))
-}
-
-fn mark(entry: &HistoryEntry) -> Option<&str> {
-    entry
-        .capture
-        .extras
-        .annotated
-        .iter()
-        .find_map(|field| field.starts_with("objects=").then_some(field.as_str()))
-        .or_else(|| {
-            entry.capture.extras.used.iter().find_map(|field| {
-                field
-                    .strip_prefix("initial_")
-                    .filter(|part| part.starts_with("objects="))
-            })
-        })
-}
-
+/// The current annotation revision of a capture, or the reason it cannot be established.
 pub fn load(entry: &HistoryEntry) -> io::Result<Document> {
-    read(entry).map(|(document, _)| document)
-}
-
-fn read(entry: &HistoryEntry) -> io::Result<(Document, bool)> {
-    if entry.annotation_uncertain {
-        return Err(invalid(
-            "a damaged journal record may have changed the annotations",
-        ));
-    }
-    if !entry.capture.extras.annotated.is_empty()
-        && !entry
-            .capture
-            .extras
-            .annotated
-            .iter()
-            .any(|field| field.starts_with("objects="))
-    {
-        return Err(invalid("missing committed revision"));
-    }
-    let dir = entry.directory()?;
-    let Some(mark) = mark(entry) else {
-        if entry.capture.annotated || dir.join(OBJECTS).symlink_metadata().is_ok() {
-            return Err(invalid("missing committed revision"));
-        }
-        return Ok((Document::default(), false));
-    };
-    let assets: &[&str] = if entry.capture.extras.annotated.is_empty() {
-        &[INITIAL]
-    } else {
-        &[OBJECTS, PENDING]
-    };
-    for &name in assets {
-        match bounded_asset(dir, name, MAX_BYTES) {
-            Ok(bytes) if mark == revision(&bytes) => {
-                let document = decode(&bytes)?;
-                if entry.capture.annotated == document.is_empty() {
-                    return Err(invalid("inconsistent journal marker"));
-                }
-                return Ok((document, name == PENDING));
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Err(invalid("committed revision is missing or damaged"))
-}
-
-/// Saves one edit against the loaded document. A concurrent edit or provenance change
-/// requires reopening the capture. The original and exact images are immutable here.
-pub fn save(
-    root: &Path,
-    source: &ScreenshotSource,
-    previous: &Document,
-    document: &Document,
-) -> io::Result<()> {
-    document.validate_edit()?;
-    let (width, height) = source.confirmed_size();
-    document.crop_for(width, height)?;
-    let _guard = lock(root)?;
-    let current = crate::history::verified_entry(root, source)?;
-    let (stored, pending) = read(&current)?;
-    if &stored != previous {
-        return Err(invalid(
-            "changed in another window. Reopen the capture before editing",
-        ));
-    }
-    let dir = current.directory()?;
-    if pending {
-        replace_file(&dir.join(PENDING), &dir.join(OBJECTS))?;
-    }
-    let bytes = encode(document);
-    replace_small(&dir.join(PENDING), &bytes)?;
-    crate::sync_dir(dir)?;
-    let (mut file, tail) = journal(root)?;
-    append(
-        &mut file,
-        &tail,
-        [Record::Annotated {
-            id: current.capture.id,
-            annotated: !document.is_empty(),
-            extra: vec![revision(&bytes)],
-        }],
-    )?;
-    // The flushed journal already points at the pending file. A failed promotion is retried
-    // before the next edit, and readers can use the committed pending file immediately.
-    let _ = replace_file(&dir.join(PENDING), &dir.join(OBJECTS));
-    Ok(())
+    store::read(entry).map(|loaded| loaded.document)
 }
 
 /// Verifies screenshot provenance and reloads the currently committed screenshot and objects.
@@ -543,7 +410,7 @@ pub fn thumbnail(
 pub struct VerifiedOutput {
     source: ScreenshotSource,
     base: Image,
-    mark: Option<String>,
+    state: AnnotationState,
     document: Document,
     image: Image,
 }
@@ -560,6 +427,11 @@ impl VerifiedOutput {
 
     pub fn into_image(self) -> Image {
         self.image
+    }
+
+    /// The capture these pixels are of.
+    pub fn id(&self) -> mdcap_model::ids::CaptureId {
+        self.source.entry().capture.id
     }
 
     /// Checks the pixels from the retained preview of this revision.
@@ -582,6 +454,44 @@ impl VerifiedOutput {
             .map_err(io::Error::other)?;
         Ok(BaseDigest(self.base.width, self.base.height, digest))
     }
+
+    /// Checks, without the journal lock, that the published screenshot is still exactly what
+    /// this output was made from: the same journal state, the same decoded base pixels and
+    /// the same object revision. The base is decoded through a handle that stays open in the
+    /// result, so what was compared cannot be written meanwhile.
+    pub(crate) fn recheck(&self, root: &Path) -> io::Result<Rechecked> {
+        let stale =
+            || invalid("the screenshot changed after this preview. Reopen it before sharing");
+        let snapshot = crate::Snapshot::read(root)?;
+        let entry = crate::history::verified_entry_in(root, &snapshot.replay, &self.source)?;
+        if entry.capture.annotation_state() != self.state {
+            return Err(stale());
+        }
+        let base = crate::history::PinnedBase::decode(&entry, &self.source)?;
+        if !same_image(&base.image, &self.base) || store::read(&entry)?.document != self.document {
+            return Err(stale());
+        }
+        Ok(Rechecked { snapshot, base })
+    }
+}
+
+/// A [`VerifiedOutput`] found current against one journal snapshot and one pinned base file.
+pub(crate) struct Rechecked {
+    snapshot: crate::Snapshot,
+    base: crate::history::PinnedBase,
+}
+
+impl Rechecked {
+    /// The final check, made with the journal lock held: the journal, the metadata and the
+    /// base file's name are still the ones the comparison was made against. The object
+    /// revision needs no second look, because the unchanged journal names it by content.
+    pub(crate) fn still_current(&self, root: &Path, output: &VerifiedOutput) -> io::Result<bool> {
+        if !self.snapshot.unchanged(root)? || !self.base.still_named()? {
+            return Ok(false);
+        }
+        crate::history::verified_entry_in(root, &self.snapshot.replay, &output.source)?;
+        Ok(true)
+    }
 }
 
 fn same_image(a: &Image, b: &Image) -> bool {
@@ -597,9 +507,10 @@ pub fn output_checked(
 ) -> io::Result<VerifiedOutput> {
     check()?;
     let current = crate::history::verified_entry(root, source)?;
+    let state = current.capture.annotation_state();
     let document = load(&current)?;
     if expected.is_some_and(|(_, expected)| *expected != document)
-        || expected.is_none() && mark(&current) != mark(source.entry())
+        || expected.is_none() && state != source.entry().capture.annotation_state()
     {
         return Err(invalid(
             "changed in another window. Reopen the capture before exporting",
@@ -613,184 +524,16 @@ pub fn output_checked(
     }
     let result = composite_checked(base.clone(), &document, check)?;
     let latest = crate::history::verified_entry(root, source)?;
-    if mark(&latest) != mark(&current) || load(&latest)? != document {
+    if latest.capture.annotation_state() != state || load(&latest)? != document {
         return Err(invalid("changed during rendering. Try again"));
     }
     Ok(VerifiedOutput {
         source: source.clone(),
         base,
-        mark: mark(&current).map(str::to_owned),
+        state,
         document,
         image: result,
     })
-}
-
-/// Provides a revision-keyed file while rechecking the published triple under the journal lock.
-pub fn handoff(root: &Path, prepared: &VerifiedOutput) -> io::Result<PathBuf> {
-    let png = crate::png(prepared.image())?;
-    let _guard = lock(root)?;
-    let entry = crate::history::verified_entry(root, &prepared.source)?;
-    let (base, _) = crate::load_screenshot(&entry, &|| Ok(()))?;
-    if mark(&entry) != prepared.mark.as_deref()
-        || !same_image(&base, &prepared.base)
-        || load(&entry)? != prepared.document
-    {
-        return Err(invalid(
-            "the screenshot changed after this preview. Reopen it before sharing",
-        ));
-    }
-    let dir = entry.directory()?;
-    let digest = revision(&png);
-    let revision = prepared
-        .mark
-        .as_deref()
-        .unwrap_or("objects=none")
-        .trim_start_matches("objects=");
-    let name = format!(
-        "handoff-{revision}-{}.png",
-        digest.trim_start_matches("objects=")
-    );
-    let path = dir.join(name);
-    let retained = sweep_handoffs(dir, false, Some(&path))?;
-    match crate::history::ordinary_asset(dir, path.file_name().unwrap().to_str().unwrap()) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            (&file).take(png.len() as u64 + 1).read_to_end(&mut bytes)?;
-            let Some((volume, id)) = owned_handoff(&path, &file)?.filter(|_| bytes == png) else {
-                return Err(invalid("the handoff file was replaced"));
-            };
-            replace_small(
-                &path.with_extension("owned"),
-                format!("{volume} {id}").as_bytes(),
-            )?;
-            return Ok(path);
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    if retained >= 16 {
-        return Err(invalid("too many recent handoff files for this capture"));
-    }
-    let receipt = path.with_extension("owned");
-    crate::write_owned(&path, &png, |identity| {
-        let (volume, file) = identity
-            .ok_or_else(|| invalid("this volume cannot verify the handoff file identity"))?;
-        crate::write_new(&receipt, format!("{volume} {file}").as_bytes())?;
-        crate::sync_dir(dir)
-    })?;
-    Ok(path)
-}
-
-fn owned_handoff(path: &Path, file: &fs::File) -> io::Result<Option<(u64, u128)>> {
-    let Some(name) = path
-        .with_extension("owned")
-        .file_name()
-        .map(|n| n.to_owned())
-    else {
-        return Ok(None);
-    };
-    let Some(name) = name.to_str() else {
-        return Ok(None);
-    };
-    let bytes = match bounded_asset(path.parent().unwrap(), name, 128) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let identity = receipt_identity(&bytes);
-    Ok(identity.filter(|identity| Some(*identity) == crate::disk::stable_file_identity(file)))
-}
-
-pub(super) fn receipt_identity(bytes: &[u8]) -> Option<(u64, u128)> {
-    std::str::from_utf8(bytes).ok().and_then(|text| {
-        let (volume, file) = text.split_once(' ')?;
-        Some((volume.parse().ok()?, file.parse().ok()?))
-    })
-}
-
-pub(super) fn handoff_key(stem: &str) -> bool {
-    let Some((revision, digest)) = stem
-        .strip_prefix("handoff-")
-        .and_then(|s| s.split_once('-'))
-    else {
-        return false;
-    };
-    let hash = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    (revision == "none" || hash(revision)) && hash(digest)
-}
-
-pub(super) fn sweep_handoffs(dir: &Path, discard: bool, keep: Option<&Path>) -> io::Result<usize> {
-    let mut retained = 0;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some((stem, suffix)) = name.rsplit_once('.') else {
-            continue;
-        };
-        if !handoff_key(stem) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(file) = crate::history::ordinary_asset(dir, name) else {
-            continue;
-        };
-        if suffix == "owned" && !path.with_extension("png").exists() {
-            let mut bytes = Vec::new();
-            (&file).take(128).read_to_end(&mut bytes)?;
-            if receipt_identity(&bytes).is_some()
-                && let Some(identity) = crate::disk::stable_file_identity(&file)
-            {
-                drop(file);
-                crate::disk::remove_identified(&path, identity)?;
-            }
-            continue;
-        }
-        if suffix != "png" {
-            continue;
-        }
-        let expired = fs::symlink_metadata(path.with_extension("owned"))
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= Duration::from_secs(48 * 60 * 60));
-        if keep != Some(&path)
-            && (discard || expired)
-            && let Some(identity) = owned_handoff(&path, &file)?
-        {
-            drop(file);
-            if crate::disk::remove_identified(&path, identity)? {
-                crate::remove(&path.with_extension("owned"))?;
-            } else {
-                retained += 1;
-            }
-        } else {
-            retained += 1;
-        }
-    }
-    Ok(retained)
-}
-
-pub(super) fn remove_sidecars(dir: &Path) -> io::Result<()> {
-    for name in SIDECARS {
-        let Ok(file) = crate::history::ordinary_asset(dir, name) else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            continue;
-        }
-        if decode(&bytes).is_err() {
-            continue;
-        }
-        let path = dir.join(name);
-        if let Some(identity) = crate::disk::stable_file_identity(&file) {
-            drop(file);
-            crate::disk::remove_identified(&path, identity)?;
-        }
-    }
-    Ok(())
 }
 
 /// The common image-space renderer. Takes owned straight RGBA pixels so the empty-document
@@ -1118,12 +861,13 @@ fn stroke(shape: &Geometry, offset: impl Fn(Point) -> Point) -> Shape {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use super::store::OBJECTS;
     use super::*;
-    use mdcap_model::{geom::Rect, names::Fields};
-    use std::io::Write as _;
+    use mdcap_model::{geom::Rect, names::Fields, revision::Revision};
+    use std::{fs, io::Write as _, path::PathBuf};
 
-    fn staged_shot(label: &str) -> (PathBuf, crate::Stored, Rect, Image, Document) {
+    pub(crate) fn staged_shot(label: &str) -> (PathBuf, crate::Stored, Rect, Image, Document) {
         let root = crate::tests::test_root(label);
         fs::create_dir(&root).unwrap();
         let area = Rect::new(-10, 7, 64, 32);
@@ -1162,7 +906,7 @@ mod tests {
         (root, stored, area, base, document)
     }
 
-    fn initial_selection(root: &Path, stored: &crate::Stored, area: Rect, mark: String) {
+    pub(crate) fn initial_selection(root: &Path, stored: &crate::Stored, area: Rect, mark: String) {
         crate::finish(
             root,
             stored,
@@ -1179,10 +923,49 @@ mod tests {
         .unwrap();
     }
 
+    pub(crate) fn edited(objects: &Document, colour: [u8; 3]) -> Document {
+        let mut next = objects.clone();
+        next.objects[0].colour = colour;
+        next
+    }
+
+    /// What a reader that opens the capture now gets.
+    fn current(root: &Path, stored: &crate::Stored) -> Document {
+        load(
+            crate::stored_screenshot_source(root, stored)
+                .unwrap()
+                .entry(),
+        )
+        .unwrap()
+    }
+
+    fn journal_text(root: &Path) -> String {
+        fs::read_to_string(root.join("journal.txt")).unwrap()
+    }
+
+    /// Replaces the last `annotated` line with one torn inside its id: the record is lost
+    /// and nothing names the capture it was about.
+    fn lose_last_annotated_record(root: &Path) {
+        let text = journal_text(root);
+        let start = text.rfind("annotated\t").unwrap();
+        let end = start + text[start..].find('\n').unwrap();
+        let torn = format!("{}annotated\t0000{}", &text[..start], &text[end..]);
+        fs::write(root.join("journal.txt"), torn).unwrap();
+    }
+
+    fn view_only(root: &Path, stored: &crate::Stored, why: &str) {
+        let source = crate::stored_screenshot_source(root, stored).unwrap();
+        let error = load(source.entry()).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert!(output(root, &source).is_err());
+    }
+
     #[test]
     fn the_first_selection_cannot_replay_without_its_staged_objects() {
         let (root, stored, area, base, objects) = staged_shot("initial-object-commit");
         let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        // The staged file is never replaced by a second staging.
+        assert!(stage_initial(&stored, &objects).is_err());
         let unconfirmed = crate::stored_screenshot_source(&root, &stored).unwrap();
         assert!(matches!(unconfirmed.output(), crate::Output::ViewOnly(_)));
         assert!(output(&root, &unconfirmed).is_err());
@@ -1202,30 +985,303 @@ mod tests {
     }
 
     #[test]
-    fn stale_base_and_revision_are_refused_at_handoff_publication() {
-        let (root, stored, area, base, objects) = staged_shot("stale-handoff");
+    fn the_reading_rule_uses_only_the_file_the_latest_intact_record_names() {
+        use mdcap_model::{ids::CaptureId, journal::Capture, journal::CaptureKind};
+        let (a, b, c, x) = (
+            Revision::of(b"a"),
+            Revision::of(b"b"),
+            Revision::of(b"c"),
+            Revision::of(b"x"),
+        );
+        let capture = |initial: Option<Revision>, edit: Option<(Revision, Option<Revision>)>| {
+            let mut capture = Capture::new(CaptureId::new(1, 0), 1, CaptureKind::Screenshot);
+            if let Some(initial) = initial {
+                capture.annotated = true;
+                capture.extras.used = vec![format!("initial_objects={initial}")];
+            }
+            if let Some((current, replaces)) = edit {
+                capture.annotated = true;
+                capture.extras.annotated = vec![
+                    format!("objects={current}"),
+                    format!(
+                        "replaces={}",
+                        replaces.map_or("none".into(), |r| r.to_string())
+                    ),
+                ];
+            }
+            capture
+        };
+        let files = |initial: Option<Revision>,
+                     objects: Option<Revision>,
+                     pending: Option<Revision>| Sidecars {
+            initial: initial.map(Seen::Is),
+            objects: objects.map(Seen::Is),
+            pending: pending.map(Seen::Is),
+        };
+        let read = |capture: &Capture, files: Sidecars| classify(capture, false, false, &files);
+        let none = capture(None, None);
+        let initial = capture(Some(a), None);
+        let first_edit = capture(Some(a), Some((b, None)));
+        let second_edit = capture(Some(a), Some((c, Some(b))));
+
+        // No record: nothing may be there except a save that never committed.
+        assert_eq!(
+            read(&none, files(None, None, None)).current,
+            Ok(store::Current::Empty)
+        );
+        assert_eq!(read(&none, files(None, Some(x), None)).strays, [OBJECTS]);
+        assert_eq!(read(&none, files(Some(x), None, None)).strays, [INITIAL]);
+        let uncommitted = read(&none, files(None, None, Some(x)));
+        assert_eq!(uncommitted.current, Ok(store::Current::Empty));
+        assert_eq!(uncommitted.pending, Pending::Uncommitted);
+
+        // The selection's own record: only the initial file, with exactly its bytes.
+        assert_eq!(
+            read(&initial, files(Some(a), None, None)).current,
+            Ok(store::Current::File(INITIAL, a))
+        );
+        assert!(read(&initial, files(Some(x), None, None)).current.is_err());
+        assert!(read(&initial, files(None, None, None)).current.is_err());
+        // A promoted file beside an initial-only journal state is explained by nothing,
+        // whatever it holds: the record of an editor save may have been lost.
+        for promoted in [b, a, x] {
+            let verdict = read(&initial, files(Some(a), Some(promoted), None));
+            assert_eq!(verdict.strays, [OBJECTS]);
+            assert!(verdict.current.unwrap_err().contains(OBJECTS));
+        }
+
+        // An editor save: the promoted file, or the staging slot until promotion.
+        assert_eq!(
+            read(&first_edit, files(Some(a), Some(b), None)).current,
+            Ok(store::Current::File(OBJECTS, b))
+        );
+        let staged = read(&first_edit, files(Some(a), None, Some(b)));
+        assert_eq!(staged.current, Ok(store::Current::File(PENDING, b)));
+        assert_eq!(staged.pending, Pending::Committed);
+        let staged = read(&second_edit, files(Some(a), Some(b), Some(c)));
+        assert_eq!(staged.current, Ok(store::Current::File(PENDING, c)));
+        assert!(staged.strays.is_empty());
+        // The staging slot commits nothing over a promoted file it does not replace.
+        let foreign = read(&second_edit, files(Some(a), Some(x), Some(c)));
+        assert_eq!(foreign.strays, [OBJECTS]);
+        assert!(foreign.current.is_err());
+        // An older promoted file is never used in place of the committed revision.
+        let old = read(&second_edit, files(Some(a), Some(b), None));
+        assert!(old.current.is_err());
+        assert_eq!(old.strays, [OBJECTS]);
+        assert!(
+            read(&second_edit, files(Some(a), None, None))
+                .current
+                .is_err()
+        );
+        // The initial file stays explained by the selection record after edits, and only by it.
+        assert_eq!(
+            read(&second_edit, files(Some(x), Some(c), None)).strays,
+            [INITIAL]
+        );
+        assert!(
+            read(
+                &capture(None, Some((b, None))),
+                files(Some(a), Some(b), None)
+            )
+            .current
+            .is_err()
+        );
+
+        // A save that never committed leaves the previous revision current, unless the
+        // journal holds damage that may be this very save's record.
+        let leftover = files(Some(a), Some(c), Some(x));
+        let clean = classify(&second_edit, false, false, &leftover);
+        assert_eq!(clean.current, Ok(store::Current::File(OBJECTS, c)));
+        assert_eq!(clean.pending, Pending::Uncommitted);
+        let damaged = classify(&second_edit, false, true, &leftover);
+        assert!(damaged.current.unwrap_err().contains(PENDING));
+        // The same damage casts no doubt on a folder the records explain completely.
+        assert!(
+            classify(&second_edit, false, true, &files(Some(a), Some(c), None))
+                .current
+                .is_ok()
+        );
+        assert!(
+            classify(&second_edit, true, false, &files(Some(a), Some(c), None))
+                .current
+                .is_err()
+        );
+        // Something with the name that cannot be an annotation file explains nothing.
+        let odd = Sidecars {
+            objects: Some(Seen::Unverifiable),
+            ..files(Some(a), None, None)
+        };
+        assert_eq!(read(&initial, odd).strays, [OBJECTS]);
+    }
+
+    #[test]
+    fn an_editor_revision_whose_record_is_lost_never_reads_as_the_initial_one() {
+        // The overlay committed A, the editor saved B and promoted it, and then the id of
+        // B's journal record was damaged. Nothing names this capture as uncertain.
+        let (root, stored, area, _, objects) = staged_shot("lost-edit-record");
         let mark = stage_initial(&stored, &objects).unwrap().unwrap();
         initial_selection(&root, &stored, area, mark);
         let source = crate::stored_screenshot_source(&root, &stored).unwrap();
-        let prepared = output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).unwrap();
-        crate::compress_original(&stored, &base).unwrap();
-        let path = handoff(&root, &prepared).unwrap();
-        assert_eq!(path, handoff(&root, &prepared).unwrap());
-        assert_eq!(
-            fs::read(path).unwrap(),
-            crate::png(prepared.image()).unwrap()
+        let second = edited(&objects, [1, 2, 3]);
+        save(&root, &source, &objects, &second).unwrap();
+        let promoted = fs::read(stored.directory.join(OBJECTS)).unwrap();
+        assert_eq!(promoted, encode(&second));
+        lose_last_annotated_record(&root);
+        let entry = crate::history_entry(&root, stored.id, || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(!entry.annotation_uncertain && entry.stray_damage);
+        view_only(&root, &stored, OBJECTS);
+        // The editor cannot save over it either.
+        let reopened = crate::stored_screenshot_source(&root, &stored).unwrap();
+        assert!(save(&root, &reopened, &objects, &edited(&objects, [9, 9, 9])).is_err());
+        // The repair drops the line. The file on disk still says what the journal cannot.
+        assert!(matches!(
+            crate::repair_journal(&root, &[]).unwrap(),
+            crate::Repair::Repaired { dropped: 1, .. }
+        ));
+        view_only(&root, &stored, OBJECTS);
+        assert_eq!(fs::read(stored.directory.join(OBJECTS)).unwrap(), promoted);
+        assert!(!settle(&root, stored.id, &stored.directory).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_foreign_promoted_file_is_neither_read_nor_replaced() {
+        let (root, stored, area, _, objects) = staged_shot("foreign-objects");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        // A well-formed annotation file that no record of this capture ever committed.
+        let foreign = encode(&edited(&objects, [7, 7, 7]));
+        fs::write(stored.directory.join(OBJECTS), &foreign).unwrap();
+        view_only(&root, &stored, OBJECTS);
+        let before = journal_text(&root);
+        assert!(save(&root, &source, &objects, &edited(&objects, [1, 2, 3])).is_err());
+        assert_eq!(journal_text(&root), before);
+        assert_eq!(fs::read(stored.directory.join(OBJECTS)).unwrap(), foreign);
+        assert!(!stored.directory.join(PENDING).exists());
+        // Without it the capture is what its records say again.
+        fs::remove_file(stored.directory.join(OBJECTS)).unwrap();
+        assert_eq!(load(source.entry()).unwrap(), objects);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_committed_revision_left_in_the_staging_slot_is_promoted_by_recovery() {
+        let (root, stored, area, base, objects) = staged_shot("promote-pending");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        let (second, third) = (edited(&objects, [1, 2, 3]), edited(&objects, [4, 5, 6]));
+        save(&root, &source, &objects, &second).unwrap();
+        save(&root, &source, &second, &third).unwrap();
+        let (promoted, pending) = (
+            stored.directory.join(OBJECTS),
+            stored.directory.join(PENDING),
         );
-        let original = stored.directory.join("original.png");
-        let saved = fs::read(&original).unwrap();
-        let modified =
-            Image::new(base.width, base.height, [12, 34, 56, 255].repeat(64 * 32)).unwrap();
-        fs::write(&original, crate::png(&modified).unwrap()).unwrap();
-        assert!(output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).is_err());
-        assert!(handoff(&root, &prepared).is_err());
-        fs::write(&original, saved).unwrap();
-        save(&root, &source, &objects, &Document::default()).unwrap();
-        assert!(handoff(&root, &prepared).is_err());
-        assert!(output(&root, &source).is_err());
+        assert_eq!(fs::read(&promoted).unwrap(), encode(&third));
+        assert!(!pending.exists());
+        // The state a crash leaves after the journal append and before the promotion.
+        fs::write(&promoted, encode(&second)).unwrap();
+        fs::write(&pending, encode(&third)).unwrap();
+        let reopened = crate::stored_screenshot_source(&root, &stored).unwrap();
+        assert_eq!(load(reopened.entry()).unwrap(), third);
+        assert_eq!(
+            output(&root, &reopened).unwrap().rgba,
+            composite(base.clone(), &third).unwrap().rgba
+        );
+        // Library recovery finds the slot in use and promotes it.
+        crate::recover(&root, None).unwrap();
+        assert_eq!(fs::read(&promoted).unwrap(), encode(&third));
+        assert!(!pending.exists());
+        assert_eq!(load(reopened.entry()).unwrap(), third);
+        assert!(!settle(&root, stored.id, &stored.directory).unwrap());
+
+        // The same crash, but the promoted file is not the one the record says it replaces.
+        fs::write(&promoted, encode(&objects)).unwrap();
+        fs::write(&pending, encode(&third)).unwrap();
+        assert!(!settle(&root, stored.id, &stored.directory).unwrap());
+        assert_eq!(fs::read(&promoted).unwrap(), encode(&objects));
+        assert_eq!(fs::read(&pending).unwrap(), encode(&third));
+        view_only(&root, &stored, OBJECTS);
+        // With the promoted file gone the pending file is installed without replacing anything.
+        fs::remove_file(&promoted).unwrap();
+        assert!(settle(&root, stored.id, &stored.directory).unwrap());
+        assert_eq!(fs::read(&promoted).unwrap(), encode(&third));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_save_that_never_committed_is_kept_until_the_next_save_and_doubted_only_with_damage() {
+        let (root, stored, area, _, objects) = staged_shot("uncommitted-pending");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        let second = edited(&objects, [1, 2, 3]);
+        save(&root, &source, &objects, &second).unwrap();
+        // A crash after the staging rename and before the journal append.
+        let pending = stored.directory.join(PENDING);
+        let lost = encode(&edited(&objects, [8, 8, 8]));
+        fs::write(&pending, &lost).unwrap();
+        assert_eq!(current(&root, &stored), second);
+        crate::recover(&root, None).unwrap();
+        assert_eq!(fs::read(&pending).unwrap(), lost);
+        // A damaged line that names no capture may be this very save's record.
+        let clean = journal_text(&root);
+        fs::write(root.join("journal.txt"), format!("{clean}annot\n")).unwrap();
+        view_only(&root, &stored, PENDING);
+        assert!(save(&root, &source, &second, &objects).is_err());
+        assert_eq!(fs::read(&pending).unwrap(), lost);
+        // The repair keeps that doubt for this capture.
+        assert!(matches!(
+            crate::repair_journal(&root, &[]).unwrap(),
+            crate::Repair::Repaired { dropped: 1, .. }
+        ));
+        assert_eq!(
+            crate::stored_screenshot_source(&root, &stored)
+                .unwrap()
+                .output(),
+            crate::Output::ViewOnly(crate::ViewOnly::AnnotationDamaged)
+        );
+        // With a journal that was never damaged, the next save replaces the leftover.
+        fs::write(root.join("journal.txt"), clean).unwrap();
+        let third = edited(&objects, [4, 5, 6]);
+        save(&root, &source, &second, &third).unwrap();
+        assert!(!pending.exists());
+        assert_eq!(current(&root, &stored), third);
+        // Something in the slot that is not an annotation document is never replaced.
+        fs::write(&pending, b"not mdcap's").unwrap();
+        assert!(save(&root, &source, &third, &objects).is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"not mdcap's");
+        assert_eq!(current(&root, &stored), third);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_save_against_another_windows_revision_is_a_conflict_and_changes_nothing() {
+        let (root, stored, area, _, objects) = staged_shot("save-conflict");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        let theirs = edited(&objects, [1, 2, 3]);
+        save(&root, &source, &objects, &theirs).unwrap();
+        let before = journal_text(&root);
+        let error = save(&root, &source, &objects, &edited(&objects, [4, 5, 6])).unwrap_err();
+        assert!(is_conflict(&error), "{error}");
+        assert_eq!(journal_text(&root), before);
+        assert_eq!(current(&root, &stored), theirs);
+        assert!(!is_conflict(&invalid("anything else")));
+        // No temporary file of the refused save is left in the folder.
+        let names: Vec<_> = fs::read_dir(&stored.directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.ends_with(".tmp")),
+            "{names:?}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1253,14 +1309,17 @@ mod tests {
         );
         let bytes = encode(&objects);
         crate::write_new(&stored.directory.join(OBJECTS), &bytes).unwrap();
-        let (mut file, tail) = journal(&root).unwrap();
-        append(
+        let (mut file, tail) = crate::journal(&root).unwrap();
+        crate::append(
             &mut file,
             &tail,
-            [Record::Annotated {
+            [crate::Record::Annotated {
                 id: stored.id,
                 annotated: true,
-                extra: vec![revision(&bytes)],
+                extra: vec![
+                    format!("objects={}", Revision::of(&bytes)),
+                    "replaces=none".into(),
+                ],
             }],
         )
         .unwrap();
@@ -1271,128 +1330,48 @@ mod tests {
     }
 
     #[test]
-    fn failed_exact_publication_does_not_claim_a_destination() {
-        let (root, stored, _, base, _) = staged_shot("exact-identity");
-        let bytes = crate::png(&base).unwrap();
-        let installed = crate::publish_exact(&stored, &bytes).unwrap();
-        assert!(crate::publish_exact(&stored, b"competing").is_err());
-        let path = stored.directory.join("exact.png");
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        let foreign = stored.directory.join("foreign");
-        crate::write_new(&foreign, b"replacement").unwrap();
-        crate::replace_file(&foreign, &path).unwrap();
-        assert!(!installed.discard_uncommitted(&root, stored.id).unwrap());
-        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    fn the_final_outcome_goes_into_the_metadata_without_another_selection_record() {
+        let (root, stored, area, base, objects) = staged_shot("delivery-metadata");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        let journal = journal_text(&root);
+        crate::record_delivery(&stored, "copied", None).unwrap();
+        crate::record_delivery(&stored, "copied-and-saved", Some("original.jxr")).unwrap();
+        crate::record_delivery(&stored, "opened-in-editor", None).unwrap();
+        let meta = fs::read_to_string(stored.directory.join("meta.txt")).unwrap();
+        let values = |key: &str| -> Vec<&str> {
+            meta.lines()
+                .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                .collect()
+        };
+        // Each fact is there once, with its latest value; a later call that knows nothing
+        // about the HDR original leaves what was recorded about it.
+        assert_eq!(values("delivery"), ["opened-in-editor"]);
+        assert_eq!(values("hdr_original"), ["original.jxr"]);
+        assert_eq!(values("outcome"), ["confirmed-key"]);
+        // The journal was not touched, and the capture is still exactly what was committed.
+        assert_eq!(journal_text(&root), journal);
+        assert!(crate::verify_screenshot_output(&root, &source).is_ok());
+        assert!(output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn dirty_compositing_matches_a_fresh_render_and_can_be_cancelled() {
-        let base = Image::new(180, 150, [22, 24, 27, 255].repeat(180 * 150)).unwrap();
-        let mut before = Document {
-            crop: Some(Crop {
-                x: 4,
-                y: 5,
-                width: 152,
-                height: 130,
-            }),
-            objects: vec![
-                Object {
-                    colour: [255; 3],
-                    shape: Geometry::Text {
-                        at: [30., 18.],
-                        text: "İM 😀".into(),
-                        size: 17.,
-                    },
-                },
-                Object {
-                    colour: [20, 230, 50],
-                    shape: Geometry::Line {
-                        from: [1., 13.],
-                        to: [80., 28.],
-                        width: 4.,
-                    },
-                },
-            ],
-        };
-        let mut cache = PreviewCache::default();
-        cache.update(&base, &before).unwrap().unwrap();
-        assert!(cache.update(&base, &before).unwrap().is_none());
-        before.objects[1].shape.transform(|[x, y]| [x + 8., y + 2.]);
-        let dirty = cache.update(&base, &before).unwrap().unwrap();
-        assert!(dirty.w < 152 && dirty.h < 130);
-        assert_eq!(
-            cache.image().unwrap().rgba,
-            composite(base.clone(), &before).unwrap().rgba
-        );
-        let rows = std::cell::Cell::new(0);
-        let check = || {
-            rows.set(rows.get() + 1);
-            if rows.get() >= 15 {
-                Err(io::ErrorKind::Interrupted.into())
-            } else {
-                Ok(())
-            }
-        };
-        assert_eq!(
-            composite_checked(base, &before, &check)
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::Interrupted
-        );
-    }
-
-    #[test]
-    fn text_raster_has_gray_coverage_for_outline_glyphs() {
-        let mut pixels = [0, 0, 0, 255].repeat(100 * 40);
-        pixels[..4].fill(0);
-        let base = Image::new(100, 40, pixels).unwrap();
-        let objects = Document {
-            crop: None,
-            objects: vec![Object {
-                colour: [255; 3],
-                shape: Geometry::Text {
-                    at: [0., 0.],
-                    text: "Windows İ".into(),
-                    size: 20.,
-                },
-            }],
-        };
-        let image = composite(base, &objects).unwrap();
-        assert_eq!(&image.rgba[..4], &[0; 4]);
-        assert!(
-            image
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|pixel| (1..255).contains(&pixel[0]))
-        );
-        assert!(
-            image
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|[r, g, b, _]| r == g && g == b)
-        );
-    }
-
-    #[test]
-    fn discard_reaps_owned_sidecars_without_touching_an_unowned_handoff() {
-        let (root, stored, area, base, objects) = staged_shot("discard-handoff");
+    fn discard_removes_annotation_files_and_nothing_it_cannot_recognise() {
+        let (root, stored, area, _, objects) = staged_shot("discard-sidecars");
         let mark = stage_initial(&stored, &objects).unwrap().unwrap();
         initial_selection(&root, &stored, area, mark);
-        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
-        let prepared = output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).unwrap();
-        let owned = handoff(&root, &prepared).unwrap();
         let outside = stored.directory.join("handoff-unowned.png");
         fs::write(&outside, b"unowned").unwrap();
+        fs::write(stored.directory.join(PENDING), b"not a document").unwrap();
         let _ = crate::discard(&root, &stored);
-        assert!(!owned.exists());
         assert!(!stored.directory.join(INITIAL).exists());
         assert_eq!(fs::read(&outside).unwrap(), b"unowned");
+        assert_eq!(
+            fs::read(stored.directory.join(PENDING)).unwrap(),
+            b"not a document"
+        );
         assert!(crate::capture_by_id(&root, stored.id).unwrap().is_none());
         fs::remove_dir_all(root).unwrap();
     }
@@ -1507,6 +1486,115 @@ mod tests {
         std::fs::write(&pending, b"broken").unwrap();
         assert!(output(&root, &reopened).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_exact_publication_does_not_claim_a_destination() {
+        let (root, stored, _, base, _) = staged_shot("exact-identity");
+        let bytes = crate::png(&base).unwrap();
+        let installed = crate::publish_exact(&stored, &bytes).unwrap();
+        assert!(crate::publish_exact(&stored, b"competing").is_err());
+        let path = stored.directory.join("exact.png");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let foreign = stored.directory.join("foreign");
+        crate::write_new(&foreign, b"replacement").unwrap();
+        crate::replace_file(&foreign, &path).unwrap();
+        assert!(!installed.discard_uncommitted(&root, stored.id).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dirty_compositing_matches_a_fresh_render_and_can_be_cancelled() {
+        let base = Image::new(180, 150, [22, 24, 27, 255].repeat(180 * 150)).unwrap();
+        let mut before = Document {
+            crop: Some(Crop {
+                x: 4,
+                y: 5,
+                width: 152,
+                height: 130,
+            }),
+            objects: vec![
+                Object {
+                    colour: [255; 3],
+                    shape: Geometry::Text {
+                        at: [30., 18.],
+                        text: "İM 😀".into(),
+                        size: 17.,
+                    },
+                },
+                Object {
+                    colour: [20, 230, 50],
+                    shape: Geometry::Line {
+                        from: [1., 13.],
+                        to: [80., 28.],
+                        width: 4.,
+                    },
+                },
+            ],
+        };
+        let mut cache = PreviewCache::default();
+        cache.update(&base, &before).unwrap().unwrap();
+        assert!(cache.update(&base, &before).unwrap().is_none());
+        before.objects[1].shape.transform(|[x, y]| [x + 8., y + 2.]);
+        let dirty = cache.update(&base, &before).unwrap().unwrap();
+        assert!(dirty.w < 152 && dirty.h < 130);
+        assert_eq!(
+            cache.image().unwrap().rgba,
+            composite(base.clone(), &before).unwrap().rgba
+        );
+        let rows = std::cell::Cell::new(0);
+        let check = || {
+            rows.set(rows.get() + 1);
+            if rows.get() >= 15 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            composite_checked(base, &before, &check)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn text_raster_has_gray_coverage_for_outline_glyphs() {
+        let mut pixels = [0, 0, 0, 255].repeat(100 * 40);
+        pixels[..4].fill(0);
+        let base = Image::new(100, 40, pixels).unwrap();
+        let objects = Document {
+            crop: None,
+            objects: vec![Object {
+                colour: [255; 3],
+                shape: Geometry::Text {
+                    at: [0., 0.],
+                    text: "Windows İ".into(),
+                    size: 20.,
+                },
+            }],
+        };
+        let image = composite(base, &objects).unwrap();
+        assert_eq!(&image.rgba[..4], &[0; 4]);
+        assert!(
+            image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| (1..255).contains(&pixel[0]))
+        );
+        assert!(
+            image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|[r, g, b, _]| r == g && g == b)
+        );
     }
 
     #[test]

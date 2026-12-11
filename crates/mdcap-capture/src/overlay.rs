@@ -6,6 +6,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     ptr,
+    rc::Rc,
     sync::atomic::{AtomicU32, Ordering},
 };
 use windows::Win32::Foundation::*;
@@ -203,6 +204,180 @@ struct Surface {
     image: Hwnd,
     shade: Hwnd,
     live_input: Option<Hwnd>,
+}
+
+/// The top-down BGRA bytes of one display's replacement picture. The overlay keeps them for
+/// as long as it shows them, so whoever asks what is on screen gets the bytes that were
+/// uploaded and not a copy somebody else remembered.
+pub type Raster = Rc<dyn AsRef<[u8]>>;
+
+/// What one display of the overlay is known to show.
+#[derive(Clone)]
+pub enum Shown {
+    /// The picture taken at the key.
+    Original,
+    /// A replacement picture: exactly these bytes.
+    Raster(Raster),
+    /// Nothing is known: an upload failed, and so did putting the key-time picture back.
+    /// Nothing may be shared from this display until a picture is presented again.
+    Unknown,
+}
+
+impl Shown {
+    fn known(&self) -> bool {
+        !matches!(self, Shown::Unknown)
+    }
+}
+
+/// Shows a replacement picture (`Some`) or the key-time picture (`None`) on one display.
+type Upload<'a> = dyn FnMut(usize, Option<&[u8]>) -> Result<()> + 'a;
+
+/// Uploads `pictures` to the displays they name and records, per display, what the window
+/// shows afterwards. `upload(index, Some(bytes))` shows a replacement on that display and
+/// `upload(index, None)` shows the key-time picture.
+///
+/// A display's record is the outcome of the last upload to it and nothing else: it becomes
+/// [`Shown::Unknown`] before an upload starts and is set again only from that upload's
+/// result. When any upload fails, every display the call named gets the key-time picture
+/// back, so one call never leaves a mix of old and new pictures; a display where that fails
+/// too stays unknown.
+fn track(
+    shown: &mut [Shown],
+    rects: &[Rect],
+    pictures: Vec<(Rect, Raster)>,
+    upload: &mut Upload<'_>,
+) -> Result<()> {
+    let targets: Vec<(usize, Raster)> = pictures
+        .into_iter()
+        .filter_map(|(rect, raster)| Some((rects.iter().position(|r| *r == rect)?, raster)))
+        .collect();
+    let mut failed = None;
+    for (index, raster) in &targets {
+        shown[*index] = Shown::Unknown;
+        match upload(*index, Some((**raster).as_ref())) {
+            Ok(()) => shown[*index] = Shown::Raster(Rc::clone(raster)),
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        }
+    }
+    let Some(error) = failed else {
+        return Ok(());
+    };
+    for (index, _) in &targets {
+        shown[*index] = Shown::Unknown;
+        if upload(*index, None).is_ok() {
+            shown[*index] = Shown::Original;
+        }
+    }
+    Err(error)
+}
+
+fn sample(rect: Rect, bgra: &[u8], at: Pt) -> Option<u32> {
+    rect.contains(at).then_some(())?;
+    let i = ((at.y - rect.y) as usize * rect.w as usize + (at.x - rect.x) as usize) * 4;
+    Some(u32::from_le_bytes(bgra.get(i..i + 4)?.try_into().ok()?) & 0xff_ffff)
+}
+
+/// A bitmap that stays alive between frames, selected into its own device context.
+struct Canvas {
+    rect: Rect,
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+}
+
+impl Canvas {
+    fn new(rect: Rect) -> Result<Self> {
+        if rect.is_empty()
+            || (rect.w as usize)
+                .checked_mul(rect.h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .is_none()
+        {
+            return Err(Error::new(E_INVALIDARG, "Invalid overlay image"));
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: rect.w,
+                biHeight: -rect.h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: The section matches the validated size; every object is released on each
+        // failure path and by Drop.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return Err(Error::from_thread());
+            }
+            let mut bits: *mut c_void = ptr::null_mut();
+            let bitmap = match CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bitmap) => bitmap,
+                Err(error) => {
+                    let _ = DeleteDC(dc);
+                    return Err(error);
+                }
+            };
+            let old = SelectObject(dc, bitmap.into());
+            if old.is_invalid() || bits.is_null() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(dc);
+                return Err(Error::from_thread());
+            }
+            Ok(Self {
+                rect,
+                dc,
+                bitmap,
+                old,
+                bits: bits.cast(),
+            })
+        }
+    }
+
+    /// The bytes of one row between two columns.
+    fn row(&mut self, y: i32, x: i32, width: i32) -> &mut [u8] {
+        let r = self.rect;
+        assert!(y >= 0 && y < r.h && x >= 0 && width >= 0 && x + width <= r.w);
+        // SAFETY: The section holds `w * h * 4` bytes and the range was just checked. The
+        // exclusive borrow of `self` keeps the slice unique.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.bits.add((y as usize * r.w as usize + x as usize) * 4),
+                width as usize * 4,
+            )
+        }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        // SAFETY: These objects were created by `new` on this thread and are released once.
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// The annotation layer over the frozen selection, for [`Overlay::controls_with_preview`].
+pub struct PreviewLayer<'a> {
+    /// The selection in desktop device pixels.
+    pub rect: Rect,
+    /// The part that changed since the last call, in the layer's own pixels. `None` when
+    /// nothing did.
+    pub dirty: Option<Rect>,
+    /// Writes premultiplied BGRA for one row: the row, its first column, and the bytes of
+    /// the columns that follow it.
+    pub rows: &'a mut dyn FnMut(i32, i32, &mut [u8]),
 }
 
 /// Hidden image and shade windows reserved for the standby timing experiment.
@@ -432,6 +607,10 @@ unsafe extern "system" fn wheel_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 /// The frozen overlay. Its windows borrow the capture's pixels until this object is dropped.
 pub struct Overlay<'a> {
     surfaces: Vec<Surface>,
+    /// What each surface shows, in the order of `surfaces`. Only [`track`] changes it.
+    shown: Vec<Shown>,
+    /// The annotation layer's bitmap, kept between frames.
+    preview: Option<Canvas>,
     controls: Vec<Hwnd>,
     early: EarlyKeys,
     keys: Option<Keys>,
@@ -555,6 +734,8 @@ impl<'a> Overlay<'a> {
             DwmFlush()?;
             lap(8);
             Ok(Self {
+                shown: vec![Shown::Original; surfaces.len()],
+                preview: None,
                 surfaces,
                 controls: Vec::new(),
                 early,
@@ -600,50 +781,10 @@ impl<'a> Overlay<'a> {
             .collect()
     }
 
-    /// Replaces the frozen pixels in their existing windows without hiding or reordering them.
-    pub fn repaint(&self, bounds: Rect, displays: &[Rect], bgra: &[u8]) -> Result<()> {
-        // SAFETY: The helper copies a validated bitmap and these windows are still alive.
-        unsafe {
-            with_bitmap(&Tile { rect: bounds, bgra }, |dc| {
-                for surface in &self.surfaces {
-                    let r = surface.rect;
-                    if !displays.contains(&r) || r.intersect(bounds) != Some(r) {
-                        continue;
-                    }
-                    UpdateLayeredWindow(
-                        surface.image.0,
-                        None,
-                        None,
-                        Some(&SIZE { cx: r.w, cy: r.h }),
-                        Some(dc),
-                        Some(&POINT {
-                            x: r.x - bounds.x,
-                            y: r.y - bounds.y,
-                        }),
-                        COLORREF(0),
-                        None,
-                        ULW_OPAQUE,
-                    )?;
-                }
-                DwmFlush()
-            })
-        }
-    }
-
-    /// Applies the reconstructed frame to each display, leaving unrelated surfaces unchanged.
-    pub fn repaint_displays(&self, pictures: &[(Rect, Vec<u8>)]) -> Result<()> {
-        self.repaint_frames(
-            &pictures
-                .iter()
-                .map(|(rect, bytes)| (*rect, bytes.as_slice()))
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    /// Applies replacement display bitmaps from borrowed BGRA buffers.
-    pub fn repaint_frames(&self, pictures: &[(Rect, &[u8])]) -> Result<()> {
-        let upload = |surface: &Surface, dc: HDC, bounds: Rect| {
-            let r = surface.rect;
+    fn upload(&self, index: usize, bytes: Option<&[u8]>) -> Result<()> {
+        let surface = &self.surfaces[index];
+        let r = surface.rect;
+        let show = |dc: HDC, bounds: Rect| {
             // SAFETY: The DC and live window belong to the owner thread.
             unsafe {
                 UpdateLayeredWindow(
@@ -662,34 +803,55 @@ impl<'a> Overlay<'a> {
                 )
             }
         };
-        let operation = (|| {
-            for surface in &self.surfaces {
-                if let Some((rect, pixels)) =
-                    pictures.iter().find(|(rect, _)| *rect == surface.rect)
-                {
-                    // SAFETY: The bitmap is validated and borrowed synchronously.
-                    unsafe {
-                        with_bitmap(
-                            &Tile {
-                                rect: *rect,
-                                bgra: pixels,
-                            },
-                            |dc| upload(surface, dc, *rect),
-                        )?;
-                    }
-                }
-            }
-            // Upload submits the update. Do not wait for a refresh in the hook owner’s pump.
-            Ok(())
-        })();
-        if operation.is_err() {
-            for surface in &self.surfaces {
-                if pictures.iter().any(|(rect, _)| *rect == surface.rect) {
-                    let _ = upload(surface, self._capture.dc, self._capture.rect);
-                }
+        match bytes {
+            // SAFETY: The bitmap is validated and borrowed synchronously.
+            Some(bgra) => unsafe { with_bitmap(&Tile { rect: r, bgra }, |dc| show(dc, r)) },
+            // The upload submits the update. Do not wait for a refresh in the hook owner's pump.
+            None => show(self._capture.dc, self._capture.rect),
+        }
+    }
+
+    /// Replaces the picture of each named display without hiding or reordering its window,
+    /// and records what each of them shows afterwards. Displays that are not named keep
+    /// their picture. On an error every named display shows the key-time picture again, or
+    /// is recorded as unknown where that failed as well: see [`Overlay::shown`].
+    pub fn present(&mut self, pictures: Vec<(Rect, Raster)>) -> Result<()> {
+        let rects: Vec<Rect> = self.surfaces.iter().map(|surface| surface.rect).collect();
+        let mut shown = std::mem::take(&mut self.shown);
+        let result = track(&mut shown, &rects, pictures, &mut |index, bytes| {
+            self.upload(index, bytes)
+        });
+        self.shown = shown;
+        result
+    }
+
+    /// What every display shows now. This is the only record of it: a picture that leaves
+    /// mdcap is built from these values, never from what a caller believes it uploaded.
+    pub fn shown(&self) -> impl Iterator<Item = (Rect, &Shown)> {
+        self.surfaces
+            .iter()
+            .map(|surface| surface.rect)
+            .zip(&self.shown)
+    }
+
+    /// Puts the key-time picture back on every display whose picture is not known, and
+    /// says whether every display is known afterwards.
+    pub fn restore_unknown(&mut self) -> bool {
+        for index in 0..self.surfaces.len() {
+            if !self.shown[index].known() && self.upload(index, None).is_ok() {
+                self.shown[index] = Shown::Original;
             }
         }
-        operation
+        self.shown.iter().all(Shown::known)
+    }
+
+    /// The colour shown at a desktop position; `None` where the picture is not known.
+    pub fn shown_pixel(&self, at: Pt) -> Option<u32> {
+        match self.shown().find(|(rect, _)| rect.contains(at)) {
+            Some((rect, Shown::Raster(bytes))) => sample(rect, (**bytes).as_ref(), at),
+            Some((_, Shown::Unknown)) => None,
+            Some((_, Shown::Original)) | None => self.original_pixel(at).map(|v| v & 0xff_ffff),
+        }
     }
 
     /// Cuts a bright rectangle out of the shade on every display it intersects.
@@ -787,29 +949,57 @@ impl<'a> Overlay<'a> {
         self.controls_with_preview(images, alpha, None)
     }
 
-    /// A persistent first tile can be left in place or updated in image-local coordinates.
+    /// The same with the annotation layer below the controls.
+    ///
+    /// The layer's bitmap is created once, the size of the selection, and kept. Each later
+    /// call asks only for the rows of `dirty` and hands the system that rectangle: a pen
+    /// stroke costs the rows it touched, not a copy of the whole selection.
     pub fn controls_with_preview(
         &mut self,
         images: &[Tile<'_>],
         alpha: u8,
-        preview: Option<Option<Rect>>,
+        preview: Option<PreviewLayer<'_>>,
     ) -> Result<()> {
-        // SAFETY: Transfers each borrowed image into a temporary DIB used synchronously by USER.
+        let layers = usize::from(preview.is_some());
+        // SAFETY: Transfers each borrowed image into a DIB used synchronously by USER.
         unsafe {
-            for (i, image) in images.iter().enumerate() {
-                if i == self.controls.len() {
-                    self.controls
-                        .push(make(TILE, image.rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?);
-                }
-                match (i, preview) {
-                    (0, Some(None)) => {}
-                    (0, Some(Some(dirty))) => {
-                        present_dirty(self.controls[i].0, image, alpha, Some(dirty))?
-                    }
-                    _ => present(self.controls[i].0, image, alpha)?,
-                }
+            for index in self.controls.len()..images.len() + layers {
+                let rect = match (&preview, index) {
+                    (Some(layer), 0) => layer.rect,
+                    _ => images[index - layers].rect,
+                };
+                self.controls
+                    .push(make(TILE, rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?);
             }
-            for unused in &self.controls[images.len()..] {
+            if let Some(layer) = preview {
+                let fresh = self
+                    .preview
+                    .as_ref()
+                    .is_none_or(|canvas| canvas.rect != layer.rect);
+                if fresh {
+                    self.preview = None;
+                    self.preview = Some(Canvas::new(layer.rect)?);
+                }
+                let canvas = self.preview.as_mut().expect("the layer's bitmap");
+                let whole = Rect::new(0, 0, layer.rect.w, layer.rect.h);
+                let dirty = if fresh {
+                    Some(whole)
+                } else {
+                    layer.dirty.and_then(|dirty| dirty.intersect(whole))
+                };
+                if let Some(dirty) = dirty {
+                    for y in dirty.y..dirty.bottom() {
+                        (layer.rows)(y, dirty.x, canvas.row(y, dirty.x, dirty.w));
+                    }
+                    present_canvas(self.controls[0].0, canvas, alpha, dirty)?;
+                }
+            } else {
+                self.preview = None;
+            }
+            for (image, control) in images.iter().zip(&self.controls[layers..]) {
+                present(control.0, image, alpha)?;
+            }
+            for unused in &self.controls[images.len() + layers..] {
                 let _ = ShowWindow(unused.0, SW_HIDE);
             }
         }
@@ -1056,16 +1246,6 @@ unsafe fn with_bitmap(image: &Tile<'_>, paint: impl FnOnce(HDC) -> Result<()>) -
 }
 
 unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
-    // SAFETY: Same window and synchronous DIB requirements as present_dirty.
-    unsafe { present_dirty(hwnd, image, alpha, None) }
-}
-
-unsafe fn present_dirty(
-    hwnd: HWND,
-    image: &Tile<'_>,
-    alpha: u8,
-    dirty: Option<Rect>,
-) -> Result<()> {
     let r = image.rect;
     // SAFETY: This copies the temporary DIB into the owner thread's live layered window.
     unsafe {
@@ -1076,32 +1256,6 @@ unsafe fn present_dirty(
                 SourceConstantAlpha: alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            if let Some(dirty) = dirty {
-                let size = SIZE { cx: r.w, cy: r.h };
-                let destination = POINT { x: r.x, y: r.y };
-                let source = POINT::default();
-                let clip = RECT {
-                    left: dirty.x,
-                    top: dirty.y,
-                    right: dirty.right(),
-                    bottom: dirty.bottom(),
-                };
-                return UpdateLayeredWindowIndirect(
-                    hwnd,
-                    &UPDATELAYEREDWINDOWINFO {
-                        cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
-                        pptDst: &destination,
-                        psize: &size,
-                        hdcSrc: dc,
-                        pptSrc: &source,
-                        pblend: &blend,
-                        dwFlags: ULW_ALPHA,
-                        prcDirty: &clip,
-                        ..Default::default()
-                    },
-                )
-                .ok();
-            }
             UpdateLayeredWindow(
                 hwnd,
                 None,
@@ -1114,6 +1268,47 @@ unsafe fn present_dirty(
                 ULW_ALPHA,
             )
         })?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    Ok(())
+}
+
+/// Shows the kept bitmap in its window, telling the system which part of it changed.
+unsafe fn present_canvas(hwnd: HWND, canvas: &Canvas, alpha: u8, dirty: Rect) -> Result<()> {
+    let r = canvas.rect;
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: alpha,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let size = SIZE { cx: r.w, cy: r.h };
+    let destination = POINT { x: r.x, y: r.y };
+    let source = POINT::default();
+    let clip = RECT {
+        left: dirty.x,
+        top: dirty.y,
+        right: dirty.right(),
+        bottom: dirty.bottom(),
+    };
+    // SAFETY: The bitmap's DC and the layered window are alive on the owner thread, and the
+    // structures outlive the synchronous call.
+    unsafe {
+        UpdateLayeredWindowIndirect(
+            hwnd,
+            &UPDATELAYEREDWINDOWINFO {
+                cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                pptDst: &destination,
+                psize: &size,
+                hdcSrc: canvas.dc,
+                pptSrc: &source,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &clip,
+                ..Default::default()
+            },
+        )
+        .ok()?;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     Ok(())
@@ -1372,5 +1567,124 @@ mod tests {
         assert_eq!(activation_count(), 0);
         Wake::current().post();
         assert!(matches!(next_event(Some(0)).unwrap(), Event::Wake));
+    }
+
+    fn raster(byte: u8) -> Raster {
+        Rc::new(vec![byte; 16])
+    }
+
+    fn what(shown: &[Shown]) -> Vec<Option<u8>> {
+        shown
+            .iter()
+            .map(|shown| match shown {
+                Shown::Original => Some(0),
+                Shown::Raster(bytes) => Some((**bytes).as_ref()[0]),
+                Shown::Unknown => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_display_is_recorded_as_exactly_what_its_last_upload_left_on_it() {
+        let rects = [Rect::new(0, 0, 2, 2), Rect::new(2, 0, 2, 2)];
+        let mut shown = vec![Shown::Original; 2];
+        let mut log = Vec::new();
+        // A first rebuilt preview arrives for the second display only.
+        track(
+            &mut shown,
+            &rects,
+            vec![(rects[1], raster(7))],
+            &mut |index, bytes| {
+                log.push((index, bytes.map(|bytes| bytes[0])));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(what(&shown), [Some(0), Some(7)]);
+        assert_eq!(log, [(1, Some(7))]);
+        // A second one fails to upload. The key-time picture goes back, and the record no
+        // longer says the first preview is there.
+        let failed = track(
+            &mut shown,
+            &rects,
+            vec![(rects[1], raster(9))],
+            &mut |_, bytes| match bytes {
+                Some(_) => Err(Error::new(E_FAIL, "upload")),
+                None => Ok(()),
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(what(&shown), [Some(0), Some(0)]);
+        // The same failure when the key-time picture cannot be put back either: unknown.
+        track(
+            &mut shown,
+            &rects,
+            vec![(rects[1], raster(7))],
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        let failed = track(
+            &mut shown,
+            &rects,
+            vec![(rects[1], raster(9))],
+            &mut |_, _| Err(Error::new(E_FAIL, "upload")),
+        );
+        assert!(failed.is_err());
+        assert_eq!(what(&shown), [Some(0), None]);
+        // A later picture that does arrive makes the display known again.
+        track(
+            &mut shown,
+            &rects,
+            vec![(rects[1], raster(3))],
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(what(&shown), [Some(0), Some(3)]);
+    }
+
+    #[test]
+    fn one_call_never_leaves_a_mix_of_old_and_new_pictures() {
+        let rects = [Rect::new(0, 0, 2, 2), Rect::new(2, 0, 2, 2)];
+        let mut shown = vec![Shown::Raster(raster(1)), Shown::Raster(raster(2))];
+        // The first display takes its new picture, the second fails: both go back to the
+        // key-time picture, and a display the call did not name is left alone.
+        let failed = track(
+            &mut shown,
+            &rects,
+            vec![
+                (rects[0], raster(5)),
+                (rects[1], raster(6)),
+                (Rect::new(9, 9, 1, 1), raster(8)),
+            ],
+            &mut |index, bytes| match (index, bytes) {
+                (1, Some(_)) => Err(Error::new(E_FAIL, "upload")),
+                _ => Ok(()),
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(what(&shown), [Some(0), Some(0)]);
+        let mut shown = vec![Shown::Raster(raster(1)), Shown::Raster(raster(2))];
+        let failed = track(
+            &mut shown,
+            &rects,
+            vec![(rects[0], raster(5))],
+            &mut |_, bytes| match bytes {
+                Some(_) => Err(Error::new(E_FAIL, "upload")),
+                None => Ok(()),
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(what(&shown), [Some(0), Some(2)]);
+    }
+
+    #[test]
+    fn a_shown_pixel_is_read_from_the_presented_bytes_in_device_coordinates() {
+        let rect = Rect::new(-2, 5, 2, 1);
+        assert_eq!(
+            sample(rect, &[1, 2, 3, 0, 4, 5, 6, 255], Pt::new(-1, 5)),
+            Some(0x060504)
+        );
+        assert_eq!(sample(rect, &[1, 2, 3, 0], Pt::new(-1, 5)), None);
+        assert_eq!(sample(rect, &[0; 8], Pt::new(0, 5)), None);
     }
 }

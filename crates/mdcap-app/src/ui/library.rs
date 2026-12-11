@@ -427,6 +427,18 @@ pub(super) enum Tool {
     Copy,
     CopyFile,
     Drag,
+    /// Give up the edits that could not be saved and load the capture as it is now.
+    Reload,
+}
+
+/// Why the visible edits are not saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveFailure {
+    /// Another window saved a different revision first. Saving again cannot succeed, so it
+    /// is not tried again; the edits stay on screen until the user decides.
+    Conflict,
+    /// Anything else. The next edit and the next close try again.
+    Other,
 }
 
 pub(super) struct Viewer {
@@ -437,6 +449,10 @@ pub(super) struct Viewer {
     pub edit: crate::annotation::Session,
     pub saved: mdcap_library::annotations::Document,
     pub saving: bool,
+    /// The last save failed and the edits on screen are still the user's own.
+    pub save_failure: Option<SaveFailure>,
+    /// The user was told that closing now discards those edits; the next close does.
+    pub discard_on_close: bool,
     annotation_error: Option<String>,
     preview: mdcap_library::annotations::PreviewCache,
 }
@@ -455,6 +471,8 @@ impl Viewer {
             edit: crate::annotation::Session::new(saved.clone()),
             saved,
             saving: false,
+            save_failure: None,
+            discard_on_close: false,
             annotation_error,
             preview: Default::default(),
         };
@@ -477,6 +495,86 @@ impl Viewer {
 
     pub fn dirty(&self) -> bool {
         self.saving || self.saved != self.edit.document
+    }
+
+    /// Whether the edits on screen can no longer be saved and wait for the user's decision.
+    pub fn conflicted(&self) -> bool {
+        self.save_failure == Some(SaveFailure::Conflict)
+    }
+
+    /// Whether a save of the visible edits may be started now. A conflicting save is never
+    /// repeated: it cannot succeed, and repeating it is what kept the window from closing.
+    pub fn may_save(&self) -> bool {
+        !self.saving
+            && !self.conflicted()
+            && self.saved != self.edit.document
+            && !self.edit.active()
+    }
+
+    /// Records a failed save. The edits stay on screen. `closing` says the window was
+    /// waiting for this save in order to close; that close is not repeated, and the note
+    /// says what the next one will do.
+    pub fn save_failed(&mut self, conflict: bool, error: &str, closing: bool) {
+        self.save_failure = Some(if conflict {
+            SaveFailure::Conflict
+        } else {
+            SaveFailure::Other
+        });
+        self.discard_on_close = closing;
+        self.note = if conflict {
+            format!(
+                "Another window changed these annotations. Your changes are kept here but \
+                 cannot be saved. Use \"Discard my changes and reload\"{}.",
+                if closing {
+                    ", or close again to discard them"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!(
+                "Annotation save failed: {error}{}",
+                if closing {
+                    ". Close again to discard your changes"
+                } else {
+                    ""
+                }
+            )
+        };
+    }
+
+    /// Answers a request to close the window: whether closing may go on. Edits that could
+    /// not be saved never keep the window open for good and are never dropped unannounced:
+    /// the first close says what closing will do, the second one does it.
+    pub fn close_requested(&mut self) -> bool {
+        if self.save_failure.is_none() {
+            return true;
+        }
+        if self.discard_on_close {
+            self.abandon_edits();
+            return true;
+        }
+        if self.conflicted() {
+            self.discard_on_close = true;
+            self.note = "Your changes conflict with another window and are not saved. Close \
+                         again to discard them."
+                .into();
+            return false;
+        }
+        // Any other failure is tried once more by the close itself.
+        true
+    }
+
+    /// Gives up the unsaved edits: the viewer shows the last revision it saved or loaded.
+    pub fn abandon_edits(&mut self) {
+        self.edit = crate::annotation::Session::new(self.saved.clone());
+        self.save_failure = None;
+        self.discard_on_close = false;
+        let _ = self.render();
+    }
+
+    fn reload_button(w: f32) -> Rect {
+        Rect::new(w - 440., chrome::TITLE_H + 6., 244., 32.)
     }
 
     pub fn rendered(&self) -> &Image {
@@ -561,7 +659,10 @@ impl Viewer {
         ]
     }
 
-    pub fn hit(w: f32, x: f32, y: f32) -> Option<Tool> {
+    pub fn hit(&self, w: f32, x: f32, y: f32) -> Option<Tool> {
+        if self.save_failure.is_some() && Self::reload_button(w).contains(x, y) {
+            return Some(Tool::Reload);
+        }
         Self::buttons(w)
             .into_iter()
             .find(|(_, _, r)| r.contains(x, y))
@@ -649,6 +750,17 @@ impl Viewer {
                 draw_dialog_button(p, pal, r, label, primary, false, false);
             }
         }
+        if self.save_failure.is_some() {
+            draw_dialog_button(
+                p,
+                pal,
+                Self::reload_button(w),
+                "Discard my changes and reload",
+                false,
+                false,
+                false,
+            );
+        }
         let status = Rect::new(0., h - FOOT, w, FOOT);
         p.fill(status, pal.bar);
         let detail = format!(
@@ -684,17 +796,21 @@ pub(super) fn copy_colour(value: &str) -> Result<(), String> {
     mdcap_capture::publish_clipboard(&mdcap_clip::Formats::text(value)).map_err(|e| e.to_string())
 }
 
+/// Stages the outgoing file in the library's handoff area and offers it. The file is
+/// pinned against the sweeper until the clipboard names it, or until the shell's drag loop
+/// has returned.
 pub(super) fn handoff(
     root: &Path,
     prepared: &mdcap_library::annotations::VerifiedOutput,
     drag: bool,
 ) -> Result<String, String> {
-    let path = mdcap_library::annotations::handoff(root, prepared).map_err(|e| e.to_string())?;
+    let staged = mdcap_library::handoff::stage(root, prepared, &crate::annotation::advertised)
+        .map_err(|e| e.to_string())?;
     if drag {
-        mdcap_capture::drag_file(&path).map_err(|e| e.to_string())?;
+        mdcap_capture::drag_file(staged.path()).map_err(|e| e.to_string())?;
         Ok("File offered to the drop target".into())
     } else {
-        crate::annotation::copy_file(&path)?;
+        crate::annotation::copy_file(staged.path())?;
         Ok("Copied as file".into())
     }
 }
@@ -815,6 +931,7 @@ mod tests {
             directory: None,
             journal_uncertain: false,
             annotation_uncertain: false,
+            stray_damage: false,
         }
     }
 
@@ -823,6 +940,117 @@ mod tests {
             image: Image::new(1, 1, vec![1, 2, 3, 255])?,
             base: None,
         })
+    }
+
+    #[test]
+    fn a_save_conflict_keeps_the_edits_and_never_loops_on_close() {
+        use crate::annotation::{Command, Tool as Pen};
+        let directory = crate::annotation::TestDirectory::new("conflict");
+        let library = directory.path().join("library");
+        let bounds = mdcap_model::geom::Rect::new(0, 0, 40, 30);
+        let stored = mdcap_library::store(
+            &library,
+            &mdcap_library::Shot {
+                time_ms: 10,
+                fields: mdcap_model::names::Fields {
+                    year: 2026,
+                    month: 12,
+                    day: 11,
+                    ..Default::default()
+                },
+                bounds,
+                pointer: None,
+                displays: "",
+                coverage: &[bounds],
+                cursor: None,
+            },
+            &vec![0x00405060; 40 * 30],
+        )
+        .unwrap();
+        mdcap_library::finish(
+            &library,
+            &stored,
+            Some(bounds),
+            "confirmed-key",
+            None,
+            "gdi",
+            &[
+                "selection_rounding=none".into(),
+                "picture_file=original.png".into(),
+            ],
+        )
+        .unwrap();
+        let open = || {
+            let (image, source) = mdcap_library::load_stored_screenshot(&library, &stored).unwrap();
+            Viewer::new(image, source)
+        };
+        let draw = |viewer: &mut Viewer, to: [f32; 2]| {
+            viewer.edit.command(Command::Tool(Pen::Line));
+            viewer.edit.press([2., 2.], 5.);
+            viewer.edit.moved(to, false);
+            viewer.edit.release();
+            viewer.render().unwrap();
+        };
+        // Two windows open the same capture and both draw.
+        let (mut mine, mut theirs) = (open(), open());
+        draw(&mut theirs, [30., 20.]);
+        mdcap_library::annotations::save(
+            &library,
+            &theirs.source,
+            &theirs.saved,
+            &theirs.edit.document,
+        )
+        .unwrap();
+        draw(&mut mine, [10., 25.]);
+        let edits = mine.edit.document.clone();
+        assert!(mine.may_save());
+        let error = mdcap_library::annotations::save(
+            &library,
+            &mine.source,
+            &mine.saved,
+            &mine.edit.document,
+        )
+        .unwrap_err();
+        assert!(mdcap_library::annotations::is_conflict(&error));
+        mine.save_failed(true, &error.to_string(), false);
+        assert_eq!(mine.edit.document, edits);
+        assert!(mine.dirty() && mine.conflicted());
+        // The same save is not started again, whatever asks for it.
+        assert!(!mine.may_save());
+        assert!(mine.note.contains("Discard my changes and reload"));
+        // The explicit way out is offered where the pointer can reach it.
+        let button = Viewer::reload_button(1200.);
+        assert!(matches!(
+            mine.hit(1200., button.cx(), button.cy()),
+            Some(Tool::Reload)
+        ));
+        assert!(theirs.hit(1200., button.cx(), button.cy()).is_none());
+        // Closing: told once, then it closes without the edits and without another save.
+        assert!(!mine.close_requested());
+        assert!(mine.note.contains("Close again"));
+        assert_eq!(mine.edit.document, edits);
+        assert!(mine.close_requested());
+        assert!(!mine.dirty() && mine.save_failure.is_none());
+        assert_ne!(mine.edit.document, edits);
+
+        // The other way out: discard and reload shows the other window's revision.
+        let mut mine = open();
+        assert_eq!(mine.saved, theirs.edit.document);
+        draw(&mut mine, [5., 5.]);
+        mine.save_failed(true, "conflict", false);
+        mine.abandon_edits();
+        assert!(!mine.dirty() && !mine.conflicted());
+        assert_eq!(mine.edit.document, theirs.edit.document);
+        assert!(mine.close_requested());
+
+        // A failure that is not a conflict is tried again; one that fails a close is not
+        // repeated behind the user's back either.
+        draw(&mut mine, [8., 12.]);
+        mine.save_failed(false, "disk full", false);
+        assert!(mine.may_save() && mine.close_requested() && mine.dirty());
+        mine.save_failed(false, "disk full", true);
+        assert!(mine.note.contains("Close again to discard"));
+        assert!(mine.close_requested() && !mine.dirty());
     }
 
     #[test]
@@ -912,8 +1140,11 @@ mod tests {
         let folder_copy =
             mdcap_library::save(&library, &root.join("Pictures"), &fields, &outbound_png).unwrap();
         assert_eq!(fs::read(folder_copy).unwrap(), png);
-        let prepared = annotations::handoff(&library, &prepared).unwrap();
-        let formats = file_formats(&prepared).unwrap();
+        let staged =
+            mdcap_library::handoff::stage(&library, &prepared, &|| Ok(Vec::new())).unwrap();
+        let prepared = staged.path();
+        assert!(prepared.starts_with(library.join(mdcap_library::handoff::DIR)));
+        let formats = file_formats(prepared).unwrap();
         assert_eq!(formats[0].0, FormatId::HDrop);
         let words: Vec<_> = formats[0].1[20..]
             .as_chunks::<2>()

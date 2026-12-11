@@ -20,6 +20,8 @@ use mdcap_model::{
 use mdshared_text::image::{self, Image};
 
 pub mod annotations;
+#[cfg(windows)]
+pub mod handoff;
 
 const TEMPLATE: &str = "{yyyy}-{MM}-{dd} {HH}.{mm}.{ss} {program}";
 /// The line a screenshot's final `used` record and its `meta.txt` carry when the user closed
@@ -211,7 +213,6 @@ fn remove_discarded(root: &Path, directory: &Path) -> io::Result<()> {
         remove(&directory.join(name))?;
     }
     annotations::remove_sidecars(directory)?;
-    annotations::sweep_handoffs(directory, true, None)?;
     remove_temps(directory, Duration::ZERO)?;
     match fs::remove_dir(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1379,6 +1380,7 @@ fn clean_stale(root: &Path, deadline: Option<Instant>) -> io::Result<()> {
         adopted: BTreeSet::new(),
         deferred: BTreeSet::new(),
         missed_branch: false,
+        staged_annotations: Vec::new(),
     };
     if !markers.is_empty() {
         let bytes = {
@@ -1417,6 +1419,16 @@ fn clean_stale(root: &Path, deadline: Option<Instant>) -> io::Result<()> {
         log_cleanup_error(root, &error);
         sweep.missed_branch = true;
     }
+    // A save that was interrupted after its journal record left the committed revision in
+    // the staging slot. Promote it now instead of waiting for the capture's next edit.
+    for (id, directory) in std::mem::take(&mut sweep.staged_annotations) {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            break;
+        }
+        if let Err(error) = annotations::settle(root, id, &directory) {
+            log_cleanup_error(&directory, &error);
+        }
+    }
     for (id, files) in markers {
         let adopted = sweep.adopted.contains(&id);
         let safe_to_expire =
@@ -1440,6 +1452,8 @@ struct QuarantineSweep<'a> {
     adopted: BTreeSet<CaptureId>,
     deferred: BTreeSet<CaptureId>,
     missed_branch: bool,
+    /// Capture folders whose annotation staging slot is in use.
+    staged_annotations: Vec<(CaptureId, PathBuf)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1624,6 +1638,9 @@ fn clean_capture_tree(
                             sweep.deferred.insert(id);
                         }
                     }
+                }
+                if fs::symlink_metadata(path.join(annotations::PENDING)).is_ok() {
+                    sweep.staged_annotations.push((id, path.clone()));
                 }
                 remove_temps(&path, CAPTURE_CLEANUP_AGE)
             } else {
@@ -2010,6 +2027,40 @@ pub fn record_export(root: &Path, stored: &Stored, path: &Path) -> io::Result<()
     )
 }
 
+/// Records what finally became of a confirmed screenshot, after it happened: how it was
+/// delivered, and whether its HDR original was written.
+///
+/// Only `meta.txt` changes. The selection's journal record is the commit of *which pixels*
+/// the capture is and is written before anything leaves mdcap; it is not written again for
+/// facts that are known only afterwards and decide no pixel.
+pub fn record_delivery(
+    stored: &Stored,
+    delivery: &str,
+    hdr_original: Option<&str>,
+) -> io::Result<()> {
+    let path = stored.directory.join("meta.txt");
+    let existing = fs::read_to_string(&path)?;
+    let facts = [("delivery", Some(delivery)), ("hdr_original", hdr_original)];
+    let mut bytes = String::new();
+    for line in existing.lines().filter(|line| {
+        !line.split_once('=').is_some_and(|(key, _)| {
+            facts
+                .iter()
+                .any(|(name, value)| *name == key && value.is_some())
+        })
+    }) {
+        bytes.push_str(line);
+        bytes.push('\n');
+    }
+    for (name, value) in facts {
+        if let Some(value) = value {
+            bytes.push_str(&format!("{name}={}\n", clean(value)));
+        }
+    }
+    replace_small(&path, bytes.as_bytes())?;
+    sync_dir(&stored.directory)
+}
+
 /// Publishes a PNG to a new file atomically, preserving any existing destination.
 pub fn save_png_as(path: &Path, image: &Image) -> io::Result<()> {
     write_new(path, &png(image)?)
@@ -2308,6 +2359,129 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     publish(from, to, true)
 }
 
+/// Renames `from` to `to`, which must not exist, and returns once the move is on disk.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    publish(from, to, false)?;
+    #[cfg(not(windows))]
+    fs::remove_file(from)?;
+    Ok(())
+}
+
+/// Bytes written to a private temporary file beside their destination and flushed, with no
+/// lock held. Installing is then a single rename. The temporary file is removed when this is
+/// dropped without having been installed.
+struct Staged {
+    temp: PathBuf,
+    file: Option<File>,
+    identity: Option<(u64, u128)>,
+}
+
+impl Staged {
+    fn write(directory: &Path, bytes: &[u8]) -> io::Result<Self> {
+        let (temp, mut file) = create_sibling_temp(directory, false, &NEXT_TEMP)?;
+        let mut staged = Self {
+            temp,
+            file: None,
+            identity: None,
+        };
+        file.lock()?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        staged.identity = disk::stable_file_identity(&file);
+        staged.file = Some(file);
+        Ok(staged)
+    }
+
+    /// Moves the file to `to`, replacing what is there. The caller has decided that it may.
+    /// The handle that kept the temporary file from being reclaimed is closed with the move:
+    /// under its final name the file must be readable by everyone.
+    fn install(&mut self, to: &Path) -> io::Result<InstalledExact> {
+        publish(&self.temp, to, true)?;
+        self.file = None;
+        Ok(InstalledExact {
+            path: to.to_owned(),
+            identity: self.identity,
+        })
+    }
+
+    /// Moves the file to `to` only when nothing is there.
+    fn install_new(&mut self, to: &Path) -> io::Result<()> {
+        publish(&self.temp, to, false)?;
+        self.file = None;
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        self.file = None;
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
+/// The journal as it was read, and what tells whether it is still that journal.
+///
+/// A writer reads and decides from a snapshot without the journal lock, then takes the lock
+/// and publishes only when [`Snapshot::unchanged`] holds: every journal change is an append
+/// or a replacement of the file, so the same file with the same length is the same journal.
+struct Snapshot {
+    replay: journal::Replayed,
+    len: u64,
+    identity: Option<(u64, u128)>,
+    /// The content's digest, kept only on a volume that gives a file no identity.
+    digest: Option<mdcap_model::revision::Revision>,
+}
+
+impl Snapshot {
+    fn read(root: &Path) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        let identity = match File::open(root.join("journal.txt")) {
+            Ok(mut file) => {
+                file.read_to_end(&mut bytes)?;
+                disk::named_identity(&file).ok()
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let replay = journal::replay(&String::from_utf8_lossy(&bytes));
+        if replay.newer_than_known {
+            return Err(io::Error::other(
+                "The capture journal belongs to a newer mdcap",
+            ));
+        }
+        Ok(Self {
+            replay,
+            len: bytes.len() as u64,
+            identity,
+            digest: identity
+                .is_none()
+                .then(|| mdcap_model::revision::Revision::of(&bytes)),
+        })
+    }
+
+    /// Whether the journal is still what was read. Call with the journal lock held.
+    fn unchanged(&self, root: &Path) -> io::Result<bool> {
+        let mut file = match File::open(root.join("journal.txt")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(self.len == 0 && self.identity.is_none());
+            }
+            Err(error) => return Err(error),
+        };
+        if file.metadata()?.len() != self.len {
+            return Ok(false);
+        }
+        match (self.identity, self.digest) {
+            (Some(identity), _) => Ok(disk::named_identity(&file).ok() == Some(identity)),
+            (None, digest) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(digest == Some(mdcap_model::revision::Revision::of(&bytes)))
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn publish(temp: &Path, path: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -2385,9 +2559,9 @@ pub use completion::{
     has_export_receipts, mark_export_pending, note_thumbnail_failure, note_thumbnail_timeout,
     pending_completions, recording_in_progress, sweep_export_stages, thumbnail_needed,
 };
-mod recording;
 #[cfg(windows)]
 pub mod presence;
+mod recording;
 #[cfg(windows)]
 pub mod retention;
 mod verified_rewrite;
@@ -2440,6 +2614,28 @@ mod disk {
             return Ok(false);
         };
         if stable_file_identity(&file) != Some(id) {
+            return Ok(false);
+        }
+        fs::remove_file(path)?;
+        Ok(true)
+    }
+    pub(super) fn named_identity(file: &File) -> io::Result<(u64, u128)> {
+        stable_file_identity(file).ok_or_else(|| io::Error::other("No file identity"))
+    }
+    pub(super) fn open_pinned(path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+    pub(super) fn remove_verified(
+        path: &Path,
+        limit: u64,
+        expected: impl FnOnce(&[u8]) -> bool,
+    ) -> io::Result<bool> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() || metadata.len() > limit || !expected(&fs::read(path)?) {
             return Ok(false);
         }
         fs::remove_file(path)?;
