@@ -79,7 +79,8 @@ pub enum Sound {
     Off,
     System,
     Application(ProcessIdentity),
-    /// Choose the application covering the most visible pixels in a recorded region.
+    /// The application whose window is under the centre of a recorded region, chosen when
+    /// capture starts.
     RegionApplication,
 }
 

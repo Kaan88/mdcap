@@ -202,13 +202,44 @@ took 14 to 35 ms across the two batches on this endpoint.
 
 Process loopback requests the selected process tree with event-driven WASAPI.
 The virtual endpoint uses stereo 48 kHz PCM and can return zero device positions.
-The packet segmenter counts frames in that case and anchors them to the WASAPI QPC
-stamps. The recording uses the same gate, AAC encoder, pause cut and active
-timeline as system loopback. The audio supervisor holds a verified process handle
-across activation and waits on it alongside audio and Stop. It leaves the PCM ring
-open when the audio process exits or application loopback is unavailable, so the
-track continues with silence and a status warning. It never broadens capture to
+The recording uses the same gate, AAC encoder, pause cut and active timeline as
+system loopback, but its own worker and placement. It never broadens capture to
 the system mix. See the [Microsoft process loopback sample](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/).
+
+Three parts, each with one job:
+
+- `mdcap_dsp::SampleTimeline` places packets (rules in DESIGN.md, "Placing
+  application sound"): contiguous by frame count, a shift only after three
+  stamped packets agree, drift slewed, and a floor of silence driven by the
+  clock alone. A stamp more than 100 ms behind the cursor is stale input and is
+  dropped. A stampless packet follows running sound; with no running sound it is
+  dropped, and a second of that raises the "no usable timestamps" reason.
+- `mdcap_audio::ApplicationLoopback` owns the native capture. Its state is
+  `Opening`, `Capturing` or `Silent(reason)`; `Silent` is terminal. Starting
+  cannot fail: if the event or thread cannot be created the capture is a silent
+  source with the reason. The ring stays open until Stop. Every packet passes
+  the exit gate before it is published: sound stamped before the root process's
+  exit time (from `GetProcessTimes`, mapped to QPC, bounded to 2 s before the
+  observation) is kept, a packet that straddles it is clipped, and nothing after
+  it is published, so a child that survives the root is not recorded. A device
+  or format error on the virtual endpoint is terminal silence with its reason;
+  there is no reopen.
+- The recorder's application worker (`record/audio/application.rs`) fails only
+  with the AAC encoder. A ring that closes before Stop (the supervisor ended) is
+  reported as unavailable and the worker keeps writing silence by its own clock
+  through pause, resume and stop.
+
+The warning on the bar and in the tray is a function of that state, read at any
+time: a terminal reason always wins and is reported before the gate too;
+`Opening` at the gate is "still opening"; `Capturing` that was not ready at the
+gate is "started late"; `Opening` at Stop is "unavailable". A final drain that
+times out in either the worker or the supervisor is reported.
+
+Process identity: a PID read from a window or an audio session is bound with
+`mdcap_audio::bind_application`. It opens the process first, holds the handle
+while the owner is asked again, and refuses a process created after the lookup
+began (`mdcap_audio::system_time` read before it). Capture verifies creation
+time and executable on a handle it keeps until the end.
 
 Picker integration:
 
@@ -229,18 +260,27 @@ Picker integration:
   identity, in which case the recorder queries its executable from the process handle.
   Process choices are scoped to a take.
 - For automatic region sound, send `Sound::RegionApplication` with ordinary `Accept`.
-  At media start the recorder ranks the visible window coverage clipped to the region,
-  accumulates it by owner PID, and breaks ties by frontmost contributing window.
-  The resulting executable display name is in `Status.sound_application` for the
-  recording bar. A picker bar can override automatic selection before Accept with
-  `application_sound_candidates()` and `AcceptApplication`. An empty region owner
-  resolves to a silent AAC track with an application warning.
-- `Status.sound_warning` carries the opening, late start, unavailable and exited
-  reasons. The recorder keeps AAC on the video timeline throughout.
-- Tray integrator: call `mdcap_proto::recording::application_sound_notice(detail)`
-  from the tray sound-notice mapper. Use a returned string as the headline and
-  keep the diagnostic detail for logs. The helper includes application exit and
-  unavailable wording.
+  The capture chooses the owner of the window under the region's centre
+  (`mdcap_capture::recording_region_owner`, rule in DESIGN.md) on its own thread
+  within 500 ms. Media start and worker commands do not wait for it. The
+  executable's name arrives in `Status.sound_application` for the recording bar,
+  for explicit and window selections too. A picker bar can override automatic
+  selection before Accept with `application_sound_candidates()` and
+  `AcceptApplication`. No owner, or no answer in time, is a silent AAC track with
+  the unavailable reason.
+- `Status.sound_warning` carries the opening, late start, unavailable, exited and
+  no-usable-timestamps reasons. The recorder keeps AAC on the video timeline
+  throughout.
+- Tray hook (not wired on this branch: `crates/mdcap/src/recording.rs` is being
+  restructured on `product-route`). Replace the body of that file's
+  `sound_notice(detail)` with `mdcap_proto::recording::sound_notice(detail)`: its
+  `text` is the headline and `detail` the log text. It returns the application
+  wording for application reasons ("The selected application exited. Its audio is
+  silent.", "Application audio is unavailable. Its track is silent.", and the
+  opening, late and incomplete lines) and the existing system wording otherwise,
+  so the tray stops saying "System sound is missing" for an application take.
+  Tests for every reason are in `mdcap-proto/src/recording_tests.rs`; add a
+  `RecordingView` test with a finalizing application status when wiring it.
 
 ### Aiming and live controls
 

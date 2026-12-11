@@ -546,10 +546,23 @@ keeping a reference in view.
 - **Sound:** WASAPI loopback captures the system mix or one application's process tree.
   Application sound follows the selected window's process by default. The recorder also accepts
   an explicit application selection by PID, creation time and executable path.
-  For a region, the automatic selection goes to the process with the largest
-  visible window coverage at media start. The recording bar shows the chosen name. Application sound
-  uses the Windows process loopback API. If it is unavailable or the selected audio process exits,
-  the recorder keeps the audio track with silence and shows the reason. Closing the recorded window
+  For a region, the application is the owner of the frontmost window that shows at the
+  region's centre when capture starts. The rule looks at that one point, front to back. A
+  window counts when it is shown, whether or not it accepts input (a window disabled by its
+  own modal dialog counts). A window with a window region counts only if the region contains
+  the point. Overlays that pass input through and fully transparent windows are looked
+  through. Where Windows cannot say whether a per-pixel-transparent window is solid at the
+  point, its own hit test decides, and if that does not confirm the window the choice ends
+  with no application: the window behind is never taken on a guess. The centre on the
+  desktop also means no application. The choice runs off the recording's threads and has
+  500 ms; no application, or no answer in time, records silence with the reason. The
+  recording bar shows the chosen name. Application sound
+  uses the Windows process loopback API and follows the selected process: the sound of its
+  process tree is recorded up to the instant that process exits, and a child process that
+  outlives it is not recorded afterwards. Nothing about the application can end, shorten or
+  shift the audio track. If capture is unavailable, the process exits, or its packets cannot
+  be placed, the track continues as silence on the recording's clock to the final video
+  boundary and the bar and tray show the reason. Closing the recorded window
   still follows the video target's Stop path. AAC in the MP4. A
   sound level mark on the bar shows that sound is arriving. Measured in S5 with two test tones:
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
@@ -577,6 +590,18 @@ keeping a reference in view.
   five-minute run on this PC's device (Sound BlasterX G6) drifted +0.016 ppm against QPC. Still
   unexplained: a 384-frame hole in the device position when a tone starts, and one step in the
   clock offset.
+- **Placing application sound.** Process loopback delivers 48 kHz stereo with QPC stamps and
+  no usable device positions, so it has its own, simpler model: a sample-position clock.
+  Output sample `k` is due at `gate + k / 48,000` on the recording's active timeline (a pause
+  moves the origin). Packets follow one another by frame count. A packet's stamp only gives
+  an error against that count. Errors within 10 ms are jitter or drift and are removed by
+  steering the resampler by at most 500 ppm, so one odd stamp never inserts or removes
+  sound. A shift (silence for a hole, a trim for an overlap) needs three stamped packets in a
+  row beyond 10 ms with the same sign, and the packets wait until it is decided, so sound
+  after a real hole is never written early. Independently of all packets, silence is written
+  up to the position the clock passed one delivery window (at least 200 ms) ago. Stale,
+  overlapping and unstamped packets therefore cannot hold the track back: it always has the
+  recording's duration.
 - **Audio endpoint changes:** the recorder follows the Windows default render endpoint for
   the Console role, the same role used for initial capture. A dedicated MTA thread owns
   the loopback stream and its MMDevice and WASAPI session notification registrations.
@@ -1452,8 +1477,11 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
 10. **Installer.** Assumed: a per-user installer and a portable zip, the toolkit's updater against
     GitHub releases.
 11. **Snipping Tool itself.** Assumed: left installed, its keys taken; an option restores them.
-12. **Sound in a region recording with "one application".** Which application: assumed, the one
-    owning most of the region when recording starts, shown on the bar and changeable there.
+12. **Sound in a region recording with "one application".** Decided: the owner of the window
+    under the region's centre when recording starts, shown on the bar (rule under "What is
+    recorded"). "Most of the region" was dropped: it needs the visible area of every window,
+    which Windows does not give for shaped and transparent windows. Changing it on the bar
+    comes with the application picker.
 13. **Pins across restarts.** Assumed: off.
 14. **Emoji or picture stickers** as an annotation. Assumed: no.
 15. **Copy as table** from recognised text. Assumed: later.

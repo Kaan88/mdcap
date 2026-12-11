@@ -1615,14 +1615,21 @@ fn live_r17_switch(take: u32) {
 }
 
 const APPLICATION_TONE_DESCENDANT: &str = "MDCAP_M3_TONE_DESCENDANT";
+/// The renderer's second tone, which it keeps playing after its root has exited.
+const SURVIVOR_TONE: (f64, f64) = (400.0, 2_500.0);
+/// How long the renderer outlives its root.
+const SURVIVOR_TAIL: Duration = Duration::from_millis(1_500);
 
+/// The selected root process and, below it, the renderer that makes all the sound. The
+/// root relays the test's commands and exits on "exit" without waiting, so the renderer
+/// survives it and is still audible in the system mix.
 #[test]
 #[ignore = "child of the application loopback isolation test"]
 fn live_application_tone_helper() {
-    use std::io::Write;
+    use std::{io::Write, process::Stdio};
 
     if std::env::var_os(APPLICATION_TONE_DESCENDANT).is_none() {
-        let status = Process::new(std::env::current_exe().unwrap())
+        let mut renderer = Process::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
                 "--exact",
@@ -1630,9 +1637,21 @@ fn live_application_tone_helper() {
                 "--nocapture",
             ])
             .env(APPLICATION_TONE_DESCENDANT, "1")
-            .status()
+            .stdin(Stdio::piped())
+            .spawn()
             .unwrap();
-        assert!(status.success());
+        let mut relay = renderer.stdin.take().unwrap();
+        for line in io::stdin().lines().map_while(Result::ok) {
+            if line.trim() == "exit" {
+                // The relay pipe closes with this process: the renderer's cue.
+                std::process::exit(0);
+            }
+            writeln!(relay, "{line}").unwrap();
+            relay.flush().unwrap();
+        }
+        // The test went away without asking for the exit: leave no renderer behind.
+        let _ = renderer.kill();
+        let _ = renderer.wait();
         return;
     }
 
@@ -1649,6 +1668,19 @@ fn live_application_tone_helper() {
     );
     io::stdout().flush().unwrap();
     println!("application-tone {}", click.render.join().unwrap().unwrap());
+    // A marker on each side of the root's exit: this tone starts while the root runs and
+    // continues after it is gone.
+    let survivor = Click::with_tone(Some(SURVIVOR_TONE), None);
+    println!("application-tone survivor");
+    io::stdout().flush().unwrap();
+    while io::stdin()
+        .read_line(&mut command)
+        .is_ok_and(|read| read > 0)
+    {
+        command.clear();
+    }
+    thread::sleep(SURVIVOR_TAIL);
+    drop(survivor);
 }
 
 fn tone_amplitude(samples: impl IntoIterator<Item = f64>, rate: u32, frequency: f64) -> f64 {
@@ -1823,13 +1855,21 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     let reference = flash_reference(&window, probe, signal().parse().unwrap(), || {
         signal().parse().unwrap()
     });
+    // The renderer now plays its second tone. Record it for a while as part of the
+    // selected tree, then make the root exit while the renderer keeps playing.
+    assert_eq!(signal(), "survivor");
+    thread::sleep(Duration::from_millis(400));
+    writeln!(helper.stdin.as_mut().unwrap(), "exit").unwrap();
     assert!(helper.wait().unwrap().success());
     let exit_clock = Clock::new().unwrap();
     let observed_exit = exit_clock.hundred_ns(0, exit_clock.now()) as i64;
+    // Keep the system tap through the interval in which the clip must be silent.
+    thread::sleep(Duration::from_millis(700));
     system.stop().unwrap();
+    let tap = system_ring.take();
     // Compare the 200 ms between 300 and 100 ms before the same click.
     let control = system_tone_window(
-        system_ring.take(),
+        tap.clone(),
         system_rate,
         reference.click - 3_000_000,
         reference.click - 1_000_000,
@@ -1840,6 +1880,20 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     assert!(
         system_included > 0.002 && system_interferer > 0.02,
         "both tones must be present in the matched system interval: {system_included}, {system_interferer}"
+    );
+    // The same interval after the exit that `post_exit_silence` examines in the clip:
+    // the surviving renderer is audible in the system mix throughout it.
+    let after_exit = system_tone_window(
+        tap,
+        system_rate,
+        observed_exit + 2_000_000,
+        observed_exit + 4_500_000,
+    );
+    assert!(after_exit.len() >= system_rate as usize * 24 / 100);
+    let surviving = tone_amplitude(after_exit, system_rate, SURVIVOR_TONE.0);
+    assert!(
+        surviving > 0.02,
+        "the renderer must still be audible after its root exited: {surviving}"
     );
     let exited = recorder.until(|status| {
         status
@@ -1882,6 +1936,21 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
     );
     let exit_sample =
         click + mdcap_mux::movie::from_100ns(observed_exit - reference.click, RATE) as usize;
+    // Before the exit the renderer's second tone is part of the selected tree's sound.
+    let before_exit = tone_amplitude(
+        pcm[exit_sample - 14_400..exit_sample - 4_800]
+            .iter()
+            .copied()
+            .map(f64::from),
+        RATE,
+        SURVIVOR_TONE.0,
+    );
+    assert!(
+        before_exit > 400.0,
+        "the renderer's tone must be recorded while its root runs: {before_exit}"
+    );
+    // After it, the renderer still plays (checked in the system mix above) and the clip
+    // is silent: a surviving child is not recorded.
     let video = movie.video().unwrap();
     assert!(
         post_exit_silence(
@@ -1894,4 +1963,87 @@ fn live_m3_application_loopback_isolation_sync_and_exit() {
         "AAC must run to the final video boundary with a quiet post-exit interval"
     );
     recorder.assert_pause_counters(1, true);
+}
+
+/// An application region take with no process named: the recorder chooses the owner of the
+/// window under the region's centre, shows its name and records its sound.
+#[test]
+#[ignore = "requires Windows desktop, process loopback, an audible render endpoint, hardware H.264 and FFmpeg"]
+fn live_m3_region_sound_follows_the_window_under_the_centre() {
+    let display = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id != 0)
+        .unwrap();
+    // A window of this process with an ordinary class, 40 px into the display, and a
+    // region exactly over it. Region rects are local to the display.
+    let _window = TestWindow::open_as(
+        display.rect.x + 40,
+        display.rect.y + 40,
+        true,
+        windows::core::w!("M3 region sound target"),
+    );
+    let own = mdcap_audio::application_identity(std::process::id()).unwrap();
+    let name = Path::new(&own.executable)
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    // This process makes the sound of the application under the region.
+    let tone = Click::with_tone(Some((250.0, 2_500.0)), None);
+    let mut recorder = Recorder::spawn_logged();
+    let selection = recorder.arm(display.id, Some(Rect::new(40, 40, 400, 300)));
+    recorder.request(Command::Accept {
+        selection,
+        options: Options {
+            frame_rate: FrameRate::Display,
+            sound: Sound::RegionApplication,
+            countdown: false,
+            ..Options::default()
+        },
+    });
+    let chosen = recorder
+        .until(|status| status.sound_application.is_some() && status.durable.fragments >= 2);
+    assert_eq!(chosen.sound_application.as_deref(), Some(name.as_str()));
+    assert!(chosen.sound_warning.is_none(), "{:?}", chosen.sound_warning);
+    recorder.until(|status| status.durable.end_100ns > chosen.elapsed_100ns + 15_000_000);
+    let stopped = desire(&mut recorder, selection, DesiredState::Stopped);
+    assert!(
+        stopped.sound_warning.is_none(),
+        "{:?}",
+        stopped.sound_warning
+    );
+    let finished = recorder.until(|status| status.phase == Phase::Finished);
+    assert!(
+        finished.sound_warning.is_none(),
+        "{:?}",
+        finished.sound_warning
+    );
+    drop(tone);
+
+    let clip = find_file(&recorder.root, CLIP_FILE).unwrap();
+    let movie = read_index(&mut File::open(&clip).unwrap()).unwrap();
+    let video = movie.video().unwrap();
+    let audio = audio_track(&movie);
+    let block = to_100ns(mdcap_audio::AAC_BLOCK as u64, RATE);
+    assert!(
+        audio.end_100ns() >= video.end_100ns() - to_100ns(1, video.timescale)
+            && audio.end_100ns() <= video.end_100ns() + block,
+        "AAC must run to the final video boundary"
+    );
+    let pcm = decoded_sound(&clip);
+    // Half a second from the middle of the take.
+    let middle = pcm.len() / 2;
+    let recorded = tone_amplitude(
+        pcm[middle - 12_000..middle + 12_000]
+            .iter()
+            .copied()
+            .map(f64::from),
+        RATE,
+        250.0,
+    );
+    assert!(
+        recorded > 400.0,
+        "the chosen application's tone must be in the clip: {recorded}"
+    );
 }
