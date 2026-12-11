@@ -301,7 +301,14 @@ pub struct Replayed {
     pub highest_id: Option<CaptureId>,
     /// Lines of an unknown record kind, kept verbatim and in their original order.
     pub unknown_lines: Vec<String>,
+    /// Durable retention deletions whose files still need to be removed.
+    pub retention_pending: std::collections::BTreeMap<CaptureId, Vec<String>>,
 }
+
+/// Extra field on a deleted record that commits a retention deletion.
+pub const RETENTION_INTENT: &str = "retention-intent-v1";
+/// Extra field on a deleted record once retention has durably removed the directory.
+pub const RETENTION_COMPLETE: &str = "retention-complete-v1";
 
 impl Replayed {
     /// The capture with this id, if the journal has it.
@@ -564,6 +571,17 @@ pub fn replay(text: &str) -> Replayed {
                     Some(highest) => highest.max(id),
                     None => id,
                 });
+                if let Record::Deleted { extra, .. } = &record {
+                    match extra.first().map(String::as_str) {
+                        Some(RETENTION_INTENT) => {
+                            replayed.retention_pending.insert(id, extra.clone());
+                        }
+                        Some(RETENTION_COMPLETE) => {
+                            replayed.retention_pending.remove(&id);
+                        }
+                        _ => {}
+                    }
+                }
                 fold.apply(record);
             }
             Err(LineError::UnknownKind(_)) => {
@@ -733,8 +751,8 @@ fn unknown_line_id(line: &str) -> Option<CaptureId> {
 /// capture: a used capture, unstarred, unannotated, with no copy and no recording end needs just
 /// its `created` line. Extra fields from a newer version are written after the known ones, and a
 /// record is kept when it carries extras even if its known state is the default. A deleted
-/// capture needs no line at all. Lines of an unknown kind are written after the known records in
-/// their original order, so an older version never destroys a newer version's data. Feeding the
+/// capture keeps its retention intent until file removal completes. Lines of an unknown kind
+/// are written after the known records in their original order. Feeding the
 /// result to `replay` gives the same captures; the damage counts are not part of the state and
 /// start at zero.
 pub fn compact(replayed: &Replayed) -> String {
@@ -790,6 +808,12 @@ pub fn compact(replayed: &Replayed) -> String {
                 extra: capture.extras.finished.clone(),
             }));
         }
+    }
+    for (&id, extra) in &replayed.retention_pending {
+        text.push_str(&encode(&Record::Deleted {
+            id,
+            extra: extra.clone(),
+        }));
     }
     for line in &replayed.unknown_lines {
         text.push_str(line);

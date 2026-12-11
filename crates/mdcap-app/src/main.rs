@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
+mod cleanup;
+#[cfg(windows)]
 mod completion;
 #[cfg(windows)]
 mod experiments;
@@ -24,7 +26,9 @@ fn main() {
     let _launch = match mdcap::sys::maintenance::launch() {
         Ok(lock) => lock,
         Err(error) => {
-            eprintln!("mdcap-app cannot start during setup or while its launch gate is unavailable: {error}");
+            eprintln!(
+                "mdcap-app cannot start during setup or while its launch gate is unavailable: {error}"
+            );
             std::process::exit(1);
         }
     };
@@ -35,13 +39,24 @@ fn main() {
         .as_deref()
     {
         #[cfg(windows)]
-        Some(mdcap_proto::args::SHOT) => shot::run(args.collect()),
+        Some(mdcap_proto::args::SHOT) => {
+            let args: Vec<_> = args.collect();
+            if args.iter().any(|arg| arg == mdcap_proto::args::STANDBY) {
+                shot::run(args)
+            } else {
+                cleanup::protected(args, shot::run)
+            }
+        }
         #[cfg(windows)]
-        Some(mdcap_proto::args::RECORD) => record::run(args.collect()),
+        Some(mdcap_proto::args::RECORD) => cleanup::protected(args.collect(), record::run),
         #[cfg(windows)]
         Some(mdcap_proto::args::COMPLETE) => completion::run(args),
         #[cfg(windows)]
-        Some(mdcap_proto::args::RECOVER_RECORDINGS) => recovery::run(args),
+        Some(mdcap_proto::args::RECOVER_RECORDINGS) => {
+            cleanup::protected(args.collect(), |args| recovery::run(args.into_iter()))
+        }
+        #[cfg(windows)]
+        Some(mdcap_proto::args::CLEAN) => cleanup::run(args),
         #[cfg(windows)]
         Some("--selftest") => selftest::run(),
         #[cfg(windows)]
@@ -57,7 +72,9 @@ fn main() {
             experiments::warm(args.next().and_then(|a| a.into_string().ok()).as_deref())
         }
         #[cfg(windows)]
-        Some(mdcap_proto::args::UI) => ui::exit(ui::run(args.collect())),
+        Some(mdcap_proto::args::UI) => {
+            cleanup::protected(args.collect(), |args| ui::exit(ui::run(args)))
+        }
         Some(mdcap_proto::args::PIN) => {
             eprintln!("not built yet");
             match (args.next(), args.next(), args.next()) {
@@ -83,7 +100,7 @@ fn main() {
             mdcap_proto::exit::BAD_ARGUMENTS
         }
         _ => {
-            eprintln!("usage: mdcap-app shot | record | ui --open ID [--library DIR]");
+            eprintln!("usage: mdcap-app shot | record | ui --open ID | clean [--library DIR]");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
     };

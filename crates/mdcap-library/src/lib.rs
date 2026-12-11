@@ -1,5 +1,5 @@
 //! The screenshot library and its flat PNG exports. Call from a file worker.
-//! Deliberately not here: retention policy, capture timing, and the clipboard.
+//! The retention policy lives in mdcap-model.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,6 +50,8 @@ pub struct Stored {
     pub directory: PathBuf,
     /// Commit phase durations in microseconds: reservation, PNG encoding, files, and journal.
     pub commit_us: [u128; 4],
+    #[cfg(windows)]
+    _activity: retention::Activity,
 }
 
 /// Builds a straight RGBA crop, with transparent pixels between displays.
@@ -785,6 +787,8 @@ fn store_with(
 ) -> io::Result<Stored> {
     let started = Instant::now();
     fs::create_dir_all(root)?;
+    #[cfg(windows)]
+    let activity = retention::protect(root)?;
     let f = &shot.fields;
     let day = root
         .join(format!("{:04}", f.year))
@@ -867,6 +871,8 @@ fn store_with(
             (flushed - encoded).as_micros(),
             (journaled - flushed).as_micros(),
         ],
+        #[cfg(windows)]
+        _activity: activity,
     })
 }
 
@@ -2286,6 +2292,8 @@ pub use completion::{
     pending_completions, recording_in_progress, sweep_export_stages, thumbnail_needed,
 };
 mod recording;
+#[cfg(windows)]
+pub mod retention;
 mod verified_rewrite;
 pub use recording::{
     ClaimedRecording, PART_FILE, RecordingStart, StartedRecording, UnfinishedRecording,

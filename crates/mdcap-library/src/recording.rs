@@ -326,6 +326,8 @@ pub(crate) fn start_with(
         ));
     }
     fs::create_dir_all(root)?;
+    #[cfg(windows)]
+    let _activity = crate::retention::protect(root)?;
     let f = &start.fields;
     let day = root
         .join(format!("{:04}", f.year))
@@ -810,7 +812,7 @@ pub(crate) fn recording_marker_present(root: &Path, id: CaptureId) -> io::Result
         .try_exists()
 }
 
-fn lease_held(path: &Path) -> io::Result<bool> {
+pub(crate) fn lease_held(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !crate::is_reparse_point(&meta) => {}
         Ok(_) => return Ok(false),

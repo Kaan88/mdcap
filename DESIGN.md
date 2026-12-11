@@ -693,8 +693,8 @@ The original recording stays in the library; an export is a new file.
 ### Where things are
 
 ```
+%APPDATA%\mdcap\settings.txt    the toolkit's settings file layer
 %LOCALAPPDATA%\mdcap\
-  settings.txt                 the toolkit's settings file layer
   library\
     journal.txt                one line per event (added, changed, starred, removed); replayed at start
     2026\12\04\
@@ -727,6 +727,19 @@ The original recording stays in the library; an export is a new file.
   cleaned oldest first, when the tool is idle. Starred captures are never cleaned. Captures closed
   with `Esc` are cleaned after a day. The limits and "clean now" are in Settings, with the
   library's present size.
+- **Cleanup worker:** `mdcap-app clean [--library DIR]` loads the same retention settings as the
+  app. Each pass protects the five newest live IDs, the configured minimum age, starred captures,
+  unfinished recordings and captures with unsettled recording or export work. Below the recorder's
+  start guard (1.5 GiB), the pass can apply an earlier size limit based on the free-space shortfall.
+  It uses the same eligibility checks for that work. The role gives a busy settings store up to
+  one second, then checks a five-second deadline between library operations and attempts up to 32
+  deletions. An outstanding filesystem call may finish after that deadline.
+- **Crash recovery:** retention flushes a `deleted` journal record with the verified library
+  directory and its file identity before removing its contents. It flushes the parent directory
+  before appending a completion record. The next pass resumes durable intents, including partial
+  removals. The worker uses the date tree and ordinary Windows file handles. It skips reparse
+  points, ambiguous directories and captures with damaged journal changes, and ignores exported
+  paths when deleting files.
 
 ### The folder copy
 
@@ -1233,6 +1246,24 @@ for it:
 
 Both are measured, not assumed: a test starts mdcap, leaves it idle for ten minutes and fails if
 the resident or the standby child used any processor time or grew.
+
+### Resident cleanup hook
+
+Use `mdcap::sys::cleanup::launch(app, library)` once after startup recovery leaves the library
+idle and after a screenshot or recorder/completion chain finishes. The helper starts a hidden,
+below-normal-priority child and returns its process handle. Track at most one child, reap it using
+the process-exit notification, and cancel it with the child handle before dispatching a new
+capture to a standby `shot`. This works even if the worker exits between its journal intent and
+completion. A refused low-disk recording start can use the same idle hook after the recorder
+exits. The helper is ready for the resident event handlers to call.
+
+The editor/main window, recorder, direct screenshot, recovery and completion roles hold
+cross-process shared activity leases for their library. A screenshot's stored original holds
+the lease through its subsequent library writes, including when taken by standby. A live
+per-recording marker also prevents a pass for that library. The worker probes activity while
+scanning and acquires exclusive access only during each deletion transaction. It yields if
+activity or a journal write intervenes. Launch from the existing events, without adding an
+idle wakeup or linking the resident to the library.
 
 ## Budgets
 

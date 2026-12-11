@@ -176,6 +176,22 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = OsString>) -> i32 {
         job,
         editor: opens_editor,
     } = options;
+    let activity = root.try_exists().and_then(|exists| {
+        if exists {
+            mdcap_library::retention::protect(&root).map(Some)
+        } else {
+            Ok(None)
+        }
+    });
+    let _activity = match activity {
+        Ok(Some(lease)) => lease,
+        Ok(None) if matches!(job, Job::Retry) => return exit::OK,
+        Ok(None) => return exit::FAILED,
+        Err(error) => {
+            log(&root, &format!("Cannot protect the library: {error}"));
+            return exit::FAILED;
+        }
+    };
     let done = match job {
         // The frame alone needs no destination folder.
         Job::Frame(id) => folder(&root, id).and_then(|directory| {

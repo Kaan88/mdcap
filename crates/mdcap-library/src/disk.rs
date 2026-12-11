@@ -38,6 +38,10 @@ pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
         .write(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(path)?;
+    sync_directory_handle(&directory)
+}
+
+pub(super) fn sync_directory_handle(directory: &File) -> io::Result<()> {
     // SAFETY: The file owns a live directory handle for the duration of the call.
     unsafe { FlushFileBuffers(HANDLE(directory.as_raw_handle())) }.map_err(os_error)
 }
@@ -114,6 +118,12 @@ pub(super) fn remove_identified(path: &Path, expected: (u64, u128)) -> io::Resul
     {
         return Ok(false);
     }
+    delete_on_close(&file)?;
+    Ok(true)
+}
+
+/// Mark the object already opened with DELETE access for deletion.
+pub(super) fn delete_on_close(file: &File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: The live handle has DELETE access and disposition is initialized and sized.
     unsafe {
@@ -124,8 +134,7 @@ pub(super) fn remove_identified(path: &Path, expected: (u64, u128)) -> io::Resul
             size_of::<FILE_DISPOSITION_INFO>() as u32,
         )
     }
-    .map_err(os_error)?;
-    Ok(true)
+    .map_err(os_error)
 }
 
 /// The file's identity when its volume keeps file IDs across a rename, so that a renamed file
