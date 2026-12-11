@@ -40,6 +40,7 @@ use aim::{Action, Aim};
 struct Options {
     library: Option<PathBuf>,
     folder: Option<PathBuf>,
+    folder_copy: Option<mdcap_model::settings::FolderCopy>,
     mode: Option<Mode>,
     after: Option<After>,
     script: Option<PathBuf>,
@@ -880,6 +881,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
             script: options.script.clone(),
             stamp,
             cancel,
+            instance: options.recorder_instance.clone(),
         },
         &mut recorder,
     );
@@ -920,8 +922,23 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     result
 }
 
+fn capture_settings(options: &Options) -> mdcap_model::settings::Settings {
+    if options.script.is_some() || options.headless {
+        return mdcap_model::settings::Settings::default();
+    }
+    mdcap_settings::Store::for_run(
+        options.library.as_deref(),
+        options.recorder_instance.as_deref(),
+    )
+    .and_then(|store| store.load_logged(|warning| eprintln!("Settings: {warning}")))
+    .unwrap_or_else(|error| {
+        eprintln!("Settings: {error}");
+        mdcap_model::settings::Settings::default()
+    })
+}
+
 fn take(
-    options: Options,
+    mut options: Options,
     stamp: Option<u64>,
     (received, parsed): (Option<u64>, Option<u64>),
     stored_id: &Mutex<Option<String>>,
@@ -929,10 +946,15 @@ fn take(
     warm: WarmSlot,
     live_workers: &LiveWorkers,
 ) -> ResultBox<()> {
-    let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
-    if matches!(mode, Mode::Record | Mode::RecordLastRegion) {
+    if matches!(options.mode, Some(Mode::Record | Mode::RecordLastRegion)) {
         return record(&options, stamp);
     }
+    if matches!(options.after, None | Some(After::AsSetting)) {
+        let settings = capture_settings(&options);
+        options.after = Some(settings.resolve_after(After::AsSetting));
+        options.folder_copy = Some(settings.folder_copy);
+    }
+    let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
     if !matches!(
         mode,
         Mode::Select | Mode::Window | Mode::Display | Mode::AllDisplays | Mode::LastRegion
@@ -959,8 +981,19 @@ fn take(
         .map_or_else(mdcap_library::default_root, Ok)?;
     // The GDI copy is the durable original: take it before any held GPU work. See NOTES.md.
     let capture = Capture::take(clock)?;
+    // Resident commands already carry the resolved after-action. Read this take's
+    // output settings only after freezing the key-time desktop.
+    if options.folder_copy.is_none() {
+        options.folder_copy = Some(capture_settings(&options).folder_copy);
+    }
     let cleanup_root = root.clone();
-    let cleanup_folder = options.folder.clone();
+    let cleanup_folder = options.folder.clone().or_else(|| {
+        options
+            .folder_copy
+            .as_ref()
+            .and_then(|copy| copy.screenshots_folder.as_ref())
+            .map(PathBuf::from)
+    });
     let gpu_flights = Arc::new(Mutex::new(Vec::<hdr::Flight>::new()));
     let cleanup_flights = Arc::clone(&gpu_flights);
     let cleanup_live = Arc::clone(live_workers);
@@ -2790,6 +2823,7 @@ fn write_shot(
         ..
     } = commit;
     let mut fields = fields.clone();
+    fields.n = u32::try_from(stored.id.seq().saturating_add(1)).unwrap_or(u32::MAX);
     let mut provenance_update = Vec::new();
     for (key, frozen, late) in [
         ("app", &mut fields.app, &source.app),
@@ -2813,10 +2847,18 @@ fn write_shot(
     let mut interest = worker.initial_interest.clone();
     let delivery = &worker.delivery;
     let wake = worker.wake;
-    let folder = options
-        .folder
-        .clone()
-        .map_or_else(mdcap_library::default_folder, Ok);
+    let copy = options
+        .folder_copy
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| mdcap_model::settings::Settings::default().folder_copy);
+    let folder = || {
+        copy.screenshots_folder
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| options.folder.clone())
+            .map_or_else(mdcap_library::default_folder, Ok)
+    };
     let maintenance = warnings.clone();
     let pixels = pixels.as_ref();
     let mut logs = maintenance;
@@ -2952,9 +2994,14 @@ fn write_shot(
         outcome = Outcome::Saved;
         notice = "Saved".into();
         let copy_test = options.hdr_copy_test && pick.action == Action::Copy;
-        let saving = (matches!(pick.action, Action::Save | Action::Quiet | Action::CopyFile)
-            || copy_test)
-            && !options.headless;
+        use mdcap_model::settings::FolderCopyMode;
+        let saving = !options.headless
+            && (copy_test
+                || match copy.mode {
+                    FolderCopyMode::All => true,
+                    FolderCopyMode::Explicit => pick.action == Action::Save,
+                    FolderCopyMode::Off => false,
+                });
         let mut notified = None;
         let mut rounded = pick.rounded;
         let key_rect = rect;
@@ -3158,19 +3205,21 @@ fn write_shot(
                 }
             }
             if saving && deliver {
-                let saved =
-                    folder.and_then(|folder| mdcap_library::save(root, &folder, &fields, &png));
+                let saved = folder().and_then(|folder| {
+                    mdcap_library::save_with_template(
+                        root,
+                        &folder,
+                        &fields,
+                        &png,
+                        &copy.filename_template,
+                    )
+                });
                 match saved {
                     Ok(path) => {
                         if options.script.is_some() {
                             mdcap_library::verify_image(&path, picture)?;
                         }
                         export = Some(path);
-                        if pick.action == Action::Quiet
-                            && let Some(image) = picture.scaled_to_fit(308, 171)
-                        {
-                            thumbnail = Some((image, export.as_ref().unwrap().clone()));
-                        }
                         if outcome == Outcome::Copied {
                             outcome = Outcome::CopiedAndSaved;
                         }
@@ -3190,7 +3239,30 @@ fn write_shot(
                 notified = Some(confirmed.elapsed().as_micros());
                 wake.post();
             }
-            if copying_file && let Some(path) = export.as_ref() {
+            let file_path = if deliver && (copying_file || pick.action == Action::Quiet) {
+                match export
+                    .clone()
+                    .map_or_else(|| mdcap_library::publish_delivery(stored, &png), Ok)
+                {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        logs.push(format!("Could not store the selected file: {error}"));
+                        if copying_file {
+                            failure = Some(format!("Could not store the selected file: {error}"));
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if pick.action == Action::Quiet
+                && let Some(path) = &file_path
+                && let Some(image) = picture.scaled_to_fit(308, 171)
+            {
+                thumbnail = Some((image, path.clone()));
+            }
+            if copying_file && let Some(path) = file_path {
                 let path = std::path::absolute(path)?;
                 let names = [path
                     .to_str()
@@ -3200,7 +3272,11 @@ fn write_shot(
                 match publish_clipboard(&formats) {
                     Ok(()) => {
                         notice = "Copied as file".into();
-                        outcome = Outcome::CopiedAndSaved;
+                        outcome = if export.is_some() {
+                            Outcome::CopiedAndSaved
+                        } else {
+                            Outcome::Copied
+                        };
                     }
                     Err(error) => {
                         notice = "Clipboard busy".into();

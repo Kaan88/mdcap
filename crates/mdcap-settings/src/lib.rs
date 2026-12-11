@@ -183,6 +183,18 @@ impl Store {
             .map(|p| Self::new(PathBuf::from(p).join("mdcap")))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not set"))
     }
+    /// Named runs keep settings in their own library.
+    pub fn for_run(library: Option<&Path>, instance: Option<&str>) -> io::Result<Self> {
+        match (library, instance) {
+            (Some(root), Some(_)) => Ok(Self::new(root.join("settings"))),
+            (None, Some(_)) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Named settings require a library",
+            )),
+            (_, None) => Self::per_user(),
+        }
+    }
+
     pub fn path(&self) -> PathBuf {
         self.dir.join("settings.txt")
     }
@@ -261,6 +273,18 @@ impl Store {
     /// Read, edit and commit under one interprocess lock.
     pub fn update(&self, edit: impl FnOnce(&mut Settings)) -> io::Result<Loaded> {
         self.update_resetting(&[], edit)
+    }
+
+    /// Commit a validated edit or leave the original bytes in place on error.
+    pub fn try_update(
+        &self,
+        edit: impl FnOnce(&mut Settings) -> io::Result<()>,
+    ) -> io::Result<Loaded> {
+        self.mutate(|snapshot| {
+            let mut settings = snapshot.view.loaded.settings.clone();
+            edit(&mut settings)?;
+            snapshot.apply(&settings, &[])
+        })
     }
 
     /// Persist the named fields even if their typed values remain the same.

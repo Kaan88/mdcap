@@ -69,20 +69,33 @@ struct Options {
 
 /// Where one completion copies to, and whether it opens the editor.
 struct Settings {
+    folder: Option<PathBuf>,
+    template: String,
     editor: bool,
     instance: Option<String>,
 }
 
 impl Settings {
-    fn new(instance: Option<String>, editor: bool) -> Self {
+    fn new(instance: Option<String>, editor: bool, root: &Path) -> Self {
+        let defaults = mdcap_model::settings::Settings::default();
+        let settings = mdcap_settings::Store::for_run(Some(root), instance.as_deref())
+            .and_then(|store| store.load_logged(|warning| log(root, warning)))
+            .unwrap_or_else(|error| {
+                log(root, &format!("Settings: {error}"));
+                defaults
+            });
         Self {
-            editor: editor && instance.is_none(),
+            folder: settings.folder_copy.recordings_folder.map(PathBuf::from),
+            template: settings.folder_copy.filename_template,
+            editor: editor && instance.is_none() && !settings.silent_recording_stop,
             instance,
         }
     }
 
     fn destination(&self, root: &Path) -> io::Result<PathBuf> {
-        if self.instance.is_some() {
+        if let Some(folder) = &self.folder {
+            Ok(folder.clone())
+        } else if self.instance.is_some() {
             Ok(root.join("exports"))
         } else {
             mdcap_library::recordings_folder()
@@ -189,14 +202,14 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = OsString>) -> i32 {
             })
         }),
         Job::One(id) => (|| {
-            let settings = Settings::new(instance, opens_editor);
+            let settings = Settings::new(instance, opens_editor, &root);
             let directory = folder(&root, id)?;
             let make_frame = |id| make_frame(&root, &directory, id, settings.instance.as_deref());
             let open_editor = |id| editor(&root, id, settings.instance.as_deref());
             complete(&root, &directory, id, &settings, &make_frame, &open_editor)?;
             retry(&root, &settings, Some(id))
         })(),
-        Job::Retry => retry(&root, &Settings::new(instance, opens_editor), None),
+        Job::Retry => retry(&root, &Settings::new(instance, opens_editor, &root), None),
     };
     if let Err(error) = done {
         log(&root, &error.to_string());
@@ -270,22 +283,39 @@ fn complete(
     }
     let mut held = None;
     std::thread::scope(|scope| {
-      let worker = settings.editor.then(|| scope.spawn(|| editor(id)));
-      let mut notices = coordinate(
-        &|line| log(root, &format!("{id}: {line}")),
-        false,
-        true,
-        || Ok(()),
-        || Ok(()),
-        || {
-            let lock = held.insert(ExportLock::acquire(root)?);
-            export(lock, root, directory, id, &settings.destination(root)?)
-        },
-      );
-      for notice in notices.drain(..) { notify(settings.instance.as_deref(), notice); }
-      let result = if let Some(lock) = held { drain_exports(&lock, root, settings, Some(id)) } else { Ok(()) };
-      if let Some(worker) = worker && let Ok(Err(error)) = worker.join() { log(root, &format!("{id}: editor: {error}")); }
-      result
+        let worker = settings.editor.then(|| scope.spawn(|| editor(id)));
+        let mut notices = coordinate(
+            &|line| log(root, &format!("{id}: {line}")),
+            false,
+            true,
+            || Ok(()),
+            || Ok(()),
+            || {
+                let lock = held.insert(ExportLock::acquire(root)?);
+                export(
+                    lock,
+                    root,
+                    directory,
+                    id,
+                    &settings.destination(root)?,
+                    &settings.template,
+                )
+            },
+        );
+        for notice in notices.drain(..) {
+            notify(settings.instance.as_deref(), notice);
+        }
+        let result = if let Some(lock) = held {
+            drain_exports(&lock, root, settings, Some(id))
+        } else {
+            Ok(())
+        };
+        if let Some(worker) = worker
+            && let Ok(Err(error)) = worker.join()
+        {
+            log(root, &format!("{id}: editor: {error}"));
+        }
+        result
     })?;
     Ok(())
 }
@@ -333,10 +363,11 @@ fn export(
     directory: &Path,
     id: CaptureId,
     destination: &Path,
+    template: &str,
 ) -> io::Result<ExportOutcome> {
     let capture = mdcap_library::capture_by_id(root, id)?
         .ok_or_else(|| io::Error::other("Recording missing from the journal"))?;
-    let stem = mdcap_library::recording_export_stem(&capture)?;
+    let stem = mdcap_library::recording_export_stem_with_template(&capture, template)?;
     mdcap_library::export_recording(
         lock,
         root,
@@ -420,7 +451,14 @@ fn drain_exports(
             if mdcap_library::recording_in_progress(root)? {
                 return Ok(());
             }
-            match export(lock, root, &pending.directory, pending.id, &destination) {
+            match export(
+                lock,
+                root,
+                &pending.directory,
+                pending.id,
+                &destination,
+                &settings.template,
+            ) {
                 Ok(ExportOutcome::DeferredForRecording) => return Ok(()),
                 Ok(ExportOutcome::Pending) => log(
                     root,

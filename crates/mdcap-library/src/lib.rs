@@ -199,6 +199,7 @@ fn remove_discarded(root: &Path, directory: &Path) -> io::Result<()> {
         "pointer.png",
         "meta.txt",
         "exact.png",
+        "capture.png",
         "original.jxr",
     ] {
         remove(&directory.join(name))?;
@@ -1840,6 +1841,14 @@ pub fn publish_exact(stored: &Stored, png: &[u8]) -> io::Result<()> {
     sync_dir(&stored.directory)
 }
 
+/// Keeps the delivered selection available for clipboard file and thumbnail drag.
+pub fn publish_delivery(stored: &Stored, png: &[u8]) -> io::Result<PathBuf> {
+    let path = stored.directory.join("capture.png");
+    write_new(&path, png)?;
+    sync_dir(&stored.directory)?;
+    Ok(path)
+}
+
 /// Adds the lossless half-float original without replacing the hotkey PNG.
 pub fn publish_hdr(stored: &Stored, jxr: &[u8]) -> io::Result<()> {
     write_new(&stored.directory.join("original.jxr"), jxr)?;
@@ -1949,12 +1958,23 @@ pub fn save_png_as(path: &Path, image: &Image) -> io::Result<()> {
 
 /// Writes a flat PNG without replacing existing files. Uses the model's default name template.
 pub fn save(root: &Path, folder: &Path, fields: &Fields, png: &[u8]) -> io::Result<PathBuf> {
+    save_with_template(root, folder, fields, png, TEMPLATE)
+}
+
+/// Writes the flat screenshot copy with the configured template.
+pub fn save_with_template(
+    root: &Path,
+    folder: &Path,
+    fields: &Fields,
+    png: &[u8],
+    template: &str,
+) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
     let tmp = root.join("tmp");
     fs::create_dir_all(&tmp)?;
     let shared_volume = same_volume(&tmp, folder);
     let temp_dir = if shared_volume { &tmp } else { folder };
-    let stem = names::render(TEMPLATE, fields);
+    let stem = names::render(template, fields);
     let mut seen = fs::read_dir(folder)?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
@@ -2278,7 +2298,7 @@ pub use recfile::{
 mod finish;
 pub use finish::{
     CLIP_FILE, Finish, Published, RecordingDrops, SCRATCH_MARGIN, finish_active_recording,
-    finish_recording, finish_recording_with_drops,
+    finish_active_recording_with_copy, finish_recording, finish_recording_with_drops,
 };
 mod recovery;
 pub use recovery::{
@@ -2337,7 +2357,10 @@ mod disk {
 #[cfg(not(windows))]
 use disk::{create_temp, reveal, same_volume, sync_dir, volumes_share};
 #[cfg(windows)]
-pub use paths::{default_folder, local_fields, recording_export_stem, recordings_folder};
+pub use paths::{
+    default_folder, local_fields, recording_export_stem, recording_export_stem_with_template,
+    recordings_folder,
+};
 
 /// Looks up a live capture and its kind in the journal. Deleted IDs are absent.
 pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::Capture>> {

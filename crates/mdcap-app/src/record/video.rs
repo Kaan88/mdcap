@@ -3,8 +3,8 @@
 use super::*;
 use mdcap_library::{
     CloseReport, RecordingDrops, RecordingStart, StartedRecording, SystemFreeSpace,
-    discard_empty_recording, discard_recording, ensure_free_space, finish_active_recording,
-    request_recording_discard, start_recording,
+    discard_empty_recording, discard_recording, ensure_free_space,
+    finish_active_recording_with_copy, request_recording_discard, start_recording,
 };
 use mdcap_media::{CaptureSource, WindowSource};
 use mdcap_model::{
@@ -111,8 +111,17 @@ fn r16b_pipeline_wakes_coalesce_until_consumed() {
 }
 
 impl Worker {
-    pub(super) fn spawn(root: &Path, updates: WorkerUpdates) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::default())
+    pub(super) fn spawn(
+        root: &Path,
+        updates: WorkerUpdates,
+        instance: Option<&str>,
+    ) -> io::Result<Self> {
+        Self::spawn_with(
+            root,
+            updates,
+            fail::Hooks::default(),
+            mdcap_settings::Store::for_run(Some(root), instance).ok(),
+        )
     }
 
     /// A worker on the real pipeline with one fault injected.
@@ -122,7 +131,7 @@ impl Worker {
         updates: WorkerUpdates,
         fault: InjectedFault,
     ) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::inject(fault))
+        Self::spawn_with(root, updates, fail::Hooks::inject(fault), None)
     }
 
     /// A worker on the fixture pipeline.
@@ -132,10 +141,15 @@ impl Worker {
         updates: WorkerUpdates,
         fault: Option<InjectedFault>,
     ) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::fixture(fault))
+        Self::spawn_with(root, updates, fail::Hooks::fixture(fault), None)
     }
 
-    fn spawn_with(root: &Path, updates: WorkerUpdates, hooks: fail::Hooks) -> io::Result<Self> {
+    fn spawn_with(
+        root: &Path,
+        updates: WorkerUpdates,
+        hooks: fail::Hooks,
+        settings: Option<mdcap_settings::Store>,
+    ) -> io::Result<Self> {
         let (inputs, received) = mpsc::channel();
         let wake = inputs.clone();
         let (finished, done) = mpsc::channel();
@@ -145,6 +159,7 @@ impl Worker {
             .spawn(move || {
                 Session {
                     root,
+                    settings,
                     identity: mdcap_capture::process_identity().ok(),
                     target: None,
                     recording: None,
@@ -283,6 +298,7 @@ impl Effects for Worker {
 
 struct Session {
     root: PathBuf,
+    settings: Option<mdcap_settings::Store>,
     identity: Option<(u32, u64)>,
     target: Option<PreparedTarget>,
     recording: Option<StartedRecording>,
@@ -773,9 +789,27 @@ impl Session {
             .recording
             .as_ref()
             .ok_or_else(|| diagnostic("finish", "The reservation is missing"))?;
-        let finished =
-            finish_active_recording(&self.root, recording, &close, &SystemFreeSpace, self.drops)
-                .map_err(|e| io_diagnostic("finish", e))?;
+        let folder_copy = self
+            .settings
+            .as_ref()
+            .and_then(|store| {
+                store
+                    .load_logged(|warning| eprintln!("Settings: {warning}"))
+                    .inspect_err(|error| eprintln!("Settings: {error}"))
+                    .ok()
+            })
+            .is_none_or(|settings| {
+                settings.folder_copy.mode == mdcap_model::settings::FolderCopyMode::All
+            });
+        let finished = finish_active_recording_with_copy(
+            &self.root,
+            recording,
+            &close,
+            &SystemFreeSpace,
+            self.drops,
+            folder_copy,
+        )
+        .map_err(|e| io_diagnostic("finish", e))?;
         self.published = !finished.journal_pending;
         eprintln!(
             "record: published {} bytes ({} ms)",

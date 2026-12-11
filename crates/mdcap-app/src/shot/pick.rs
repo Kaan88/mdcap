@@ -19,8 +19,8 @@ use mdcap_model::{
     keytable::Mode,
     overlay::RegionDisplay,
     picker::{
-        Decision, Picked, Reject, arm_monitor, choices_from_text, choices_to_text, countdown_digit,
-        countdown_wait_ms, decide, next_frame_rate, toggle_sound,
+        Decision, Picked, Reject, arm_monitor, countdown_digit, countdown_wait_ms, decide,
+        next_frame_rate, toggle_sound,
     },
     recording::{Options, ProcessIdentity, Sound, Target},
     select::parse_size,
@@ -218,7 +218,17 @@ impl Session {
         probe: Probe<'_>,
         link: &mut dyn RecorderLink,
     ) -> Option<Outcome> {
-        let decided = Self::pick(aim, probe).and_then(|p| decide(p, &regions(aim), self.options));
+        let decided = Self::pick(aim, probe).and_then(|picked| {
+            let mut options = self.options;
+            if let (
+                mdcap_model::recording::Sound::RegionApplication,
+                Picked::Window { process, .. },
+            ) = (options.sound, picked)
+            {
+                options.sound = mdcap_model::recording::Sound::Application(process);
+            }
+            decide(picked, &regions(aim), options)
+        });
         match decided {
             Err(reject) => {
                 aim.hint = Some(reject.hint());
@@ -435,21 +445,56 @@ pub(super) struct RunOptions {
     /// Receives one message when the resident asks for the picker to be cancelled (a second
     /// press of Record before the picker armed). Handled as Escape would be.
     pub cancel: Option<mpsc::Receiver<()>>,
+    pub instance: Option<String>,
 }
 
-const CHOICES_FILE: &str = "record-choices.txt";
-
-fn load_choices(root: &Path) -> Options {
-    std::fs::read_to_string(root.join(CHOICES_FILE))
-        .map(|text| choices_from_text(&text))
-        .unwrap_or_default()
+fn load_choices(store: &mdcap_settings::Store, root: &Path) -> Options {
+    use mdcap_model::settings::RecordingSound;
+    if let Err(error) = store.import_recording_choices_once(root) {
+        eprintln!("Recording choices: {error}");
+    }
+    let recording = store
+        .load_logged(|warning| eprintln!("Settings: {warning}"))
+        .unwrap_or_else(|error| {
+            eprintln!("Settings: {error}");
+            mdcap_model::settings::Settings::default()
+        })
+        .recording;
+    let application = recording.sound == RecordingSound::Application;
+    let mut recording = recording;
+    if application {
+        recording.sound = RecordingSound::Off;
+    }
+    let mut options = recording.options(None).unwrap_or_default();
+    // This picker has no encoder for these modes. Keep the settings on disk.
+    options.codec = mdcap_model::recording::Codec::H264;
+    options.constant_frame_rate = false;
+    options.keep_hdr = false;
+    if application {
+        options.sound = mdcap_model::recording::Sound::RegionApplication;
+    }
+    options
 }
 
-/// Best effort: a lost choice is not worth failing a recording for.
-fn save_choices(root: &Path, options: &Options) {
-    let temp = root.join(format!("{CHOICES_FILE}.tmp"));
-    if std::fs::write(&temp, choices_to_text(options)).is_ok() {
-        let _ = std::fs::rename(&temp, root.join(CHOICES_FILE));
+fn save_choices(store: &mdcap_settings::Store, initial: Options, options: &Options) {
+    let mut chosen = mdcap_model::settings::RecordingSettings::default();
+    chosen.remember(options);
+    if let Err(error) = store.update(|settings| {
+        let recording = &mut settings.recording;
+        if initial.frame_rate != options.frame_rate {
+            recording.frame_rate = chosen.frame_rate;
+        }
+        if initial.cursor != options.cursor {
+            recording.cursor = chosen.cursor;
+        }
+        if initial.countdown != options.countdown {
+            recording.countdown = chosen.countdown;
+        }
+        if initial.sound != options.sound {
+            recording.sound = chosen.sound;
+        }
+    }) {
+        eprintln!("Recording choices: {error}");
     }
 }
 
@@ -547,7 +592,12 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                 });
             }
             aim.wants_last = options.mode == Mode::RecordLastRegion;
-            let mut session = Session::new(load_choices(root));
+            let store =
+                mdcap_settings::Store::for_run(Some(root), options.instance.as_deref()).ok();
+            let initial = store
+                .as_ref()
+                .map_or_else(Options::default, |store| load_choices(store, root));
+            let mut session = Session::new(initial);
             // From here every exit, error or panic reaches the recorder as a cancel unless accepted.
             let mut guarded = Guarded {
                 inner: link,
@@ -689,8 +739,11 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                 }
             };
             overlay.hide();
-            if let Outcome::Decision(decision) = &outcome {
-                save_choices(root, &decision.options);
+            if let Outcome::Decision(decision) = &outcome
+                && let Some(store) = &store
+                && decision.options != initial
+            {
+                save_choices(store, initial, &decision.options);
             }
             Ok(outcome)
         },
