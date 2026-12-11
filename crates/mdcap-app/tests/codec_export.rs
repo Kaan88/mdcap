@@ -399,6 +399,50 @@ fn dav1d_decodes_avif_color_and_alpha_at_wide_sizes() {
 }
 
 #[test]
+fn jpeg_xl_lossless_grayscale_preserves_hidden_gray_and_alpha() {
+    use jxl_oxide::{JxlImage, PixelFormat};
+
+    let context = context();
+    let mut options = ImageOptions::for_format(ImageFormat::JpegXl);
+    options.lossless = true;
+    for transparent in [false, true] {
+        let pixels: Vec<_> = (0..W * H)
+            .flat_map(|index| {
+                let gray = (index * 37 + 13) as u8;
+                let alpha = if transparent {
+                    [0, 39, 157, 255][index as usize % 4]
+                } else {
+                    255
+                };
+                [gray, gray, gray, alpha]
+            })
+            .collect();
+        let bytes = encode_with(image(&pixels), options, &context).unwrap();
+        let decoded = JxlImage::builder().read(bytes.as_slice()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (W, H));
+        let channels = match decoded.pixel_format() {
+            PixelFormat::Graya => 2,
+            PixelFormat::Gray if !transparent => 1,
+            format => panic!("expected grayscale JPEG XL, got {format:?}"),
+        };
+        let mut gray = vec![0u8; (W * H) as usize * channels];
+        let frame = decoded.render_frame(0).unwrap();
+        assert_eq!(frame.stream().write_to_buffer(&mut gray), gray.len());
+        for (sample, expected) in gray.chunks_exact(channels).zip(pixels.as_chunks::<4>().0) {
+            assert_eq!(
+                [
+                    sample[0],
+                    sample[0],
+                    sample[0],
+                    sample.get(1).copied().unwrap_or(255)
+                ],
+                *expected
+            );
+        }
+    }
+}
+
+#[test]
 fn jpeg_xl_lossless_keeps_hidden_rgb_across_image_sizes() {
     let context = context();
     let mut options = ImageOptions::for_format(ImageFormat::JpegXl);

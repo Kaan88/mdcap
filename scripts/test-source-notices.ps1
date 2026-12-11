@@ -7,48 +7,81 @@ $root = Split-Path -Parent $PSScriptRoot
 $lf = [string][char]10
 $crlf = [char]13 + $lf
 $packaged = [IO.File]::ReadAllText((Join-Path $root 'THIRD-PARTY-NOTICES.txt')).Replace($crlf, $lf)
+# Compare marker-bearing source lines regardless of comment style or placement.
+# Quoted source strings or other non-notice uses require explicit review.
+$sourceMarker = [regex]::new(
+    'copyright[^\r\n]*|spdx-(?:license-identifier|filecopyrighttext)[^\r\n]*|licensed[\t ]+under[^\r\n]*',
+    'IgnoreCase, CultureInvariant')
+function Get-NoticeLines([string]$Text) {
+    foreach ($marker in $sourceMarker.Matches($Text)) {
+        $marker.Value.TrimEnd() -replace '[\t ]*\*/$', ''
+    }
+}
 $lines = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-foreach ($line in $packaged.Split([char]10)) { [void]$lines.Add($line.Trim()) }
-
-# Audit individual attribution lines and full notice files independently of
-# the generator's comment-block matching and notice manifest.
-$attribution = '(?im)^[\t ]*(?://[/!]?|/\*+!?|\*|[;#])[\t ]*(?<line>(?:copyright\s*(?:\(c\)|\(C\)|[0-9]|the\b|\u00a9)|spdx-(?:filecopyrighttext|license-identifier)\s*:)[^\r\n]*?)\s*(?:\*/)?[\t ]*(?=\r?$)'
+foreach ($marker in Get-NoticeLines $packaged) {
+    [void]$lines.Add($marker)
+}
+$exceptions = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+$seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($entry in (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'source-notice-allowlist.json') | ConvertFrom-Json)) {
+    if (!$entry.reason) { throw 'A source notice exception must explain why the text is not an attribution.' }
+    foreach ($line in $entry.lines) { $exceptions.Add($line, $entry.reason) }
+}
+$missing = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$jixelHeaders = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 Push-Location $root
 try {
-    $jixelFound = $false
     foreach ($pkg in Get-MdcapReleaseDependencies $Cargo) {
         $dir = Split-Path -Parent $pkg.manifest_path
-        foreach ($path in [IO.Directory]::EnumerateFiles($dir, '*', [IO.SearchOption]::AllDirectories)) {
-            $name = [IO.Path]::GetFileName($path)
-            if ($name -match '^(NOTICE|COPYRIGHT)(?:$|[._ -])') {
-                $notice = [IO.File]::ReadAllText($path).Replace($crlf, $lf)
-                $notice = ($notice.Split([char]10) | ForEach-Object { $_.TrimEnd() }) -join $lf
-                if (!$packaged.Contains($notice.TrimEnd())) { throw "Missing full notice from $path" }
-                continue
+        foreach ($file in Get-ChildItem -LiteralPath $dir -File -Recurse | Where-Object Name -Match '^(NOTICE|COPYRIGHT)(?:$|[._ -])') {
+            $notice = [IO.File]::ReadAllText($file.FullName).Replace($crlf, $lf)
+            $notice = ($notice.Split([char]10) | ForEach-Object { $_.TrimEnd() }) -join $lf
+            if (!$packaged.Contains($notice.TrimEnd())) { throw "Missing full notice from $($file.FullName)" }
+        }
+        foreach ($path in Get-MdcapSourceFiles $dir) {
+            $relative = $path.Substring($dir.Length + 1).Replace('\','/')
+            $source = [IO.File]::ReadAllText($path)
+            foreach ($marker in Get-NoticeLines $source) {
+                if ($lines.Contains($marker) -or $lines.Contains(($marker -replace '"$', ''))) { continue }
+                $key = "$($pkg.name)@$($pkg.version)|$relative|$marker"
+                if ($exceptions.ContainsKey($key)) {
+                    [void]$seen.Add($key)
+                } else {
+                    [void]$missing.Add($key)
+                }
             }
-            if ([IO.Path]::GetExtension($path) -notin '.rs','.c','.h','.cc','.cpp','.hpp','.inc','.inl','.s','.asm','.wgsl','.js','.mjs','.sh','.ps1','.py','.toml') { continue }
-            $fileText = [IO.File]::ReadAllText($path)
-            foreach ($match in [regex]::Matches($fileText, $attribution)) {
-                $line = $match.Groups['line'].Value.Trim()
-                if (!$lines.Contains($line)) { throw "Missing attribution in $($pkg.name) from ${path}: $line" }
-            }
-            if ($pkg.name -eq 'jixel' -and $name -ceq 'invisible.rs') {
-                $jixelFound = $true
+            if ($pkg.name -eq 'jixel' -and $relative -in 'src/invisible.rs','src/gray_scan.rs') {
+                [void]$jixelHeaders.Add($relative)
                 $header = [Collections.Generic.List[string]]::new()
-                foreach ($line in $fileText.Split([char]10)) {
-                    if (!$line.StartsWith('//') -or $line.StartsWith('//!')) { break }
-                    $comment = $line.Substring(2)
+                foreach ($line in $source.Split([char]10)) {
+                    if ($relative -ceq 'src/gray_scan.rs') {
+                        if ($line.Trim() -ceq '/*') { continue }
+                        if ($line.Trim() -ceq '*/') { break }
+                        if (!$line.TrimStart().StartsWith('* //')) { throw "Unexpected BSD header in $relative" }
+                        $comment = $line.TrimStart().Substring(4)
+                    } else {
+                        if (!$line.StartsWith('//') -or $line.StartsWith('//!')) { break }
+                        $comment = $line.Substring(2)
+                    }
                     if ($comment.StartsWith(' ')) { $comment = $comment.Substring(1) }
                     $header.Add($comment.TrimEnd())
                 }
                 $notice = ($header -join $lf).TrimEnd()
-                if (!$notice.Contains('JPEG XL Project Authors') -or !$packaged.Contains($notice)) {
-                    throw 'Missing the complete JPEG XL Project Authors BSD notice from jixel/src/invisible.rs.'
+                if (!$notice.Contains('Redistribution and use') -or !$packaged.Contains($notice) -or
+                    !$packaged.Contains("  $relative [text ")) {
+                    throw "Missing the complete BSD notice from jixel/$relative."
                 }
             }
         }
     }
-    if (!$jixelFound) { throw 'Review the JPEG XL Project Authors notice for the resolved jixel version.' }
+    if ($jixelHeaders.Count -ne 2) { throw 'Review both Jixel source notices for the resolved version.' }
+    if ($missing.Count) {
+        $missing | Sort-Object
+        throw "$($missing.Count) source marker lines require inclusion or review."
+    }
+    foreach ($key in $exceptions.Keys) {
+        if (!$seen.Contains($key)) { throw "Unused source notice exception: $key" }
+    }
 } finally {
     Pop-Location
 }

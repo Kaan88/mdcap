@@ -27,7 +27,7 @@ try {
         $dir = Split-Path -Parent $pkg.manifest_path
         $files = [Collections.Generic.List[IO.FileInfo]]::new()
         [string[]]$names = @(Get-ChildItem -LiteralPath $dir -File -Recurse |
-            Where-Object Name -Match '^(LICENSE|LICENCE|COPYING|NOTICE|COPYRIGHT|PATENTS|THIRD[-_ ]PARTY)(?:$|[._ -])' |
+            Where-Object Name -Match '^(LICENSE|LICENCE|UNLICENSE|COPYING|NOTICE|COPYRIGHT|PATENTS|THIRD[-_ ]PARTY)(?:$|[._ -])' |
             ForEach-Object FullName)
         [Array]::Sort($names, [StringComparer]::Ordinal)
         foreach ($name in $names) {

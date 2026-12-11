@@ -112,7 +112,7 @@ fn webp_dimensions(tag: &[u8; 4], bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-fn box_next<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8; 4], &'a [u8])> {
+pub(crate) fn box_next<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8; 4], &'a [u8])> {
     let (header, body) = rest.split_at_checked(8)?;
     let size = u32::from_be_bytes(header[..4].try_into().ok()?);
     let (header_len, total) = match size {

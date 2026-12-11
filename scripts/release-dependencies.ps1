@@ -36,3 +36,14 @@ function Get-MdcapToolkitLicense($Package) {
     $path = Join-Path $PSScriptRoot "../packaging/licenses/markdown-shared-rs-$revision.txt"
     Get-Item -LiteralPath $path
 }
+
+function Get-MdcapSourceFiles([string]$Directory) {
+    $extensions = '.rs','.c','.h','.cc','.cpp','.hpp','.cxx','.hxx','.hh','.inc','.inl',
+        '.s','.asm','.wgsl','.glsl','.js','.mjs','.ts','.sh','.ps1','.py','.toml','.cmake',
+        '.ac','.am','.mk','.in','.m','.mm','.java','.kt','.gradle','.gn','.gni','.cmd','.bat',
+        '.rc','.m4','.swig','.i','.rb','.pl','.lua','.go','.swift','.yml','.yaml'
+    foreach ($path in [IO.Directory]::EnumerateFiles($Directory, '*', [IO.SearchOption]::AllDirectories)) {
+        if ([IO.Path]::GetExtension($path) -in $extensions -or
+            [IO.Path]::GetFileName($path) -in 'Makefile','Dockerfile','configure','BUILD','gradlew','Cargo.toml.orig') { $path }
+    }
+}

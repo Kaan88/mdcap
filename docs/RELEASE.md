@@ -19,7 +19,7 @@ and embeds the owner's icon at `packaging/windows/mdcap.ico`.
    ```
 
 4. In `dist/`, check the setup EXE, portable ZIP, release notes, `hub.txt`
-   and `SHA256SUMS`. The ZIP should contain `mdcap.exe`, `mdcap-app.exe`
+   and `SHA256SUMS`. The ZIP should contain `mdcap.exe`, `mdcap-app.exe`,
    `README.txt` and `THIRD-PARTY-NOTICES.txt`. Compare the manifest's setup hash and byte count to
    the actual file. Compare the manifest shape with Hub's checked-in setup
    samples. The script verifies normal and delay-load imports with

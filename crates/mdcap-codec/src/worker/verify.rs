@@ -47,7 +47,11 @@ fn webp(
     }
     decoder.set_memory_limit(DECODE_MEMORY);
     let mut decoded = vec![0; decoder.output_buffer_size()?];
-    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    let format = if decoder.has_alpha() {
+        PixelFormat::Rgba
+    } else {
+        PixelFormat::Rgb
+    };
     for frame in frames {
         if animated {
             let delay = u32::from_le_bytes(frame[..4].try_into().ok()?);
@@ -57,26 +61,42 @@ fn webp(
         } else {
             decoder.read_image(&mut decoded).ok()?;
         }
-        if request.lossless && !matches_pixels(&decoded, &frame[4..], channels) {
+        if !matches_pixels(&decoded, &frame[4..], format, request.lossless) {
             return None;
         }
     }
     Some(())
 }
 
-fn matches_pixels(decoded: &[u8], expected: &[u8], channels: usize) -> bool {
-    if channels == 4 {
-        decoded == expected
-    } else {
-        let (rgb, extra) = decoded.as_chunks::<3>();
-        let rgba = expected.as_chunks::<4>().0;
-        extra.is_empty()
-            && rgb.len() == rgba.len()
-            && rgb
-                .iter()
-                .zip(rgba)
-                .all(|(decoded, expected)| expected[3] == 255 && decoded[..] == expected[..3])
+fn matches_pixels(decoded: &[u8], expected: &[u8], format: PixelFormat, lossless: bool) -> bool {
+    let (colors, has_alpha) = match format {
+        PixelFormat::Gray => (1, false),
+        PixelFormat::Graya => (1, true),
+        PixelFormat::Rgb => (3, false),
+        PixelFormat::Rgba => (3, true),
+        _ => return false,
+    };
+    if lossless && format == PixelFormat::Rgba {
+        return decoded == expected;
     }
+    let channels = colors + usize::from(has_alpha);
+    let rgba = expected.as_chunks::<4>().0;
+    if decoded.len() != channels * rgba.len() {
+        return false;
+    }
+    // Both encoders store lossless alpha, including at lossy colour settings.
+    decoded
+        .chunks_exact(channels)
+        .zip(rgba)
+        .all(|(pixel, source)| {
+            pixel.get(colors).copied().unwrap_or(255) == source[3]
+                && (!lossless
+                    || if colors == 1 {
+                        source[..3] == [pixel[0]; 3]
+                    } else {
+                        source[..3] == pixel[..3]
+                    })
+        })
 }
 
 fn jxl(request: Request, bytes: &[u8], expected: &[u8], transparent: bool) -> Option<()> {
@@ -90,9 +110,12 @@ fn jxl(request: Request, bytes: &[u8], expected: &[u8], transparent: bool) -> Op
     {
         return None;
     }
-    let channels = match image.pixel_format() {
-        PixelFormat::Rgba => 4,
+    let format = image.pixel_format();
+    let channels = match format {
+        PixelFormat::Gray if !transparent => 1,
+        PixelFormat::Graya => 2,
         PixelFormat::Rgb if !transparent => 3,
+        PixelFormat::Rgba => 4,
         _ => return None,
     };
     let rendered = image.render_frame(0).ok()?;
@@ -105,7 +128,7 @@ fn jxl(request: Request, bytes: &[u8], expected: &[u8], transparent: bool) -> Op
         let count = pixels.len() / 4 * channels;
         let decoded = &mut buffer[..count];
         if stream.write_to_buffer(decoded) != count
-            || (request.lossless && !matches_pixels(decoded, pixels, channels))
+            || !matches_pixels(decoded, pixels, format, request.lossless)
         {
             return None;
         }
@@ -118,15 +141,21 @@ fn avif(request: Request, bytes: &[u8], transparent: bool) -> Option<()> {
     if items.alpha_item.is_some() != transparent || items.premultiplied_alpha {
         return None;
     }
-    av1(request, &items.primary_item)?;
-    if let Some(alpha) = items.alpha_item {
-        av1(request, &alpha)?;
+    let (primary, alpha) = super::avif_properties::items(bytes, transparent)?;
+    av1(request, &items.primary_item, primary, false)?;
+    if let Some(alpha_bytes) = items.alpha_item {
+        av1(request, &alpha_bytes, alpha?, true)?;
     }
     Some(())
 }
 
 #[allow(unsafe_code)]
-fn av1(request: Request, bytes: &[u8]) -> Option<()> {
+fn av1(
+    request: Request,
+    bytes: &[u8],
+    item: super::avif_properties::Item,
+    alpha: bool,
+) -> Option<()> {
     use rav1d::include::dav1d::{data::Dav1dData, dav1d::Dav1dSettings, picture::Dav1dPicture};
     use rav1d::src::lib::{
         dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings,
@@ -134,7 +163,7 @@ fn av1(request: Request, bytes: &[u8]) -> Option<()> {
     };
     use std::{mem::MaybeUninit, ptr::NonNull};
 
-    if bytes.is_empty() {
+    if bytes.is_empty() || item.dimensions != (request.width, request.height) {
         return None;
     }
     // SAFETY: dav1d initializes the settings. Its context, data allocation and
@@ -167,18 +196,129 @@ fn av1(request: Request, bytes: &[u8]) -> Option<()> {
         dav1d_data_unref(Some(NonNull::from(&mut data)));
         let mut picture = Dav1dPicture::default();
         let decoded = dav1d_get_picture(ctx, Some(NonNull::from(&mut picture)));
-        let matches = picture.p.w as u32 == request.width
+        let matches = sent.0 == 0
+            && decoded.0 == 0
+            && picture.p.w as u32 == request.width
             && picture.p.h as u32 == request.height
-            && picture.p.bpc == 8;
+            && picture.p.bpc == 8
+            && picture.seq_hdr.is_some_and(|header| {
+                // The returned header remains owned by the live picture.
+                let header = header.as_ref();
+                (!alpha || header.monochrome == 1) && av1_config(header) == Some(item.config)
+            });
         dav1d_picture_unref(Some(NonNull::from(&mut picture)));
         dav1d_close(Some(NonNull::from(&mut ctx)));
-        (sent.0 == 0 && decoded.0 == 0 && matches).then_some(())
+        matches.then_some(())
     }
+}
+
+fn av1_config(header: &rav1d::include::dav1d::headers::Dav1dSequenceHeader) -> Option<[u8; 4]> {
+    if header.num_operating_points == 0 {
+        return None;
+    }
+    let op = header.operating_points[0];
+    // rav1d stores the raw three high bits in a reduced still-picture header.
+    // For a full header it stores the corresponding major level, starting at 2.
+    let major = if header.reduced_still_picture_header != 0 {
+        op.major_level
+    } else {
+        op.major_level.checked_sub(2)?
+    };
+    let level = (major << 2) | op.minor_level;
+    let flags = (op.tier << 7)
+        | (u8::from(header.hbd != 0) << 6)
+        | (u8::from(header.hbd == 2) << 5)
+        | (header.monochrome << 4)
+        | (header.ss_hor << 3)
+        | (header.ss_ver << 2)
+        | header.chr as u8;
+    Some([0x81, (header.profile << 5) | level, flags, 0])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source(codec: Codec, frames: u32) -> (Request, Vec<u8>) {
+        let request = Request {
+            codec,
+            quality: 85,
+            lossless: false,
+            width: 32,
+            height: 32,
+            frames,
+            max_output: 128 * 1024,
+            section: 1,
+        };
+        let mut input = vec![0; request.input_len().unwrap()];
+        let stride = 32 * 32 * 4 + 4;
+        for (index, frame) in input.chunks_exact_mut(stride).enumerate() {
+            if frames > 1 {
+                frame[..4].copy_from_slice(&40u32.to_le_bytes());
+            }
+            for pixel in frame[4..].as_chunks_mut::<4>().0 {
+                *pixel = [30, 80, 160, if index == 0 { 72 } else { 222 }];
+            }
+        }
+        (request, input)
+    }
+
+    #[test]
+    fn export_rejects_avif_with_inconsistent_item_properties_and_valid_av1() {
+        use super::super::{encode, export};
+
+        let (request, input) = source(Codec::Avif, 1);
+        let valid = export(request, &input, encode).unwrap();
+        let decoded = avif_parse::read_avif(&mut valid.as_slice()).unwrap();
+        for (tag, occurrence, offset, mask) in [
+            (b"ispe", 0, 11, 1), // shared spatial extent
+            (b"av1C", 0, 1, 1),  // primary level
+            (b"av1C", 1, 2, 16), // auxiliary monochrome flag
+        ] {
+            let property = valid
+                .windows(4)
+                .enumerate()
+                .filter(|(_, label)| label == tag)
+                .nth(occurrence)
+                .unwrap()
+                .0
+                + 4;
+            let mut invalid = valid.clone();
+            invalid[property + offset] ^= mask;
+            let still_decodable = avif_parse::read_avif(&mut invalid.as_slice()).unwrap();
+            assert_eq!(&*still_decodable.primary_item, &*decoded.primary_item);
+            assert_eq!(
+                still_decodable.alpha_item.as_deref(),
+                decoded.alpha_item.as_deref()
+            );
+            assert_eq!(
+                export(request, &input, |_, _| Ok(invalid)),
+                Err(Failure::Encoding)
+            );
+        }
+    }
+
+    #[test]
+    fn export_checks_exact_alpha_even_with_lossy_rgb_and_on_later_animation_frames() {
+        use super::super::{encode, export};
+
+        for (codec, frames) in [
+            (Codec::WebP, 1),
+            (Codec::JpegXl, 1),
+            (Codec::AnimatedWebP, 2),
+        ] {
+            let (request, input) = source(codec, frames);
+            export(request, &input, encode).unwrap();
+            let mut altered = input.clone();
+            // Change only one alpha byte in the last frame. Alpha is coded losslessly.
+            *altered.last_mut().unwrap() ^= 1;
+            let wrong_alpha = encode(request, &altered).unwrap();
+            assert_eq!(
+                export(request, &input, |_, _| Ok(wrong_alpha)),
+                Err(Failure::Encoding)
+            );
+        }
+    }
 
     #[test]
     fn quality_one_hundred_avif_decodes_both_items() {

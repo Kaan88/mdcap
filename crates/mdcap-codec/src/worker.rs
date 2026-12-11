@@ -4,6 +4,7 @@ use mdcap_proto::codec::{self, Codec, Failure, MAX_ANIMATION_MS, Request};
 
 use crate::{RgbaImage, process::View};
 
+mod avif_properties;
 mod verify;
 #[allow(unsafe_code)]
 mod webp;
@@ -15,10 +16,7 @@ pub fn run_worker() -> i32 {
         Err(_) => return mdcap_proto::exit::BAD_ARGUMENTS,
     };
     let result = match View::from_request(request) {
-        Ok(section) => encode(request, section.bytes()).and_then(|bytes| {
-            verify::output(request, &bytes, section.bytes())?;
-            Ok(bytes)
-        }),
+        Ok(section) => export(request, section.bytes(), encode),
         Err(_) => Err(Failure::InvalidInput),
     };
     match codec::write_reply(
@@ -28,6 +26,16 @@ pub fn run_worker() -> i32 {
         Ok(()) => mdcap_proto::exit::OK,
         Err(_) => mdcap_proto::exit::BAD_ARGUMENTS,
     }
+}
+
+fn export(
+    request: Request,
+    source: &[u8],
+    encode: impl FnOnce(Request, &[u8]) -> Result<Vec<u8>, Failure>,
+) -> Result<Vec<u8>, Failure> {
+    let bytes = encode(request, source)?;
+    verify::output(request, &bytes, source)?;
+    Ok(bytes)
 }
 
 fn encode(request: Request, input: &[u8]) -> Result<Vec<u8>, Failure> {

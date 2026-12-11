@@ -60,6 +60,7 @@ pub(super) fn still(
             config.exact = 1;
         } else {
             config.use_sharp_yuv = 1;
+            config.alpha_quality = 100;
         }
         picture.0.use_argb = 1;
         picture.0.width = image.width as i32;
