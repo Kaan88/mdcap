@@ -2361,6 +2361,10 @@ pub use history::{
     History, HistoryEntry, Output, ScreenshotSource, ViewOnly, history, history_entry,
     load_screenshot, screenshot_picture, thumbnail_picture, verify_screenshot_output,
 };
+mod repair;
+pub use repair::{JournalStamp, Repair, journal_stamp, repair_journal};
+#[cfg(windows)]
+pub use repair::{remove_stale_status, save_png_as_from, sweep_save_as};
 #[cfg(windows)]
 mod status;
 #[cfg(windows)]

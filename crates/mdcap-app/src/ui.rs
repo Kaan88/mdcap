@@ -159,6 +159,8 @@ enum Msg {
     /// The inbox has accepted requests to serve.
     Open,
     History(io::Result<mdcap_library::History>),
+    /// The Repair library action finished.
+    Repaired(Result<mdcap_library::Repair, String>),
     /// A thumbnail batch's report: its id and the jobs it finished.
     Thumbnails(
         u64,
@@ -266,6 +268,10 @@ struct Shell {
     restart_notice: bool,
     /// Since when the resident has existed without answering the admission question.
     unanswered_since: Option<Instant>,
+    /// Since when the window has been kept hidden; sets how often the resident is asked.
+    deferred_since: Option<Instant>,
+    /// The Repair library action is running.
+    repairing: bool,
     screenshot_output: bool,
     output_error: Option<String>,
     root: io::Result<PathBuf>,
@@ -1211,6 +1217,8 @@ impl Shell {
             shown_from: None,
             restart_notice: false,
             unanswered_since: None,
+            deferred_since: None,
+            repairing: false,
             screenshot_output: false,
             output_error: None,
             root,
@@ -1690,13 +1698,28 @@ fn previous_playable_frame(frames: &Frames, at: i64, skipped: Option<(i64, i64)>
     Some(previous)
 }
 
-fn guarded_load(f: impl FnOnce() -> Loaded) -> Loaded {
+/// Run a load, turning a panic into an error for the entry the load was given.
+///
+/// The error carries `entry`, the load's revision tag. A result without it would look
+/// superseded to the window, which would load again, panic again and never stop.
+fn guarded_load(
+    entry: Option<mdcap_library::HistoryEntry>,
+    f: impl FnOnce() -> Loaded,
+) -> Loaded {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Loaded {
-        state: State::Error(
-            "The recording could not be opened because the indexing worker failed.".into(),
-        ),
-        entry: None,
+        state: State::Error("The capture could not be opened because its loader failed.".into()),
+        entry,
     })
+}
+
+/// Run a Copy or Save As job, turning a panic into its failure. The window always gets a
+/// result, so its output state cannot stay busy for good.
+fn guarded_output(
+    what: &str,
+    f: impl FnOnce() -> (Result<String, String>, bool),
+) -> (Result<String, String>, bool) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| (Err(format!("{what} failed unexpectedly")), false))
 }
 fn guarded_export<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
@@ -1839,6 +1862,11 @@ impl Shell {
                     }
                 } else if self.closing.requested {
                     // Keep the close controls available while save and export finish.
+                } else if self.history.damaged != 0
+                    && library::History::repair_button().contains(x, y)
+                {
+                    self.repair_library(cx);
+                    cx.request_redraw_all();
                 } else if let Some(id) = self.history.hit(h, x, y) {
                     self.select(cx, id);
                 } else if matches!(self.state, State::Screenshot(_)) {
@@ -2199,7 +2227,54 @@ impl Shell {
         };
         let gate = reuse::gate(admission, unanswered_for, hidden, background);
         self.restart_notice |= gate.restart_notice;
+        if gate.show == reuse::Show::Defer {
+            self.deferred_since.get_or_insert(now);
+        } else {
+            self.deferred_since = None;
+        }
         gate.show
+    }
+
+    /// When a deferred window asks the resident again.
+    fn next_admission_check(&self, admission: reuse::Admission, now: Instant) -> Instant {
+        let deferred_for = self
+            .deferred_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        now + reuse::defer_delay(admission, deferred_for)
+    }
+
+    /// Start the Repair library action: remove the journal's unreadable lines, keeping a
+    /// copy of the journal as it was. It is an explicit action because it rewrites the
+    /// user's journal; nothing does that unasked.
+    fn repair_library(&mut self, cx: &Cx<'_, Msg>) {
+        if self.repairing || self.history.damaged == 0 {
+            return;
+        }
+        let Ok(root) = self.root.as_ref().cloned() else {
+            return;
+        };
+        self.repairing = true;
+        self.history.error = Some("Repairing the library\u{2026}".into());
+        let proxy = cx.proxy();
+        track_worker(std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| mdcap_library::repair_journal(&root))
+                .unwrap_or_else(|_| Err(io::Error::other("the repair failed unexpectedly")))
+                .map_err(|error| error.to_string());
+            proxy.send(Msg::Repaired(result));
+        }));
+    }
+
+    /// What the title bar says after a repair.
+    fn repair_note(result: &Result<mdcap_library::Repair, String>) -> Option<String> {
+        match result {
+            Ok(mdcap_library::Repair::Clean) => None,
+            Ok(mdcap_library::Repair::Repaired { backup, dropped }) => Some(format!(
+                "Library repaired: {dropped} damaged journal records removed. The journal as \
+                 it was is kept as {}.",
+                backup.file_name().unwrap_or_default().to_string_lossy()
+            )),
+            Err(error) => Some(format!("The library was not changed: {error}")),
+        }
     }
 
     fn show_when_admitted(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -2209,9 +2284,10 @@ impl Shell {
         let admission = reuse::admission(self.instance.as_deref());
         let noticed = self.restart_notice;
         match self.admission_gate(admission, cx.now(), cx.hidden(), cx.background()) {
-            reuse::Show::Defer => {
-                cx.timer_at(SHOW_WHEN_ADMITTED, cx.now() + Duration::from_millis(125))
-            }
+            reuse::Show::Defer => cx.timer_at(
+                SHOW_WHEN_ADMITTED,
+                self.next_admission_check(admission, cx.now()),
+            ),
             reuse::Show::Reveal => cx.show_window(),
             reuse::Show::Activate => reuse::activate(cx.window()),
             reuse::Show::Stay => {}
@@ -2270,6 +2346,7 @@ impl Shell {
     fn start_load(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
         self.shown_from = None;
         let entry = self.current_entry().cloned();
+        let given = entry.clone();
         let proxy = self.item_sender(cx);
         let root = self
             .root
@@ -2282,7 +2359,7 @@ impl Shell {
         let started = std::thread::Builder::new()
             .name("capture open".into())
             .spawn(move || {
-                let loaded = guarded_load(|| match root {
+                let loaded = guarded_load(given, || match root {
                     Ok(root) => load_entry(&root, id, entry, cancel),
                     Err(e) => Loaded {
                         state: State::Error(format!("Cannot open the library: {e}")),
@@ -2357,7 +2434,7 @@ impl Shell {
                         return;
                     };
                     match library::choose_path(parent, id) {
-                        Ok(Some(path)) => Some(path),
+                        Ok(Some(chosen)) => Some(chosen),
                         Ok(None) => return,
                         Err(error) => {
                             viewer.note = error.to_string();
@@ -2378,15 +2455,19 @@ impl Shell {
                 self.output_error = None;
                 let proxy = self.item_sender(cx);
                 track_worker(std::thread::spawn(move || {
-                    let verified = mdcap_library::verify_screenshot_output(&root, &source);
-                    let stale = verified.is_err();
-                    let result = verified
+                    let what = if job.is_some() { "Save" } else { "Copy" };
+                    let (result, stale) = guarded_output(what, move || {
+                        let verified = mdcap_library::verify_screenshot_output(&root, &source);
+                        let stale = verified.is_err();
+                        let result = verified
                         .map_err(|error| match &job {
-                            Some(path) => format!("Save failed for {}: {error}", path.display()),
+                            Some((path, _)) => {
+                                format!("Save failed for {}: {error}", path.display())
+                            }
                             None => format!("Copy failed: {error}"),
                         })
                         .and_then(|()| match job {
-                            Some(path) => library::save(&image, &path, &root)
+                            Some((path, replace)) => library::save(&image, &path, &root, replace)
                                 .map(|()| {
                                     format!(
                                         "Saved {}",
@@ -2400,6 +2481,8 @@ impl Shell {
                                 .map(|()| "Copied".into())
                                 .map_err(|error| format!("Copy failed: {error}")),
                         });
+                        (result, stale)
+                    });
                     proxy(Msg::ScreenshotOutput { result, stale });
                 }));
             }
@@ -2423,6 +2506,15 @@ impl App for Shell {
             }
         }
         self.publish_selection(None);
+        if let Ok(root) = self.root.as_ref().cloned() {
+            // What a killed window or a killed Save As left behind, removed by identity.
+            track_worker(std::thread::spawn(move || {
+                reuse::sweep_stale_status(&root);
+                if let Err(error) = mdcap_library::sweep_save_as(&root) {
+                    eprintln!("Cannot sweep Save As leftovers: {error}");
+                }
+            }));
+        }
         self.refresh_history(cx);
         if let Some(id) = self.id {
             self.start_load(cx, id);
@@ -2436,7 +2528,10 @@ impl App for Shell {
             let show = self.admission_gate(admission, cx.now(), true, cx.background());
             if show == reuse::Show::Defer {
                 cx.hide_window();
-                cx.timer_at(SHOW_WHEN_ADMITTED, cx.now() + Duration::from_millis(125));
+                cx.timer_at(
+                    SHOW_WHEN_ADMITTED,
+                    self.next_admission_check(admission, cx.now()),
+                );
             }
         }
     }
@@ -2461,12 +2556,23 @@ impl App for Shell {
                 match result {
                     Ok(history) => {
                         self.history.replace(history.entries);
-                        self.history.error = (history.damaged != 0).then(|| {
-                            format!(
-                                "Library partially read. {} damaged journal records.",
+                        self.history.stamp = history.stamp;
+                        self.history.damaged = history.damaged;
+                        if history.damaged != 0 && !self.repairing {
+                            self.history.error = Some(format!(
+                                "Library partially read. {} damaged journal records. Repair \
+                                 library removes them and keeps a copy of the journal.",
                                 history.damaged
-                            )
-                        });
+                            ));
+                        } else if history.damaged == 0
+                            && self
+                                .history
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| !error.starts_with("Library repaired"))
+                        {
+                            self.history.error = None;
+                        }
                         if let Some(id) = self.id {
                             self.history.reveal(cx.size().1, id);
                             self.reconcile_screenshot(cx);
@@ -2484,6 +2590,14 @@ impl App for Shell {
                     }
                     Err(error) => self.history.error = Some(format!("Cannot refresh: {error}")),
                 }
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::Repaired(result) => {
+                self.repairing = false;
+                self.history.error = Self::repair_note(&result);
+                // The journal file was replaced: read it again whatever the stamp says.
+                self.refresh_history(cx);
                 cx.request_redraw_all();
                 return;
             }
@@ -2696,7 +2810,15 @@ impl App for Shell {
         }
     }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        if matches!(event, Event::Focus(true)) && !self.closing.requested {
+        // Coming to the front re-reads the library only when the journal changed since the
+        // snapshot: one stat instead of a replay and a walk of every capture directory.
+        if matches!(event, Event::Focus(true))
+            && !self.closing.requested
+            && !self.root.as_ref().is_ok_and(|root| {
+                self.history
+                    .unchanged(mdcap_library::journal_stamp(root))
+            })
+        {
             self.refresh_history(cx);
         }
         self.on_event(cx, event);
@@ -2761,15 +2883,19 @@ impl App for Shell {
         cx.frost(p, row);
         p.text(Face::Semibold, 13., 16., row.cy(), "Recent", pal.text, 120.);
         self.history.draw(p, &pal, h, self.id);
-        if self.history.error.is_some() {
-            p.text(
+        if self.history.damaged != 0 {
+            let button = library::History::repair_button();
+            p.rbox(button, 4., pal.field);
+            p.text_center(
                 Face::Ui,
                 11.,
-                16.,
-                row.bottom() - 8.,
-                "Library warning",
+                button,
+                if self.repairing {
+                    "Repairing\u{2026}"
+                } else {
+                    "Repair library"
+                },
                 pal.warn,
-                library::WIDTH - 24.,
             );
         }
         if let State::Screenshot(viewer) = &self.state {
@@ -5533,11 +5659,69 @@ pub(crate) mod tests {
         assert!(cancel.load(Ordering::Relaxed));
     }
     #[test]
-    fn worker_panic_becomes_error() {
-        assert!(matches!(
-            guarded_load(|| panic!("test panic")).state,
-            State::Error(_)
-        ));
+    fn a_loader_panic_is_an_error_for_its_entry_and_is_not_loaded_again() {
+        let id = CaptureId::new(2, 0);
+        let mut shell = Shell::new(id, Ok(PathBuf::new()), LIGHT);
+        let entry = history_entry(id, true);
+        shell.history.replace(vec![entry.clone()]);
+        let loaded = guarded_load(Some(entry), || panic!("test panic"));
+        assert!(matches!(loaded.state, State::Error(_)));
+        // The window sees the error as the answer for the current entry. Without the entry
+        // it would look superseded and be loaded again, forever.
+        assert!(!shell.superseded(loaded.entry.as_ref()));
+        assert!(shell.superseded(None));
+    }
+
+    #[test]
+    fn an_output_worker_panic_ends_the_output_with_a_failure() {
+        let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+        shell.screenshot_output = true;
+        let (result, stale) = guarded_output("Save", || panic!("test panic"));
+        assert!(!stale);
+        assert_eq!(result.as_ref().unwrap_err(), "Save failed unexpectedly");
+        shell.record_screenshot_output(&result);
+        assert!(!shell.screenshot_output);
+        assert_eq!(shell.output_error.as_deref(), Some("Save failed unexpectedly"));
+    }
+
+    #[test]
+    fn a_window_hidden_by_a_recording_asks_once_a_second_after_the_first_two() {
+        use reuse::{Admission, Show};
+        let mut shell = Shell::new(None, Ok(PathBuf::new()), LIGHT);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut asked = 0;
+        let mut now = at(0);
+        // One minute of recording.
+        while now < at(60_000) {
+            assert_eq!(shell.admission_gate(Admission::Busy, now, true, false), Show::Defer);
+            asked += 1;
+            now = shell.next_admission_check(Admission::Busy, now);
+        }
+        assert!(asked <= 16 + 59, "asked {asked} times in a minute");
+        // The recording ends: the window comes up at the next question, and a later
+        // deferral starts quick again.
+        assert_eq!(shell.admission_gate(Admission::Admit, now, true, false), Show::Reveal);
+        assert_eq!(shell.admission_gate(Admission::Busy, now, true, false), Show::Defer);
+        assert_eq!(
+            shell.next_admission_check(Admission::Busy, now),
+            now + Duration::from_millis(125)
+        );
+    }
+
+    #[test]
+    fn the_repair_result_is_told_in_the_title_bar() {
+        use mdcap_library::Repair;
+        assert_eq!(Shell::repair_note(&Ok(Repair::Clean)), None);
+        let note = Shell::repair_note(&Ok(Repair::Repaired {
+            backup: PathBuf::from("C:\\lib\\journal-damaged-7.txt"),
+            dropped: 2,
+        }))
+        .unwrap();
+        assert!(note.starts_with("Library repaired: 2 damaged journal records removed."));
+        assert!(note.contains("journal-damaged-7.txt") && !note.contains("C:\\lib"));
+        let note = Shell::repair_note(&Err("locked".into())).unwrap();
+        assert_eq!(note, "The library was not changed: locked");
     }
     #[test]
     fn non_format_io_error_is_not_retried_as_fragmented() {

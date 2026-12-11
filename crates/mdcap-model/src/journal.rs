@@ -303,12 +303,16 @@ pub struct Replayed {
     pub unknown_lines: Vec<String>,
     /// The live captures whose present state a damaged line may have changed.
     ///
-    /// A damaged line is only uncertainty about the captures it could have named. It cannot
-    /// have named a capture created after it, and whatever it said about a capture's use is
-    /// replaced by a later intact `used` record. So a capture is listed here only when a
-    /// damaged line follows its last intact `created` or `used` record and either still shows
-    /// that capture's complete id or shows no readable id at all. One damaged record therefore
-    /// never casts doubt on a capture taken after it.
+    /// A capture is listed only when a damaged line still shows, beyond doubt, that it was a
+    /// `used` or `deleted` record of that capture (the record word and the complete id are
+    /// readable) and no intact `created` or `used` record of the capture follows it. Those
+    /// are the only records that say which pixels a capture is or whether it exists.
+    ///
+    /// Everything else casts no doubt: a damaged `starred`, `annotated`, `exported` or
+    /// `finished` record cannot change pixels, and a line with no readable id is not held
+    /// against every capture before it. A reader that outputs pixels does not rely on this
+    /// set alone for that case; it also requires the capture's own metadata to agree with
+    /// the journal's selection record, which a lost `used` record cannot satisfy.
     pub uncertain: HashSet<CaptureId>,
 }
 
@@ -557,7 +561,6 @@ pub fn replay(text: &str) -> Replayed {
     // Where each capture's use was last settled by an intact record, and where damage fell.
     let mut settled: HashMap<CaptureId, usize> = HashMap::new();
     let mut damage_for: HashMap<CaptureId, usize> = HashMap::new();
-    let mut damage_unnamed: Option<usize> = None;
     for (line_number, raw) in text.lines().enumerate() {
         if raw.trim().is_empty() {
             continue;
@@ -602,11 +605,8 @@ pub fn replay(text: &str) -> Replayed {
             }
             Err(_) => {
                 replayed.damaged += 1;
-                match damaged_line_id(raw) {
-                    Some(id) => {
-                        damage_for.insert(id, line_number);
-                    }
-                    None => damage_unnamed = Some(line_number),
+                if let Some(id) = damaged_pixel_record(raw) {
+                    damage_for.insert(id, line_number);
                 }
             }
         }
@@ -618,10 +618,9 @@ pub fn replay(text: &str) -> Replayed {
         .map(|capture| capture.id)
         .filter(|id| {
             let settled = settled.get(id).copied();
-            [damage_unnamed, damage_for.get(id).copied()]
-                .into_iter()
-                .flatten()
-                .any(|damage| settled.is_none_or(|settled| damage > settled))
+            damage_for
+                .get(id)
+                .is_some_and(|&damage| settled.is_none_or(|settled| damage > settled))
         })
         .collect();
     captures.sort_by_key(|capture| std::cmp::Reverse(capture.id));
@@ -768,21 +767,53 @@ fn unknown_line_id(line: &str) -> Option<CaptureId> {
     CaptureId::parse(fields.next()?)
 }
 
-/// The capture a damaged line still names beyond doubt, if any.
+/// The capture whose pixels or existence a damaged line was about, if that is beyond doubt.
 ///
-/// A line torn by a crash is a prefix of a good record. When that prefix holds a known record
-/// word and a complete id field (the tab after the id is there), the record was about that
-/// capture and no other. Anything less readable could have been about any capture.
-fn damaged_line_id(line: &str) -> Option<CaptureId> {
+/// A line torn by a crash is a prefix of a good record. When that prefix holds the word of a
+/// record that decides pixels (`used`) or existence (`deleted`) and a complete id field (the
+/// tab after the id is there), the record was about that capture and no other. A damaged
+/// record of any other kind cannot have changed what a capture's pixels are.
+fn damaged_pixel_record(line: &str) -> Option<CaptureId> {
     let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
-    let known = matches!(
-        fields.next()?,
-        "created" | "used" | "starred" | "annotated" | "exported" | "finished" | "deleted"
-    );
+    let known = matches!(fields.next()?, "used" | "deleted");
     let id = fields.next()?;
     // A third field proves the id was written whole.
     fields.next()?;
     CaptureId::parse(id).filter(|parsed| known && parsed.to_text() == id)
+}
+
+/// The journal without the lines that cannot be read, and nothing else changed.
+///
+/// This is the repair for a damaged journal. Every readable record and every line of an
+/// unknown kind is kept byte for byte and in order, deleted captures included, so ids are
+/// never reused and a newer version's data survives. Only lines [`replay`] counts as damaged
+/// are left out. A missing or damaged version line is replaced by this version's. Replaying
+/// the result gives the same captures as replaying `text`, with no damage.
+///
+/// It is deliberately not [`compact`]: compaction rewrites every record and forgets deleted
+/// ids, which is more than a repair needs to risk.
+pub fn without_damage(text: &str) -> String {
+    let mut repaired = String::with_capacity(text.len());
+    let mut first_line = true;
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let line = raw.trim_end_matches('\r');
+        if std::mem::take(&mut first_line) {
+            if header_version(raw).is_some() {
+                repaired.push_str(line);
+                repaired.push('\n');
+                continue;
+            }
+            repaired.push_str(&header());
+        }
+        if matches!(decode_line(raw), Ok(_) | Err(LineError::UnknownKind(_))) {
+            repaired.push_str(line);
+            repaired.push('\n');
+        }
+    }
+    repaired
 }
 
 /// The shortest journal that replays to the same captures, version line included.
