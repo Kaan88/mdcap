@@ -2615,7 +2615,8 @@ mod tests {
         queue_editor(&mut only_main, Role::Main);
         assert_eq!(only_main, [Role::Main]);
         queue_editor(&mut only_main, edit.clone());
-        assert_eq!(only_main, [edit.clone()]);
+        assert_eq!(only_main.len(), 1);
+        assert_eq!(only_main.front(), Some(&edit));
         // Asking for the same capture again moves it to the back: it is the one left selected.
         queue_editor(&mut pending, edit.clone());
         assert_eq!(pending, [recovered, edit]);

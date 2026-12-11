@@ -764,14 +764,17 @@ fn repair_drops_only_the_unreadable_lines_and_keeps_deleted_ids() {
         extra: vec![],
     });
     let text = format!(
-        "{}{}garbage\n{}{}{}future-kind\t9\tx\n{}",
+        "{}{}garbage\n{}{}{}{}{}",
         header(),
         encode(&created(1, CaptureKind::Screenshot)),
         encode(&used(1, &["selection=0,0,1,1"])),
         encode(&created(2, CaptureKind::Screenshot)),
         deleted,
+        // A record of a kind a newer mdcap writes: intact, so it is kept, not damage.
+        with_checksum("future-kind\t9\tx"),
         &encode(&created(3, CaptureKind::Screenshot))[..9],
     );
+    assert_eq!(replay(&text).unknown_lines.len(), 1);
     let before = replay(&text);
     assert_eq!(before.damaged, 2);
     let repaired = without_damage(&text);
