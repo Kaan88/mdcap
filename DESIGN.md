@@ -455,9 +455,10 @@ capture is read in the background.
 - Offset word and line rectangles and code quads by the crop origin, then apply the same
   display transform as the image. Boxes are in original image pixels, including when Windows
   reports rotated text. `Text::lines` is in reading order, using whitespace gutters and the
-  recognizer language's layout direction. Use the logical word indices for selection.
-  `Text::copy_words` joins the selected range for Ctrl+C. `Text::copy_all` implements
-  Ctrl+A then Ctrl+C and preserves line breaks.
+  recognizer language's layout direction. A text-only line keeps its position in the
+  engine's sequence and separates runs of positioned lines. Use the logical word indices
+  for selection. `Text::copy_words` joins the selected range for Ctrl+C, including the
+  whole logical text of any interior lines. `Text::copy_all` preserves line breaks.
 - Show each code's decoded text and offer **Copy**. For an inspected link, show the full
   canonical target, the destination host where present, and any flags before offering a
   separate open action. Launch only `InspectedLink::target` after confirmation. Inspection
@@ -468,7 +469,9 @@ capture is read in the background.
   image coordinate system. Use one undo transaction and allow individual removal. Keep the
   normal export path that burns redactions into output pixels. A suggested rectangle covers
   the full boxes of all words that could contain the match, including repeated words whose
-  boxes could be exchanged. A match without verified pixel coverage is reported as
+  boxes could be exchanged. The common recognizer clips word boxes to the request image.
+  A clipped box establishes no character coverage because OCR supplied whole-word geometry.
+  A match without verified pixel coverage is reported as
   `IncompleteGeometry` with its line and text range. The report also identifies OCR lines
   that could not be reconciled and detectors disabled after a panic in the helper session.
   Treat Redact all as incomplete unless `SensitiveReport::is_complete()` succeeds and the

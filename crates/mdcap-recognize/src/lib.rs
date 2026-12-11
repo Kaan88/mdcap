@@ -52,6 +52,23 @@ impl Rect {
             && self.bottom >= other.bottom
     }
 
+    fn clamped_to(self, image: Self) -> Self {
+        if !self.valid() {
+            return Self {
+                left: image.left,
+                top: image.top,
+                right: image.left,
+                bottom: image.top,
+            };
+        }
+        Self {
+            left: self.left.clamp(image.left, image.right),
+            top: self.top.clamp(image.top, image.bottom),
+            right: self.right.clamp(image.left, image.right),
+            bottom: self.bottom.clamp(image.top, image.bottom),
+        }
+    }
+
     fn union(self, b: Self) -> Self {
         Self {
             left: self.left.min(b.left),

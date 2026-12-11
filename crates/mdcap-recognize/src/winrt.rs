@@ -10,7 +10,7 @@ use windows::{
         Com::CoIncrementMTAUsage,
         WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     },
-    core::{Error as WinError, HRESULT, Interface},
+    core::{Error as WinError, HRESULT, HSTRING, Interface},
 };
 
 use crate::{
@@ -87,19 +87,14 @@ impl OcrEngine for WindowsOcr {
             words: 32 * 1024,
             bytes: MAX_INPUT_BYTES,
         };
-        let mut logical_bytes = 0;
+        let mut logical_bytes_left = MAX_INPUT_BYTES;
         read_items(
             Ok(count),
             |i| native_lines.GetAt(i),
             |line| {
                 control.check()?;
-                let value = line.Text().map_err(partial_ocr)?.to_string();
-                logical_bytes += value.len();
-                if logical_bytes > MAX_INPUT_BYTES {
-                    return Err(Error::PartialOcr(
-                        "Windows OCR exceeded the logical text limit".into(),
-                    ));
-                }
+                let value =
+                    collect_line_text(&line.Text().map_err(partial_ocr)?, &mut logical_bytes_left)?;
                 let native_words = line.Words().map_err(partial_ocr)?;
                 let words = collect_words(
                     native_words.Size().map_err(partial_ocr)?,
@@ -108,15 +103,15 @@ impl OcrEngine for WindowsOcr {
                     |i| {
                         let word = native_words.GetAt(i).map_err(partial_ocr)?;
                         let rect = word.BoundingRect().map_err(partial_ocr)?;
-                        Ok(Word {
-                            text: word.Text().map_err(partial_ocr)?.to_string(),
-                            bounds: Rect {
+                        Ok((
+                            word.Text().map_err(partial_ocr)?,
+                            Rect {
                                 left: rect.X,
                                 top: rect.Y,
                                 right: rect.X + rect.Width,
                                 bottom: rect.Y + rect.Height,
                             },
-                        })
+                        ))
                     },
                 )?;
                 match words {
@@ -130,7 +125,9 @@ impl OcrEngine for WindowsOcr {
         )?;
         control.check()?;
         let mut text = Text::new(Some(selected.LanguageTag()?.to_string()), direction, lines);
-        text.map_bounds(|rect| rotate_bounds(rect, width, height, angle.unwrap_or(0.) as f32));
+        if let Some(angle) = angle.filter(|&angle| angle != 0.) {
+            text.map_bounds(|rect| rotate_bounds(rect, width, height, angle as f32));
+        }
         control.check()?;
         Ok(text)
     }
@@ -141,11 +138,37 @@ struct CollectionBudget {
     bytes: usize,
 }
 
+fn collect_line_text(source: &HSTRING, remaining: &mut usize) -> Result<String, Error> {
+    convert_text(source, remaining, String::with_capacity)
+        .ok_or_else(|| Error::PartialOcr("Windows OCR exceeded the logical text limit".into()))
+}
+
+fn convert_text(
+    units: &[u16],
+    remaining: &mut usize,
+    allocate: impl FnOnce(usize) -> String,
+) -> Option<String> {
+    // UTF-8 uses at least as many bytes as the number of UTF-16 units.
+    // Reject overlong borrowed input before scanning or allocating.
+    if units.len() > *remaining {
+        return None;
+    }
+    let chars = || {
+        char::decode_utf16(units.iter().copied())
+            .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+    };
+    let left = chars().try_fold(*remaining, |left, ch| left.checked_sub(ch.len_utf8()))?;
+    let mut text = allocate(*remaining - left);
+    text.extend(chars());
+    *remaining = left;
+    Some(text)
+}
+
 fn collect_words(
     count: u32,
     budget: &mut CollectionBudget,
     check: &impl Fn() -> Result<(), Error>,
-    mut get: impl FnMut(u32) -> Result<Word, Error>,
+    mut get: impl FnMut(u32) -> Result<(HSTRING, Rect), Error>,
 ) -> Result<Option<Vec<Word>>, Error> {
     check()?;
     let count_usize = count as usize;
@@ -155,14 +178,13 @@ fn collect_words(
     let mut words = Vec::with_capacity(count_usize);
     for i in 0..count {
         check()?;
-        let word = get(i)?;
+        let (units, bounds) = get(i)?;
         budget.words -= 1;
-        let Some(bytes) = budget.bytes.checked_sub(word.text.len()) else {
+        let Some(text) = convert_text(&units, &mut budget.bytes, String::with_capacity) else {
             budget.bytes = 0;
             return Ok(None);
         };
-        budget.bytes = bytes;
-        words.push(word);
+        words.push(Word { text, bounds });
     }
     Ok(Some(words))
 }
@@ -311,8 +333,10 @@ fn rotate_bounds(rect: Rect, width: u32, height: u32, angle: f32) -> Rect {
     let (cx, cy) = (width as f32 * 0.5, height as f32 * 0.5);
     let corner = |x: f32, y: f32| {
         let (x, y) = (x - cx, y - cy);
-        let x2 = (cx + cos * x - sin * y).clamp(0.0, width as f32);
-        let y2 = (cy + sin * x + cos * y).clamp(0.0, height as f32);
+        // Keep the unclipped box so the shared recognizer can detect loss
+        // of coverage at the image edge.
+        let x2 = cx + cos * x - sin * y;
+        let y2 = cy + sin * x + cos * y;
         Rect {
             left: x2,
             top: y2,
@@ -407,14 +431,16 @@ mod tests {
             panic!("must not enumerate")
         });
         assert!(too_many.unwrap().is_none());
-        let word = || Word {
-            text: "text".into(),
-            bounds: Rect {
-                left: 1.,
-                top: 1.,
-                right: 2.,
-                bottom: 2.,
-            },
+        let word = || {
+            (
+                HSTRING::from("text"),
+                Rect {
+                    left: 1.,
+                    top: 1.,
+                    right: 2.,
+                    bottom: 2.,
+                },
+            )
         };
         let oversized = collect_words(3, &mut budget, &|| Ok(()), |i| {
             assert!(i < 2);
@@ -443,6 +469,62 @@ mod tests {
             },
         );
         assert_eq!(stopped, Err(Error::TimedOut));
+    }
+
+    #[test]
+    fn native_line_and_word_conversion_enforce_borrowed_and_exact_utf8_budgets() {
+        let ascii = HSTRING::from("abcde");
+        let multibyte = HSTRING::from("é🦀");
+        assert_eq!(multibyte.len(), 3);
+        for source in [&ascii, &multibyte] {
+            let mut remaining = 4;
+            assert!(matches!(
+                collect_line_text(source, &mut remaining),
+                Err(Error::PartialOcr(_))
+            ));
+            assert_eq!(remaining, 4);
+
+            let mut budget = CollectionBudget { words: 2, bytes: 4 };
+            let bounds = Rect {
+                left: 0.,
+                top: 0.,
+                right: 1.,
+                bottom: 1.,
+            };
+            let words = collect_words(2, &mut budget, &|| Ok(()), |i| {
+                assert_eq!(i, 0, "stop enumerating after the rejected word");
+                Ok((source.clone(), bounds))
+            })
+            .unwrap();
+            assert!(words.is_none());
+            assert_eq!(budget.words, 1);
+            assert_eq!(budget.bytes, 0);
+
+            // ASCII must fail its UTF-16 precheck. The multibyte case passes
+            // that check but neither case may allocate a UTF-8 buffer.
+            assert!(
+                convert_text(source, &mut remaining, |_| panic!(
+                    "over budget before allocation"
+                ))
+                .is_none()
+            );
+        }
+
+        let mut remaining = 6;
+        let converted = convert_text(&multibyte, &mut remaining, |size| {
+            assert_eq!(size, 6);
+            String::with_capacity(size)
+        });
+        assert_eq!(converted.as_deref(), Some("é🦀"));
+        assert_eq!(remaining, 0);
+
+        let malformed = HSTRING::from_wide(&[0xd800, b'a' as u16]);
+        let mut remaining = 4;
+        assert_eq!(
+            collect_line_text(&malformed, &mut remaining).as_deref(),
+            Ok("�a")
+        );
+        assert_eq!(remaining, 0);
     }
 
     #[test]
@@ -499,7 +581,7 @@ mod tests {
             15.,
         );
         let actual = [rotated.left, rotated.top, rotated.right, rotated.bottom];
-        let expected = [54.7015_f32, 0., 98.5149, 29.6412];
+        let expected = [54.7015_f32, -0.0301, 98.5149, 29.6412];
         for (a, e) in actual.into_iter().zip(expected) {
             assert!((a - e).abs() < 0.01, "{actual:?}");
         }

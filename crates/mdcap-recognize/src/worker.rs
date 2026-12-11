@@ -147,7 +147,12 @@ fn run(
 ) -> Result<Recognition, Error> {
     run_stages(
         control,
-        || engine.recognize(&request.image, request.language.as_deref(), control),
+        || {
+            let mut text =
+                engine.recognize(&request.image, request.language.as_deref(), control)?;
+            text.clip_to_image(&request.image, control)?;
+            Ok(text)
+        },
         || codes::decode(&request.image, control),
         |text| detector.detect_with(text, || control.check()),
     )
@@ -264,6 +269,109 @@ mod tests {
         fn recognize(&self, _: &GrayImage, _: Option<&str>, _: &Control) -> Result<Text, Error> {
             panic!("injected OCR failure");
         }
+    }
+
+    #[test]
+    fn boxes_from_replaceable_ocr_are_clipped_and_incomplete_matches_are_reported() {
+        use crate::{IncompleteGeometry, SensitiveKind};
+
+        struct EdgeOcr(Rect);
+        const EMAIL: &str = "a@example.test";
+        const IP: &str = "192.0.2.1";
+        const IP_BOUNDS: Rect = Rect {
+            left: 1.,
+            top: 24.,
+            right: 30.,
+            bottom: 31.,
+        };
+        impl OcrEngine for EdgeOcr {
+            fn recognize(
+                &self,
+                _: &GrayImage,
+                _: Option<&str>,
+                _: &Control,
+            ) -> Result<Text, Error> {
+                let line = TextLine::new(
+                    format!("{EMAIL} {IP}"),
+                    vec![
+                        Word {
+                            text: EMAIL.into(),
+                            bounds: self.0,
+                        },
+                        Word {
+                            text: IP.into(),
+                            bounds: IP_BOUNDS,
+                        },
+                    ],
+                )
+                .unwrap();
+                Ok(Text::new(None, Direction::LeftToRight, vec![line]))
+            }
+        }
+
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        for (supplied, clipped) in [
+            (rect(35., 1., 50., 8.), rect(32., 1., 32., 8.)),
+            (rect(-8., 1., -1., 8.), rect(0., 1., 0., 8.)),
+            (rect(-1., 1., 20., 8.), rect(0., 1., 20., 8.)),
+            (rect(12., 1., 33., 8.), rect(12., 1., 32., 8.)),
+            (rect(12., -2., 20., 8.), rect(12., 0., 20., 8.)),
+            (rect(12., 29., 20., 36.), rect(12., 29., 20., 32.)),
+        ] {
+            let result = Recognizer::new(EdgeOcr(supplied), SensitiveDetector::default())
+                .start(request(Duration::from_secs(3)))
+                .unwrap()
+                .wait()
+                .unwrap();
+            let text = result.text.unwrap();
+            assert_eq!(text.copy_all(), format!("{EMAIL} {IP}"));
+            assert_eq!(text.lines()[0].words()[0].bounds, clipped);
+            let report = result.sensitive.unwrap();
+            assert!(!report.is_complete(), "{supplied:?}");
+            assert_eq!(
+                report.incomplete_geometry,
+                [IncompleteGeometry {
+                    kind: SensitiveKind::Email,
+                    line: 0,
+                    range: 0..EMAIL.len(),
+                }]
+            );
+            assert_eq!(report.regions.len(), 1);
+            assert_eq!(report.regions[0].kind, SensitiveKind::Ipv4);
+            assert_eq!(report.regions[0].bounds, IP_BOUNDS);
+        }
+        let result = Recognizer::new(
+            EdgeOcr(rect(0., 0., 32., 12.)),
+            SensitiveDetector::default(),
+        )
+        .start(request(Duration::from_secs(3)))
+        .unwrap()
+        .wait()
+        .unwrap();
+        let report = result.sensitive.unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.regions.len(), 2);
+
+        let width = (1u32 << 24) + 3;
+        let rounded_up = width as f32;
+        let engine = Recognizer::new(
+            EdgeOcr(rect(rounded_up - 10., 0., rounded_up, 1.)),
+            SensitiveDetector::default(),
+        );
+        let mut strip = request(Duration::from_secs(3));
+        strip.image = GrayImage::new(width, 1, vec![255; width as usize]).unwrap();
+        let result = engine.start(strip).unwrap().wait().unwrap();
+        let word = &result.text.as_ref().unwrap().lines()[0].words()[0];
+        assert_eq!(word.bounds.right, rounded_up.next_down());
+        assert_eq!(
+            result.sensitive.unwrap().incomplete_geometry[0].kind,
+            SensitiveKind::Email
+        );
     }
 
     #[test]

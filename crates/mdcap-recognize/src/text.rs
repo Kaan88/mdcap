@@ -36,8 +36,9 @@ pub struct TextLine {
     words: Vec<Word>,
     spans: Vec<Range<usize>>,
     bounds: Rect,
-    redaction_bounds: Vec<Rect>,
+    redaction_bounds: Vec<Option<Rect>>,
     reliable_spans: bool,
+    engine_index: usize,
 }
 
 pub(crate) const MAX_ALIGNMENT_WORDS: usize = 2048;
@@ -116,7 +117,7 @@ impl TextLine {
             let mut old_words: Vec<_> = old_words.into_iter().map(Some).collect();
             for (range, i, rect) in alignment {
                 spans.push(range);
-                redaction_bounds.push(rect);
+                redaction_bounds.push(Some(rect));
                 words.push(old_words[i].take().unwrap());
             }
             reliable_spans = true;
@@ -128,6 +129,7 @@ impl TextLine {
             bounds,
             redaction_bounds,
             reliable_spans,
+            engine_index: 0,
         }))
     }
 
@@ -144,6 +146,7 @@ impl TextLine {
             redaction_bounds: Vec::new(),
             bounds: word_bounds(&[]),
             reliable_spans: false,
+            engine_index: 0,
         }
     }
 
@@ -157,7 +160,9 @@ impl TextLine {
     }
 
     pub(crate) fn geometry_complete(&self) -> bool {
-        self.reliable_spans && self.covers(0..self.text.len()).is_some()
+        self.reliable_spans
+            && self.redaction_bounds.iter().all(Option::is_some)
+            && self.covers(0..self.text.len()).is_some()
     }
 
     pub(crate) fn bounds_for(&self, range: Range<usize>) -> Option<Rect> {
@@ -165,10 +170,12 @@ impl TextLine {
             return None;
         }
         let (first, end) = self.covers(range)?;
-        self.redaction_bounds[first..end]
-            .iter()
-            .copied()
-            .reduce(Rect::union)
+        let (first, rest) = self.redaction_bounds[first..end].split_first()?;
+        let mut bounds = (*first)?;
+        for &word in rest {
+            bounds = bounds.union(word?);
+        }
+        Some(bounds)
     }
 
     fn covers(&self, range: Range<usize>) -> Option<(usize, usize)> {
@@ -317,7 +324,10 @@ pub struct WordIndex {
 
 impl Text {
     pub fn new(language: Option<String>, direction: Direction, mut lines: Vec<TextLine>) -> Self {
-        reading_order(&mut lines, direction, 0);
+        for (index, line) in lines.iter_mut().enumerate() {
+            line.engine_index = index;
+        }
+        order_positioned_runs(&mut lines, direction);
         Self {
             language,
             direction,
@@ -340,37 +350,92 @@ impl Text {
     /// Inclusive endpoints in reading order. The drag can start at either end.
     pub fn copy_words(&self, a: WordIndex, b: WordIndex) -> Option<String> {
         let (start, end) = (a.min(b), a.max(b));
-        self.lines.get(start.line)?.words.get(start.word)?;
-        self.lines.get(end.line)?.words.get(end.word)?;
-        Some(
-            (start.line..=end.line)
-                .map(|i| {
-                    let line = &self.lines[i];
-                    let first = if i == start.line { start.word } else { 0 };
-                    let last = if i == end.line {
-                        end.word
-                    } else {
-                        line.words.len() - 1
-                    };
-                    line.copy_words(first, last)
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
+        let first = self.lines.get(start.line)?;
+        let last = self.lines.get(end.line)?;
+        first.words.get(start.word)?;
+        last.words.get(end.word)?;
+        if start.line == end.line {
+            return Some(first.copy_words(start.word, end.word));
+        }
+
+        let mut result = first.copy_words(start.word, first.words.len() - 1);
+        for line in &self.lines[start.line + 1..end.line] {
+            result.push('\n');
+            result.push_str(line.text());
+        }
+        result.push('\n');
+        result.push_str(&last.copy_words(0, end.word));
+        Some(result)
+    }
+
+    pub(crate) fn clip_to_image(
+        &mut self,
+        image: &GrayImage,
+        control: &Control,
+    ) -> Result<(), Error> {
+        let (width, height) = image.dimensions();
+        // Large strip dimensions can round up in f32. Use the greatest
+        // representable coordinate that actually lies inside the image.
+        let image_edge = |dimension: u32| {
+            let edge = dimension as f32;
+            if f64::from(edge) > f64::from(dimension) {
+                edge.next_down()
+            } else {
+                edge
+            }
+        };
+        let frame = Rect {
+            left: 0.,
+            top: 0.,
+            right: image_edge(width),
+            bottom: image_edge(height),
+        };
+        let mut became_unpositioned = false;
+        for line in &mut self.lines {
+            control.check()?;
+            let positioned = line.bounds().is_some();
+            for word in &mut line.words {
+                control.check()?;
+                word.bounds = word.bounds.clamped_to(frame);
+            }
+            for bounds in &mut line.redaction_bounds {
+                // A word box does not locate each glyph. If the image cuts
+                // that box (or the union for repeated words), none of its spans
+                // have proved full coverage.
+                *bounds = bounds.filter(|rect| rect.valid() && frame.contains(*rect));
+            }
+            line.bounds = word_bounds(&line.words);
+            became_unpositioned |= positioned && line.bounds().is_none();
+        }
+        if became_unpositioned {
+            self.lines.sort_by_key(|line| line.engine_index);
+            order_positioned_runs(&mut self.lines, self.direction);
+        }
+        control.check()
     }
 
     #[cfg(windows)]
     pub(crate) fn map_bounds(&mut self, map: impl Fn(Rect) -> Rect) {
         for line in &mut self.lines {
             for word in &mut line.words {
-                word.bounds = map(word.bounds);
+                if word.bounds.valid() {
+                    word.bounds = map(word.bounds);
+                }
             }
-            for bounds in &mut line.redaction_bounds {
+            for bounds in line.redaction_bounds.iter_mut().flatten() {
                 *bounds = map(*bounds);
             }
             line.bounds = word_bounds(&line.words);
             line.reliable_spans &= line.words.iter().all(|word| word.bounds.valid());
         }
+    }
+}
+
+fn order_positioned_runs(lines: &mut [TextLine], direction: Direction) {
+    // A line without geometry anchors its original slot. Positions can only
+    // determine reading order within each uninterrupted run of boxed lines.
+    for run in lines.split_mut(|line| line.bounds().is_none()) {
+        reading_order(run, direction, 0);
     }
 }
 
@@ -519,6 +584,52 @@ mod tests {
             Text::new(None, Direction::RightToLeft, lines).copy_all(),
             "heading\nright one\nright two\nleft one\nleft two"
         );
+    }
+
+    #[test]
+    fn word_selections_copy_text_only_interior_lines_in_both_directions() {
+        let first = TextLine::new(
+            "skip start".into(),
+            vec![word("skip", 0., 20., 20.), word("start", 25., 20., 25.)],
+        )
+        .unwrap();
+        let middle = TextLine::new("Text only,  with spacing.".into(), Vec::new()).unwrap();
+        let last = TextLine::new(
+            "end skip".into(),
+            vec![word("end", 0., 60., 20.), word("skip", 25., 60., 25.)],
+        )
+        .unwrap();
+        let text = Text::new(None, Direction::LeftToRight, vec![first, middle, last]);
+        let start = WordIndex { line: 0, word: 1 };
+        let end = WordIndex { line: 2, word: 0 };
+        for (a, b) in [(start, end), (end, start)] {
+            assert_eq!(
+                text.copy_words(a, b).as_deref(),
+                Some("start\nText only,  with spacing.\nend")
+            );
+        }
+        assert!(
+            text.copy_words(start, WordIndex { line: 1, word: 0 })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn lines_without_geometry_anchor_positioned_reading_order_runs() {
+        let lines = vec![
+            line("later in first run", 10., 85., 20.),
+            line("earlier in first run", 10., 60., 20.),
+            TextLine::new("middle anchor".into(), Vec::new()).unwrap(),
+            line("positioned after middle", 10., 10., 20.),
+            TextLine::new("end anchor".into(), Vec::new()).unwrap(),
+        ];
+        for direction in [Direction::LeftToRight, Direction::RightToLeft] {
+            let text = Text::new(None, direction, lines.clone());
+            assert_eq!(
+                text.copy_all(),
+                "earlier in first run\nlater in first run\nmiddle anchor\npositioned after middle\nend anchor"
+            );
+        }
     }
 
     #[test]
