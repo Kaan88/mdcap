@@ -132,7 +132,7 @@ fn flushed(rx: &Receiver<RecEvent>) -> Ack {
     }
 }
 
-/// Waits until `n` batches (with or without bytes) are acked.
+/// Waits until `n` batches are acked. A byte-bearing batch's free-space check follows its ack.
 fn wait_acked(w: &RecFileWorker, n: u64) {
     let start = Instant::now();
     while w.status().acked < n {
@@ -146,7 +146,7 @@ fn draining_keeps_queued_work_while_the_disk_makes_progress() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
     let limits = QueueLimits {
-        max_age: Duration::from_millis(180),
+        max_age: LONG,
         ..limits()
     };
     let (mut worker, events, permits) = gated(&part, limits, None, plenty());
@@ -156,17 +156,22 @@ fn draining_keeps_queued_work_while_the_disk_makes_progress() {
     for (batch, end) in jobs {
         worker.submit(batch, end).unwrap();
     }
-    let permits = thread::spawn(move || {
-        for _ in 0..n {
-            thread::sleep(Duration::from_millis(300));
-            if permits.send(()).is_err() {
-                break;
-            }
+    // Establish recent progress, then make the remaining queue older than the stall window.
+    permits.send(()).unwrap();
+    wait_acked(&worker, 1);
+    let old = Instant::now() - limits.max_age * (STALL_FACTOR + 1);
+    for queued in &mut lock(&worker.shared).pending {
+        *queued = old;
+    }
+
+    let mut notified = Vec::new();
+    let mut remaining = 1..n;
+    let report = worker.drain(|| {
+        notified.extend(events.try_iter());
+        if remaining.next().is_some() {
+            permits.send(()).unwrap();
         }
     });
-    let mut notified = Vec::new();
-    let report = worker.drain(|| notified.extend(events.try_iter()));
-    permits.join().unwrap();
     assert!(report.finished, "{report:?}");
     assert_eq!(report.status.acked, n as u64);
     assert_eq!(report.status.durable_end, end);
@@ -248,6 +253,7 @@ fn every_acked_piece_is_recoverable_and_durable_end_is_covered() {
     let (mut w, rx, permit) = gated(&part, limits(), None, plenty());
     let all = batches();
     let ends = expected_ends(&all);
+    let with_bytes = all.iter().filter(|(b, _)| b.byte_len() > 0).count();
     let mut fragments = 0;
     for (i, (b, end)) in all.into_iter().enumerate() {
         w.submit(b, end).unwrap();
@@ -272,11 +278,15 @@ fn every_acked_piece_is_recoverable_and_durable_end_is_covered() {
         );
     }
     assert!(fragments > 1, "need several fragments");
+    assert!(w.close(LONG).finished);
+    let mut flushed = 0;
     for e in rx.try_iter() {
         if let RecEvent::Flushed(a) = e {
             assert!(a.durable);
+            flushed += 1;
         }
     }
+    assert_eq!(flushed, with_bytes);
 }
 
 #[test]
@@ -289,8 +299,10 @@ fn a_zero_byte_batch_never_moves_the_durable_end() {
     let (empty, _) = all.remove(at);
     w.submit(empty, 99 * SECOND).unwrap();
     permit.send(()).unwrap();
-    wait_acked(&w, 1);
-    assert_eq!(w.status().durable_end, 0);
+    let report = w.close(LONG);
+    assert!(report.finished);
+    assert_eq!(report.status.acked, 1);
+    assert_eq!(report.status.durable_end, 0);
     assert!(rx.try_recv().is_err(), "no event for a zero-byte ack");
 }
 
@@ -441,7 +453,11 @@ fn a_very_old_queue_raises_stalled_once_and_clears_on_recovery() {
         RecEvent::Stalled { age } => assert!(age >= Duration::from_secs(14400)),
         other => panic!("unexpected {other:?}"),
     }
-    assert_eq!(w.stall_wait(), None, "a latched stall has no repeat deadline");
+    assert_eq!(
+        w.stall_wait(),
+        None,
+        "a latched stall has no repeat deadline"
+    );
     assert!(!w.admit_frame());
     assert!(!w.admit_frame());
     assert!(rx.try_recv().is_err(), "sent once");
@@ -458,7 +474,9 @@ fn r16b_waker_covers_empty_acks_durable_acks_low_disk_and_write_failure() {
     let part = dir.0.join("clip.part.mp4");
     let (mut worker, events, permit) = gated(&part, limits(), Some(2), Arc::new(FixedSpace(0)));
     let (wake, woken) = mpsc::channel();
-    worker.set_waker(move || { let _ = wake.send(()); });
+    worker.set_waker(move || {
+        let _ = wake.send(());
+    });
     let mut batches = batches();
     batches.sort_by_key(|(batch, _)| batch.byte_len() != 0);
     let mut empty = batches.into_iter();
@@ -479,7 +497,10 @@ fn r16b_waker_covers_empty_acks_durable_acks_low_disk_and_write_failure() {
     worker.submit(batch, end).unwrap();
     permit.send(()).unwrap();
     woken.recv_timeout(LONG).unwrap();
-    assert!(matches!(events.try_recv(), Ok(RecEvent::WriteFailed { .. })));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(RecEvent::WriteFailed { .. })
+    ));
     assert_eq!(worker.stall_wait(), None);
 }
 
@@ -609,7 +630,9 @@ fn a_worker_panic_is_a_write_failure() {
         None,
     );
     let (wake, woken) = mpsc::channel();
-    w.set_waker(move || { let _ = wake.send(()); });
+    w.set_waker(move || {
+        let _ = wake.send(());
+    });
     for (b, end) in batches().into_iter().take(2) {
         // The worker may already be gone for the second one.
         let _ = w.submit(b, end);
@@ -735,28 +758,29 @@ fn repeated_free_space_read_failures_count_as_low_disk() {
         Duration::ZERO,
         None,
     );
-    let all = batches();
-    let with_bytes: Vec<usize> = all
-        .iter()
-        .enumerate()
-        .filter(|(_, (b, _))| b.byte_len() > 0)
-        .map(|(i, _)| i)
-        .collect();
-    assert!(with_bytes.len() >= 3);
-    let mut seen_before = 0;
-    for (i, (b, end)) in all.into_iter().enumerate() {
+    let (with_bytes, without_bytes): (Vec<_>, Vec<_>) =
+        batches().into_iter().partition(|(b, _)| b.byte_len() > 0);
+    assert_eq!(with_bytes.len(), 3);
+    let mut with_bytes = with_bytes.into_iter();
+    for (b, end) in with_bytes.by_ref().take(2) {
         w.submit(b, end).unwrap();
-        if i == with_bytes[1] {
-            // Two failures so far: not yet low.
-            wait_acked(&w, i as u64 + 1);
-            seen_before = w.status().free_read_errors;
-            assert!(!w.status().low_disk);
-        }
     }
-    let status = w.close(LONG).status;
-    assert_eq!(seen_before, 2);
-    assert!(status.free_read_errors >= 3);
-    assert!(status.low_disk);
+    // The worker must finish the second probe before acking the empty batch. The empty
+    // batch does not probe, and the third byte-bearing batch is still held by the test.
+    let (empty, end) = without_bytes.into_iter().next().unwrap();
+    w.submit(empty, end).unwrap();
+    wait_acked(&w, 3);
+    let status = w.status();
+    assert_eq!(status.free_read_errors, 2);
+    assert!(!status.low_disk);
+    assert!(rx.try_iter().all(|e| matches!(e, RecEvent::Flushed(_))));
+
+    let (b, end) = with_bytes.next().unwrap();
+    w.submit(b, end).unwrap();
+    let report = w.close(LONG);
+    assert!(report.finished);
+    assert_eq!(report.status.free_read_errors, 3);
+    assert!(report.status.low_disk);
     let lows: Vec<RecEvent> = rx
         .try_iter()
         .filter(|e| matches!(e, RecEvent::LowDisk { .. }))
