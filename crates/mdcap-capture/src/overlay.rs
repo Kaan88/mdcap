@@ -762,6 +762,26 @@ impl<'a> Overlay<'a> {
         })
     }
 
+    /// Borrows the key-time raster used by the annotation preview.
+    pub fn original_pixels(&self) -> (Rect, &[u32]) {
+        (self._capture.rect, self._capture.pixels())
+    }
+
+    /// Releases the overlay's process-wide shortcuts while a native edit has focus.
+    pub fn with_text_input<T>(&mut self, edit: impl FnOnce() -> T) -> Result<T> {
+        let early = self.early.0.take().is_some();
+        let keys = self.keys.take().is_some();
+        let wheel = self.wheel.take().is_some();
+        let result = edit();
+        // SAFETY: Hotkeys belong to the same owner thread on both sides of the edit.
+        self.early = EarlyKeys::register(early);
+        self.keys = keys.then(|| unsafe { register(false) });
+        if wheel {
+            self.install_wheel()?;
+        }
+        Ok(result)
+    }
+
     /// Shows small click-through control images in order and hides any old unused ones.
     pub fn controls(&mut self, images: &[Tile<'_>], alpha: u8) -> Result<()> {
         // SAFETY: Transfers each borrowed image into a temporary DIB used synchronously by USER.
@@ -1133,6 +1153,17 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_Z.0, MOD_CONTROL.0, Key::Unavailable("Undo")),
     (VK_Y.0, MOD_CONTROL.0, Key::Unavailable("Redo")),
     (VK_A.0, MOD_SHIFT.0, Key::Unavailable("Line")),
+    (VK_V.0, 0, Key::Unavailable("Select annotation")),
+    (
+        VK_Z.0,
+        MOD_CONTROL.0 | MOD_SHIFT.0,
+        Key::Unavailable("Redo"),
+    ),
+    (
+        VK_D.0,
+        MOD_CONTROL.0,
+        Key::Unavailable("Duplicate annotation"),
+    ),
     (
         VK_F.0,
         MOD_SHIFT.0,

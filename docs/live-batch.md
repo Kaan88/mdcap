@@ -599,6 +599,21 @@ outcome, or REVIEW with the observed behavior and capture ID. Use
 
 ### Querying the main window selection
 
+### Annotation hand checks
+
+Use a disposable library and test windows launched for these checks. These rows leave the
+desktop untouched and send no synthetic input. Use
+`-Phase r26 -Only 'r26/main-window-annotation-*' -DryRun` to list them.
+
+| Stage | PASS evidence |
+| --- | --- |
+| `main-window-annotation-reopen` | On a test window, add the seven object types in the overlay and open the capture with Ctrl+E. Move, resize, recolour and delete objects. Undo and redo, then crop and sample a colour in the editor. Reopen in a fresh editor process and verify the object list, text and crop. The original PNG hash is identical. |
+| `main-window-annotation-focus-and-ime` | Record the foreground test window before capture. Open the overlay text dialog and use an installed IME to compose and commit text. Verify typing an annotation shortcut enters text, Escape cancels the dialog without closing the overlay, and the foreground returns to the test window after both OK and Cancel. Repeat in the editor and switch voluntarily to a second test window during entry. Verify the dialog does not pull focus back from it. |
+| `main-window-annotation-handoff` | From the same capture, collect the clipboard PNG, Copy file PNG, Save and Save As PNGs, and the files dragged from the overlay and editor into a disposable target. Compare decoded RGBA and dimensions to the matching preview. Check both strip and quiet thumbnails against the corresponding flat image, including their scaling. Use a second display or rounded window if available, and verify view-only provenance blocks handoff. |
+| `main-window-annotation-first-frame` | Run the existing first-frame profile on matching base and annotation builds using the same test desktop, laptop power mode and display. Record median and p95 time to visible and the capture count for both. PASS if both stay within the existing timing budget with no reproducible regression. |
+
+### Querying the main window selection
+
 A running main window publishes its acknowledged selection in
 `<library>\log\main-window-<pid>.txt`. Use the PID of the owning main window:
 the one live `mdcap-app ui` process of the session, executable and library (a

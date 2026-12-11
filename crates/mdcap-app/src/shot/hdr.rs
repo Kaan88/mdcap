@@ -533,25 +533,7 @@ pub(super) fn protected<T>(work: impl FnOnce() -> T) -> Result<T, &'static str> 
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| "rebuild panicked")
 }
 
-pub(super) struct Publication {
-    pub exact: bool,
-    pub detail: String,
-}
-
-pub(super) fn publish(
-    stored: &Stored,
-    png: &[u8],
-    picture: &ExactPicture,
-    already_committed: bool,
-) -> Publication {
-    let stored_png = if already_committed {
-        "exact.png".into()
-    } else {
-        match mdcap_library::publish_exact(stored, png) {
-            Ok(()) => "exact.png".into(),
-            Err(e) => format!("exact.png failed ({e})"),
-        }
-    };
+pub(super) fn publish(stored: &Stored, picture: &ExactPicture) -> String {
     let hdr = match &picture.hdr {
         None => "none".into(),
         Some(words) => match encode_jxr(picture.image.width, picture.image.height, words)
@@ -562,10 +544,7 @@ pub(super) fn publish(
             Err(e) => format!("JPEG XR failed ({e})"),
         },
     };
-    Publication {
-        exact: stored_png == "exact.png",
-        detail: format!("enhancement={stored_png} hdr={hdr}"),
-    }
+    format!("enhancement=exact.png hdr={hdr}")
 }
 
 #[cfg(test)]

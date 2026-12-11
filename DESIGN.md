@@ -375,18 +375,27 @@ The toolbar appears under the selection (above it, or inside it, when there is n
 - **Text** (`Ctrl+T`): recognised text of the selection, see below.
 - **Edit** (`Ctrl+E`): the main window opens with this capture.
 - Dragging from the selection's grip drops the picture into another program as a file.
-- `Esc`: closes. The capture is still in the library (marked "not used") and is cleaned sooner
-  than the others; `Shift+Esc` discards it at once: a `Deleted` record is written to the journal
+- `Esc`: closes. An annotated selection is kept for editing. An unused capture stays in the
+  library and is cleaned sooner. `Shift+Esc` discards it at once. A `Deleted` record is written to the journal
   and flushed first (its id stays used), then the original and the capture's other files are
   removed; if removing fails, a marker lets the next recovery finish it.
 
-In M1 the toolbar holds only copy, save and close, as the toolkit's icon buttons with tooltips.
+The screenshot toolbar includes the baseline drawing tools, Copy, Copy file, Save, drag and
+Close. Choosing a drawing tool in the overlay fixes the selection to the key-time SDR raster
+for the rest of that edit. Esc cancels an in-progress stroke or closes the annotation session.
 
 Whatever the user does, the capture is in the library with its annotations.
 
 ## Annotating
 
 The same tools on the overlay and in the main window's editor, from one model.
+
+M2 implements arrow, line, rectangle, ellipse, pen, multiply highlighter and Unicode text.
+The options row exposes colour, stroke width and text size. Select an object to move, resize,
+recolour or delete it. The editor also has Crop and an eyedropper. Text entry uses a native
+edit control with IME and releases the overlay shortcuts until the dialog closes. Object
+edits and crop are undoable within the editing session, and the saved objects reopen for editing
+after restart. The other tool options and the M4 objects below remain planned.
 
 | Tool | Key | Options |
 |---|---|---|
@@ -419,8 +428,10 @@ Rules:
   are made from pixels reduced far enough that the content cannot be recovered; "solid" is
   offered first because it is the only one that is certain. A capture with redactions can be
   marked "sealed": the original is then destroyed and only the redacted picture remains.
-- Objects are drawn by the toolkit's painter (paths, strokes, dashes, text), so a picture looks
-  the same on the overlay, in the editor and in the saved file.
+- The toolkit paints one image-space composition for the overlay, editor, clipboard, flat PNGs,
+  drag files and thumbnails. Outbound pixels require the same verified journal selection,
+  geometry and image as the screenshot editor. A missing or damaged committed object revision
+  prevents output. The compositor works on a copy of the SDR pixels.
 
 ## Text, codes and sensitive text
 
@@ -765,7 +776,7 @@ The original recording stays in the library; an export is a new file.
                                (written and flushed before the clipboard); this is what was copied and saved
         original.jxr           beside them, when the selection holds values above SDR white: its HDR pixels, lossless
         pointer.png            the pointer's picture; its place is in meta.txt
-        objects.txt            the annotations, a versioned text format
+        objects.txt            the versioned annotation document selected by the journal
         thumb.png
       150955-07c2\
         meta.txt
@@ -984,8 +995,8 @@ it" instead of waiting. The window waits while the resident reports a capture (a
 times a second for the first two seconds, then once a second), and at most five seconds for a
 resident that does not answer. The endpoint name is a fixed FNV-1a hash, the same in every
 build. A killed window's `main-window-<pid>.txt` is removed by the next window that starts.
-Its image-space transform is shared by the raster and future annotation objects. The grid, settings,
-annotation objects and crop-edit controls below describe later work. A repair stages its
+Its image-space transform is shared by the raster, annotation objects and crop controls.
+The grid and settings below describe later work. A repair stages its
 temporary files in the library's `tmp` directory (dead ones there are removed by file identity
 once a minute old), reuses the backup of an earlier failed attempt on the same journal, and
 never brings a capture back: a damaged deletion record is written again and the title bar says
@@ -1602,7 +1613,7 @@ All five were run on 2026-12-04; their reports are `spikes\s1-overlay\REPORT.md`
 |---|---|---|
 | M0 | The five spikes. **Done** apart from the hand checks listed in the Status column under [Spikes](#spikes-what-must-be-proved-first) | Deciding what stays in the design |
 | M1 | First, as its first proof: the HDR-original check behind the overlay (a float frame arrives on a still desktop, the overlay stays out of it, and what it costs). Then: the lean resident `mdcap.exe` with the standby `shot` child, tray with the native menu, hotkeys, the GDI-first frozen overlay, rectangle, window and full screen, copy and save, the library's journal, pictures on the clipboard, the notice pill. Built in M1 ahead of plan: the folder copy, the loupe, rounded window corners, `Shift+Esc`, last region, the quiet thumbnail and live mode | Daily screenshots instead of Snipping Tool |
-| M2 | Main window, recent strip, screenshot viewer and recording trim/export are implemented. Baseline annotation, object re-editing and the remaining sharing actions follow. | Bug reports with arrows |
+| M2 | Main window, recent strip, screenshot viewer and recording trim/export. Baseline annotation in the overlay and editor, object re-editing, editor crop and eyedropper, and shared compositing for screenshot handoff. Live annotation acceptance is in the laptop batch. Folder-copy settings and additional Save As formats follow. | Bug reports with arrows |
 | M3 | Recording of regions, windows and screens in H.264, with system sound, the bar, crash-safe files, and start/end trim and MP4 export. AV1 and HEVC are post-v1. | Bug clips |
 | M4 | Elements, freeform, presets, delay, pins, the pointer layer; redaction, steps, callouts, spotlight, magnifier, measure | The full overlay |
 | M5 | The helper: WebP, AVIF, JPEG XL, animated WebP. Text recognition, QR, sensitive text. HDR originals and HDR export. Scrolling capture | Everything decided so far |

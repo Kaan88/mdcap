@@ -1,6 +1,7 @@
 //! The single-shot process. It keeps the interface and file work on separate threads.
 
 mod aim;
+mod annotate;
 mod hdr;
 mod live;
 mod pick;
@@ -13,7 +14,7 @@ use mdcap_capture::{
     HiddenSurfaces, KeyFrameError, LiveFrame, Notice, Overlay, Snapshot, Tile, Wake, Warm,
     activation_count, display_bounds, foreground, next_event, publish_clipboard,
 };
-use mdcap_clip::{formats::Formats, pixels::Pixels};
+use mdcap_clip::formats::Formats;
 use mdcap_draw::{Bar, Button, Draw, Look, Sprite};
 use mdcap_model::{
     geom::{Pt, Rect},
@@ -679,6 +680,8 @@ struct Pick {
     window: Option<(usize, u32)>,
     repeat: Option<RepeatRegion>,
     picture: live::PickedPicture,
+    objects: mdcap_library::annotations::Document,
+    annotation_base: bool,
 }
 
 enum Request {
@@ -727,6 +730,8 @@ fn quiet_pick(rect: Option<Rect>) -> Pick {
         window: None,
         repeat: None,
         picture: live::PickedPicture::Key,
+        objects: Default::default(),
+        annotation_base: false,
     }
 }
 
@@ -736,7 +741,14 @@ struct Report {
     outcome: Outcome,
     notice: String,
     failure: Option<String>,
-    thumbnail: Option<(mdshared_text::image::Image, PathBuf)>,
+    thumbnail: Option<ShotThumbnail>,
+    drag: Option<PathBuf>,
+}
+
+struct ShotThumbnail {
+    image: mdshared_text::image::Image,
+    source: mdcap_library::ScreenshotSource,
+    png: Vec<u8>,
 }
 
 struct Trace {
@@ -1302,6 +1314,8 @@ fn take(
                     window: None,
                     repeat: None,
                     picture: live::PickedPicture::Key,
+                    objects: Default::default(),
+                    annotation_base: false,
                 }
             } else if (quiet || open_editor && !needs_overlay)
                 && (aim.selection.rect().is_some() || *mode == Mode::Window)
@@ -1429,6 +1443,10 @@ fn take(
                     let _ = live.fade(clock, options.script.is_some());
                 }
             };
+            if let Some(path) = report.drag.clone() {
+                let drag = thread::spawn(move || mdcap_capture::drag_file(&path));
+                drag.join().map_err(|_| "File drag worker stopped")??;
+            }
             let delivered = (|| -> ResultBox<()> {
                 if let Some(reason) = &report.failure {
                     return Err(reason.clone().into());
@@ -1453,19 +1471,25 @@ fn take(
             let _ = released.send(());
             let _background = background();
             if delivered.is_ok()
-                && let Some((image, path)) = &report.thumbnail
+                && let Some(thumbnail) = report.thumbnail
             {
                 drop(live_notice);
                 let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
-                let result =
-                    quiet_thumbnail(draw, &aim, image, path, options.script.is_some(), clock)
-                        .and_then(|edit| {
-                            if edit {
-                                open_screenshot(&root, &options, &report.id)
-                            } else {
-                                Ok(())
-                            }
-                        });
+                let result = quiet_thumbnail(
+                    draw,
+                    &aim,
+                    &root,
+                    thumbnail,
+                    options.script.is_some(),
+                    clock,
+                )
+                .and_then(|edit| {
+                    if edit {
+                        open_screenshot(&root, &options, &report.id)
+                    } else {
+                        Ok(())
+                    }
+                });
                 if let Err(error) = result {
                     eprintln!("Quiet thumbnail: {error}");
                 }
@@ -1523,6 +1547,7 @@ fn interact(
         live_enabled,
     }: Interaction<'_>,
 ) -> ResultBox<Pick> {
+    let mut edit = annotate::Edit::new();
     let mut events = None;
     let mut pressed = None;
     let mut hint_until = None;
@@ -1539,7 +1564,7 @@ fn interact(
             clock.ms(key, clock.now()),
         ));
     }
-    paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+    paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
     overlay.install_wheel()?;
     let mut last_pump = clock.now();
     let mut max_pump_us = 0;
@@ -1549,6 +1574,7 @@ fn interact(
                 .control
                 .is_none_or(|control| !control.is_cancelled())
             && live.accepts_key_preview()
+            && !edit.locked()
         {
             match preview.pictures {
                 Ok(pictures) => {
@@ -1561,7 +1587,7 @@ fn interact(
                             picture.push((display, bytes));
                         }
                     }
-                    paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                    paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
                 }
                 Err(reason) => request.log(format!("preview skipped: {reason}")),
             }
@@ -1574,11 +1600,11 @@ fn interact(
             if aim.wants_last && aim.last.is_some() {
                 aim.pick_last();
                 aim.hint = None;
-                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
             } else if aim.wants_last {
                 aim.wants_last = false;
                 aim.hint = Some("No previous region");
-                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
             }
         }
         match completed.try_recv() {
@@ -1611,9 +1637,9 @@ fn interact(
                 "Colour copied"
             });
             hint_until = Some(elapsed.saturating_add(850));
-            paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+            paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
         }
-        if live_enabled {
+        if live_enabled && !edit.locked() {
             let durable = stored_id
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1632,18 +1658,18 @@ fn interact(
                         }
                     }
                     aim.hint = None;
-                    paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                    paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
                 }
                 Err(error) => {
                     request.log(format!("Live capture: {error}"));
                     aim.hint = Some("Live capture unavailable");
                     hint_until = Some(elapsed.saturating_add(850));
-                    paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                    paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
                 }
                 Ok(false) => {}
             }
         }
-        let next_interest = if live.accepts_key_preview() {
+        let next_interest = if live.accepts_key_preview() && !edit.locked() {
             display_interest(aim, &outputs)
         } else {
             hdr::Interest::Selection(Vec::new())
@@ -1654,7 +1680,7 @@ fn interact(
         if hint_until.is_some_and(|until| elapsed >= until) {
             hint_until = None;
             aim.hint = None;
-            paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+            paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
         }
         let (event, from_script) = if let Some((_, event)) = events.as_mut().and_then(|events| {
             if events.front().is_some_and(|(ms, _)| *ms <= elapsed) {
@@ -1716,7 +1742,14 @@ fn interact(
         } else {
             event
         };
-        let action = if from_script {
+        let editing = if !quiet && live.accepts_key_preview() && pressed.is_none() {
+            edit.event(event, overlay, aim, &outputs)?
+        } else {
+            None
+        };
+        let action = if let Some(action) = editing {
+            action
+        } else if from_script {
             aim.event(event)
         } else {
             toolbar_event(aim, event, quiet, &mut pressed)
@@ -1745,7 +1778,7 @@ fn interact(
                     aim.hint = Some("Live capture unavailable");
                 }
                 hint_until = Some(elapsed.saturating_add(850));
-                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+                paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
                 continue;
             }
             request.log(format!(
@@ -1757,7 +1790,16 @@ fn interact(
             } else {
                 action
             };
-            return Ok(picked(action, aim, &live, &outputs));
+            let (annotation_base, objects) = edit.finish();
+            let action = if action == Action::Cancel && !objects.is_empty() {
+                Action::Keep
+            } else {
+                action
+            };
+            let mut pick = picked(action, aim, &live, &outputs);
+            pick.annotation_base = annotation_base;
+            pick.objects = objects;
+            return Ok(pick);
         }
         if quiet
             && aim.selection.rect().is_some()
@@ -1768,7 +1810,7 @@ fn interact(
         {
             return Ok(picked(Action::Quiet, aim, &live, &outputs));
         }
-        paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+        paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
     }
 }
 
@@ -1808,6 +1850,8 @@ fn picked(action: Action, aim: &Aim<'_>, live: &live::LiveAim, outputs: &[Rect])
         window: aim.window,
         repeat,
         picture,
+        objects: Default::default(),
+        annotation_base: false,
     }
 }
 
@@ -1817,7 +1861,9 @@ fn toolbar(aim: &Aim<'_>, quiet: bool) -> Option<Bar> {
     }
     let rect = aim.selection.rect()?;
     let display = aim.control_display(rect)?;
-    Bar::place(display.rect, rect, display.dpi)
+    annotate::Edit::panel(aim)
+        .map(|(bar, _, _)| bar)
+        .or_else(|| Bar::place(display.rect, rect, display.dpi))
 }
 
 fn toolbar_event(
@@ -1855,8 +1901,7 @@ fn paint(
     draw: &mut Draw,
     quiet: bool,
     pressed: Option<Button>,
-    picture: &hdr::Pictures,
-    live: &live::LiveAim,
+    (picture, live, edit): (&hdr::Pictures, &live::LiveAim, &annotate::Edit),
 ) -> ResultBox<()> {
     let selected = aim.selection.rect();
     let proposed = (selected.is_none() && !aim.dragging() && !live.transparent())
@@ -1914,12 +1959,16 @@ fn paint(
         });
         sprites.extend(draw.loupe(display.rect, aim.pointer, display.dpi, &samples));
     }
-    let tiles: Vec<_> = sprites
-        .iter()
-        .map(|sprite| Tile {
+    if bar.is_some() {
+        sprites.extend(edit.furniture(draw, aim));
+    }
+    let tiles: Vec<_> = edit
+        .preview()
+        .into_iter()
+        .chain(sprites.iter().map(|sprite| Tile {
             rect: sprite.rect,
             bgra: &sprite.bgra,
-        })
+        }))
         .collect();
     overlay.controls(&tiles, 255)?;
     Ok(())
@@ -2023,8 +2072,8 @@ fn open_screenshot(root: &Path, options: &Options, id: &str) -> ResultBox<()> {
 fn quiet_thumbnail(
     draw: &mut Draw,
     aim: &Aim<'_>,
-    picture: &mdshared_text::image::Image,
-    path: &Path,
+    root: &Path,
+    thumbnail: ShotThumbnail,
     scripted: bool,
     clock: Clock,
 ) -> ResultBox<bool> {
@@ -2038,7 +2087,7 @@ fn quiet_thumbnail(
         return Ok(false);
     };
     let bounds = mdcap_capture::work_area(display.rect);
-    let Some(sprite) = draw.thumbnail(bounds, display.dpi, picture) else {
+    let Some(sprite) = draw.thumbnail(bounds, display.dpi, &thumbnail.image) else {
         return Ok(false);
     };
     let tile = Tile {
@@ -2092,12 +2141,20 @@ fn quiet_thumbnail(
             match action {
                 ThumbnailAction::Edit => return Ok(true),
                 ThumbnailAction::Drag => {
-                    let path = path.to_owned();
+                    let root = root.to_owned();
                     let (finished, wait) = mpsc::channel();
                     let wake = Wake::current();
                     drop(window);
                     thread::spawn(move || {
-                        let result = mdcap_capture::drag_file(&path);
+                        let result = mdcap_library::annotations::handoff(
+                            &root,
+                            &thumbnail.source,
+                            &thumbnail.png,
+                        )
+                        .map_err(|error| error.to_string())
+                        .and_then(|path| {
+                            mdcap_capture::drag_file(&path).map_err(|error| error.to_string())
+                        });
                         let _ = finished.send(result);
                         wake.post();
                     });
@@ -2898,6 +2955,8 @@ fn write_shot(
                         window: None,
                         repeat: None,
                         picture: live::PickedPicture::Key,
+                        objects: Default::default(),
+                        annotation_base: false,
                     },
                     Instant::now(),
                 );
@@ -2931,6 +2990,7 @@ fn write_shot(
     let mut notice = String::new();
     let mut failure = None;
     let mut thumbnail = None;
+    let mut drag = None;
     match pick.action {
         Action::DisplaysChanged => notice = "The displays changed".into(),
         Action::NoWindow => {
@@ -2950,7 +3010,9 @@ fn write_shot(
     let mut final_rect = pick.rect;
     if let Some(mut rect) = pick.rect {
         outcome = Outcome::Saved;
-        notice = "Saved".into();
+        if pick.action != Action::Keep {
+            notice = "Saved".into();
+        }
         let copy_test = options.hdr_copy_test && pick.action == Action::Copy;
         let saving = (matches!(pick.action, Action::Save | Action::Quiet | Action::CopyFile)
             || copy_test)
@@ -2962,38 +3024,43 @@ fn write_shot(
         let key_pieces = repeat.unwrap_or(std::slice::from_ref(&key_rect));
         let mut held_kind = "none";
         let mut confirmed_picture = None;
-        let (mut exact, information, gpu_frame_us) = match fallback_after_live(
-            live::picture(pick.picture, rect, coverage, confirmed, pick.window, repeat),
-            || {
-                let (picture, info, time, kind) =
-                    choose_key_picture(held, rect, coverage, key_pieces, || {
-                        gpu.choose(
-                            covered_displays(coverage, key_pieces),
-                            hdr::Selection {
-                                confirmed,
-                                rect,
-                                pixels,
-                                bounds,
-                                coverage,
-                                pieces: key_pieces,
-                                windows,
-                                panic: matches!(options.inject, Some(Injection::RebuildPanic)),
-                            },
-                        )
-                    });
-                held_kind = kind;
-                (picture, info, time)
-            },
-        ) {
-            Ok(live) => {
-                gpu.cancel();
-                confirmed_picture = Some(mdcap_library::ConfirmedPicture::Live);
-                rect = live.rect;
-                final_rect = Some(rect);
-                rounded = live.rounded;
-                (Some(live.picture), live.label.to_owned(), None)
+        let (mut exact, information, gpu_frame_us) = if pick.annotation_base {
+            gpu.cancel();
+            (None, "annotation-base=gdi".into(), None)
+        } else {
+            match fallback_after_live(
+                live::picture(pick.picture, rect, coverage, confirmed, pick.window, repeat),
+                || {
+                    let (picture, info, time, kind) =
+                        choose_key_picture(held, rect, coverage, key_pieces, || {
+                            gpu.choose(
+                                covered_displays(coverage, key_pieces),
+                                hdr::Selection {
+                                    confirmed,
+                                    rect,
+                                    pixels,
+                                    bounds,
+                                    coverage,
+                                    pieces: key_pieces,
+                                    windows,
+                                    panic: matches!(options.inject, Some(Injection::RebuildPanic)),
+                                },
+                            )
+                        });
+                    held_kind = kind;
+                    (picture, info, time)
+                },
+            ) {
+                Ok(live) => {
+                    gpu.cancel();
+                    confirmed_picture = Some(mdcap_library::ConfirmedPicture::Live);
+                    rect = live.rect;
+                    final_rect = Some(rect);
+                    rounded = live.rounded;
+                    (Some(live.picture), live.label.to_owned(), None)
+                }
+                Err(frozen) => frozen,
             }
-            Err(frozen) => frozen,
         };
         if held_kind == "used" {
             confirmed_picture = Some(mdcap_library::ConfirmedPicture::Key);
@@ -3031,10 +3098,12 @@ fn write_shot(
         }
         let copying = matches!(pick.action, Action::Copy | Action::Quiet) && !options.no_clipboard;
         let copying_file = pick.action == Action::CopyFile && !options.no_clipboard;
-        if needs_delivery_pixels(saving, copying, exact.is_some()) {
+        let dragging = pick.action == Action::Drag && !options.headless;
+        if needs_delivery_pixels(saving || dragging, copying, exact.is_some())
+            || !pick.objects.is_empty()
+        {
             fields.width = rect.w as u32;
             fields.height = rect.h as u32;
-            let fallback;
             if let Some(exact) = &mut exact
                 && let Some(rounded) = rounded
             {
@@ -3056,9 +3125,9 @@ fn write_shot(
                     }
                 }
             }
-            let mut confirmed_png = None;
             let mut deliver = true;
-            if let (Some(kind), Some(confirmed)) = (confirmed_picture, &exact) {
+            if let Some(confirmed) = &exact {
+                let kind = confirmed_picture.unwrap_or(mdcap_library::ConfirmedPicture::Key);
                 let png = mdcap_library::png(&confirmed.image)?;
                 provenance_update.push("picture_file=exact.png".into());
                 match mdcap_library::commit_confirmed_picture(
@@ -3070,7 +3139,7 @@ fn write_shot(
                     &provenance_update,
                     kind,
                 ) {
-                    Ok(()) => confirmed_png = Some(png),
+                    Ok(()) => confirmed_picture = Some(kind),
                     Err(error) if matches!(kind, mdcap_library::ConfirmedPicture::Live) => {
                         // A live picture differs from the hotkey copy: say so, deliver nothing.
                         provenance_update.pop();
@@ -3110,123 +3179,136 @@ fn write_shot(
                     }
                 }
             }
-            let picture = if let Some(exact) = &exact {
-                &exact.image
-            } else {
-                let mut image =
-                    mdcap_library::picture(pixels, bounds, rect, repeat.unwrap_or(coverage))?;
-                if let Some(rounded) = rounded {
-                    rounded.apply(rect, &mut image.rgba);
-                }
-                fallback = image;
-                &fallback
-            };
-            let png = match confirmed_png {
-                Some(png) => png,
-                None => mdcap_library::png(picture)?,
-            };
-            if copying && deliver {
-                let pixels = Pixels::new(picture.width, picture.height, &picture.rgba)
-                    .ok_or("Invalid clipboard pixels")?;
-                match publish_clipboard(&Formats::picture_with_png(&pixels, png.clone())) {
-                    Ok(()) => {
-                        let _ =
-                            delivery.send((format!("Copied {} × {}", rect.w, rect.h), confirmed));
-                        notified = Some(confirmed.elapsed().as_micros());
-                        wake.post();
-                        if failure.is_none() {
-                            notice = format!("Copied {} × {}", rect.w, rect.h);
-                        }
-                        outcome = if export.is_some() {
-                            Outcome::CopiedAndSaved
-                        } else {
-                            Outcome::Copied
-                        };
+            if deliver {
+                if confirmed_picture.is_none() {
+                    if !provenance_update
+                        .iter()
+                        .any(|line| line.starts_with("picture_file="))
+                    {
+                        provenance_update.push("picture_file=original.png".into());
                     }
-                    Err(error) => {
-                        notice = if matches!(error, ClipboardError::Busy(_)) {
-                            "Clipboard busy"
-                        } else {
-                            "Clipboard failed"
+                    mdcap_library::finish(
+                        root,
+                        stored,
+                        Some(rect),
+                        "confirmed-key",
+                        None,
+                        &picture_source,
+                        &provenance_update,
+                    )?;
+                }
+                let (base, source) = mdcap_library::load_stored_screenshot(root, stored)?;
+                mdcap_library::verify_screenshot_output(root, &source)?;
+                if !pick.objects.is_empty() {
+                    mdcap_library::annotations::save(
+                        root,
+                        &source,
+                        &Default::default(),
+                        &pick.objects,
+                    )?;
+                }
+                let picture = mdcap_library::annotations::composite(base, &pick.objects)?;
+                let png = mdcap_library::png(&picture)?;
+                if dragging {
+                    drag = Some(mdcap_library::annotations::handoff(root, &source, &png)?);
+                    notice = "Screenshot ready to drag".into();
+                }
+                if copying {
+                    match publish_clipboard(&crate::annotation::picture_formats(
+                        &picture,
+                        png.clone(),
+                    )?) {
+                        Ok(()) => {
+                            let _ = delivery
+                                .send((format!("Copied {} × {}", rect.w, rect.h), confirmed));
+                            notified = Some(confirmed.elapsed().as_micros());
+                            wake.post();
+                            if failure.is_none() {
+                                notice = format!("Copied {} × {}", rect.w, rect.h);
+                            }
+                            outcome = if export.is_some() {
+                                Outcome::CopiedAndSaved
+                            } else {
+                                Outcome::Copied
+                            };
                         }
-                        .into();
-                        failure = Some(match failure {
-                            Some(prior) => format!("{prior}. {error}"),
-                            None => format!("Saved to the library. {error}"),
-                        });
+                        Err(error) => {
+                            notice = if matches!(error, ClipboardError::Busy(_)) {
+                                "Clipboard busy"
+                            } else {
+                                "Clipboard failed"
+                            }
+                            .into();
+                            failure = Some(match failure {
+                                Some(prior) => format!("{prior}. {error}"),
+                                None => format!("Saved to the library. {error}"),
+                            });
+                        }
                     }
                 }
-            }
-            if saving && deliver {
-                let saved =
-                    folder.and_then(|folder| mdcap_library::save(root, &folder, &fields, &png));
-                match saved {
-                    Ok(path) => {
-                        if options.script.is_some() {
-                            mdcap_library::verify_image(&path, picture)?;
+                if saving {
+                    let saved =
+                        folder.and_then(|folder| mdcap_library::save(root, &folder, &fields, &png));
+                    match saved {
+                        Ok(path) => {
+                            if options.script.is_some() {
+                                mdcap_library::verify_image(&path, &picture)?;
+                            }
+                            export = Some(path);
+                            if pick.action == Action::Quiet
+                                && let Some(image) = crate::annotation::note_thumbnail(&picture)
+                            {
+                                thumbnail = Some(ShotThumbnail {
+                                    image,
+                                    source: source.clone(),
+                                    png: png.clone(),
+                                });
+                            }
+                            if outcome == Outcome::Copied {
+                                outcome = Outcome::CopiedAndSaved;
+                            }
+                            if copy_test {
+                                notice = "Copy ready (test)".into();
+                            }
                         }
-                        export = Some(path);
-                        if pick.action == Action::Quiet
-                            && let Some(image) = picture.scaled_to_fit(308, 171)
-                        {
-                            thumbnail = Some((image, export.as_ref().unwrap().clone()));
+                        Err(error) => {
+                            notice = "Folder save failed".into();
+                            failure =
+                                Some(format!("Saved to the library. Folder copy failed: {error}"));
                         }
-                        if outcome == Outcome::Copied {
+                    }
+                }
+                if copy_test && export.is_some() {
+                    let _ = delivery.send((notice.clone(), confirmed));
+                    notified = Some(confirmed.elapsed().as_micros());
+                    wake.post();
+                }
+                if copying_file && let Some(path) = export.as_ref() {
+                    match crate::annotation::copy_file(path) {
+                        Ok(()) => {
+                            notice = "Copied as file".into();
                             outcome = Outcome::CopiedAndSaved;
                         }
-                        if copy_test {
-                            notice = "Copy ready (test)".into();
+                        Err(error) => {
+                            notice = "Clipboard busy".into();
+                            failure = Some(error.to_string());
                         }
                     }
-                    Err(error) => {
-                        notice = "Folder save failed".into();
-                        failure =
-                            Some(format!("Saved to the library. Folder copy failed: {error}"));
-                    }
                 }
-            }
-            if copy_test && export.is_some() {
-                let _ = delivery.send((notice.clone(), confirmed));
-                notified = Some(confirmed.elapsed().as_micros());
-                wake.post();
-            }
-            if copying_file && let Some(path) = export.as_ref() {
-                let path = std::path::absolute(path)?;
-                let names = [path
-                    .to_str()
-                    .ok_or("The export path cannot be represented as text")?];
-                let formats = Formats::files(&names)
-                    .map_err(|error| format!("Invalid clipboard file path: {error:?}"))?;
-                match publish_clipboard(&formats) {
-                    Ok(()) => {
-                        notice = "Copied as file".into();
-                        outcome = Outcome::CopiedAndSaved;
+                if let Some(exact) = &exact {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        picture_source,
+                        " delivery_us={notified:?} enhancement_start_us={} ",
+                        confirmed.elapsed().as_micros()
+                    );
+                    picture_source.push_str(&hdr::publish(stored, exact));
+                    if options.script.is_some() && stored.directory.join("exact.png").is_file() {
+                        mdcap_library::verify_image(
+                            &stored.directory.join("exact.png"),
+                            &exact.image,
+                        )?;
                     }
-                    Err(error) => {
-                        notice = "Clipboard busy".into();
-                        failure = Some(error.to_string());
-                    }
-                }
-            }
-            if let Some(exact) = &exact {
-                use std::fmt::Write as _;
-                let _ = write!(
-                    picture_source,
-                    " delivery_us={notified:?} enhancement_start_us={} ",
-                    confirmed.elapsed().as_micros()
-                );
-                let publication = hdr::publish(stored, &png, exact, confirmed_picture.is_some());
-                if confirmed_picture.is_none() {
-                    let asset = if publication.exact {
-                        "exact.png"
-                    } else {
-                        "unavailable"
-                    };
-                    provenance_update.push(format!("picture_file={asset}"));
-                }
-                picture_source.push_str(&publication.detail);
-                if options.script.is_some() && stored.directory.join("exact.png").is_file() {
-                    mdcap_library::verify_image(&stored.directory.join("exact.png"), picture)?;
                 }
             }
         }
@@ -3244,6 +3326,9 @@ fn write_shot(
             &picture_source,
             &provenance_update,
         )?;
+        if let Some(thumbnail) = &mut thumbnail {
+            thumbnail.source = mdcap_library::stored_screenshot_source(root, stored)?;
+        }
     }
     logs.push(format!("picture={picture_source}"));
     if options.script.is_some() {
@@ -3288,6 +3373,7 @@ fn write_shot(
         notice,
         failure,
         thumbnail,
+        drag,
     })
 }
 
@@ -3970,8 +4056,10 @@ mod tests {
         }];
         let mut aim = Aim::new(bounds, Pt::new(100, 100), &[], &displays, &Mode::Select);
         aim.selection.set_rect(Some(Rect::new(100, 100, 240, 150)));
-        let save = Pt::new(150, 264);
-        let copy = Pt::new(120, 264);
+        let (_, panel, _) = annotate::Edit::panel(&aim).unwrap();
+        let y = panel.y + panel.h / 2;
+        let save = Pt::new(panel.right() + 57, y);
+        let copy = Pt::new(panel.right() + 19, y);
         let mut pressed = None;
         let mods = Modifiers::default();
         assert_eq!(

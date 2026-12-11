@@ -2,6 +2,11 @@
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
+#[allow(dead_code, unsafe_code)] // The live runner includes the editor and its native text dialog.
+#[path = "../src/annotation.rs"]
+mod annotation;
+
+#[cfg(windows)]
 #[path = "../src/mf.rs"]
 mod mf;
 

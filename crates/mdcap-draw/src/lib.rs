@@ -74,11 +74,45 @@ impl Bar {
             }
         }
         let rect = Rect::new(selected.x, y, w, h).clamp_into(bounds);
+        Some(Self::at(rect))
+    }
+
+    fn at(rect: Rect) -> Self {
+        let Rect { w, h, .. } = rect;
         let slots = [0, 1, 2].map(|i| {
             let x = w * i / 3;
             Rect::new(rect.x + x, rect.y, w * (i + 1) / 3 - x, h)
         });
-        Some(Self { rect, slots })
+        Self { rect, slots }
+    }
+
+    /// Places the annotation panel and the delivery buttons as one group.
+    pub fn with_tools(
+        bounds: Rect,
+        selected: Rect,
+        dpi: u32,
+        panel_height: f32,
+    ) -> Option<(Self, Rect)> {
+        let scale = scale(dpi);
+        let action = (114. * scale).round() as i32;
+        let w = ((612. * scale).round() as i32).min(bounds.w);
+        let h = (panel_height * scale).round() as i32;
+        if w <= action || h > bounds.h || selected.is_empty() {
+            return None;
+        }
+        let below = selected.bottom().saturating_add(8);
+        let above = selected.y.saturating_sub(h + 8);
+        let y = if below.saturating_add(h) <= bounds.bottom() {
+            below
+        } else if above >= bounds.y {
+            above
+        } else {
+            selected.bottom().saturating_sub(h)
+        };
+        let group = Rect::new(selected.x, y, w, h).clamp_into(bounds);
+        let buttons = Self::at(Rect::new(group.right() - action, group.y, action, h));
+        let panel = Rect::new(group.x, group.y, group.w - action, h);
+        Some((buttons, panel))
     }
 
     /// Finds the button at a device-pixel location, or none outside the bar.
@@ -575,6 +609,28 @@ impl Draw {
         let mut pieces = Vec::new();
         self.piece(&mut pieces, bounds, rect, dpi, Art::Thumbnail(picture));
         pieces.pop()
+    }
+
+    /// Paints an opaque annotation control onto the overlay's native sprite surface.
+    pub fn annotation_sprite(
+        &mut self,
+        rect: Rect,
+        dpi: u32,
+        paint: impl FnOnce(&mut Painter<'_>, &Palette, BoxRect),
+    ) -> Sprite {
+        let scale = scale(dpi);
+        let mut bitmap = Bitmap::new(rect.w as u32, rect.h as u32);
+        bitmap.clear(self.palette.bar);
+        let mut painter = Painter::new(&mut bitmap, &mut self.gfx, scale);
+        paint(
+            &mut painter,
+            &self.palette,
+            BoxRect::new(0., 0., rect.w as f32 / scale, rect.h as f32 / scale),
+        );
+        Sprite {
+            rect,
+            bgra: bitmap.pixels,
+        }
     }
 
     fn piece(&mut self, out: &mut Vec<Sprite>, bounds: Rect, rect: Rect, dpi: u32, art: Art<'_>) {

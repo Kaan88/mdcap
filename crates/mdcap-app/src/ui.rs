@@ -344,6 +344,7 @@ struct Shell {
     /// The Repair library action is running.
     repairing: bool,
     screenshot_output: bool,
+    screenshot_strip_drag: Option<(CaptureId, f32, f32)>,
     output_error: Option<String>,
     root: io::Result<PathBuf>,
     state: State,
@@ -1291,6 +1292,7 @@ impl Shell {
             deferred_since: None,
             repairing: false,
             screenshot_output: false,
+            screenshot_strip_drag: None,
             output_error: None,
             root,
             state: if id.is_some() {
@@ -1520,7 +1522,9 @@ impl Shell {
     }
 
     fn request_close(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.begin_close(cx, false);
+        if self.flush_annotations(cx) {
+            self.begin_close(cx, false);
+        }
     }
 
     fn allows_close(&mut self) -> bool {
@@ -1876,6 +1880,10 @@ impl Shell {
     }
 
     fn on_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if self.screenshot_input(cx, &event) {
+            cx.request_redraw_all();
+            return;
+        }
         let (w, h) = cx.size();
         let (play, timeline, _) = transport_rects(w, h);
         let ready = matches!(self.state, State::Ready(_));
@@ -1891,6 +1899,12 @@ impl Shell {
             }
             Event::PointerMove { x, y } => {
                 self.pointer = (x, y);
+                if let Some((id, start_x, start_y)) = self.screenshot_strip_drag
+                    && (x - start_x).hypot(y - start_y) >= 6.
+                {
+                    self.screenshot_strip_drag = None;
+                    self.drag_screenshot(cx, id);
+                }
                 if let State::Screenshot(viewer) = &mut self.state
                     && viewer.pan(library::Viewer::canvas(w, h), (x, y))
                 {
@@ -1940,6 +1954,7 @@ impl Shell {
                     cx.request_redraw_all();
                 } else if let Some(id) = self.history.hit(h, x, y) {
                     self.select(cx, id);
+                    self.screenshot_strip_drag = Some((id, x, y));
                 } else if matches!(self.state, State::Screenshot(_)) {
                     let canvas = library::Viewer::canvas(w, h);
                     if let Some(tool) = library::Viewer::hit(w, x, y) {
@@ -1986,6 +2001,7 @@ impl Shell {
                 button: Button::Left,
                 ..
             } => {
+                self.screenshot_strip_drag = None;
                 if let Some(b) = self.pressed.take() {
                     if caption(w, b).contains(x, y) {
                         match b {
@@ -2120,6 +2136,7 @@ impl Shell {
                 button: Button::Left,
             } => {
                 self.pressed = None;
+                self.screenshot_strip_drag = None;
                 if let State::Screenshot(viewer) = &mut self.state {
                     viewer.drag(None);
                 }
@@ -2165,6 +2182,9 @@ impl Shell {
     }
 
     fn visible_thumbnails(&mut self, cx: &Cx<'_, Msg>) {
+        let Ok(root) = self.root.as_ref().cloned() else {
+            return;
+        };
         let Some((batch, cancel, jobs)) = self.history.next_batch(cx.size().1) else {
             return;
         };
@@ -2193,7 +2213,7 @@ impl Shell {
             // The whole report moves into the worker: it is sent when the worker ends.
             let mut report = report;
             report.results = library::thumbnails(jobs, &cancel, |entry| {
-                library::thumbnail(entry, &library::DECODE_GATE, &cancel)
+                library::thumbnail(&root, entry, &library::DECODE_GATE, &cancel)
             });
         }));
     }
@@ -2215,7 +2235,7 @@ impl Shell {
     }
 
     fn select(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
-        if !self.queue_selection(id) {
+        if !self.flush_annotations(cx) || !self.queue_selection(id) {
             return;
         }
         self.release_handle(cx);
@@ -2496,6 +2516,218 @@ impl Shell {
         self.output_error = result.as_ref().err().cloned();
     }
 
+    fn drag_screenshot(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        if self.screenshot_output || self.closing.requested {
+            return;
+        }
+        let Some(entry) = self
+            .history
+            .entries
+            .iter()
+            .find(|entry| entry.capture.id == id && entry.capture.kind == CaptureKind::Screenshot)
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(root) = self.root.as_ref().cloned() else {
+            return;
+        };
+        if let State::Screenshot(viewer) = &self.state
+            && viewer.source.entry().capture.id == id
+        {
+            let (w, h) = cx.size();
+            let canvas = library::Viewer::canvas(w, h);
+            self.screenshot_tool(cx, library::Tool::Drag, (canvas.cx(), canvas.cy()));
+            return;
+        }
+        self.screenshot_output = true;
+        self.output_error = None;
+        let proxy = cx.proxy();
+        track_worker(std::thread::spawn(move || {
+            let result = (|| {
+                let source = mdcap_library::screenshot_source(&entry).map_err(|e| e.to_string())?;
+                let image = mdcap_library::annotations::output(&root, &source)
+                    .map_err(|e| e.to_string())?;
+                library::handoff(&root, &source, &image, true)
+            })();
+            proxy.send(Msg::ScreenshotOutput {
+                result,
+                stale: false,
+            });
+        }));
+    }
+
+    fn flush_annotations(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if let State::Screenshot(viewer) = &mut self.state {
+            let cancelled = viewer.edit.active();
+            viewer.edit.cancel();
+            if cancelled || viewer.saved != viewer.edit.document {
+                self.persist_annotations(cx);
+            }
+        }
+        !matches!(&self.state, State::Screenshot(viewer) if viewer.saved != viewer.edit.document)
+    }
+
+    fn persist_annotations(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let State::Screenshot(viewer) = &mut self.state
+            && let Ok(root) = &self.root
+        {
+            let changed = viewer.saved != viewer.edit.document;
+            match viewer.render().and_then(|()| viewer.persist(root)) {
+                Ok(()) => {
+                    if changed {
+                        viewer.note.clear();
+                        self.refresh_history(cx);
+                    }
+                }
+                Err(error) => viewer.note = format!("Annotation save failed: {error}"),
+            }
+            cx.request_redraw_all();
+        }
+    }
+
+    fn screenshot_input(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        use crate::annotation::{Command, Tool};
+        let State::Screenshot(viewer) = &mut self.state else {
+            return false;
+        };
+        if !viewer.can_edit() || self.closing.requested || self.screenshot_output {
+            return false;
+        }
+        let (w, h) = cx.size();
+        let canvas = library::Viewer::canvas(w, h);
+        let tolerance = viewer.tolerance(canvas);
+        let command = match event {
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                ..
+            } => {
+                let panel = library::Viewer::panel(w);
+                viewer.edit.hit_panel(panel, true, *x, *y)
+            }
+            Event::Key(k) if !k.mods.alt && !k.repeat => {
+                match (k.name.as_ref(), k.mods.ctrl, k.mods.shift) {
+                    (Some(KeyName::Char('z')), true, false) => Some(Command::Undo),
+                    (Some(KeyName::Char('z' | 'y')), true, _) => Some(Command::Redo),
+                    (Some(KeyName::Char('d')), true, false) => Some(Command::Duplicate),
+                    (Some(KeyName::Char('c')), true, true) => Some(Command::File),
+                    (Some(KeyName::Delete), false, _) => Some(Command::Delete),
+                    (Some(KeyName::Char(']')), false, _) => Some(Command::Forward),
+                    (Some(KeyName::Char('[')), false, _) => Some(Command::Backward),
+                    (Some(KeyName::Char(ch)), false, shift) => {
+                        Tool::key(*ch, shift).map(Command::Tool)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(command) = command {
+            match command {
+                Command::File | Command::Drag => {
+                    self.screenshot_tool(
+                        cx,
+                        if command == Command::File {
+                            library::Tool::CopyFile
+                        } else {
+                            library::Tool::Drag
+                        },
+                        (canvas.cx(), canvas.cy()),
+                    );
+                }
+                command => {
+                    viewer.edit.command(command);
+                    if let Event::Key(k) = event
+                        && command == Command::Tool(Tool::Eyedropper)
+                    {
+                        viewer.edit.use_sample = k.mods.shift;
+                    }
+                    self.persist_annotations(cx);
+                }
+            }
+            return true;
+        }
+        match event {
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                clicks,
+            } if canvas.contains(*x, *y) => {
+                let Some(point) = viewer.point(canvas, (*x, *y), false) else {
+                    return false;
+                };
+                match viewer.edit.tool {
+                    Tool::Text => {
+                        let owner = reuse::hwnd(cx.window());
+                        viewer.edit.edit_text(point, tolerance, |value| {
+                            crate::annotation::prompt(owner, value)
+                        });
+                        self.persist_annotations(cx);
+                    }
+                    Tool::Eyedropper => {
+                        if let Some([r, g, b]) = viewer.pixel(point) {
+                            if viewer.edit.use_sample {
+                                viewer.edit.set_sample([r, g, b]);
+                            } else {
+                                let value = format!("#{r:02X}{g:02X}{b:02X}");
+                                viewer.note = library::copy_colour(&value)
+                                    .map_or_else(|error| error, |()| format!("Copied {value}"));
+                            }
+                        }
+                    }
+                    Tool::Select if *clicks == 2 => {
+                        let owner = reuse::hwnd(cx.window());
+                        viewer.edit.edit_text(point, tolerance, |value| {
+                            crate::annotation::prompt(owner, value)
+                        });
+                        self.persist_annotations(cx);
+                    }
+                    _ => {
+                        viewer.edit.press(point, tolerance);
+                        if !viewer.edit.active() && viewer.edit.tool == Tool::Select {
+                            viewer.drag(Some((*x, *y)));
+                        }
+                    }
+                }
+                true
+            }
+            Event::PointerMove { x, y }
+            | Event::Release {
+                x,
+                y,
+                button: Button::Left,
+                ..
+            } if viewer.edit.active() => {
+                if let Some(point) = viewer.point(canvas, (*x, *y), true) {
+                    viewer.edit.moved(point, false);
+                }
+                if matches!(event, Event::Release { .. }) {
+                    viewer.edit.release();
+                    self.persist_annotations(cx);
+                } else {
+                    let _ = viewer.render();
+                }
+                true
+            }
+            Event::PressLost {
+                button: Button::Left,
+            } if viewer.edit.active() => {
+                viewer.edit.cancel();
+                let _ = viewer.render();
+                true
+            }
+            Event::Key(k) if k.name == Some(KeyName::Escape) && viewer.edit.active() => {
+                viewer.edit.cancel();
+                let _ = viewer.render();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn screenshot_tool(&mut self, cx: &mut Cx<'_, Msg>, tool: library::Tool, at: (f32, f32)) {
         use library::Tool;
         let State::Screenshot(viewer) = &mut self.state else {
@@ -2515,19 +2747,25 @@ impl Shell {
                     },
                 );
             }
-            Tool::Copy | Tool::Save => {
+            Tool::Copy | Tool::Save | Tool::CopyFile | Tool::Drag => {
                 // A view-only picture has no output: the buttons are drawn disabled and the
                 // reason is in the status line, so nothing is attempted.
-                if self.screenshot_output
-                    || matches!(viewer.output(), mdcap_library::Output::ViewOnly(_))
-                {
+                if self.screenshot_output || !viewer.can_edit() {
                     return;
                 }
-                let image = Arc::clone(&viewer.image);
                 let source = viewer.source.clone();
                 let Ok(root) = self.root.as_ref().cloned() else {
                     return;
                 };
+                if viewer.edit.active() {
+                    return;
+                }
+                if let Err(error) = viewer.persist(&root) {
+                    viewer.note = format!("Annotation save failed: {error}");
+                    cx.request_redraw_all();
+                    return;
+                }
+                let document = viewer.saved.clone();
                 let job = if matches!(tool, Tool::Save) {
                     let Some((parent, id)) = reuse::hwnd(cx.window()).zip(self.id) else {
                         return;
@@ -2556,30 +2794,47 @@ impl Shell {
                 track_worker(std::thread::spawn(move || {
                     let what = if job.is_some() { "Save" } else { "Copy" };
                     let (result, stale) = guarded_output(what, move || {
-                        let verified = mdcap_library::verify_screenshot_output(&root, &source);
+                        let verified = mdcap_library::annotations::output_checked(
+                            &root,
+                            &source,
+                            Some(&document),
+                            &|| Ok(()),
+                        );
                         let stale = verified.is_err();
                         let result = verified
-                        .map_err(|error| match &job {
-                            Some((path, _)) => {
-                                format!("Save failed for {}: {error}", path.display())
-                            }
-                            None => format!("Copy failed: {error}"),
-                        })
-                        .and_then(|()| match job {
-                            Some((path, replace)) => library::save(&image, &path, &root, replace)
-                                .map(|()| {
-                                    format!(
-                                        "Saved {}",
-                                        path.file_name().unwrap_or_default().to_string_lossy()
-                                    )
-                                })
-                                .map_err(|error| {
+                            .map_err(|error| match &job {
+                                Some((path, _)) => {
                                     format!("Save failed for {}: {error}", path.display())
-                                }),
-                            None => library::copy(&image)
-                                .map(|()| "Copied".into())
-                                .map_err(|error| format!("Copy failed: {error}")),
-                        });
+                                }
+                                None => format!("Copy failed: {error}"),
+                            })
+                            .and_then(|image| match job {
+                                Some((path, replace)) => {
+                                    library::save(&image, &path, &root, replace)
+                                        .map(|()| {
+                                            format!(
+                                                "Saved {}",
+                                                path.file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                            )
+                                        })
+                                        .map_err(|error| {
+                                            format!("Save failed for {}: {error}", path.display())
+                                        })
+                                }
+                                None if matches!(tool, Tool::CopyFile | Tool::Drag) => {
+                                    library::handoff(
+                                        &root,
+                                        &source,
+                                        &image,
+                                        matches!(tool, Tool::Drag),
+                                    )
+                                }
+                                None => library::copy(&image)
+                                    .map(|()| "Copied".into())
+                                    .map_err(|error| format!("Copy failed: {error}")),
+                            });
                         (result, stale)
                     });
                     proxy(Msg::ScreenshotOutput { result, stale });
