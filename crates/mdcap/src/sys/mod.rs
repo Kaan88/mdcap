@@ -69,13 +69,11 @@ pub fn default_keys() -> PathBuf {
     env_dir("APPDATA").join("mdcap").join("keys.txt")
 }
 
-/// Load settings away from the hotkey path and queue field-recovery warnings in the resident log.
-/// The resident should cache the result and reload when the store's watcher is signalled.
-pub fn load_settings_for_resident(
-    log: &mut log::Log,
-) -> std::io::Result<mdcap_model::settings::Settings> {
-    mdcap_settings::Store::per_user()?
-        .load_logged(|warning| log.line(&format!("settings: {warning}")))
+/// Start a settings load on a worker so the message thread never waits on a writer's mutex.
+pub fn reload_settings_for_resident(
+    store: &mdcap_settings::Store,
+) -> std::io::Result<mdcap_settings::Reload> {
+    store.begin_reload()
 }
 
 /// `%LOCALAPPDATA%\mdcap\log\resident.log`.

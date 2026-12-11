@@ -184,7 +184,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             keys: KeyTable::defaults(),
-            windows_key_takeover: false,
+            windows_key_takeover: true,
             screenshot_after: ScreenshotAfter::Annotate,
             folder_copy: FolderCopy {
                 mode: FolderCopyMode::All,
@@ -203,7 +203,7 @@ impl Default for Settings {
             retention: Limits::new(90, 20_000_000_000, 1, DAY_MS),
             theme: Theme::System,
             backdrop: Backdrop::Acrylic,
-            start_with_windows: false,
+            start_with_windows: true,
             check_updates_at_start: true,
         }
     }
@@ -223,6 +223,8 @@ mod tests {
     #[test]
     fn defaults_and_inherited_after() {
         let settings = Settings::default();
+        assert!(settings.windows_key_takeover);
+        assert!(settings.start_with_windows);
         assert_eq!(settings.keys.len(), 4);
         assert!(settings.keys.check().is_empty());
         assert_eq!(
