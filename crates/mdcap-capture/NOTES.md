@@ -2,24 +2,23 @@
 
 ## Frozen overlay element detection
 
-After the GDI copy is flushed, pass `capture.share()` to
-`Snapshot::read_for_elements` on the metadata worker. It returns the ordinary
-metadata and an `ElementFreeze` tied to that GDI bitmap. Build the index with
-`freeze.index()` and start `ElementScan::start(&freeze, ScanLimits::default(),
-Some(wake))`, using the interface's `Wake::current()`. First presentation can
-proceed while the worker runs. The scan keeps the reference bitmap alive until
-completion. The overlay integration is pending.
+After first presentation, the shot overlay passes the flushed GDI copy to
+`Snapshot::read_for_elements` on a background worker. The normal window picks
+are available while it prepares an `ElementFreeze`. When that worker wakes
+the interface, aiming installs the freeze's index and starts the scan
+watchdog. The watchdog keeps the reference frame alive until completion.
 
 On the metadata handoff and each `Event::Wake`, drain `ElementScan::try_recv`
 and pass its batches to `ElementIndex::apply`. Redraw when a batch is accepted.
 The watchdog posts a wake for each published batch and another on completion,
 including a scan that publishes nothing. Use `element_at` for the smallest
 verified control in the frontmost selectable window and `window_at` for the
-window fallback. Feed the lists from `snap_candidates` to
-`mdcap_model::snap::snap_edge` for drag snapping. Drop the scan on close or
-entry to live mode. On refreeze, build a fresh index and scan from the new GDI
-copy. An index rejects batches from any other freeze, even if the same HWND
-and PID are still present.
+window fallback. Aiming records the painted outline and latches it on
+mouse-down. Wake events during the click cannot replace its rectangle.
+Drag snapping uses the index's visible candidates. Closing the overlay or
+entering live mode drops the scan and index. A WGC refreeze creates a new
+index and scan from the refrozen WGC sample. The index rejects batches from
+any other freeze even if the same HWND and PID are still present.
 
 The visual snapshot includes disabled and click-through windows that aiming
 omits. Their conservative frames occlude rear controls. Snap candidates use
@@ -29,12 +28,13 @@ suppresses the smaller control when paint order is unknown. A fully visible
 control crossing clip bands is offered as one rectangle.
 
 Each worker checks the complete DWM frame and cloak state, reads UI Automation,
-and takes one screen-DC GDI grab of the visible region's bounds. The key copy
-and recheck use the same CAPTUREBLT and XRGB path, including on HDR displays.
-The worker checks display geometry before the grab and the frame again after it, and
-publishes a control only if every offered pixel matches. The comparison uses
-the original GDI key copy when the overlay later repaints from a GPU rebuild.
-An unavailable or incomparable recapture leaves the original window fallback.
+then recaptures the visible region's bounds. The key copy and recheck use the
+same GDI CAPTUREBLT and XRGB path, including on HDR displays. The comparison
+uses the original GDI key copy when the overlay repaints from a GPU rebuild.
+On WGC refreeze, the same sessions crop frames with timestamps after the UIA
+walk and compare the half-float pixels with matching display color settings.
+Unavailable fresh frames and mismatched pixels leave the window fallback.
+The worker checks display geometry before recapture and the frame again after it.
 
 The default budgets are 100 ms per window, including the grab and comparison,
 and 450 ms overall. Depth 16, 256 control-view nodes per window and four

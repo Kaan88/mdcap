@@ -1090,6 +1090,7 @@ fn take(
                 prepared = Err(error);
             }
         }
+        let element_snapshot = captured.clone();
         let read_metadata = captured.map(|snapshot| {
             thread::spawn(move || snapshot.read(clock, bounds))
                 .join()
@@ -1372,8 +1373,12 @@ fn take(
                             stored_id,
                             live_workers,
                             live_enabled: !options.no_gpu,
+                            key_elements: element_snapshot
+                                .map(|snapshot| (snapshot, capture.share())),
                         },
-                    )?;
+                    );
+                    aim.close_elements();
+                    let picked = picked?;
                     overlay.hide();
                     request.log(format!("overlay_ms={}", clock.ms(visible, clock.now())));
                     Ok(picked)
@@ -1495,6 +1500,7 @@ struct Interaction<'a> {
     stored_id: &'a Mutex<Option<String>>,
     live_workers: &'a Mutex<Vec<thread::JoinHandle<()>>>,
     live_enabled: bool,
+    key_elements: Option<(Snapshot, FrozenPixels)>,
 }
 
 fn interact(
@@ -1521,6 +1527,7 @@ fn interact(
         stored_id,
         live_workers,
         live_enabled,
+        key_elements,
     }: Interaction<'_>,
 ) -> ResultBox<Pick> {
     let mut events = None;
@@ -1541,6 +1548,14 @@ fn interact(
     }
     paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
     overlay.install_wheel()?;
+    if let Some((snapshot, pixels)) = key_elements {
+        aim.prepare_elements(wake, move || {
+            snapshot
+                .read_for_elements(clock, pixels)
+                .ok()
+                .map(|(_, freeze)| freeze)
+        });
+    }
     let mut last_pump = clock.now();
     let mut max_pump_us = 0;
     loop {
@@ -1621,6 +1636,7 @@ fn interact(
             match live.advance(overlay, &outputs, durable, live_workers, wake) {
                 Ok(true) => {
                     if live.transparent() {
+                        aim.close_elements();
                         request.log(format!(
                             "Live capture active at {elapsed} ms from the first frame"
                         ));
@@ -1630,6 +1646,13 @@ fn interact(
                                 frame.saturating_duration_since(tab).as_micros()
                             ));
                         }
+                    } else if let Some((sample, sampler)) = live.element_source() {
+                        aim.prepare_elements(wake, move || {
+                            Snapshot::sample()
+                                .ok()?
+                                .read_for_live_elements(clock, sample, sampler)
+                                .ok()
+                        });
                     }
                     aim.hint = None;
                     paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
@@ -1688,12 +1711,15 @@ fn interact(
             max_pump_us = max_pump_us.max(clock.us(last_pump, clock.now()));
             let event = next_event(deadline)?;
             last_pump = clock.now();
-            if scripted && !matches!(event, Event::Close) {
+            if scripted && !matches!(event, Event::Close | Event::Wake) {
                 continue;
             }
             (event, false)
         };
         if matches!(event, Event::Wake) {
+            if aim.elements_wake(wake) {
+                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+            }
             continue;
         }
         let event = if from_script
@@ -1851,7 +1877,7 @@ fn toolbar_event(
 
 fn paint(
     overlay: &mut Overlay<'_>,
-    aim: &Aim<'_>,
+    aim: &mut Aim<'_>,
     draw: &mut Draw,
     quiet: bool,
     pressed: Option<Button>,
@@ -1859,13 +1885,14 @@ fn paint(
     live: &live::LiveAim,
 ) -> ResultBox<()> {
     let selected = aim.selection.rect();
-    let proposed = (selected.is_none() && !aim.dragging() && !live.transparent())
-        .then(|| aim.hover().map(|window| window.rect))
+    let outline = (selected.is_none() && !aim.dragging() && !live.transparent())
+        .then(|| aim.hover_target())
         .flatten();
+    let proposed = outline.map(|target| target.rect);
     let rounded = if selected.is_some() {
         aim.rounded
     } else {
-        aim.hover().and_then(|w| w.rounded)
+        outline.and_then(|target| target.rounded)
     };
     let pieces = aim.repeat.as_ref().map(|region| region.pieces.as_slice());
     if !live.transparent() {
@@ -1922,6 +1949,7 @@ fn paint(
         })
         .collect();
     overlay.controls(&tiles, 255)?;
+    aim.record_outline(outline);
     Ok(())
 }
 
@@ -3308,6 +3336,76 @@ fn remove_uncommitted_exact(directory: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a visible fixture on the laptop's unlocked interactive desktop"]
+    fn live_own_window_control_rectangles() {
+        use mdcap_capture::{Modifiers, elements::test_support::with_live_fixture};
+
+        with_live_fixture(|capture, metadata, index, expected| {
+            let clock = Clock::new().unwrap();
+            let displays = [Display {
+                rect: capture.rect,
+                dpi: metadata
+                    .displays
+                    .iter()
+                    .find(|display| display.rect.intersect(capture.rect).is_some())
+                    .map_or(96, |display| display.dpi),
+                id: 0,
+            }];
+            let pointer = Pt::new(expected.x + expected.w / 2, expected.y + expected.h / 2);
+            let mut aim = Aim::new(
+                capture.rect,
+                pointer,
+                &metadata.windows,
+                &displays,
+                &Mode::Select,
+            );
+            aim.use_fixture_index(index);
+            let mut overlay = Overlay::open_with_hidden(
+                capture,
+                &[capture.rect],
+                clock,
+                EarlyKeys::register(false),
+                None,
+            )
+            .unwrap();
+            let live = live::LiveAim::default();
+            let picture = hdr::Pictures::new();
+            let mut draw = Draw::new(true);
+            paint(
+                &mut overlay,
+                &mut aim,
+                &mut draw,
+                false,
+                None,
+                &picture,
+                &live,
+            )
+            .unwrap();
+            assert_eq!(aim.hover_target().unwrap().rect, expected);
+
+            // Feed only the fixture's physical point to the real reducer. No system input,
+            // hotkey registration, clipboard publication, or other window is involved.
+            let mods = Modifiers::default();
+            aim.event(Event::Down(pointer, mods));
+            aim.event(Event::Up(pointer, mods));
+            paint(
+                &mut overlay,
+                &mut aim,
+                &mut draw,
+                false,
+                None,
+                &picture,
+                &live,
+            )
+            .unwrap();
+            let action = aim.event(Event::Key(mdcap_capture::Key::Copy)).unwrap();
+            assert_eq!(
+                picked(action, &aim, &live, &[capture.rect]).rect,
+                Some(expected)
+            );
+        });
+    }
     use super::*;
 
     #[test]

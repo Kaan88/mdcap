@@ -166,6 +166,16 @@ impl Deadline<'_> {
     }
 }
 
+impl<'a> Deadline<'a> {
+    pub(crate) fn expires_at(expires: Instant, cancel: &'a AtomicBool) -> Self {
+        let expires = expires.min(Instant::now() + LIMIT);
+        Self {
+            start: expires - LIMIT,
+            cancel,
+        }
+    }
+}
+
 fn acquire_desktop(
     expected: Rect,
     display_verified_awake: bool,
@@ -505,23 +515,57 @@ pub(crate) fn stage(
     ctx: &ID3D11DeviceContext,
     tex: &ID3D11Texture2D,
 ) -> windows::core::Result<ID3D11Texture2D> {
+    stage_rect(dev, ctx, tex, None)
+}
+
+pub(crate) fn stage_rect(
+    dev: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+    crop: Option<Rect>,
+) -> windows::core::Result<ID3D11Texture2D> {
     // SAFETY: The source texture is live while the copy is queued.
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
-        let desc = D3D11_TEXTURE2D_DESC {
+        let mut desc = D3D11_TEXTURE2D_DESC {
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
             MiscFlags: 0,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
             ..desc
         };
+        if let Some(crop) = crop {
+            if desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+                || Rect::new(0, 0, desc.Width as i32, desc.Height as i32).intersect(crop)
+                    != Some(crop)
+            {
+                return Err(windows::core::Error::new(
+                    DXGI_ERROR_INVALID_CALL,
+                    "Invalid staging crop",
+                ));
+            }
+            desc.Width = crop.w as u32;
+            desc.Height = crop.h as u32;
+        }
         let mut staging = None;
         dev.CreateTexture2D(&desc, None, Some(&mut staging))?;
         let staging: ID3D11Texture2D = staging.ok_or_else(|| {
             windows::core::Error::new(DXGI_ERROR_INVALID_CALL, "No staging texture")
         })?;
-        ctx.CopyResource(&staging, tex);
+        if let Some(crop) = crop {
+            let source = D3D11_BOX {
+                left: crop.x as u32,
+                top: crop.y as u32,
+                front: 0,
+                right: crop.right() as u32,
+                bottom: crop.bottom() as u32,
+                back: 1,
+            };
+            ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, tex, 0, Some(&source));
+        } else {
+            ctx.CopyResource(&staging, tex);
+        }
         ctx.Flush();
         Ok(staging)
     }

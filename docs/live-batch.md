@@ -311,11 +311,13 @@ and the folder that ordinary `mdcap-app` starts create there, and nothing else.
 ### Laptop through SSH
 
 The laptop regression inventory includes
-`elements::uia::tests::live_own_window_control_rectangles`. It opens a small
+`shot::tests::live_own_window_control_rectangles`. It opens a small
 nonactivating Win32 fixture and checks the scan's complete list of element
 rectangles. A click-through label covers one button, another moves after the
-freeze, and only the unchanged visible button is offered. The test manipulates
-only its own windows and leaves the mouse and focus alone. The fixture requires
+freeze, and only the unchanged visible button is offered. The screenshot
+overlay paints that button and the normal aiming reducer confirms the same
+rectangle using fixture-local events. The test manipulates only its own windows
+and sends no system input. The fixture requires
 the unlocked interactive desktop and runs under the laptop batch's `-OnAcOnly` option.
 To select it, use `-Phase regression -Only '*live_own_window_control_rectangles*'`.
 
@@ -435,7 +437,7 @@ The file in `docs` remains the previous baseline.
 
 When the launcher confirms a main-task failure, including during `-Resume`,
 it cleans up the task and attempts recovery. An on-demand task in the original
-user's interactive session can restore an interrupted R17 audio switch independently of VHD
+user's interactive session can restore a recorded audio switch or cursor move independently of VHD
 cleanup over SSH. A failed VHD cleanup leaves the storage journal pending.
 Monitor an already-started restore
 with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
@@ -447,9 +449,10 @@ with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
 ```
 
 The launcher rejects a missing request under the supplied remote root.
-A pending `restore.json` records an R17 switch journal only while that
-test runs. Recovery changes the console endpoint only if it is still the
-replacement recorded by the test. Current stages do not move the cursor.
+A pending `restore.json` references an audio switch journal only while a
+test that switches endpoints runs. Recovery changes the console endpoint only if it is still the
+replacement recorded by the test. The unattended product route records cursor
+moves and restores the pointer only if it is still where the driver left it.
 Legacy journals without a stage change record still support VHD cleanup.
 Standalone VHDs are recorded there too, while the remote host keeps a
 separate protected storage journal. Successful desktop recovery renames the

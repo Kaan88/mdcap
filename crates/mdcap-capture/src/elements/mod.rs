@@ -4,6 +4,8 @@
 //! each completed window, and the interface can drain batches without waiting for UIA.
 
 mod geometry;
+#[cfg(feature = "test-hooks")]
+pub mod test_support;
 mod uia;
 mod verify;
 mod worker;
@@ -18,30 +20,35 @@ use std::sync::{
 
 use mdcap_model::geom::Rect;
 
-use crate::{Clock, FrozenPixels, Metadata, desktop::VisualWindow};
+use crate::{Clock, FrozenPixels, LiveSample, LiveSampler, Metadata, desktop::VisualWindow};
 
 /// Identity shared by an element scan, its batches and the index for one freeze.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FreezeId(u64);
 
-/// The GDI pixels and window geometry used by element detection for one freeze.
+/// The pixels and window geometry used by element detection for one freeze.
 ///
 /// Constructed on the metadata worker by `crate::Snapshot::read_for_elements`.
 pub struct ElementFreeze {
     geometry: Arc<geometry::FreezeGeometry>,
-    pixels: FrozenPixels,
+    pixels: Reference,
     clock: Clock,
+}
+
+#[derive(Clone)]
+pub(crate) enum Reference {
+    Gdi(FrozenPixels),
+    Live(Arc<LiveSample>, LiveSampler),
 }
 
 impl ElementFreeze {
     pub(crate) fn new(
         clock: Clock,
-        pixels: FrozenPixels,
+        pixels: Reference,
         metadata: &Metadata,
         visual: &[VisualWindow],
     ) -> Self {
-        static NEXT_FREEZE: AtomicU64 = AtomicU64::new(1);
-        let id = FreezeId(NEXT_FREEZE.fetch_add(1, Ordering::Relaxed));
+        let id = next_freeze();
         let displays = metadata
             .displays
             .iter()
@@ -63,6 +70,11 @@ impl ElementFreeze {
     pub fn index(&self) -> ElementIndex {
         ElementIndex::new(Arc::clone(&self.geometry))
     }
+}
+
+fn next_freeze() -> FreezeId {
+    static NEXT_FREEZE: AtomicU64 = AtomicU64::new(1);
+    FreezeId(NEXT_FREEZE.fetch_add(1, Ordering::Relaxed))
 }
 
 /// A visible rectangular piece of a control, in physical desktop pixels.

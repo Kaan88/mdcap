@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+test-hooks = []
+
 [dependencies]
 mdcap-model = { path = "../mdcap-model" }
 mdcap-clip = { path = "../mdcap-clip" }

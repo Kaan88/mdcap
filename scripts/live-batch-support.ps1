@@ -322,22 +322,22 @@ function Invoke-BatchTest($Test, [string]$Stage) {
         }
         [void](Invoke-BatchStage $Stage $item 0.5 {
             $argsList = @('test') + $cargoFlags + @('-p', $Test.Crate) + ($Test.Target -split ' ')
-            if ($r17) {
+            if ($r17 -or $Test.Test -eq 'audio::live_m3_application_sound_continues_across_a_default_render_change') {
                 if ($journalState.AudioSwitch) { throw 'An earlier audio switch still needs recovery.' }
                 $journalState.AudioSwitch = Join-Path $itemPath 'render-switch.txt'
                 Write-BatchJournal $run $journalState
                 $previous = $env:MDCAP_R17_RENDER_ID
-                $previousJournal = $env:MDCAP_R17_SWITCH_JOURNAL
+                $previousJournal = $env:MDCAP_RENDER_SWITCH_JOURNAL
                 try {
                     $env:MDCAP_R17_RENDER_ID = if ($verified) { $verified.Endpoint }
-                    $env:MDCAP_R17_SWITCH_JOURNAL = $journalState.AudioSwitch
+                    $env:MDCAP_RENDER_SWITCH_JOURNAL = $journalState.AudioSwitch
                     if ($verified) {
                         $verified | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $itemPath 'r17-endpoint.json') -Encoding UTF8
                     }
                     Invoke-BatchExactTest $argsList $Test.Test 600
                 } finally {
                     $env:MDCAP_R17_RENDER_ID = $previous
-                    $env:MDCAP_R17_SWITCH_JOURNAL = $previousJournal
+                    $env:MDCAP_RENDER_SWITCH_JOURNAL = $previousJournal
                     $audioSwitch = Read-BatchAudioSwitch $run $journalState.AudioSwitch
                     if ($audioSwitch) { [LiveBatchAudio]::RestoreConsoleIf($audioSwitch.Original, $audioSwitch.Replacement) }
                     $journalState.AudioSwitch = $null

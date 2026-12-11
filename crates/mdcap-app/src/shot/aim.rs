@@ -1,6 +1,18 @@
 //! Event-driven aiming state. The caller supplies layout, pointer events and window order.
 
-use mdcap_capture::{Display, Event, Key, Modifiers, Window};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
+};
+
+use mdcap_capture::{
+    Display, Event, Key, Modifiers, Wake, Window,
+    elements::{ElementBatch, ElementFreeze, ElementIndex, ElementScan, ScanLimits},
+};
 use mdcap_model::{
     geom::{Pt, Rect},
     keytable::Mode,
@@ -53,6 +65,30 @@ pub(super) struct Aim<'a> {
     inside: bool,
     edges: (Vec<i32>, Vec<i32>),
     before_drag: Option<DragStart>,
+    tracking_elements: bool,
+    preparing_elements: Option<PendingElements>,
+    element_index: Option<ElementIndex>,
+    element_scan: Option<ElementScan>,
+    outlined: Option<HoverTarget>,
+    pressed_target: Option<HoverTarget>,
+}
+
+struct PendingElements {
+    result: Receiver<Option<ElementFreeze>>,
+    canceled: Arc<AtomicBool>,
+}
+
+impl Drop for PendingElements {
+    fn drop(&mut self) {
+        self.canceled.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HoverTarget {
+    pub rect: Rect,
+    pub rounded: Option<mdcap_model::overlay::Rounded>,
+    window: Option<(usize, u32)>,
 }
 
 struct DragStart {
@@ -91,6 +127,12 @@ impl<'a> Aim<'a> {
             inside: false,
             edges: edges_of(&windows.iter().map(|window| window.rect).collect::<Vec<_>>()),
             before_drag: None,
+            tracking_elements: false,
+            preparing_elements: None,
+            element_index: None,
+            element_scan: None,
+            outlined: None,
+            pressed_target: None,
         };
         match mode {
             Mode::Display => aim.pick_display(),
@@ -104,9 +146,127 @@ impl<'a> Aim<'a> {
     }
 
     pub fn hover(&self) -> Option<&Window> {
-        self.windows.iter().find(|window| {
-            window.rect.contains(self.pointer) && window.pass_through != Some(self.pointer)
+        match &self.element_index {
+            Some(index) => index.window_at(self.pointer),
+            None => self.windows.iter().find(|window| {
+                window.rect.contains(self.pointer) && window.pass_through != Some(self.pointer)
+            }),
+        }
+    }
+
+    pub fn hover_target(&self) -> Option<HoverTarget> {
+        if let Some(element) = self
+            .element_index
+            .as_ref()
+            .and_then(|index| index.element_at(self.pointer))
+        {
+            return Some(HoverTarget {
+                rect: element.rect,
+                rounded: None,
+                window: None,
+            });
+        }
+        self.window_target()
+    }
+
+    fn window_target(&self) -> Option<HoverTarget> {
+        let window = self.hover()?;
+        Some(HoverTarget {
+            rect: window.rect.intersect(self.all)?,
+            rounded: window.rounded,
+            window: Some(window.identity),
         })
+    }
+
+    pub fn record_outline(&mut self, target: Option<HoverTarget>) {
+        self.outlined = target;
+    }
+
+    pub fn prepare_elements(
+        &mut self,
+        wake: Wake,
+        prepare: impl FnOnce() -> Option<ElementFreeze> + Send + 'static,
+    ) {
+        self.restart_elements();
+        let (send, receive) = mpsc::channel();
+        let canceled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&canceled);
+        if thread::Builder::new()
+            .name("mdcap-element-snapshot".into())
+            .spawn(move || {
+                let _background = mdcap_capture::BackgroundThread::enter();
+                let result = (!stop.load(Ordering::Acquire)).then(prepare).flatten();
+                if !stop.load(Ordering::Acquire) && send.send(result).is_ok() {
+                    wake.post();
+                }
+            })
+            .is_ok()
+        {
+            self.preparing_elements = Some(PendingElements {
+                result: receive,
+                canceled,
+            });
+        }
+    }
+
+    fn restart_elements(&mut self) {
+        self.close_elements();
+        self.tracking_elements = true;
+    }
+
+    #[cfg(test)]
+    pub fn use_fixture_index(&mut self, index: ElementIndex) {
+        self.restart_elements();
+        self.element_index = Some(index);
+    }
+
+    pub fn close_elements(&mut self) {
+        self.preparing_elements = None;
+        self.element_scan = None;
+        self.element_index = None;
+        if self.tracking_elements {
+            self.outlined = None;
+            self.pressed_target = None;
+        }
+        self.tracking_elements = false;
+    }
+
+    pub fn elements_wake(&mut self, wake: Wake) -> bool {
+        let mut changed = false;
+        if let Some(pending) = &self.preparing_elements {
+            match pending.result.try_recv() {
+                Ok(freeze) => {
+                    self.preparing_elements = None;
+                    if let Some(freeze) = freeze {
+                        self.element_index = Some(freeze.index());
+                        self.element_scan =
+                            ElementScan::start(&freeze, ScanLimits::default(), Some(wake)).ok();
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.preparing_elements = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        self.drain_element_batches() || changed
+    }
+
+    fn drain_element_batches(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(scan) = &self.element_scan {
+            match scan.try_recv() {
+                Ok(batch) => changed |= self.apply_elements(batch),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.element_scan = None,
+            }
+        }
+        changed
+    }
+
+    fn apply_elements(&mut self, batch: ElementBatch) -> bool {
+        self.element_index
+            .as_mut()
+            .is_some_and(|index| index.apply(batch))
     }
 
     pub fn dragging(&self) -> bool {
@@ -114,14 +274,15 @@ impl<'a> Aim<'a> {
     }
 
     pub fn pick_window(&mut self) {
+        self.pick_target(self.window_target());
+    }
+
+    fn pick_target(&mut self, target: Option<HoverTarget>) {
         self.full = false;
         self.repeat = None;
-        let window = self.hover();
-        let rounded = window.and_then(|window| window.rounded);
-        let rect = window.and_then(|window| window.rect.intersect(self.all));
-        self.window = window.map(|window| window.identity);
-        self.rounded = rounded;
-        self.selection.set_rect(rect);
+        self.window = target.and_then(|target| target.window);
+        self.rounded = target.and_then(|target| target.rounded);
+        self.selection.set_rect(target.map(|target| target.rect));
     }
 
     pub fn pick_last(&mut self) {
@@ -200,9 +361,16 @@ impl<'a> Aim<'a> {
             self.hint = None;
         }
         match event {
-            Event::Close => return Some(Action::DisplaysChanged),
+            Event::Close => {
+                self.close_elements();
+                return Some(Action::DisplaysChanged);
+            }
             Event::Wake => {}
             Event::Down(at, _) => {
+                self.pressed_target = self.outlined.filter(|target| {
+                    self.tracking_elements
+                        && (target.rect.contains(at) || click_distance(self.pointer, at))
+                });
                 self.before_drag = Some(DragStart {
                     selection: self.selection,
                     rounded: self.rounded,
@@ -236,6 +404,7 @@ impl<'a> Aim<'a> {
                 } else if self.down.take().is_some() {
                     self.selection.end_drag();
                     self.before_drag = None;
+                    self.pressed_target = None;
                 }
             }
             Event::Up(at, mods) => {
@@ -244,7 +413,9 @@ impl<'a> Aim<'a> {
                     if !self.moved && click_distance(down, at) {
                         self.selection.end_drag();
                         if !self.handle && !self.inside {
-                            self.pick_window();
+                            let target =
+                                self.pressed_target.take().or_else(|| self.window_target());
+                            self.pick_target(target);
                         }
                     } else {
                         self.drag(at, mods);
@@ -253,6 +424,7 @@ impl<'a> Aim<'a> {
                 }
                 self.down = None;
                 self.before_drag = None;
+                self.pressed_target = None;
             }
             Event::Key(Key::Escape | Key::Discard) if self.dragging() => {
                 if let Some(before) = self.before_drag.take() {
@@ -263,6 +435,7 @@ impl<'a> Aim<'a> {
                     self.repeat = before.repeat;
                 }
                 self.down = None;
+                self.pressed_target = None;
             }
             Event::Right | Event::Key(Key::Escape) => {
                 if !self.size.is_empty() {
@@ -274,10 +447,14 @@ impl<'a> Aim<'a> {
                     self.window = None;
                     self.full = false;
                 } else {
+                    self.close_elements();
                     return Some(Action::Cancel);
                 }
             }
-            Event::Key(Key::Close) => return Some(Action::Cancel),
+            Event::Key(Key::Close) => {
+                self.close_elements();
+                return Some(Action::Cancel);
+            }
             Event::Key(Key::Discard) => return Some(Action::Discard),
             Event::Key(Key::Live) => return Some(Action::Live),
             Event::Key(Key::Colour) => return Some(Action::Colour),
@@ -368,8 +545,14 @@ impl<'a> Aim<'a> {
         self.moved = true;
         self.full = false;
         if !mods.ctrl && !mods.space {
-            at.x = snap_edge(at.x, &self.edges.0, 8);
-            at.y = snap_edge(at.y, &self.edges.1, 8);
+            if let Some(index) = &self.element_index {
+                let edges = index.snap_candidates(at, 8);
+                at.x = snap_edge(at.x, &edges.x, 8);
+                at.y = snap_edge(at.y, &edges.y, 8);
+            } else if !self.tracking_elements {
+                at.x = snap_edge(at.x, &self.edges.0, 8);
+                at.y = snap_edge(at.y, &self.edges.1, 8);
+            }
         }
         if self.handle {
             self.selection.drag_handle(at);
@@ -389,6 +572,85 @@ fn click_distance(a: Pt, b: Pt) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn element_click_uses_the_painted_physical_rectangle_even_when_a_smaller_batch_arrives() {
+        use mdcap_capture::elements::test_support::stream;
+
+        let desktop = Rect::new(-1400, -100, 2400, 1000);
+        let window = Window {
+            identity: (42, 9),
+            rect: Rect::new(-1200, -70, 300, 200),
+            pass_through: None,
+            rounded: None,
+        };
+        let windows = [window.clone()];
+        let at = Pt::new(-1090, -31);
+        let shown = Rect::new(-1130, -50, 100, 60);
+        let later = Rect::new(-1100, -40, 16, 18);
+        let mut aim = Aim::new(desktop, at, &windows, &[], &Mode::Select);
+        aim.restart_elements();
+        let (index, scan, feed) = stream(window, vec![desktop]);
+        aim.element_index = Some(index);
+        aim.element_scan = Some(scan);
+        feed.publish(feed.batch(shown));
+        assert!(aim.drain_element_batches());
+        let outline = aim.hover_target().unwrap();
+        assert_eq!(outline.rect, shown);
+        aim.record_outline(Some(outline));
+
+        let mods = Modifiers::default();
+        aim.event(Event::Down(at, mods));
+        feed.publish(feed.batch(later));
+        assert!(aim.drain_element_batches());
+        assert_eq!(aim.hover_target().unwrap().rect, later);
+        aim.record_outline(None); // The painter hides hover while the button is down.
+        aim.event(Event::Up(Pt::new(at.x + 2, at.y), mods));
+        assert_eq!(aim.selection.rect(), Some(outline.rect));
+        assert_eq!(aim.window, None);
+        assert_eq!(aim.rounded, None);
+        assert_eq!(aim.event(Event::Key(Key::Copy)), Some(Action::Copy));
+    }
+
+    #[test]
+    fn refreeze_and_close_cancel_scans_and_old_batches_cannot_set_the_outline() {
+        use mdcap_capture::elements::test_support::stream;
+
+        let desktop = Rect::new(0, 0, 300, 180);
+        let window = Window {
+            identity: (42, 9),
+            rect: Rect::new(10, 10, 160, 120),
+            pass_through: None,
+            rounded: None,
+        };
+        let windows = [window.clone()];
+        let rect = Rect::new(20, 20, 40, 40);
+        let mut aim = Aim::new(desktop, Pt::new(30, 30), &windows, &[], &Mode::Select);
+        aim.restart_elements();
+        let (index, scan, old) = stream(window.clone(), vec![desktop]);
+        aim.element_index = Some(index);
+        aim.element_scan = Some(scan);
+        let stale = old.batch(rect);
+
+        aim.restart_elements();
+        assert!(old.canceled());
+        assert!(aim.element_index.is_none());
+        let (index, scan, fresh) = stream(window.clone(), vec![desktop]);
+        assert_ne!(stale.freeze_id(), index.freeze_id());
+        aim.element_index = Some(index);
+        aim.element_scan = Some(scan);
+        fresh.publish(stale);
+        assert!(!aim.drain_element_batches());
+        assert_eq!(aim.hover_target().unwrap().rect, window.rect);
+        fresh.publish(fresh.batch(rect));
+        assert!(aim.drain_element_batches());
+        assert_eq!(aim.hover_target().unwrap().rect, rect);
+
+        assert_eq!(aim.event(Event::Close), Some(Action::DisplaysChanged));
+        assert!(fresh.canceled());
+        assert!(aim.element_index.is_none());
+        assert_eq!(aim.hover_target().unwrap().rect, window.rect);
+    }
 
     #[test]
     fn shift_escape_cancels_a_drag_or_resize_before_discarding() {

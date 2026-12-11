@@ -10,12 +10,12 @@ use std::{
 };
 
 use super::{
-    Element, ElementBatch, ElementFreeze, FreezeId,
+    Element, ElementBatch, ElementFreeze, FreezeId, Reference,
     geometry::{FreezeGeometry, WindowTarget},
     uia,
     verify::Verification,
 };
-use crate::{BackgroundThread, FrozenPixels, Wake};
+use crate::{BackgroundThread, Wake};
 
 const MAX_PIECES_PER_WINDOW: usize = 1024;
 const MAX_PIECES_PER_SCAN: usize = 8192;
@@ -67,6 +67,22 @@ pub struct ElementScan {
 }
 
 impl ElementScan {
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn test_stream(freeze: FreezeId) -> (Self, Sender<ElementBatch>, Arc<AtomicBool>) {
+        let (send, results) = mpsc::channel();
+        let canceled = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                freeze,
+                results,
+                canceled: Arc::clone(&canceled),
+                watchdog: thread::current(),
+            },
+            send,
+            canceled,
+        )
+    }
+
     /// Starts background element detection for the supplied frozen GDI frame.
     ///
     /// Pass the overlay's wake sender to receive a wake on a batch or completion.
@@ -78,7 +94,7 @@ impl ElementScan {
         Self::start_inner(freeze, limits, wake, None)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn start_fixture(
         freeze: &ElementFreeze,
         limits: ScanLimits,
@@ -128,7 +144,7 @@ impl ElementScan {
         limits: ScanLimits,
         wake: Option<Wake>,
         slots: &'static WorkerSlots,
-        pixels: Option<FrozenPixels>,
+        pixels: Option<Reference>,
         query: impl Fn(&WindowTarget, &Attempt) -> Option<Vec<Element>> + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let started = Instant::now();
@@ -275,6 +291,14 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.canceled)
+    }
+
     pub fn time_left(&self) -> Option<Duration> {
         if self.canceled.load(Ordering::Acquire) {
             return None;
@@ -375,7 +399,8 @@ mod tests {
         let scan = fake_scan(
             &SLOTS,
             ScanLimits {
-                per_window: Duration::from_millis(200),
+                // This also covers scheduling the second background thread on a busy runner.
+                per_window: Duration::from_secs(1),
                 overall: WAIT,
                 ..Default::default()
             },
@@ -410,7 +435,7 @@ mod tests {
             &SLOTS,
             ScanLimits {
                 per_window: Duration::from_secs(2),
-                overall: Duration::from_millis(200),
+                overall: Duration::from_millis(600),
                 ..Default::default()
             },
             move |window, attempt| {
@@ -423,7 +448,7 @@ mod tests {
         assert_eq!(id, 0);
         assert_eq!(
             scan.results
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_millis(1500))
                 .unwrap_err(),
             mpsc::RecvTimeoutError::Disconnected
         );

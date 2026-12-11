@@ -165,6 +165,7 @@ pub struct Metadata {
 }
 
 /// A snapshot of the native handles and pointer position before the overlay is shown.
+#[derive(Clone)]
 pub struct Snapshot {
     /// Foreground HWND sampled after the blit and before any window is shown.
     pub foreground: usize,
@@ -217,8 +218,48 @@ impl Snapshot {
     ) -> Result<(Metadata, crate::elements::ElementFreeze)> {
         let mut visual = Vec::new();
         let metadata = self.read_inner(clock, pixels.bounds(), Some(&mut visual))?;
-        let freeze = crate::elements::ElementFreeze::new(clock, pixels, &metadata, &visual);
+        let freeze = crate::elements::ElementFreeze::new(
+            clock,
+            crate::elements::Reference::Gdi(pixels),
+            &metadata,
+            &visual,
+        );
         Ok((metadata, freeze))
+    }
+
+    /// Samples visual occlusion for a WGC refreeze on a background worker.
+    pub fn read_for_live_elements(
+        self,
+        clock: Clock,
+        sample: std::sync::Arc<crate::LiveSample>,
+        sampler: crate::LiveSampler,
+    ) -> Result<crate::elements::ElementFreeze> {
+        let bounds = sample
+            .frames
+            .iter()
+            .map(|frame| frame.bounds)
+            .reduce(Rect::union)
+            .unwrap_or_default();
+        let mut visual = Vec::new();
+        let mut metadata = self.read_inner(clock, bounds, Some(&mut visual))?;
+        // Use the window picks from the frame, and require the visual sample to corroborate
+        // each rectangle before offering its controls or edges.
+        for window in &mut visual {
+            if !sample
+                .windows
+                .iter()
+                .any(|prior| prior.identity == window.identity && prior.rect == window.rect)
+            {
+                window.frame = None;
+            }
+        }
+        metadata.windows.clone_from(&sample.windows);
+        Ok(crate::elements::ElementFreeze::new(
+            clock,
+            crate::elements::Reference::Live(sample, sampler),
+            &metadata,
+            &visual,
+        ))
     }
 
     fn read_inner(
@@ -1487,7 +1528,7 @@ fn window_snapshot(
     read_windows(handles, bounds, at, root_hit, visual, false)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn fixture_windows(bounds: Rect, handles: &[HWND]) -> (Vec<Window>, Vec<VisualWindow>) {
     let mut visual = Vec::new();
     let windows = read_windows(

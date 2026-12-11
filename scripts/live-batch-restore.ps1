@@ -109,6 +109,7 @@ function New-BatchJournal([string]$RunDirectory) {
         OwnerPid = $PID
         OwnerStartUtcTicks = [string]$process.StartTime.ToUniversalTime().Ticks
         AudioSwitch = $null
+        CursorMove = $null
         Vhds = @()
         MdcapData = Get-BatchMdcapData
     }
@@ -253,8 +254,10 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
     }
     $product = $state.PSObject.Properties['Product']
     $data = $state.PSObject.Properties['MdcapData']
+    $cursorMove = $state.PSObject.Properties['CursorMove']
     $dataPending = $data -and $data.Value -and !$data.Value.Existed -and [IO.Directory]::Exists($data.Value.Path)
-    $desktopPending = ($null -ne $audioSwitch) -or ($product -and $product.Value -and !$product.Value.Done) -or $dataPending
+    $cursorPending = $cursorMove -and $cursorMove.Value
+    $desktopPending = ($null -ne $audioSwitch) -or $cursorPending -or ($product -and $product.Value -and !$product.Value.Done) -or $dataPending
     if (!$StorageOnly) {
         # What the product route created in this user's profile (see
         # live-batch-product-profile.ps1). A stage that cleaned up itself marked it done.
@@ -270,13 +273,20 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
             } catch { $issues.Add("profile: $($_.Exception.Message)") }
         }
     }
-    if (!$StorageOnly -and $audioSwitch) {
+    if (!$StorageOnly -and ($audioSwitch -or $cursorPending)) {
         $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
         if (![LiveBatchDesktop]::InteractiveSession($session) -or [LiveBatchDesktop]::InputDesktop() -ne 'Default') {
-            $issues.Add('Audio restoration requires the original user on an unlocked interactive desktop')
+            $issues.Add('Audio and pointer recovery require the original user on an unlocked interactive desktop')
         } else {
-            try { [LiveBatchAudio]::RestoreConsoleIf($audioSwitch.Original, $audioSwitch.Replacement) }
-            catch { $issues.Add("audio: $($_.Exception.Message)") }
+            if ($audioSwitch) {
+                try { [LiveBatchAudio]::RestoreConsoleIf($audioSwitch.Original, $audioSwitch.Replacement) }
+                catch { $issues.Add("audio: $($_.Exception.Message)") }
+            }
+            if ($cursorPending) {
+                $move = $cursorMove.Value
+                try { [LiveBatchDesktop]::RestoreCursorIf($move.X, $move.Y, $move.LastX, $move.LastY) }
+                catch { $issues.Add("cursor: $($_.Exception.Message)") }
+            }
         }
     }
     $detail = if ($issues.Count) { $issues -join '; ' }

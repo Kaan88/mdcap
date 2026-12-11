@@ -258,7 +258,10 @@ fn clipped_rect(native: RECT, frame: Rect) -> Option<Rect> {
     (w > 0 && h > 0).then_some(Rect::new(x, y, w, h))
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
+pub use tests::with_live_fixture;
+
+#[cfg(any(test, feature = "test-hooks"))]
 mod tests {
     use std::{sync::mpsc::TryRecvError, thread, time::Instant};
 
@@ -360,6 +363,14 @@ mod tests {
     #[test]
     #[ignore = "requires a visible fixture on the laptop's unlocked interactive desktop"]
     fn live_own_window_control_rectangles() {
+        with_live_fixture(|_, _, _, _| {});
+    }
+
+    /// Runs the native occlusion and movement assertions and hands the verified index to
+    /// the app test while all fixture windows and the frozen bitmap are still alive.
+    pub fn with_live_fixture(
+        check_overlay: impl FnOnce(&Capture, &Metadata, crate::elements::ElementIndex, Rect),
+    ) {
         unsafe extern "system" fn window_proc(
             hwnd: HWND,
             msg: u32,
@@ -520,7 +531,12 @@ mod tests {
                 source: Default::default(),
                 metadata_us: [0; 3],
             };
-            let freeze = ElementFreeze::new(clock, frozen.share(), &metadata, &visual);
+            let freeze = ElementFreeze::new(
+                clock,
+                crate::elements::Reference::Gdi(frozen.share()),
+                &metadata,
+                &visual,
+            );
             let mut index = freeze.index();
 
             SetWindowPos(
@@ -581,6 +597,7 @@ mod tests {
             assert!(index.element_at(top_left(moved)).is_none());
             assert!(index.element_at(top_left(original_moving)).is_none());
             assert!(index.window_at(top_left(moved)).is_some());
+            check_overlay(&frozen, &metadata, index, expected);
             if !old_dpi.0.is_null() {
                 SetThreadDpiAwarenessContext(old_dpi);
             }

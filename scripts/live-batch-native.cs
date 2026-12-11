@@ -249,6 +249,22 @@ public static class LiveBatchArguments {
 }
 
 public static class LiveBatchDesktop {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Point { public int X, Y; }
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetPhysicalCursorPos(out Point point);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool SetPhysicalCursorPos(int x, int y);
+
+    public static Point Cursor() {
+        Point point;
+        if (!GetPhysicalCursorPos(out point)) throw new Win32Exception();
+        return point;
+    }
+
+    public static void RestoreCursorIf(int x, int y, int lastX, int lastY) {
+        Point current = Cursor();
+        if (current.X == lastX && current.Y == lastY && (current.X != x || current.Y != y)
+            && !SetPhysicalCursorPos(x, y)) throw new Win32Exception();
+    }
     [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
