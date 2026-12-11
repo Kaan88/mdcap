@@ -18,6 +18,8 @@ use mdcap_model::{
 };
 use mdshared_text::image::{self, Image};
 
+pub mod annotations;
+
 const TEMPLATE: &str = "{yyyy}-{MM}-{dd} {HH}.{mm}.{ss} {program}";
 const CAPTURE_CLEANUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const COMPRESSED_ORIGINAL_TAG: &[u8] = b"mdcap-compression\0deflate";
@@ -2362,7 +2364,8 @@ fn read_captures(root: &Path) -> io::Result<journal::Replayed> {
 mod history;
 pub use history::{
     History, HistoryEntry, Output, ScreenshotSource, ViewOnly, history, history_entry,
-    load_screenshot, screenshot_picture, thumbnail_picture, verify_screenshot_output,
+    load_screenshot, load_stored_screenshot, screenshot_picture, screenshot_source,
+    stored_screenshot_source, thumbnail_picture, verify_screenshot_output,
 };
 mod repair;
 pub use repair::{JournalStamp, Repair, journal_stamp, repair_journal};
@@ -2639,16 +2642,15 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn test_root(label: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!(
-                "test-{label}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ))
+    pub(super) fn test_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
     }
 
     fn sample(bounds: Rect, coverage: &[Rect]) -> Shot<'_> {

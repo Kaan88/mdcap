@@ -2011,6 +2011,7 @@ dependencies = [
  "mdcap-model",
  "mdcap-mux",
  "mdshared-text",
+ "mdshared-ui",
  "png",
  "windows",
 ]

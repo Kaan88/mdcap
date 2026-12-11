@@ -8,6 +8,7 @@ publish.workspace = true
 mdcap-model = { path = "../mdcap-model" }
 mdcap-mux = { path = "../mdcap-mux" }
 mdshared-text.workspace = true
+mdshared-ui.workspace = true
 png = "=0.18.1"
 
 [target.'cfg(windows)'.dependencies]

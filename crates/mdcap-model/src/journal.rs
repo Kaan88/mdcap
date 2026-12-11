@@ -1042,7 +1042,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 /// Text as it is written inside a field.
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -1057,7 +1057,7 @@ fn escape(text: &str) -> String {
 }
 
 /// A text field read back, with its escapes resolved.
-fn unescape(text: &str) -> Result<String, LineError> {
+pub fn unescape(text: &str) -> Result<String, LineError> {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
