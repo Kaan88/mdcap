@@ -10,7 +10,7 @@ $packaged = [IO.File]::ReadAllText((Join-Path $root 'THIRD-PARTY-NOTICES.txt')).
 # Compare marker-bearing source lines regardless of comment style or placement.
 # Quoted source strings or other non-notice uses require explicit review.
 $sourceMarker = [regex]::new(
-    'copyright[^\r\n]*|spdx-(?:license-identifier|filecopyrighttext)[^\r\n]*|licensed[\t ]+under[^\r\n]*',
+    '(?:\u00a9|\(c\)[\t ]*(?:\d{4}\b|\p{L})|copyright|spdx-(?:license-identifier|filecopyrighttext)|licensed[\t ]+under|permission is hereby granted)[^\x00-\x08\x0a-\x1f\x7f-\x9f\ufffd]*',
     'IgnoreCase, CultureInvariant')
 function Get-NoticeLines([string]$Text) {
     foreach ($marker in $sourceMarker.Matches($Text)) {
@@ -29,18 +29,37 @@ foreach ($entry in (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSS
 }
 $missing = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $jixelHeaders = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$unicodeTable = 'src/hb/unicode_emoji_table.rs'
+$glyphList = 'data/glyphlist.txt'
+$checkedUnicode = $false
+$checkedAdobe = $false
 Push-Location $root
 try {
     foreach ($pkg in Get-MdcapReleaseDependencies $Cargo) {
         $dir = Split-Path -Parent $pkg.manifest_path
-        foreach ($file in Get-ChildItem -LiteralPath $dir -File -Recurse | Where-Object Name -Match '^(NOTICE|COPYRIGHT)(?:$|[._ -])') {
-            $notice = [IO.File]::ReadAllText($file.FullName).Replace($crlf, $lf)
-            $notice = ($notice.Split([char]10) | ForEach-Object { $_.TrimEnd() }) -join $lf
-            if (!$packaged.Contains($notice.TrimEnd())) { throw "Missing full notice from $($file.FullName)" }
-        }
-        foreach ($path in Get-MdcapSourceFiles $dir) {
+        foreach ($path in Get-MdcapCrateFiles $dir) {
             $relative = $path.Substring($dir.Length + 1).Replace('\','/')
-            $source = [IO.File]::ReadAllText($path)
+            $source = Read-MdcapCrateFile $path
+            if ((Test-MdcapLicenseFile $path) -and !$packaged.Contains($source.Replace($crlf, $lf))) {
+                throw "Missing complete license or attribution from $path."
+            }
+            if ($pkg.name -eq 'harfrust' -and $relative -ceq $unicodeTable) {
+                $attribution = ([string][char]0xa9) + ' 2025 Unicode' + ([char]0xae) + ', Inc.'
+                if (!$source.Contains($attribution) -or !$packaged.Contains($attribution) -or
+                    !$packaged.Contains("  $unicodeTable [text ")) {
+                    throw 'Missing the Unicode attribution for the Harfrust emoji data.'
+                }
+                $checkedUnicode = $true
+            }
+            if ($pkg.name -eq 'read-fonts' -and $relative -ceq $glyphList) {
+                $header = [regex]::Match($source, '(?ms)^# (Copyright \d.*?\r?\n)# -{10,}')
+                $adobeNotice = ($header.Groups[1].Value.Replace($crlf, $lf) -replace '(?m)^# ?', '').TrimEnd()
+                if (!$adobeNotice.Contains('Adobe') -or !$adobeNotice.Contains('POSSIBILITY OF SUCH DAMAGE.') -or
+                    !$packaged.Contains($adobeNotice) -or !$packaged.Contains("  $glyphList [text ")) {
+                    throw 'Missing the complete Adobe BSD notice from the glyph list data.'
+                }
+                $checkedAdobe = $true
+            }
             foreach ($marker in Get-NoticeLines $source) {
                 if ($lines.Contains($marker) -or $lines.Contains(($marker -replace '"$', ''))) { continue }
                 $key = "$($pkg.name)@$($pkg.version)|$relative|$marker"
@@ -75,12 +94,17 @@ try {
         }
     }
     if ($jixelHeaders.Count -ne 2) { throw 'Review both Jixel source notices for the resolved version.' }
-    if ($missing.Count) {
-        $missing | Sort-Object
-        throw "$($missing.Count) source marker lines require inclusion or review."
+    $unicodeTerms = [IO.File]::ReadAllText((Join-Path $root 'packaging/licenses/Unicode-3.0.txt')).Replace($crlf, $lf)
+    if (!$checkedUnicode -or !$unicodeTerms.StartsWith('UNICODE LICENSE V3') -or
+        !$packaged.Contains($unicodeTerms) -or !$packaged.Contains('Unicode-3.0.txt [text ')) {
+        throw 'The Unicode tables and their complete distribution license must be included.'
     }
-    foreach ($key in $exceptions.Keys) {
-        if (!$seen.Contains($key)) { throw "Unused source notice exception: $key" }
+    if (!$checkedAdobe) { throw 'Review the Adobe glyph list in the resolved read-fonts version.' }
+    $unused = @($exceptions.Keys | Where-Object { !$seen.Contains($_) })
+    if ($unused.Count) { $unused | Sort-Object | ForEach-Object { "Unused source notice exception: $_" } }
+    if ($missing.Count -or $unused.Count) {
+        $missing | Sort-Object
+        throw "$($missing.Count) source/data marker lines require inclusion or review and $($unused.Count) exceptions are unused."
     }
 } finally {
     Pop-Location

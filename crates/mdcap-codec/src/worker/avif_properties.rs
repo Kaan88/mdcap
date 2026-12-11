@@ -9,6 +9,7 @@ use crate::validate_output::box_next;
 pub(super) struct Item {
     pub dimensions: (u32, u32),
     pub config: [u8; 4],
+    pub depth: u8,
 }
 
 fn unique<'a>(mut boxes: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
@@ -85,9 +86,11 @@ fn alpha_id(mut refs: &[u8], primary: u16) -> Option<u16> {
 fn item(properties: &[u8], associations: &[u8], alpha: bool) -> Option<Item> {
     let mut dimensions = None;
     let mut config = None;
+    let mut depth = None;
     let mut auxiliary = false;
     for &association in associations {
         let index = association & 0x7f;
+        let essential = association & 0x80 != 0;
         // Association indices are one-based. The high bit marks essential properties.
         let mut remaining = properties;
         for _ in 0..index.checked_sub(1)? {
@@ -104,12 +107,22 @@ fn item(properties: &[u8], associations: &[u8], alpha: bool) -> Option<Item> {
                 ));
             }
             // The encoder emits no configuration OBUs or initial presentation delay.
-            b"av1C" if config.is_none() && association & 0x80 != 0 => {
+            b"av1C" if config.is_none() && essential => {
                 let record: [u8; 4] = payload.try_into().ok()?;
                 if record[0] != 0x81 || record[3] != 0 {
                     return None;
                 }
                 config = Some(record);
+            }
+            b"pixi" if depth.is_none() => {
+                let channels = payload.strip_prefix(&[0; 4])?;
+                depth = Some(match (alpha, channels) {
+                    (true, [1, depth]) => *depth,
+                    (false, [3, first, second, third]) if first == second && first == third => {
+                        *first
+                    }
+                    _ => return None,
+                });
             }
             b"auxC"
                 if alpha
@@ -118,12 +131,14 @@ fn item(properties: &[u8], associations: &[u8], alpha: bool) -> Option<Item> {
             {
                 auxiliary = true;
             }
-            b"ispe" | b"av1C" | b"auxC" => return None,
+            b"ispe" | b"av1C" | b"pixi" | b"auxC" => return None,
+            _ if essential => return None,
             _ => {}
         }
     }
     (auxiliary == alpha).then_some(Item {
         dimensions: dimensions?,
         config: config?,
+        depth: depth?,
     })
 }

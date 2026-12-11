@@ -137,11 +137,11 @@ fn jxl(request: Request, bytes: &[u8], expected: &[u8], transparent: bool) -> Op
 }
 
 fn avif(request: Request, bytes: &[u8], transparent: bool) -> Option<()> {
+    let (primary, alpha) = super::avif_properties::items(bytes, transparent)?;
     let items = avif_parse::read_avif(&mut &bytes[..]).ok()?;
     if items.alpha_item.is_some() != transparent || items.premultiplied_alpha {
         return None;
     }
-    let (primary, alpha) = super::avif_properties::items(bytes, transparent)?;
     av1(request, &items.primary_item, primary, false)?;
     if let Some(alpha_bytes) = items.alpha_item {
         av1(request, &alpha_bytes, alpha?, true)?;
@@ -201,10 +201,11 @@ fn av1(
             && picture.p.w as u32 == request.width
             && picture.p.h as u32 == request.height
             && picture.p.bpc == 8
+            && picture.p.bpc == i32::from(item.depth)
             && picture.seq_hdr.is_some_and(|header| {
                 // The returned header remains owned by the live picture.
                 let header = header.as_ref();
-                (!alpha || header.monochrome == 1) && av1_config(header) == Some(item.config)
+                header.monochrome == u8::from(alpha) && av1_config(header) == Some(item.config)
             });
         dav1d_picture_unref(Some(NonNull::from(&mut picture)));
         dav1d_close(Some(NonNull::from(&mut ctx)));
@@ -269,11 +270,16 @@ mod tests {
 
         let (request, input) = source(Codec::Avif, 1);
         let valid = export(request, &input, encode).unwrap();
-        let decoded = avif_parse::read_avif(&mut valid.as_slice()).unwrap();
-        for (tag, occurrence, offset, mask) in [
-            (b"ispe", 0, 11, 1), // shared spatial extent
-            (b"av1C", 0, 1, 1),  // primary level
-            (b"av1C", 1, 2, 16), // auxiliary monochrome flag
+        let mdat = valid.windows(4).position(|tag| tag == b"mdat").unwrap();
+        for (tag, occurrence, offset, count, mask) in [
+            (b"ispe", 0, 11, 1, 1), // shared spatial extent
+            (b"av1C", 0, 1, 1, 1),  // primary level
+            (b"av1C", 1, 2, 1, 16), // auxiliary monochrome flag
+            (b"pixi", 0, 4, 1, 2),  // primary channel count
+            (b"pixi", 0, 5, 3, 2),  // primary channel depth
+            (b"pixi", 1, 4, 1, 2),  // auxiliary channel count
+            (b"pixi", 1, 5, 1, 2),  // auxiliary channel depth
+            (b"pixi", 1, 3, 1, 1),  // unsupported full-box flags
         ] {
             let property = valid
                 .windows(4)
@@ -284,18 +290,52 @@ mod tests {
                 .0
                 + 4;
             let mut invalid = valid.clone();
-            invalid[property + offset] ^= mask;
-            let still_decodable = avif_parse::read_avif(&mut invalid.as_slice()).unwrap();
-            assert_eq!(&*still_decodable.primary_item, &*decoded.primary_item);
-            assert_eq!(
-                still_decodable.alpha_item.as_deref(),
-                decoded.alpha_item.as_deref()
-            );
+            for byte in &mut invalid[property + offset..][..count] {
+                *byte ^= mask;
+            }
+            assert_eq!(invalid[mdat..], valid[mdat..]);
             assert_eq!(
                 export(request, &input, |_, _| Ok(invalid)),
                 Err(Failure::Encoding)
             );
         }
+        let mut missing = valid.clone();
+        let pixi = missing.windows(4).position(|tag| tag == b"pixi").unwrap();
+        missing[pixi..pixi + 4].copy_from_slice(b"test");
+        assert_eq!(
+            export(request, &input, |_, _| Ok(missing)),
+            Err(Failure::Encoding)
+        );
+    }
+
+    #[test]
+    fn export_rejects_an_unknown_property_only_when_it_is_essential() {
+        use super::super::export;
+
+        let (request, input) = source(Codec::Avif, 1);
+        let pixels = vec![ravif::RGBA8::new(30, 80, 160, 72); 32 * 32];
+        // RGB emits an optional colr property. Reuse its slot without touching the AV1 data.
+        let mut bytes = ravif::Encoder::new()
+            .with_bit_depth(ravif::BitDepth::Eight)
+            .with_internal_color_model(ravif::ColorModel::RGB)
+            .with_speed(10)
+            .with_num_threads(Some(1))
+            .encode_rgba(ravif::Img::new(&pixels, 32, 32))
+            .unwrap()
+            .avif_file;
+        let colr = bytes.windows(4).position(|tag| tag == b"colr").unwrap();
+        bytes[colr..colr + 4].copy_from_slice(b"test");
+        export(request, &input, |_, _| Ok(bytes.clone())).unwrap();
+
+        let ipma = bytes.windows(4).position(|tag| tag == b"ipma").unwrap() + 4;
+        // Skip the full-box header, entry count and primary item ID.
+        let association_count = ipma + 4 + 4 + 2;
+        assert_eq!(bytes[association_count], 4);
+        bytes[association_count + 4] |= 0x80;
+        assert_eq!(
+            export(request, &input, |_, _| Ok(bytes)),
+            Err(Failure::Encoding)
+        );
     }
 
     #[test]

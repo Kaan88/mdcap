@@ -37,13 +37,22 @@ function Get-MdcapToolkitLicense($Package) {
     Get-Item -LiteralPath $path
 }
 
-function Get-MdcapSourceFiles([string]$Directory) {
-    $extensions = '.rs','.c','.h','.cc','.cpp','.hpp','.cxx','.hxx','.hh','.inc','.inl',
-        '.s','.asm','.wgsl','.glsl','.js','.mjs','.ts','.sh','.ps1','.py','.toml','.cmake',
-        '.ac','.am','.mk','.in','.m','.mm','.java','.kt','.gradle','.gn','.gni','.cmd','.bat',
-        '.rc','.m4','.swig','.i','.rb','.pl','.lua','.go','.swift','.yml','.yaml'
-    foreach ($path in [IO.Directory]::EnumerateFiles($Directory, '*', [IO.SearchOption]::AllDirectories)) {
-        if ([IO.Path]::GetExtension($path) -in $extensions -or
-            [IO.Path]::GetFileName($path) -in 'Makefile','Dockerfile','configure','BUILD','gradlew','Cargo.toml.orig') { $path }
-    }
+function Get-MdcapCrateFiles([string]$Directory) {
+    [string[]]$files = @(foreach ($path in [IO.Directory]::EnumerateFiles($Directory, '*', [IO.SearchOption]::AllDirectories)) {
+        $relative = $path.Substring($Directory.Length + 1)
+        # Cargo and Git housekeeping are not part of the published source or data.
+        if ($relative -notmatch '^(?:\.git(?:[\\/]|$)|\.cargo-(?:checksum\.json|ok)$|\.cargo_vcs_info\.json$)') { $path }
+    })
+    [Array]::Sort($files, [StringComparer]::Ordinal)
+    $files
+}
+
+function Test-MdcapLicenseFile([string]$Path) {
+    [IO.Path]::GetFileName($Path) -match '^(?:LICENSE|LICENCE|UNLICENSE|COPYING|NOTICE|COPYRIGHT|AUTHORS|CONTRIBUTORS|CREDITS|ACKNOWLEDG(?:E)?MENTS|THANKS|PATENTS|THIRD[-_ ]PARTY)'
+}
+
+function Read-MdcapCrateFile([string]$Path) {
+    # Read every file, treating binary control bytes and invalid UTF-8 as text boundaries.
+    # ReadAllText also recognizes UTF-8, UTF-16 and UTF-32 byte order marks.
+    [IO.File]::ReadAllText($Path)
 }

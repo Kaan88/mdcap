@@ -28,9 +28,10 @@ in the request. Geometry, frame count, section length, duration and reply length
 before use. The helper checks the signature and structure, then independently decodes the output
 with image-webp, jxl-oxide or strict rav1d. It checks dimensions, exact alpha for WebP and JPEG XL
 at every quality, and exact RGB for lossless output, including grayscale under zero alpha. It
-checks every animation frame and delay. For AVIF it checks the primary and auxiliary items'
-AV1 configuration and dimensions against the decoded headers and requested geometry. The caller
-checks the returned format and container again before publication. Input is bounded to 128 MiB per
+checks every animation frame and delay. For AVIF it checks both items' spatial extent, AV1
+configuration and pixel information against the request and decoder, and rejects unsupported
+essential properties. The caller checks the returned format and container again before
+publication. Input is bounded to 128 MiB per
 frame and 256 MiB total. Output is bounded to 128 MiB and the requested cap, whichever is smaller.
 
 The worker starts inside a Windows Job Object with a 1 GiB private commit limit, a single active
@@ -76,9 +77,12 @@ future HDR-specific input contract.
 
 The installer and portable ZIP include `THIRD-PARTY-NOTICES.txt`. Regenerate it with
 `scripts/third-party-notices.ps1` after changing a release dependency. The ordinary test suite and
-release script check it against the resolved Windows dependency graph. An independent test scans
-source attributions and notice files, including both complete Jixel BSD headers. The source notice
-allowlist records exact non-attribution matches and the reason for each exception.
+release script check it against the resolved Windows dependency graph. Complete license and
+attribution files retain their upstream text and whitespace with LF line endings. An independent
+test scans source and data files across those crates and checks the Jixel BSD headers, the Harfrust
+Unicode emoji attribution and the Adobe Glyph List notice. The allowlist records exact marker
+matches and the reason for each exception. The embedded Unicode-3.0 text comes from the locked
+`unicode-ident` 1.0.27 package and covers Unicode data across the release.
 The toolkit license is embedded by Git revision for checkout and vendor layouts. The archives for
 the two `profiling` packages, `alloc-stdlib` and `atomig-macro` omit their root licenses, so the
 notice generator uses copies from the pinned source revisions.
@@ -93,4 +97,4 @@ script's architecture, version and static CRT checks.
 | Executable | Baseline bytes | M5 bytes | Delta bytes |
 | --- | ---: | ---: | ---: |
 | `mdcap.exe` | 1,164,288 | 1,164,288 | 0 |
-| `mdcap-app.exe` | 9,363,968 | 23,029,248 | +13,665,280 |
+| `mdcap-app.exe` | 9,363,968 | 23,028,736 | +13,664,768 |
