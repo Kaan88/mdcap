@@ -606,7 +606,9 @@ keeping a reference in view.
   with no application: the window behind is never taken on a guess. Two kinds of window
   cannot be decided at all and also end the choice: a topmost window composed without a
   redirection surface (DirectComposition overlays, which take hits where they are
-  see-through) and a packaged app's frame whose content process cannot be found. A window
+  see-through; an always-on-top application window built the same way, such as a
+  browser's picture-in-picture, counts as its application's when it has a caption, can be
+  activated, is not a tool or layered window and the point is in its client area) and a packaged app's frame whose content process cannot be found. A window
   of the shell process (the desktop, the taskbars and, usually, Explorer windows) means no
   application either: most programs are started by the shell, so its process tree is not
   one application. The choice runs on one lookup thread shared by all takes and has

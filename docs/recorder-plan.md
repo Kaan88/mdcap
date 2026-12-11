@@ -224,7 +224,7 @@ Three parts, each with one job:
   selected one, or no application for a region. While the target runs, an
   activation error or timeout, a failed `Initialize` or `Start` and an error on
   the running stream are retried after 250 ms, doubling to 5 s and starting over
-  once capture has run; the state is `Interrupted` meanwhile and the status
+  only once a stream has run for a second and longer than the current pause; the state is `Interrupted` meanwhile and the status
   counts the interruptions. Starting
   cannot fail: if the event or thread cannot be created the capture is a silent
   source with the reason. The ring stays open until Stop. Every packet passes

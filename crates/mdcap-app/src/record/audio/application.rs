@@ -88,7 +88,11 @@ fn application_warning(
     match (&status.phase, gate) {
         (ApplicationPhase::Silent(reason), _) => Some(reason.clone()),
         (_, None) => None,
-        // Capture is being retried: the reason says so until it runs again.
+        // Capture is being retried: the reason says so until it runs again. A take that
+        // ends like this was interrupted; nothing is being retried any more.
+        (ApplicationPhase::Interrupted(_), Some(_)) if ended => {
+            Some(APPLICATION_SOUND_INTERRUPTED.into())
+        }
         (ApplicationPhase::Interrupted(reason), Some(_)) => Some(reason.clone()),
         (ApplicationPhase::Opening, Some(_)) if ended => Some(application_unavailable(
             "it did not open during the recording",
@@ -192,8 +196,10 @@ impl AppTrack {
         )
     }
 
-    /// Once a second: if more sound was dropped than placed, the track is mostly silence
-    /// while the application plays, and the recording says so.
+    /// Once a second: if more sound was dropped than placed, and at least a quarter of a
+    /// second of it, the track is mostly silence while the application plays and the
+    /// recording says so. The next second decides again, so one late packet in a quiet
+    /// second raises nothing and a stream that recovers stops raising it.
     fn tally(&mut self, now: i64) {
         let (since, placed, dropped) = self.tally;
         if now - since < UNUSABLE_STAMPS_TIMEOUT {
@@ -201,7 +207,7 @@ impl AppTrack {
         }
         let (placed_now, dropped_now) = self.counts();
         let (placed, dropped) = (placed_now - placed, dropped_now - dropped);
-        self.untimed |= dropped > placed;
+        self.untimed = dropped > placed && dropped >= u64::from(RATE) / 4;
         self.tally = (now, placed_now, dropped_now);
     }
 
@@ -447,9 +453,7 @@ impl Worker<'_> {
         };
         self.track.captured(entries, now, limit, &mut sink)?;
         self.track.idle(now, limit, &mut sink)?;
-        if self.track.untimed() {
-            self.untimed.store(true, Ordering::Release);
-        }
+        self.untimed.store(self.track.untimed(), Ordering::Release);
         Ok(())
     }
 
@@ -783,6 +787,25 @@ mod tests {
             assert!(pcm.track.untimed(), "no reason for a silent track");
             assert!(pcm.samples.iter().all(|&s| s == 0.0));
         }
+        // One late packet in an otherwise quiet second is not a silent track, and a
+        // stream that recovers stops raising the reason.
+        let mut pcm = Pcm::new();
+        let mut now = GATE + 40_000_000;
+        pcm.captured(Vec::new(), now, u64::MAX);
+        pcm.captured(vec![packet(Some(now - 30_000_000), 0.5)], now, u64::MAX);
+        now += 11_000_000;
+        pcm.captured(Vec::new(), now, u64::MAX);
+        assert!(!pcm.track.untimed(), "one trimmed packet raised the reason");
+        for _ in 0..110 {
+            now += 100_000;
+            pcm.captured(vec![packet(Some(now - 30_000_000), 0.5)], now, u64::MAX);
+        }
+        assert!(pcm.track.untimed());
+        for _ in 0..220 {
+            now += 100_000;
+            pcm.captured(vec![packet(Some(now - 100_000), 0.5)], now, u64::MAX);
+        }
+        assert!(!pcm.track.untimed(), "the reason outlived the recovery");
         // Healthy sound, a few trims and the sound staged before the gate raise nothing.
         let mut pcm = Pcm::new();
         let staged = (-40..0)
@@ -850,13 +873,18 @@ mod tests {
     #[test]
     fn a_retried_capture_shows_its_reason_and_then_that_it_was_interrupted() {
         use mdcap_audio::application_retrying;
-        let retrying = application_retrying("activation timed out");
+        let retrying = application_retrying();
         let mut state = status(ApplicationPhase::Interrupted(retrying.clone()));
         state.interruptions = 1;
         assert_eq!(application_warning(&state, None, false, false, false), None);
         assert_eq!(
             application_warning(&state, Some(true), false, false, false),
             Some(retrying)
+        );
+        // A take that ends while capture is still being retried was interrupted.
+        assert_eq!(
+            application_warning(&state, Some(true), false, false, true).as_deref(),
+            Some(APPLICATION_SOUND_INTERRUPTED)
         );
         state.phase = ApplicationPhase::Capturing;
         assert_eq!(

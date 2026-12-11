@@ -2165,10 +2165,14 @@ fn live_m3_application_sound_continues_across_a_default_render_change() {
         let endpoints = enumerator
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .unwrap();
-        let other = (0..endpoints.GetCount().unwrap())
+        let Some(other) = (0..endpoints.GetCount().unwrap())
             .map(|i| endpoint_id(&endpoints.Item(i).unwrap()))
             .find(|id| *id != original)
-            .expect("a second active render endpoint");
+        else {
+            // The batch runner reads this line and records the stage as skipped.
+            println!("SKIP: a default render change needs a second active render endpoint");
+            return;
+        };
         let clsid = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
         let policy = CoCreateInstance(&clsid, None, CLSCTX_ALL).expect("IPolicyConfig");
         (DefaultRender { policy, original }, other)

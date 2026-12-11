@@ -891,14 +891,27 @@ fn centre_owner(
 }
 
 fn window_paint(
+    style: WINDOW_STYLE,
     ex: WINDOW_EX_STYLE,
     attributes: Option<(u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS)>,
+    in_client: bool,
 ) -> Paint {
     if ex.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT) {
         return Paint::Clear;
     }
     if ex.contains(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST) {
-        return Paint::Undecidable;
+        // Overlays are built this way, and so are always-on-top application windows
+        // (a browser's picture-in-picture, a pinned mini-player). An ordinary window
+        // has a caption, can be activated, is not a tool window and fills its client
+        // area; anything else here stays undecided.
+        let ordinary = style.contains(WS_CAPTION)
+            && (ex & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED)).0 == 0
+            && in_client;
+        return if ordinary {
+            Paint::Opaque
+        } else {
+            Paint::Undecidable
+        };
     }
     if !ex.contains(WS_EX_LAYERED) {
         return Paint::Opaque;
@@ -993,7 +1006,13 @@ fn surfaces_at(at: Pt) -> Vec<Surface> {
             let mut cloak = 0u32;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4);
             let mut owner = (hwnd.0 as usize, pid);
-            let mut paint = window_paint(ex, attributes);
+            let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+            let mut client = RECT::default();
+            let mut corner = POINT::default();
+            let in_client = GetClientRect(hwnd, &mut client).is_ok()
+                && ClientToScreen(hwnd, &mut corner).as_bool()
+                && Rect::new(corner.x, corner.y, client.right, client.bottom).contains(at);
+            let mut paint = window_paint(style, ex, attributes, in_client);
             // A packaged app is drawn by a core window of its own process inside a frame
             // that belongs to the frame host: the sound is the app's. Without that
             // window the frame host's name would be shown for sound it does not make.
@@ -1148,12 +1167,50 @@ mod region_owner_tests {
             Err(REGION_CENTRE_UNDECIDED)
         );
         assert_eq!(
-            window_paint(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST, None),
+            window_paint(
+                WS_POPUP,
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST,
+                None,
+                true
+            ),
             Paint::Undecidable
         );
+        // Always-on-top application windows are composed the same way: a browser's
+        // picture-in-picture, a pinned mini-player. With a caption, activatable and
+        // inside the client area, such a window is its application's.
+        let pinned = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST;
+        let framed = WS_OVERLAPPEDWINDOW;
+        assert_eq!(window_paint(framed, pinned, None, true), Paint::Opaque);
+        // Outside its client area, without a caption, not activatable, a tool window or
+        // layered: still undecided, so never looked through and never named.
+        assert_eq!(
+            window_paint(framed, pinned, None, false),
+            Paint::Undecidable
+        );
+        assert_eq!(
+            window_paint(WS_POPUP, pinned, None, true),
+            Paint::Undecidable
+        );
+        for extra in [WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_LAYERED] {
+            assert_eq!(
+                window_paint(framed, pinned | extra, Some((255, LWA_ALPHA)), true),
+                Paint::Undecidable
+            );
+        }
+        let pip = Surface {
+            paint: window_paint(framed, pinned, None, true),
+            ..surface(1, 10)
+        };
+        assert_eq!(centre_owner(&[pip, surface(2, 20)], no_hit), Ok((1, 10)));
         // An ordinary application window composed the same way is not topmost.
-        assert_eq!(window_paint(WS_EX_NOREDIRECTIONBITMAP, None), Paint::Opaque);
-        assert_eq!(window_paint(WS_EX_TOPMOST, None), Paint::Opaque);
+        assert_eq!(
+            window_paint(WS_POPUP, WS_EX_NOREDIRECTIONBITMAP, None, true),
+            Paint::Opaque
+        );
+        assert_eq!(
+            window_paint(WS_POPUP, WS_EX_TOPMOST, None, true),
+            Paint::Opaque
+        );
     }
 
     #[test]
@@ -1168,24 +1225,35 @@ mod region_owner_tests {
     #[test]
     fn paint_follows_the_layered_attributes() {
         let none = WINDOW_EX_STYLE(0);
-        assert_eq!(window_paint(none, None), Paint::Opaque);
+        assert_eq!(window_paint(WS_POPUP, none, None, true), Paint::Opaque);
         // A disabled window (its modal dialog is open) is not a layered style: opaque.
-        assert_eq!(window_paint(WS_EX_NOACTIVATE, None), Paint::Opaque);
-        assert_eq!(window_paint(WS_EX_LAYERED, None), Paint::Unknown);
         assert_eq!(
-            window_paint(WS_EX_LAYERED, Some((255, LWA_COLORKEY))),
-            Paint::Unknown
-        );
-        assert_eq!(
-            window_paint(WS_EX_LAYERED, Some((0, LWA_ALPHA))),
-            Paint::Clear
-        );
-        assert_eq!(
-            window_paint(WS_EX_LAYERED, Some((128, LWA_ALPHA))),
+            window_paint(WS_POPUP, WS_EX_NOACTIVATE, None, true),
             Paint::Opaque
         );
         assert_eq!(
-            window_paint(WS_EX_LAYERED | WS_EX_TRANSPARENT, Some((255, LWA_ALPHA))),
+            window_paint(WS_POPUP, WS_EX_LAYERED, None, true),
+            Paint::Unknown
+        );
+        assert_eq!(
+            window_paint(WS_POPUP, WS_EX_LAYERED, Some((255, LWA_COLORKEY)), true),
+            Paint::Unknown
+        );
+        assert_eq!(
+            window_paint(WS_POPUP, WS_EX_LAYERED, Some((0, LWA_ALPHA)), true),
+            Paint::Clear
+        );
+        assert_eq!(
+            window_paint(WS_POPUP, WS_EX_LAYERED, Some((128, LWA_ALPHA)), true),
+            Paint::Opaque
+        );
+        assert_eq!(
+            window_paint(
+                WS_POPUP,
+                WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                Some((255, LWA_ALPHA)),
+                true
+            ),
             Paint::Clear
         );
     }
@@ -1269,6 +1337,30 @@ mod region_owner_tests {
                 owner(&[plain, shaped, overlay, composed], centre),
                 Err(REGION_CENTRE_UNDECIDED)
             );
+
+            // An always-on-top application window composed the same way has a caption
+            // and can be activated: at its client area it is the owner.
+            let pinned = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST,
+                w!("STATIC"),
+                w!("M3 centre rule"),
+                WS_OVERLAPPEDWINDOW,
+                200,
+                200,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(pinned, SW_SHOWNOACTIVATE);
+            assert_eq!(
+                owner(&[plain, shaped, overlay, composed, pinned], centre),
+                Ok(id(pinned))
+            );
+            let _ = DestroyWindow(pinned);
 
             for window in [composed, overlay, shaped, plain] {
                 let _ = DestroyWindow(window);

@@ -178,9 +178,12 @@ pub fn application_unavailable(detail: &str) -> String {
     format!("{APPLICATION_SOUND_UNAVAILABLE} ({detail}). The audio track is silent.")
 }
 
-/// The reason text while capture is being retried.
-pub fn application_retrying(detail: &str) -> String {
-    format!("{APPLICATION_SOUND_UNAVAILABLE} ({detail}). Retrying; the audio is silent meanwhile.")
+/// The reason text while capture is being retried. It is the same for every failure, so
+/// the warning does not change from one attempt to the next; the cause goes to the log.
+pub fn application_retrying() -> String {
+    format!(
+        "{APPLICATION_SOUND_UNAVAILABLE} (capture failed; retrying). The audio is silent meanwhile."
+    )
 }
 
 /// A running application capture. Dropping it stops the supervisor.
@@ -447,13 +450,18 @@ fn capture(shared: &Shared, target: ApplicationTarget) -> AudioResult<()> {
     shared.name(&process.identity(identity.pid)?.executable);
     retry(
         shared,
-        |opened| attempt(shared, &process, identity.pid, stop, opened),
+        |ran| attempt(shared, &process, identity.pid, stop, ran),
         |delay| {
             let events = [stop, process.handle()];
             match unsafe { WaitForMultipleObjects(&events, false, delay.as_millis() as u32) } {
                 WAIT_OBJECT_0 => Pause::Stop,
                 WAIT_TIMEOUT => Pause::Again,
-                // The process handle, or a failed wait: the liveness check decides.
+                // The process handle, or a failed wait: only a process that is seen to
+                // have exited is an exit. A failed wait still waits out the delay.
+                _ if process.alive().unwrap_or(true) => {
+                    std::thread::sleep(delay);
+                    Pause::Again
+                }
                 _ => Pause::Exited,
             }
         },
@@ -469,19 +477,24 @@ enum Pause {
     Exited,
 }
 
+/// A stream must have run this long, and longer than the current pause, before the pause
+/// starts over. A stream that fails as soon as it starts does not count as recovered.
+const RETRY_RESET: Duration = Duration::from_secs(1);
+
 /// Runs capture attempts until Stop or the target's exit. While the target runs, a failed
 /// activation, a slow one, and an error on the running stream are all transient: the state
 /// says so and the next attempt follows after a growing pause. The exit is the only end.
+/// `attempt` reports how long its stream ran.
 fn retry(
     shared: &Shared,
-    mut attempt: impl FnMut(&mut bool) -> AudioResult<End>,
+    mut attempt: impl FnMut(&mut Duration) -> AudioResult<End>,
     mut pause: impl FnMut(Duration) -> Pause,
     alive: impl Fn() -> bool,
 ) {
     let mut delay = RETRY_FIRST;
     loop {
-        let mut opened = false;
-        let error = match attempt(&mut opened) {
+        let mut ran = Duration::ZERO;
+        let error = match attempt(&mut ran) {
             Ok(End::Stopped) => return,
             Ok(End::Exited) => break,
             Err(error) => error,
@@ -492,11 +505,11 @@ fn retry(
         if !alive() {
             break;
         }
-        if opened {
+        if ran > delay.max(RETRY_RESET) {
             delay = RETRY_FIRST;
         }
         eprintln!("record: process loopback failed ({error}); retrying in {delay:?}");
-        shared.interrupted(application_retrying(&error.to_string()));
+        shared.interrupted(application_retrying());
         match pause(delay) {
             Pause::Stop => return,
             Pause::Exited => break,
@@ -509,13 +522,13 @@ fn retry(
     }
 }
 
-/// One activation and its capture. Sets `opened` once sound can flow.
+/// One activation and its capture. Sets `ran` to how long the stream ran.
 fn attempt(
     shared: &Shared,
     process: &Process,
     pid: u32,
     stop: HANDLE,
-    opened: &mut bool,
+    ran: &mut Duration,
 ) -> AudioResult<End> {
     let Some(client) = activate(process, pid, stop)? else {
         return Ok(if shared.stopping() {
@@ -532,9 +545,18 @@ fn attempt(
         return Ok(End::Exited);
     }
     endpoint.start(&shared.ring)?;
-    *opened = true;
-    shared.capturing();
-    let end = pump(shared, process, &mut endpoint, stop);
+    let started = Instant::now();
+    // The first read proves the stream works before the state says it is capturing: a
+    // stream that fails at once stays "retrying" instead of flipping the warning.
+    let mut gate = ExitGate::new(process);
+    let end = match endpoint.drain_gated(&shared.level, &shared.ring, Some(&mut gate)) {
+        Err(error) if !gate.exited() => Err(error.into()),
+        _ => {
+            shared.capturing();
+            pump(shared, process, &mut endpoint, stop, gate)
+        }
+    };
+    *ran = started.elapsed();
     if let Err(error) = endpoint.stop()
         && !shared.stopping()
     {
@@ -553,9 +575,9 @@ fn pump(
     process: &Process,
     endpoint: &mut Endpoint,
     stop: HANDLE,
+    mut gate: ExitGate<'_, Process>,
 ) -> AudioResult<End> {
     let events = [process.handle(), stop, *endpoint.event];
-    let mut gate = ExitGate::new(process);
     loop {
         let wake = unsafe { WaitForMultipleObjects(&events, false, INFINITE) };
         let (mut deadline, stopping) = match wake.0.wrapping_sub(WAIT_OBJECT_0.0) {
@@ -746,8 +768,8 @@ mod tests {
         assert!(!ran.load(Ordering::Acquire));
     }
 
-    /// Review finding 5: while the target runs, capture errors and slow activations are
-    /// retried with a growing pause. Only the exit is final.
+    /// While the target runs, capture errors and slow activations are retried with a
+    /// growing pause. Only the exit is final.
     #[test]
     fn capture_failures_are_retried_until_the_target_exits() {
         let shared = Shared::new(None, ApplicationPhase::Opening);
@@ -756,21 +778,20 @@ mod tests {
         let mut seen = Vec::new();
         retry(
             &shared,
-            |opened| {
+            |ran| {
                 attempts += 1;
                 seen.push(shared.status().phase);
                 match attempts {
                     // A slow activation, then a failed one.
                     1 | 2 => Err("activation timed out".into()),
-                    // Capture runs, then the virtual endpoint is invalidated.
+                    // Capture runs for a minute, then the endpoint is invalidated.
                     3 => {
-                        *opened = true;
+                        *ran = Duration::from_secs(60);
                         shared.capturing();
                         Err("AUDCLNT_E_DEVICE_INVALIDATED".into())
                     }
                     4 => Err("activation failed".into()),
                     5 => {
-                        *opened = true;
                         shared.capturing();
                         Ok(End::Exited)
                     }
@@ -783,11 +804,16 @@ mod tests {
             },
             || true,
         );
-        // The pause grows, and starts over after capture had been running.
+        // The pause grows, and starts over after capture had really been running.
         assert_eq!(pauses, [250, 500, 250, 500]);
         assert!(matches!(seen[0], ApplicationPhase::Opening));
-        assert!(matches!(&seen[1], ApplicationPhase::Interrupted(reason)
-                if reason.starts_with(APPLICATION_SOUND_UNAVAILABLE) && reason.contains("timed out")));
+        // One text for every failure: the warning does not change between attempts.
+        assert_eq!(
+            seen[1],
+            ApplicationPhase::Interrupted(application_retrying())
+        );
+        assert_eq!(seen[2], seen[1]);
+        assert!(application_retrying().starts_with(APPLICATION_SOUND_UNAVAILABLE));
         assert_eq!(
             shared.status(),
             ApplicationStatus {
@@ -817,6 +843,38 @@ mod tests {
             shared.status().phase,
             ApplicationPhase::Interrupted(_)
         ));
+    }
+
+    /// A stream that starts and fails at once (a broken audio service) is not a
+    /// recovery: the pause keeps growing to its cap instead of re-activating three
+    /// times a second for the whole take.
+    #[test]
+    fn a_stream_that_fails_as_it_starts_does_not_reset_the_backoff() {
+        let shared = Shared::new(None, ApplicationPhase::Opening);
+        let mut pauses = Vec::new();
+        let mut ran_for = [0u64, 5, 200, 900, 1_500, 1_500, 4_000, 6_000, 0].into_iter();
+        retry(
+            &shared,
+            |ran| {
+                *ran = Duration::from_millis(ran_for.next().unwrap());
+                Err("AUDCLNT_E_SERVICE_NOT_RUNNING".into())
+            },
+            |delay| {
+                pauses.push(delay.as_millis());
+                if pauses.len() == 9 {
+                    Pause::Stop
+                } else {
+                    Pause::Again
+                }
+            },
+            || true,
+        );
+        // Runs of 0 to 900 ms never reset. 1.5 s resets only while the pause is shorter
+        // than it; at a 4 s pause a 4 s run does not, a 6 s run against 5 s does.
+        assert_eq!(
+            pauses,
+            [250, 500, 1_000, 2_000, 4_000, 5_000, 5_000, 250, 500]
+        );
     }
 
     #[test]

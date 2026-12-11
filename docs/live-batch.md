@@ -51,11 +51,12 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   sound warning, contain its 250 Hz tone to the final video boundary and reject
   the 1,000 Hz tone of the decoy, whose window is in front but off-centre.
   `audio::live_m3_application_sound_continues_across_a_default_render_change`
-  needs two render endpoints: the application's tone must still be in the clip
+  needs two render endpoints and prints `SKIP:` (recorded as SKIPPED) on a machine
+  with one: the application's tone must still be in the clip
   after the Console default moves. It prints `REVIEW:` if process loopback had to
   be reactivated; note the result in DESIGN.md. In `mdcap-capture`,
   `desktop::region_owner_tests::live_surfaces_of_real_windows_follow_the_centre_rule`
-  briefly shows five small topmost windows and checks the centre rule on them.
+  briefly shows six small topmost windows and checks the centre rule on them.
 - [ ] On the reference PC, turn HDR on for the HDR display smoke and future
   GPU-held work. Confirm 3440 × 1440 at 143 Hz before interpreting the
   native recording evidence against DESIGN. On the laptop the run is
