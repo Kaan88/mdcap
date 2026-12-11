@@ -70,6 +70,26 @@ Assert-BatchExactTest "running 1 test`r`ntest result: FAILED. 0 passed; 1 failed
 $detail = 'virtual endpoint, render timing unverifiable (CABLE Input, +90.000 ms)'
 Assert-Equal (Get-BatchReviewReason @('prefix REVIEW: fake', "REVIEW: $detail")) $detail 'stable review marker'
 Assert-Equal (Get-BatchReviewReason @('warning: REVIEW: fake', 'REVIEW without separator')) $null 'ignores embedded markers'
+# A regression row that passes with a REVIEW line is a REVIEW row with that line.
+$fallback = 'HEVC did not start here: HEVC wrong transfer (1) ' + [char]0xb7 + ' H.264'
+$codecRow = @('', 'running 1 test', "REVIEW: $fallback", 'test audio::live_codec_hevc ... ok', '',
+    'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 97 filtered out; finished in 141.02s')
+$outcome = Get-BatchStageOutcome 'PASS' '' $codecRow
+Assert-Equal $outcome.Status 'REVIEW' 'a passing regression row with a REVIEW line is REVIEW'
+Assert-Equal $outcome.Reason $fallback 'the REVIEW line is the row reason'
+$serial = Get-BatchStageOutcome 'PASS' '' @('running 1 test', "test audio::live_codec_hevc ... REVIEW: $fallback", 'ok')
+Assert-Equal "$($serial.Status) $($serial.Reason)" "REVIEW $fallback" 'a REVIEW line after the harness prints the test name'
+$twice = Get-BatchStageOutcome 'REVIEW' 'measured mode' @('REVIEW: first', 'noise', 'REVIEW: second')
+Assert-Equal $twice.Reason 'measured mode; first; second' 'every REVIEW line joins the earlier reason'
+$plain = Get-BatchStageOutcome 'PASS' '' @('running 1 test', 'test audio::live_codec_h264 ... ok')
+Assert-Equal "$($plain.Status)|$($plain.Reason)" 'PASS|' 'a row without a REVIEW line stays PASS'
+foreach ($settled in 'SKIPPED', 'FAIL', 'ERROR') {
+    $kept = Get-BatchStageOutcome $settled 'why' @("REVIEW: $fallback")
+    Assert-Equal "$($kept.Status)|$($kept.Reason)" "$settled|why" "$settled is not turned into REVIEW"
+}
+$support = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'live-batch-support.ps1')
+Assert-Equal ([regex]::Matches($support, 'Get-BatchStageOutcome \$script:stageStatus').Count) 1 'every stage reports through the review check'
+Assert-Equal ($support -match '(?s)function Invoke-BatchTest.*?Invoke-BatchStage \$Stage \$item') $true 'regression rows run as stages'
 $muxNoise = '[null @ 000001c3bda29980] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 73838 >= 73838'
 $decoderError = '[h264 @ 000001c3bda29980] Invalid NAL unit size'
 Assert-Equal (Get-FullDecodeErrors @($muxNoise, $decoderError)) $decoderError 'only the exact null-output DTS diagnostic is filtered'

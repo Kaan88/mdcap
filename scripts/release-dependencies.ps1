@@ -1,8 +1,17 @@
-# The packages compiled into the shipped Windows x64 executables: what Cargo resolves for
-# `cargo build --release -p mdcap -p mdcap-app` (scripts/release.ps1), following normal
-# dependencies only, for the release target and its default features. Development
-# dependencies are not followed, and neither are the features they alone turn on in a
-# crate the release shares with them, so a test-only dependency cannot change this list.
+# The packages whose code is in the shipped Windows x64 executables: what Cargo resolves
+# for `cargo build --release -p mdcap -p mdcap-app` (scripts/release.ps1), following normal
+# dependencies only, for the release target and its default features.
+#
+# In: every library the executables link, every procedural macro that graph uses (the code
+# a macro generates is in the binary) and the macros' own normal dependencies. Cargo's
+# normal edges cover all three.
+# Out: development dependencies, and the features they alone turn on in a crate the
+# release shares with them, so a test-only dependency cannot change this list. Build
+# script dependencies, which run on the build machine. Packages for other targets.
+#
+# Leaving a shipped package out would be a licence problem, so the list is never made
+# shorter by hand: it is exactly Cargo's own answer, and a line Cargo prints that is not
+# understood stops the script.
 function Get-MdcapReleaseDependencies([string]$Cargo) {
     $shipped = @('mdcap', 'mdcap-app')
     $target = 'x86_64-pc-windows-msvc'

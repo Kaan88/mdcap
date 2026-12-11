@@ -322,7 +322,9 @@ HEVC rows first ask the capture adapter whether it registers that hardware encod
 print a `SKIP:` line when it does not (a GTX 1060 has HEVC and no AV1), which the batch
 records as skipped. When the encoder is there and the take still falls back, the row
 checks the fallback instead of failing: the reason on the bar names the codec and H.264,
-and the take is held to every check below as an H.264 take, sound included. The rows read
+and the take is held to every check below as an H.264 take, sound included. The row
+prints the reason on a `REVIEW:` line, so the batch reports it as REVIEW with that reason
+and not as a plain PASS. The rows read
 the `colr` box (`nclx` 1/13/1, limited range) and the colour in the stored parameter sets
 from the file itself, besides FFprobe's view. They assert the
 codec recorded, decode through the last whole fragment before recovery, and compare the
