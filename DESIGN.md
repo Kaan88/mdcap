@@ -860,20 +860,35 @@ included) under the journal checksum. The viewer crops by that rectangle, refuse
 that disagrees with it, and checks it again immediately before each output. Whether a picture
 may be output is a state the viewer shows: a view-only picture has Copy and Save As disabled
 and the reason in its status line. View-only are an unused original (the whole desktop of a
-capture that was never confirmed, including a crash-recovered one), a crop taken by an older
-mdcap whose desktop origin or corner geometry is not in the journal, and a capture that a
-damaged journal line may have changed. A damaged line casts doubt only on captures it could
-have changed: it names its capture when its id field is whole, it cannot have changed a capture
-created after it, and a later intact `used` record settles it. The partial-history warning
-stays for the whole library.
+capture that was never confirmed, including a crash-recovered one), a crop taken by an earlier
+mdcap version whose desktop origin or corner geometry is not in the journal (decision of
+2026-12-11: these stay view-only; the status line says so and, when the journal's flat copy
+still exists, that the copy in its folder is unaffected), and a capture whose own `used` or
+`deleted` record is the damaged journal line. Nothing else in a damaged journal locks a capture:
+a line with no readable id, and a torn `starred`, `annotated`, `exported` or `finished` record,
+cannot change pixels, and a selection record lost without a trace is caught because the
+capture's `meta.txt` must agree with the journal's selection. The partial-history warning stays
+for the whole library, with **Repair library** beside "Recent". Repair is an explicit action,
+not a background compaction: it rewrites the user's journal, so it runs only when asked. Under
+the journal lock it removes exactly the unreadable lines (every other line is kept byte for
+byte, deleted ids included), checks that the result replays to the same captures, writes and
+verifies `journal-damaged-<time>.txt` as a copy of the journal as it was, and only then replaces
+`journal.txt` by an atomic rename.
+Save As asks before replacing a file, keeps the chosen name (a name that does not end in `.png`
+is refused), and stages its temporary file inside the library when the destination is on the
+same volume; a killed save on another volume is cleaned up at the next window start by the
+temporary file's recorded identity. Coming to the front re-reads the library only when the
+journal's length, time or file identity changed.
 At most two screenshot decodes run at once, counting thumbnails; an abandoned load stops
 between rows, and a load whose history entry was superseded is repeated from the current entry
 instead of being shown.
 One window serves a library and instance, found by the library directory's identity (its
 case-preserving canonical path on a volume without file ids). Launches and the window, and the
 window and the resident, must be the same build: a mismatch shows "mdcap was updated; restart
-it" instead of waiting. The window waits while the resident reports a capture, and at most five
-seconds for a resident that does not answer.
+it" instead of waiting. The window waits while the resident reports a capture (asking eight
+times a second for the first two seconds, then once a second), and at most five seconds for a
+resident that does not answer. The endpoint name is a fixed FNV-1a hash, the same in every
+build. A killed window's `main-window-<pid>.txt` is removed by the next window that starts.
 Its image-space transform is shared by the raster and future annotation objects. The grid, settings,
 annotation objects and crop-edit controls below describe later work.
 

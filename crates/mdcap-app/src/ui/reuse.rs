@@ -24,7 +24,6 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     collections::VecDeque,
     ffi::OsString,
-    hash::{DefaultHasher, Hash, Hasher},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -87,7 +86,7 @@ impl<'a> Open<'a> {
 }
 
 /// What tells one library from another for window reuse.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq)]
 enum LibraryKey {
     /// The directory's volume serial number and file id: the same for every spelling of its
     /// path, different for two directories whose names differ only in case.
@@ -108,11 +107,127 @@ fn library_key(root: &Path, identify: impl FnOnce(&Path) -> io::Result<(u64, u12
     }
 }
 
+/// The endpoint name of a library and instance.
+///
+/// Two processes must compute the same name to find each other, and they may come from
+/// different compiler versions, so the hash is fixed here and not the standard library's
+/// (whose algorithm is unspecified and may change): 64-bit FNV-1a over a tag byte (`D` for a
+/// directory identity, `P` for a path), the identity's little-endian bytes or the path's
+/// UTF-16 units, a zero byte, and the resident mutex name's UTF-8 bytes.
 fn scope_name(key: &LibraryKey, instance: Option<&str>) -> String {
-    let mut hash = DefaultHasher::new();
-    key.hash(&mut hash);
-    mdcap::args::names(instance).0.hash(&mut hash);
-    format!("mdcap-main-{:016x}", hash.finish())
+    use std::os::windows::ffi::OsStrExt;
+    let mut bytes = Vec::new();
+    match key {
+        LibraryKey::Directory(volume, file) => {
+            bytes.push(b'D');
+            bytes.extend_from_slice(&volume.to_le_bytes());
+            bytes.extend_from_slice(&file.to_le_bytes());
+        }
+        LibraryKey::Path(path) => {
+            bytes.push(b'P');
+            bytes.extend(path.encode_wide().flat_map(u16::to_le_bytes));
+        }
+    }
+    bytes.push(0);
+    bytes.extend_from_slice(mdcap::args::names(instance).0.as_bytes());
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("mdcap-main-{hash:016x}")
+}
+
+/// How soon a hidden window asks the resident again.
+///
+/// A screenshot is over in a moment, so the first questions come quickly. A recording can
+/// run for an hour: once the window has waited [`QUICK_DEFERRAL`], it asks once a second,
+/// which costs nothing and still shows the window within a second of the recording's end.
+/// A resident that does not answer is asked quickly throughout; that wait is bounded by
+/// [`UNANSWERED_LIMIT`].
+pub(super) fn defer_delay(admission: Admission, deferred_for: Duration) -> Duration {
+    if admission == Admission::Busy && deferred_for >= QUICK_DEFERRAL {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(125)
+    }
+}
+
+/// How long a deferred window keeps asking at the quick rate.
+pub(super) const QUICK_DEFERRAL: Duration = Duration::from_secs(2);
+
+/// The process ids whose `main-window-<pid>.txt` status files are stale: every one in
+/// `names` except this process's own and those `alive` says still run this program.
+pub(super) fn stale_status_names(
+    names: impl IntoIterator<Item = String>,
+    me: u32,
+    alive: impl Fn(u32) -> bool,
+) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| {
+            name.strip_prefix("main-window-")
+                .and_then(|rest| rest.strip_suffix(".txt"))
+                .filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|pid| pid.parse::<u32>().ok())
+                .is_some_and(|pid| pid != me && !alive(pid))
+        })
+        .collect()
+}
+
+/// Whether process `pid` is running this very executable.
+fn runs_this_program(pid: u32) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+    };
+    let Ok(me) = std::env::current_exe() else {
+        // Unknown: never call a live process's status stale.
+        return true;
+    };
+    let me: Vec<u16> = me.as_os_str().encode_wide().collect();
+    // SAFETY: the handle is owned here and closed; the buffer outlives the query.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0;
+        let running = GetExitCodeProcess(process, &mut code).is_ok() && code == 259;
+        let mut path = vec![0u16; 32_768];
+        let mut length = path.len() as u32;
+        let named = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        let same = |a: &[u16], b: &[u16]| {
+            String::from_utf16_lossy(a).to_lowercase() == String::from_utf16_lossy(b).to_lowercase()
+        };
+        // A live process whose image cannot be read is given the benefit of the doubt.
+        running && (!named || same(&me, &path[..length as usize]))
+    }
+}
+
+/// Remove the selection status files of main windows that are gone (killed, so their own
+/// clean-up never ran). Only this library's `log` directory is read, and each file is removed
+/// by identity through the library's checked removal.
+pub(super) fn sweep_stale_status(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root.join("log")) else {
+        return;
+    };
+    let names = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok());
+    for name in stale_status_names(names, std::process::id(), runs_this_program) {
+        if let Err(error) = mdcap_library::remove_stale_status(root, &name) {
+            eprintln!("Cannot remove the stale status {name}: {error}");
+        }
+    }
 }
 
 /// How long a resident that exists but does not answer can keep the window waiting.
@@ -848,6 +963,61 @@ mod tests {
             scope_name(&key(1, 2), Some("A")),
             scope_name(&key(1, 2), Some("a"))
         );
+    }
+
+    #[test]
+    fn the_endpoint_name_is_a_fixed_hash_every_build_computes_alike() {
+        // Pinned values: a change here means two builds would no longer find each other.
+        assert_eq!(
+            scope_name(&LibraryKey::Directory(1, 2), None),
+            format!("mdcap-main-{:016x}", {
+                let mut bytes = vec![b'D'];
+                bytes.extend_from_slice(&1u64.to_le_bytes());
+                bytes.extend_from_slice(&2u128.to_le_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(b"Local\\mdcap-resident");
+                bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+                })
+            })
+        );
+        assert_eq!(
+            scope_name(&LibraryKey::Path("C:\\lib".into()), Some("t")),
+            "mdcap-main-dba32a7c9fed3651"
+        );
+    }
+
+    #[test]
+    fn a_hidden_window_asks_quickly_at_first_and_once_a_second_during_a_recording() {
+        let ms = Duration::from_millis;
+        assert_eq!(defer_delay(Admission::Busy, ms(0)), ms(125));
+        assert_eq!(defer_delay(Admission::Busy, ms(1_999)), ms(125));
+        assert_eq!(defer_delay(Admission::Busy, ms(2_000)), ms(1_000));
+        assert_eq!(defer_delay(Admission::Busy, ms(3_600_000)), ms(1_000));
+        // The bounded wait for a silent resident stays quick.
+        assert_eq!(defer_delay(Admission::Unanswered, ms(4_000)), ms(125));
+    }
+
+    #[test]
+    fn only_the_status_of_a_gone_window_is_stale() {
+        let names = [
+            "main-window-10.txt",
+            "main-window-11.txt",
+            "main-window-12.txt",
+            "main-window-.txt",
+            "main-window-12.txt.bak",
+            "main-window-x.txt",
+            "recorder.log",
+            "..\\main-window-13.txt",
+        ]
+        .map(String::from);
+        // 10 is this window, 11 still runs, 12 is gone.
+        assert_eq!(
+            stale_status_names(names, 10, |pid| pid == 11),
+            ["main-window-12.txt"]
+        );
+        assert!(runs_this_program(std::process::id()));
+        assert!(!runs_this_program(0));
     }
 
     #[test]

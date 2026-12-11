@@ -16,7 +16,8 @@ use std::{
 use windows::{
     Win32::Foundation::HWND,
     Win32::UI::Controls::Dialogs::{
-        CommDlgExtendedError, GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        CommDlgExtendedError, GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     },
     core::{PWSTR, w},
 };
@@ -98,6 +99,10 @@ pub(super) struct ThumbnailBatch {
 pub(super) struct History {
     pub entries: Vec<HistoryEntry>,
     pub error: Option<String>,
+    /// Unreadable journal lines in the snapshot: the Repair library button shows for them.
+    pub damaged: usize,
+    /// The journal's stamp when the snapshot was read; see [`History::unchanged`].
+    pub stamp: Option<mdcap_library::JournalStamp>,
     pub has_snapshot: bool,
     pub revision: u64,
     pub reading: bool,
@@ -112,6 +117,18 @@ pub(super) struct History {
 impl History {
     fn visible(h: f32) -> usize {
         (((h - TOP - FOOT) / ROW).floor() as usize).max(1)
+    }
+
+    /// Whether the journal still is the one the snapshot was read from, so reading it again
+    /// would list the same captures. `now` is the journal's stamp at this moment; an
+    /// unreadable stamp never counts as unchanged.
+    pub fn unchanged(&self, now: io::Result<Option<mdcap_library::JournalStamp>>) -> bool {
+        self.has_snapshot && !self.reading && now.is_ok_and(|now| now == self.stamp)
+    }
+
+    /// The Repair library button, shown beside "Recent" while the journal has damage.
+    pub fn repair_button() -> Rect {
+        Rect::new(70., chrome::TITLE_H + 10., WIDTH - 78., 24.)
     }
 
     /// Take a fresh snapshot. Thumbnails stay for entries that did not change; a placeholder
@@ -414,7 +431,12 @@ impl Viewer {
     /// The status line's last part: the reason the picture is view-only, else the last note.
     fn status(&self) -> String {
         match self.output() {
-            Output::ViewOnly(reason) => format!("View only: {reason}."),
+            Output::ViewOnly(reason) => format!(
+                "View only: {}.",
+                self.source
+                    .view_only_reason()
+                    .unwrap_or_else(|| reason.to_string())
+            ),
             Output::Allowed => self.note.clone(),
         }
     }
@@ -518,7 +540,26 @@ pub(super) fn copy(image: &Image) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-pub(super) fn choose_path(parent: HWND, id: CaptureId) -> io::Result<Option<PathBuf>> {
+/// The Save As destination and whether the user agreed to replace a file that is there.
+///
+/// The dialog asks before an existing file is chosen and adds `.png` to a name without an
+/// extension. The name is then used exactly as the dialog returned it: a name with another
+/// extension is refused instead of being quietly renamed to a file the dialog never asked
+/// about.
+pub(super) fn chosen(path: PathBuf) -> io::Result<(PathBuf, bool)> {
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+    {
+        return Err(io::Error::other(
+            "mdcap saves screenshots as PNG. Use a name ending in .png",
+        ));
+    }
+    let replace = path.exists();
+    Ok((path, replace))
+}
+
+pub(super) fn choose_path(parent: HWND, id: CaptureId) -> io::Result<Option<(PathBuf, bool)>> {
     use std::os::windows::ffi::OsStringExt;
     let mut buffer = vec![0u16; 32768];
     let name = format!("mdcap-{}.png", id.to_text());
@@ -532,7 +573,7 @@ pub(super) fn choose_path(parent: HWND, id: CaptureId) -> io::Result<Option<Path
         lpstrFile: PWSTR(buffer.as_mut_ptr()),
         nMaxFile: buffer.len() as u32,
         lpstrDefExt: w!("png"),
-        Flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+        Flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT,
         ..Default::default()
     };
     // SAFETY: The modal dialog runs on the UI thread, with a live owner and output buffer.
@@ -548,12 +589,10 @@ pub(super) fn choose_path(parent: HWND, id: CaptureId) -> io::Result<Option<Path
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(buffer.len());
-    Ok(Some(
-        PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])).with_extension("png"),
-    ))
+    chosen(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))).map(Some)
 }
 
-pub(super) fn save(image: &Image, path: &Path, library: &Path) -> io::Result<()> {
+pub(super) fn save(image: &Image, path: &Path, library: &Path, replace: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Choose a destination folder"))?
@@ -566,13 +605,50 @@ pub(super) fn save(image: &Image, path: &Path, library: &Path) -> io::Result<()>
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("Choose a file name"))?;
-    mdcap_library::save_png_as(&parent.join(name), image)
+    mdcap_library::save_png_as_from(library, &parent.join(name), image, replace)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use mdcap_model::journal::Capture;
+
+    #[test]
+    fn save_as_keeps_the_chosen_name_and_refuses_another_extension() {
+        let dir = std::env::temp_dir().join(format!("mdcap-chosen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh = dir.join("Shot.PNG");
+        assert_eq!(chosen(fresh.clone()).unwrap(), (fresh.clone(), false));
+        std::fs::write(&fresh, b"x").unwrap();
+        // The dialog asked about this very file, so replacing it is the user's choice.
+        assert_eq!(chosen(fresh.clone()).unwrap(), (fresh, true));
+        assert!(chosen(dir.join("shot.jpg")).is_err());
+        assert!(chosen(dir.join("shot")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_window_skips_reading_a_library_whose_journal_has_not_changed() {
+        let dir = std::env::temp_dir().join(format!("mdcap-stamp-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = || mdcap_library::journal_stamp(&dir);
+        let mut history = History::default();
+        // No snapshot yet: always read.
+        assert!(!history.unchanged(stamp()));
+        history.replace(Vec::new());
+        history.stamp = stamp().unwrap();
+        assert!(history.unchanged(stamp()));
+        std::fs::write(dir.join("journal.txt"), b"a line\n").unwrap();
+        assert!(!history.unchanged(stamp()));
+        history.stamp = stamp().unwrap();
+        assert!(history.unchanged(stamp()));
+        // A read in progress, or a stamp that cannot be read, never counts as unchanged.
+        history.reading = true;
+        assert!(!history.unchanged(stamp()));
+        history.reading = false;
+        assert!(!history.unchanged(Err(io::Error::other("unreadable"))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn entry(n: u64) -> HistoryEntry {
         HistoryEntry {
