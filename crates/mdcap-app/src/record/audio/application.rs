@@ -861,14 +861,15 @@ mod tests {
         }
         let now = at + 900_000;
         let held = pcm.track.resume(at);
-        // Only sound that reaches past the resume point comes back.
-        assert_eq!(held.len(), 9);
+        // Of the eighteen packets held, the eleven stamped from the resume point on
+        // come back; the seven before it were the pause's own sound.
+        assert_eq!(held.len(), 11);
         pcm.captured(held, now, u64::MAX);
         let later = (0..20)
             .map(|i| packet(Some(at + 1_100_000 + i * 100_000), 0.5))
             .collect();
         pcm.captured(later, at + 3_500_000, u64::MAX);
-        pcm.seal(cut + 12_288);
+        pcm.seal(cut + 16_384);
         let resumed = &pcm.samples[cut as usize * 2..];
         let first = resumed
             .as_chunks::<2>()
