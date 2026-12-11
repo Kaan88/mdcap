@@ -2077,7 +2077,7 @@ fn open_journal_lock(root: &Path) -> io::Result<File> {
 }
 
 fn lock(root: &Path) -> io::Result<File> {
-    lock_until(root, Instant::now() + Duration::from_secs(2))
+    lock_until(root, recording::deadline_now() + Duration::from_secs(2))
 }
 
 fn lock_until(root: &Path, deadline: Instant) -> io::Result<File> {
@@ -2085,11 +2085,14 @@ fn lock_until(root: &Path, deadline: Instant) -> io::Result<File> {
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(
-                    Duration::from_millis(10)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                )
+            Err(std::fs::TryLockError::WouldBlock) if recording::deadline_now() < deadline => {
+                let delay = Duration::from_millis(10)
+                    .min(deadline.saturating_duration_since(recording::deadline_now()));
+                #[cfg(test)]
+                if recording::test_deadline_clock::retry_lock(deadline, delay) {
+                    continue;
+                }
+                std::thread::sleep(delay);
             }
             Err(error) => return Err(error.into()),
         }

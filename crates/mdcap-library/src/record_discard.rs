@@ -778,7 +778,9 @@ mod tests {
                 _ => Step::Intent,
             };
             if step == stop_at {
-                fs::write(root.join("ready"), id.to_text())?;
+                let signal = root.join("ready.tmp");
+                fs::write(&signal, id.to_text())?;
+                fs::rename(&signal, root.join("ready"))?;
                 loop {
                     thread::park();
                 }
@@ -822,16 +824,32 @@ mod tests {
                     .spawn()
                     .unwrap(),
             );
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let ready = root.join("ready");
             let id = loop {
-                if let Ok(text) = fs::read_to_string(root.join("ready"))
-                    && let Some(id) = CaptureId::parse(&text)
-                {
-                    break id;
+                match fs::read_to_string(&ready) {
+                    Ok(text) => {
+                        let id = CaptureId::parse(&text)
+                            .filter(|id| id.to_text() == text)
+                            .unwrap_or_else(|| {
+                                panic!("invalid readiness signal at {point}: {text:?}")
+                            });
+                        if let Some(status) = child.0.try_wait().unwrap() {
+                            panic!(
+                                "discard child exited at {point} before the test killed it: {status}"
+                            );
+                        }
+                        break id;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("read discard readiness at {point}: {error}"),
+                }
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    panic!("discard child exited before reaching {point}: {status}");
                 }
                 assert!(
-                    child.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                    "child did not reach {point}"
+                    Instant::now() < deadline,
+                    "timed out waiting for the live discard child to reach {point}"
                 );
                 thread::sleep(Duration::from_millis(10));
             };

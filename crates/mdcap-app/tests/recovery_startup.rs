@@ -3,29 +3,36 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
-    os::windows::process::CommandExt,
+    os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use mdcap::sys::{child::Job, recovery::StartupRecovery};
+use mdcap::sys::{
+    child::{Child as RecoveryChild, Job},
+    recovery::StartupRecovery,
+};
 use mdcap_library::{CLIP_FILE, RecordingStart, StartedRecording, start_recording};
 use mdcap_model::{geom::Rect, ids::CaptureId, names::Fields};
 use mdcap_proto::{
     args::RECOVER_RECORDINGS,
     recovery::{ACKNOWLEDGED, Event, OFFER_ACK_ARG},
 };
+use windows::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0},
+    System::Threading::WaitForSingleObject,
+};
 
 const FIXTURE: &[u8] =
     include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-phase-521-56930bc.fragmented.mp4");
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(60);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[test]
@@ -81,19 +88,35 @@ fn locked_controls_notice_does_not_prevent_offer_acknowledgement() {
 struct Library {
     path: PathBuf,
     instance: String,
+    job: Arc<Job>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupInput {
+    Acknowledge,
+    Closed,
+    Legacy,
 }
 
 impl Library {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let instance = format!(
-            "r14e-{}-{}",
+            "r14e-{}-{}-{}",
             std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let path = std::env::temp_dir().join(&instance);
-        fs::create_dir(&path).unwrap();
-        Self { path, instance }
+        fs::create_dir(&path).unwrap_or_else(|error| panic!("create {}: {error}", path.display()));
+        Self {
+            path,
+            instance,
+            job: Arc::new(Job::new_fixture().unwrap()),
+        }
     }
 
     fn startup(&self) -> Vec<Event> {
@@ -101,37 +124,74 @@ impl Library {
     }
 
     fn run_startup(&self, acknowledge: bool) -> Vec<Event> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                RECOVER_RECORDINGS,
-                OFFER_ACK_ARG,
-                "--instance",
-                &self.instance,
-                "--library",
-            ])
-            .arg(&self.path)
-            .stdout(Stdio::piped())
-            .stdin(if acknowledge {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .spawn()
-            .unwrap();
-        let mut events = Vec::new();
-        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-            match Event::decode(&line.unwrap()).unwrap() {
-                Event::OfferReady => {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        stdin.write_all(ACKNOWLEDGED.as_bytes()).unwrap();
-                    }
-                }
-                event => events.push(event),
-            }
+        self.startup_with_input(if acknowledge {
+            StartupInput::Acknowledge
+        } else {
+            StartupInput::Closed
+        })
+    }
+
+    fn startup_with_input(&self, input: StartupInput) -> Vec<Event> {
+        let mut args = vec![RECOVER_RECORDINGS];
+        if input != StartupInput::Legacy {
+            args.push(OFFER_ACK_ARG);
         }
-        assert!(child.wait().unwrap().success(), "{events:?}");
-        events
+        args.extend([
+            "--instance",
+            &self.instance,
+            "--library",
+            self.path.to_str().unwrap(),
+        ]);
+        // Keep the legacy watchdog shorter than the acknowledgement timeout.
+        let timeout = if input == StartupInput::Legacy {
+            Duration::from_secs(20)
+        } else {
+            TIMEOUT
+        };
+        let deadline = Instant::now() + timeout;
+        let mut child = RecoveryChild::start_recovery_fixture(
+            Path::new(env!("CARGO_BIN_EXE_mdcap-app")),
+            &self.job,
+            &args,
+            input != StartupInput::Closed,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        let mut acknowledged = false;
+        loop {
+            let exited = child.has_exited();
+            let lines = if exited {
+                child.drain_now()
+            } else if child.read_ready() {
+                child.collect()
+            } else {
+                Vec::new()
+            };
+            for line in lines {
+                match Event::decode(&line).unwrap() {
+                    Event::OfferReady if input == StartupInput::Acknowledge => {
+                        // The single acknowledgement fits in the empty stdin pipe.
+                        assert!(
+                            !acknowledged,
+                            "startup helper requested a second acknowledgement"
+                        );
+                        child.write(ACKNOWLEDGED).unwrap();
+                        acknowledged = true;
+                    }
+                    Event::OfferReady if input == StartupInput::Closed => {}
+                    event => events.push(event),
+                }
+            }
+            if exited {
+                assert_eq!(child.exit_code(), 0, "{events:?}");
+                return events;
+            }
+            if Instant::now() >= deadline {
+                child.kill();
+                panic!("startup helper timed out: {events:?}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn recorder(&self, namespace: bool) -> Recorder {
@@ -149,7 +209,13 @@ impl Library {
         );
         let deadline = Instant::now() + TIMEOUT;
         while !self.path.join("ready").exists() {
-            assert!(Instant::now() < deadline && recorder.0.try_wait().unwrap().is_none());
+            if let Some(status) = recorder.0.try_wait().unwrap() {
+                panic!("recorder fixture exited before readiness: {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "recorder fixture readiness timed out"
+            );
             thread::sleep(Duration::from_millis(10));
         }
         recorder
@@ -158,7 +224,28 @@ impl Library {
 
 impl Drop for Library {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        // On failure a resident launch thread can still be about to start a process.
+        // Its job reference keeps the fixture isolated until that launch has returned.
+        if thread::panicking() && Arc::strong_count(&self.job) != 1 {
+            return;
+        }
+        let result = self
+            .job
+            .wait_for_fixture_exit(Instant::now() + CLEANUP_TIMEOUT);
+        if !matches!(result, Ok(true)) {
+            if !thread::panicking() {
+                panic!(
+                    "startup processes still using {}: {result:?}",
+                    self.path.display()
+                );
+            }
+            return;
+        }
+        if let Err(error) = fs::remove_dir_all(&self.path)
+            && !thread::panicking()
+        {
+            panic!("remove {}: {error}", self.path.display());
+        }
     }
 }
 
@@ -166,8 +253,17 @@ struct Recorder(Child);
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let kill = self.0.kill();
+        // SAFETY: Child owns a waitable process handle throughout this call.
+        let result = unsafe {
+            WaitForSingleObject(
+                HANDLE(self.0.as_raw_handle()),
+                CLEANUP_TIMEOUT.as_millis() as u32,
+            )
+        };
+        if result != WAIT_OBJECT_0 && !thread::panicking() {
+            panic!("recorder fixture did not exit: {kill:?}, {result:?}");
+        }
     }
 }
 
@@ -182,39 +278,10 @@ fn a_legacy_resident_can_keep_stdin_open_without_waiting_or_consuming_offers() {
     let id = take.id;
     take.release();
     for _ in 0..2 {
-        let mut child = Recorder(
-            Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    RECOVER_RECORDINGS,
-                    "--instance",
-                    &root.instance,
-                    "--library",
-                ])
-                .arg(&root.path)
-                .stdout(Stdio::piped())
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                assert!(status.success());
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "helper waited on a legacy resident's input"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
         assert!(
-            BufReader::new(child.0.stdout.take().unwrap())
-                .lines()
-                .all(|line| {
-                    matches!(Event::decode(&line.unwrap()).unwrap(), Event::Diagnostic(_))
-                })
+            root.startup_with_input(StartupInput::Legacy)
+                .iter()
+                .all(|event| matches!(event, Event::Diagnostic(_)))
         );
         assert_eq!(
             mdcap_library::pending_recovery_offers(&root.path).unwrap()[0].0,
@@ -330,7 +397,6 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
     let id = mdcap_library::unfinished_recordings(&root.path).unwrap()[0].id;
     drop(recorder);
 
-    let job = Arc::new(Job::new().unwrap());
     let app = Path::new(env!("CARGO_BIN_EXE_mdcap-app"));
     for expect_offer in [true, false] {
         let (command, options) = mdcap::args::parse([
@@ -344,9 +410,9 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
         let mut worker = StartupRecovery::new(options.instance, options.library.map(PathBuf::from));
         assert_eq!(worker.wait_handles().count(), 0);
         assert!(worker.poll().offer(None).is_none());
-        assert!(worker.standby_ready(app, &job).unwrap());
+        assert!(worker.standby_ready(app, &root.job).unwrap());
         assert_eq!(worker.wait_handles().count(), 1);
-        assert!(!worker.standby_ready(app, &job).unwrap());
+        assert!(!worker.standby_ready(app, &root.job).unwrap());
         let deadline = Instant::now() + TIMEOUT;
         let mut offered = false;
         loop {

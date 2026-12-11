@@ -422,12 +422,62 @@ Rules:
   tokens) are marked. "Redact all" puts a redaction on each; each can be removed again.
 - **Engine.** Recognition is an interface with one implementation at first: the engine built into
   Windows (`Windows.Media.Ocr`), which runs offline and reads the languages installed on the PC.
-  It is fair on ordinary text and weak on small or stylised text; the helper program can later
-  hold a better model behind the same interface. The patterns for sensitive text and the QR
-  reader are written by hand (bounded jobs, the toolkit's house style).
+  It is fair on ordinary text and weak on small or stylised text. The helper program can later
+  host a better model behind the same interface. The barcode reader uses the pure-Rust rxing
+  decoders. Sensitive-text rules use format checks, checksums, entropy and optional user regexes.
 
 Recognition runs only when asked for (the owner did not want history searched by text), so no
 capture is read in the background.
+
+### Calling recognition from the overlay and editor
+
+- On Ctrl+T or **Select Text**, snapshot the current selection from the frozen image or the
+  editor preview. Use the same SDR appearance the user sees, composite any transparency and
+  convert the crop to top-down, tightly packed luminance. Prepare large images on a background
+  thread. Keep the source generation and crop origin with the job. At integration, send the
+  request and crop pixels to the restartable `mdcap-app codec` helper. The helper owns one
+  `Recognizer`, constructed with `WindowsOcr` and a `SensitiveDetector`. The current library
+  can be exercised in-process by headless tests.
+- Start a `Request` with the image, preferred BCP 47 tag and a wall-clock timeout. Query
+  `WindowsOcr::installed_languages` on a background thread when populating language choices.
+  Windows OCR tries the requested installed tag, then related tags, the Windows profile,
+  then another installed language. The result reports the language used. If Windows fails
+  while reading OCR lines, words, or rotation, surface the OCR error alongside any decoded
+  codes. If the image exceeds a stage's dimension limit, the UI can retry with a scaled crop
+  and apply the inverse scale. OCR, barcode decoding and redaction report their status
+  independently. Redaction requires OCR text.
+- Poll the helper reply from the UI's normal update loop and cancel the job when the crop
+  or source changes or the view closes. Accept only a result for the current source generation.
+  Inside the helper, `Job::poll` reports a timeout or cancellation promptly. The worker retains
+  its slot until the native operation reaches a terminal state. If `Recognizer::state` reports
+  `Stalled`, show that recognition stopped responding and stop retrying against that process.
+  End and restart the helper before issuing another recognition request.
+- Offset word and line rectangles and code quads by the crop origin, then apply the same
+  display transform as the image. Boxes are in original image pixels, including when Windows
+  reports rotated text. `Text::lines` is in reading order, using whitespace gutters and the
+  recognizer language's layout direction. A text-only line keeps its position in the
+  engine's sequence and separates runs of positioned lines. Use the logical word indices
+  for selection. `Text::copy_words` joins the selected range for Ctrl+C, including the
+  whole logical text of any interior lines. `Text::copy_all` preserves line breaks.
+- Show each code's decoded text and offer **Copy**. For an inspected link, show the full
+  canonical target, the destination host where present, and any flags before offering a
+  separate open action. Launch only `InspectedLink::target` after confirmation. Inspection
+  is offline. Shortener detection uses a local host list and look-alike detection uses
+  Unicode confusables and script information. Barcode outlines can be approximate or
+  unavailable depending on the decoder.
+- **Redact all** turns each suggested region into a regular redaction object in the source
+  image coordinate system. Use one undo transaction and allow individual removal. Keep the
+  normal export path that burns redactions into output pixels. A suggested rectangle covers
+  the full boxes of all words that could contain the match, including repeated words whose
+  boxes could be exchanged. The common recognizer clips word boxes to the request image.
+  A clipped box establishes no character coverage because OCR supplied whole-word geometry.
+  A match without verified pixel coverage is reported as
+  `IncompleteGeometry` with its line and text range. The report also identifies OCR lines
+  that could not be reconciled and detectors disabled after a panic in the helper session.
+  Treat Redact all as incomplete unless `SensitiveReport::is_complete()` succeeds and the
+  objects were applied. Show these reasons and offer manual redaction of the affected
+  content. OCR text remains available for copying when the alignment work limit is reached.
+  Report scan input or match limit errors alongside any successful OCR and code results.
 
 ## Pins
 
@@ -918,7 +968,7 @@ about 2.5 MiB private with the icon registered, and 0 ms of processor time over 
 | `mdcap-app shot` | For one capture, then exits | The screen copy, the overlay, annotating in place, copy and save, the GPU step and the rebuild |
 | `mdcap-app ui` | Only while the main window is open | The main window: library, editor, trim, settings |
 | `mdcap-app record` | For one recording | Capture session, encoder, sound, muxer. Separate so that the interface dying cannot end a recording, and a driver fault in the encoder cannot take the resident program with it |
-| `mdcap-app codec` | On demand, exits when idle | WebP, AVIF and JPEG XL encoders, animated WebP, later a recognition model. The only place third-party encoder code runs |
+| `mdcap-app codec` | On demand, exits when idle | WebP, AVIF and JPEG XL encoders, animated WebP, and recognition when wired to the overlay and editor. The only place third-party encoder code runs |
 
 **The standby child.** Decision of 2026-12-04, from S1. The resident keeps one `mdcap-app shot`
 started and asleep on an event, with no window, device or bitmap yet; measured at about 1.5 MiB
@@ -945,13 +995,14 @@ mdcap/
   crates/
     mdcap-model      no system calls: selection geometry, snapping, annotation objects and their
                      text format, undo, the library's journal, limits, name templates, key table,
-                     the patterns for sensitive text, the QR reader, frame joining for scrolling
+                     frame joining for scrolling
     mdcap-draw       objects, overlay controls, strip, timeline drawn with the toolkit's Painter;
                      pixel tests as the toolkit does them
     mdcap-capture    the system's edge: GDI screen copy, DXGI duplication, Windows.Graphics.Capture, pointer,
                      window and element rectangles, HDR conversion
     mdcap-media      the system's edge: Media Foundation encoders and decoder, WASAPI loopback,
                      the fragmented MP4 muxer (the muxer itself is pure and tested without a GPU)
+    mdcap-recognize  on-demand Windows OCR, code decoding, link inspection and sensitive-text regions
     mdcap-codec      the helper's side: the third-party encoders, each behind a feature
     mdcap-proto      frames of the pipes
     mdcap-clip       the clipboard formats' bytes, built without the system

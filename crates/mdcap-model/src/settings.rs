@@ -1,0 +1,242 @@
+//! Settings shared by the resident and application. This module performs no I/O.
+
+use crate::{
+    keytable::{After, KeyTable},
+    recording,
+    retention::{DAY_MS, Limits},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenshotAfter {
+    Annotate,
+    Quiet,
+    Editor,
+}
+
+impl ScreenshotAfter {
+    /// Resolve a row's inherited choice before handing a capture to the application.
+    pub const fn resolve(self, after: After) -> After {
+        match after {
+            After::AsSetting => match self {
+                Self::Annotate => After::Annotate,
+                Self::Quiet => After::Quiet,
+                Self::Editor => After::OpenEditor,
+            },
+            explicit => explicit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderCopyMode {
+    All,
+    Explicit,
+    Off,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Avif,
+    JpegXl,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureEncoding {
+    EncoderDefault,
+    Lossless,
+    Lossy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    System,
+    Light,
+    Dark,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+    Off,
+    Mica,
+    Acrylic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingSound {
+    Off,
+    System,
+    /// The application is chosen at recording time; a process identity is never persisted.
+    Application,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingQuality {
+    High,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingSettings {
+    pub codec: recording::Codec,
+    pub frame_rate: recording::FrameRate,
+    pub constant_frame_rate: bool,
+    pub keep_hdr: bool,
+    pub cursor: bool,
+    pub countdown: bool,
+    pub sound: RecordingSound,
+    pub quality: RecordingQuality,
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        let options = recording::Options::default();
+        Self {
+            codec: options.codec,
+            frame_rate: options.frame_rate,
+            constant_frame_rate: options.constant_frame_rate,
+            keep_hdr: options.keep_hdr,
+            cursor: options.cursor,
+            countdown: options.countdown,
+            sound: RecordingSound::Off,
+            quality: RecordingQuality::High,
+        }
+    }
+}
+
+impl RecordingSettings {
+    /// Build picker options, supplying the current process identity for application sound.
+    pub fn options(
+        &self,
+        application: Option<recording::ProcessIdentity>,
+    ) -> Option<recording::Options> {
+        let sound = match self.sound {
+            RecordingSound::Off => recording::Sound::Off,
+            RecordingSound::System => recording::Sound::System,
+            RecordingSound::Application => recording::Sound::Application(application?),
+        };
+        Some(recording::Options {
+            codec: self.codec,
+            frame_rate: self.frame_rate,
+            constant_frame_rate: self.constant_frame_rate,
+            keep_hdr: self.keep_hdr,
+            cursor: self.cursor,
+            countdown: self.countdown,
+            sound,
+        })
+    }
+
+    /// Keep the picker's choices without persisting a transient process identity.
+    pub fn remember(&mut self, options: &recording::Options) {
+        self.codec = options.codec;
+        self.frame_rate = options.frame_rate;
+        self.constant_frame_rate = options.constant_frame_rate;
+        self.keep_hdr = options.keep_hdr;
+        self.cursor = options.cursor;
+        self.countdown = options.countdown;
+        self.sound = match options.sound {
+            recording::Sound::Off => RecordingSound::Off,
+            recording::Sound::System => RecordingSound::System,
+            recording::Sound::Application(_) => RecordingSound::Application,
+        };
+    }
+}
+
+/// A named pixel size or aspect ratio for the overlay's numbered shortcuts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub aspect_ratio: bool,
+}
+
+/// The folder defaults are supplied by the operating system when these paths are `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderCopy {
+    pub mode: FolderCopyMode,
+    pub screenshots_folder: Option<String>,
+    pub recordings_folder: Option<String>,
+    pub filename_template: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub keys: KeyTable,
+    /// The user has requested takeover; actual Windows state must be checked separately.
+    pub windows_key_takeover: bool,
+    pub screenshot_after: ScreenshotAfter,
+    pub folder_copy: FolderCopy,
+    pub picture_format: PictureFormat,
+    pub picture_encoding: PictureEncoding,
+    /// Encoder quality override, from 0 through 100; `None` uses the encoder default.
+    pub picture_quality: Option<u8>,
+    pub presets: Vec<Preset>,
+    pub recording: RecordingSettings,
+    pub silent_recording_stop: bool,
+    pub exclude_pins: bool,
+    pub restore_pins: bool,
+    pub retention: Limits,
+    pub theme: Theme,
+    pub backdrop: Backdrop,
+    pub start_with_windows: bool,
+    pub check_updates_at_start: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            keys: KeyTable::defaults(),
+            windows_key_takeover: true,
+            screenshot_after: ScreenshotAfter::Annotate,
+            folder_copy: FolderCopy {
+                mode: FolderCopyMode::All,
+                screenshots_folder: None,
+                recordings_folder: None,
+                filename_template: "{yyyy}-{MM}-{dd} {HH}.{mm}.{ss} {program}".into(),
+            },
+            picture_format: PictureFormat::Png,
+            picture_encoding: PictureEncoding::EncoderDefault,
+            picture_quality: None,
+            presets: Vec::new(),
+            recording: RecordingSettings::default(),
+            silent_recording_stop: false,
+            exclude_pins: true,
+            restore_pins: false,
+            retention: Limits::new(90, 20_000_000_000, 1, DAY_MS),
+            theme: Theme::System,
+            backdrop: Backdrop::Acrylic,
+            start_with_windows: true,
+            check_updates_at_start: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Resolve the inherited screenshot action at dispatch time.
+    pub const fn resolve_after(&self, after: After) -> After {
+        self.screenshot_after.resolve(after)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_inherited_after() {
+        let settings = Settings::default();
+        assert!(settings.windows_key_takeover);
+        assert!(settings.start_with_windows);
+        assert_eq!(settings.keys.len(), 4);
+        assert!(settings.keys.check().is_empty());
+        assert_eq!(
+            settings.screenshot_after.resolve(After::AsSetting),
+            After::Annotate
+        );
+        assert_eq!(
+            settings.screenshot_after.resolve(After::Quiet),
+            After::Quiet
+        );
+        assert_eq!(settings.recording, RecordingSettings::default());
+        assert_eq!(settings.retention.max_age_days, 90);
+        assert_eq!(settings.retention.unused_age_days, 1);
+    }
+}
