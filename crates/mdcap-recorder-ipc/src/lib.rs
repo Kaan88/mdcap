@@ -489,6 +489,100 @@ fn creation_time(process: HANDLE) -> io::Result<u64> {
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
+/// The recorder's identity, published for as long as the recorder lives.
+///
+/// A named, read-only shared memory block beside the singleton (`<mutex name>-identity`)
+/// holding the recorder's process id and creation time. It lets the tray learn which process
+/// the recorder is when the recorder's pipe does not accept, without searching processes by
+/// name. The block is a kernel object: it disappears with the recorder, so it can never be
+/// stale. A reader must still verify the process (id, creation time, executable) before
+/// acting on it.
+pub struct RecorderIdentity(#[allow(dead_code)] Handle);
+
+fn identity_name(mutex_name: &str) -> Vec<u16> {
+    wide(&format!("{mutex_name}-identity"))
+}
+
+/// Publish this process as the recorder of `mutex_name`. Keep the value for the whole run.
+pub fn publish_recorder_identity(mutex_name: &str) -> io::Result<RecorderIdentity> {
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+    };
+    let (pid, created) = process_identity()?;
+    let name = identity_name(mutex_name);
+    // SAFETY: a pagefile-backed mapping of 16 bytes; the name outlives the call.
+    let mapping = Handle(
+        unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                16,
+                PCWSTR(name.as_ptr()),
+            )
+        }
+        .map_err(os_error)?,
+    );
+    // SAFETY: reads this thread's last error, set by CreateFileMappingW.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "another process publishes the recorder identity",
+        ));
+    }
+    // SAFETY: maps the 16 bytes just created; the view is unmapped before returning.
+    let view = unsafe { MapViewOfFile(mapping.0, FILE_MAP_WRITE, 0, 0, 16) };
+    if view.Value.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..4].copy_from_slice(&pid.to_le_bytes());
+    bytes[8..].copy_from_slice(&created.to_le_bytes());
+    // SAFETY: the view is 16 writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), view.Value.cast::<u8>(), 16);
+        let _ = UnmapViewOfFile(view);
+    }
+    Ok(RecorderIdentity(mapping))
+}
+
+/// The identity the recorder of `mutex_name` published; `None` when no recorder publishes
+/// one. This is a claim, not a proof: verify the process before acting on it.
+pub fn published_recorder_identity(mutex_name: &str) -> io::Result<Option<(u32, u64)>> {
+    use windows::Win32::System::Memory::{
+        FILE_MAP_READ, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+    };
+    let name = identity_name(mutex_name);
+    // SAFETY: opens an existing named mapping read-only; the handle is owned locally.
+    let mapping = match unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())) }
+    {
+        Ok(handle) => Handle(handle),
+        Err(error) => {
+            let error = os_error(error);
+            return match error.kind() {
+                io::ErrorKind::NotFound => Ok(None),
+                _ => Err(error),
+            };
+        }
+    };
+    // SAFETY: maps 16 readable bytes of the mapping; unmapped before returning.
+    let view = unsafe { MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, 16) };
+    if view.Value.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut bytes = [0u8; 16];
+    // SAFETY: the view is at least 16 readable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(view.Value.cast::<u8>(), bytes.as_mut_ptr(), 16);
+        let _ = UnmapViewOfFile(view);
+    }
+    let pid = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+    let created = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    Ok((pid != 0).then_some((pid, created)))
+}
+
 /// This process's identity: its id and creation time (100 ns since 1601).
 pub fn process_identity() -> io::Result<(u32, u64)> {
     // SAFETY: the pseudo handle needs no closing.
@@ -1529,5 +1623,30 @@ mod tests {
         let identity = process_identity_of(child.id()).unwrap();
         assert!(child.wait().unwrap().success());
         assert!(!process_identity_is_alive(identity));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn the_published_identity_is_this_process_and_goes_with_its_owner() {
+        let name = format!(r"Local\mdcap-identity-test-{}", std::process::id());
+        assert_eq!(published_recorder_identity(&name).unwrap(), None);
+        let published = publish_recorder_identity(&name).unwrap();
+        assert_eq!(
+            published_recorder_identity(&name).unwrap(),
+            Some(process_identity().unwrap())
+        );
+        // A second publisher under the same name is refused: the first one stays the truth.
+        assert!(publish_recorder_identity(&name).is_err());
+        assert_eq!(
+            published_recorder_identity(&name).unwrap(),
+            Some(process_identity().unwrap())
+        );
+        // It is a kernel object: gone with its owner, never stale.
+        drop(published);
+        assert_eq!(published_recorder_identity(&name).unwrap(), None);
     }
 }

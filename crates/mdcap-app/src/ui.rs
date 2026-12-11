@@ -2268,11 +2268,23 @@ impl Shell {
     fn repair_note(result: &Result<mdcap_library::Repair, String>) -> Option<String> {
         match result {
             Ok(mdcap_library::Repair::Clean) => None,
-            Ok(mdcap_library::Repair::Repaired { backup, dropped }) => Some(format!(
-                "Library repaired: {dropped} damaged journal records removed. The journal as \
-                 it was is kept as {}.",
-                backup.file_name().unwrap_or_default().to_string_lossy()
-            )),
+            Ok(mdcap_library::Repair::Repaired {
+                backup,
+                dropped,
+                kept_deleted,
+            }) => {
+                // A damaged deletion is never undone by a repair: say that it was kept.
+                let deleted = match kept_deleted.len() {
+                    0 => String::new(),
+                    1 => String::from(" 1 capture whose deletion was damaged stays deleted."),
+                    n => format!(" {n} captures whose deletion was damaged stay deleted."),
+                };
+                Some(format!(
+                    "Library repaired: {dropped} damaged journal records removed.{deleted} \
+                     The journal as it was is kept as {}.",
+                    backup.file_name().unwrap_or_default().to_string_lossy()
+                ))
+            }
             Err(error) => Some(format!("The library was not changed: {error}")),
         }
     }
@@ -5716,8 +5728,17 @@ pub(crate) mod tests {
         let note = Shell::repair_note(&Ok(Repair::Repaired {
             backup: PathBuf::from("C:\\lib\\journal-damaged-7.txt"),
             dropped: 2,
+            kept_deleted: vec![],
         }))
         .unwrap();
+        assert!(!note.contains("deleted"));
+        let kept = Shell::repair_note(&Ok(Repair::Repaired {
+            backup: PathBuf::from("C:\\lib\\journal-damaged-7.txt"),
+            dropped: 2,
+            kept_deleted: vec![CaptureId::new(1, 0)],
+        }))
+        .unwrap();
+        assert!(kept.contains("1 capture whose deletion was damaged stays deleted."));
         assert!(note.starts_with("Library repaired: 2 damaged journal records removed."));
         assert!(note.contains("journal-damaged-7.txt") && !note.contains("C:\\lib"));
         let note = Shell::repair_note(&Err("locked".into())).unwrap();

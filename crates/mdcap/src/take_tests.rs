@@ -252,7 +252,7 @@ fn a_waiting_stop_dies_with_its_pick_and_never_reaches_the_next_one() {
     take.picker_sent(2);
     assert!(take.picker_armed(2, armed(1, 5, 9, 9)).is_empty());
     assert!(take.picker_accepting(2, armed(1, 5, 9, 9)).is_empty());
-    assert_eq!(take.tick(u64::MAX, true, false, None), Vec::new());
+    assert_eq!(take.tick(u64::MAX, true, false), Vec::new());
 }
 
 #[test]
@@ -261,16 +261,13 @@ fn an_unanswered_stop_becomes_one_notice() {
     take.press(shot(), no_recorder(), 0);
     take.picker_sent(1);
     take.press(shot(), env(None), 10);
-    assert!(
-        take.tick(10 + STOP_WAIT_MS - 1, true, false, None)
-            .is_empty()
-    );
+    assert!(take.tick(10 + STOP_WAIT_MS - 1, true, false).is_empty());
     // Nothing is recording: the notice is about the picker, not about a recording.
     assert_eq!(
-        take.tick(10 + STOP_WAIT_MS, true, false, None),
+        take.tick(10 + STOP_WAIT_MS, true, false),
         vec![Effect::Notice(PICK_CANCEL_FAILED)]
     );
-    assert!(take.tick(u64::MAX, true, false, None).is_empty());
+    assert!(take.tick(u64::MAX, true, false).is_empty());
     assert!(matches!(take, Take::Picking { stop: None, .. }));
 }
 
@@ -436,9 +433,9 @@ fn a_press_on_an_unknown_recorder_becomes_stop_or_start_once_it_answers() {
     // It never answers but is alive: a notice, and the next press asks again.
     let mut take = Take::Idle;
     take.press(shot(), env(None), 0);
-    assert!(take.tick(PROBE_WAIT_MS - 1, true, false, None).is_empty());
+    assert!(take.tick(PROBE_WAIT_MS - 1, true, false).is_empty());
     assert_eq!(
-        take.tick(PROBE_WAIT_MS, true, false, None),
+        take.tick(PROBE_WAIT_MS, true, false),
         vec![Effect::Notice(UNREACHABLE)]
     );
     assert_eq!(take, Take::Idle);
@@ -1012,7 +1009,7 @@ impl World {
         }
         let exists = self.recorder.is_some();
         let busy = self.standby_busy();
-        let effects = self.view.take_mut().tick(self.now, exists, busy, None);
+        let effects = self.view.take_mut().tick(self.now, exists, busy);
         self.run(effects, false);
     }
 
@@ -1308,7 +1305,7 @@ fn a_second_press_in_an_open_picker_cancels_the_picker() {
     // It obeys: nothing is outstanding and nothing is said later.
     assert!(take.picker_ended(3));
     assert_eq!(take, Take::Idle);
-    assert!(take.tick(u64::MAX, false, false, None).is_empty());
+    assert!(take.tick(u64::MAX, false, false).is_empty());
     // Pressed while the pick still waits for its child: cancelled the moment it is sent.
     let mut take = Take::Idle;
     take.press(shot(), no_recorder(), 0);
@@ -1412,11 +1409,30 @@ fn a_silent_recorder_found_by_a_press_becomes_a_take_that_can_be_ended() {
     // The watcher connected to a recorder process that never answered.
     let mut take = Take::Idle;
     take.press(shot(), env(None), 0);
+    // The watcher is still inside its retry budget when the backstop passes: a recorder that
+    // is merely slow is not offered for ending, whatever process the watcher reached.
+    let mut slow = take.clone();
     assert_eq!(
-        take.tick(PROBE_WAIT_MS, true, false, Some(process(9))),
+        slow.tick(PROBE_WAIT_MS, true, false),
+        vec![Effect::Notice(UNREACHABLE)]
+    );
+    assert_eq!(slow.end_offer(), None);
+    // The watcher's episode settled without an answer from a verified process: now it is.
+    assert_eq!(
+        take.unreachable(true, false, Some(process(9))),
         vec![Effect::Notice(UNRESPONSIVE)]
     );
     assert_eq!(take.end_offer(), Some(process(9)));
+    // Settled with no process that could be verified: the notice says how to end it by hand.
+    let mut unknown = Take::Idle;
+    unknown.press(shot(), env(None), 0);
+    assert_eq!(
+        unknown.unreachable(true, false, None),
+        vec![Effect::Notice(UNREACHABLE)]
+    );
+    assert!(UNREACHABLE.contains("Task Manager") && UNREACHABLE.contains("record"));
+    assert!(UNREACHABLE.encode_utf16().count() <= 255);
+    assert!(UNRESPONSIVE.encode_utf16().count() <= 255);
     assert_ne!(take.action(env(None)), RecordAction::Start);
     // It answers after all, at rest: Record is free again.
     let idle = status(1, 2, Phase::Idle, None);

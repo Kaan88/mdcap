@@ -116,9 +116,16 @@ impl RecordingView {
         self.peer = Some(process);
     }
 
-    /// The recorder process the watcher last connected to.
+    /// The recorder process the watcher connected to in the attachment episode that is
+    /// running or has just settled.
     pub fn peer(&self) -> Option<ProcessIdentity> {
         self.peer
+    }
+
+    /// An attachment episode is over and its outcome was acted on: what it reached says
+    /// nothing about the next one.
+    pub fn episode_over(&mut self) {
+        self.peer = None;
     }
 
     /// A picker ended (`end` says whether it was ours). The snapshot already held is read
@@ -492,6 +499,8 @@ impl RecordingView {
 
     /// The watch connection dropped; the watcher is reconnecting.
     pub fn disconnect(&mut self) {
+        // The next attachment episode starts with no peer of its own yet.
+        self.peer = None;
         self.last_draw_ms = None;
         if self.active() {
             self.contact = Contact::Interrupted;

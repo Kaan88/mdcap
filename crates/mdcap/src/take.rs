@@ -56,13 +56,16 @@ use crate::standby::{ChildId, Shot};
 
 /// How long a Stop may wait for its take's identity before the user is told it failed.
 pub const STOP_WAIT_MS: u64 = 12_000;
-/// How long a press may wait for the recorder to say what it is doing.
-pub const PROBE_WAIT_MS: u64 = 6_000;
+/// How long a press may wait for the recorder to say what it is doing. The watcher reports
+/// the end of every attachment episode well inside this (three attempts of at most about
+/// six seconds each), so this is only the backstop for a watcher that reports nothing.
+pub const PROBE_WAIT_MS: u64 = 30_000;
 
 /// The notice when a Stop could not be delivered.
 pub const STOP_FAILED: &str = "Could not stop the recording.";
-/// The notice when a recorder process exists but does not answer.
-pub const UNREACHABLE: &str = "Could not reach the recorder. A recording may still be active.";
+/// The notice when a recorder process exists, does not answer, and could not be identified,
+/// so the tray cannot offer to end it.
+pub const UNREACHABLE: &str = "Could not reach the recorder. A recording may still be active. If it does not end, end the mdcap-app.exe process whose command line starts with \"record\" in Task Manager (Details).";
 /// The notice when a verified recorder process is alive but does not answer. The tray menu
 /// then offers "End recording".
 pub const UNRESPONSIVE: &str = "The recorder is not responding. To end it, choose End recording in the mdcap tray menu. What it recorded so far is kept.";
@@ -926,16 +929,15 @@ impl Take {
     }
 
     /// A deadline may have passed.
-    pub fn tick(
-        &mut self,
-        now_ms: u64,
-        recorder_exists: bool,
-        standby_busy: bool,
-        peer: Option<ProcessIdentity>,
-    ) -> Vec<Effect> {
+    ///
+    /// The probing backstop never marks a recorder unresponsive: that needs the watcher to
+    /// have used up its whole retry budget on a verified process, which only its settled
+    /// episode ([`Take::unreachable`] with a peer) can say. A recorder that is merely slow to
+    /// answer is never offered for ending.
+    pub fn tick(&mut self, now_ms: u64, recorder_exists: bool, standby_busy: bool) -> Vec<Effect> {
         match self {
             Take::Probing { deadline, .. } if now_ms >= *deadline => {
-                self.unreachable(recorder_exists, standby_busy, peer)
+                self.unreachable(recorder_exists, standby_busy, None)
             }
             // The picker was told to cancel and neither ended nor armed.
             Take::Picking { stop, .. } if stop.is_some_and(|deadline| now_ms >= deadline) => {

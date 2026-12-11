@@ -295,8 +295,11 @@ struct App {
     /// The earliest moment the next queued editor is started, so that the one started before
     /// it owns the window by then and the later request is the one left selected.
     next_editor_at: u64,
-    /// The recorder process the user asked to end. Recovery runs once it is gone.
+    /// The recorder process the user asked to end, until the probe finds it gone.
     ending: Option<mdcap_proto::recording::ProcessIdentity>,
+    /// A recorder was ended and the recovery run promised for it has not been armed yet
+    /// (another run was under way). Tried again on every service step.
+    recovery_due: bool,
     balloons: Balloons,
     /// Whether the restart notice for a role of another build was already shown.
     version_noticed: bool,
@@ -399,6 +402,7 @@ impl Resident {
             pending_editors: VecDeque::new(),
             next_editor_at: 0,
             ending: None,
+            recovery_due: false,
             balloons: Balloons::default(),
             version_noticed: false,
             editor_block_noticed: false,
@@ -668,8 +672,20 @@ impl App {
         }
     }
 
+    /// Run the recovery promised for a recorder the user ended. The promise is kept until a
+    /// run is armed: while another recovery run is under way (it may already be past that
+    /// take) this does nothing, and it is called again when that run has ended.
+    fn recover_ended(&mut self) {
+        if self.recovery_due && self.recovery.rearm() {
+            self.recovery_due = false;
+            self.log.line("recording recovery: run for the ended recorder");
+            self.start_recovery();
+        }
+    }
+
     fn poll_recovery(&mut self) {
         let mut update = self.recovery.poll();
+        self.recover_ended();
         if let Some(pid) = update.started {
             self.log
                 .line(&format!("recording recovery: started pid {pid}"));
@@ -1105,6 +1121,7 @@ impl App {
                     let busy = self.standby.capture_pending();
                     let peer = self.silent_peer();
                     self.change_take(|a| a.recording.take_mut().unreachable(exists, busy, peer));
+                    self.recording.episode_over();
                 }
                 super::recording::Event::ContactLost { stop_undelivered } => {
                     self.change_take(|a| {
@@ -1211,12 +1228,25 @@ impl App {
         }
     }
 
-    /// The recorder process the watcher reached, if it is still alive. Used only when that
-    /// recorder gave no answer.
+    /// The recorder process of an attachment episode that got no answer, if it is alive:
+    /// the one the watcher connected to in that episode, or, when the pipe did not even
+    /// accept, the one the recorder itself published beside its singleton. Either is only a
+    /// candidate; ending it verifies creation time and executable on the process itself.
     fn silent_peer(&self) -> Option<mdcap_proto::recording::ProcessIdentity> {
-        self.recording.peer().filter(|process| {
+        let published = || {
+            let (mutex, _) = mdcap_recorder_ipc::recorder_names(self.instance.as_deref()).ok()?;
+            let (pid, created_at) = mdcap_recorder_ipc::published_recorder_identity(&mutex)
+                .ok()
+                .flatten()?;
+            Some(mdcap_proto::recording::ProcessIdentity { pid, created_at })
+        };
+        let alive = |process: &mdcap_proto::recording::ProcessIdentity| {
             mdcap_recorder_ipc::process_identity_is_alive((process.pid, process.created_at))
-        })
+        };
+        self.recording
+            .peer()
+            .filter(alive)
+            .or_else(|| published().filter(alive))
     }
 
     /// A Stop got no answer from the recorder. If the take's recorder process is known and
@@ -1244,12 +1274,15 @@ impl App {
             self.log.line("record: end recording skipped; the recorder answered or is gone");
             return;
         }
-        let image = APP_IMAGE.with(|image| image.borrow().clone());
-        match super::single::terminate_identified(
-            offered.pid,
-            offered.created_at,
-            image.as_deref(),
-        ) {
+        // The recorder is always the configured app executable, whatever its file name: the
+        // process must be running exactly that file, or nothing is ended.
+        let Some(image) = super::single::app_image_path(&self.app) else {
+            self.log
+                .line("record: cannot resolve the app executable; the recorder was not ended");
+            self.recording_notice("Could not end the recorder. Details are in the log.");
+            return;
+        };
+        match super::single::terminate_identified(offered.pid, offered.created_at, Some(&image)) {
             Ok(()) => {
                 self.log.line(&format!("record: ended recorder pid {}", offered.pid));
                 self.ending = Some(offered);
@@ -1503,9 +1536,8 @@ impl App {
         // not at the next start.
         if self.ending.is_some() && !self.recording.take().is_live() {
             self.ending = None;
-            if self.recovery.rearm() {
-                self.start_recovery();
-            }
+            self.recovery_due = self.recovery.enabled();
+            self.recover_ended();
         }
     }
 
@@ -1531,8 +1563,7 @@ impl App {
         {
             let exists = !recorder_stopped(self.instance.as_deref());
             let busy = self.standby.capture_pending();
-            let peer = self.silent_peer();
-            self.change_take(|a| a.recording.take_mut().tick(now, exists, busy, peer));
+            self.change_take(|a| a.recording.take_mut().tick(now, exists, busy));
         }
         // A take the resident cannot see is asked after, not waited out.
         if self.recording.outstanding() && self.recording.snapshot().is_none() {
@@ -2416,6 +2447,7 @@ mod tests {
             pending_editors: VecDeque::new(),
             next_editor_at: 0,
             ending: None,
+            recovery_due: false,
             balloons: Balloons::default(),
             version_noticed: false,
             editor_block_noticed: false,
@@ -2657,7 +2689,22 @@ mod tests {
             process,
             sequence: 1,
         };
+        // The offer is for this identity, but the process is not the configured app
+        // executable: nothing is ended, even with the right pid and creation time.
         let edge = app.record_edge();
+        app.recording.press(record_shot(), edge, 0);
+        app.recording.take_mut().picker_sent(7);
+        app.recording.take_mut().picker_armed(7, armed);
+        app.recording.take_mut().picker_accepting(7, armed);
+        app.recording.take_mut().mark_unresponsive();
+        for wrong in [PathBuf::new(), PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe")] {
+            app.app = wrong;
+            app.end_recording(process);
+            assert!(app.ending.is_none());
+            assert!(!app.child(1).unwrap().has_exited());
+        }
+        app.app = std::env::current_exe().unwrap();
+        *app.recording.take_mut() = Take::Idle;
         app.recording.press(record_shot(), edge, 0);
         app.recording.take_mut().picker_sent(7);
         app.recording.take_mut().picker_armed(7, armed);
@@ -2679,6 +2726,55 @@ mod tests {
         app.end_recording(process);
         assert_eq!(app.ending, Some(process));
         assert!(app.child(1).unwrap().close_and_wait(5_000));
+    }
+
+    #[test]
+    fn recovery_for_an_ended_recorder_waits_out_a_run_in_flight() {
+        let mut app = ready_standby();
+        app.recovery = StartupRecovery::new(None, None);
+        // A recovery run is under way when the ended recorder is found gone.
+        let worker = sleeping_child(&app.job);
+        app.recovery.track_test_worker(worker);
+        app.recovery_due = true;
+        app.recover_ended();
+        assert!(app.recovery_due, "the promised recovery was dropped");
+        // Service steps while it runs change nothing.
+        app.poll_recovery();
+        assert!(app.recovery_due);
+        // The run ends (its input closes, it exits); the next step arms and starts ours.
+        app.recovery.acknowledge().unwrap();
+        let deadline = now_ms() + 5_000;
+        while app.recovery_due {
+            assert!(now_ms() < deadline, "recovery was never run for the ended recorder");
+            app.poll_recovery();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.recovery.running());
+    }
+
+    #[test]
+    fn a_silent_recorder_is_identified_by_what_it_published_when_no_pipe_answered() {
+        let mut app = ready_standby();
+        app.instance = Some(format!("silent-peer-{}", std::process::id()));
+        assert_eq!(app.silent_peer(), None);
+        let (mutex, _) = mdcap_recorder_ipc::recorder_names(app.instance.as_deref()).unwrap();
+        let published = mdcap_recorder_ipc::publish_recorder_identity(&mutex).unwrap();
+        let (pid, created_at) = mdcap_recorder_ipc::process_identity().unwrap();
+        let me = mdcap_proto::recording::ProcessIdentity { pid, created_at };
+        assert_eq!(app.silent_peer(), Some(me));
+        // What the watcher reached in this episode comes first, and only while it is alive.
+        let gone = mdcap_proto::recording::ProcessIdentity {
+            pid,
+            created_at: created_at + 1,
+        };
+        app.recording.attached(gone);
+        assert_eq!(app.silent_peer(), Some(me));
+        // The episode is over: its peer says nothing about the next one.
+        assert_eq!(app.recording.peer(), Some(gone));
+        app.recording.episode_over();
+        assert_eq!(app.recording.peer(), None);
+        drop(published);
+        assert_eq!(app.silent_peer(), None);
     }
 
     #[test]

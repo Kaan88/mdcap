@@ -782,18 +782,49 @@ fn damaged_pixel_record(line: &str) -> Option<CaptureId> {
     CaptureId::parse(id).filter(|parsed| known && parsed.to_text() == id)
 }
 
-/// The journal without the lines that cannot be read, and nothing else changed.
+/// A damaged line that readably was the `deleted` record of one capture.
+fn damaged_deletion(line: &str) -> Option<CaptureId> {
+    damaged_pixel_record(line).filter(|_| line.starts_with("deleted\t"))
+}
+
+/// A journal with its unreadable lines taken out. See [`repair`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repaired {
+    /// The repaired journal text.
+    pub text: String,
+    /// How many unreadable lines were left out.
+    pub dropped: usize,
+    /// Captures whose `deleted` record was unreadable and was written again, oldest first.
+    /// They stay deleted.
+    pub deleted: Vec<CaptureId>,
+}
+
+/// The repair for a damaged journal.
 ///
-/// This is the repair for a damaged journal. Every readable record and every line of an
-/// unknown kind is kept byte for byte and in order, deleted captures included, so ids are
-/// never reused and a newer version's data survives. Only lines [`replay`] counts as damaged
-/// are left out. A missing or damaged version line is replaced by this version's. Replaying
-/// the result gives the same captures as replaying `text`, with no damage.
+/// Every readable record and every line of an unknown kind is kept byte for byte and in
+/// order, deleted captures included, so ids are never reused and a newer version's data
+/// survives. Lines [`replay`] counts as damaged are left out, with one exception: a damaged
+/// line that readably was the `deleted` record of a capture is replaced by a whole `deleted`
+/// record for it. The user asked for that capture to be deleted; leaving the line out would
+/// bring the capture back, so it stays deleted and the caller says so. A missing or damaged
+/// version line is replaced by this version's.
+///
+/// Replaying the result gives the same captures as replaying `text`, minus the captures in
+/// `deleted`, with no damage.
 ///
 /// It is deliberately not [`compact`]: compaction rewrites every record and forgets deleted
 /// ids, which is more than a repair needs to risk.
-pub fn without_damage(text: &str) -> String {
-    let mut repaired = String::with_capacity(text.len());
+pub fn repair(text: &str) -> Repaired {
+    let alive: HashSet<CaptureId> = replay(text)
+        .captures
+        .iter()
+        .map(|capture| capture.id)
+        .collect();
+    let mut repaired = Repaired {
+        text: String::with_capacity(text.len()),
+        dropped: 0,
+        deleted: Vec::new(),
+    };
     let mut first_line = true;
     for raw in text.lines() {
         if raw.trim().is_empty() {
@@ -802,18 +833,37 @@ pub fn without_damage(text: &str) -> String {
         let line = raw.trim_end_matches('\r');
         if std::mem::take(&mut first_line) {
             if header_version(raw).is_some() {
-                repaired.push_str(line);
-                repaired.push('\n');
+                repaired.text.push_str(line);
+                repaired.text.push('\n');
                 continue;
             }
-            repaired.push_str(&header());
+            repaired.text.push_str(&header());
         }
-        if matches!(decode_line(raw), Ok(_) | Err(LineError::UnknownKind(_))) {
-            repaired.push_str(line);
-            repaired.push('\n');
+        match decode_line(raw) {
+            Ok(_) | Err(LineError::UnknownKind(_)) => {
+                repaired.text.push_str(line);
+                repaired.text.push('\n');
+            }
+            Err(_) => {
+                repaired.dropped += 1;
+                if let Some(id) = damaged_deletion(raw)
+                    && alive.contains(&id)
+                    && !repaired.deleted.contains(&id)
+                {
+                    repaired
+                        .text
+                        .push_str(&encode(&Record::Deleted { id, extra: vec![] }));
+                    repaired.deleted.push(id);
+                }
+            }
         }
     }
     repaired
+}
+
+/// The text of [`repair`].
+pub fn without_damage(text: &str) -> String {
+    repair(text).text
 }
 
 /// The shortest journal that replays to the same captures, version line included.

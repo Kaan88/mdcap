@@ -1,6 +1,7 @@
 use super::{
     CaptureKind, Finished, LineError, Record, VERSION, compact, decode_line, encode, header,
-    header_version, needs_newline_before_append, replay, with_checksum, without_damage,
+    header_version, needs_newline_before_append, repair, replay, with_checksum,
+    without_damage,
 };
 use crate::ids::CaptureId;
 use std::collections::HashSet;
@@ -794,6 +795,53 @@ fn repair_drops_only_the_unreadable_lines_and_keeps_deleted_ids() {
     let headless = without_damage(&encode(&created(1, CaptureKind::Screenshot)));
     assert_eq!(replay(&headless).version, Some(VERSION));
     assert_eq!(replay(&headless).captures.len(), 1);
+}
+
+#[test]
+fn a_damaged_deletion_never_brings_the_capture_back() {
+    let deleted = encode(&Record::Deleted {
+        id: id(1),
+        extra: vec![],
+    });
+    // Torn after the id's tab: readably the deletion of capture 1.
+    let torn = after_id(&deleted);
+    let text = format!(
+        "{}{}{}{torn}\n{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&created(3, CaptureKind::Screenshot)),
+    );
+    // Before the repair the capture is still listed (and marked uncertain).
+    let before = replay(&text);
+    assert!(before.captures.iter().any(|capture| capture.id == id(1)));
+    assert!(before.uncertain.contains(&id(1)));
+    let fixed = repair(&text);
+    assert_eq!(fixed.dropped, 1);
+    assert_eq!(fixed.deleted, vec![id(1)]);
+    let after = replay(&fixed.text);
+    assert_eq!(after.damaged, 0);
+    // The repair must not resurrect it: it is deleted, its id stays used, the others stay.
+    let ids: Vec<_> = after.captures.iter().map(|capture| capture.id).collect();
+    assert_eq!(ids, vec![id(3), id(2)]);
+    assert_eq!(after.highest_id, Some(id(3)));
+    assert!(fixed.text.contains(deleted.as_str()));
+    // A torn deletion of a capture that is already gone, or of an id that never existed,
+    // adds nothing; a torn `used` record is only left out.
+    let used_line = encode(&used(2, &["selection=0,0,1,1"]));
+    let more = format!(
+        "{}{torn}\n{}\n{}\n",
+        fixed.text,
+        after_id(&encode(&Record::Deleted {
+            id: id(9),
+            extra: vec![],
+        })),
+        after_id(&used_line),
+    );
+    let again = repair(&more);
+    assert_eq!(again.dropped, 3);
+    assert!(again.deleted.is_empty());
+    assert_eq!(again.text, fixed.text);
 }
 
 /// A record torn right after its id's tab: the word and the whole id are readable.

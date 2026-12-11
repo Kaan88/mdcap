@@ -78,14 +78,23 @@ impl StartupRecovery {
         self.worker = Some((child, crate::recovery::Batch::default()));
     }
 
-    /// Arm one more run, for a recorder that was ended without closing its take. Nothing
-    /// happens while a run is under way; whether a run was armed.
+    /// Arm one more run, for a recorder that was ended without closing its take. Whether a
+    /// run that has not started yet is armed afterwards. `false` while a run is under way
+    /// (it may already be past the take; ask again when it has ended) and for a
+    /// configuration that never runs recovery.
     pub fn rearm(&mut self) -> bool {
-        if self.running() || self.args.is_some() {
+        if self.running() {
             return false;
         }
-        self.args = self.template.clone();
+        if self.args.is_none() {
+            self.args = self.template.clone();
+        }
         self.args.is_some()
+    }
+
+    /// Whether this configuration runs recovery at all.
+    pub fn enabled(&self) -> bool {
+        self.template.is_some()
     }
 
     #[cfg(test)]
@@ -191,17 +200,18 @@ mod rearm_tests {
     #[test]
     fn recovery_can_be_armed_again_only_when_it_is_neither_armed_nor_running() {
         let mut recovery = StartupRecovery::new(None, None);
-        // The first run is still armed: nothing to add.
+        // The first run is still armed: it will run after the recorder ended, so it counts.
         assert!(recovery.armed());
-        assert!(!recovery.rearm());
-        // It ran and is over (its arguments were taken): one more run can be armed, once.
+        assert!(recovery.rearm());
+        // It ran and is over (its arguments were taken): one more run is armed.
         recovery.args = None;
         assert!(recovery.rearm());
         assert!(recovery.armed());
-        assert!(!recovery.rearm());
+        assert!(recovery.enabled());
         // A configuration that never runs recovery cannot be armed either.
         let mut none = StartupRecovery::new(Some("only-instance".into()), None);
         assert!(!none.armed());
         assert!(!none.rearm());
+        assert!(!none.enabled());
     }
 }

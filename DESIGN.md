@@ -890,7 +890,11 @@ times a second for the first two seconds, then once a second), and at most five 
 resident that does not answer. The endpoint name is a fixed FNV-1a hash, the same in every
 build. A killed window's `main-window-<pid>.txt` is removed by the next window that starts.
 Its image-space transform is shared by the raster and future annotation objects. The grid, settings,
-annotation objects and crop-edit controls below describe later work.
+annotation objects and crop-edit controls below describe later work. A repair stages its
+temporary files in the library's `tmp` directory (dead ones there are removed by file identity
+once a minute old), reuses the backup of an earlier failed attempt on the same journal, and
+never brings a capture back: a damaged deletion record is written again and the title bar says
+the capture stays deleted.
 
 ```
 +--------------------------------------------------------------+
@@ -1002,8 +1006,14 @@ notice with nothing recording. A Stop for a take whose recorder process was repl
 one is obsolete at once. If a known recorder process stays alive without answering a Stop or a
 question, `Live` is marked unresponsive, the notice says so, and only then the tray menu offers
 **End recording**: after a confirmation the resident ends that process by its verified identity
-(process id, creation time and executable, checked on the handle it terminates), runs recording
-recovery once the process is gone, and offers the recovered clip. Editors that wait for the desktop
+(process id, creation time and the configured app executable, checked on the handle it
+terminates), runs recording recovery once the process is gone (after a recovery run already under
+way has ended), and offers the recovered clip. The process is the one the watcher connected to in
+the attachment episode that went unanswered, or, when the pipe did not accept at all, the one the
+recorder publishes in a named shared-memory block beside its singleton (it disappears with the
+recorder, so it is never stale). A recorder is marked unresponsive only when the watcher has used
+up its whole retry budget, never because it is slow. With no process that can be verified, the
+notice says how to end the recorder in Task Manager instead. Editors that wait for the desktop
 are queued, not replaced, and started one at a time. An editor may open exactly when Record would
 start. The model reads no clock and
 does no I/O; it is tested against a simulated recorder whose snapshots and picker lines arrive
