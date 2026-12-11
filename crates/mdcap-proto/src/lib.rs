@@ -94,13 +94,6 @@ pub enum ToChild {
         /// The counter reading at the moment the hotkey arrived.
         hotkey_qpc: u64,
     },
-    /// A capture whose profile has already had a settings file. Its absence
-    /// is transient and must not authorize a default external folder.
-    ShotWithSettings {
-        mode: Mode,
-        after: After,
-        hotkey_qpc: u64,
-    },
     /// Leave without doing anything: the resident is quitting, or replacing the standby child.
     Quit,
     /// Cancel the recording picker this child is showing, as Escape would. Sent after a
@@ -232,15 +225,6 @@ impl ToChild {
                 escape(&mode.to_text()),
                 after.to_text()
             ),
-            ToChild::ShotWithSettings {
-                mode,
-                after,
-                hotkey_qpc,
-            } => format!(
-                "{VERSION}\tshot\t{}\t{}\t{hotkey_qpc}\tsettings-present\n",
-                escape(&mode.to_text()),
-                after.to_text()
-            ),
             ToChild::Quit => format!("{VERSION}\tquit\n"),
             ToChild::Cancel => format!("{VERSION}\tcancel\n"),
         }
@@ -253,25 +237,11 @@ impl ToChild {
     pub fn decode(line: &str) -> Result<ToChild, ProtoError> {
         let fields = open(line)?;
         match word(&fields)? {
-            "shot" => {
-                let mode = mode_at(&fields, 1)?;
-                let after = after_at(&fields, 2)?;
-                let hotkey_qpc = whole_number(&fields, 3, "hotkey_qpc")?;
-                Ok(if fields.get(4) == Some(&"settings-present") {
-                    ToChild::ShotWithSettings {
-                        mode,
-                        after,
-                        hotkey_qpc,
-                    }
-                } else {
-                    ToChild::Shot {
-                        mode,
-                        after,
-                        hotkey_qpc,
-                    }
-                })
-            }
-
+            "shot" => Ok(ToChild::Shot {
+                mode: mode_at(&fields, 1)?,
+                after: after_at(&fields, 2)?,
+                hotkey_qpc: whole_number(&fields, 3, "hotkey_qpc")?,
+            }),
             "quit" => Ok(ToChild::Quit),
             "cancel" => Ok(ToChild::Cancel),
             other => Err(ProtoError::UnknownMessage(String::from(other))),

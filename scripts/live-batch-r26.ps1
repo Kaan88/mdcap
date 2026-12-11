@@ -55,12 +55,13 @@ function Invoke-SettingsRegistryAcceptance {
         Set-StageOutcome REVIEW 'Quit the resident before running the journalled Windows registry check.'
         return
     }
-    $entry = [pscustomobject]@{
-        Done = $false
-        Values = @(0..2 | ForEach-Object { [LiveBatchRegistry]::Read($_) })
-    }
-    $journalState | Add-Member -NotePropertyName SettingsRegistry -NotePropertyValue $entry
-    Write-BatchJournal $run $journalState
+    $save = { Write-BatchJournal $run $journalState }
+    $earlier = $journalState.PSObject.Properties['SettingsRegistry']
+    if ($earlier) { Restore-BatchSettingsRegistry $earlier.Value $save }
+    # The originals are journalled and flushed before anything is run or changed.
+    $entry = New-BatchSettingsRegistryJournal { param($index) [LiveBatchRegistry]::Read($index) }
+    $journalState | Add-Member -NotePropertyName SettingsRegistry -NotePropertyValue $entry -Force
+    & $save
 
     $originalLocal = $env:LOCALAPPDATA
     $originalRoaming = $env:APPDATA
@@ -69,25 +70,35 @@ function Invoke-SettingsRegistryAcceptance {
         $env:APPDATA = Join-Path $itemPath 'roaming'
         [IO.Directory]::CreateDirectory($env:LOCALAPPDATA) | Out-Null
         [IO.Directory]::CreateDirectory($env:APPDATA) | Out-Null
-        $resident = Join-Path $targetDir 'release\mdcap.exe'
+        $resident = [IO.Path]::GetFullPath((Join-Path $targetDir 'release\mdcap.exe'))
+        $absent = ConvertTo-BatchRegistryValue ([pscustomobject]@{ Present = $false })
+        # Each write, the script's own or one mdcap makes, is journalled with what it may
+        # leave before it happens.
+        Add-BatchSettingsRegistryIntent $entry 0 @($absent) $save
         [LiveBatchRegistry]::Write(0, $false, 0, '')
+        Add-BatchSettingsRegistryIntent $entry 0 @(New-BatchRegistryText ('"' + $resident + '"')) $save
         Invoke-BatchCommand $resident @('--configure-startup', 'on') -TimeoutSeconds 15
-        if (!([LiveBatchRegistry]::Read(0)).Present) { throw 'mdcap did not enable start at sign-in.' }
+        $started = [LiveBatchRegistry]::Read(0)
+        $command = Get-BatchRegistryText $started
+        if ($null -eq $command -or $command.Trim('"') -ine $resident) { throw 'mdcap did not enable start at sign-in.' }
+        # The exact bytes mdcap wrote, when they differ from the prediction only in spelling.
+        Add-BatchSettingsRegistryIntent $entry 0 @($started) $save
         Invoke-BatchCommand $resident @('--configure-startup', 'off') -TimeoutSeconds 15
         if (([LiveBatchRegistry]::Read(0)).Present) { throw 'mdcap did not disable start at sign-in.' }
+        Add-BatchSettingsRegistryIntent $entry 1 @(Get-BatchTakeoverHotkeys $entry.Values[1].Original) $save
+        Add-BatchSettingsRegistryIntent $entry 2 @([pscustomobject]@{ Present = $true; Kind = 4; Bytes = 'AAAAAA==' }) $save
         Invoke-BatchCommand $resident @('--takeover') -TimeoutSeconds 15
         $keys = [LiveBatchRegistry]::Read(1)
         $print = [LiveBatchRegistry]::Read(2)
         if (!$keys.Present -or $keys.Kind -ne 1 -or !$print.Present -or $print.Kind -ne 4 -or $print.Bytes -ne 'AAAAAA==') {
             throw 'mdcap did not set the Explorer and Print Screen values.'
         }
-        $disabled = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($keys.Bytes))
+        $disabled = Get-BatchRegistryText $keys
         if (!$disabled.Contains('S') -or !$disabled.Contains('R')) { throw 'Explorer did not receive both shortcut letters.' }
+        Add-BatchSettingsRegistryIntent $entry 1 @($keys) $save
         Invoke-BatchCommand $resident @('--restore') -TimeoutSeconds 15
         for ($index = 1; $index -lt 3; $index++) {
-            $before = $entry.Values[$index]
-            $after = [LiveBatchRegistry]::Read($index)
-            if ($after.Present -ne $before.Present -or $after.Kind -ne $before.Kind -or $after.Bytes -cne $before.Bytes) {
+            if (!(Test-BatchRegistryValueEqual ([LiveBatchRegistry]::Read($index)) $entry.Values[$index].Original)) {
                 throw "mdcap did not restore Windows registry value $index."
             }
         }
@@ -95,9 +106,9 @@ function Invoke-SettingsRegistryAcceptance {
     } finally {
         $env:LOCALAPPDATA = $originalLocal
         $env:APPDATA = $originalRoaming
-        Restore-BatchSettingsRegistry $entry
-        $entry.Done = $true
-        Write-BatchJournal $run $journalState
+        # Writes only values that still hold what this row wrote, marks each one as it is
+        # settled, and throws with every conflict it kept.
+        Restore-BatchSettingsRegistry $entry $save
     }
 }
 
