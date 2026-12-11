@@ -71,7 +71,7 @@ use crate::args::Request;
 use crate::icon;
 use crate::keys::{self, Held, RowState};
 use crate::menu::{self, Command, Item, MenuState};
-use crate::take::{Effect, RecordAction};
+use crate::take::{Effect, RecordAction, Take};
 use crate::recovery::{Balloon, Balloons};
 use crate::standby::{Action, ChildId, Event, Role, Shot, Standby};
 use crate::status::Status;
@@ -96,6 +96,8 @@ const SERVICE_TIMER_MS: u32 = 50;
 const HEARTBEAT_MS: u64 = 1_000;
 /// How often a take without a snapshot asks the watcher to find the recorder again.
 const RECONTACT_MS: u64 = 5_000;
+/// The pause between two queued editor starts.
+const EDITOR_GAP_MS: u64 = 750;
 /// One-shot, armed only while a completion notice waits behind an unconfirmed balloon.
 const HELD_BALLOON_TIMER: usize = 79;
 /// The timer that closes the menu in a test.
@@ -288,7 +290,13 @@ struct App {
     instance: Option<String>,
     recovery: StartupRecovery,
     recovered: Vec<(CaptureId, String)>,
-    pending_editor: Option<Role>,
+    /// Editors waiting for the desktop to be free, oldest first.
+    pending_editors: VecDeque<Role>,
+    /// The earliest moment the next queued editor is started, so that the one started before
+    /// it owns the window by then and the later request is the one left selected.
+    next_editor_at: u64,
+    /// The recorder process the user asked to end. Recovery runs once it is gone.
+    ending: Option<mdcap_proto::recording::ProcessIdentity>,
     balloons: Balloons,
     /// Whether the restart notice for a role of another build was already shown.
     version_noticed: bool,
@@ -388,7 +396,9 @@ impl Resident {
             instance: config.instance,
             recovery,
             recovered: Vec::new(),
-            pending_editor: None,
+            pending_editors: VecDeque::new(),
+            next_editor_at: 0,
+            ending: None,
             balloons: Balloons::default(),
             version_noticed: false,
             editor_block_noticed: false,
@@ -567,28 +577,68 @@ fn service() {
 
 /// Keeps [`service`] running while a native modal loop holds the thread. Those loops dispatch
 /// this window's timers but never return to [`run_loop`].
+///
+/// Modal loops nest (a message box opened from the menu's choice, a second menu asked for
+/// while one is open), so the timer is counted: started by the first loop and stopped only
+/// when the last one has ended.
 struct ModalService(HWND);
+
+thread_local! {
+    static MODAL_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// One more modal loop runs; whether the timer must be started.
+fn modal_enter(depth: &Cell<u32>) -> bool {
+    let before = depth.get();
+    depth.set(before + 1);
+    before == 0
+}
+
+/// One modal loop ended; whether the timer must be stopped.
+fn modal_leave(depth: &Cell<u32>) -> bool {
+    let after = depth.get().saturating_sub(1);
+    depth.set(after);
+    after == 0
+}
 
 impl ModalService {
     fn start(hwnd: HWND) -> ModalService {
-        // SAFETY: a timer on our own window.
-        unsafe { SetTimer(Some(hwnd), SERVICE_TIMER, SERVICE_TIMER_MS, None) };
+        if MODAL_DEPTH.with(modal_enter) {
+            // SAFETY: a timer on our own window.
+            unsafe { SetTimer(Some(hwnd), SERVICE_TIMER, SERVICE_TIMER_MS, None) };
+        }
         ModalService(hwnd)
     }
 }
 
 impl Drop for ModalService {
     fn drop(&mut self) {
-        // SAFETY: the timer belongs to our own window.
-        let _ = unsafe { KillTimer(Some(self.0), SERVICE_TIMER) };
+        if MODAL_DEPTH.with(modal_leave) {
+            // SAFETY: the timer belongs to our own window.
+            let _ = unsafe { KillTimer(Some(self.0), SERVICE_TIMER) };
+        }
     }
+}
+
+/// Queue an editor to open once nothing is in the way. Requests for different captures are
+/// all kept, in order; a plain "open the main window" is dropped when a capture is asked
+/// for, and a capture asked for twice moves to the back.
+fn queue_editor(pending: &mut VecDeque<Role>, role: Role) {
+    if matches!(role, Role::Main) {
+        if pending.is_empty() {
+            pending.push_back(role);
+        }
+        return;
+    }
+    pending.retain(|queued| !matches!(queued, Role::Main) && *queued != role);
+    pending.push_back(role);
 }
 
 impl App {
     /// The earliest moment the loop must wake without any handle or message.
     fn deadline(&self) -> Option<u64> {
         let waiting = EDITOR_WAITERS.with_borrow(|waiters| !waiters.is_empty())
-            || self.pending_editor.is_some()
+            || !self.pending_editors.is_empty()
             || (self.recording.outstanding() && self.recording.snapshot().is_none());
         [
             self.standby.deadline(),
@@ -707,9 +757,10 @@ impl App {
                 // Anything else that ends a picker before the recorder owns a take.
                 Event::Done { child, .. } | Event::Failed(child, _) | Event::Exited(child, _) => {
                     let child = *child;
+                    let busy = self.standby.capture_pending();
                     self.change_take(|a| {
-                        a.recording.take_mut().picker_ended(child);
-                        Vec::new()
+                        a.recording
+                            .picker_over(|take| take.picker_ended(child), busy)
                     });
                 }
                 _ => {}
@@ -719,15 +770,18 @@ impl App {
             for action in self.standby.step(event, now_ms()) {
                 match action {
                     Action::Send(id, shot) => {
-                        if matches!(shot.mode, Mode::Record | Mode::RecordLastRegion) {
-                            self.recording.take_mut().picker_sent(id);
-                        }
-                        let line = ToChild::Shot {
+                        // A Stop pressed while this pick waited for its child cancels it at once.
+                        let cancel = matches!(shot.mode, Mode::Record | Mode::RecordLastRegion)
+                            && !self.recording.take_mut().picker_sent(id).is_empty();
+                        let mut line = ToChild::Shot {
                             mode: shot.mode,
                             after: shot.after,
                             hotkey_qpc: shot.qpc,
                         }
                         .encode();
+                        if cancel {
+                            line.push_str(&ToChild::Cancel.encode());
+                        }
                         let result = match self.child(id) {
                             Some(c) => c.write(&line),
                             None => Err(String::from("no such child")),
@@ -772,10 +826,7 @@ impl App {
             }
         }
         if !self.standby.capture_pending() {
-            self.change_take(|a| {
-                a.recording.take_mut().standby_idle();
-                Vec::new()
-            });
+            self.change_take(|a| a.recording.picker_over(Take::standby_idle, false));
         }
         self.schedule_recording_probe(now_ms());
     }
@@ -783,18 +834,22 @@ impl App {
     fn start_role(&mut self, role: Role) {
         if matches!(role, Role::Pin(_)) {
             self.launch_role(role);
-        } else if !matches!(role, Role::Main) || self.pending_editor.is_none() {
-            self.pending_editor = Some(role);
+        } else {
+            queue_editor(&mut self.pending_editors, role);
         }
     }
 
+    /// Start the oldest queued editor when nothing is in the way. One per step, a moment
+    /// apart: each start reaches the one main window, and the last request stays selected.
     fn open_pending_editor(&mut self) {
-        if self.pending_editor.is_none() || QUITTING.get() {
+        let now = now_ms();
+        if self.pending_editors.is_empty() || QUITTING.get() || now < self.next_editor_at {
             return;
         }
         if self.editor_question()
-            && let Some(role) = self.pending_editor.take()
+            && let Some(role) = self.pending_editors.pop_front()
         {
+            self.next_editor_at = now.saturating_add(EDITOR_GAP_MS);
             self.launch_role(role);
         }
     }
@@ -1044,29 +1099,43 @@ impl App {
                     a.recording.disconnect();
                     Vec::new()
                 }),
+                super::recording::Event::Attached(process) => self.recording.attached(process),
                 super::recording::Event::Settled => {
                     let exists = !recorder_stopped(self.instance.as_deref());
                     let busy = self.standby.capture_pending();
-                    self.change_take(|a| a.recording.take_mut().unreachable(exists, busy));
+                    let peer = self.silent_peer();
+                    self.change_take(|a| a.recording.take_mut().unreachable(exists, busy, peer));
                 }
                 super::recording::Event::ContactLost { stop_undelivered } => {
                     self.change_take(|a| {
                         a.recording.contact_lost();
                         Vec::new()
                     });
-                    self.recording_notice(if stop_undelivered {
-                        "Could not stop the recording. Recording may still be active."
+                    if stop_undelivered {
+                        self.stop_undelivered();
                     } else {
-                        "Lost contact with the recorder. Recording may still be active."
-                    });
+                        self.recording_notice(
+                            "Lost contact with the recorder. Recording may still be active.",
+                        );
+                    }
                 }
-                super::recording::Event::VersionMismatch => self.version_mismatch("the recorder"),
+                super::recording::Event::VersionMismatch => {
+                    self.log.line(&format!(
+                        "version: the recorder does not match this resident ({})",
+                        mdcap_proto::VERSION
+                    ));
+                    self.recording_notice(mdcap_proto::OTHER_BUILD_RECORDER);
+                }
                 super::recording::Event::Error(error) => {
                     self.log.line(&format!("recording: {error}"))
                 }
-                super::recording::Event::StopFailed(error) => {
-                    self.log.line(&format!("recording stop failed: {error}"));
-                    self.recording_notice(crate::take::STOP_FAILED);
+                super::recording::Event::StopFailed { detail, answered } => {
+                    self.log.line(&format!("recording stop failed: {detail}"));
+                    if answered {
+                        self.recording_notice(crate::take::STOP_FAILED);
+                    } else {
+                        self.stop_undelivered();
+                    }
                 }
                 super::recording::Event::ToggleFailed(error) => {
                     self.log.line(&format!("recording pause/resume failed: {error}"));
@@ -1097,7 +1166,13 @@ impl App {
                 Effect::Dispatch(shot) => {
                     let mode = shot.mode.to_text();
                     self.feed(Event::Hotkey(shot));
-                    self.log.line(&format!("record: pick dispatched ({mode})"));
+                    self.log.line(&pick_dispatched_line(&mode));
+                }
+                Effect::CancelPick(child) => {
+                    self.log.line(&format!("record: cancel the picker in child {child}"));
+                    if let Some(c) = self.child(child) {
+                        let _ = c.write(&ToChild::Cancel.encode());
+                    }
                 }
                 Effect::SendStop(order) => {
                     self.log.line(&format!("record: stop {:?}", order.target));
@@ -1111,7 +1186,7 @@ impl App {
                         // No watcher at all: the answer is "unreachable", now.
                         let exists = !recorder_stopped(self.instance.as_deref());
                         let busy = self.standby.capture_pending();
-                        effects.extend(self.recording.take_mut().unreachable(exists, busy));
+                        effects.extend(self.recording.take_mut().unreachable(exists, busy, None));
                     }
                 }
                 Effect::Notice(text) => self.recording_notice(text),
@@ -1133,6 +1208,57 @@ impl App {
         }
         if redraw {
             self.tray(false);
+        }
+    }
+
+    /// The recorder process the watcher reached, if it is still alive. Used only when that
+    /// recorder gave no answer.
+    fn silent_peer(&self) -> Option<mdcap_proto::recording::ProcessIdentity> {
+        self.recording.peer().filter(|process| {
+            mdcap_recorder_ipc::process_identity_is_alive((process.pid, process.created_at))
+        })
+    }
+
+    /// A Stop got no answer from the recorder. If the take's recorder process is known and
+    /// still alive it is not responding: say so, and the menu offers to end it.
+    fn stop_undelivered(&mut self) {
+        let mut unresponsive = false;
+        self.change_take(|a| {
+            let alive = a.recording.take().probe_target().flatten().is_some_and(|process| {
+                mdcap_recorder_ipc::process_identity_is_alive((process.pid, process.created_at))
+            });
+            unresponsive = alive && a.recording.take_mut().mark_unresponsive();
+            Vec::new()
+        });
+        self.recording_notice(if unresponsive {
+            crate::take::UNRESPONSIVE
+        } else {
+            "Could not stop the recording. Recording may still be active."
+        });
+    }
+
+    /// The user confirmed "End recording". The process is ended only if it is still the one
+    /// the menu offered, and only by its identity.
+    fn end_recording(&mut self, offered: mdcap_proto::recording::ProcessIdentity) {
+        if self.recording.take().end_offer() != Some(offered) {
+            self.log.line("record: end recording skipped; the recorder answered or is gone");
+            return;
+        }
+        let image = APP_IMAGE.with(|image| image.borrow().clone());
+        match super::single::terminate_identified(
+            offered.pid,
+            offered.created_at,
+            image.as_deref(),
+        ) {
+            Ok(()) => {
+                self.log.line(&format!("record: ended recorder pid {}", offered.pid));
+                self.ending = Some(offered);
+                self.record_probe_at = Some(now_ms());
+            }
+            Err(error) => {
+                self.log.line(&format!("record: could not end the recorder: {error}"));
+                self.recording_notice("Could not end the recorder. Details are in the log.");
+            }
         }
     }
 
@@ -1183,7 +1309,7 @@ impl App {
     /// remember them.
     fn wake_ready_editors(&mut self) {
         let waiting = EDITOR_WAITERS.with_borrow(|waiters| !waiters.is_empty())
-            || self.pending_editor.is_some();
+            || !self.pending_editors.is_empty();
         if waiting && self.editor_question() {
             wake_editor_waiters();
         }
@@ -1345,8 +1471,7 @@ impl App {
             // comes back as an effect, so no path starts a picker beside a take.
             let edge = self.record_edge();
             let action = self.recording.action(edge);
-            self.log
-                .line(&format!("{source}: record key: {}", action_word(action)));
+            self.log.line(&record_key_line(source, action));
             self.change_take(|a| a.recording.press(shot, edge, now_ms()));
             return;
         }
@@ -1374,6 +1499,14 @@ impl App {
             }
             Vec::new()
         });
+        // A recorder the user ended left its take unclosed: recover what it recorded now,
+        // not at the next start.
+        if self.ending.is_some() && !self.recording.take().is_live() {
+            self.ending = None;
+            if self.recovery.rearm() {
+                self.start_recovery();
+            }
+        }
     }
 
     fn schedule_recording_probe(&mut self, now: u64) {
@@ -1398,7 +1531,8 @@ impl App {
         {
             let exists = !recorder_stopped(self.instance.as_deref());
             let busy = self.standby.capture_pending();
-            self.change_take(|a| a.recording.take_mut().tick(now, exists, busy));
+            let peer = self.silent_peer();
+            self.change_take(|a| a.recording.take_mut().tick(now, exists, busy, peer));
         }
         // A take the resident cannot see is asked after, not waited out.
         if self.recording.outstanding() && self.recording.snapshot().is_none() {
@@ -1577,7 +1711,7 @@ impl Resident {
     /// capture itself never does this: the hotkey path below writes one line to the child and
     /// takes no focus at all (rule 2).
     fn show_menu(hwnd: HWND) {
-        let Some((mut items, close_ms, recovered, displayed_stop, displayed_toggle)) =
+        let Some((mut items, close_ms, recovered, displayed_stop, displayed_toggle, end_offer)) =
             with_app(|a| {
                 let taken = super::backup_path().exists();
                 let edge = a.record_edge();
@@ -1586,7 +1720,9 @@ impl Resident {
                 // recorder holds when the item is chosen.
                 let displayed_stop = a.recording.shown_stop(action, edge);
                 let displayed_toggle = a.recording.pause_action();
-                let items = menu::build(&MenuState {
+                // Offered only for a known recorder process that is alive and silent.
+                let end_offer = a.recording.take().end_offer();
+                let mut items = menu::build(&MenuState {
                     recording_toggle: displayed_toggle
                         .as_ref()
                         .map(|(_, _, desired)| desired.clone()),
@@ -1596,6 +1732,9 @@ impl Resident {
                     windows_keys_taken: taken,
                     standby: a.standby.word(),
                 });
+                if end_offer.is_some() {
+                    menu::offer_end_recording(&mut items);
+                }
                 let recovered = crate::recovery::recent(&a.recovered, a.recording.live_capture());
                 (
                     items,
@@ -1603,6 +1742,7 @@ impl Resident {
                     recovered,
                     displayed_stop,
                     displayed_toggle,
+                    end_offer,
                 )
             })
         else {
@@ -1682,6 +1822,19 @@ impl Resident {
             });
             return;
         }
+        if command == Command::EndRecording {
+            let Some(offered) = end_offer else { return };
+            let answer = ask(
+                hwnd,
+                "The recorder is not responding.\n\nEnd it now? What it recorded so far is kept and \
+                 offered for opening when it has been recovered.",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            );
+            if answer == IDYES {
+                with_app(|a| a.end_recording(offered));
+            }
+            return;
+        }
         if command == Command::ToggleRecording {
             with_app(|a| {
                 a.recording.dispatch_displayed_toggle(displayed_toggle, |session, selection, desired| {
@@ -1736,6 +1889,16 @@ impl Resident {
             _ => {}
         }
     }
+}
+
+/// The log line for a press of Record. `scripts/live-batch-product-record.ps1` reads it.
+fn record_key_line(source: &str, action: RecordAction) -> String {
+    format!("{source}: record key: {}", action_word(action))
+}
+
+/// The log line for a pick handed to the capture helper. The live batch reads it too.
+fn pick_dispatched_line(mode: &str) -> String {
+    format!("record: pick dispatched ({mode})")
 }
 
 /// The record key's decision, for the log.
@@ -1973,7 +2136,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_RECORDING => {
-            with_app(|a| a.recorder_events());
+            // The picker's lines first: they name the attempt a snapshot is then matched to.
+            with_app(|a| {
+                a.poll_children();
+                a.recorder_events();
+            });
             LRESULT(0)
         }
         WM_TIMER if wp.0 == HELD_BALLOON_TIMER => {
@@ -2246,7 +2413,9 @@ mod tests {
             instance: Some("quit-tests".into()),
             recovery: StartupRecovery::new(Some("quit-test".into()), None),
             recovered: Vec::new(),
-            pending_editor: None,
+            pending_editors: VecDeque::new(),
+            next_editor_at: 0,
+            ending: None,
             balloons: Balloons::default(),
             version_noticed: false,
             editor_block_noticed: false,
@@ -2408,6 +2577,136 @@ mod tests {
     }
 
     #[test]
+    fn the_service_timer_outlives_a_nested_modal_loop() {
+        // The menu opens (start), a message box opens from it (no second start), the box
+        // closes (the timer must stay: the menu's loop still holds the thread), the menu
+        // closes (stop).
+        let depth = Cell::new(0);
+        assert!(modal_enter(&depth));
+        assert!(!modal_enter(&depth));
+        assert!(!modal_leave(&depth), "the inner loop's end stopped the outer loop's timer");
+        assert!(modal_leave(&depth));
+        // And again from rest, with three levels.
+        assert!(modal_enter(&depth));
+        assert!(!modal_enter(&depth));
+        assert!(!modal_enter(&depth));
+        assert!(!modal_leave(&depth));
+        assert!(!modal_leave(&depth));
+        assert!(modal_leave(&depth));
+        assert_eq!(depth.get(), 0);
+    }
+
+    #[test]
+    fn a_queued_edit_is_not_lost_when_another_editor_is_asked_for() {
+        let edit = Role::Editor("00000000000000000001-0000000000000000".into());
+        let recovered = Role::LibraryEditor(
+            "00000000000000000002-0000000000000000".into(),
+            PathBuf::from("library"),
+        );
+        let mut pending = VecDeque::new();
+        queue_editor(&mut pending, edit.clone());
+        queue_editor(&mut pending, recovered.clone());
+        assert_eq!(pending, [edit.clone(), recovered.clone()]);
+        // A plain Open adds nothing while a capture is asked for, and is dropped by one.
+        queue_editor(&mut pending, Role::Main);
+        assert_eq!(pending.len(), 2);
+        let mut only_main = VecDeque::new();
+        queue_editor(&mut only_main, Role::Main);
+        queue_editor(&mut only_main, Role::Main);
+        assert_eq!(only_main, [Role::Main]);
+        queue_editor(&mut only_main, edit.clone());
+        assert_eq!(only_main, [edit.clone()]);
+        // Asking for the same capture again moves it to the back: it is the one left selected.
+        queue_editor(&mut pending, edit.clone());
+        assert_eq!(pending, [recovered, edit]);
+    }
+
+    #[test]
+    fn queued_editors_start_one_at_a_time_in_order() {
+        let mut app = ready_standby();
+        app.instance = Some(format!("editor-queue-{}", std::process::id()));
+        app.start_role(Role::Editor("a".into()));
+        app.start_role(Role::Editor("b".into()));
+        assert_eq!(app.pending_editors.len(), 2);
+        app.open_pending_editor();
+        assert_eq!(app.pending_editors, [Role::Editor("b".into())]);
+        // The second waits for its turn, and the loop wakes for it.
+        app.open_pending_editor();
+        assert_eq!(app.pending_editors.len(), 1);
+        assert!(app.deadline().is_some());
+        app.next_editor_at = 0;
+        app.open_pending_editor();
+        assert!(app.pending_editors.is_empty());
+    }
+
+    #[test]
+    fn ending_a_recorder_needs_the_offer_to_still_stand() {
+        use crate::take::{Armed, TakeKey};
+        use mdcap_proto::recording::{AttemptId, ProcessIdentity, SessionToken};
+        let mut app = ready_standby();
+        // A live process to stand for the recorder: the fixture's sleeping child.
+        let pid = app.child(1).unwrap().pid;
+        let (_, created_at) = mdcap_recorder_ipc::process_identity_of(pid).unwrap();
+        let process = ProcessIdentity { pid, created_at };
+        let armed = Armed {
+            key: TakeKey {
+                session: SessionToken(1),
+                attempt: AttemptId(1),
+            },
+            process,
+            sequence: 1,
+        };
+        let edge = app.record_edge();
+        app.recording.press(record_shot(), edge, 0);
+        app.recording.take_mut().picker_sent(7);
+        app.recording.take_mut().picker_armed(7, armed);
+        app.recording.take_mut().picker_accepting(7, armed);
+        // The take is live and answering: nothing is offered and nothing is ended.
+        assert_eq!(app.recording.take().end_offer(), None);
+        app.end_recording(process);
+        assert!(app.ending.is_none());
+        assert!(!app.child(1).unwrap().has_exited());
+        // Marked unresponsive, the offer is for that identity only.
+        assert!(app.recording.take_mut().mark_unresponsive());
+        assert_eq!(app.recording.take().end_offer(), Some(process));
+        app.end_recording(ProcessIdentity {
+            pid,
+            created_at: created_at + 1,
+        });
+        assert!(app.ending.is_none());
+        assert!(!app.child(1).unwrap().has_exited());
+        app.end_recording(process);
+        assert_eq!(app.ending, Some(process));
+        assert!(app.child(1).unwrap().close_and_wait(5_000));
+    }
+
+    #[test]
+    fn the_record_log_lines_are_the_ones_the_live_batch_reads() {
+        // scripts/live-batch-product-record.ps1 (Get-ProductRecordStarts) and the fixtures in
+        // scripts/live-batch-unit.ps1 depend on this exact text. Change them together.
+        assert_eq!(
+            record_key_line("menu", RecordAction::Start),
+            "menu: record key: start"
+        );
+        assert_eq!(
+            record_key_line("hotkey", RecordAction::Probe),
+            "hotkey: record key: ask the recorder first"
+        );
+        assert_eq!(
+            record_key_line("hotkey", RecordAction::StopLater),
+            "hotkey: record key: stop once the take is known"
+        );
+        assert_eq!(
+            pick_dispatched_line(&Mode::Record.to_text()),
+            "record: pick dispatched (record)"
+        );
+        assert_eq!(
+            pick_dispatched_line(&Mode::RecordLastRegion.to_text()),
+            "record: pick dispatched (record-last-region)"
+        );
+    }
+
+    #[test]
     fn an_unreadable_state_defers_an_editor_instead_of_admitting_it() {
         assert_eq!(editor_reply(Some(false), || true), 2);
         assert_eq!(editor_reply(Some(false), || false), 0);
@@ -2496,11 +2795,11 @@ mod tests {
     fn a_waiting_editor_keeps_the_loop_on_a_heartbeat() {
         let mut app = ready_standby();
         assert_eq!(app.deadline(), None);
-        app.pending_editor = Some(Role::Main);
+        app.pending_editors.push_back(Role::Main);
         let now = now_ms();
         let deadline = app.deadline().unwrap();
         assert!(deadline >= now && deadline <= now + HEARTBEAT_MS + 100);
-        app.pending_editor = None;
+        app.pending_editors.clear();
         assert_eq!(app.deadline(), None);
     }
 

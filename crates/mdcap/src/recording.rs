@@ -49,6 +49,8 @@ pub struct RecordingView {
     status: Option<Status>,
     /// The recorder process `status` was read from.
     process: Option<ProcessIdentity>,
+    /// The recorder process the watcher last connected to, answered or not.
+    peer: Option<ProcessIdentity>,
     contact: Contact,
     elapsed_at: u64,
     last_draw_ms: Option<u64>,
@@ -102,10 +104,41 @@ impl RecordingView {
     pub fn env(&self, standby_busy: bool, connecting: bool, recorder_exists: bool) -> Env<'_> {
         Env {
             snapshot: self.snapshot(),
+            process: self.process.filter(|_| self.contact == Contact::Up),
             standby_busy,
             connecting,
             recorder_exists,
         }
+    }
+
+    /// The watcher connected to this recorder process.
+    pub fn attached(&mut self, process: ProcessIdentity) {
+        self.peer = Some(process);
+    }
+
+    /// The recorder process the watcher last connected to.
+    pub fn peer(&self) -> Option<ProcessIdentity> {
+        self.peer
+    }
+
+    /// A picker ended (`end` says whether it was ours). The snapshot already held is read
+    /// again, so a take it shows becomes the outstanding take. A Stop that was waiting in
+    /// that pick is gone with it; if a take is live all the same, it is not this pick's and
+    /// was not stopped, and the user is told.
+    pub fn picker_over(
+        &mut self,
+        end: impl FnOnce(&mut Take) -> bool,
+        standby_busy: bool,
+    ) -> Vec<Effect> {
+        let waiting = self.take.stop_waiting();
+        if !end(&mut self.take) {
+            return Vec::new();
+        }
+        let mut effects = self.picker(|_| Vec::new(), standby_busy);
+        if waiting && self.take.is_live() {
+            effects.push(Effect::Notice(crate::take::STOP_FAILED));
+        }
+        effects
     }
 
     fn edge_env(&self, edge: Edge) -> Env<'_> {
@@ -126,6 +159,7 @@ impl RecordingView {
     pub fn press(&mut self, shot: Shot, edge: Edge, now_ms: u64) -> Vec<Effect> {
         let env = Env {
             snapshot: self.status.as_ref().filter(|_| self.contact == Contact::Up),
+            process: self.process.filter(|_| self.contact == Contact::Up),
             standby_busy: edge.standby_busy,
             connecting: edge.connecting,
             recorder_exists: edge.recorder_exists,
@@ -153,6 +187,7 @@ impl RecordingView {
     pub fn menu_stop(&mut self, shown: ShownStop, edge: Edge, now_ms: u64) -> Vec<Effect> {
         let env = Env {
             snapshot: self.status.as_ref().filter(|_| self.contact == Contact::Up),
+            process: self.process.filter(|_| self.contact == Contact::Up),
             standby_busy: edge.standby_busy,
             connecting: edge.connecting,
             recorder_exists: edge.recorder_exists,
@@ -210,6 +245,9 @@ impl RecordingView {
         let was_active = self.active();
         let effects = self.take.observe(&status, process, standby_busy);
         self.process = process;
+        if process.is_some() {
+            self.peer = process;
+        }
         (self.display(status, was_active, now_ms), effects)
     }
 
@@ -489,6 +527,8 @@ impl RecordingView {
     pub fn recorder_gone(&mut self) {
         self.contact = Contact::Down;
         self.status = None;
+        self.process = None;
+        self.peer = None;
         self.sync_tip();
     }
 

@@ -154,6 +154,23 @@ library and Videos known folder. Keep test environment overrides cleared.
   or Record returns within a few seconds. End the recorder process during
   a take: the tray icon returns to normal within about a second and Record
   is offered again.
+- [ ] Press Record twice quickly while the picker is open and nothing is
+  selected. The picker must close as if Escape was pressed, with no notice
+  now or twelve seconds later, and Record must start a new picker at once.
+- [ ] End a silent recorder. During a take, suspend the recorder process
+  (Resource Monitor, Suspend) and press the Record key. After the retries
+  the notice reads "The recorder is not responding…" and the tray menu shows
+  **End recording (not responding)…** under Stop. Before that notice, and
+  after resuming the recorder, the item must be absent. Choose it, answer
+  No: nothing happens. Choose it again, answer Yes: the recorder process
+  ends, the tray icon returns to normal, Record is offered, and within a
+  few seconds the "recovered recording" notice offers the clip, which plays
+  up to about the moment of suspension.
+- [ ] Open the tray menu, choose "Take the Windows screenshot keys…" and
+  leave its message box open while a take is running; stop the take from
+  the bar. The automatic editor must open behind the message box (the
+  service timer survives the nested modal loop), and after closing the
+  box the tray must be idle.
 - [ ] Mix two builds. Run a resident from one build with `--app` pointing
   at an `mdcap-app.exe` whose `MDCAP_BUILD_ID` differs. The tray shows
   "mdcap was updated; restart it" once, no capture is taken, Record and the

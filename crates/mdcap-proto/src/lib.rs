@@ -72,6 +72,11 @@ pub const VERSION: &str = env!("MDCAP_WIRE_VERSION");
 /// What the user is told when two roles of different builds meet.
 pub const RESTART_NOTICE: &str = "mdcap was updated; restart it";
 
+/// What the user is told when the recorder that is running is another build. Restarting the
+/// tray does not replace it: the recorder is a detached process that ends when its recording
+/// is stopped, or by itself about a minute after it went idle.
+pub const OTHER_BUILD_RECORDER: &str = "A recorder from another mdcap version is still running. If it is recording, stop it from its bar. Otherwise it closes by itself within a minute. Then record again.";
+
 /// A message from the resident to the standby child, written on the child's standard input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToChild {
@@ -90,6 +95,10 @@ pub enum ToChild {
     },
     /// Leave without doing anything: the resident is quitting, or replacing the standby child.
     Quit,
+    /// Cancel the recording picker this child is showing, as Escape would. Sent after a
+    /// `Shot` in a record mode; a picker that has already handed Accept to the recorder
+    /// ignores it.
+    Cancel,
 }
 
 /// A message from the standby child to the resident, written on the child's standard output.
@@ -216,6 +225,7 @@ impl ToChild {
                 after.to_text()
             ),
             ToChild::Quit => format!("{VERSION}\tquit\n"),
+            ToChild::Cancel => format!("{VERSION}\tcancel\n"),
         }
     }
 
@@ -232,6 +242,7 @@ impl ToChild {
                 hotkey_qpc: whole_number(&fields, 3, "hotkey_qpc")?,
             }),
             "quit" => Ok(ToChild::Quit),
+            "cancel" => Ok(ToChild::Cancel),
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }
     }

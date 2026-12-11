@@ -35,9 +35,12 @@ pub enum Event {
     Status(Box<Status>, Option<ProcessIdentity>),
     Disconnected,
     Error(String),
+    /// The watcher connected to this recorder process. It may not answer.
+    Attached(ProcessIdentity),
     /// A Stop could not be delivered. Every [`StopOrder`] ends in a delivery, a snapshot that
-    /// makes it obsolete, or this.
-    StopFailed(String),
+    /// makes it obsolete, or this. `answered` is whether the recorder was answering at the
+    /// time: a recorder that refused is not a recorder that hangs.
+    StopFailed { detail: String, answered: bool },
     ToggleFailed(String),
     /// Reconnecting to a recorder that was recording gave up.
     ContactLost { stop_undelivered: bool },
@@ -186,7 +189,10 @@ fn exhausted_event(uncertain: bool, pending: bool) -> Option<Event> {
             stop_undelivered: pending,
         })
     } else {
-        pending.then(|| Event::StopFailed("Stop was not acknowledged after reconnecting".into()))
+        pending.then(|| Event::StopFailed {
+            detail: "Stop was not acknowledged after reconnecting".into(),
+            answered: false,
+        })
     }
 }
 
@@ -360,6 +366,9 @@ fn run(
             .and_then(process_identity_of)
             .ok()
             .map(|(pid, created_at)| ProcessIdentity { pid, created_at });
+        if let Some(process) = process {
+            emit(Event::Attached(process));
+        }
         id.sequence += 1;
         let watch_id = id;
         if send_watch(&connecting, || {
@@ -472,13 +481,14 @@ fn run(
                 let now = Instant::now();
                 let mut kept = VecDeque::new();
                 while let Some(mut stop) = pending.pop_front() {
-                    let action = match stop.order.delivery(status) {
+                    let action = match stop.order.delivery(status, process) {
                         Delivery::Obsolete => continue,
                         Delivery::Wait => {
                             if now >= *stop.undecided_until.get_or_insert(now + UNDECIDED_LIMIT) {
-                                emit(Event::StopFailed(
-                                    "no recorder snapshot named the take in time".into(),
-                                ));
+                                emit(Event::StopFailed {
+                                    detail: "no recorder snapshot named the take in time".into(),
+                                    answered: true,
+                                });
                             } else {
                                 kept.push_back(stop);
                             }
@@ -574,13 +584,16 @@ fn run(
                                     && reply.request == request
                                 {
                                     if let Err(error) = reply.result {
-                                        match stop.order.delivery(&reply.status) {
+                                        match stop.order.delivery(&reply.status, process) {
                                             // Cancel crossed Accept: the take runs, stop it.
                                             Delivery::Stop(_) if was_cancel => {
                                                 pending.push_front(stop);
                                             }
                                             Delivery::Wait | Delivery::Obsolete => {}
-                                            _ => emit(Event::StopFailed(format!("{error:?}"))),
+                                            _ => emit(Event::StopFailed {
+                                                detail: format!("{error:?}"),
+                                                answered: true,
+                                            }),
                                         }
                                     }
                                     in_flight = None;
@@ -613,7 +626,7 @@ fn run(
                             uncertain = false;
                             unsettled = false;
                             if let Some((_, stop, _)) = in_flight
-                                && stop.order.delivery(&status) == Delivery::Obsolete
+                                && stop.order.delivery(&status, process) == Delivery::Obsolete
                             {
                                 in_flight = None;
                                 stop_deadline = None;
@@ -672,9 +685,10 @@ fn run(
         if mismatch {
             emit(Event::VersionMismatch);
             if !pending.is_empty() {
-                emit(Event::StopFailed(
-                    "the recorder is another build of mdcap".into(),
-                ));
+                emit(Event::StopFailed {
+                    detail: "the recorder is another build of mdcap".into(),
+                    answered: true,
+                });
             }
             pending.clear();
             retries = 0;
@@ -745,6 +759,7 @@ mod tests {
                 StopSource::Menu => StopTarget::Selection(take.session, take.selection),
             },
             floor: 0,
+            process: None,
         }
     }
 
@@ -759,7 +774,7 @@ mod tests {
         assert!(!uncertain_recording(Phase::Armed));
         assert!(uncertain_recording(Phase::Running));
         assert!(matches!(exhausted_event(true, true), Some(Event::ContactLost { stop_undelivered: true })));
-        assert!(matches!(exhausted_event(false, true), Some(Event::StopFailed(_))));
+        assert!(matches!(exhausted_event(false, true), Some(Event::StopFailed { .. })));
         assert!(exhausted_event(false, false).is_none());
     }
 
@@ -1432,7 +1447,7 @@ mod tests {
         let mut seen = Vec::new();
         while seen.len() < 2 {
             match watcher.events.recv_timeout(Duration::from_secs(6)).unwrap() {
-                Event::StopFailed(_) => seen.push("stop failed"),
+                Event::StopFailed { .. } => seen.push("stop failed"),
                 Event::Settled => seen.push("settled"),
                 other => panic!("unexpected {other:?}"),
             }
@@ -1473,6 +1488,7 @@ mod tests {
         assert!(watcher.stop(StopOrder {
             target: StopTarget::Attempt(key),
             floor: 5,
+            process: None,
         }));
         thread::sleep(Duration::from_millis(150));
         assert!(fake.mutations.lock().unwrap().is_empty());
@@ -1627,7 +1643,7 @@ mod tests {
         );
         assert!(matches!(
             watcher.events.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Event::StopFailed(_)
+            Event::StopFailed { .. }
         ));
         drop(watcher);
         drop(fake);
@@ -1711,7 +1727,7 @@ mod tests {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap()
             {
-                Event::StopFailed(_) => panic!("notice before retry completed"),
+                Event::StopFailed { .. } => panic!("notice before retry completed"),
                 Event::Status(s, _) if s.phase == Phase::Stopping => break,
                 _ => {}
             }

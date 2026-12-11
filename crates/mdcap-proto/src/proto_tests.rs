@@ -97,6 +97,8 @@ fn the_example_lines_are_exact() {
         Ok(shot)
     );
 
+    assert_eq!(ToChild::Cancel.encode(), frame!("\tcancel\n"));
+    assert_eq!(ToChild::decode(frame!("\tcancel\n")), Ok(ToChild::Cancel));
     assert_eq!(ToChild::Quit.encode(), frame!("\tquit\n"));
     assert_eq!(ToChild::decode(frame!("\tquit\n")), Ok(ToChild::Quit));
 

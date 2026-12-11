@@ -205,6 +205,66 @@ pub(super) fn allow_app_foreground(pid: u32, expected: &[u16]) -> bool {
     allow_foreground(pid)
 }
 
+/// End the process with exactly this identity, and no other.
+///
+/// The process is opened once and everything is checked on that handle, which also keeps the
+/// id from being reused meanwhile: its creation time must equal `created_at`, and when
+/// `image` is given its executable must be that file. Only then is that handle terminated.
+/// A process that has already exited is success.
+pub fn terminate_identified(
+    pid: u32,
+    created_at: u64,
+    image: Option<&[u16]>,
+) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, PROCESS_TERMINATE, TerminateProcess,
+    };
+    // SAFETY: a successful open returns a handle this function owns.
+    let process = match unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            false,
+            pid,
+        )
+    } {
+        Ok(handle) => Owned(handle),
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+        Err(error) => return Err(format!("cannot open process {pid}: {}", error.message())),
+    };
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: four out-parameters on a handle with query access.
+    unsafe { GetProcessTimes(process.raw(), created, exited, kernel, user) }
+        .map_err(|error| format!("cannot read process {pid}: {}", error.message()))?;
+    let actual = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+    if actual != created_at {
+        return Err(format!("process {pid} is not the recorder that was identified"));
+    }
+    if let Some(expected) = image {
+        let mut path = vec![0; 32_768];
+        let mut length = path.len() as u32;
+        // SAFETY: the buffer is writable for `length` units.
+        unsafe {
+            QueryFullProcessImageNameW(
+                process.raw(),
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut length,
+            )
+        }
+        .map_err(|error| format!("cannot read process {pid}: {}", error.message()))?;
+        // SAFETY: both slices are valid UTF-16 buffers.
+        if unsafe { CompareStringOrdinal(expected, &path[..length as usize], true) } != CSTR_EQUAL
+        {
+            return Err(format!("process {pid} is not mdcap's recorder executable"));
+        }
+    }
+    // SAFETY: terminates the verified process through the handle that was verified.
+    unsafe { TerminateProcess(process.raw(), 1) }
+        .map_err(|error| format!("cannot end process {pid}: {}", error.message()))
+}
+
 pub(super) fn app_process(pid: u32, expected: &[u16]) -> Option<Owned> {
     // SAFETY: A successful open returns a handle owned by this caller. The query's output
     // buffer is writable, and holding the handle keeps the PID from being reused.
@@ -228,6 +288,43 @@ pub(super) fn app_process(pid: u32, expected: &[u16]) -> Option<Owned> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_ended_only_by_its_whole_identity() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let mut child = std::process::Command::new(&shell)
+            .args(["/D", "/Q", "/C", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (_, created_at) = mdcap_recorder_ipc::process_identity_of(pid).unwrap();
+        let handle = HANDLE(child.as_raw_handle());
+        // SAFETY: zero-time waits on the child's own handle.
+        let running = || unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+        let image = app_image_path(&shell).unwrap();
+        let other = app_image_path(&shell.with_file_name("notepad.exe")).unwrap();
+
+        // The right id with another creation time is another process: refused, untouched.
+        assert!(terminate_identified(pid, created_at + 1, None).is_err());
+        assert!(terminate_identified(pid, created_at - 1, Some(&image)).is_err());
+        assert!(running());
+        // The right identity running another executable: refused, untouched.
+        assert!(terminate_identified(pid, created_at, Some(&other)).is_err());
+        assert!(running());
+        // The whole identity: ended.
+        terminate_identified(pid, created_at, Some(&image)).unwrap();
+        // SAFETY: waits on the child's own handle.
+        assert_eq!(unsafe { WaitForSingleObject(handle, 5_000) }, WAIT_OBJECT_0);
+        let _ = child.wait();
+    }
 
     #[test]
     fn only_defined_admission_answers_are_trusted() {

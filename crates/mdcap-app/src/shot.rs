@@ -270,7 +270,9 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
                 options.after = Some(after);
                 Some(hotkey_qpc)
             }
-            Ok(None | Some(ToChild::Quit)) => {
+            // A cancel with no pick to cancel leaves, like quit: the resident sends it only
+            // after a record line.
+            Ok(None | Some(ToChild::Quit | ToChild::Cancel)) => {
                 drop(warm);
                 warm_start::remove_live_markers();
                 return exit::OK;
@@ -833,6 +835,28 @@ fn recording_output(
     (RecordingOutput(sender), done)
 }
 
+/// How long the picker waits at its end for the resident to take its last lines. The resident
+/// reads within 50 ms even with its menu open, so only a resident that has stopped reading
+/// altogether runs this out.
+const OUTPUT_DRAIN: Duration = Duration::from_secs(10);
+
+/// Read the resident's lines while the picker runs, and report each cancel request. Ends at
+/// end of input, at `quit`, at a line that is not the resident's, or when nobody listens.
+fn cancel_requests(input: impl io::BufRead, asked: &mpsc::Sender<()>) {
+    for line in input.lines() {
+        match line.as_deref().map(mdcap_proto::ToChild::decode) {
+            Ok(Ok(mdcap_proto::ToChild::Cancel)) => {
+                if asked.send(()).is_err() {
+                    return;
+                }
+            }
+            // A second capture line cannot be served by this child; it is ignored.
+            Ok(Ok(mdcap_proto::ToChild::Shot { .. })) => {}
+            _ => return,
+        }
+    }
+}
+
 fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     let root = record_library(options)?;
     let (output, written) = recording_output(send);
@@ -841,6 +865,13 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
         options.recorder_instance.clone(),
         output.clone(),
     );
+    // The resident can ask a standby picker to cancel. Standard input is read for that only
+    // in standby: a direct start has no resident on the other end.
+    let cancel = options.standby.then(|| {
+        let (asked, requests) = mpsc::channel();
+        thread::spawn(move || cancel_requests(io::stdin().lock(), &asked));
+        requests
+    });
     let outcome = pick::run(
         pick::RunOptions {
             mode: options.mode.clone().unwrap_or(Mode::Record),
@@ -848,6 +879,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
             light: options.light,
             script: options.script.clone(),
             stamp,
+            cancel,
         },
         &mut recorder,
     );
@@ -868,14 +900,20 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     };
     drop(recorder);
     drop(output);
-    match written.recv_timeout(Duration::from_secs(2)) {
+    match written.recv_timeout(OUTPUT_DRAIN) {
         Ok(Err(error)) => return Err(error.into()),
         Ok(Ok(())) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
-        // The resident is not draining our output. Nothing more can be told to it through
-        // the pipe, so leave: the exit is what frees Record again. The recorder, if it took
-        // the Accept, owns its take and the resident already holds its identity.
+        // The resident has not taken the picker's last lines. Nothing more can be told to it
+        // through the pipe, so leave: the exit is what frees Record again. The recorder, if
+        // it took the Accept, owns its take and the resident already holds its identity.
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            eprintln!("record picker: output was not read; exiting");
+            eprintln!(
+                "record picker: the resident did not read the last lines within {} s \
+                 (the pick {}); exiting",
+                OUTPUT_DRAIN.as_secs(),
+                if result.is_ok() { "had ended normally" } else { "had failed" }
+            );
+            warm_start::remove_live_markers();
             std::process::exit(mdcap_proto::exit::FAILED);
         }
     }
@@ -3637,6 +3675,29 @@ mod tests {
         done.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         assert!(started, "output writer was not started promptly");
         assert_eq!(*observed.lock().unwrap(), vec![visible, diagnostic]);
+    }
+
+    #[test]
+    fn cancel_lines_from_the_resident_are_reported_until_input_ends() {
+        let cancel = mdcap_proto::ToChild::Cancel.encode();
+        let shot = mdcap_proto::ToChild::Shot {
+            mode: Mode::Record,
+            after: After::AsSetting,
+            hotkey_qpc: 1,
+        }
+        .encode();
+        let (asked, requests) = mpsc::channel();
+        cancel_requests(io::Cursor::new(format!("{cancel}{shot}{cancel}")), &asked);
+        assert_eq!(requests.try_iter().count(), 2);
+        // Quit, a line of another build, or nonsense ends the reading without a cancel.
+        for other in [
+            mdcap_proto::ToChild::Quit.encode(),
+            String::from("v1\tcancel\n"),
+            String::from("cancel\n"),
+        ] {
+            cancel_requests(io::Cursor::new(format!("{other}{cancel}")), &asked);
+            assert_eq!(requests.try_iter().count(), 0, "{other:?}");
+        }
     }
 
     #[test]

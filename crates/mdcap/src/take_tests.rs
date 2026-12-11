@@ -56,6 +56,7 @@ fn armed(session: u128, attempt: u64, pid: u32, sequence: u64) -> Armed {
 fn env(snapshot: Option<&Status>) -> Env<'_> {
     Env {
         snapshot,
+        process: None,
         standby_busy: false,
         connecting: false,
         recorder_exists: true,
@@ -65,6 +66,7 @@ fn env(snapshot: Option<&Status>) -> Env<'_> {
 fn no_recorder() -> Env<'static> {
     Env {
         snapshot: None,
+        process: None,
         standby_busy: false,
         connecting: false,
         recorder_exists: false,
@@ -72,9 +74,11 @@ fn no_recorder() -> Env<'static> {
 }
 
 fn stop_for(key: TakeKey, floor: u64) -> Effect {
+    // The fixtures below hold their takes in recorder process 9.
     Effect::SendStop(StopOrder {
         target: StopTarget::Attempt(key),
         floor,
+        process: Some(process(9)),
     })
 }
 
@@ -101,35 +105,36 @@ fn a_stop_order_is_decided_from_one_snapshot() {
     let order = StopOrder {
         target: StopTarget::Attempt(key(1, 4)),
         floor: 5,
+        process: None,
     };
     let running = status(1, 6, Phase::Running, Some((4, 2)));
     let selection = running.selection.unwrap();
-    assert_eq!(order.delivery(&running), Delivery::Stop(selection));
+    assert_eq!(order.delivery(&running, None), Delivery::Stop(selection));
     // The key follows its attempt across a retarget and across Accept.
     assert_eq!(
-        order.delivery(&status(1, 5, Phase::Armed, Some((4, 3)))),
+        order.delivery(&status(1, 5, Phase::Armed, Some((4, 3))), None),
         Delivery::Cancel(AttemptId(4))
     );
     // A snapshot from before the Arm proves nothing; a later one without the attempt does.
     assert_eq!(
-        order.delivery(&status(1, 4, Phase::Idle, None)),
+        order.delivery(&status(1, 4, Phase::Idle, None), None),
         Delivery::Wait
     );
     assert_eq!(
-        order.delivery(&status(1, 4, Phase::Finished, Some((3, 1)))),
+        order.delivery(&status(1, 4, Phase::Finished, Some((3, 1))), None),
         Delivery::Wait
     );
     assert_eq!(
-        order.delivery(&status(1, 5, Phase::Idle, None)),
+        order.delivery(&status(1, 5, Phase::Idle, None), None),
         Delivery::Obsolete
     );
     assert_eq!(
-        order.delivery(&status(1, 9, Phase::Running, Some((5, 1)))),
+        order.delivery(&status(1, 9, Phase::Running, Some((5, 1))), None),
         Delivery::Obsolete
     );
     // Another session is another recorder: never stopped on this order's behalf.
     assert_eq!(
-        order.delivery(&status(2, 9, Phase::Running, Some((4, 2)))),
+        order.delivery(&status(2, 9, Phase::Running, Some((4, 2))), None),
         Delivery::Wait
     );
     for phase in [
@@ -141,13 +146,13 @@ fn a_stop_order_is_decided_from_one_snapshot() {
         Phase::Discarded,
     ] {
         assert_eq!(
-            order.delivery(&status(1, 7, phase, Some((4, 2)))),
+            order.delivery(&status(1, 7, phase, Some((4, 2))), None),
             Delivery::Obsolete
         );
     }
     let mut stopping = running.clone();
     stopping.desired = Some(DesiredState::Stopped);
-    assert_eq!(order.delivery(&stopping), Delivery::Obsolete);
+    assert_eq!(order.delivery(&stopping, None), Delivery::Obsolete);
 }
 
 #[test]
@@ -159,23 +164,24 @@ fn a_menu_stop_reaches_only_the_selection_it_displayed() {
     let order = StopOrder {
         target: StopTarget::Selection(SessionToken(1), shown),
         floor: 6,
+        process: None,
     };
     assert_eq!(
-        order.delivery(&status(1, 6, Phase::Armed, Some((4, 2)))),
+        order.delivery(&status(1, 6, Phase::Armed, Some((4, 2))), None),
         Delivery::StopSelection(shown)
     );
     assert_eq!(
-        order.delivery(&status(1, 8, Phase::Running, Some((4, 2)))),
+        order.delivery(&status(1, 8, Phase::Running, Some((4, 2))), None),
         Delivery::Stop(shown)
     );
     // The picker retargeted after the menu was drawn: the displayed selection is gone.
     assert_eq!(
-        order.delivery(&status(1, 7, Phase::Armed, Some((4, 3)))),
+        order.delivery(&status(1, 7, Phase::Armed, Some((4, 3))), None),
         Delivery::Obsolete
     );
     // An older snapshot than the one the menu was drawn from.
     assert_eq!(
-        order.delivery(&status(1, 5, Phase::Armed, Some((4, 1)))),
+        order.delivery(&status(1, 5, Phase::Armed, Some((4, 1))), None),
         Delivery::Wait
     );
 }
@@ -215,7 +221,10 @@ fn a_second_press_before_the_picker_armed_waits_in_the_pick_and_follows_it() {
     take.press(shot(), no_recorder(), 0);
     take.picker_sent(1);
     assert_eq!(take.action(env(None)), RecordAction::StopLater);
-    assert!(take.press(shot(), env(None), 100).is_empty());
+    assert_eq!(
+        take.press(shot(), env(None), 100),
+        vec![Effect::CancelPick(1)]
+    );
     // An idle snapshot, an unrelated attempt and another child's line never consume it.
     assert!(
         take.observe(&status(1, 1, Phase::Idle, None), Some(process(9)), true)
@@ -243,7 +252,7 @@ fn a_waiting_stop_dies_with_its_pick_and_never_reaches_the_next_one() {
     take.picker_sent(2);
     assert!(take.picker_armed(2, armed(1, 5, 9, 9)).is_empty());
     assert!(take.picker_accepting(2, armed(1, 5, 9, 9)).is_empty());
-    assert_eq!(take.tick(u64::MAX, true, false), Vec::new());
+    assert_eq!(take.tick(u64::MAX, true, false, None), Vec::new());
 }
 
 #[test]
@@ -252,12 +261,16 @@ fn an_unanswered_stop_becomes_one_notice() {
     take.press(shot(), no_recorder(), 0);
     take.picker_sent(1);
     take.press(shot(), env(None), 10);
-    assert!(take.tick(10 + STOP_WAIT_MS - 1, true, false).is_empty());
-    assert_eq!(
-        take.tick(10 + STOP_WAIT_MS, true, false),
-        vec![Effect::Notice(STOP_FAILED)]
+    assert!(
+        take.tick(10 + STOP_WAIT_MS - 1, true, false, None)
+            .is_empty()
     );
-    assert!(take.tick(u64::MAX, true, false).is_empty());
+    // Nothing is recording: the notice is about the picker, not about a recording.
+    assert_eq!(
+        take.tick(10 + STOP_WAIT_MS, true, false, None),
+        vec![Effect::Notice(PICK_CANCEL_FAILED)]
+    );
+    assert!(take.tick(u64::MAX, true, false, None).is_empty());
     assert!(matches!(take, Take::Picking { stop: None, .. }));
 }
 
@@ -378,6 +391,7 @@ fn a_restarted_tray_adopts_the_take_and_keeps_it_across_lost_contact() {
     let effects = {
         let env = Env {
             snapshot: None,
+            process: None,
             standby_busy: false,
             connecting: false,
             recorder_exists: true,
@@ -422,9 +436,9 @@ fn a_press_on_an_unknown_recorder_becomes_stop_or_start_once_it_answers() {
     // It never answers but is alive: a notice, and the next press asks again.
     let mut take = Take::Idle;
     take.press(shot(), env(None), 0);
-    assert!(take.tick(PROBE_WAIT_MS - 1, true, false).is_empty());
+    assert!(take.tick(PROBE_WAIT_MS - 1, true, false, None).is_empty());
     assert_eq!(
-        take.tick(PROBE_WAIT_MS, true, false),
+        take.tick(PROBE_WAIT_MS, true, false, None),
         vec![Effect::Notice(UNREACHABLE)]
     );
     assert_eq!(take, Take::Idle);
@@ -432,7 +446,7 @@ fn a_press_on_an_unknown_recorder_becomes_stop_or_start_once_it_answers() {
     let mut take = Take::Idle;
     take.press(shot(), env(None), 0);
     assert_eq!(
-        take.unreachable(false, false),
+        take.unreachable(false, false, None),
         vec![Effect::Dispatch(shot())]
     );
 }
@@ -477,6 +491,7 @@ fn the_menu_stops_only_the_take_it_displayed() {
         vec![Effect::SendStop(StopOrder {
             target: StopTarget::Selection(SessionToken(1), selection),
             floor: 6,
+            process: Some(process(9)),
         })]
     );
     // While the popup was open the take ended and another began.
@@ -585,6 +600,12 @@ struct World {
     dispatched: usize,
     /// Takes the user's Stop reached.
     stopped: Vec<TakeKey>,
+    /// How often a running take fails on its own: one step in this many, never when zero.
+    fail_one_in: u64,
+    /// A cancel the resident sent to this picker child, not yet acted on.
+    cancel: Option<ChildId>,
+    /// Every attempt our own pickers armed.
+    ours: Vec<TakeKey>,
 }
 
 impl World {
@@ -604,6 +625,9 @@ impl World {
             notices: 0,
             dispatched: 0,
             stopped: Vec::new(),
+            fail_one_in: 8,
+            cancel: None,
+            ours: Vec::new(),
         }
     }
 
@@ -707,6 +731,19 @@ impl World {
         let Some((child, pick)) = self.picker else {
             return;
         };
+        if self.cancel.take_if(|asked| *asked == child).is_some() {
+            // As Escape: an armed attempt is cancelled in the recorder, then the picker ends.
+            if let Pick::Armed(armed) = pick
+                && self.holds(armed)
+            {
+                self.mutate(|recorder| {
+                    recorder.status.phase = Phase::Cancelled;
+                    recorder.owner = Owner::None;
+                });
+            }
+            self.end_picker();
+            return;
+        }
         match pick {
             Pick::Connecting => {
                 if self.recorder.is_none() {
@@ -714,6 +751,7 @@ impl World {
                 }
                 match self.arm(Owner::Ours) {
                     Some(armed) => {
+                        self.ours.push(armed.key);
                         self.picker = Some((child, Pick::Armed(armed)));
                         self.child.push_back((child, ChildMsg::Armed(armed)));
                     }
@@ -772,7 +810,7 @@ impl World {
             return;
         };
         let (phase, owner) = (recorder.status.phase, recorder.owner);
-        let fail = self.rng.chance(8);
+        let fail = self.fail_one_in != 0 && self.rng.chance(self.fail_one_in);
         match phase {
             // An armed attempt whose picker is gone is cancelled by the recorder.
             Phase::Armed if owner == Owner::None => {
@@ -848,7 +886,7 @@ impl World {
                 continue;
             };
             let target = TakeKey::of(&recorder.status);
-            match order.delivery(&recorder.status) {
+            match order.delivery(&recorder.status, Some(recorder.process)) {
                 Delivery::Wait => self.orders.push(order),
                 Delivery::Obsolete => {}
                 Delivery::Cancel(_) | Delivery::StopSelection(_) | Delivery::Stop(_) => {
@@ -881,15 +919,27 @@ impl World {
                     );
                     let child = self.id();
                     self.picker = Some((child, Pick::Connecting));
-                    self.view.take_mut().picker_sent(child);
+                    let cancel = self.view.take_mut().picker_sent(child);
                     self.dispatched += 1;
+                    self.run(cancel, from_press);
+                }
+                // The line is written; the picker acts on it at its next step. Half the time
+                // it is too late (the picker is already handing over its Accept) and ignored.
+                Effect::CancelPick(child) => {
+                    if self.rng.chance(2) {
+                        self.cancel = Some(child);
+                    }
                 }
                 Effect::SendStop(order) => {
                     if !from_press && self.view.take().outstanding() {
-                        // A Stop released from a slot belongs to the take that holds the slot.
-                        // (With nothing outstanding it is a probing press cancelling an armed
-                        // pick it found.)
-                        assert_eq!(self.view.take().key(), Some(order.target.key()));
+                        // A Stop released from a slot is for an attempt of our own picker, or
+                        // for the take the model holds. (With nothing outstanding it is a
+                        // probing press cancelling an armed pick it found.)
+                        let key = order.target.key();
+                        assert!(
+                            self.ours.contains(&key) || self.view.take().key() == Some(key),
+                            "a slot released a Stop for a foreign take {key:?}"
+                        );
                     }
                     self.orders.push(order);
                     self.deliver_orders();
@@ -922,7 +972,7 @@ impl World {
             WatchMsg::Settled => {
                 let exists = self.recorder.is_some();
                 let busy = self.standby_busy();
-                let effects = self.view.take_mut().unreachable(exists, busy);
+                let effects = self.view.take_mut().unreachable(exists, busy, None);
                 self.run(effects, false);
             }
         }
@@ -941,14 +991,12 @@ impl World {
                 .view
                 .picker(|take| take.picker_accepting(child, armed), busy),
             ChildMsg::Started => self.view.picker(|take| take.picker_started(child), busy),
-            ChildMsg::Ended => {
-                self.view.take_mut().picker_ended(child);
-                Vec::new()
-            }
+            ChildMsg::Ended => self.view.picker_over(|take| take.picker_ended(child), busy),
         };
         self.run(effects, false);
         if !self.standby_busy() {
-            self.view.take_mut().standby_idle();
+            let effects = self.view.picker_over(Take::standby_idle, false);
+            self.run(effects, false);
         }
     }
 
@@ -964,7 +1012,7 @@ impl World {
         }
         let exists = self.recorder.is_some();
         let busy = self.standby_busy();
-        let effects = self.view.take_mut().tick(self.now, exists, busy);
+        let effects = self.view.take_mut().tick(self.now, exists, busy, None);
         self.run(effects, false);
     }
 
@@ -980,6 +1028,7 @@ impl World {
         self.watch.clear();
         self.orders.clear();
         self.menu = None;
+        self.cancel = None;
         self.connected = false;
         self.view = RecordingView::default();
         self.reattach(false);
@@ -1138,15 +1187,19 @@ fn start_is_never_offered_over_a_live_take_and_record_always_comes_back() {
 
 #[test]
 fn a_waiting_stop_ends_in_a_delivery_a_finished_take_or_a_notice() {
-    // Press Record, press again before the picker armed, then let anything happen.
-    for seed in 1..=1_500u64 {
+    // Press Record, press again before the picker armed, then let the picker lines and the
+    // recorder's snapshots arrive in any order. Takes never end on their own here, and nobody
+    // presses again: a take of that pick that is still recording at the end can only mean the
+    // waiting Stop was neither delivered nor reported.
+    let mut started = 0;
+    for seed in 1..=3_000u64 {
         let mut world = World::new(seed ^ 0xABCD);
+        world.fail_one_in = 0;
         world.press();
         world.press();
         let Take::Picking { stop: Some(_), .. } = world.view.take() else {
             panic!("seed {seed}: the second press did not wait in the pick");
         };
-        let child = world.picker.unwrap().0;
         for at in 0..(seed % 25) as usize {
             match world.rng.below(8) {
                 0 | 1 => world.picker_step(),
@@ -1159,18 +1212,226 @@ fn a_waiting_stop_ends_in_a_delivery_a_finished_take_or_a_notice() {
             }
             world.check(seed, at);
         }
-        let notices = world.notices;
         world.settle(seed);
         world.tick(STOP_WAIT_MS);
         world.settle(seed);
-        // Our pick's take, if it ever started, was stopped by that press or ended on its own;
-        // if neither, the user was told.
-        let ours_recording = world.truth_live()
-            && !world.child.iter().any(|(c, _)| *c == child)
-            && world.view.take().is_live();
+        let recording = world
+            .recorder
+            .as_ref()
+            .filter(|recorder| super::live(recorder.status.phase))
+            .and_then(|recorder| TakeKey::of(&recorder.status))
+            .filter(|key| world.ours.contains(key));
+        started += usize::from(world.ours.iter().any(|key| world.stopped.contains(key)));
         assert!(
-            !ours_recording || world.notices > notices || world.notices > 0,
-            "seed {seed}: the waiting Stop vanished while the take records on"
+            recording.is_none() || world.notices > 0,
+            "seed {seed}: the waiting Stop vanished while take {recording:?} records on; \
+             view {:?}",
+            world.view.take()
         );
     }
+    // The scenario must really occur: in many runs the pick armed and the Stop reached it.
+    assert!(
+        started > 200,
+        "only {started} runs delivered the waiting Stop"
+    );
+}
+
+#[test]
+fn a_stop_waiting_in_an_unarmed_pick_survives_a_snapshot_that_is_ahead_of_the_pickers_lines() {
+    // The recorder's snapshot of the started take is read before the picker's lines.
+    let running = status(1, 6, Phase::Running, Some((4, 1)));
+    let edge = crate::recording::Edge {
+        standby_busy: false,
+        connecting: false,
+        recorder_exists: false,
+    };
+    let waiting = || {
+        let mut view = RecordingView::default();
+        view.press(shot(), edge, 0);
+        view.take_mut().picker_sent(1);
+        view.press(shot(), edge, 1);
+        assert!(view.take().stop_waiting());
+        assert!(
+            view.observe(running.clone(), Some(process(9)), true, 2)
+                .1
+                .is_empty()
+        );
+        assert!(
+            matches!(view.take(), Take::Picking { stop: Some(_), .. }),
+            "the waiting Stop was dropped: {:?}",
+            view.take()
+        );
+        view
+    };
+    // The picker's line arrives: it was our take, and the Stop goes to it.
+    let mut view = waiting();
+    assert_eq!(
+        view.picker(|take| take.picker_armed(1, armed(1, 4, 9, 5)), true),
+        vec![
+            stop_for(key(1, 4), 5),
+            Effect::Reattach,
+            // (the Arm line released the Stop; the held snapshot then made the pick the take)
+        ]
+    );
+    assert_eq!(view.take().key(), Some(key(1, 4)));
+    assert!(!view.take().stop_waiting());
+    // The picker ends without naming it: the take is someone else's. It is not stopped, it
+    // becomes the outstanding take, and the user is told the Stop reached nothing.
+    let mut view = waiting();
+    assert_eq!(
+        view.picker_over(|take| take.picker_ended(1), false),
+        vec![Effect::Notice(STOP_FAILED)]
+    );
+    assert_eq!(view.take().key(), Some(key(1, 4)));
+    // With no take live at the end, a cancelled pick is silent.
+    let mut view = RecordingView::default();
+    view.press(shot(), edge, 0);
+    view.take_mut().picker_sent(1);
+    view.press(shot(), edge, 1);
+    assert!(
+        view.picker_over(|take| take.picker_ended(1), false)
+            .is_empty()
+    );
+    assert_eq!(*view.take(), Take::Idle);
+}
+
+#[test]
+fn a_second_press_in_an_open_picker_cancels_the_picker() {
+    // The picker is open and has not armed: the press tells it to cancel.
+    let mut take = Take::Idle;
+    take.press(shot(), no_recorder(), 0);
+    assert!(take.picker_sent(3).is_empty());
+    assert_eq!(
+        take.press(shot(), env(None), 1),
+        vec![Effect::CancelPick(3)]
+    );
+    // It obeys: nothing is outstanding and nothing is said later.
+    assert!(take.picker_ended(3));
+    assert_eq!(take, Take::Idle);
+    assert!(take.tick(u64::MAX, false, false, None).is_empty());
+    // Pressed while the pick still waits for its child: cancelled the moment it is sent.
+    let mut take = Take::Idle;
+    take.press(shot(), no_recorder(), 0);
+    assert!(take.press(shot(), env(None), 1).is_empty());
+    assert_eq!(take.picker_sent(4), vec![Effect::CancelPick(4)]);
+    // An armed pick is cancelled in the recorder instead, by its attempt.
+    let mut take = picking();
+    assert_eq!(
+        take.press(shot(), env(None), 1),
+        vec![stop_for(key(1, 4), 5), Effect::Reattach]
+    );
+}
+
+#[test]
+fn a_stop_for_a_take_whose_recorder_was_replaced_is_obsolete_at_once() {
+    let order = StopOrder {
+        target: StopTarget::Attempt(key(1, 4)),
+        floor: 5,
+        process: Some(process(9)),
+    };
+    let other = status(2, 1, Phase::Running, Some((8, 1)));
+    // A newer recorder process answers: ours has exited and its take with it. Nothing waits.
+    assert_eq!(
+        order.delivery(&other, Some(process(12))),
+        Delivery::Obsolete
+    );
+    assert_eq!(
+        order.delivery(&status(2, 0, Phase::Idle, None), Some(process(12))),
+        Delivery::Obsolete
+    );
+    // An older process is a connection that has not closed yet: it proves nothing.
+    assert_eq!(order.delivery(&other, Some(process(3))), Delivery::Wait);
+    // Without the process the session alone cannot decide.
+    assert_eq!(order.delivery(&other, None), Delivery::Wait);
+    // The same process decides by the snapshot as before.
+    assert_eq!(
+        order.delivery(
+            &status(1, 6, Phase::Running, Some((4, 1))),
+            Some(process(9))
+        ),
+        Delivery::Stop(Selection {
+            attempt: AttemptId(4),
+            generation: 1,
+        })
+    );
+    // And never a command against the replacement's take.
+    for from in [Some(process(12)), Some(process(3)), None] {
+        assert!(matches!(
+            order.delivery(&other, from),
+            Delivery::Wait | Delivery::Obsolete
+        ));
+    }
+}
+
+#[test]
+fn ending_the_recorder_is_offered_only_for_a_known_process_that_does_not_answer() {
+    // Never in any ordinary state.
+    for take in [Take::Idle, picking(), live()] {
+        assert_eq!(take.end_offer(), None, "{take:?}");
+    }
+    let mut probing = Take::Idle;
+    probing.press(shot(), env(None), 0);
+    assert_eq!(probing.end_offer(), None);
+    // A Stop went unanswered: offered for exactly that process.
+    let mut take = live();
+    assert!(take.mark_unresponsive());
+    assert_eq!(take.end_offer(), Some(process(9)));
+    // Still Stop for the key; the offer is in addition.
+    assert!(take.action(env(None)).offers_stop());
+    // A snapshot from an older recorder process does not count as an answer.
+    take.observe(&status(7, 30, Phase::Idle, None), Some(process(3)), false);
+    assert_eq!(take.end_offer(), Some(process(9)));
+    // Any snapshot from that process does, and withdraws the offer.
+    take.observe(
+        &status(1, 6, Phase::Running, Some((4, 1))),
+        Some(process(9)),
+        false,
+    );
+    assert_eq!(take.end_offer(), None);
+    // The process ending withdraws it too.
+    let mut take = live();
+    take.mark_unresponsive();
+    assert!(take.probe(|_| false, || panic!("the process is known")));
+    assert_eq!(take.end_offer(), None);
+    // Without a known process there is nothing that could be ended by identity.
+    let mut unnamed = Take::Idle;
+    unnamed.press(shot(), no_recorder(), 0);
+    unnamed.picker_sent(1);
+    unnamed.picker_started(1);
+    assert!(unnamed.is_live());
+    assert!(!unnamed.mark_unresponsive());
+    assert_eq!(unnamed.end_offer(), None);
+    for other in [Take::Idle, picking()] {
+        let mut other = other;
+        assert!(!other.mark_unresponsive());
+    }
+}
+
+#[test]
+fn a_silent_recorder_found_by_a_press_becomes_a_take_that_can_be_ended() {
+    // The watcher connected to a recorder process that never answered.
+    let mut take = Take::Idle;
+    take.press(shot(), env(None), 0);
+    assert_eq!(
+        take.tick(PROBE_WAIT_MS, true, false, Some(process(9))),
+        vec![Effect::Notice(UNRESPONSIVE)]
+    );
+    assert_eq!(take.end_offer(), Some(process(9)));
+    assert_ne!(take.action(env(None)), RecordAction::Start);
+    // It answers after all, at rest: Record is free again.
+    let idle = status(1, 2, Phase::Idle, None);
+    take.observe(&idle, Some(process(9)), false);
+    assert_eq!(take, Take::Idle);
+    assert_eq!(take.action(env(Some(&idle))), RecordAction::Start);
+    // A named take whose Stop slot ran out with the process alive is marked the same way.
+    let mut take = Take::Idle;
+    take.press(shot(), no_recorder(), 0);
+    take.picker_sent(1);
+    take.picker_started(1);
+    take.observe(
+        &status(1, 6, Phase::Running, Some((4, 1))),
+        Some(process(9)),
+        false,
+    );
+    assert_eq!(take.end_offer(), None);
 }

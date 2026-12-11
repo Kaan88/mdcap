@@ -154,7 +154,7 @@ fn main() {
         std::process::exit(exit::OK);
     }
     match ToChild::decode(&line) {
-        Ok(ToChild::Quit) => std::process::exit(exit::OK),
+        Ok(ToChild::Quit | ToChild::Cancel) => std::process::exit(exit::OK),
         Ok(ToChild::Shot { hotkey_qpc, .. }) => {
             let (now, freq) = qpc();
             let control = shot_control();

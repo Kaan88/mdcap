@@ -29,6 +29,8 @@ pub enum Command {
     StopRecording,
     /// Pause or resume the current recording.
     ToggleRecording,
+    /// End a recorder process that is alive but does not answer.
+    EndRecording,
     /// Open the main window (not built yet; the item is disabled).
     Open,
     /// Let go of every hotkey, or take them again.
@@ -52,6 +54,7 @@ impl Command {
             Command::Record => 104,
             Command::StopRecording => 110,
             Command::ToggleRecording => 111,
+            Command::EndRecording => 112,
             Command::Open => 105,
             Command::PauseHotkeys => 106,
             Command::TakeWindowsKeys => 107,
@@ -71,6 +74,7 @@ impl Command {
             Command::Record,
             Command::StopRecording,
             Command::ToggleRecording,
+            Command::EndRecording,
             Command::Open,
             Command::PauseHotkeys,
             Command::TakeWindowsKeys,
@@ -233,6 +237,27 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
     items
 }
 
+/// Add "End recording" under the Record or Stop item. The caller adds it only while the take
+/// model holds a known recorder process that does not answer ([`crate::take::Take::end_offer`]).
+pub fn offer_end_recording(items: &mut Vec<Item>) {
+    let at = items
+        .iter()
+        .position(|item| {
+            matches!(item, Item::Entry { id, .. }
+                if *id == Command::Record.id() || *id == Command::StopRecording.id())
+        })
+        .map_or(0, |at| at + 1);
+    items.insert(
+        at,
+        Item::Entry {
+            id: Command::EndRecording.id(),
+            text: String::from("End recording (not responding)\u{2026}"),
+            enabled: true,
+            checked: false,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     fn stop_recording() -> RecordAction {
@@ -245,6 +270,7 @@ mod tests {
                     attempt: AttemptId(1),
                 }),
                 floor: 0,
+                process: None,
             },
             shown: Some(Selection {
                 attempt: AttemptId(1),
@@ -544,5 +570,40 @@ mod tests {
         // A take that cannot be named yet, or seen right now, still offers Stop.
         assert_eq!(item(RecordAction::StopLater), ("Stop recording".into(), true));
         assert_eq!(item(stop_recording()), ("Stop recording".into(), true));
+    }
+
+    #[test]
+    fn end_recording_is_absent_from_every_built_menu_and_sits_under_the_record_item_when_offered() {
+        for action in [
+            RecordAction::Start,
+            RecordAction::Probe,
+            RecordAction::Wait,
+            RecordAction::StopLater,
+            stop_recording(),
+        ] {
+            let mut items = build(&MenuState {
+                recording_toggle: None,
+                recording_action: action,
+                rows: &[],
+                paused: false,
+                windows_keys_taken: false,
+                standby: "ready",
+            });
+            let end = |items: &[Item]| {
+                items.iter().position(
+                    |item| matches!(item, Item::Entry { id, .. } if *id == Command::EndRecording.id()),
+                )
+            };
+            assert_eq!(end(&items), None, "{action:?}");
+            offer_end_recording(&mut items);
+            let at = end(&items).unwrap();
+            assert!(matches!(
+                &items[at - 1],
+                Item::Entry { id, .. }
+                    if *id == Command::Record.id() || *id == Command::StopRecording.id()
+            ));
+        }
+        assert_eq!(Command::from_id(112), Some(Command::EndRecording));
+        assert_eq!(Command::EndRecording.capture(After::AsSetting), None);
     }
 }

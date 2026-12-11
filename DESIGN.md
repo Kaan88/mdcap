@@ -981,7 +981,16 @@ probes the recorder process every second. A Stop is addressed to its take (the k
 attempt, the menu to the exact selection it displayed) and handed to the watcher, which delivers
 it, proves it obsolete from a snapshot, or reports failure; a Stop pressed before the take can be
 named waits inside `Picking` or `Live`, cannot outlive that state, and becomes a notice after
-twelve seconds. An editor may open exactly when Record would start. The model reads no clock and
+twelve seconds. A second press while the picker is open and has not armed also tells the picker to
+cancel, as Escape would (a `cancel` line on its standard input), so that press does not end in a
+notice with nothing recording. A Stop for a take whose recorder process was replaced by a newer
+one is obsolete at once. If a known recorder process stays alive without answering a Stop or a
+question, `Live` is marked unresponsive, the notice says so, and only then the tray menu offers
+**End recording**: after a confirmation the resident ends that process by its verified identity
+(process id, creation time and executable, checked on the handle it terminates), runs recording
+recovery once the process is gone, and offers the recovered clip. Editors that wait for the desktop
+are queued, not replaced, and started one at a time. An editor may open exactly when Record would
+start. The model reads no clock and
 does no I/O; it is tested against a simulated recorder whose snapshots and picker lines arrive
 late, reordered across the two channels, or never.
 

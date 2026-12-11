@@ -36,6 +36,12 @@
 //!   picker child ends, and `Live` ends when the recorder process ends (probed once a second).
 //!   Nothing waits for a message that may never come.
 //! - **An editor waits for `Idle`.** [`Take::outstanding`] is the whole question.
+//! - **A waiting Stop is never dropped in silence.** A second press in an open picker also
+//!   tells the picker to cancel. If a take turns out to be live when that picker ends without
+//!   having named it, the take is someone else's: it is not stopped, and the user is told.
+//! - **A silent recorder can be ended.** A known recorder process that stays alive without
+//!   answering marks `Live` as unresponsive, and only then does the tray offer to end that
+//!   process, by its identity.
 //!
 //! "Finishing" is not a variant: it is `Live` whose current snapshot is past the point where a
 //! Stop means anything, and [`Take::action`] answers [`RecordAction::Wait`] for it.
@@ -57,6 +63,12 @@ pub const PROBE_WAIT_MS: u64 = 6_000;
 pub const STOP_FAILED: &str = "Could not stop the recording.";
 /// The notice when a recorder process exists but does not answer.
 pub const UNREACHABLE: &str = "Could not reach the recorder. A recording may still be active.";
+/// The notice when a verified recorder process is alive but does not answer. The tray menu
+/// then offers "End recording".
+pub const UNRESPONSIVE: &str = "The recorder is not responding. To end it, choose End recording in the mdcap tray menu. What it recorded so far is kept.";
+/// The notice when an open picker did not obey a second press of Record.
+pub const PICK_CANCEL_FAILED: &str =
+    "Could not close the recording picker. Press Esc in the picker to cancel it.";
 
 /// One take: an attempt within a recorder session. Stable from Arm to the terminal status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,10 +111,14 @@ impl StopTarget {
 ///
 /// `floor` is the recorder's status sequence at which the sender knew the target existed. A
 /// snapshot of the same session below it is older than the order and proves nothing about it.
+/// `process` is the recorder process that held the target, when known: a snapshot from a newer
+/// recorder process proves the target's recorder is gone, and one from an older process proves
+/// nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopOrder {
     pub target: StopTarget,
     pub floor: u64,
+    pub process: Option<ProcessIdentity>,
 }
 
 /// What the watcher does with a [`StopOrder`] given its latest snapshot.
@@ -114,16 +130,28 @@ pub enum Delivery {
     StopSelection(Selection),
     /// Ask the running take to stop.
     Stop(Selection),
-    /// The snapshot cannot decide yet: it is older than the order, or from another session.
+    /// The snapshot cannot decide yet: it is older than the order, or from an older recorder.
     Wait,
     /// The target is already stopping, over, or was replaced. Nothing is left to stop.
     Obsolete,
 }
 
 impl StopOrder {
-    /// The command for this order, decided from one snapshot alone.
-    pub fn delivery(self, status: &Status) -> Delivery {
+    /// The command for this order, decided from one snapshot and the recorder process it was
+    /// read from.
+    pub fn delivery(self, status: &Status, from: Option<ProcessIdentity>) -> Delivery {
         let key = self.target.key();
+        if let (Some(ours), Some(seen)) = (self.process, from)
+            && ours != seen
+        {
+            // One recorder runs at a time. A newer process answering means ours has exited,
+            // and its take with it. An older one is a connection that has not closed yet.
+            return if seen.created_at > ours.created_at {
+                Delivery::Obsolete
+            } else {
+                Delivery::Wait
+            };
+        }
         if status.session != key.session {
             return Delivery::Wait;
         }
@@ -173,6 +201,16 @@ pub struct Armed {
     pub sequence: u64,
 }
 
+impl Armed {
+    fn stop(self, floor: u64) -> StopOrder {
+        StopOrder {
+            target: StopTarget::Attempt(self.key),
+            floor,
+            process: Some(self.process),
+        }
+    }
+}
+
 /// The outstanding take. See the module text for the transitions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Take {
@@ -194,7 +232,8 @@ pub enum Take {
     },
     /// A take is, or may be, alive in the recorder. Only evidence that it is over leaves here.
     Live {
-        /// Which take. `None` only when a picker reported a start without ever naming it.
+        /// Which take. `None` when a recorder is known to be alive but has not named a take:
+        /// a picker reported a start without naming it, or the recorder does not answer.
         key: Option<TakeKey>,
         /// The recorder process, for the exit probe.
         process: Option<ProcessIdentity>,
@@ -203,6 +242,9 @@ pub enum Take {
         floor: Option<u64>,
         /// When a Stop pressed before `key` was known gives up.
         stop: Option<u64>,
+        /// The recorder process is alive but did not answer a Stop or a question. While this
+        /// holds, the tray offers to end that process. Any snapshot from it clears it.
+        unresponsive: bool,
     },
 }
 
@@ -249,6 +291,8 @@ pub enum ShownStop {
 pub struct Env<'a> {
     /// The recorder's snapshot, only while the watch connection that delivered it is up.
     pub snapshot: Option<&'a Status>,
+    /// The recorder process `snapshot` was read from.
+    pub process: Option<ProcessIdentity>,
     /// A capture (screenshot or pick) is between its key press and its `done`.
     pub standby_busy: bool,
     /// The watcher is attaching.
@@ -262,6 +306,8 @@ pub struct Env<'a> {
 pub enum Effect {
     /// Send this pick to the standby child.
     Dispatch(Shot),
+    /// Tell the picker in this standby child to cancel, as Escape would.
+    CancelPick(ChildId),
     /// Hand this Stop to the watcher.
     SendStop(StopOrder),
     /// Ask the watcher for one bounded rediscovery of the recorder.
@@ -286,7 +332,23 @@ fn live(phase: Phase) -> bool {
     !at_rest(phase) && !arming(phase)
 }
 
+const PICKING: Take = Take::Picking {
+    picker: None,
+    armed: None,
+    stop: None,
+};
+
 impl Take {
+    fn alive(key: Option<TakeKey>, process: Option<ProcessIdentity>, floor: Option<u64>) -> Take {
+        Take::Live {
+            key,
+            process,
+            floor,
+            stop: None,
+            unresponsive: false,
+        }
+    }
+
     /// Whether anything is outstanding. An editor may open only when nothing is.
     pub fn outstanding(&self) -> bool {
         !matches!(self, Take::Idle)
@@ -302,6 +364,35 @@ impl Take {
         match self {
             Take::Live { process, .. } => Some(*process),
             _ => None,
+        }
+    }
+
+    /// The recorder process the tray may offer to end: alive by the probe, known by identity,
+    /// and silent. `None` in every other state, so the item cannot appear otherwise.
+    pub fn end_offer(&self) -> Option<ProcessIdentity> {
+        match self {
+            Take::Live {
+                process: Some(process),
+                unresponsive: true,
+                ..
+            } => Some(*process),
+            _ => None,
+        }
+    }
+
+    /// A Stop went unanswered, or the watcher lost the recorder with a Stop undelivered. If
+    /// the take's recorder process is known, it is marked unresponsive; whether it was.
+    pub fn mark_unresponsive(&mut self) -> bool {
+        match self {
+            Take::Live {
+                process: Some(_),
+                unresponsive,
+                ..
+            } => {
+                *unresponsive = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -323,6 +414,14 @@ impl Take {
         }
     }
 
+    /// Whether a Stop is waiting in this state's slot.
+    pub fn stop_waiting(&self) -> bool {
+        matches!(
+            self,
+            Take::Picking { stop: Some(_), .. } | Take::Live { stop: Some(_), .. }
+        )
+    }
+
     fn floor(&self) -> u64 {
         match self {
             Take::Picking { armed, .. } => armed.map_or(0, |armed| armed.sequence),
@@ -331,11 +430,29 @@ impl Take {
         }
     }
 
+    fn process(&self) -> Option<ProcessIdentity> {
+        match self {
+            Take::Picking { armed, .. } => armed.map(|armed| armed.process),
+            Take::Live { process, .. } => *process,
+            _ => None,
+        }
+    }
+
     /// What Record does now. Never [`RecordAction::Start`] while a take may be alive.
     pub fn action(&self, env: Env<'_>) -> RecordAction {
-        let key_order = |key: TakeKey, floor: u64| StopOrder {
-            target: StopTarget::Attempt(key),
-            floor,
+        let stop_shown = |key: TakeKey, status: &Status, process| {
+            let order = StopOrder {
+                target: StopTarget::Attempt(key),
+                floor: status.sequence,
+                process,
+            };
+            match order.delivery(status, env.process) {
+                Delivery::Obsolete => RecordAction::Wait,
+                _ => RecordAction::Stop {
+                    order,
+                    shown: status.selection,
+                },
+            }
         };
         match self {
             Take::Probing { .. } => RecordAction::Wait,
@@ -350,23 +467,18 @@ impl Take {
                         _ => RecordAction::StopLater,
                     };
                 };
-                let shown = env
+                match env
                     .snapshot
-                    .filter(|status| TakeKey::of(status) == Some(key));
-                match shown {
-                    Some(status) => {
-                        let order = key_order(key, status.sequence);
-                        match order.delivery(status) {
-                            Delivery::Obsolete => RecordAction::Wait,
-                            _ => RecordAction::Stop {
-                                order,
-                                shown: status.selection,
-                            },
-                        }
-                    }
+                    .filter(|status| TakeKey::of(status) == Some(key))
+                {
+                    Some(status) => stop_shown(key, status, self.process()),
                     // Not in a current snapshot: the watcher finds the take or reports failure.
                     None => RecordAction::Stop {
-                        order: key_order(key, self.floor()),
+                        order: StopOrder {
+                            target: StopTarget::Attempt(key),
+                            floor: self.floor(),
+                            process: self.process(),
+                        },
                         shown: None,
                     },
                 }
@@ -381,16 +493,7 @@ impl Take {
                 }
                 // Another picker is arming, or a take the model has not folded in yet.
                 Some(status) => match TakeKey::of(status) {
-                    Some(key) => {
-                        let order = key_order(key, status.sequence);
-                        match order.delivery(status) {
-                            Delivery::Obsolete => RecordAction::Wait,
-                            _ => RecordAction::Stop {
-                                order,
-                                shown: status.selection,
-                            },
-                        }
-                    }
+                    Some(key) => stop_shown(key, status, env.process),
                     None => RecordAction::Wait,
                 },
                 None if env.standby_busy => RecordAction::Wait,
@@ -414,24 +517,22 @@ impl Take {
         }
     }
 
+    fn send(order: StopOrder, shown: Option<Selection>) -> Vec<Effect> {
+        if shown.is_some() {
+            vec![Effect::SendStop(order)]
+        } else {
+            vec![Effect::SendStop(order), Effect::Reattach]
+        }
+    }
+
     /// Record was pressed (key, tray click or `--capture`).
     pub fn press(&mut self, shot: Shot, env: Env<'_>, now_ms: u64) -> Vec<Effect> {
         match self.action(env) {
             RecordAction::Start => {
-                *self = Take::Picking {
-                    picker: None,
-                    armed: None,
-                    stop: None,
-                };
+                *self = PICKING;
                 vec![Effect::Dispatch(shot)]
             }
-            RecordAction::Stop { order, shown } => {
-                if shown.is_some() {
-                    vec![Effect::SendStop(order)]
-                } else {
-                    vec![Effect::SendStop(order), Effect::Reattach]
-                }
-            }
+            RecordAction::Stop { order, shown } => Self::send(order, shown),
             RecordAction::StopLater => self.stop_later(now_ms),
             RecordAction::Probe => {
                 *self = Take::Probing {
@@ -444,11 +545,14 @@ impl Take {
         }
     }
 
+    /// A Stop for a take that cannot be named yet. In an open picker that has not armed, it
+    /// also cancels the picker itself, as Escape would: nothing is recording, so the second
+    /// press must not end in a "could not stop" notice twelve seconds later.
     fn stop_later(&mut self, now_ms: u64) -> Vec<Effect> {
         match self {
-            Take::Picking { stop, .. } => {
+            Take::Picking { picker, stop, .. } => {
                 stop.get_or_insert(now_ms.saturating_add(STOP_WAIT_MS));
-                Vec::new()
+                picker.map(Effect::CancelPick).into_iter().collect()
             }
             Take::Live { stop, .. } => {
                 stop.get_or_insert(now_ms.saturating_add(STOP_WAIT_MS));
@@ -471,37 +575,38 @@ impl Take {
                 vec![Effect::SendStop(StopOrder {
                     target: StopTarget::Selection(session, selection),
                     floor: sequence,
+                    process: order.process,
                 })]
             }
             (ShownStop::Take(key), RecordAction::Stop { order, shown })
                 if order.target.key() == key =>
             {
-                if shown.is_some() {
-                    vec![Effect::SendStop(order)]
-                } else {
-                    vec![Effect::SendStop(order), Effect::Reattach]
-                }
+                Self::send(order, shown)
             }
             // The unnamed take got its name while the menu was open: it is still that take,
             // because the slot's variant was never left.
-            (ShownStop::Unnamed, RecordAction::Stop { order, shown }) => {
-                if shown.is_some() {
-                    vec![Effect::SendStop(order)]
-                } else {
-                    vec![Effect::SendStop(order), Effect::Reattach]
-                }
-            }
+            (ShownStop::Unnamed, RecordAction::Stop { order, shown }) => Self::send(order, shown),
             (ShownStop::Unnamed, RecordAction::StopLater) => self.stop_later(now_ms),
             _ => Vec::new(),
         }
     }
 
-    /// The pick line was written to standby child `child`.
-    pub fn picker_sent(&mut self, child: ChildId) {
-        if let Take::Picking { picker, armed, .. } = self {
+    /// The pick line was written to standby child `child`. A Stop pressed while the pick was
+    /// still waiting for its child cancels the picker now.
+    pub fn picker_sent(&mut self, child: ChildId) -> Vec<Effect> {
+        if let Take::Picking {
+            picker,
+            armed,
+            stop,
+        } = self
+        {
             *picker = Some(child);
             *armed = None;
+            if stop.is_some() {
+                return vec![Effect::CancelPick(child)];
+            }
         }
+        Vec::new()
     }
 
     fn is_picker(&self, child: ChildId) -> bool {
@@ -522,10 +627,7 @@ impl Take {
         *slot = Some(armed);
         if stop.take().is_some() {
             return vec![
-                Effect::SendStop(StopOrder {
-                    target: StopTarget::Attempt(armed.key),
-                    floor: armed.sequence,
-                }),
+                Effect::SendStop(armed.stop(armed.sequence)),
                 Effect::Reattach,
             ];
         }
@@ -539,18 +641,10 @@ impl Take {
         match self {
             Take::Picking { stop, .. } if ours => {
                 let waiting = stop.is_some();
-                *self = Take::Live {
-                    key: Some(armed.key),
-                    process: Some(armed.process),
-                    floor: Some(armed.sequence),
-                    stop: None,
-                };
+                *self = Take::alive(Some(armed.key), Some(armed.process), Some(armed.sequence));
                 if waiting {
                     vec![
-                        Effect::SendStop(StopOrder {
-                            target: StopTarget::Attempt(armed.key),
-                            floor: armed.sequence,
-                        }),
+                        Effect::SendStop(armed.stop(armed.sequence)),
                         Effect::Reattach,
                     ]
                 } else {
@@ -575,18 +669,14 @@ impl Take {
             return Vec::new();
         };
         let (armed, stop) = (*armed, *stop);
-        *self = Take::Live {
-            key: armed.map(|armed| armed.key),
-            process: armed.map(|armed| armed.process),
-            floor: armed.map(|armed| armed.sequence),
-            stop: None,
-        };
+        *self = Take::alive(
+            armed.map(|armed| armed.key),
+            armed.map(|armed| armed.process),
+            armed.map(|armed| armed.sequence),
+        );
         match (armed, stop) {
             (Some(armed), Some(_)) => vec![
-                Effect::SendStop(StopOrder {
-                    target: StopTarget::Attempt(armed.key),
-                    floor: armed.sequence,
-                }),
+                Effect::SendStop(armed.stop(armed.sequence)),
                 Effect::Reattach,
             ],
             // Still unnamed: keep waiting for a snapshot to name it.
@@ -601,17 +691,23 @@ impl Take {
     }
 
     /// The picker `child` ended without the recorder owning a take: cancelled, failed or gone.
-    pub fn picker_ended(&mut self, child: ChildId) {
-        if self.is_picker(child) {
+    /// Whether this was our picker.
+    pub fn picker_ended(&mut self, child: ChildId) -> bool {
+        let ours = self.is_picker(child);
+        if ours {
             *self = Take::Idle;
         }
+        ours
     }
 
-    /// No capture is pending in the standby machine, so no picker of ours exists.
-    pub fn standby_idle(&mut self) {
-        if matches!(self, Take::Picking { .. }) {
+    /// No capture is pending in the standby machine, so no picker of ours exists. Whether a
+    /// pick was dropped.
+    pub fn standby_idle(&mut self) -> bool {
+        let picking = matches!(self, Take::Picking { .. });
+        if picking {
             *self = Take::Idle;
         }
+        picking
     }
 
     /// A snapshot arrived from the recorder process `process`.
@@ -634,11 +730,7 @@ impl Take {
                     if standby_busy {
                         return Vec::new();
                     }
-                    *self = Take::Picking {
-                        picker: None,
-                        armed: None,
-                        stop: None,
-                    };
+                    *self = PICKING;
                     return vec![Effect::Dispatch(press)];
                 }
                 self.adopt(status, process);
@@ -648,8 +740,9 @@ impl Take {
                         let order = StopOrder {
                             target: StopTarget::Attempt(key),
                             floor: status.sequence,
+                            process,
                         };
-                        match order.delivery(status) {
+                        match order.delivery(status, process) {
                             Delivery::Obsolete => Vec::new(),
                             _ => vec![Effect::SendStop(order)],
                         }
@@ -664,18 +757,10 @@ impl Take {
                 match *armed {
                     // Accept crossed before the picker's line was read.
                     Some(armed) if shown == Some(armed.key) => {
-                        let waiting = matches!(self, Take::Picking { stop: Some(_), .. });
-                        *self = Take::Live {
-                            key: Some(armed.key),
-                            process: process.or(Some(armed.process)),
-                            floor: None,
-                            stop: None,
-                        };
+                        let waiting = self.stop_waiting();
+                        *self = Take::alive(Some(armed.key), process.or(Some(armed.process)), None);
                         if waiting {
-                            vec![Effect::SendStop(StopOrder {
-                                target: StopTarget::Attempt(armed.key),
-                                floor: status.sequence,
-                            })]
+                            vec![Effect::SendStop(armed.stop(status.sequence))]
                         } else {
                             Vec::new()
                         }
@@ -687,13 +772,18 @@ impl Take {
                         // Older than our Arm: says nothing about now.
                         Vec::new()
                     }
-                    // Someone else's take is live; our picker lost and will end. The waiting
-                    // Stop was for our pick, not for that take, and goes with the variant.
-                    _ => {
+                    // Our attempt was replaced: someone else's take is live and our picker
+                    // will end. (No Stop can be waiting: the Arm line released it.)
+                    Some(_) => {
                         *self = Take::Idle;
                         self.adopt(status, process);
                         Vec::new()
                     }
+                    // A take is live and our picker has not said which attempt is its own.
+                    // The snapshot may be ahead of the picker's lines, so this may be our
+                    // take: stay, with any waiting Stop, until the picker names its attempt
+                    // or ends. The edge reads the held snapshot again at either.
+                    None => Vec::new(),
                 }
             }
             Take::Live {
@@ -701,6 +791,7 @@ impl Take {
                 process: held,
                 floor,
                 stop,
+                unresponsive,
             } => {
                 if let (Some(held), Some(seen)) = (*held, process)
                     && held != seen
@@ -714,6 +805,8 @@ impl Take {
                     self.adopt(status, process);
                     return Vec::new();
                 }
+                // The recorder answered.
+                *unresponsive = false;
                 match *key {
                     None => {
                         if live(status.phase) {
@@ -727,6 +820,7 @@ impl Take {
                                 return vec![Effect::SendStop(StopOrder {
                                     target: StopTarget::Attempt(key),
                                     floor: status.sequence,
+                                    process: *held,
                                 })];
                             }
                         } else {
@@ -763,34 +857,47 @@ impl Take {
     /// From `Idle`: a snapshot showing a take past Accept makes it the outstanding take.
     fn adopt(&mut self, status: &Status, process: Option<ProcessIdentity>) {
         if live(status.phase) {
-            *self = Take::Live {
-                key: TakeKey::of(status),
-                process,
-                floor: None,
-                stop: None,
-            };
+            *self = Take::alive(TakeKey::of(status), process, None);
         }
     }
 
-    /// The watcher finished an attachment episode without reaching the recorder.
-    pub fn unreachable(&mut self, recorder_exists: bool, standby_busy: bool) -> Vec<Effect> {
+    /// The watcher finished an attachment episode without reaching the recorder. `peer` is
+    /// the recorder process the watcher connected to without getting an answer, if it did.
+    pub fn unreachable(
+        &mut self,
+        recorder_exists: bool,
+        standby_busy: bool,
+        peer: Option<ProcessIdentity>,
+    ) -> Vec<Effect> {
         match self {
             Take::Probing { press, .. } => {
                 let press = press.clone();
                 if recorder_exists {
-                    *self = Take::Idle;
-                    vec![Effect::Notice(UNREACHABLE)]
+                    match peer {
+                        // A verified recorder process that does not answer. It may be
+                        // recording, so it is held as a take the tray can offer to end.
+                        Some(process) => {
+                            *self = Take::Live {
+                                key: None,
+                                process: Some(process),
+                                floor: None,
+                                stop: None,
+                                unresponsive: true,
+                            };
+                            vec![Effect::Notice(UNRESPONSIVE)]
+                        }
+                        None => {
+                            *self = Take::Idle;
+                            vec![Effect::Notice(UNREACHABLE)]
+                        }
+                    }
                 } else if standby_busy {
                     // A capture began while the press waited: it is not interrupted.
                     *self = Take::Idle;
                     Vec::new()
                 } else {
                     // No recorder process, so no take: the press is a Start after all.
-                    *self = Take::Picking {
-                        picker: None,
-                        armed: None,
-                        stop: None,
-                    };
+                    *self = PICKING;
                     vec![Effect::Dispatch(press)]
                 }
             }
@@ -819,16 +926,31 @@ impl Take {
     }
 
     /// A deadline may have passed.
-    pub fn tick(&mut self, now_ms: u64, recorder_exists: bool, standby_busy: bool) -> Vec<Effect> {
+    pub fn tick(
+        &mut self,
+        now_ms: u64,
+        recorder_exists: bool,
+        standby_busy: bool,
+        peer: Option<ProcessIdentity>,
+    ) -> Vec<Effect> {
         match self {
             Take::Probing { deadline, .. } if now_ms >= *deadline => {
-                self.unreachable(recorder_exists, standby_busy)
+                self.unreachable(recorder_exists, standby_busy, peer)
             }
-            Take::Picking { stop, .. } | Take::Live { stop, .. }
-                if stop.is_some_and(|deadline| now_ms >= deadline) =>
-            {
+            // The picker was told to cancel and neither ended nor armed.
+            Take::Picking { stop, .. } if stop.is_some_and(|deadline| now_ms >= deadline) => {
                 *stop = None;
-                vec![Effect::Notice(STOP_FAILED)]
+                vec![Effect::Notice(PICK_CANCEL_FAILED)]
+            }
+            Take::Live { stop, .. } if stop.is_some_and(|deadline| now_ms >= deadline) => {
+                *stop = None;
+                // Nothing named the take in time. With a known recorder process that the
+                // probe still finds alive, that process is not answering.
+                vec![Effect::Notice(if self.mark_unresponsive() {
+                    UNRESPONSIVE
+                } else {
+                    STOP_FAILED
+                })]
             }
             _ => Vec::new(),
         }

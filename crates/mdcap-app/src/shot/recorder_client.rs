@@ -251,6 +251,9 @@ impl RecorderLink for Client {
     }
 }
 
+/// Marks a failure detail as "the recorder is another build".
+const OTHER_BUILD: &str = "recorder of another build";
+
 /// Why a recorder frame could not be read. A recorder of another build is named as such, so
 /// the user is told to restart instead of "the recorder stopped".
 fn frame_failure(error: mdcap_proto::recording::FrameError) -> String {
@@ -258,8 +261,7 @@ fn frame_failure(error: mdcap_proto::recording::FrameError) -> String {
         mdcap_proto::recording::FrameError::Protocol(mdcap_proto::ProtoError::WrongVersion(
             version,
         )) => format!(
-            "{}: the recorder is build {version}, this helper is {}",
-            mdcap_proto::RESTART_NOTICE,
+            "{OTHER_BUILD}: the recorder is build {version}, this helper is {}",
             mdcap_proto::VERSION
         ),
         other => other.to_string(),
@@ -267,8 +269,9 @@ fn frame_failure(error: mdcap_proto::recording::FrameError) -> String {
 }
 
 fn user_failure_message(detail: &str) -> &str {
-    if detail.contains(mdcap_proto::RESTART_NOTICE) {
-        mdcap_proto::RESTART_NOTICE
+    if detail.contains(OTHER_BUILD) {
+        // Restarting the tray would not help: the recorder is a detached process.
+        mdcap_proto::OTHER_BUILD_RECORDER
     } else if detail.contains("may still be active") {
         "Recorder communication failed. Recording may still be active."
     } else if detail == "Recorder is already busy" {
@@ -1509,8 +1512,12 @@ mod tests {
         let detail = FromRecorder::decode(line).map_err(frame_failure).unwrap_err();
         assert_eq!(
             user_failure_message(&format!("Cannot verify recorder: {detail}")),
-            mdcap_proto::RESTART_NOTICE
+            mdcap_proto::OTHER_BUILD_RECORDER
         );
+        // The notice must not send the user to restart the tray: that leaves the detached
+        // recorder running.
+        assert!(!mdcap_proto::OTHER_BUILD_RECORDER.contains("restart"));
+        assert!(mdcap_proto::OTHER_BUILD_RECORDER.encode_utf16().count() <= 255);
         // Any other unreadable frame keeps the general message.
         let detail = FromRecorder::decode(&format!("{}\tnonsense\n", mdcap_proto::VERSION))
             .map_err(frame_failure)

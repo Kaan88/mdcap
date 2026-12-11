@@ -432,6 +432,9 @@ pub(super) struct RunOptions {
     pub script: Option<PathBuf>,
     /// The hotkey's counter value, when started from the standby child.
     pub stamp: Option<u64>,
+    /// Receives one message when the resident asks for the picker to be cancelled (a second
+    /// press of Record before the picker armed). Handled as Escape would be.
+    pub cancel: Option<mpsc::Receiver<()>>,
 }
 
 const CHOICES_FILE: &str = "record-choices.txt";
@@ -533,6 +536,16 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                     history_tx.send(mdcap_library::last_region(&history_root, &history_displays));
                 wake.post();
             });
+            let cancel_asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Some(requests) = options.cancel {
+                let (asked, wake) = (cancel_asked.clone(), Wake::current());
+                std::thread::spawn(move || {
+                    if requests.recv().is_ok() {
+                        asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        wake.post();
+                    }
+                });
+            }
             aim.wants_last = options.mode == Mode::RecordLastRegion;
             let mut session = Session::new(load_choices(root));
             // From here every exit, error or panic reaches the recorder as a cancel unless accepted.
@@ -592,6 +605,13 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                         return Err(reason.into());
                     }
                     next_event(Some(50))?;
+                    continue;
+                }
+                // Not reached while an accept or a cancel is already pending (above).
+                if cancel_asked.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    && let Some(out) = session.cancel(link)
+                {
+                    (pending, pending_since) = begin_pending(out, || overlay.hide());
                     continue;
                 }
                 let mut repaint = false;
