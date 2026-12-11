@@ -616,3 +616,31 @@ library whose status file names the newest take, and writes its PID, selection
 and original command line to `<case>-editor.txt`. A second window for the same
 library fails the case, as does a window that never selects the take.
 `scripts/live-batch-unit.ps1` covers the check with fixtures.
+
+### Settings hand checks
+
+These rows run as REVIEW stages in the R26 plan. Select them with
+`-Phase r26 -Only 'settings-*'`. Use a fresh directory created inside this
+batch's run and a unique named instance. Start the fixture processes with
+process-local APPDATA and LOCALAPPDATA pointing to directories inside the run,
+and give the resident an explicit `--log <run-directory>/resident.log`.
+Point the resident and direct `mdcap-app ui --page settings` launches at
+the same library with `--instance <name> --library <run-directory>`. Named runs
+put their editable settings in the test library's `settings/settings.txt`.
+Before starting the resident, seed that file with `version=1`, a benign
+comment, an unknown field, and only a private test chord in `keys` such as
+`Ctrl+Alt+Shift+F10 = select`. Choose a chord that registers successfully.
+Use a dedicated test window with disposable content for capture checks.
+Verify its identity and foreground before any input. These hand checks
+use operator input and do not inject SendInput.
+
+| Row | Evidence for passing |
+|---|---|
+| settings-page-and-single-window | Open Settings from the tray twice with the main window already open and minimized. Confirm the same window is restored, the Settings page opens, and Esc returns to the prior selection. Walk all groups with the keyboard and Narrator, including hotkey row names, Add and Remove, disabled options, status messages and Open settings file. Check at high DPI and with a Windows contrast theme. Change one item and compare the file byte for byte to confirm that only its record changed. |
+| settings-hotkeys-live-reload | Add, change and remove a row. Reject a duplicate and a bare printable key. Open a conflicting chord registration in a private fixture and verify the row shows the Windows refusal. Replace the settings file externally and verify the new chord and inherited screenshot after-action apply with the same resident PID. Compare idle CPU and thread count with the established resident baseline after the reload finishes. |
+| settings-recording-and-folder-copy | Use product capture routes to exercise the saved frame rate, countdown, sound and pointer choices. Verify All, Explicit saves only, and Off, with both folder paths under the run and a template with a title and counter. Confirm separate library files survive with Off and that the quiet thumbnail still opens the right capture. Compare the recording options on a second take after editing the file. |
+| settings-startup-and-windows-keys | First check the controls in the named instance. The stateful registry check needs an isolated Windows account or VM on the laptop. Verify startup and takeover default on, inspect the Run value and Explorer and Print Screen values, turn startup off and restore the Windows keys in Settings. Restart Explorer with the operator's knowledge and verify Search, Run, and the previous Print Screen behavior. Restore the original registry values and remove only the fixture's backup, settings and library. Leave this row REVIEW if a separate account or VM is unavailable. |
+
+Quit only the named resident and its fixture tools. Remove only files and
+directories created for these cases. Do not rename or overwrite the laptop's
+existing settings, library, or takeover backup to make the fixture run.
