@@ -784,6 +784,16 @@ impl<'a> Overlay<'a> {
 
     /// Shows small click-through control images in order and hides any old unused ones.
     pub fn controls(&mut self, images: &[Tile<'_>], alpha: u8) -> Result<()> {
+        self.controls_with_preview(images, alpha, None)
+    }
+
+    /// A persistent first tile can be left in place or updated in image-local coordinates.
+    pub fn controls_with_preview(
+        &mut self,
+        images: &[Tile<'_>],
+        alpha: u8,
+        preview: Option<Option<Rect>>,
+    ) -> Result<()> {
         // SAFETY: Transfers each borrowed image into a temporary DIB used synchronously by USER.
         unsafe {
             for (i, image) in images.iter().enumerate() {
@@ -791,7 +801,13 @@ impl<'a> Overlay<'a> {
                     self.controls
                         .push(make(TILE, image.rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?);
                 }
-                present(self.controls[i].0, image, alpha)?;
+                match (i, preview) {
+                    (0, Some(None)) => {}
+                    (0, Some(Some(dirty))) => {
+                        present_dirty(self.controls[i].0, image, alpha, Some(dirty))?
+                    }
+                    _ => present(self.controls[i].0, image, alpha)?,
+                }
             }
             for unused in &self.controls[images.len()..] {
                 let _ = ShowWindow(unused.0, SW_HIDE);
@@ -1040,6 +1056,16 @@ unsafe fn with_bitmap(image: &Tile<'_>, paint: impl FnOnce(HDC) -> Result<()>) -
 }
 
 unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
+    // SAFETY: Same window and synchronous DIB requirements as present_dirty.
+    unsafe { present_dirty(hwnd, image, alpha, None) }
+}
+
+unsafe fn present_dirty(
+    hwnd: HWND,
+    image: &Tile<'_>,
+    alpha: u8,
+    dirty: Option<Rect>,
+) -> Result<()> {
     let r = image.rect;
     // SAFETY: This copies the temporary DIB into the owner thread's live layered window.
     unsafe {
@@ -1050,6 +1076,32 @@ unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
                 SourceConstantAlpha: alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
+            if let Some(dirty) = dirty {
+                let size = SIZE { cx: r.w, cy: r.h };
+                let destination = POINT { x: r.x, y: r.y };
+                let source = POINT::default();
+                let clip = RECT {
+                    left: dirty.x,
+                    top: dirty.y,
+                    right: dirty.right(),
+                    bottom: dirty.bottom(),
+                };
+                return UpdateLayeredWindowIndirect(
+                    hwnd,
+                    &UPDATELAYEREDWINDOWINFO {
+                        cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                        pptDst: &destination,
+                        psize: &size,
+                        hdcSrc: dc,
+                        pptSrc: &source,
+                        pblend: &blend,
+                        dwFlags: ULW_ALPHA,
+                        prcDirty: &clip,
+                        ..Default::default()
+                    },
+                )
+                .ok();
+            }
             UpdateLayeredWindow(
                 hwnd,
                 None,

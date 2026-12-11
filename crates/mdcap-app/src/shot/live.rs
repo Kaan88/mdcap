@@ -58,6 +58,14 @@ impl LiveAim {
         matches!(self.view, View::Key | View::Starting(None))
     }
 
+    /// Starts holding the live pixels once, so a following confirmation can use the preview.
+    pub(super) fn freeze_for_output(&mut self, displays: &[Rect]) -> bool {
+        if matches!(self.view, View::Live) {
+            self.toggle(displays);
+        }
+        self.transparent()
+    }
+
     pub(super) fn first_frame(&self) -> Option<Instant> {
         self.first_frame
     }
@@ -319,6 +327,8 @@ mod tests {
             windows: Vec::new(),
         });
         live.view = View::Refrozen(Arc::clone(&frame));
+        assert!(!live.accepts_key_preview());
+        assert!(!live.freeze_for_output(&[]));
         live.toggle(&[]);
         live.toggle(&[]);
         assert!(matches!(live.view, View::Refrozen(ref value) if Arc::ptr_eq(value, &frame)));

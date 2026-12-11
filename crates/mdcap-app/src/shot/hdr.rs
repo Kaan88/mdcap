@@ -533,7 +533,7 @@ pub(super) fn protected<T>(work: impl FnOnce() -> T) -> Result<T, &'static str> 
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| "rebuild panicked")
 }
 
-pub(super) fn publish(stored: &Stored, picture: &ExactPicture) -> String {
+pub(super) fn publish(stored: &Stored, picture: &ExactPicture, asset: &str) -> String {
     let hdr = match &picture.hdr {
         None => "none".into(),
         Some(words) => match encode_jxr(picture.image.width, picture.image.height, words)
@@ -544,7 +544,7 @@ pub(super) fn publish(stored: &Stored, picture: &ExactPicture) -> String {
             Err(e) => format!("JPEG XR failed ({e})"),
         },
     };
-    format!("enhancement=exact.png hdr={hdr}")
+    format!("enhancement={asset} hdr={hdr}")
 }
 
 #[cfg(test)]

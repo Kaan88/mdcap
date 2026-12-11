@@ -10,6 +10,12 @@ use mdshared_ui::{
 mod text;
 pub(crate) use text::prompt;
 
+pub(crate) fn shift_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+    // SAFETY: Queries the keyboard state for the current UI message queue.
+    unsafe { GetKeyState(i32::from(VK_SHIFT.0)) < 0 }
+}
+
 pub(crate) fn picture_formats(
     image: &Image,
     png: Vec<u8>,
@@ -127,6 +133,7 @@ pub(crate) struct Session {
     redo: Vec<Document>,
     gesture: Option<Gesture>,
     start: Option<Document>,
+    error: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +166,7 @@ impl Session {
             redo: Vec::new(),
             gesture: None,
             start: None,
+            error: None,
         }
     }
 
@@ -262,11 +270,21 @@ impl Session {
         if previous == self.document {
             return;
         }
+        if let Err(error) = self.document.validate_edit() {
+            self.document = previous;
+            self.selected = None;
+            self.error = Some(error.to_string());
+            return;
+        }
         self.redo.clear();
         if self.undo.len() == 32 {
             self.undo.remove(0);
         }
         self.undo.push(previous);
+    }
+
+    pub(crate) fn take_error(&mut self) -> Option<String> {
+        self.error.take()
     }
 
     pub(crate) fn cancel(&mut self) {
@@ -287,12 +305,10 @@ impl Session {
     }
 
     fn hit(&self, point: Point, tolerance: f32) -> Option<usize> {
-        self.document.objects.iter().rposition(|o| {
-            let (low, high) = o.shape.bounds();
-            (0..2).all(|axis| {
-                ((low[axis] - tolerance)..=(high[axis] + tolerance)).contains(&point[axis])
-            })
-        })
+        self.document
+            .objects
+            .iter()
+            .rposition(|o| o.shape.hit(point, tolerance))
     }
 
     pub(crate) fn edit_text(
@@ -367,6 +383,10 @@ impl Session {
             Tool::Text | Tool::Eyedropper => return,
         };
         let i = self.document.objects.len();
+        if i >= 4096 {
+            self.error = Some("This screenshot already has 4,096 annotation objects".into());
+            return;
+        }
         self.start = Some(self.document.clone());
         self.document.objects.push(Object {
             colour: self.colour,
@@ -482,6 +502,8 @@ impl Session {
             (Command::Undo, "Undo".into()),
             (Command::Redo, "Redo".into()),
             (Command::Delete, "Delete".into()),
+            (Command::Backward, "Back".into()),
+            (Command::Forward, "Front".into()),
         ]);
         row(options, rect.y);
         let mut tools: Vec<_> = TOOLS[..n]
@@ -547,6 +569,40 @@ fn sorted(a: Point, b: Point) -> (Point, Point) {
 }
 
 #[cfg(test)]
+pub(crate) struct TestDirectory(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestDirectory {
+    pub(crate) fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "mdcap-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create test directory: {error}"),
+            }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -582,5 +638,55 @@ mod tests {
             edit.command(Command::Redo);
         }
         assert_eq!(edit.document, cropped);
+    }
+
+    #[test]
+    fn selecting_uses_the_visible_shape_and_limits_reject_only_one_edit() {
+        let line = Geometry::Line {
+            from: [0., 0.],
+            to: [48., 48.],
+            width: 2.,
+        };
+        assert!(line.hit([25., 24.], 2.));
+        assert!(!line.hit([4., 35.], 2.));
+        let shape = Object {
+            colour: [128; 3],
+            shape: line,
+        };
+        let mut edit = Session::new(Document {
+            crop: None,
+            objects: vec![shape; 4096],
+        });
+        edit.command(Command::Tool(Tool::Pen));
+        edit.press([4., 8.], 3.);
+        assert!(!edit.active());
+        assert!(edit.take_error().unwrap().contains("4,096"));
+        edit.command(Command::Tool(Tool::Select));
+        edit.press([8., 8.], 2.);
+        edit.release();
+        edit.command(Command::Delete);
+        assert_eq!(edit.document.objects.len(), 4095);
+        edit.command(Command::Tool(Tool::Pen));
+        edit.press([4., 8.], 3.);
+        edit.release();
+        assert_eq!(edit.document.objects.len(), 4096);
+        let long = Object {
+            colour: [128; 3],
+            shape: Geometry::Text {
+                at: [5., 8.],
+                text: "\\".repeat(mdcap_library::annotations::MAX_TEXT_BYTES),
+                size: 18.,
+            },
+        };
+        assert!(
+            Document {
+                crop: None,
+                objects: vec![long; 550]
+            }
+            .validate_edit()
+            .unwrap_err()
+            .to_string()
+            .contains("4 MiB")
+        );
     }
 }

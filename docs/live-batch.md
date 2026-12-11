@@ -597,19 +597,19 @@ outcome, or REVIEW with the observed behavior and capture ID. Use
 | `main-window-foreground-and-deferral` | With another app active, verify an ordinary capture keeps that app in front. Use tray Open and verify the window comes forward. Finish a recording or request Edit while a later capture is active, and verify the editor waits for capture to finish. Verify a recovered clip from the tray selects the same window once capture is idle. |
 | `main-window-trim-switch-reopen-export` | Play a recording with audio, change an edge, and immediately select a screenshot. Reopen the recording and verify the saved range and clean playback state. Export the range and play it in Windows Media Player and Edge. In a disposable copy, force the trim save to fail and verify the recording stays selected with an error when requesting another item. |
 
-### Querying the main window selection
-
 ### Annotation hand checks
 
-Use a disposable library and test windows launched for these checks. These rows leave the
-desktop untouched and send no synthetic input. Use
+Use a disposable Windows profile for clipboard checks, or save the existing clipboard and
+restore it after the checks. Start the test instance with an explicit disposable `--library`
+and `--folder`. Use only the fixture and drop-target windows started for this run. The batch
+rows record REVIEW and send no synthetic input. Use
 `-Phase r26 -Only 'r26/main-window-annotation-*' -DryRun` to list them.
 
 | Stage | PASS evidence |
 | --- | --- |
 | `main-window-annotation-reopen` | On a test window, add the seven object types in the overlay and open the capture with Ctrl+E. Move, resize, recolour and delete objects. Undo and redo, then crop and sample a colour in the editor. Reopen in a fresh editor process and verify the object list, text and crop. The original PNG hash is identical. |
 | `main-window-annotation-focus-and-ime` | Record the foreground test window before capture. Open the overlay text dialog and use an installed IME to compose and commit text. Verify typing an annotation shortcut enters text, Escape cancels the dialog without closing the overlay, and the foreground returns to the test window after both OK and Cancel. Repeat in the editor and switch voluntarily to a second test window during entry. Verify the dialog does not pull focus back from it. |
-| `main-window-annotation-handoff` | From the same capture, collect the clipboard PNG, Copy file PNG, Save and Save As PNGs, and the files dragged from the overlay and editor into a disposable target. Compare decoded RGBA and dimensions to the matching preview. Check both strip and quiet thumbnails against the corresponding flat image, including their scaling. Use a second display or rounded window if available, and verify view-only provenance blocks handoff. |
+| `main-window-annotation-handoff` | Capture the same static fixture image repeatedly at the same position and scale. Recreate the same selection and marks for each overlay action that closes the capture. Collect clipboard PNG and Copy file PNG, Save and Save As PNGs, and files dragged from the overlay, editor and recent strip into the fixture drop target. Compare their decoded RGBA and dimensions to the matching preview, then check strip and quiet thumbnail scaling. Change the committed revision in the disposable library before dragging a stale thumbnail and verify refusal. Use a rounded window or second display if available. |
 | `main-window-annotation-first-frame` | Run the existing first-frame profile on matching base and annotation builds using the same test desktop, laptop power mode and display. Record median and p95 time to visible and the capture count for both. PASS if both stay within the existing timing budget with no reproducible regression. |
 
 ### Querying the main window selection

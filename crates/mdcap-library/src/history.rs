@@ -12,6 +12,7 @@ pub struct HistoryEntry {
     /// A damaged journal line may have changed this capture: see
     /// [`journal::Replayed::uncertain`]. Damage elsewhere in the journal does not set it.
     pub journal_uncertain: bool,
+    pub annotation_uncertain: bool,
 }
 
 /// A partial replay can still list captures. Screenshot output requires intact provenance.
@@ -30,6 +31,7 @@ pub fn history(root: &Path) -> io::Result<History> {
     let replay = read_captures(root)?;
     let damaged = replay.damaged;
     let uncertain = replay.uncertain;
+    let annotation_uncertain = replay.annotation_uncertain;
     let mut captures = replay.captures;
     captures.retain(|capture| match capture.kind {
         CaptureKind::Screenshot => true,
@@ -57,6 +59,7 @@ pub fn history(root: &Path) -> io::Result<History> {
         .map(|capture| HistoryEntry {
             directory: directories.remove(&capture.id).flatten(),
             journal_uncertain: uncertain.contains(&capture.id),
+            annotation_uncertain: annotation_uncertain.contains(&capture.id),
             capture,
         })
         .collect();
@@ -92,6 +95,7 @@ pub fn history_entry(
     check()?;
     Ok(Some(HistoryEntry {
         journal_uncertain: replay.uncertain.contains(&capture.id),
+        annotation_uncertain: replay.annotation_uncertain.contains(&capture.id),
         capture,
         directory,
     }))
@@ -169,7 +173,7 @@ fn field<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Option<&'a str>
         .last()
 }
 
-fn ordinary_asset(directory: &Path, name: &str) -> io::Result<File> {
+pub(super) fn ordinary_asset(directory: &Path, name: &str) -> io::Result<File> {
     let path = directory.join(name);
     let metadata = fs::symlink_metadata(&path)
         .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
@@ -223,6 +227,7 @@ impl HistoryEntry {
         self.capture.kind == CaptureKind::Screenshot
             && other.capture.kind == CaptureKind::Screenshot
             && self.journal_uncertain == other.journal_uncertain
+            && self.annotation_uncertain == other.annotation_uncertain
             && self.capture.id == other.capture.id
             && self.capture.used == other.capture.used
             && self.capture.extras.used == other.capture.extras.used
@@ -252,6 +257,8 @@ pub enum ViewOnly {
     Unused,
     /// A damaged journal line was a selection or delete record of this very capture.
     JournalDamaged,
+    /// The current object revision cannot be established.
+    AnnotationDamaged,
     /// An older mdcap took it and did not commit the desktop's origin to the journal, so the
     /// place of the crop inside the original rests on a file without a checksum.
     UnverifiedOrigin,
@@ -265,6 +272,9 @@ impl std::fmt::Display for ViewOnly {
             ViewOnly::Unused => "no selection was confirmed for this screenshot",
             ViewOnly::JournalDamaged => {
                 "a damaged journal record may have changed this screenshot's selection"
+            }
+            ViewOnly::AnnotationDamaged => {
+                "a damaged journal record may have changed the screenshot annotations"
             }
             ViewOnly::UnverifiedOrigin => {
                 "taken by an earlier mdcap version; its position can't be verified"
@@ -355,6 +365,7 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
         "picture",
         "selection_coverage",
         "selection_rounding",
+        "initial_objects",
     ];
     if geometry_keys
         .iter()
@@ -414,9 +425,13 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
             "the journal and metadata disagree about the original size",
         ));
     }
-    let doubt = entry
-        .journal_uncertain
-        .then_some(Output::ViewOnly(ViewOnly::JournalDamaged));
+    let doubt = if entry.journal_uncertain {
+        Some(Output::ViewOnly(ViewOnly::JournalDamaged))
+    } else if entry.annotation_uncertain {
+        Some(Output::ViewOnly(ViewOnly::AnnotationDamaged))
+    } else {
+        None
+    };
     if selection.is_empty() {
         if exact {
             return Err(uncertain("no dimensions were recorded for the exact PNG"));
@@ -560,6 +575,7 @@ pub(super) fn verified_entry(root: &Path, source: &ScreenshotSource) -> io::Resu
         capture: capture.clone(),
         directory: loaded.directory.clone(),
         journal_uncertain: replay.uncertain.contains(&loaded.capture.id),
+        annotation_uncertain: replay.annotation_uncertain.contains(&loaded.capture.id),
     };
     if !loaded.same_screenshot(&current) {
         return Err(uncertain(
@@ -614,6 +630,7 @@ fn stored_screenshot_entry(root: &Path, stored: &crate::Stored) -> io::Result<Hi
         capture: capture.clone(),
         directory: Some(stored.directory.clone()),
         journal_uncertain: replay.uncertain.contains(&stored.id),
+        annotation_uncertain: replay.annotation_uncertain.contains(&stored.id),
     })
 }
 
@@ -1445,6 +1462,7 @@ mod tests {
             capture: journal::Capture::new(id, 10, CaptureKind::Screenshot),
             directory: Some(directory.clone()),
             journal_uncertain: false,
+            annotation_uncertain: false,
         };
         let base = Image::new(
             3,

@@ -1,8 +1,11 @@
 use crate::annotation::{Command, PANEL_H, Session, Tool};
 use mdcap_capture::{Event, Key, Overlay, Tile};
 use mdcap_draw::{Bar, Draw, Sprite};
-use mdcap_library::annotations::{self, Document};
-use mdcap_model::geom::{Pt, Rect};
+use mdcap_library::annotations::{Document, PreviewCache};
+use mdcap_model::{
+    geom::{Pt, Rect},
+    overlay::{RepeatRegion, Rounded},
+};
 use mdshared_text::image::Image;
 use mdshared_ui::gfx::Rect as BoxRect;
 
@@ -10,64 +13,166 @@ use super::{Action, Aim, ResultBox};
 
 pub(super) struct Edit {
     session: Session,
-    base: Option<Image>,
+    snapshot: Option<Snapshot>,
     preview: Option<Sprite>,
+    cache: PreviewCache,
+    dirty: std::cell::Cell<Option<Rect>>,
+    note: Option<String>,
     pending: Option<Command>,
     last_text: Option<(Pt, std::time::Instant)>,
+}
+
+pub(super) struct Snapshot {
+    pub rect: Rect,
+    pub rounded: Option<Rounded>,
+    pub repeat: Option<RepeatRegion>,
+    pub coverage: Vec<Rect>,
+    pub base: Image,
+    pub rendered: Option<Image>,
+    pub shown_rebuild: bool,
+}
+
+impl Snapshot {
+    pub fn take(
+        overlay: &Overlay<'_>,
+        aim: &Aim<'_>,
+        coverage: &[Rect],
+        rebuilt: &super::hdr::Pictures,
+        live: Option<&[mdcap_capture::LiveFrame]>,
+    ) -> ResultBox<Self> {
+        let (bounds, pixels) = overlay.original_pixels();
+        let rect = aim
+            .selection
+            .rect()
+            .ok_or("There is no selection to freeze")?;
+        let repeat = aim.repeat.clone();
+        let coverage: Vec<_> = repeat
+            .as_ref()
+            .map_or(coverage, |region| &region.pieces)
+            .iter()
+            .filter_map(|part| part.intersect(rect))
+            .collect();
+        let mut base = mdcap_library::picture(pixels, bounds, rect, &coverage)?;
+        let displays: Vec<_> = match live {
+            Some(frames) => frames
+                .iter()
+                .map(|frame| (frame.bounds, frame.bgra.as_slice()))
+                .collect(),
+            None => rebuilt
+                .iter()
+                .map(|(rect, bytes)| (*rect, bytes.as_slice()))
+                .collect(),
+        };
+        for &(display, bytes) in &displays {
+            for part in coverage.iter().filter_map(|part| part.intersect(display)) {
+                for y in part.y..part.bottom() {
+                    let src = ((y - display.y) as usize * display.w as usize
+                        + (part.x - display.x) as usize)
+                        * 4;
+                    let dst =
+                        ((y - rect.y) as usize * rect.w as usize + (part.x - rect.x) as usize) * 4;
+                    let len = part.w as usize * 4;
+                    let row = bytes
+                        .get(src..src + len)
+                        .ok_or("The visible rebuild has missing pixels")?;
+                    for (out, pixel) in base.rgba[dst..dst + len]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(row.as_chunks::<4>().0)
+                    {
+                        *out = [pixel[2], pixel[1], pixel[0], 255];
+                    }
+                }
+            }
+        }
+        if let Some(rounded) = aim.rounded {
+            rounded.apply(rect, &mut base.rgba);
+        }
+        Ok(Self {
+            rect,
+            rounded: aim.rounded,
+            repeat,
+            coverage,
+            base,
+            rendered: None,
+            shown_rebuild: !displays.is_empty(),
+        })
+    }
 }
 
 impl Edit {
     pub fn new() -> Self {
         Self {
             session: Session::new(Document::default()),
-            base: None,
+            snapshot: None,
             preview: None,
+            cache: PreviewCache::default(),
+            dirty: std::cell::Cell::default(),
+            note: None,
             pending: None,
             last_text: None,
         }
     }
 
     pub fn locked(&self) -> bool {
-        self.base.is_some()
+        self.snapshot.is_some()
     }
 
-    pub fn finish(mut self) -> (bool, Document) {
+    fn blocks_output(&self, event: Event) -> bool {
+        self.session.active()
+            && matches!(
+                event,
+                Event::Down(..)
+                    | Event::Key(Key::Enter | Key::Copy | Key::CopyFile | Key::Save | Key::Edit)
+            )
+    }
+
+    pub fn finish(mut self) -> (Option<Snapshot>, Document) {
+        let was_active = self.session.active();
         self.session.cancel();
-        (self.locked(), self.session.document)
+        if !was_active && let Some(snapshot) = &mut self.snapshot {
+            snapshot.rendered = self.cache.into_image();
+        }
+        (self.snapshot, self.session.document)
     }
 
     fn capture(
         &mut self,
         overlay: &Overlay<'_>,
-        aim: &Aim<'_>,
+        aim: &mut Aim<'_>,
         coverage: &[Rect],
+        rebuilt: &super::hdr::Pictures,
     ) -> ResultBox<()> {
-        if self.base.is_none() {
-            let (bounds, pixels) = overlay.original_pixels();
-            let rect = aim
-                .selection
-                .rect()
-                .ok_or("There is no selection to annotate")?;
-            let pieces = aim
-                .repeat
-                .as_ref()
-                .map_or(coverage, |region| &region.pieces);
-            let mut image = mdcap_library::picture(pixels, bounds, rect, pieces)?;
-            if let Some(rounded) = aim.rounded {
-                rounded.apply(rect, &mut image.rgba);
-            }
-            self.base = Some(image);
+        if self.snapshot.is_none() {
+            self.snapshot = Some(Snapshot::take(overlay, aim, coverage, rebuilt, None)?);
+            aim.wants_last = false;
         }
         Ok(())
     }
 
     fn render(&mut self, rect: Rect) -> ResultBox<()> {
-        let Some(base) = &self.base else {
+        let Some(snapshot) = &self.snapshot else {
             return Ok(());
         };
-        let rendered = annotations::composite(base.clone(), &self.session.document)?;
-        let bgra = preview_bytes(rendered);
-        self.preview = Some(Sprite { rect, bgra });
+        if let Some(error) = self.session.take_error() {
+            self.note = Some(error);
+        }
+        if let Some(dirty) = self.cache.update(&snapshot.base, &self.session.document)? {
+            let rendered = self.cache.image().expect("updated annotation cache");
+            let preview = self.preview.get_or_insert_with(|| Sprite {
+                rect,
+                bgra: vec![0; rendered.rgba.len()],
+            });
+            for y in dirty.y..dirty.bottom() {
+                let start = (y * rect.w + dirty.x) as usize * 4;
+                let end = start + dirty.w as usize * 4;
+                preview_bytes(&rendered.rgba[start..end], &mut preview.bgra[start..end]);
+            }
+            self.dirty.set(Some(
+                self.dirty.get().map_or(dirty, |other| other.union(dirty)),
+            ));
+        }
         Ok(())
     }
 
@@ -76,6 +181,10 @@ impl Edit {
             rect: preview.rect,
             bgra: &preview.bgra,
         })
+    }
+
+    pub fn dirty(&self) -> Option<Rect> {
+        self.dirty.take()
     }
 
     pub fn panel(aim: &Aim<'_>) -> Option<(Bar, Rect, u32)> {
@@ -94,6 +203,29 @@ impl Edit {
             sprites.push(draw.annotation_sprite(panel, dpi, |p, pal, rect| {
                 self.session.draw_panel(p, pal, rect, false);
             }));
+            if let Some(note) = &self.note {
+                let height = (24. * dpi as f32 / 96.).round() as i32;
+                let bounds = aim
+                    .control_display(panel)
+                    .map_or(panel, |display| display.rect);
+                let y = if panel.y - height >= bounds.y {
+                    panel.y - height
+                } else {
+                    panel.bottom()
+                };
+                let label = Rect::new(panel.x, y, panel.w, height).clamp_into(bounds);
+                sprites.push(draw.annotation_sprite(label, dpi, |p, pal, rect| {
+                    p.text(
+                        mdshared_ui::gfx::Face::Ui,
+                        12.,
+                        4.,
+                        rect.cy(),
+                        note,
+                        pal.text,
+                        rect.w - 8.,
+                    );
+                }));
+            }
         }
         if let Some(rect) = aim.selection.rect()
             && let Some((_, [x, y])) = self.session.handle()
@@ -115,10 +247,14 @@ impl Edit {
         overlay: &mut Overlay<'_>,
         aim: &mut Aim<'_>,
         coverage: &[Rect],
+        rebuilt: &super::hdr::Pictures,
     ) -> ResultBox<Option<Option<Action>>> {
         let Some(rect) = aim.selection.rect().filter(|_| !aim.dragging()) else {
             return Ok(None);
         };
+        if self.blocks_output(event) {
+            return Ok(Some(None));
+        }
         let panel_hit = |at: Pt| {
             let (_, panel, dpi) = Self::panel(aim)?;
             let scale = dpi as f32 / 96.;
@@ -168,7 +304,20 @@ impl Edit {
             if command == Command::File {
                 return Ok(Some(Some(Action::CopyFile)));
             }
-            self.capture(overlay, aim, coverage)?;
+            if !self.locked()
+                && matches!(
+                    command,
+                    Command::Undo
+                        | Command::Redo
+                        | Command::Delete
+                        | Command::Duplicate
+                        | Command::Forward
+                        | Command::Backward
+                )
+            {
+                return Ok(Some(None));
+            }
+            self.capture(overlay, aim, coverage, rebuilt)?;
             self.session.command(command);
             aim.size.clear();
             aim.hint = None;
@@ -191,6 +340,12 @@ impl Edit {
                 return Ok(None);
             }
             Event::Down(at, _) if rect.contains(at) => {
+                self.note = None;
+                let tolerance = aim
+                    .displays
+                    .iter()
+                    .find(|display| display.rect.contains(at))
+                    .map_or(7., |display| 7. * display.dpi as f32 / 96.);
                 let now = std::time::Instant::now();
                 let double = self.last_text.is_some_and(|(previous, time)| {
                     now.duration_since(time).as_millis() <= 450
@@ -200,14 +355,14 @@ impl Edit {
                 self.last_text = Some((at, now));
                 if self.session.tool == Tool::Text || self.session.tool == Tool::Select && double {
                     self.session.cancel();
-                    self.session.edit_text(point(at), 7., |value| {
+                    self.session.edit_text(point(at), tolerance, |value| {
                         overlay
                             .with_text_input(|| crate::annotation::prompt(None, value))
                             .ok()
                             .flatten()
                     });
                 } else {
-                    self.session.press(point(at), 7.);
+                    self.session.press(point(at), tolerance);
                 }
             }
             Event::Move(at, mods, true) if self.session.active() => {
@@ -234,20 +389,37 @@ impl Edit {
     }
 }
 
-fn preview_bytes(image: Image) -> Vec<u8> {
-    let mut bytes = image.rgba;
-    for pixel in bytes.as_chunks_mut::<4>().0 {
-        let [r, g, b, a] = *pixel;
+fn preview_bytes(rgba: &[u8], bgra: &mut [u8]) {
+    for (rgba, pixel) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bgra.as_chunks_mut::<4>().0)
+    {
+        let [r, g, b, a] = *rgba;
         let premultiply = |channel| ((u16::from(channel) * u16::from(a) + 127) / 255) as u8;
         *pixel = [premultiply(b), premultiply(g), premultiply(r), a];
     }
-    bytes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdcap_library::annotations::{Geometry, Object};
+    use mdcap_library::annotations::{self, Geometry, Object};
+
+    #[test]
+    fn sharing_waits_until_the_visible_stroke_is_released() {
+        let mut edit = Edit::new();
+        edit.session.command(Command::Tool(Tool::Pen));
+        edit.session.press([5., 5.], 7.);
+        edit.session.moved([30., 11.], false);
+        for key in [Key::Enter, Key::Copy, Key::CopyFile, Key::Save, Key::Edit] {
+            assert!(edit.blocks_output(Event::Key(key)));
+        }
+        edit.session.release();
+        assert!(!edit.blocks_output(Event::Key(Key::Copy)));
+        assert_eq!(edit.session.document.objects.len(), 1);
+    }
 
     #[test]
     fn overlay_tile_bytes_match_the_compositor() {
@@ -264,8 +436,16 @@ mod tests {
             },
         });
         let expected = annotations::composite(base.clone(), &edit.session.document).unwrap();
-        edit.base = Some(base);
         let rect = Rect::new(-42, 9, 24, 16);
+        edit.snapshot = Some(Snapshot {
+            rect,
+            rounded: None,
+            repeat: None,
+            coverage: vec![rect],
+            base,
+            rendered: None,
+            shown_rebuild: false,
+        });
         edit.render(rect).unwrap();
         let tile = edit.preview().unwrap();
         assert_eq!(tile.rect, rect);

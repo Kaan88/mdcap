@@ -135,6 +135,13 @@ fn repair_journal_with(
         || after.captures.iter().collect::<Vec<_>>() != expected
         || after.highest_id != before.highest_id
         || after.unknown_lines != before.unknown_lines
+        || after.annotation_uncertain
+            != before
+                .annotation_uncertain
+                .iter()
+                .copied()
+                .filter(|id| !repaired.deleted.contains(id))
+                .collect()
         || after.version.is_none()
     {
         return Err(io::Error::other(

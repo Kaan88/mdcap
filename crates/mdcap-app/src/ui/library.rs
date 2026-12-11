@@ -108,7 +108,7 @@ pub(super) struct History {
     pub reading: bool,
     pub refresh_requested: bool,
     /// Finished thumbnails with the entry each was made from. `None` is a placeholder.
-    pub thumbnails: HashMap<CaptureId, (HistoryEntry, Option<Image>)>,
+    pub thumbnails: HashMap<CaptureId, (HistoryEntry, Option<Thumbnail>)>,
     pub batch: Option<ThumbnailBatch>,
     pub batches: u64,
     offset: usize,
@@ -180,7 +180,11 @@ impl History {
 
     /// A batch reported. Its results are kept when they were made from the current snapshot.
     /// False for a report that is not the running batch's.
-    pub fn finish_batch(&mut self, id: u64, results: Vec<(HistoryEntry, Option<Image>)>) -> bool {
+    pub fn finish_batch(
+        &mut self,
+        id: u64,
+        results: Vec<(HistoryEntry, Option<Thumbnail>)>,
+    ) -> bool {
         if self.batch.as_ref().is_none_or(|batch| batch.id != id) {
             return false;
         }
@@ -240,6 +244,7 @@ impl History {
             p.rbox(r, 4., pal.field);
             let recording = capture.kind == CaptureKind::Recording;
             if let Some((_, Some(thumbnail))) = self.thumbnails.get(&capture.id) {
+                let thumbnail = &thumbnail.image;
                 let aspect = thumbnail.width as f32 / thumbnail.height as f32;
                 let width = r.w.min(r.h * aspect);
                 let height = width / aspect;
@@ -308,27 +313,42 @@ impl History {
 
 /// One strip thumbnail. A screenshot's is decoded under a permit of `gate` and stops between
 /// rows once `cancel` is set; a recording's is a small bounded file.
+#[derive(Clone)]
+pub(super) struct Thumbnail {
+    pub image: Image,
+    pub base: Option<mdcap_library::annotations::BaseDigest>,
+}
+
 pub(super) fn thumbnail(
     root: &Path,
     entry: &HistoryEntry,
     gate: &DecodeGate,
     cancel: &AtomicBool,
-) -> Option<Image> {
-    let picture = if entry.capture.kind == CaptureKind::Recording {
-        mdcap_library::thumbnail_picture(entry).ok()?
+) -> Option<Thumbnail> {
+    let (picture, base) = if entry.capture.kind == CaptureKind::Recording {
+        (mdcap_library::thumbnail_picture(entry).ok()?, None)
     } else {
         let _permit = gate.acquire(cancel)?;
-        mdcap_library::annotations::thumbnail(root, entry, &|| super::check_load(cancel)).ok()?
+        let source = mdcap_library::screenshot_source(entry).ok()?;
+        let verified = mdcap_library::annotations::output_checked(root, &source, None, &|| {
+            super::check_load(cancel)
+        })
+        .ok()?;
+        let base = verified.base_digest().ok();
+        (verified.into_image(), base)
     };
-    picture.scaled_to_fit(248, 144)
+    Some(Thumbnail {
+        image: picture.scaled_to_fit(248, 144)?,
+        base,
+    })
 }
 
 /// Run a batch's jobs in order, stopping at the first one that finds the batch cancelled.
 pub(super) fn thumbnails(
     jobs: Vec<HistoryEntry>,
     cancel: &AtomicBool,
-    mut make: impl FnMut(&HistoryEntry) -> Option<Image>,
-) -> Vec<(HistoryEntry, Option<Image>)> {
+    mut make: impl FnMut(&HistoryEntry) -> Option<Thumbnail>,
+) -> Vec<(HistoryEntry, Option<Thumbnail>)> {
     let mut results = Vec::with_capacity(jobs.len());
     for entry in jobs {
         if cancel.load(Ordering::Relaxed) {
@@ -416,8 +436,9 @@ pub(super) struct Viewer {
     pub note: String,
     pub edit: crate::annotation::Session,
     pub saved: mdcap_library::annotations::Document,
+    pub saving: bool,
     annotation_error: Option<String>,
-    preview: Option<Image>,
+    preview: mdcap_library::annotations::PreviewCache,
 }
 
 impl Viewer {
@@ -433,8 +454,9 @@ impl Viewer {
             note: String::new(),
             edit: crate::annotation::Session::new(saved.clone()),
             saved,
+            saving: false,
             annotation_error,
-            preview: None,
+            preview: Default::default(),
         };
         if let Err(error) = viewer.render() {
             viewer.annotation_error = Some(error.to_string());
@@ -447,27 +469,18 @@ impl Viewer {
     }
 
     pub fn render(&mut self) -> io::Result<()> {
-        self.preview = if self.edit.document.is_empty() {
-            None
-        } else {
-            Some(mdcap_library::annotations::composite(
-                (*self.image).clone(),
-                &self.edit.document,
-            )?)
-        };
-        Ok(())
-    }
-
-    pub fn persist(&mut self, root: &Path) -> io::Result<()> {
-        if self.saved != self.edit.document {
-            mdcap_library::annotations::save(root, &self.source, &self.saved, &self.edit.document)?;
-            self.saved.clone_from(&self.edit.document);
+        if !self.edit.document.is_empty() || self.preview.image().is_some() {
+            self.preview.update(&self.image, &self.edit.document)?;
         }
         Ok(())
     }
 
-    fn rendered(&self) -> &Image {
-        self.preview.as_ref().unwrap_or(&self.image)
+    pub fn dirty(&self) -> bool {
+        self.saving || self.saved != self.edit.document
+    }
+
+    pub fn rendered(&self) -> &Image {
+        self.preview.image().unwrap_or(&self.image)
     }
 
     pub fn panel(w: f32) -> Rect {
@@ -658,13 +671,13 @@ pub(super) fn copy(image: &Image) -> Result<(), String> {
 pub(super) fn output_pixels(
     root: &Path,
     source: &mdcap_library::ScreenshotSource,
-    document: Option<&mdcap_library::annotations::Document>,
-) -> io::Result<Image> {
+    expected: Option<(&Image, &mdcap_library::annotations::Document)>,
+) -> io::Result<mdcap_library::annotations::VerifiedOutput> {
     let cancel = AtomicBool::new(false);
     let _permit = DECODE_GATE
         .acquire(&cancel)
         .expect("output is not cancellable");
-    mdcap_library::annotations::output_checked(root, source, document, &|| Ok(()))
+    mdcap_library::annotations::output_checked(root, source, expected, &|| Ok(()))
 }
 
 pub(super) fn copy_colour(value: &str) -> Result<(), String> {
@@ -673,13 +686,10 @@ pub(super) fn copy_colour(value: &str) -> Result<(), String> {
 
 pub(super) fn handoff(
     root: &Path,
-    source: &mdcap_library::ScreenshotSource,
-    image: &Image,
+    prepared: &mdcap_library::annotations::VerifiedOutput,
     drag: bool,
 ) -> Result<String, String> {
-    let png = mdcap_library::png(image).map_err(|e| e.to_string())?;
-    let path =
-        mdcap_library::annotations::handoff(root, source, &png).map_err(|e| e.to_string())?;
+    let path = mdcap_library::annotations::handoff(root, prepared).map_err(|e| e.to_string())?;
     if drag {
         mdcap_capture::drag_file(&path).map_err(|e| e.to_string())?;
         Ok("File offered to the drop target".into())
@@ -804,11 +814,15 @@ mod tests {
             capture: Capture::new(CaptureId::new(n, 0), n, CaptureKind::Screenshot),
             directory: None,
             journal_uncertain: false,
+            annotation_uncertain: false,
         }
     }
 
-    fn picture() -> Option<Image> {
-        Image::new(1, 1, vec![1, 2, 3, 255])
+    fn picture() -> Option<Thumbnail> {
+        Some(Thumbnail {
+            image: Image::new(1, 1, vec![1, 2, 3, 255])?,
+            base: None,
+        })
     }
 
     #[test]
@@ -819,7 +833,8 @@ mod tests {
         use mdcap_model::{geom::Rect as Area, names::Fields};
         use std::fs;
 
-        let root = std::env::temp_dir().join(format!("mdcap-handoff-{}", std::process::id()));
+        let directory = crate::annotation::TestDirectory::new("handoff");
+        let root = directory.path();
         let library = root.join("library");
         let bounds = Area::new(-23, 15, 340, 186);
         let fields = Fields {
@@ -875,9 +890,11 @@ mod tests {
         let (_, source) = mdcap_library::load_stored_screenshot(&library, &stored).unwrap();
         let viewer = Viewer::new(base, source);
         assert_eq!(viewer.rendered().rgba, expected.rgba);
-        let outbound = output_pixels(&library, &viewer.source, Some(&document)).unwrap();
-        let outbound_png = mdcap_library::png(&outbound).unwrap();
-        let formats = picture_formats(&outbound, outbound_png.clone()).unwrap();
+        let prepared =
+            output_pixels(&library, &viewer.source, Some((&viewer.image, &document))).unwrap();
+        let outbound = prepared.image();
+        let outbound_png = mdcap_library::png(outbound).unwrap();
+        let formats = picture_formats(outbound, outbound_png.clone()).unwrap();
         assert_eq!(formats[0], (FormatId::Png, png.clone()));
         let expected_pixels =
             mdcap_clip::Pixels::new(expected.width, expected.height, &expected.rgba).unwrap();
@@ -890,12 +907,12 @@ mod tests {
             (FormatId::Dib, mdcap_clip::dib(&expected_pixels))
         );
         let save_as = root.join("Save As.png");
-        save(&outbound, &save_as, &library, false).unwrap();
+        save(outbound, &save_as, &library, false).unwrap();
         assert_eq!(fs::read(save_as).unwrap(), png);
         let folder_copy =
             mdcap_library::save(&library, &root.join("Pictures"), &fields, &outbound_png).unwrap();
         assert_eq!(fs::read(folder_copy).unwrap(), png);
-        let prepared = annotations::handoff(&library, &viewer.source, &outbound_png).unwrap();
+        let prepared = annotations::handoff(&library, &prepared).unwrap();
         let formats = file_formats(&prepared).unwrap();
         assert_eq!(formats[0].0, FormatId::HDrop);
         let words: Vec<_> = formats[0].1[20..]
@@ -911,18 +928,20 @@ mod tests {
         assert_eq!(fs::read(prepared).unwrap(), png);
         let cancel = AtomicBool::new(false);
         let thumb = thumbnail(&library, viewer.source.entry(), &DECODE_GATE, &cancel).unwrap();
-        assert_eq!(thumb.rgba, expected.scaled_to_fit(248, 144).unwrap().rgba);
-        let quiet = note_thumbnail(&outbound).unwrap();
+        assert_eq!(
+            thumb.image.rgba,
+            expected.scaled_to_fit(248, 144).unwrap().rgba
+        );
+        let quiet = note_thumbnail(outbound).unwrap();
         assert_eq!(quiet.rgba, expected.scaled_to_fit(308, 171).unwrap().rgba);
         drop(viewer);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_view_only_screenshot_shows_its_reason_and_offers_no_output() {
         use mdcap_model::{geom::Rect as Area, names::Fields};
-        let root = std::env::temp_dir().join(format!("mdcap-view-only-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let directory = crate::annotation::TestDirectory::new("view-only");
+        let root = directory.path().to_path_buf();
         let bounds = Area::new(0, 0, 2, 1);
         let shot = mdcap_library::Shot {
             time_ms: 10,

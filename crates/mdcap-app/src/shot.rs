@@ -681,7 +681,16 @@ struct Pick {
     repeat: Option<RepeatRegion>,
     picture: live::PickedPicture,
     objects: mdcap_library::annotations::Document,
-    annotation_base: bool,
+    snapshot: Option<Box<annotate::Snapshot>>,
+}
+
+impl Pick {
+    fn freeze(&mut self, snapshot: annotate::Snapshot) {
+        self.rect = Some(snapshot.rect);
+        self.rounded = snapshot.rounded;
+        self.repeat.clone_from(&snapshot.repeat);
+        self.snapshot = Some(Box::new(snapshot));
+    }
 }
 
 enum Request {
@@ -731,7 +740,7 @@ fn quiet_pick(rect: Option<Rect>) -> Pick {
         repeat: None,
         picture: live::PickedPicture::Key,
         objects: Default::default(),
-        annotation_base: false,
+        snapshot: None,
     }
 }
 
@@ -742,13 +751,12 @@ struct Report {
     notice: String,
     failure: Option<String>,
     thumbnail: Option<ShotThumbnail>,
-    drag: Option<PathBuf>,
+    drag: Option<mdcap_library::annotations::VerifiedOutput>,
 }
 
 struct ShotThumbnail {
     image: mdshared_text::image::Image,
-    source: mdcap_library::ScreenshotSource,
-    png: Vec<u8>,
+    prepared: mdcap_library::annotations::VerifiedOutput,
 }
 
 struct Trace {
@@ -783,7 +791,7 @@ struct RunTime {
 }
 
 struct Frozen {
-    pixels: FrozenPixels,
+    pixels: ShotPixels,
     source: mdcap_capture::Source,
     bounds: Rect,
     coverage: Vec<Rect>,
@@ -792,6 +800,23 @@ struct Frozen {
     displays: String,
     cursor: Option<mdshared_text::image::Image>,
     windows: Vec<Rect>,
+}
+
+#[derive(Clone)]
+enum ShotPixels {
+    Capture(FrozenPixels),
+    #[cfg(test)]
+    Fixture(Arc<[u32]>),
+}
+
+impl AsRef<[u32]> for ShotPixels {
+    fn as_ref(&self) -> &[u32] {
+        match self {
+            Self::Capture(pixels) => pixels.as_ref(),
+            #[cfg(test)]
+            Self::Fixture(pixels) => pixels,
+        }
+    }
 }
 
 /// The recording picker hands the accepted take to the independent recorder.
@@ -817,13 +842,16 @@ impl RecordingOutput {
     }
 
     fn enqueue(&self, message: FromChild, flushed: Option<mpsc::SyncSender<()>>) -> io::Result<()> {
-        self.0.send((message, flushed)).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        self.0
+            .send((message, flushed))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
     fn publish(&self, message: FromChild, deadline: std::time::Instant) -> io::Result<()> {
         let (flushed, written) = mpsc::sync_channel(1);
         self.enqueue(message, Some(flushed))?;
-        written.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        written
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             .map_err(|error| match error {
                 mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
                 mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
@@ -837,11 +865,15 @@ fn recording_output(
     let (sender, receiver) = mpsc::channel();
     let (finished, done) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let result = receiver.into_iter().try_for_each(|(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
-            write(message)?;
-            if let Some(flushed) = flushed { let _ = flushed.send(()); }
-            Ok(())
-        });
+        let result = receiver.into_iter().try_for_each(
+            |(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
+                write(message)?;
+                if let Some(flushed) = flushed {
+                    let _ = flushed.send(());
+                }
+                Ok(())
+            },
+        );
         let _ = finished.send(result);
     });
     (RecordingOutput(sender), done)
@@ -923,7 +955,11 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
                 "record picker: the resident did not read the last lines within {} s \
                  (the pick {}); exiting",
                 OUTPUT_DRAIN.as_secs(),
-                if result.is_ok() { "had ended normally" } else { "had failed" }
+                if result.is_ok() {
+                    "had ended normally"
+                } else {
+                    "had failed"
+                }
             );
             warm_start::remove_live_markers();
             std::process::exit(mdcap_proto::exit::FAILED);
@@ -1211,7 +1247,7 @@ fn take(
             mdshared_text::image::Image::new(cursor.width, cursor.height, cursor.rgba.clone())
         });
         let frozen = Frozen {
-            pixels,
+            pixels: ShotPixels::Capture(pixels),
             source,
             bounds: capture.rect,
             coverage: metadata.displays.iter().map(|d| d.rect).collect(),
@@ -1286,9 +1322,16 @@ fn take(
                     .map_err(|_| "Original writer stopped".to_owned())
                     .and_then(|r| r)
                     .map(|commit| {
-                        let result =
-                            write_shot(worker_root, config, &frozen, workers, &commit, held)
-                                .map_err(|error| error.to_string());
+                        let result = write_shot(
+                            worker_root,
+                            config,
+                            &frozen,
+                            workers,
+                            &commit,
+                            held,
+                            publish_clipboard,
+                        )
+                        .map_err(|error| error.to_string());
                         let discard = result
                             .as_ref()
                             .is_ok_and(|r| r.outcome == Outcome::Discarded);
@@ -1315,7 +1358,7 @@ fn take(
                     repeat: None,
                     picture: live::PickedPicture::Key,
                     objects: Default::default(),
-                    annotation_base: false,
+                    snapshot: None,
                 }
             } else if (quiet || open_editor && !needs_overlay)
                 && (aim.selection.rect().is_some() || *mode == Mode::Window)
@@ -1401,7 +1444,7 @@ fn take(
             *confirm_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             request.submit(pick);
             let mut live_notice = None;
-            let report = loop {
+            let mut report = loop {
                 if let Ok((message, confirmed)) = deliveries.try_recv() {
                     let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
                     live_notice =
@@ -1423,6 +1466,7 @@ fn take(
                 // The overlay is already gone. Preserve line order even if the pipe writer ran late.
                 visibility.recv()??;
             }
+            let drag = report.drag.take();
             let fade = |draw: &mut Option<Draw>, mut live: Option<LiveNotice>| {
                 if !options.headless
                     && !report.notice.is_empty()
@@ -1443,8 +1487,13 @@ fn take(
                     let _ = live.fade(clock, options.script.is_some());
                 }
             };
-            if let Some(path) = report.drag.clone() {
-                let drag = thread::spawn(move || mdcap_capture::drag_file(&path));
+            if let Some(prepared) = drag {
+                let root = root.clone();
+                let drag = thread::spawn(move || -> Result<(), String> {
+                    let path = mdcap_library::annotations::handoff(&root, &prepared)
+                        .map_err(|error| error.to_string())?;
+                    mdcap_capture::drag_file(&path).map_err(|error| error.to_string())
+                });
                 drag.join().map_err(|_| "File drag worker stopped")??;
             }
             let delivered = (|| -> ResultBox<()> {
@@ -1597,7 +1646,7 @@ fn interact(
                 Ok(region) => aim.last = region,
                 Err(error) => request.log(format!("Last region: {error}")),
             }
-            if aim.wants_last && aim.last.is_some() {
+            if !edit.locked() && aim.wants_last && aim.last.is_some() {
                 aim.pick_last();
                 aim.hint = None;
                 paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
@@ -1743,7 +1792,7 @@ fn interact(
             event
         };
         let editing = if !quiet && live.accepts_key_preview() && pressed.is_none() {
-            edit.event(event, overlay, aim, &outputs)?
+            edit.event(event, overlay, aim, &outputs, &picture)?
         } else {
             None
         };
@@ -1752,7 +1801,13 @@ fn interact(
         } else if from_script {
             aim.event(event)
         } else {
-            toolbar_event(aim, event, quiet, &mut pressed)
+            toolbar_event(
+                aim,
+                event,
+                quiet || live.transparent(),
+                live.accepts_key_preview(),
+                &mut pressed,
+            )
         };
         if matches!(event, Event::Key(_)) && aim.hint.is_some() {
             hint_until = Some(elapsed.saturating_add(850));
@@ -1781,6 +1836,12 @@ fn interact(
                 paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
                 continue;
             }
+            if action.uses_selection() && live.freeze_for_output(&outputs) {
+                aim.hint = Some("Confirm again when the live frame is frozen");
+                hint_until = Some(elapsed.saturating_add(850));
+                paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
+                continue;
+            }
             request.log(format!(
                 "max_active_pump_gap_us={}",
                 max_pump_us.max(clock.us(last_pump, clock.now()))
@@ -1790,14 +1851,22 @@ fn interact(
             } else {
                 action
             };
-            let (annotation_base, objects) = edit.finish();
+            let (snapshot, objects) = edit.finish();
             let action = if action == Action::Cancel && !objects.is_empty() {
                 Action::Keep
             } else {
                 action
             };
             let mut pick = picked(action, aim, &live, &outputs);
-            pick.annotation_base = annotation_base;
+            if action.uses_selection() && pick.rect.is_some() && !live.transparent() {
+                let snapshot = match snapshot {
+                    Some(snapshot) => snapshot,
+                    None => {
+                        annotate::Snapshot::take(overlay, aim, &outputs, &picture, live.frames())?
+                    }
+                };
+                pick.freeze(snapshot);
+            }
             pick.objects = objects;
             return Ok(pick);
         }
@@ -1808,7 +1877,20 @@ fn interact(
                 Event::Up(..) | Event::Key(mdcap_capture::Key::Window | mdcap_capture::Key::Full)
             ) || scripted && events.as_ref().is_some_and(|e| e.is_empty()))
         {
-            return Ok(picked(Action::Quiet, aim, &live, &outputs));
+            if live.freeze_for_output(&outputs) {
+                continue;
+            }
+            let mut pick = picked(Action::Quiet, aim, &live, &outputs);
+            if !live.transparent() {
+                pick.freeze(annotate::Snapshot::take(
+                    overlay,
+                    aim,
+                    &outputs,
+                    &picture,
+                    live.frames(),
+                )?);
+            }
+            return Ok(pick);
         }
         paint(overlay, aim, draw, quiet, pressed, (&picture, &live, &edit))?;
     }
@@ -1851,17 +1933,19 @@ fn picked(action: Action, aim: &Aim<'_>, live: &live::LiveAim, outputs: &[Rect])
         repeat,
         picture,
         objects: Default::default(),
-        annotation_base: false,
+        snapshot: None,
     }
 }
 
-fn toolbar(aim: &Aim<'_>, quiet: bool) -> Option<Bar> {
+fn toolbar(aim: &Aim<'_>, quiet: bool, annotation: bool) -> Option<Bar> {
     if quiet || aim.dragging() {
         return None;
     }
     let rect = aim.selection.rect()?;
     let display = aim.control_display(rect)?;
-    annotate::Edit::panel(aim)
+    annotation
+        .then(|| annotate::Edit::panel(aim))
+        .flatten()
         .map(|(bar, _, _)| bar)
         .or_else(|| Bar::place(display.rect, rect, display.dpi))
 }
@@ -1870,9 +1954,10 @@ fn toolbar_event(
     aim: &mut Aim<'_>,
     event: Event,
     quiet: bool,
+    annotation: bool,
     pressed: &mut Option<Button>,
 ) -> Option<Action> {
-    let bar = toolbar(aim, quiet);
+    let bar = toolbar(aim, quiet, annotation);
     match event {
         Event::Down(at, _) if bar.and_then(|bar| bar.hit(at)).is_some() => {
             aim.pointer = at;
@@ -1916,11 +2001,13 @@ fn paint(
     if !live.transparent() {
         overlay.selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
     }
-    let bar = toolbar(aim, quiet || live.transparent());
+    let annotation = live.accepts_key_preview();
+    let bar = toolbar(aim, quiet || live.transparent(), annotation);
     let label_display = selected.or(proposed).and_then(|r| aim.control_display(r));
     let hint = aim.hint.map(|hint| match hint {
         "No previous region"
         | "Live capture unavailable"
+        | "Confirm again when the live frame is frozen"
         | "Colour copy failed"
         | "Colour copied" => hint,
         _ => "Not built yet",
@@ -1959,7 +2046,7 @@ fn paint(
         });
         sprites.extend(draw.loupe(display.rect, aim.pointer, display.dpi, &samples));
     }
-    if bar.is_some() {
+    if annotation && bar.is_some() {
         sprites.extend(edit.furniture(draw, aim));
     }
     let tiles: Vec<_> = edit
@@ -1970,7 +2057,7 @@ fn paint(
             bgra: &sprite.bgra,
         }))
         .collect();
-    overlay.controls(&tiles, 255)?;
+    overlay.controls_with_preview(&tiles, 255, edit.preview().map(|_| edit.dirty()))?;
     Ok(())
 }
 
@@ -2146,15 +2233,13 @@ fn quiet_thumbnail(
                     let wake = Wake::current();
                     drop(window);
                     thread::spawn(move || {
-                        let result = mdcap_library::annotations::handoff(
-                            &root,
-                            &thumbnail.source,
-                            &thumbnail.png,
-                        )
-                        .map_err(|error| error.to_string())
-                        .and_then(|path| {
-                            mdcap_capture::drag_file(&path).map_err(|error| error.to_string())
-                        });
+                        let result =
+                            mdcap_library::annotations::handoff(&root, &thumbnail.prepared)
+                                .map_err(|error| error.to_string())
+                                .and_then(|path| {
+                                    mdcap_capture::drag_file(&path)
+                                        .map_err(|error| error.to_string())
+                                });
                         let _ = finished.send(result);
                         wake.post();
                     });
@@ -2457,23 +2542,6 @@ fn maintain(root: &Path, frozen: &Frozen, commit: &Commit) {
                     .join(format!("shot-{}.log", stored.id.to_text())),
             )
             .and_then(|mut log| writeln!(log, "\nKept fast original: {error}"));
-    }
-}
-
-fn fallback_after_live<T>(
-    live: Result<Option<T>, String>,
-    frozen: impl FnOnce() -> (Option<hdr::ExactPicture>, String, Option<u32>),
-) -> Result<T, (Option<hdr::ExactPicture>, String, Option<u32>)> {
-    match live {
-        Ok(Some(picture)) => Ok(picture),
-        other => {
-            let (picture, recorded, time) = frozen();
-            let info = match other {
-                Err(error) => format!("Live sample failed ({error}); {recorded}"),
-                _ => recorded,
-            };
-            Err((picture, info, time))
-        }
     }
 }
 
@@ -2828,6 +2896,7 @@ fn write_shot(
     worker: Worker,
     commit: &Commit,
     held: HeldStart,
+    send_clipboard: impl Fn(&[(mdcap_clip::FormatId, Vec<u8>)]) -> Result<(), ClipboardError>,
 ) -> ResultBox<Report> {
     let Frozen {
         pixels,
@@ -2956,7 +3025,7 @@ fn write_shot(
                         repeat: None,
                         picture: live::PickedPicture::Key,
                         objects: Default::default(),
-                        annotation_base: false,
+                        snapshot: None,
                     },
                     Instant::now(),
                 );
@@ -3008,6 +3077,7 @@ fn write_shot(
     }
     let mut picture_source = String::from("unused");
     let mut final_rect = pick.rect;
+    let mut selection_committed = false;
     if let Some(mut rect) = pick.rect {
         outcome = Outcome::Saved;
         if pick.action != Action::Keep {
@@ -3022,49 +3092,54 @@ fn write_shot(
         let key_rect = rect;
         let repeat = pick.repeat.as_ref().map(|region| region.pieces.as_slice());
         let key_pieces = repeat.unwrap_or(std::slice::from_ref(&key_rect));
+        let snapshot = pick.snapshot;
         let mut held_kind = "none";
-        let mut confirmed_picture = None;
-        let (mut exact, information, gpu_frame_us) = if pick.annotation_base {
-            gpu.cancel();
-            (None, "annotation-base=gdi".into(), None)
-        } else {
-            match fallback_after_live(
-                live::picture(pick.picture, rect, coverage, confirmed, pick.window, repeat),
-                || {
-                    let (picture, info, time, kind) =
-                        choose_key_picture(held, rect, coverage, key_pieces, || {
-                            gpu.choose(
-                                covered_displays(coverage, key_pieces),
-                                hdr::Selection {
-                                    confirmed,
-                                    rect,
-                                    pixels,
-                                    bounds,
-                                    coverage,
-                                    pieces: key_pieces,
-                                    windows,
-                                    panic: matches!(options.inject, Some(Injection::RebuildPanic)),
-                                },
-                            )
-                        });
-                    held_kind = kind;
-                    (picture, info, time)
-                },
-            ) {
-                Ok(live) => {
-                    gpu.cancel();
-                    confirmed_picture = Some(mdcap_library::ConfirmedPicture::Live);
-                    rect = live.rect;
-                    final_rect = Some(rect);
-                    rounded = live.rounded;
-                    (Some(live.picture), live.label.to_owned(), None)
-                }
-                Err(frozen) => frozen,
-            }
-        };
-        if held_kind == "used" {
-            confirmed_picture = Some(mdcap_library::ConfirmedPicture::Key);
+        if matches!(pick.picture, live::PickedPicture::Live(_)) {
+            return Err("Freeze and preview the live frame before sharing".into());
         }
+        let live_requested = !matches!(pick.picture, live::PickedPicture::Key);
+        let (mut exact, information, gpu_frame_us) = if live_requested {
+            gpu.cancel();
+            let live = live::picture(
+                pick.picture,
+                rect,
+                coverage,
+                confirmed,
+                if snapshot.is_some() {
+                    None
+                } else {
+                    pick.window
+                },
+                repeat,
+            )
+            .map_err(io::Error::other)?
+            .ok_or("The live picture was unavailable")?;
+            if snapshot.is_none() {
+                rect = live.rect;
+                final_rect = Some(rect);
+                rounded = live.rounded;
+            }
+            (Some(live.picture), live.label.to_owned(), None)
+        } else {
+            let (picture, info, time, kind) =
+                choose_key_picture(held, rect, coverage, key_pieces, || {
+                    gpu.choose(
+                        covered_displays(coverage, key_pieces),
+                        hdr::Selection {
+                            confirmed,
+                            rect,
+                            pixels,
+                            bounds,
+                            coverage,
+                            pieces: key_pieces,
+                            windows,
+                            panic: matches!(options.inject, Some(Injection::RebuildPanic)),
+                        },
+                    )
+                });
+            held_kind = kind;
+            (picture, info, time)
+        };
         for display in &frozen.region_displays {
             provenance_update.extend(
                 repeat
@@ -3088,7 +3163,7 @@ fn write_shot(
         } else {
             provenance_update.push("selection_rounding=none".into());
         }
-        if let Some(pieces) = repeat {
+        if let Some(pieces) = snapshot.as_ref().map(|s| s.coverage.as_slice()).or(repeat) {
             let coverage = pieces
                 .iter()
                 .map(|r| format!("{},{},{},{}", r.x, r.y, r.w, r.h))
@@ -3099,11 +3174,19 @@ fn write_shot(
         let copying = matches!(pick.action, Action::Copy | Action::Quiet) && !options.no_clipboard;
         let copying_file = pick.action == Action::CopyFile && !options.no_clipboard;
         let dragging = pick.action == Action::Drag && !options.headless;
-        if needs_delivery_pixels(saving || dragging, copying, exact.is_some())
+        let has_exact = snapshot
+            .as_ref()
+            .map_or(exact.is_some(), |s| s.shown_rebuild);
+        if needs_delivery_pixels(saving || dragging, copying, has_exact)
             || !pick.objects.is_empty()
+            || exact.is_some()
+            || snapshot.is_some()
         {
             fields.width = rect.w as u32;
             fields.height = rect.h as u32;
+            if let Some(mark) = mdcap_library::annotations::stage_initial(stored, &pick.objects)? {
+                provenance_update.push(mark);
+            }
             if let Some(exact) = &mut exact
                 && let Some(rounded) = rounded
             {
@@ -3125,99 +3208,66 @@ fn write_shot(
                     }
                 }
             }
-            let mut deliver = true;
-            if let Some(confirmed) = &exact {
-                let kind = confirmed_picture.unwrap_or(mdcap_library::ConfirmedPicture::Key);
-                let png = mdcap_library::png(&confirmed.image)?;
-                provenance_update.push("picture_file=exact.png".into());
-                match mdcap_library::commit_confirmed_picture(
-                    root,
-                    stored,
-                    rect,
-                    &png,
-                    &picture_source,
-                    &provenance_update,
-                    kind,
-                ) {
-                    Ok(()) => confirmed_picture = Some(kind),
-                    Err(error) if matches!(kind, mdcap_library::ConfirmedPicture::Live) => {
-                        // A live picture differs from the hotkey copy: say so, deliver nothing.
-                        provenance_update.pop();
-                        provenance_update.push("picture_file=original.png".into());
-                        outcome = Outcome::Cancelled;
-                        final_rect = None;
-                        logs.push(format!("Could not store the live picture: {error}"));
-                        picture_source.push_str(&format!(
-                            " confirmed_store_failed=\"{error}\" delivered=none"
-                        ));
-                        notice = "Live picture not saved".into();
-                        failure = Some(format!(
-                            "The hotkey original is in the library. The live picture could not be stored: {error}"
-                        ));
-                        deliver = false;
-                        exact = None;
-                        confirmed_picture = None;
-                    }
-                    Err(error) => {
-                        // The GDI original is already durable and shows the same key-time
-                        // desktop: deliver it rather than nothing.
-                        if let Err(remove_error) = remove_uncommitted_exact(&stored.directory) {
-                            logs.push(format!(
-                                "Could not remove uncommitted exact picture: {remove_error}"
-                            ));
-                        }
-                        provenance_update.pop();
-                        provenance_update.push("picture_file=original.png".into());
-                        logs.push(format!(
-                            "Could not store the confirmed GPU picture: {error}"
-                        ));
-                        picture_source.push_str(&format!(
-                            " confirmed_store_failed=\"{error}\" delivered=gdi"
-                        ));
-                        exact = None;
-                        confirmed_picture = None;
-                    }
+            let (expected, shown) = if let Some(snapshot) = snapshot {
+                (snapshot.base, snapshot.rendered)
+            } else if let Some(exact) = &exact {
+                (exact.image.clone(), None)
+            } else {
+                let mut base =
+                    mdcap_library::picture(pixels, bounds, rect, repeat.unwrap_or(coverage))?;
+                if let Some(rounded) = rounded {
+                    rounded.apply(rect, &mut base.rgba);
                 }
+                (base, None)
+            };
+            let installed = has_exact
+                .then(|| mdcap_library::publish_exact(stored, &mdcap_library::png(&expected)?))
+                .transpose()?;
+            let asset = if has_exact {
+                "exact.png"
+            } else {
+                "original.png"
+            };
+            provenance_update.push(format!("picture_file={asset}"));
+            let confirmation = if live_requested {
+                "confirmed-live"
+            } else {
+                "confirmed-key"
+            };
+            if let Err(error) = mdcap_library::finish(
+                root,
+                stored,
+                Some(rect),
+                confirmation,
+                None,
+                &picture_source,
+                &provenance_update,
+            ) {
+                if let Some(installed) = installed {
+                    let _ = installed.discard_uncommitted(root, stored.id);
+                }
+                return Err(error.into());
             }
-            if deliver {
-                if confirmed_picture.is_none() {
-                    if !provenance_update
-                        .iter()
-                        .any(|line| line.starts_with("picture_file="))
-                    {
-                        provenance_update.push("picture_file=original.png".into());
-                    }
-                    mdcap_library::finish(
-                        root,
-                        stored,
-                        Some(rect),
-                        "confirmed-key",
-                        None,
-                        &picture_source,
-                        &provenance_update,
-                    )?;
-                }
-                let (base, source) = mdcap_library::load_stored_screenshot(root, stored)?;
-                mdcap_library::verify_screenshot_output(root, &source)?;
-                if !pick.objects.is_empty() {
-                    mdcap_library::annotations::save(
-                        root,
-                        &source,
-                        &Default::default(),
-                        &pick.objects,
-                    )?;
-                }
-                let picture = mdcap_library::annotations::composite(base, &pick.objects)?;
-                let png = mdcap_library::png(&picture)?;
-                if dragging {
-                    drag = Some(mdcap_library::annotations::handoff(root, &source, &png)?);
-                    notice = "Screenshot ready to drag".into();
-                }
+            selection_committed = true;
+            let source = mdcap_library::stored_screenshot_source(root, stored)?;
+            let prepared = mdcap_library::annotations::output_checked(
+                root,
+                &source,
+                Some((&expected, &pick.objects)),
+                &|| Ok(()),
+            )?;
+            if let Some(shown) = shown {
+                prepared.check_preview(&shown)?;
+            }
+            let picture = prepared.image();
+            let png = mdcap_library::png(picture)?;
+            if dragging {
+                notice = "Screenshot ready to drag".into();
+            }
+            {
                 if copying {
-                    match publish_clipboard(&crate::annotation::picture_formats(
-                        &picture,
-                        png.clone(),
-                    )?) {
+                    match send_clipboard(&crate::annotation::picture_formats(picture, png.clone())?)
+                    {
                         Ok(()) => {
                             let _ = delivery
                                 .send((format!("Copied {} × {}", rect.w, rect.h), confirmed));
@@ -3252,18 +3302,9 @@ fn write_shot(
                     match saved {
                         Ok(path) => {
                             if options.script.is_some() {
-                                mdcap_library::verify_image(&path, &picture)?;
+                                mdcap_library::verify_image(&path, picture)?;
                             }
                             export = Some(path);
-                            if pick.action == Action::Quiet
-                                && let Some(image) = crate::annotation::note_thumbnail(&picture)
-                            {
-                                thumbnail = Some(ShotThumbnail {
-                                    image,
-                                    source: source.clone(),
-                                    png: png.clone(),
-                                });
-                            }
                             if outcome == Outcome::Copied {
                                 outcome = Outcome::CopiedAndSaved;
                             }
@@ -3283,8 +3324,9 @@ fn write_shot(
                     notified = Some(confirmed.elapsed().as_micros());
                     wake.post();
                 }
-                if copying_file && let Some(path) = export.as_ref() {
-                    match crate::annotation::copy_file(path) {
+                if copying_file && export.is_some() {
+                    let path = mdcap_library::annotations::handoff(root, &prepared)?;
+                    match send_clipboard(&crate::annotation::file_formats(&path)?) {
                         Ok(()) => {
                             notice = "Copied as file".into();
                             outcome = Outcome::CopiedAndSaved;
@@ -3302,32 +3344,36 @@ fn write_shot(
                         " delivery_us={notified:?} enhancement_start_us={} ",
                         confirmed.elapsed().as_micros()
                     );
-                    picture_source.push_str(&hdr::publish(stored, exact));
-                    if options.script.is_some() && stored.directory.join("exact.png").is_file() {
-                        mdcap_library::verify_image(
-                            &stored.directory.join("exact.png"),
-                            &exact.image,
-                        )?;
-                    }
+                    picture_source.push_str(&hdr::publish(stored, exact, asset));
+                }
+                if pick.action == Action::Quiet
+                    && export.is_some()
+                    && let Some(image) = crate::annotation::note_thumbnail(picture)
+                {
+                    thumbnail = Some(ShotThumbnail { image, prepared });
+                } else if dragging {
+                    drag = Some(prepared);
                 }
             }
         }
     }
+
     if outcome != Outcome::Discarded {
         if final_rect.is_some() && failure.is_none() && pick.action == Action::Edit {
             outcome = Outcome::OpenedInEditor;
         }
-        mdcap_library::finish(
-            root,
-            stored,
-            final_rect,
-            outcome.to_text(),
-            export.as_deref(),
-            &picture_source,
-            &provenance_update,
-        )?;
-        if let Some(thumbnail) = &mut thumbnail {
-            thumbnail.source = mdcap_library::stored_screenshot_source(root, stored)?;
+        if !selection_committed {
+            mdcap_library::finish(
+                root,
+                stored,
+                final_rect,
+                outcome.to_text(),
+                export.as_deref(),
+                &picture_source,
+                &provenance_update,
+            )?;
+        } else if let Some(path) = export.as_deref() {
+            mdcap_library::record_export(root, stored, path)?;
         }
     }
     logs.push(format!("picture={picture_source}"));
@@ -3385,16 +3431,213 @@ fn held_preview(frames: &[LiveFrame]) -> Vec<(Rect, Vec<u8>)> {
         .collect()
 }
 
-fn remove_uncommitted_exact(directory: &Path) -> io::Result<()> {
-    match std::fs::remove_file(directory.join("exact.png")) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_shot_delivers_the_verified_annotation_preview_to_each_outbound_route() {
+        use mdcap_clip::{FormatId, Pixels};
+        use mdcap_library::annotations::{self, Document, Geometry, Object};
+        for action in [
+            Action::Copy,
+            Action::CopyFile,
+            Action::Save,
+            Action::Quiet,
+            Action::Drag,
+        ] {
+            let directory = crate::annotation::TestDirectory::new("write-shot");
+            let root = directory.path().join("library");
+            let folder = directory.path().join("exports");
+            let bounds = Rect::new(-16, 7, 56, 52);
+            let rect = Rect::new(-11, 13, 44, 36);
+            let pixels = vec![0x002b6584; bounds.w as usize * bounds.h as usize];
+            let fields = mdcap_model::names::Fields {
+                year: 2026,
+                month: 12,
+                day: 11,
+                ..Default::default()
+            };
+            let stored = mdcap_library::store(
+                &root,
+                &mdcap_library::Shot {
+                    time_ms: 10,
+                    fields: fields.clone(),
+                    bounds,
+                    pointer: None,
+                    displays: "",
+                    coverage: &[bounds],
+                    cursor: None,
+                },
+                &pixels,
+            )
+            .unwrap();
+            let original = std::fs::read(stored.directory.join("original.png")).unwrap();
+            let frozen = Frozen {
+                pixels: ShotPixels::Fixture(pixels.into()),
+                source: Default::default(),
+                bounds,
+                coverage: vec![bounds],
+                region_displays: vec![],
+                pointer: None,
+                displays: String::new(),
+                cursor: None,
+                windows: vec![],
+            };
+            let base =
+                mdcap_library::picture(frozen.pixels.as_ref(), bounds, rect, &[rect]).unwrap();
+            let objects = Document {
+                crop: None,
+                objects: vec![Object {
+                    colour: [200, 38, 22],
+                    shape: Geometry::Arrow {
+                        from: [2., 2.],
+                        to: [36., 28.],
+                        width: 4.,
+                    },
+                }],
+            };
+            let flat = annotations::composite(base.clone(), &objects).unwrap();
+            let want_png = mdcap_library::png(&flat).unwrap();
+            let now = Instant::now();
+            let clock = Clock::new().unwrap();
+            let (send, requests) = mpsc::channel();
+            let (preview, _) = mpsc::channel();
+            let (delivery, _) = mpsc::channel();
+            let hdr = action == Action::Save;
+            let picture = if hdr {
+                let count = (bounds.w * bounds.h) as usize;
+                live::PickedPicture::Refrozen(Arc::new(mdcap_capture::LiveSample {
+                    frames: vec![LiveFrame {
+                        bounds,
+                        bgra: [5, 10, 15, 255].repeat(count),
+                        rgba: [0x4000, 0x3c00, 0x3c00, 0x3c00].repeat(count),
+                        hdr: true,
+                        white: 1.,
+                    }],
+                    windows: vec![],
+                }))
+            } else {
+                live::PickedPicture::Key
+            };
+            // A late selection may have different geometry. Confirmation uses the shown triple.
+            let mut pick = Pick {
+                action,
+                rect: Some(bounds),
+                rounded: None,
+                window: None,
+                repeat: None,
+                picture,
+                objects,
+                snapshot: None,
+            };
+            pick.freeze(annotate::Snapshot {
+                rect,
+                rounded: None,
+                repeat: None,
+                coverage: vec![rect],
+                base,
+                rendered: Some(flat.clone()),
+                shown_rebuild: hdr,
+            });
+            send.send(Request::Pick(pick, now)).unwrap();
+            let worker = Worker {
+                requests,
+                notify_requests: std::sync::Weak::new(),
+                preview,
+                delivery,
+                wake: Wake::current(),
+                cancelled: Default::default(),
+                run_gpu: false,
+                initial_interest: hdr::Interest::Selection(vec![bounds]),
+                preview_cancel: Default::default(),
+                confirm_state: Default::default(),
+                gpu_flights: Default::default(),
+                clock,
+                key: clock.now(),
+            };
+            let commit = Commit {
+                stored,
+                fields,
+                durable_at: now,
+                durable_ms: 0,
+                coverage: vec![bounds],
+                warnings: vec![],
+            };
+            let payload = std::cell::RefCell::new(Vec::new());
+            let report = write_shot(
+                &root,
+                &Options {
+                    folder: Some(folder),
+                    no_gpu: true,
+                    ..Options::default()
+                },
+                &frozen,
+                worker,
+                &commit,
+                HeldStart::Decided(Ok(None)),
+                |formats| {
+                    payload.borrow_mut().extend_from_slice(formats);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(report.failure.is_none());
+            let entry = mdcap_library::history_entry(&root, commit.stored.id, || Ok(()))
+                .unwrap()
+                .unwrap();
+            assert!(entry.capture.annotated);
+            if hdr {
+                assert!(commit.stored.directory.join("original.jxr").is_file());
+                assert!(commit.stored.directory.join("exact.png").is_file());
+            }
+            if let Some(path) = entry.capture.copied_to {
+                assert_eq!(std::fs::read(path).unwrap(), want_png);
+            }
+            match action {
+                Action::Copy | Action::Quiet => {
+                    let payload = payload.into_inner();
+                    assert_eq!(payload[0], (FormatId::Png, want_png.clone()));
+                    let pixels = Pixels::new(flat.width, flat.height, &flat.rgba).unwrap();
+                    assert_eq!(payload[1], (FormatId::DibV5, mdcap_clip::dibv5(&pixels)));
+                    assert_eq!(payload[2], (FormatId::Dib, mdcap_clip::dib(&pixels)));
+                }
+                Action::CopyFile => {
+                    let payload = payload.into_inner();
+                    let words: Vec<_> = payload[0].1[20..]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes)
+                        .take_while(|word| *word != 0)
+                        .collect();
+                    assert_eq!(payload[0].0, FormatId::HDrop);
+                    assert_eq!(
+                        std::fs::read(String::from_utf16(&words).unwrap()).unwrap(),
+                        want_png
+                    );
+                }
+                Action::Drag => {
+                    let path = annotations::handoff(&root, &report.drag.unwrap()).unwrap();
+                    assert_eq!(std::fs::read(path).unwrap(), want_png);
+                }
+                _ => {}
+            }
+            if let Some(thumbnail) = report.thumbnail {
+                assert_eq!(
+                    thumbnail.image.rgba,
+                    crate::annotation::note_thumbnail(&flat).unwrap().rgba
+                );
+                let path = annotations::handoff(&root, &thumbnail.prepared).unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), want_png);
+            }
+            assert_eq!(
+                std::fs::read(commit.stored.directory.join("original.png")).unwrap(),
+                original
+            );
+        }
+    }
 
     #[test]
     fn open_editor_confirms_with_enter_and_reserves_clipboard_for_explicit_copy() {
@@ -3710,29 +3953,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_key_commit_removes_only_the_uncommitted_exact_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "mdcap-exact-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("original.png"), b"original").unwrap();
-        std::fs::write(dir.join("exact.png"), b"uncommitted").unwrap();
-        remove_uncommitted_exact(&dir).unwrap();
-        assert!(!dir.join("exact.png").exists());
-        assert_eq!(
-            std::fs::read(dir.join("original.png")).unwrap(),
-            b"original"
-        );
-        remove_uncommitted_exact(&dir).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn recording_output_is_nonblocking_and_preserves_message_order() {
         let (release, blocked) = mpsc::channel();
         let (entered, started) = mpsc::channel();
@@ -3801,7 +4021,10 @@ mod tests {
         };
         // An unblocked writer confirms at once.
         sender
-            .publish(line.clone(), std::time::Instant::now() + Duration::from_secs(2))
+            .publish(
+                line.clone(),
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
             .unwrap();
         // Behind a blocked write the confirmation never comes: the caller gets its deadline
         // back and has not been held past it.
@@ -3865,7 +4088,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_live_sample_delivers_the_frozen_picture_and_records_why() {
+    fn failed_live_sample_returns_a_refusal_reason() {
         let (reply, sample) = mpsc::channel();
         reply.send(Err("Injected device loss".into())).unwrap();
         let bounds = Rect::new(0, 0, 1, 1);
@@ -3877,29 +4100,7 @@ mod tests {
             None,
             None,
         );
-        let selected = fallback_after_live(live, || {
-            (
-                Some(hdr::ExactPicture {
-                    image: mdshared_text::image::Image::new(1, 1, vec![1, 2, 3, 255]).unwrap(),
-                    hdr: None,
-                }),
-                "GPU rebuild used".into(),
-                Some(4),
-            )
-        });
-        let Err((picture, reason, time)) = selected else {
-            panic!("unexpected live picture")
-        };
-        assert!(reason.contains("Injected device loss"));
-        assert!(reason.contains("GPU rebuild used"));
-        assert_eq!(picture.unwrap().image.rgba, [1, 2, 3, 255]);
-        assert_eq!(time, Some(4));
-        let Err((None, reason, _)) = fallback_after_live::<()>(Err("missing".into()), || {
-            (None, "hotkey GDI used".into(), None)
-        }) else {
-            panic!("unexpected exact picture")
-        };
-        assert!(reason.contains("hotkey GDI used"));
+        assert!(matches!(live, Err(error) if error.contains("Injected device loss")));
     }
 
     #[test]
@@ -4063,22 +4264,22 @@ mod tests {
         let mut pressed = None;
         let mods = Modifiers::default();
         assert_eq!(
-            toolbar_event(&mut aim, Event::Down(save, mods), false, &mut pressed),
+            toolbar_event(&mut aim, Event::Down(save, mods), false, true, &mut pressed),
             None
         );
         assert_eq!(pressed, Some(Button::Save));
         assert_eq!(
-            toolbar_event(&mut aim, Event::Up(copy, mods), false, &mut pressed),
+            toolbar_event(&mut aim, Event::Up(copy, mods), false, true, &mut pressed),
             None
         );
         assert_eq!(pressed, None);
-        toolbar_event(&mut aim, Event::Down(save, mods), false, &mut pressed);
+        toolbar_event(&mut aim, Event::Down(save, mods), false, true, &mut pressed);
         assert_eq!(
-            toolbar_event(&mut aim, Event::Up(save, mods), false, &mut pressed),
+            toolbar_event(&mut aim, Event::Up(save, mods), false, true, &mut pressed),
             Some(Action::Save)
         );
         assert_eq!(pressed, None);
-        assert!(toolbar(&aim, true).is_none());
+        assert!(toolbar(&aim, true, true).is_none());
     }
 
     #[test]
@@ -4167,13 +4368,26 @@ mod tests {
     #[test]
     fn named_standby_requires_isolated_paths_and_no_clipboard() {
         let args = [
-            "--standby", "--recorder-instance", "batch-idle", "--library", "batch library",
-            "--folder", "batch exports", "--no-clipboard",
+            "--standby",
+            "--recorder-instance",
+            "batch-idle",
+            "--library",
+            "batch library",
+            "--folder",
+            "batch exports",
+            "--no-clipboard",
         ];
         let parsed = parse(args.map(OsString::from).into()).unwrap();
         assert_eq!(parsed.recorder_instance.as_deref(), Some("batch-idle"));
         assert!(parse(args[..7].iter().map(OsString::from).collect()).is_err());
-        assert!(parse(vec!["--standby".into(), "--recorder-instance".into(), "batch-idle".into()]).is_err());
+        assert!(
+            parse(vec![
+                "--standby".into(),
+                "--recorder-instance".into(),
+                "batch-idle".into()
+            ])
+            .is_err()
+        );
     }
 
     #[test]

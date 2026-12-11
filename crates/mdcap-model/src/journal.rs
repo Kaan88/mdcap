@@ -243,6 +243,8 @@ pub enum Record {
         /// Fields a newer version added, kept exactly as they were.
         extra: Vec<String>,
     },
+    /// Repair retained uncertainty about the object revision.
+    AnnotationUncertain { id: CaptureId },
     /// A flat copy or an export was written to this path.
     Exported {
         /// The capture's id.
@@ -308,12 +310,14 @@ pub struct Replayed {
     /// readable) and no intact `created` or `used` record of the capture follows it. Those
     /// are the only records that say which pixels a capture is or whether it exists.
     ///
-    /// Everything else casts no doubt: a damaged `starred`, `annotated`, `exported` or
+    /// Selection uncertainty is independent of annotation uncertainty. A damaged `starred`, `annotated`, `exported` or
     /// `finished` record cannot change pixels, and a line with no readable id is not held
     /// against every capture before it. A reader that outputs pixels does not rely on this
     /// set alone for that case; it also requires the capture's own metadata to agree with
     /// the journal's selection record, which a lost `used` record cannot satisfy.
     pub uncertain: HashSet<CaptureId>,
+    /// Captures with an unresolved damaged annotation record.
+    pub annotation_uncertain: HashSet<CaptureId>,
     /// The live captures whose star a damaged line may have set.
     ///
     /// A damaged line that readably was a `starred` record of a capture, with no intact
@@ -420,6 +424,7 @@ pub fn encode(record: &Record) -> String {
             format!("annotated\t{}\t{}", id.to_text(), flag(*annotated)),
             extra,
         ),
+        Record::AnnotationUncertain { id } => format!("annotation-uncertain\t{}\t1", id.to_text()),
         Record::Exported { id, path, extra } => with_extra(
             format!("exported\t{}\t{}", id.to_text(), escape(path)),
             extra,
@@ -503,6 +508,17 @@ pub fn decode_line(line: &str) -> Result<Record, LineError> {
                 extra,
             })
         }
+        "annotation-uncertain" => {
+            extras_from(&fields, 3)?;
+            if fields[2] != "1" {
+                return Err(LineError::Field(
+                    "invalid annotation uncertainty marker".into(),
+                ));
+            }
+            Ok(Record::AnnotationUncertain {
+                id: parse_id(fields[1])?,
+            })
+        }
         "exported" => {
             let extra = extras_from(&fields, 3)?;
             Ok(Record::Exported {
@@ -569,6 +585,7 @@ pub fn replay(text: &str) -> Replayed {
     // Where each capture's use was last settled by an intact record, and where damage fell.
     let mut settled: HashMap<CaptureId, usize> = HashMap::new();
     let mut damage_for: HashMap<CaptureId, usize> = HashMap::new();
+    let mut annotation_uncertain = HashSet::new();
     // The same for the star: the last intact `starred` record, and a damaged one.
     let mut star_settled: HashMap<CaptureId, usize> = HashMap::new();
     let mut star_damage: HashMap<CaptureId, usize> = HashMap::new();
@@ -598,6 +615,18 @@ pub fn replay(text: &str) -> Replayed {
                     Record::Used { .. } => {
                         settled.insert(id, line_number);
                     }
+                    Record::Annotated { extra, .. }
+                        if extra.iter().any(|field| {
+                            field.strip_prefix("objects=").is_some_and(|hash| {
+                                hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                        }) =>
+                    {
+                        annotation_uncertain.remove(&id);
+                    }
+                    Record::AnnotationUncertain { .. } => {
+                        annotation_uncertain.insert(id);
+                    }
                     Record::Starred { .. } => {
                         star_settled.insert(id, line_number);
                     }
@@ -622,6 +651,11 @@ pub fn replay(text: &str) -> Replayed {
                 if let Some(id) = damaged_pixel_record(raw) {
                     damage_for.insert(id, line_number);
                 }
+                if let Some(id) = damaged_record(raw, "annotated")
+                    .or_else(|| damaged_record(raw, "annotation-uncertain"))
+                {
+                    annotation_uncertain.insert(id);
+                }
                 if let Some(id) = damaged_star(raw) {
                     star_damage.insert(id, line_number);
                 }
@@ -630,6 +664,11 @@ pub fn replay(text: &str) -> Replayed {
     }
     replayed.duplicates = fold.duplicates;
     let mut captures = fold.finish();
+    replayed.annotation_uncertain = captures
+        .iter()
+        .map(|c| c.id)
+        .filter(|id| annotation_uncertain.contains(id))
+        .collect();
     replayed.uncertain = captures
         .iter()
         .map(|capture| capture.id)
@@ -706,6 +745,13 @@ impl Fold {
             Record::Used { id, used, extra } => {
                 self.change(id, |capture| {
                     capture.used = used;
+                    if capture.extras.annotated.is_empty()
+                        && extra
+                            .iter()
+                            .any(|field| field.starts_with("initial_objects="))
+                    {
+                        capture.annotated = true;
+                    }
                     capture.extras.used = extra;
                 });
             }
@@ -725,6 +771,7 @@ impl Fold {
                     capture.extras.annotated = extra;
                 });
             }
+            Record::AnnotationUncertain { .. } => {}
             Record::Exported { id, path, extra } => {
                 self.change(id, |capture| {
                     capture.copied_to = Some(path);
@@ -776,6 +823,7 @@ fn record_id(record: &Record) -> CaptureId {
         | Record::Used { id, .. }
         | Record::Starred { id, .. }
         | Record::Annotated { id, .. }
+        | Record::AnnotationUncertain { id }
         | Record::Exported { id, .. }
         | Record::Finished { id, .. }
         | Record::Deleted { id, .. } => *id,
@@ -812,8 +860,12 @@ fn damaged_pixel_record(line: &str) -> Option<CaptureId> {
 /// A damaged line that readably was a `starred` record of one capture: the word and a
 /// complete id field are there. Whether it set or cleared the star cannot be trusted.
 fn damaged_star(line: &str) -> Option<CaptureId> {
+    damaged_record(line, "starred")
+}
+
+fn damaged_record(line: &str, kind: &str) -> Option<CaptureId> {
     let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
-    let known = fields.next()? == "starred";
+    let known = fields.next()? == kind;
     let id = fields.next()?;
     fields.next()?;
     CaptureId::parse(id).filter(|parsed| known && parsed.to_text() == id)
@@ -916,6 +968,17 @@ pub fn repair(text: &str) -> Repaired {
         }));
     }
     repaired.starred = starred;
+    let mut uncertain: Vec<_> = before
+        .annotation_uncertain
+        .into_iter()
+        .filter(|id| !repaired.deleted.contains(id))
+        .collect();
+    uncertain.sort();
+    for id in uncertain {
+        repaired
+            .text
+            .push_str(&encode(&Record::AnnotationUncertain { id }));
+    }
     repaired
 }
 
@@ -970,6 +1033,9 @@ pub fn compact(replayed: &Replayed) -> String {
                 annotated: capture.annotated,
                 extra: capture.extras.annotated.clone(),
             }));
+        }
+        if replayed.annotation_uncertain.contains(&capture.id) {
+            text.push_str(&encode(&Record::AnnotationUncertain { id: capture.id }));
         }
         if capture.copied_to.is_some() || !capture.extras.exported.is_empty() {
             text.push_str(&encode(&Record::Exported {

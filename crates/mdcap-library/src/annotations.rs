@@ -1,9 +1,18 @@
 //! Editable screenshot objects and the SDR compositor. Coordinates refer to the verified
 //! selection's device pixels, before the optional editor crop.
-use std::{fmt::Write as _, io, path::Path};
+use std::{
+    fmt::Write as _,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
+use mdcap_model::geom::Rect;
+use mdshared_text::{Subpixel, TextEngine, text::Brush};
 use mdshared_text::{bitmap::Bitmap, image::Image};
-use mdshared_ui::gfx::{Face, Gfx, Painter, Path as Shape};
+use mdshared_ui::gfx::{Gfx, Painter, Path as Shape};
+use parley::{FontContext, FontFamily, LayoutContext, StyleProperty};
 
 use crate::history::{HistoryEntry, ScreenshotSource, bounded_asset};
 use crate::{Record, append, journal, lock, replace_file, replace_small};
@@ -11,6 +20,7 @@ use crate::{Record, append, journal, lock, replace_file, replace_small};
 const HEADER: &str = "mdcap-objects\t1";
 const OBJECTS: &str = "objects.txt";
 const PENDING: &str = "objects.pending";
+const INITIAL: &str = "objects.initial";
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_POINTS: usize = 8192;
 pub const MAX_TEXT_BYTES: usize = 4096;
@@ -122,6 +132,75 @@ impl Geometry {
             Self::Text { size, .. } => size,
         }
     }
+
+    /// Tests the visible stroke or the text box with an image-space tolerance.
+    pub fn hit(&self, point: Point, tolerance: f32) -> bool {
+        let [x, y] = point;
+        let near = tolerance + self.size() / 2.;
+        let segment = |[ax, ay]: Point, [bx, by]: Point| {
+            let (dx, dy) = (bx - ax, by - ay);
+            let len = dx * dx + dy * dy;
+            let t = if len == 0. {
+                0.
+            } else {
+                (((x - ax) * dx + (y - ay) * dy) / len).clamp(0., 1.)
+            };
+            (x - ax - t * dx).hypot(y - ay - t * dy) <= near
+        };
+        match self {
+            Self::Line { from, to, .. } => segment(*from, *to),
+            Self::Arrow { from, to, width } => {
+                segment(*from, *to)
+                    || arrow_head(*from, *to, *width)
+                        .is_some_and(|(a, b)| segment(a, *to) || segment(b, *to))
+            }
+            Self::Rectangle {
+                from: [ax, ay],
+                to: [bx, by],
+                ..
+            } => {
+                segment([*ax, *ay], [*bx, *ay])
+                    || segment([*bx, *ay], [*bx, *by])
+                    || segment([*bx, *by], [*ax, *by])
+                    || segment([*ax, *by], [*ax, *ay])
+            }
+            Self::Ellipse { from, to, .. } => {
+                let [dx, dy] = [x - (from[0] + to[0]) / 2., y - (from[1] + to[1]) / 2.];
+                let rx = (from[0] - to[0]).abs() / 2.;
+                let ry = (from[1] - to[1]).abs() / 2.;
+                if rx < 0.5 || ry < 0.5 {
+                    segment(*from, *to)
+                } else {
+                    let angle = (dy / ry).atan2(dx / rx);
+                    (dx - rx * angle.cos()).hypot(dy - ry * angle.sin()) <= near
+                }
+            }
+            Self::Pen { points, .. } | Self::Highlighter { points, .. } => {
+                points.first().is_some_and(|p| segment(*p, *p))
+                    || points.windows(2).any(|pair| segment(pair[0], pair[1]))
+            }
+            Self::Text { .. } => {
+                let (lo, hi) = self.bounds();
+                (0..2).all(|axis| {
+                    (lo[axis] - tolerance..=hi[axis] + tolerance).contains(&point[axis])
+                })
+            }
+        }
+    }
+}
+
+fn arrow_head([ax, ay]: Point, [bx, by]: Point, width: f32) -> Option<(Point, Point)> {
+    let (dx, dy) = (bx - ax, by - ay);
+    let length = dx.hypot(dy);
+    if length == 0. {
+        return None;
+    }
+    let head = (4. * width + 6.).min(length * 0.6) / length;
+    let (hx, hy) = (dx * head, dy * head);
+    Some((
+        [bx - hx - hy * 0.55, by - hy + hx * 0.55],
+        [bx - hx + hy * 0.55, by - hy - hx * 0.55],
+    ))
 }
 
 fn invalid(reason: &str) -> io::Error {
@@ -132,6 +211,15 @@ fn invalid(reason: &str) -> io::Error {
 }
 
 impl Document {
+    /// Checks an individual edit before it becomes part of the visible document.
+    pub fn validate_edit(&self) -> io::Result<()> {
+        self.validate()?;
+        if encode(self).len() as u64 > MAX_BYTES {
+            return Err(invalid("object file exceeds the 4 MiB limit"));
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.crop.is_none() && self.objects.is_empty()
     }
@@ -310,27 +398,70 @@ fn revision(bytes: &[u8]) -> String {
     format!("objects={hash:016x}")
 }
 
+/// Stages the initial objects before a selection exists. Its matching journal field
+/// belongs to the selection record itself, so replay cannot expose a bare selection.
+pub fn stage_initial(stored: &crate::Stored, document: &Document) -> io::Result<Option<String>> {
+    if document.is_empty() {
+        return Ok(None);
+    }
+    document.validate_edit()?;
+    let bytes = encode(document);
+    crate::write_new(&stored.directory.join(INITIAL), &bytes)?;
+    crate::sync_dir(&stored.directory)?;
+    Ok(Some(format!("initial_{}", revision(&bytes))))
+}
+
+fn mark(entry: &HistoryEntry) -> Option<&str> {
+    entry
+        .capture
+        .extras
+        .annotated
+        .iter()
+        .find_map(|field| field.starts_with("objects=").then_some(field.as_str()))
+        .or_else(|| {
+            entry.capture.extras.used.iter().find_map(|field| {
+                field
+                    .strip_prefix("initial_")
+                    .filter(|part| part.starts_with("objects="))
+            })
+        })
+}
+
 pub fn load(entry: &HistoryEntry) -> io::Result<Document> {
     read(entry).map(|(document, _)| document)
 }
 
 fn read(entry: &HistoryEntry) -> io::Result<(Document, bool)> {
+    if entry.annotation_uncertain {
+        return Err(invalid(
+            "a damaged journal record may have changed the annotations",
+        ));
+    }
+    if !entry.capture.extras.annotated.is_empty()
+        && !entry
+            .capture
+            .extras
+            .annotated
+            .iter()
+            .any(|field| field.starts_with("objects="))
+    {
+        return Err(invalid("missing committed revision"));
+    }
     let dir = entry.directory()?;
-    let mark = entry
-        .capture
-        .extras
-        .annotated
-        .iter()
-        .find(|part| part.starts_with("objects="));
-    let Some(mark) = mark else {
+    let Some(mark) = mark(entry) else {
         if entry.capture.annotated || dir.join(OBJECTS).symlink_metadata().is_ok() {
             return Err(invalid("missing committed revision"));
         }
         return Ok((Document::default(), false));
     };
-    for name in [OBJECTS, PENDING] {
+    let assets: &[&str] = if entry.capture.extras.annotated.is_empty() {
+        &[INITIAL]
+    } else {
+        &[OBJECTS, PENDING]
+    };
+    for &name in assets {
         match bounded_asset(dir, name, MAX_BYTES) {
-            Ok(bytes) if *mark == revision(&bytes) => {
+            Ok(bytes) if mark == revision(&bytes) => {
                 let document = decode(&bytes)?;
                 if entry.capture.annotated == document.is_empty() {
                     return Err(invalid("inconsistent journal marker"));
@@ -352,7 +483,7 @@ pub fn save(
     previous: &Document,
     document: &Document,
 ) -> io::Result<()> {
-    document.validate()?;
+    document.validate_edit()?;
     let (width, height) = source.confirmed_size();
     document.crop_for(width, height)?;
     let _guard = lock(root)?;
@@ -368,9 +499,6 @@ pub fn save(
         replace_file(&dir.join(PENDING), &dir.join(OBJECTS))?;
     }
     let bytes = encode(document);
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(invalid("object file exceeds the size limit"));
-    }
     replace_small(&dir.join(PENDING), &bytes)?;
     crate::sync_dir(dir)?;
     let (mut file, tail) = journal(root)?;
@@ -392,7 +520,7 @@ pub fn save(
 /// Verifies screenshot provenance and reloads the currently committed screenshot and objects.
 /// Output callers use this even when their viewer already holds a rendered preview.
 pub fn output(root: &Path, source: &ScreenshotSource) -> io::Result<Image> {
-    output_checked(root, source, None, &|| Ok(()))
+    output_checked(root, source, None, &|| Ok(())).map(VerifiedOutput::into_image)
 }
 
 /// Prepares a screenshot thumbnail from the same verified pixels as clipboard and file output.
@@ -403,55 +531,275 @@ pub fn thumbnail(
 ) -> io::Result<Image> {
     check()?;
     let source = crate::history::screenshot_source(entry)?;
-    output_checked(root, &source, None, check)
+    output_checked(root, &source, None, check).map(VerifiedOutput::into_image)
+}
+
+/// A prepared raster tied to the geometry, decoded base and object revision that produced it.
+pub struct VerifiedOutput {
+    source: ScreenshotSource,
+    base: Image,
+    mark: Option<String>,
+    document: Document,
+    image: Image,
+}
+
+/// Compact evidence of a thumbnail's full decoded base without retaining its full raster.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BaseDigest(u32, u32, [u8; 32]);
+
+impl VerifiedOutput {
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+
+    pub fn into_image(self) -> Image {
+        self.image
+    }
+
+    /// Checks the pixels from the retained preview of this revision.
+    pub fn check_preview(&self, shown: &Image) -> io::Result<()> {
+        if !same_image(shown, &self.image) {
+            return Err(invalid(
+                "the verified composition differs from the rendered preview",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn base_digest(&self) -> io::Result<BaseDigest> {
+        use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+        let mut digest = [0; 32];
+        // SAFETY: The pseudo-handle is the system SHA-256 provider and the slices stay live.
+        unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, &self.base.rgba, &mut digest) }
+            .ok()
+            .map_err(io::Error::other)?;
+        Ok(BaseDigest(self.base.width, self.base.height, digest))
+    }
+}
+
+fn same_image(a: &Image, b: &Image) -> bool {
+    a.width == b.width && a.height == b.height && a.rgba == b.rgba
 }
 
 /// Prepares output for a specific editor revision, with optional decode cancellation.
 pub fn output_checked(
     root: &Path,
     source: &ScreenshotSource,
-    expected: Option<&Document>,
+    expected: Option<(&Image, &Document)>,
     check: &dyn Fn() -> io::Result<()>,
-) -> io::Result<Image> {
+) -> io::Result<VerifiedOutput> {
     check()?;
     let current = crate::history::verified_entry(root, source)?;
     let document = load(&current)?;
-    if expected.is_some_and(|expected| *expected != document) {
+    if expected.is_some_and(|(_, expected)| *expected != document)
+        || expected.is_none() && mark(&current) != mark(source.entry())
+    {
         return Err(invalid(
             "changed in another window. Reopen the capture before exporting",
         ));
     }
     let (base, _) = crate::load_screenshot(&current, check)?;
-    let result = composite(base, &document)?;
+    if expected.is_some_and(|(shown, _)| !same_image(shown, &base)) {
+        return Err(invalid(
+            "the saved base pixels differ from the preview. Reopen the capture",
+        ));
+    }
+    let result = composite_checked(base.clone(), &document, check)?;
     let latest = crate::history::verified_entry(root, source)?;
-    if latest.capture.extras.annotated != current.capture.extras.annotated {
+    if mark(&latest) != mark(&current) || load(&latest)? != document {
         return Err(invalid("changed during rendering. Try again"));
     }
-    Ok(result)
+    Ok(VerifiedOutput {
+        source: source.clone(),
+        base,
+        mark: mark(&current).map(str::to_owned),
+        document,
+        image: result,
+    })
 }
 
-/// Stages a unique flat PNG for a file-list clipboard or shell drag.
-pub fn handoff(
-    root: &Path,
-    source: &ScreenshotSource,
-    png: &[u8],
-) -> io::Result<std::path::PathBuf> {
+/// Provides a revision-keyed file while rechecking the published triple under the journal lock.
+pub fn handoff(root: &Path, prepared: &VerifiedOutput) -> io::Result<PathBuf> {
+    let png = crate::png(prepared.image())?;
     let _guard = lock(root)?;
-    let entry = crate::history::verified_entry(root, source)?;
+    let entry = crate::history::verified_entry(root, &prepared.source)?;
+    let (base, _) = crate::load_screenshot(&entry, &|| Ok(()))?;
+    if mark(&entry) != prepared.mark.as_deref()
+        || !same_image(&base, &prepared.base)
+        || load(&entry)? != prepared.document
+    {
+        return Err(invalid(
+            "the screenshot changed after this preview. Reopen it before sharing",
+        ));
+    }
     let dir = entry.directory()?;
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-    let name = format!("Screenshot {}-{time}.png", entry.capture.id.to_text());
+    let digest = revision(&png);
+    let revision = prepared
+        .mark
+        .as_deref()
+        .unwrap_or("objects=none")
+        .trim_start_matches("objects=");
+    let name = format!(
+        "handoff-{revision}-{}.png",
+        digest.trim_start_matches("objects=")
+    );
     let path = dir.join(name);
-    crate::write_through(dir, &path, png, false, false)?;
+    let retained = sweep_handoffs(dir, false, Some(&path))?;
+    match crate::history::ordinary_asset(dir, path.file_name().unwrap().to_str().unwrap()) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            (&file).take(png.len() as u64 + 1).read_to_end(&mut bytes)?;
+            let Some((volume, id)) = owned_handoff(&path, &file)?.filter(|_| bytes == png) else {
+                return Err(invalid("the handoff file was replaced"));
+            };
+            replace_small(
+                &path.with_extension("owned"),
+                format!("{volume} {id}").as_bytes(),
+            )?;
+            return Ok(path);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if retained >= 16 {
+        return Err(invalid("too many recent handoff files for this capture"));
+    }
+    let receipt = path.with_extension("owned");
+    crate::write_owned(&path, &png, |identity| {
+        let (volume, file) = identity
+            .ok_or_else(|| invalid("this volume cannot verify the handoff file identity"))?;
+        crate::write_new(&receipt, format!("{volume} {file}").as_bytes())?;
+        crate::sync_dir(dir)
+    })?;
     Ok(path)
+}
+
+fn owned_handoff(path: &Path, file: &fs::File) -> io::Result<Option<(u64, u128)>> {
+    let Some(name) = path
+        .with_extension("owned")
+        .file_name()
+        .map(|n| n.to_owned())
+    else {
+        return Ok(None);
+    };
+    let Some(name) = name.to_str() else {
+        return Ok(None);
+    };
+    let bytes = match bounded_asset(path.parent().unwrap(), name, 128) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let identity = receipt_identity(&bytes);
+    Ok(identity.filter(|identity| Some(*identity) == crate::disk::stable_file_identity(file)))
+}
+
+fn receipt_identity(bytes: &[u8]) -> Option<(u64, u128)> {
+    std::str::from_utf8(bytes).ok().and_then(|text| {
+        let (volume, file) = text.split_once(' ')?;
+        Some((volume.parse().ok()?, file.parse().ok()?))
+    })
+}
+
+fn handoff_key(stem: &str) -> bool {
+    let Some((revision, digest)) = stem
+        .strip_prefix("handoff-")
+        .and_then(|s| s.split_once('-'))
+    else {
+        return false;
+    };
+    let hash = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (revision == "none" || hash(revision)) && hash(digest)
+}
+
+pub(super) fn sweep_handoffs(dir: &Path, discard: bool, keep: Option<&Path>) -> io::Result<usize> {
+    let mut retained = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((stem, suffix)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if !handoff_key(stem) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file) = crate::history::ordinary_asset(dir, name) else {
+            continue;
+        };
+        if suffix == "owned" && !path.with_extension("png").exists() {
+            let mut bytes = Vec::new();
+            (&file).take(128).read_to_end(&mut bytes)?;
+            if receipt_identity(&bytes).is_some()
+                && let Some(identity) = crate::disk::stable_file_identity(&file)
+            {
+                drop(file);
+                crate::disk::remove_identified(&path, identity)?;
+            }
+            continue;
+        }
+        if suffix != "png" {
+            continue;
+        }
+        let expired = fs::symlink_metadata(path.with_extension("owned"))
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= Duration::from_secs(48 * 60 * 60));
+        if keep != Some(&path)
+            && (discard || expired)
+            && let Some(identity) = owned_handoff(&path, &file)?
+        {
+            drop(file);
+            if crate::disk::remove_identified(&path, identity)? {
+                crate::remove(&path.with_extension("owned"))?;
+            } else {
+                retained += 1;
+            }
+        } else {
+            retained += 1;
+        }
+    }
+    Ok(retained)
+}
+
+pub(super) fn remove_sidecars(dir: &Path) -> io::Result<()> {
+    for name in [OBJECTS, PENDING, INITIAL] {
+        let Ok(file) = crate::history::ordinary_asset(dir, name) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            continue;
+        }
+        if decode(&bytes).is_err() {
+            continue;
+        }
+        let path = dir.join(name);
+        if let Some(identity) = crate::disk::stable_file_identity(&file) {
+            drop(file);
+            crate::disk::remove_identified(&path, identity)?;
+        }
+    }
+    Ok(())
 }
 
 /// The common image-space renderer. Takes owned straight RGBA pixels so the empty-document
 /// path returns the input without copying, allocating a painter, or touching the original file.
-pub fn composite(mut base: Image, document: &Document) -> io::Result<Image> {
+pub fn composite(base: Image, document: &Document) -> io::Result<Image> {
+    composite_checked(base, document, &|| Ok(()))
+}
+
+pub fn composite_checked(
+    base: Image,
+    document: &Document,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Image> {
+    check()?;
     document.validate()?;
     let size = |w: u32, h: u32| u64::from(w) * u64::from(h);
     if base.width == 0
@@ -462,62 +810,205 @@ pub fn composite(mut base: Image, document: &Document) -> io::Result<Image> {
         return Err(invalid("invalid base pixels"));
     }
     let crop = document.crop_for(base.width, base.height)?;
-    if !document.objects.is_empty() {
-        let mut gfx = Gfx::new();
-        for object in &document.objects {
-            render(&mut base, &mut gfx, object, crop);
-        }
-    }
-    if document.crop.is_none() {
-        return Ok(base);
-    }
-    let stride = base.width as usize * 4;
-    let start = crop.x as usize * 4;
-    let end = start + crop.width as usize * 4;
-    let rgba = base
-        .rgba
-        .chunks_exact(stride)
-        .skip(crop.y as usize)
-        .take(crop.height as usize)
-        .flat_map(|row| row[start..end].iter().copied())
-        .collect();
-    Image::new(crop.width, crop.height, rgba).ok_or_else(|| invalid("invalid cropped pixels"))
+    let region = rect(crop);
+    let mut image = if document.crop.is_none() {
+        base
+    } else {
+        extract(&base, region, check)?
+    };
+    render_objects(&mut image, region, &document.objects, check)?;
+    Ok(image)
 }
 
-fn render(base: &mut Image, gfx: &mut Gfx, object: &Object, crop: Crop) {
-    let shape = &object.shape;
+/// Retains the rendered revision and repaints only the union of changed ink bounds.
+/// The caller must keep the same immutable base for the lifetime of this cache.
+#[derive(Default)]
+pub struct PreviewCache {
+    rendered: Option<(Document, Image)>,
+}
+
+impl PreviewCache {
+    pub fn image(&self) -> Option<&Image> {
+        self.rendered.as_ref().map(|(_, image)| image)
+    }
+
+    pub fn into_image(self) -> Option<Image> {
+        self.rendered.map(|(_, image)| image)
+    }
+
+    /// Returns the dirty rectangle in the rendered image's coordinates.
+    pub fn update(&mut self, base: &Image, next: &Document) -> io::Result<Option<Rect>> {
+        let bounds = rect(next.crop_for(base.width, base.height)?);
+        let mut dirty = bounds;
+        if let Some((before, image)) = &mut self.rendered
+            && before.crop == next.crop
+        {
+            if before == next {
+                return Ok(None);
+            }
+            next.validate()?;
+            dirty = Rect::default();
+            for i in 0..before.objects.len().max(next.objects.len()) {
+                let old = before.objects.get(i);
+                let new = next.objects.get(i);
+                if old != new {
+                    for object in old.into_iter().chain(new) {
+                        dirty = dirty.union(ink_bounds(&object.shape));
+                    }
+                }
+            }
+            if let Some(part) = dirty.intersect(bounds) {
+                let mut patch = extract(base, part, &|| Ok(()))?;
+                render_objects(&mut patch, part, &next.objects, &|| Ok(()))?;
+                let stride = image.width as usize * 4;
+                let start = ((part.y - bounds.y) as usize * image.width as usize
+                    + (part.x - bounds.x) as usize)
+                    * 4;
+                for (i, row) in patch.rgba.chunks_exact(part.w as usize * 4).enumerate() {
+                    let at = start + i * stride;
+                    image.rgba[at..at + row.len()].copy_from_slice(row);
+                }
+                dirty = part;
+            } else {
+                before.clone_from(next);
+                return Ok(None);
+            }
+            before.clone_from(next);
+        } else {
+            self.rendered = Some((next.clone(), composite(base.clone(), next)?));
+        }
+        Ok(Some(Rect::new(
+            dirty.x - bounds.x,
+            dirty.y - bounds.y,
+            dirty.w,
+            dirty.h,
+        )))
+    }
+}
+
+fn rect(crop: Crop) -> Rect {
+    Rect::new(
+        crop.x as i32,
+        crop.y as i32,
+        crop.width as i32,
+        crop.height as i32,
+    )
+}
+
+fn extract(base: &Image, region: Rect, check: &dyn Fn() -> io::Result<()>) -> io::Result<Image> {
+    let stride = base.width as usize * 4;
+    let start = region.x as usize * 4;
+    let end = start + region.w as usize * 4;
+    let mut rgba = Vec::with_capacity(region.w as usize * region.h as usize * 4);
+    for row in base
+        .rgba
+        .chunks_exact(stride)
+        .skip(region.y as usize)
+        .take(region.h as usize)
+    {
+        check()?;
+        rgba.extend_from_slice(&row[start..end]);
+    }
+    Image::new(region.w as u32, region.h as u32, rgba)
+        .ok_or_else(|| invalid("invalid cropped pixels"))
+}
+
+fn ink_bounds(shape: &Geometry) -> Rect {
     let (low, high) = shape.bounds();
     let padding = 6. * shape.size() + 2.;
-    let x = ((low[0] - padding).floor() as i32).max(crop.x as i32);
-    let y = ((low[1] - padding).floor() as i32).max(crop.y as i32);
-    let right = ((high[0] + padding).ceil() as i32).min((crop.x + crop.width) as i32);
-    let bottom = ((high[1] + padding).ceil() as i32).min((crop.y + crop.height) as i32);
-    if x >= right || y >= bottom {
-        return;
+    let x = (low[0] - padding).floor() as i32;
+    let y = (low[1] - padding).floor() as i32;
+    Rect::new(
+        x,
+        y,
+        (high[0] + padding).ceil() as i32 - x,
+        (high[1] + padding).ceil() as i32 - y,
+    )
+}
+
+struct Raster {
+    gfx: Gfx,
+    fonts: FontContext,
+    layouts: LayoutContext<Brush>,
+    text: TextEngine,
+}
+
+thread_local! {
+    static RASTER: std::cell::RefCell<Raster> = std::cell::RefCell::new({
+        let mut text = TextEngine::new(2 << 20);
+        text.set_subpixel(Subpixel::None);
+        text.set_directwrite(false);
+        Raster {
+            gfx: Gfx::new(),
+            fonts: mdshared_text::shared_fonts(),
+            layouts: LayoutContext::new(),
+            text,
+        }
+    });
+}
+
+fn render_objects(
+    image: &mut Image,
+    region: Rect,
+    objects: &[Object],
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    if objects.is_empty() {
+        return Ok(());
     }
-    let mut mask = Bitmap::new((right - x) as u32, (bottom - y) as u32);
-    mask.clear([0; 3]);
+    RASTER.with_borrow_mut(|raster| {
+        for object in objects {
+            check()?;
+            if let Some(ink) = ink_bounds(&object.shape).intersect(region) {
+                render(image, raster, object, region, ink, check)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn render(
+    base: &mut Image,
+    raster: &mut Raster,
+    object: &Object,
+    region: Rect,
+    ink: Rect,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let Rect { x, y, w, h } = ink;
+    let shape = &object.shape;
+    let mut mask = Bitmap::new(w as u32, h as u32);
     let offset = |[px, py]: Point| [px - x as f32, py - y as f32];
-    let mut painter = Painter::new(&mut mask, gfx, 1.);
-    let ink = [255; 3];
+    let is_text = matches!(shape, Geometry::Text { .. });
     match shape {
         Geometry::Text { at, text, size } => {
             let [tx, ty] = offset(*at);
             for (i, line) in text.lines().enumerate() {
-                painter.text(
-                    Face::Ui,
-                    *size,
-                    tx,
-                    ty + *size * (0.65 + i as f32 * 1.3),
-                    line,
-                    ink,
-                    f32::MAX,
+                check()?;
+                let mut builder = raster
+                    .layouts
+                    .ranged_builder(&mut raster.fonts, line, 1., true);
+                let families = "Segoe UI, Noto Sans, sans-serif";
+                builder.push_default(StyleProperty::FontFamily(FontFamily::from(families)));
+                builder.push_default(StyleProperty::FontSize(*size));
+                mdshared_text::push_emoji_runs(&mut builder, line, families);
+                let mut layout = builder.build(line);
+                layout.break_all_lines(None);
+                raster.text.draw_layout_clipped_tinted_premultiplied(
+                    &mut mask,
+                    &layout,
+                    tx.round(),
+                    (ty + *size * i as f32 * 1.3).round(),
+                    (0, 0, w, h),
+                    object.colour,
                 );
             }
         }
         _ => {
+            mask.clear([0; 3]);
+            let mut painter = Painter::new(&mut mask, &mut raster.gfx, 1.);
             let path = stroke(shape, offset);
-            painter.stroke_path(&path, shape.size(), ink, 1.);
+            painter.stroke_path(&path, shape.size(), [255; 3], 1.);
         }
     }
     for (row, mask) in mask
@@ -525,14 +1016,23 @@ fn render(base: &mut Image, gfx: &mut Gfx, object: &Object, crop: Crop) {
         .chunks_exact(mask.width as usize * 4)
         .enumerate()
     {
-        let start = ((row + y as usize) * base.width as usize + x as usize) * 4;
+        check()?;
+        let start =
+            ((row + (y - region.y) as usize) * base.width as usize + (x - region.x) as usize) * 4;
         for (pixel, cover) in base.rgba[start..start + mask.len()]
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
             .zip(mask.as_chunks::<4>().0)
         {
-            if cover[0] == 0 || pixel[3] == 0 {
+            if pixel[3] == 0 {
+                continue;
+            }
+            if is_text {
+                let keep = 255 - u32::from(cover[3]);
+                for (dst, src) in pixel[..3].iter_mut().zip([cover[2], cover[1], cover[0]]) {
+                    *dst = src.saturating_add(((u32::from(*dst) * keep + 127) / 255) as u8);
+                }
                 continue;
             }
             let marker = matches!(shape, Geometry::Highlighter { .. });
@@ -552,6 +1052,7 @@ fn render(base: &mut Image, gfx: &mut Gfx, object: &Object, crop: Crop) {
             }
         }
     }
+    Ok(())
 }
 
 fn stroke(shape: &Geometry, offset: impl Fn(Point) -> Point) -> Shape {
@@ -615,10 +1116,286 @@ fn stroke(shape: &Geometry, offset: impl Fn(Point) -> Point) -> Shape {
 mod tests {
     use super::*;
     use mdcap_model::{geom::Rect, names::Fields};
+    use std::io::Write as _;
+
+    fn staged_shot(label: &str) -> (PathBuf, crate::Stored, Rect, Image, Document) {
+        let root = crate::tests::test_root(label);
+        fs::create_dir(&root).unwrap();
+        let area = Rect::new(-10, 7, 64, 32);
+        let pixels = [0x00cf9261; 64 * 32];
+        let stored = crate::store_fast(
+            &root,
+            &crate::Shot {
+                time_ms: 1,
+                fields: Fields {
+                    year: 2026,
+                    month: 12,
+                    day: 11,
+                    ..Default::default()
+                },
+                bounds: area,
+                pointer: None,
+                displays: "",
+                coverage: &[area],
+                cursor: None,
+            },
+            &pixels,
+        )
+        .unwrap();
+        let base = crate::picture(&pixels, area, area, &[area]).unwrap();
+        let document = Document {
+            crop: None,
+            objects: vec![Object {
+                colour: [255, 20, 0],
+                shape: Geometry::Line {
+                    from: [1., 3.],
+                    to: [48., 28.],
+                    width: 2.,
+                },
+            }],
+        };
+        (root, stored, area, base, document)
+    }
+
+    fn initial_selection(root: &Path, stored: &crate::Stored, area: Rect, mark: String) {
+        crate::finish(
+            root,
+            stored,
+            Some(area),
+            "confirmed-key",
+            None,
+            "gdi",
+            &[
+                "selection_rounding=none".into(),
+                "picture_file=original.png".into(),
+                mark,
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_first_selection_cannot_replay_without_its_staged_objects() {
+        let (root, stored, area, base, objects) = staged_shot("initial-object-commit");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        let unconfirmed = crate::stored_screenshot_source(&root, &stored).unwrap();
+        assert!(matches!(unconfirmed.output(), crate::Output::ViewOnly(_)));
+        assert!(output(&root, &unconfirmed).is_err());
+        // A metadata-first write could have landed before the journal commit.
+        let before = fs::read(root.join("journal.txt")).unwrap();
+        initial_selection(&root, &stored, area, mark.clone());
+        fs::write(root.join("journal.txt"), &before).unwrap();
+        assert!(crate::stored_screenshot_source(&root, &stored).is_err());
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        let expected = composite(base.clone(), &objects).unwrap();
+        let output = output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).unwrap();
+        assert_eq!(output.image().rgba, expected.rgba);
+        fs::remove_file(stored.directory.join(INITIAL)).unwrap();
+        assert!(output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_base_and_revision_are_refused_at_handoff_publication() {
+        let (root, stored, area, base, objects) = staged_shot("stale-handoff");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        let prepared = output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).unwrap();
+        crate::compress_original(&stored, &base).unwrap();
+        let path = handoff(&root, &prepared).unwrap();
+        assert_eq!(path, handoff(&root, &prepared).unwrap());
+        assert_eq!(
+            fs::read(path).unwrap(),
+            crate::png(prepared.image()).unwrap()
+        );
+        let original = stored.directory.join("original.png");
+        let saved = fs::read(&original).unwrap();
+        let modified =
+            Image::new(base.width, base.height, [12, 34, 56, 255].repeat(64 * 32)).unwrap();
+        fs::write(&original, crate::png(&modified).unwrap()).unwrap();
+        assert!(output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).is_err());
+        assert!(handoff(&root, &prepared).is_err());
+        fs::write(&original, saved).unwrap();
+        save(&root, &source, &objects, &Document::default()).unwrap();
+        assert!(handoff(&root, &prepared).is_err());
+        assert!(output(&root, &source).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn annotation_damage_survives_repair_and_is_settled_only_by_an_intact_revision() {
+        let (root, stored, area, base, objects) = staged_shot("annotation-repair");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark.clone());
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("journal.txt"))
+            .unwrap();
+        writeln!(file, "annotated\t{}\t1\ttorn", stored.id.to_text()).unwrap();
+        drop(file);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        assert_eq!(
+            source.output(),
+            crate::Output::ViewOnly(crate::ViewOnly::AnnotationDamaged)
+        );
+        crate::repair_journal(&root, &[]).unwrap();
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        assert_eq!(
+            source.output(),
+            crate::Output::ViewOnly(crate::ViewOnly::AnnotationDamaged)
+        );
+        let bytes = encode(&objects);
+        crate::write_new(&stored.directory.join(OBJECTS), &bytes).unwrap();
+        let (mut file, tail) = journal(&root).unwrap();
+        append(
+            &mut file,
+            &tail,
+            [Record::Annotated {
+                id: stored.id,
+                annotated: true,
+                extra: vec![revision(&bytes)],
+            }],
+        )
+        .unwrap();
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        assert!(output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).is_ok());
+        drop(file);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_exact_publication_does_not_claim_a_destination() {
+        let (root, stored, _, base, _) = staged_shot("exact-identity");
+        let bytes = crate::png(&base).unwrap();
+        let installed = crate::publish_exact(&stored, &bytes).unwrap();
+        assert!(crate::publish_exact(&stored, b"competing").is_err());
+        let path = stored.directory.join("exact.png");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let foreign = stored.directory.join("foreign");
+        crate::write_new(&foreign, b"replacement").unwrap();
+        crate::replace_file(&foreign, &path).unwrap();
+        assert!(!installed.discard_uncommitted(&root, stored.id).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dirty_compositing_matches_a_fresh_render_and_can_be_cancelled() {
+        let base = Image::new(180, 150, [22, 24, 27, 255].repeat(180 * 150)).unwrap();
+        let mut before = Document {
+            crop: Some(Crop {
+                x: 4,
+                y: 5,
+                width: 152,
+                height: 130,
+            }),
+            objects: vec![
+                Object {
+                    colour: [255; 3],
+                    shape: Geometry::Text {
+                        at: [30., 18.],
+                        text: "İM 😀".into(),
+                        size: 17.,
+                    },
+                },
+                Object {
+                    colour: [20, 230, 50],
+                    shape: Geometry::Line {
+                        from: [1., 13.],
+                        to: [80., 28.],
+                        width: 4.,
+                    },
+                },
+            ],
+        };
+        let mut cache = PreviewCache::default();
+        cache.update(&base, &before).unwrap().unwrap();
+        assert!(cache.update(&base, &before).unwrap().is_none());
+        before.objects[1].shape.transform(|[x, y]| [x + 8., y + 2.]);
+        let dirty = cache.update(&base, &before).unwrap().unwrap();
+        assert!(dirty.w < 152 && dirty.h < 130);
+        assert_eq!(
+            cache.image().unwrap().rgba,
+            composite(base.clone(), &before).unwrap().rgba
+        );
+        let rows = std::cell::Cell::new(0);
+        let check = || {
+            rows.set(rows.get() + 1);
+            if rows.get() >= 15 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            composite_checked(base, &before, &check)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn text_raster_has_gray_coverage_for_outline_glyphs() {
+        let mut pixels = [0, 0, 0, 255].repeat(100 * 40);
+        pixels[..4].fill(0);
+        let base = Image::new(100, 40, pixels).unwrap();
+        let objects = Document {
+            crop: None,
+            objects: vec![Object {
+                colour: [255; 3],
+                shape: Geometry::Text {
+                    at: [0., 0.],
+                    text: "Windows İ".into(),
+                    size: 20.,
+                },
+            }],
+        };
+        let image = composite(base, &objects).unwrap();
+        assert_eq!(&image.rgba[..4], &[0; 4]);
+        assert!(
+            image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| (1..255).contains(&pixel[0]))
+        );
+        assert!(
+            image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|[r, g, b, _]| r == g && g == b)
+        );
+    }
+
+    #[test]
+    fn discard_reaps_owned_sidecars_without_touching_an_unowned_handoff() {
+        let (root, stored, area, base, objects) = staged_shot("discard-handoff");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        let prepared = output_checked(&root, &source, Some((&base, &objects)), &|| Ok(())).unwrap();
+        let owned = handoff(&root, &prepared).unwrap();
+        let outside = stored.directory.join("handoff-unowned.png");
+        fs::write(&outside, b"unowned").unwrap();
+        let _ = crate::discard(&root, &stored);
+        assert!(!owned.exists());
+        assert!(!stored.directory.join(INITIAL).exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"unowned");
+        assert!(crate::capture_by_id(&root, stored.id).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn committed_objects_reopen_and_refuse_missing_revisions() {
         let root = crate::tests::test_root("objects-committed");
+        fs::create_dir(&root).unwrap();
         let bounds = Rect::new(-20, 4, 80, 72);
         let selection = Rect::new(-12, 10, 68, 60);
         let stored = crate::store(

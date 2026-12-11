@@ -205,6 +205,8 @@ fn remove_discarded(root: &Path, directory: &Path) -> io::Result<()> {
     ] {
         remove(&directory.join(name))?;
     }
+    annotations::remove_sidecars(directory)?;
+    annotations::sweep_handoffs(directory, true, None)?;
     remove_temps(directory, Duration::ZERO)?;
     match fs::remove_dir(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1836,10 +1838,50 @@ fn remove_temps_before(path: &Path, age: Duration, deadline: Option<Instant>) ->
     Ok(())
 }
 
-/// Adds the selected SDR PNG next to the durable hotkey original.
-pub fn publish_exact(stored: &Stored, png: &[u8]) -> io::Result<()> {
-    write_new(&stored.directory.join("exact.png"), png)?;
-    sync_dir(&stored.directory)
+/// The exact file installed by this call, with its original identity if available.
+pub struct InstalledExact {
+    path: PathBuf,
+    identity: Option<(u64, u128)>,
+}
+
+impl InstalledExact {
+    /// Removes this attempt's still-uncommitted file if it still has the same identity.
+    pub fn remove(self) -> io::Result<bool> {
+        self.identity
+            .map_or(Ok(false), |id| disk::remove_identified(&self.path, id))
+    }
+
+    /// Keeps the image if a failed commit could already have published its reference.
+    pub fn discard_uncommitted(self, root: &Path, id: CaptureId) -> io::Result<bool> {
+        let _lock = lock(root)?;
+        let replay = read_captures(root)?;
+        if replay.damaged != 0
+            || replay.get(id).is_none_or(|capture| {
+                capture
+                    .extras
+                    .used
+                    .iter()
+                    .any(|field| field == "picture_file=exact.png")
+            })
+        {
+            return Ok(false);
+        }
+        self.remove()
+    }
+}
+
+/// Installs the selected SDR PNG. An existing exact image is never touched.
+pub fn publish_exact(stored: &Stored, png: &[u8]) -> io::Result<InstalledExact> {
+    let path = stored.directory.join("exact.png");
+    let installed = InstalledExact {
+        identity: write_owned(&path, png, |_| Ok(()))?,
+        path,
+    };
+    if let Err(error) = sync_dir(&stored.directory) {
+        let _ = installed.remove();
+        return Err(error);
+    }
+    Ok(installed)
 }
 
 /// Adds the lossless half-float original without replacing the hotkey PNG.
@@ -1867,14 +1909,14 @@ pub fn commit_confirmed_picture(
     provenance: &[String],
     kind: ConfirmedPicture,
 ) -> io::Result<()> {
-    publish_exact(stored, png)?;
+    let installed = publish_exact(stored, png)?;
     let mut provenance = provenance
         .iter()
         .filter(|line| !line.starts_with("picture_file="))
         .cloned()
         .collect::<Vec<_>>();
     provenance.push("picture_file=exact.png".into());
-    finish(
+    let result = finish(
         root,
         stored,
         Some(rect),
@@ -1885,7 +1927,11 @@ pub fn commit_confirmed_picture(
         None,
         picture,
         &provenance,
-    )
+    );
+    if result.is_err() {
+        let _ = installed.discard_uncommitted(root, stored.id);
+    }
+    result
 }
 
 /// Records the selection and outcome together. An absent rectangle means the shot was unused.
@@ -1942,6 +1988,21 @@ pub fn finish(
     let _lock = lock(root)?;
     let (mut journal, before) = journal(root)?;
     append(&mut journal, &before, [record].into_iter().chain(exported))
+}
+
+/// Records a flat copy after the confirmed selection and revision have already been committed.
+pub fn record_export(root: &Path, stored: &Stored, path: &Path) -> io::Result<()> {
+    let _lock = lock(root)?;
+    let (mut file, before) = journal_tail(root)?;
+    append(
+        &mut file,
+        &before,
+        [Record::Exported {
+            id: stored.id,
+            path: path.to_string_lossy().into_owned(),
+            extra: vec![],
+        }],
+    )
 }
 
 /// Publishes a PNG to a new file atomically, preserving any existing destination.
@@ -2169,6 +2230,31 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_through(parent, path, bytes, false, false)
 }
 
+// Capture the temporary file identity before no-replace publication. Looking it up at the
+// destination could accidentally claim another writer's replacement.
+fn write_owned(
+    path: &Path,
+    bytes: &[u8],
+    staged: impl FnOnce(Option<(u64, u128)>) -> io::Result<()>,
+) -> io::Result<Option<(u64, u128)>> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("File needs a parent"))?;
+    let (temp, mut file) = create_sibling_temp(parent, false, &NEXT_TEMP)?;
+    let result = (|| {
+        file.lock()?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let identity = disk::stable_file_identity(&file);
+        staged(identity)?;
+        publish(&temp, path, false)?;
+        Ok(identity)
+    })();
+    drop(file);
+    let _ = fs::remove_file(temp);
+    result
+}
+
 fn write_through(
     parent: &Path,
     path: &Path,
@@ -2334,6 +2420,21 @@ mod disk {
     }
     pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
         File::open(path)?.sync_all()
+    }
+    pub(super) fn stable_file_identity(file: &File) -> Option<(u64, u128)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        Some((meta.dev(), u128::from(meta.ino())))
+    }
+    pub(super) fn remove_identified(path: &Path, id: (u64, u128)) -> io::Result<bool> {
+        let Ok(file) = File::open(path) else {
+            return Ok(false);
+        };
+        if stable_file_identity(&file) != Some(id) {
+            return Ok(false);
+        }
+        fs::remove_file(path)?;
+        Ok(true)
     }
 }
 #[cfg(not(windows))]
@@ -3607,15 +3708,14 @@ mod tests {
 
     #[test]
     fn two_writers_resume_ids_and_leave_a_torn_tail_readable() {
-        let path = std::env::temp_dir()
-            .join(format!(
-                "library-test-{}-{:?}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+        let path = std::env::temp_dir().join(format!(
+            "library-test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&path).unwrap();
         fs::write(
             path.join("journal.txt"),
