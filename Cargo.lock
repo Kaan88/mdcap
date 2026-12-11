@@ -1789,6 +1789,7 @@ name = "mdcap-app"
 version = "0.1.0"
 dependencies = [
  "avif-decode",
+ "avif-parse",
  "image-webp",
  "jxl-oxide",
  "mdcap",
@@ -1807,6 +1808,7 @@ dependencies = [
  "mdshared-text",
  "mdshared-ui",
  "png",
+ "rav1d",
  "windows",
  "zune-core",
  "zune-jpeg",

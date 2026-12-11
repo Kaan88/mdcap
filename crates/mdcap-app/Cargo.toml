@@ -26,9 +26,11 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gd
 
 [target.'cfg(windows)'.dev-dependencies]
 avif-decode = { version = "3.0.0", default-features = false }
+avif-parse = "2.1.0"
 image-webp = "0.2.5"
 jxl-oxide = { version = "0.12.6", default-features = false }
 png = "0.18.1"
+rav1d = "1.1.0"
 zune-core = "0.5.4"
 zune-jpeg = "0.5.15"
 mdcap-audio = { path = "../mdcap-audio", features = ["test-hooks"] }

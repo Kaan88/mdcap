@@ -258,6 +258,52 @@ fn animated_webp_decodes_selected_scaled_frames_with_trimmed_cadence_and_cap() {
     assert_color(&pixels[..4], &[16, 30, 230, 224], 5);
 }
 
+fn strict_av1_dimensions(bytes: &[u8]) -> (u32, u32) {
+    use rav1d::include::dav1d::{data::Dav1dData, dav1d::Dav1dSettings, picture::Dav1dPicture};
+    use rav1d::src::lib::{
+        dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings,
+        dav1d_get_picture, dav1d_open, dav1d_picture_unref, dav1d_send_data,
+    };
+    use std::{mem::MaybeUninit, ptr::NonNull};
+
+    // SAFETY: rav1d initializes the settings and owns the data allocation. Each
+    // decoder, data and picture reference is released through the corresponding API.
+    unsafe {
+        let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
+        dav1d_default_settings(NonNull::from(&mut settings).cast());
+        let mut settings = settings.assume_init();
+        settings.n_threads = 4;
+        settings.max_frame_delay = 1;
+        settings.strict_std_compliance = 1;
+        let mut ctx = None;
+        assert_eq!(
+            dav1d_open(
+                Some(NonNull::from(&mut ctx)),
+                Some(NonNull::from(&mut settings))
+            )
+            .0,
+            0
+        );
+        let mut data = Dav1dData::default();
+        let dst = dav1d_data_create(Some(NonNull::from(&mut data)), bytes.len());
+        if dst.is_null() {
+            dav1d_close(Some(NonNull::from(&mut ctx)));
+            panic!("dav1d could not allocate the test bitstream");
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        let sent = dav1d_send_data(ctx, Some(NonNull::from(&mut data)));
+        dav1d_data_unref(Some(NonNull::from(&mut data)));
+        let mut picture = Dav1dPicture::default();
+        let decoded = dav1d_get_picture(ctx, Some(NonNull::from(&mut picture)));
+        let geometry = (picture.p.w as u32, picture.p.h as u32);
+        dav1d_picture_unref(Some(NonNull::from(&mut picture)));
+        dav1d_close(Some(NonNull::from(&mut ctx)));
+        assert_eq!(sent.0, 0, "strict dav1d rejected the AV1 item");
+        assert_eq!(decoded.0, 0, "strict dav1d did not decode the AV1 item");
+        geometry
+    }
+}
+
 #[test]
 fn dav1d_decodes_avif_color_and_alpha_at_wide_sizes() {
     use avif_decode::{Decoder, Image};
@@ -297,6 +343,12 @@ fn dav1d_decodes_avif_color_and_alpha_at_wide_sizes() {
             &context,
         )
         .unwrap_or_else(|error| panic!("{width}x{height} AVIF encode: {error}"));
+        let items = avif_parse::read_avif(&mut &encoded[..]).unwrap();
+        assert_eq!(strict_av1_dimensions(&items.primary_item), (width, height));
+        assert_eq!(items.alpha_item.is_some(), transparent);
+        if let Some(alpha) = items.alpha_item {
+            assert_eq!(strict_av1_dimensions(&alpha), (width, height));
+        }
         let decoded = Decoder::from_avif(&encoded)
             .unwrap()
             .to_image()

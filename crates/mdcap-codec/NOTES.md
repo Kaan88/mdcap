@@ -15,8 +15,9 @@ the calling process. `mdcap-app codec --worker` handles WebP, AVIF, JPEG XL and 
 | JPEG XL | `jixel` 0.5.16 is pure Rust with permissive licensing. It supports Modular lossless and VarDCT lossy with lossless alpha. The helper uses its Fast preset and two threads. |
 
 Independent test decoders are `zune-jpeg`, `image-webp`, `avif-decode` backed by the rav1d port of
-dav1d, and `jxl-oxide`. PNG uses its existing crate's decoder. NASM is required for the Windows
-dav1d-based tests. The release encoders build with the MSVC toolchain.
+dav1d, and `jxl-oxide`. The AVIF regressions also use rav1d's strict compliance mode to decode
+the primary and auxiliary alpha items separately. PNG uses its existing crate's decoder. NASM is
+required for the Windows dav1d-based tests. The release encoders build with the MSVC toolchain.
 
 ## Protocol and limits
 
