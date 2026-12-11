@@ -327,9 +327,12 @@ fn see(dir: &Path, name: &str) -> io::Result<Option<(Seen, Vec<u8>, Stamp)>> {
 }
 
 #[cfg(test)]
+type ReadHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
 thread_local! {
     /// Called on this thread after each reading of a folder's annotation files.
-    pub(crate) static READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+    pub(crate) static READ_HOOK: std::cell::RefCell<Option<ReadHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
