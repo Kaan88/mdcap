@@ -1526,7 +1526,23 @@ fn a_real_clip_gets_a_real_frame_through_a_verbatim_library_path() {
     let root = f.root.canonicalize().unwrap();
     let dir = f.dir.canonicalize().unwrap();
     assert!(dir.to_string_lossy().starts_with(r"\\?\"));
-    crate::recording_thumbnail(&root, &dir, f.id).unwrap();
+    let make_thumbnail = || crate::recording_thumbnail(&root, &dir, f.id);
+    let mut result = make_thumbnail();
+    // The Windows shell provider can transiently reject the media property type
+    // under load. Retry only that provider error and still require a real PNG.
+    for delay_ms in [50, 150, 400, 1000] {
+        if !result.as_ref().is_err_and(|error| {
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<windows::core::Error>())
+                .is_some_and(|inner| inner.code().0 as u32 == 0x8004_B200)
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        result = make_thumbnail();
+    }
+    result.unwrap();
     let png = fs::read(f.dir.join(THUMBNAIL)).unwrap();
     assert!(
         png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 100,
