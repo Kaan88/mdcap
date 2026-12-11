@@ -62,8 +62,16 @@ pub(super) struct Aim<'a> {
     frozen: bool,
     /// The thing under the pointer, worked out when the pointer last moved.
     hover: Option<HoverTarget>,
-    /// What the last paint put on screen, and the input clock's reading when that changed.
-    shown: Option<(Shown, u32)>,
+    /// What the last paint put on screen.
+    shown: Option<Shown>,
+    /// The outline last shown, and the input clock's reading at the paint that first
+    /// showed it in place of a different one. Hiding it and showing it again changes
+    /// nothing here.
+    seen: Option<(Option<HoverTarget>, u32)>,
+    /// A scan was started and its index has not arrived: no window is known to show.
+    awaiting_index: bool,
+    /// The pointer has not moved since the overlay opened.
+    resting: bool,
     /// When the event being reduced happened, by the input clock. `None` for a replayed
     /// script, which sees nothing and waits for nothing.
     input_tick: Option<u32>,
@@ -72,9 +80,10 @@ pub(super) struct Aim<'a> {
     index: Option<ElementIndex>,
 }
 
-/// A press this soon after the outline changed is refused. The change needs up to two
-/// display frames to reach the screen, the two readings of the input clock are each up to
-/// 16 ms coarse, and nobody reacts to a new outline faster than this.
+/// A press this soon after the outline became a different one was not aimed at it, and
+/// takes the whole window under the press instead. The change needs up to two display
+/// frames to reach the screen, the two readings of the input clock are each up to 16 ms
+/// coarse, and nobody reacts to a new outline faster than this.
 const SETTLE_MS: i32 = 64;
 
 /// A window of the first freeze, or a verified control inside one.
@@ -91,17 +100,16 @@ pub(super) struct HoverTarget {
 /// What a paint left on screen for a click to refer to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Shown {
-    /// The frozen picture, with this outline or none (a selection or a drag hides it).
+    /// The frozen picture, with this outline, or none where nothing is under the pointer.
     Outline(Option<HoverTarget>),
+    /// The frozen picture with a selection up or a drag going on, which hide the outline.
+    Hidden,
     /// The live desktop, which has no outline. A click there takes the window under it.
     Live,
 }
 
 #[derive(Clone, Copy)]
 enum Latch {
-    /// What was on screen at the press cannot be told, or is no longer offered.
-    Declined,
-    /// Nothing was outlined.
     Nothing,
     Target(HoverTarget),
 }
@@ -145,6 +153,9 @@ impl<'a> Aim<'a> {
             frozen: false,
             hover: None,
             shown: None,
+            seen: None,
+            awaiting_index: false,
+            resting: true,
             input_tick: None,
             latch: None,
             scan: None,
@@ -174,17 +185,10 @@ impl<'a> Aim<'a> {
             .find(|(_, window)| window.rect.contains(at) && window.pass_through != Some(at))
     }
 
-    fn window_target_at(&self, at: Pt) -> Option<HoverTarget> {
+    /// The window pick at the point, by the window list alone: the live desktop, a
+    /// refrozen picture and the recording picker have no stacking record.
+    fn listed_target_at(&self, at: Pt) -> Option<HoverTarget> {
         let (position, window) = self.window_at(at)?;
-        if self
-            .index
-            .as_ref()
-            .is_some_and(|index| !index.window_available(position))
-        {
-            // The picture shows a window here that has since moved. The window behind it
-            // is not what is seen, so nothing is offered.
-            return None;
-        }
         Some(HoverTarget {
             rect: window.rect.intersect(self.all)?,
             rounded: window.rounded,
@@ -192,6 +196,22 @@ impl<'a> Aim<'a> {
             position,
             element: false,
         })
+    }
+
+    /// The whole window the first freeze shows at the point.
+    ///
+    /// With the freeze's geometry this is the frontmost pick there, and only if nothing
+    /// in the stacking record covers it at that point and it has not moved since. Where
+    /// the picture shows something that is no pick, or a window that has moved, nothing
+    /// is offered: the window behind is not what is seen.
+    fn window_target_at(&self, at: Pt) -> Option<HoverTarget> {
+        let target = self.listed_target_at(at)?;
+        match &self.index {
+            Some(index) => (index.window_available(target.position)
+                && index.window_shows(target.position, at))
+            .then_some(target),
+            None => (!self.awaiting_index).then_some(target),
+        }
     }
 
     /// The smallest verified control under the point, or else its window.
@@ -214,25 +234,36 @@ impl<'a> Aim<'a> {
         })
     }
 
-    fn offered(&self, target: &HoverTarget) -> bool {
+    /// Whether the target is still offered for a press at this point.
+    fn offered(&self, target: &HoverTarget, at: Pt) -> bool {
         match &self.index {
             Some(index) => {
                 index.window_available(target.position)
-                    && (!target.element || index.offers(target.position, target.rect))
+                    && if target.element {
+                        index.offers(target.position, target.rect)
+                    } else {
+                        index.window_shows(target.position, at)
+                    }
             }
-            None => !target.element,
+            None => !target.element && !self.awaiting_index,
         }
     }
 
     /// Switches to the rules of the frozen screenshot overlay.
     ///
-    /// The hover target changes only when the pointer moves. A click takes exactly the
-    /// outline the last paint put on screen, or nothing when that cannot be told, and a
-    /// dragged edge snaps only to the visible edges the element index holds. Without this
-    /// call (the recording picker) a click hit-tests the window list when the button is
-    /// released and edges snap to every window rectangle.
-    pub fn aim_at_frozen_picture(&mut self) {
+    /// The hover target changes only when the pointer moves. A click takes the outline
+    /// the last paint put on screen when that is certainly the one the press was aimed
+    /// at, and otherwise the whole window the freeze shows under the press. A dragged edge
+    /// snaps only to the visible edges the element index holds. Without this call (the
+    /// recording picker) a click hit-tests the window list when the button is released
+    /// and edges snap to every window rectangle.
+    ///
+    /// `scan_expected` says that [`Aim::start_elements`] follows. Until its index
+    /// arrives, no window is known to show anywhere and nothing is offered.
+    pub fn aim_at_frozen_picture(&mut self, scan_expected: bool) {
         self.frozen = true;
+        self.awaiting_index = scan_expected;
+        self.resting = true;
         self.hover = self.target_at(self.pointer);
     }
 
@@ -241,15 +272,18 @@ impl<'a> Aim<'a> {
         if self.frozen {
             self.hover
         } else {
-            self.window_target_at(self.pointer)
+            self.listed_target_at(self.pointer)
         }
     }
 
     /// Records what a finished paint left on screen. `tick` is the input clock now.
     pub fn presented(&mut self, shown: Shown, tick: u32) {
-        if self.shown.is_none_or(|(before, _)| before != shown) {
-            self.shown = Some((shown, tick));
+        if let Shown::Outline(target) = shown
+            && self.seen.is_none_or(|(before, _)| before != target)
+        {
+            self.seen = Some((target, tick));
         }
+        self.shown = Some(shown);
     }
 
     /// Says when the next event happened, by the input clock.
@@ -257,75 +291,97 @@ impl<'a> Aim<'a> {
         self.input_tick = tick;
     }
 
+    /// What a press at this point takes, decided when the button goes down.
     fn latch_at(&self, at: Pt) -> Latch {
-        let Some((shown, since)) = self.shown else {
-            return Latch::Declined;
+        let taken = if self.shown == Some(Shown::Live) {
+            self.listed_target_at(at)
+        } else if self.selection.rect().is_some() {
+            // No outline is up. A click outside the selection only clears it.
+            None
+        } else {
+            self.certain_outline(at)
+                .or_else(|| self.window_target_at(at))
         };
-        if self
-            .input_tick
-            .is_some_and(|tick| (tick.wrapping_sub(since) as i32) < SETTLE_MS)
-        {
-            // The press was made before this outline could have been seen. What it was
-            // aimed at is not known.
-            return Latch::Declined;
-        }
-        match shown {
-            Shown::Live => self
-                .window_target_at(at)
-                .map_or(Latch::Nothing, Latch::Target),
-            Shown::Outline(None) => Latch::Nothing,
-            Shown::Outline(Some(target)) if target.rect.contains(at) && self.offered(&target) => {
-                Latch::Target(target)
-            }
-            Shown::Outline(Some(_)) => Latch::Declined,
-        }
+        taken.map_or(Latch::Nothing, Latch::Target)
+    }
+
+    /// The outline on screen, if the press was certainly aimed at it: it covers the
+    /// press, is still offered there, and has been this outline for long enough to have
+    /// been seen by the time the press was made.
+    fn certain_outline(&self, at: Pt) -> Option<HoverTarget> {
+        let Some(Shown::Outline(Some(target))) = self.shown else {
+            return None;
+        };
+        let (seen, since) = self.seen?;
+        (seen == Some(target)
+            && target.rect.contains(at)
+            && self.offered(&target, at)
+            && self
+                .input_tick
+                .is_none_or(|tick| (tick.wrapping_sub(since) as i32) >= SETTLE_MS))
+        .then_some(target)
     }
 
     /// Starts element detection for the first freeze. Call only with the overlay open
     /// and after its first paint.
     pub fn start_elements(&mut self, freeze: ElementFreeze, limits: ScanLimits, wake: Wake) {
-        self.close_elements();
+        self.awaiting_index = true;
         self.scan = ElementScan::start(freeze, limits, Some(wake)).ok();
     }
 
     /// Stops element detection for good: the overlay is closing, or the picture on screen
-    /// is no longer the first freeze.
+    /// is no longer the first freeze. From here the window list alone decides, as it
+    /// does on the live desktop.
     pub fn close_elements(&mut self) {
         self.scan = None;
         self.index = None;
-        if self.hover.is_some_and(|target| target.element) {
-            self.hover = self.window_target_at(self.pointer);
+        self.awaiting_index = false;
+        self.resting = false;
+        if self.frozen {
+            self.hover = self.listed_target_at(self.pointer);
         }
     }
 
-    /// Takes in whatever the scan has reported. This never changes the hover target or
-    /// what is painted: the next pointer move reads the updated index.
-    pub fn elements_wake(&mut self) {
+    /// Takes in whatever the scan has reported. Controls and withdrawals never change
+    /// the hover target or what is painted: the next pointer move reads them.
+    ///
+    /// Returns whether to repaint. That happens once at most: when the freeze's geometry
+    /// arrives and the pointer has not moved since the overlay opened, the outline for
+    /// where it rests is worked out for the first time.
+    pub fn elements_wake(&mut self) -> bool {
+        let mut repaint = false;
         while let Some(scan) = &self.scan {
             match scan.try_recv() {
-                Ok(event) => self.scan_event(event),
+                Ok(event) => repaint |= self.scan_event(event),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => self.scan = None,
             }
         }
+        repaint
     }
 
-    /// Waits for the scan's first report, the visible edges. Only a replayed script
-    /// calls this, so that its drags snap the same way on every run.
-    pub fn wait_for_edges(&mut self, timeout: Duration) {
+    /// Waits for the scan's first report, the freeze's geometry. Only a replayed script
+    /// calls this, so that its clicks and drags behave the same on every run.
+    pub fn wait_for_edges(&mut self, timeout: Duration) -> bool {
         if let Some(scan) = &self.scan
             && self.index.is_none()
             && let Ok(event) = scan.recv_timeout(timeout)
         {
-            self.scan_event(event);
+            return self.scan_event(event);
         }
+        false
     }
 
-    fn scan_event(&mut self, event: ScanEvent) {
+    fn scan_event(&mut self, event: ScanEvent) -> bool {
         match event {
             ScanEvent::Ready(index) => {
-                if self.index.is_none() {
+                if self.index.is_none() && self.awaiting_index {
                     self.index = Some(index);
+                    self.awaiting_index = false;
+                    if std::mem::take(&mut self.resting) {
+                        self.hover = self.target_at(self.pointer);
+                        return true;
+                    }
                 }
             }
             ScanEvent::Elements(batch) => {
@@ -339,6 +395,7 @@ impl<'a> Aim<'a> {
                 }
             }
         }
+        false
     }
 
     /// The picture shown on this display is no longer the frozen GDI copy.
@@ -481,6 +538,7 @@ impl<'a> Aim<'a> {
             Event::Move(at, mods, held) => {
                 self.pointer = at;
                 if self.frozen {
+                    self.resting = false;
                     self.hover = self.target_at(at);
                 }
                 if held {
@@ -500,13 +558,7 @@ impl<'a> Aim<'a> {
                             match self.latch.take() {
                                 Some(Latch::Target(target)) => self.pick_target(Some(target)),
                                 Some(Latch::Nothing) => self.pick_target(None),
-                                // Nothing is taken and nothing changes.
-                                Some(Latch::Declined) => {
-                                    if let Some(before) = self.before_drag.take() {
-                                        self.restore(before);
-                                    }
-                                }
-                                None => self.pick_target(self.window_target_at(at)),
+                                None => self.pick_target(self.listed_target_at(at)),
                             }
                         }
                     } else {
@@ -668,7 +720,7 @@ fn click_distance(a: Pt, b: Pt) -> bool {
 mod tests {
     use super::*;
 
-    use mdcap_capture::elements::test_support::{Feed, stream};
+    use mdcap_capture::elements::test_support::{Feed, stream, stream_under};
 
     const DESKTOP: Rect = Rect::new(-1400, -100, 2400, 1000);
     const MODS: Modifiers = Modifiers {
@@ -687,14 +739,23 @@ mod tests {
     }
 
     /// The frozen overlay's aiming over these windows, with a hand-fed scan whose index
-    /// has arrived, painted once at tick 1000.
+    /// has arrived, painted at tick 1000.
     fn frozen<'a>(windows: &'a [Window], at: Pt) -> (Aim<'a>, Feed) {
+        frozen_under(&[], windows, at)
+    }
+
+    /// As [`frozen`], with these rectangles recorded in front of every pick as windows
+    /// that are no picks themselves.
+    fn frozen_under<'a>(covers: &[Rect], windows: &'a [Window], at: Pt) -> (Aim<'a>, Feed) {
         let mut aim = Aim::new(DESKTOP, at, windows, &[], &Mode::Select);
-        aim.aim_at_frozen_picture();
-        let (scan, feed) = stream(windows.to_vec(), vec![DESKTOP]);
+        aim.aim_at_frozen_picture(true);
+        let (scan, feed) = stream_under(covers.to_vec(), windows.to_vec(), vec![DESKTOP]);
         aim.scan = Some(scan);
+        // Until the freeze's geometry is there, no window is known to show anywhere.
+        assert_eq!(paint(&mut aim, 900), None);
         feed.ready();
-        aim.elements_wake();
+        // Its arrival sets the outline for where the pointer rests, once.
+        assert!(aim.elements_wake());
         assert!(aim.index.is_some());
         paint(&mut aim, 1000);
         (aim, feed)
@@ -702,27 +763,36 @@ mod tests {
 
     /// What the painter does: the outline shows while nothing is selected or dragged.
     fn paint(aim: &mut Aim<'_>, tick: u32) -> Option<Rect> {
-        let outline = (aim.selection.rect().is_none() && !aim.dragging())
-            .then(|| aim.outline())
-            .flatten();
-        aim.presented(Shown::Outline(outline), tick);
-        outline.map(|target| target.rect)
+        let shown = if aim.selection.rect().is_none() && !aim.dragging() {
+            Shown::Outline(aim.outline())
+        } else {
+            Shown::Hidden
+        };
+        aim.presented(shown, tick);
+        match shown {
+            Shown::Outline(Some(target)) => Some(target.rect),
+            _ => None,
+        }
     }
 
     fn click(aim: &mut Aim<'_>, at: Pt, tick: u32) -> Option<Action> {
         aim.stamp(Some(tick));
         aim.event(Event::Down(at, MODS));
         paint(aim, tick);
-        aim.stamp(Some(tick + 40));
+        aim.stamp(Some(tick + 5));
         let action = aim.event(Event::Up(at, MODS));
-        paint(aim, tick + 40);
+        paint(aim, tick + 5);
         action
     }
 
-    fn move_to(aim: &mut Aim<'_>, at: Pt, tick: i32) -> Option<Rect> {
-        let tick = tick as u32;
+    fn move_to(aim: &mut Aim<'_>, at: Pt, tick: u32) -> Option<Rect> {
         aim.stamp(Some(tick));
         aim.event(Event::Move(at, MODS, false));
+        paint(aim, tick)
+    }
+
+    fn escape(aim: &mut Aim<'_>, tick: u32) -> Option<Rect> {
+        aim.event(Event::Key(Key::Escape));
         paint(aim, tick)
     }
 
@@ -736,8 +806,9 @@ mod tests {
         assert_eq!(aim.outline().unwrap().rect, window.rect);
 
         // The scan's wake is dispatched before the mouse-down that was already on its way.
+        // It asks for no repaint and the outline stays the window.
         feed.publish(feed.batch(0, &[button]));
-        aim.elements_wake();
+        assert!(!aim.elements_wake());
         assert_eq!(aim.outline().unwrap().rect, window.rect);
         assert_eq!(paint(&mut aim, 1500), Some(window.rect));
         assert_eq!(click(&mut aim, at, 2000), None);
@@ -745,8 +816,7 @@ mod tests {
         assert_eq!(aim.window, Some(window.identity));
 
         // Only a pointer move reads the new index.
-        aim.event(Event::Key(Key::Escape));
-        assert_eq!(paint(&mut aim, 2100), Some(window.rect));
+        assert_eq!(escape(&mut aim, 2100), Some(window.rect));
         assert_eq!(
             move_to(&mut aim, Pt::new(at.x + 1, at.y), 2200),
             Some(button)
@@ -754,14 +824,17 @@ mod tests {
         // A smaller control arriving while that outline is up does not replace it either.
         let smaller = Rect::new(-1100, -40, 16, 18);
         feed.publish(feed.batch(0, &[smaller]));
-        aim.elements_wake();
+        assert!(!aim.elements_wake());
         assert_eq!(paint(&mut aim, 2300), Some(button));
-        // The index no longer offers the outlined rectangle, so the click is declined.
+        // The index no longer offers the outlined rectangle. The click takes the whole
+        // window under the press, never the control that arrived unseen.
         assert_eq!(click(&mut aim, at, 2400), None);
-        assert_eq!(aim.selection.rect(), None);
+        assert_eq!(aim.selection.rect(), Some(window.rect));
+        assert_eq!(aim.window, Some(window.identity));
 
         feed.publish(feed.batch(0, &[button, smaller]));
-        aim.elements_wake();
+        assert!(!aim.elements_wake());
+        assert_eq!(escape(&mut aim, 2500), Some(button));
         assert_eq!(click(&mut aim, Pt::new(at.x + 2, at.y), 2600), None);
         assert_eq!(aim.selection.rect(), Some(button));
         assert_eq!(aim.window, None);
@@ -770,61 +843,140 @@ mod tests {
     }
 
     #[test]
-    fn a_press_made_before_its_outline_could_be_seen_is_declined_and_changes_nothing() {
+    fn a_press_made_before_its_outline_could_be_seen_takes_the_whole_window() {
         let left = pick(1, Rect::new(-1200, -70, 300, 200));
         let right = pick(2, Rect::new(-800, -70, 300, 200));
         let windows = [left.clone(), right.clone()];
         let in_left = Pt::new(-1100, 0);
-        let in_right = Pt::new(-700, 0);
-        let (mut aim, _feed) = frozen(&windows, in_left);
+        let on_button = Pt::new(-700, 0);
+        let button = Rect::new(-750, -20, 100, 60);
+        let other = Rect::new(-750, 60, 100, 40);
+        let on_other = Pt::new(-700, 80);
+        let (mut aim, feed) = frozen(&windows, in_left);
+        feed.publish(feed.batch(1, &[button, other]));
+        aim.elements_wake();
 
-        // Presses stamped before the paint of the outline, at it, and inside the settling
-        // time. Each time the outline has just changed from the left window to the right.
-        let mut base = 5000;
-        for early in [-10, 0, 63] {
+        // Presses stamped before the paint of the button's outline, at it, and inside the
+        // settling time take the window the press is in, and one after it the button.
+        let mut base: u32 = 5000;
+        for (early, taken) in [
+            (-10, right.rect),
+            (0, right.rect),
+            (63, right.rect),
+            (64, button),
+        ] {
             assert_eq!(move_to(&mut aim, in_left, base), Some(left.rect));
-            assert_eq!(move_to(&mut aim, in_right, base + 500), Some(right.rect));
-            assert_eq!(click(&mut aim, in_right, (base + 500 + early) as u32), None);
-            assert_eq!(aim.selection.rect(), None, "{early}");
-            assert_eq!(aim.window, None);
-            assert!(!aim.dragging());
+            assert_eq!(move_to(&mut aim, on_button, base + 500), Some(button));
+            click(&mut aim, on_button, (base as i32 + 500 + early) as u32);
+            assert_eq!(aim.selection.rect(), Some(taken), "{early}");
+            assert_eq!(aim.window.is_some(), taken == right.rect);
+            escape(&mut aim, base + 900);
             base += 2000;
         }
-        // The same outline, seen for long enough.
-        assert_eq!(move_to(&mut aim, in_left, base), Some(left.rect));
-        assert_eq!(move_to(&mut aim, in_right, base + 500), Some(right.rect));
-        click(&mut aim, in_right, (base + 564) as u32);
+
+        // Hiding and showing the same outline does not restart the wait: a press and
+        // release, then Escape, then a press 20 ms after the outline is back.
+        assert_eq!(move_to(&mut aim, in_left, 20_000), Some(left.rect));
+        assert_eq!(move_to(&mut aim, on_button, 20_500), Some(button));
+        click(&mut aim, on_button, 20_510);
         assert_eq!(aim.selection.rect(), Some(right.rect));
-        assert_eq!(aim.window, Some(right.identity));
+        assert_eq!(escape(&mut aim, 20_560), Some(button));
+        click(&mut aim, on_button, 20_580);
+        assert_eq!(aim.selection.rect(), Some(button));
 
-        // A declined click leaves an existing selection as it was.
-        let kept = Rect::new(-600, 300, 50, 40);
-        aim.selection.set_rect(Some(kept));
-        aim.window = None;
-        aim.shown = Some((Shown::Outline(None), 20_000));
-        assert_eq!(click(&mut aim, in_left, 20_010), None);
-        assert_eq!(aim.selection.rect(), Some(kept));
+        // A different target under the pointer when the outline comes back does restart it.
+        aim.stamp(Some(21_000));
+        aim.event(Event::Move(on_other, MODS, false));
+        assert_eq!(paint(&mut aim, 21_000), None);
+        assert_eq!(escape(&mut aim, 22_000), Some(other));
+        click(&mut aim, on_other, 22_030);
+        assert_eq!(aim.selection.rect(), Some(right.rect));
+        assert_eq!(escape(&mut aim, 22_040), Some(other));
+        click(&mut aim, on_other, 22_064);
+        assert_eq!(aim.selection.rect(), Some(other));
 
-        // With nothing outlined, a click outside the selection clears it and takes nothing.
-        assert_eq!(click(&mut aim, in_left, 20_200), None);
+        // With a selection up, a click outside it only clears it.
+        click(&mut aim, in_left, 23_000);
         assert_eq!(aim.selection.rect(), None);
         assert_eq!(aim.window, None);
 
-        // A press at a place the shown outline does not cover: the move there was never
-        // painted, so no window is substituted for it.
-        assert_eq!(move_to(&mut aim, in_left, 21_000), Some(left.rect));
-        aim.stamp(Some(22_000));
-        aim.event(Event::Move(in_right, MODS, false));
-        aim.event(Event::Down(in_right, MODS));
-        aim.event(Event::Up(in_right, MODS));
+        // A press at a place the shown outline does not cover, after a move that was
+        // never painted: the window under the press.
+        assert_eq!(move_to(&mut aim, in_left, 24_000), Some(left.rect));
+        aim.stamp(Some(25_000));
+        aim.event(Event::Move(on_button, MODS, false));
+        aim.event(Event::Down(on_button, MODS));
+        aim.event(Event::Up(on_button, MODS));
+        assert_eq!(aim.selection.rect(), Some(right.rect));
+        assert_eq!(aim.window, Some(right.identity));
+    }
+
+    #[test]
+    fn nothing_is_offered_until_the_freeze_geometry_arrives_or_if_it_never_does() {
+        let window = pick(1, Rect::new(-1200, -70, 300, 200));
+        let windows = [window.clone()];
+        let at = Pt::new(-1100, 0);
+        let mut aim = Aim::new(DESKTOP, at, &windows, &[], &Mode::Select);
+        aim.aim_at_frozen_picture(true);
+        let (scan, feed) = stream(windows.to_vec(), vec![DESKTOP]);
+        aim.scan = Some(scan);
+        assert_eq!(paint(&mut aim, 1000), None);
+        assert_eq!(move_to(&mut aim, Pt::new(at.x + 1, at.y), 1100), None);
+        click(&mut aim, at, 1300);
+        assert_eq!(aim.selection.rect(), None);
+        aim.event(Event::Key(Key::Window));
+        assert_eq!(aim.selection.rect(), None);
+        // The pointer has moved, so the arrival of the geometry changes no outline.
+        feed.ready();
+        assert!(!aim.elements_wake());
+        assert_eq!(paint(&mut aim, 1400), None);
+        assert_eq!(move_to(&mut aim, at, 1500), Some(window.rect));
+
+        // A scan that ends without preparing anything leaves nothing to click.
+        let mut aim = Aim::new(DESKTOP, at, &windows, &[], &Mode::Select);
+        aim.aim_at_frozen_picture(true);
+        let (scan, feed) = stream(windows.to_vec(), vec![DESKTOP]);
+        aim.scan = Some(scan);
+        drop(feed);
+        assert!(!aim.elements_wake());
+        assert!(aim.scan_finished());
+        assert_eq!(move_to(&mut aim, at, 1000), None);
+        click(&mut aim, at, 2000);
         assert_eq!(aim.selection.rect(), None);
 
-        // Before anything was painted at all, nothing can be clicked.
-        let mut unpainted = Aim::new(DESKTOP, in_left, &windows, &[], &Mode::Select);
-        unpainted.aim_at_frozen_picture();
-        unpainted.event(Event::Down(in_left, MODS));
-        unpainted.event(Event::Up(in_left, MODS));
-        assert_eq!(unpainted.selection.rect(), None);
+        // Where no scan is expected at all, the window list alone decides.
+        let mut aim = Aim::new(DESKTOP, at, &windows, &[], &Mode::Select);
+        aim.aim_at_frozen_picture(false);
+        assert_eq!(paint(&mut aim, 1000), Some(window.rect));
+    }
+
+    #[test]
+    fn a_window_is_offered_only_where_the_freeze_shows_it() {
+        let window = pick(1, Rect::new(-1200, -70, 300, 200));
+        let behind = pick(2, Rect::new(-1300, -90, 600, 400));
+        let windows = [window.clone(), behind.clone()];
+        // A click-through overlay, a disabled dialog or another mdcap window: recorded in
+        // front, and no pick.
+        let cover = Rect::new(-1150, -20, 120, 80);
+        let covered = Pt::new(-1100, 0);
+        let clear = Pt::new(-1000, 100);
+        let (mut aim, _feed) = frozen_under(&[cover], &windows, covered);
+        // Neither the window the cover hides there nor the one behind it.
+        assert_eq!(aim.outline(), None);
+        assert_eq!(click(&mut aim, covered, 2000), None);
+        assert_eq!(aim.selection.rect(), None);
+        aim.event(Event::Key(Key::Window));
+        assert_eq!(aim.selection.rect(), None);
+
+        assert_eq!(move_to(&mut aim, clear, 3000), Some(window.rect));
+        // With the window outlined, a press under the cover still takes nothing.
+        aim.stamp(Some(4000));
+        aim.event(Event::Down(covered, MODS));
+        aim.event(Event::Up(covered, MODS));
+        assert_eq!(aim.selection.rect(), None);
+        click(&mut aim, clear, 5000);
+        assert_eq!(aim.selection.rect(), Some(window.rect));
+        assert_eq!(aim.window, Some(window.identity));
     }
 
     #[test]
@@ -832,13 +984,16 @@ mod tests {
         let window = pick(1, Rect::new(-1200, -70, 300, 200));
         let windows = [window.clone()];
         let at = Pt::new(-1100, 0);
-        let (mut aim, _feed) = frozen(&windows, Pt::new(0, 500));
+        let button = Rect::new(-1150, -20, 100, 60);
+        let (mut aim, feed) = frozen(&windows, Pt::new(0, 500));
+        feed.publish(feed.batch(0, &[button]));
+        aim.elements_wake();
         aim.stamp(None);
         aim.event(Event::Move(at, MODS, false));
-        assert_eq!(paint(&mut aim, 1000), Some(window.rect));
+        assert_eq!(paint(&mut aim, 1000), Some(button));
         aim.event(Event::Down(at, MODS));
         aim.event(Event::Up(at, MODS));
-        assert_eq!(aim.selection.rect(), Some(window.rect));
+        assert_eq!(aim.selection.rect(), Some(button));
     }
 
     #[test]
@@ -854,9 +1009,9 @@ mod tests {
         assert_eq!(move_to(&mut aim, at, 1100), Some(button));
 
         // A later look finds the front window moved. The outline on screen stays as it
-        // is, and a click on it is declined.
+        // is, and a click on it takes nothing: not the control, not the window.
         feed.publish(feed.withdrawal(0));
-        aim.elements_wake();
+        assert!(!aim.elements_wake());
         assert_eq!(paint(&mut aim, 1200), Some(button));
         assert_eq!(click(&mut aim, at, 2000), None);
         assert_eq!(aim.selection.rect(), None);
@@ -866,7 +1021,7 @@ mod tests {
         assert_eq!(aim.selection.rect(), None);
         aim.event(Event::Key(Key::Window));
         assert_eq!(aim.selection.rect(), None);
-        // Its controls cannot come back, and its edges no longer snap.
+        // Its controls cannot come back.
         feed.publish(feed.batch(0, &[button]));
         aim.elements_wake();
         assert_eq!(move_to(&mut aim, at, 2400), None);
@@ -889,17 +1044,19 @@ mod tests {
         assert_eq!(move_to(&mut aim, at, 1100), Some(button));
 
         // The display's picture is repainted from another source: the control goes, the
-        // window stays.
+        // window stays. A click on the stale outline takes the window.
         aim.picture_replaced(DESKTOP);
         assert_eq!(click(&mut aim, at, 2000), None);
-        assert_eq!(aim.selection.rect(), None);
+        assert_eq!(aim.selection.rect(), Some(window.rect));
+        assert_eq!(aim.window, Some(window.identity));
+        escape(&mut aim, 2050);
         assert_eq!(move_to(&mut aim, at, 2100), Some(window.rect));
         feed.publish(feed.batch(0, &[button]));
         aim.elements_wake();
         assert_eq!(move_to(&mut aim, at, 2200), Some(window.rect));
 
         // Entering live mode cancels the scan. On the live desktop a click takes the
-        // window under it, as before.
+        // window under it from the list, as before.
         let (mut aim, feed) = frozen(&windows, at);
         feed.publish(feed.batch(0, &[button]));
         aim.elements_wake();
@@ -909,7 +1066,7 @@ mod tests {
         assert!(aim.scan_finished());
         assert_eq!(aim.outline().unwrap().rect, window.rect);
         aim.presented(Shown::Live, 1200);
-        aim.stamp(Some(2000));
+        aim.stamp(Some(1210));
         aim.event(Event::Down(at, MODS));
         aim.event(Event::Up(at, MODS));
         assert_eq!(aim.selection.rect(), Some(window.rect));
@@ -938,7 +1095,7 @@ mod tests {
 
         // Before the index arrives nothing snaps, not even to a plain window rectangle.
         let mut aim = Aim::new(DESKTOP, Pt::new(0, 0), &windows, &[], &Mode::Select);
-        aim.aim_at_frozen_picture();
+        aim.aim_at_frozen_picture(true);
         let (scan, feed) = stream(windows.to_vec(), vec![DESKTOP]);
         aim.scan = Some(scan);
         assert_eq!(drag(&mut aim, Pt::new(-597, 104)), Pt::new(-597, 104));

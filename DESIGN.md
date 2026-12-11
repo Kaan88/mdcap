@@ -302,13 +302,18 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
    their controls through UI Automation, frontmost first, 100 ms per window and 450 ms for all.
    Eligible is deliberately narrow: an opaque rectangular window (not layered, not
    click-through, composed from a redirection surface, with no window region, no system
-   backdrop and no hole found by the hit test at the key) that lies wholly on SDR displays,
-   where the GDI copy from the key is the picture on screen. Every other window is offered
-   whole, and still hides what is behind it. A control is clipped to its ancestors and to what
-   the freeze shows of its window; where two sibling controls overlap, neither is offered
-   there; and each control's pixels are compared with a fresh GDI copy taken after the walk.
-   The scan's reports update an index and nothing on screen (see
-   [Aiming](#aiming)). Closing the overlay or entering live mode cancels the scan, its
+   backdrop and no hole found by the hit test at the key) that is per-monitor DPI aware, so
+   Windows does not scale it, and lies wholly on SDR displays, where the GDI copy from the key
+   is the picture on screen. Every other window is offered whole, and still hides what is
+   behind it. Every control must lie inside its parent: a window where one reaches outside
+   (a dropdown or popup drawn over other controls), or where a container without size has
+   children (a portal root), offers no controls at all. A control is cut to what the freeze
+   shows of its window; where two sibling controls overlap, neither is offered there; and each
+   control's pixels are compared with a fresh GDI copy taken after the walk. The same record
+   decides the whole windows: a window is offered at a point only where the freeze shows it
+   there, so not under a disabled dialog, a click-through overlay or anything else in front
+   of it that cannot itself be picked, and not in the overhang of a maximised window. The
+   scan's reports update an index and nothing on screen (see [Aiming](#aiming)). Closing the overlay or entering live mode cancels the scan, its
    preparation included. A refrozen picture (`Tab` twice) and a display repainted from the
    rebuild offer whole windows only.
    Text recognition starts on a request. See [the capture library hook](crates/mdcap-capture/NOTES.md).
@@ -344,14 +349,18 @@ live mode is cut from the live frame by the window's outline at that moment.
   the copy from the key; after a `Tab` freeze, the live sample). It moves to a side with room,
   and is hidden while dragging, once there is a selection, and while the desktop is live.
 - **Hover picks things:** the smallest verified part under the pointer (panel, list, button,
-  menu item) is outlined, or else the window under it. The outline changes only when the
-  pointer moves: a part found later shows at the next move, never by itself. A click takes
-  exactly the outline that was on screen when the button went down. A press made less than
-  64 ms after the outline changed, or at a place the outline does not cover, takes nothing and
-  the overlay stays; so does a press on an outline whose window has since moved. With a
-  selection up there is no outline, and a click outside the selection only clears it. `W`
-  takes the whole window under the pointer. There is no stepping from a part out to its panel
-  or window with the wheel or by holding still. A drag draws a rectangle instead.
+  menu item) is outlined, or else the window the freeze shows there. The outline changes only
+  when the pointer moves: a part found later shows at the next move, never by itself. (The
+  one exception is the first outline, for where the pointer rests at the key, which appears
+  when the scan has prepared the freeze, a few milliseconds after the picture.) A click takes
+  the outline when the press was certainly aimed at it: the outline covers the press, is still
+  offered, and has been that outline for 64 ms by the time of the press. Hiding and showing
+  the same outline (a press and release, `Esc`) does not restart that time. Any other click
+  takes the whole window the freeze shows under the press, and nothing where there is none or
+  where that window has since moved. With a selection up there is no outline, and a click
+  outside the selection only clears it. `W` takes the whole window under the pointer. There
+  is no stepping from a part out to its panel or window with the wheel or by holding still. A
+  drag draws a rectangle instead.
 - **Snapping:** a dragged corner snaps to window and element edges within 8 pixels, but only to
   the stretch of an edge that can be seen: the snapped point lies on that stretch, not on its
   extension past a corner, behind another window or off the displays. This works on the frozen

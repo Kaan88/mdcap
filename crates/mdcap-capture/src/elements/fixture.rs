@@ -28,6 +28,16 @@ use crate::{
     desktop::{extended_frame, fixture_windows},
 };
 
+/// What happens to the fixture between the freeze and the scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scenario {
+    /// One button moves. The fixture window's stacking is as frozen.
+    Still,
+    /// One button moves, and a new window of the fixture's appears in front of the
+    /// fixture window, clear of the visible button.
+    WindowInFront,
+}
+
 /// The fixture as frozen. Its windows and the frozen bitmap live until the check returns.
 pub struct LiveFixture<'a> {
     /// The frozen GDI copy of the fixture window's frame, and nothing outside it.
@@ -43,12 +53,16 @@ pub struct LiveFixture<'a> {
     pub visible: Rect,
     /// The button under the click-through cover.
     pub covered: Rect,
+    /// The cover itself, which the freeze recorded in front of the fixture window.
+    pub cover: Rect,
+    /// Whether the scan may offer controls at all in this scenario.
+    pub controls: bool,
     /// Where the third button was at the freeze, and where it has been moved to since.
     pub moved: (Rect, Rect),
 }
 
 /// Builds the fixture, freezes it, moves one button and runs `check` on this thread.
-pub fn with_live_fixture(check: impl FnOnce(LiveFixture<'_>)) {
+pub fn with_live_fixture(scenario: Scenario, check: impl FnOnce(LiveFixture<'_>)) {
     unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         // SAFETY: The window procedure forwards Windows-owned message arguments unchanged.
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
@@ -181,6 +195,7 @@ pub fn with_live_fixture(check: impl FnOnce(LiveFixture<'_>)) {
         assert_eq!(stacking.windows[0].rect.intersect(hidden), Some(hidden));
         assert!(!stacking.windows[0].plain);
         assert!(stacking.windows[1].plain);
+        let cover = stacking.windows[0].rect;
         let metadata = Metadata {
             pointer: Default::default(),
             cursor: None,
@@ -199,6 +214,29 @@ pub fn with_live_fixture(check: impl FnOnce(LiveFixture<'_>)) {
         repaint();
         let moved_to = clipped_rect(native_rect(moving), frame).unwrap();
         assert_ne!(moved_from, moved_to);
+        if scenario == Scenario::WindowInFront {
+            // Owned by the fixture window, so it sits in front of it and dies with it.
+            let newcomer = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class,
+                w!("Element test newcomer"),
+                WS_POPUP,
+                24 + 270,
+                24 + 16,
+                90,
+                60,
+                Some(hwnd),
+                None,
+                Some(instance),
+                None,
+            )
+            .unwrap();
+            SetWindowPos(newcomer, Some(HWND_TOP), 0, 0, 0, 0, top).unwrap();
+            DwmFlush().unwrap();
+            let mut placed = RECT::default();
+            GetWindowRect(newcomer, &mut placed).unwrap();
+            assert!(placed.left >= visible.right() && placed.right <= frame.right());
+        }
         check(LiveFixture {
             capture: &frozen,
             metadata: &metadata,
@@ -206,6 +244,8 @@ pub fn with_live_fixture(check: impl FnOnce(LiveFixture<'_>)) {
             window: frame,
             visible,
             covered: hidden,
+            cover,
+            controls: scenario == Scenario::Still,
             moved: (moved_from, moved_to),
         });
         if !old_dpi.0.is_null() {

@@ -879,6 +879,9 @@ pub(crate) struct VisualWindow {
     pub frame: Option<Rect>,
     /// Every queryable fact said the window is an opaque rectangle. See [`surface_plain`].
     pub plain: bool,
+    /// The monitor of a maximised window. Its frame overhangs the monitor, and the
+    /// compositor shows none of the overhang, on that monitor or the next.
+    pub clip: Option<Rect>,
 }
 
 pub(crate) fn extended_frame(hwnd: HWND) -> Option<Rect> {
@@ -906,8 +909,10 @@ pub(crate) fn window_cloaked(hwnd: HWND) -> Option<bool> {
 
 /// Whether Windows describes the window as one opaque rectangle: not layered (alpha, colour
 /// key or per-pixel alpha), not click-through, composed from a redirection surface, with no
-/// window region and no system backdrop material. A failed query counts as not plain,
-/// except the backdrop one, which older builds do not answer.
+/// window region and no system backdrop material, and per-monitor DPI aware, so that the
+/// compositor does not scale it and UI Automation reports its controls in the pixels it is
+/// drawn in. A failed query counts as not plain, except the backdrop one, which older
+/// builds do not answer.
 ///
 /// Glass made with `DwmExtendFrameIntoClientArea` or blur-behind has no query and is not
 /// detected here.
@@ -916,6 +921,13 @@ pub(crate) fn surface_plain(hwnd: HWND) -> bool {
     unsafe {
         let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
         if ex.0 & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP).0 != 0 {
+            return false;
+        }
+        let dpi = GetWindowDpiAwarenessContext(hwnd);
+        if !AreDpiAwarenessContextsEqual(dpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE).as_bool()
+            && !AreDpiAwarenessContextsEqual(dpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                .as_bool()
+        {
             return false;
         }
         let region = CreateRectRgn(0, 0, 0, 0);
@@ -937,6 +949,27 @@ pub(crate) fn surface_plain(hwnd: HWND) -> bool {
         )
         .is_err()
             || backdrop <= 1
+    }
+}
+
+fn maximised_on(hwnd: HWND) -> Option<Rect> {
+    // SAFETY: The handle is borrowed and USER receives writable, sized MONITORINFO storage.
+    unsafe {
+        if !IsZoomed(hwnd).as_bool() {
+            return None;
+        }
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .as_bool()
+        // Without its monitor nothing of the window can be said to show.
+        .then(|| physical(monitor.rcMonitor))
+        .or(Some(Rect::default()))
     }
 }
 
@@ -1680,6 +1713,7 @@ fn read_windows(
                     rect,
                     frame: (cloak == Some(false)).then_some(extended).flatten(),
                     plain: surface_plain(hwnd),
+                    clip: maximised_on(hwnd),
                 });
             }
             let Some(frame) = extended.or(outer) else {

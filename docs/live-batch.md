@@ -317,10 +317,15 @@ label covers one button and another moves after the freeze. The test then opens
 the real screenshot overlay over the fixture window's frame only, starts the
 production scan with the overlay open, and takes its reports as wakes from the
 overlay's own message loop. Hit tests over the whole fixture window must offer
-the unchanged visible button and nothing else. The outline is checked a second
-way, by reading the cut-out region back from the overlay's shade window. A click
-fed to the normal aiming reducer as fixture-local points must select that same
-rectangle. The test manipulates only windows it created
+the unchanged visible button, the window where the freeze shows it, and nothing
+under the label. The outline is checked a second way, by reading the cut-out
+region back from the overlay's shade window. Clicks go to the normal aiming
+reducer as fixture-local points stamped with the real input clock: one made
+right after the button's outline appears must take the window, and one made
+after the outline has been up for 96 ms must take the button. The test then
+runs a second time with a new fixture-owned window placed in front of the
+fixture window after the freeze: no control may be offered, and the window
+itself still is. The test manipulates only windows it created
 and sends no system input. The fixture requires
 the unlocked interactive desktop and runs under the laptop batch's `-OnAcOnly` option.
 To select it, use `-Phase regression -Only '*live_own_window_control_rectangles*'`.

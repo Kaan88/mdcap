@@ -131,9 +131,59 @@ fn is_unelevated(pid: u32) -> Result<bool> {
     }
 }
 
-struct Provider<'a> {
+/// COM and the UI Automation client of one provider thread, set up on its first window
+/// and kept for the windows that follow.
+struct Session {
+    automation: IUIAutomation2,
     walker: IUIAutomationTreeWalker,
     cache: IUIAutomationCacheRequest,
+    // Declared last: the interfaces above are released before the apartment is left.
+    _mta: Mta,
+}
+
+struct Mta;
+
+impl Drop for Mta {
+    fn drop(&mut self) {
+        // SAFETY: A successful initialization on this thread precedes this guard.
+        unsafe { CoUninitialize() };
+    }
+}
+
+impl Session {
+    fn open() -> Result<Self> {
+        // SAFETY: The provider thread owns this COM apartment and creates no windows. The
+        // DPI context applies to this thread only and dies with it. UIA reports bounding
+        // rectangles in physical screen coordinates for this context.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let mta = Mta;
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let automation: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            let walker = automation.ControlViewWalker()?;
+            let cache = automation.CreateCacheRequest()?;
+            cache.SetTreeScope(TreeScope_Element)?;
+            cache.SetTreeFilter(&automation.ControlViewCondition()?)?;
+            cache.SetAutomationElementMode(AutomationElementMode_Full)?;
+            cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
+            cache.AddProperty(UIA_IsOffscreenPropertyId)?;
+            Ok(Self {
+                automation,
+                walker,
+                cache,
+                _mta: mta,
+            })
+        }
+    }
+}
+
+thread_local! {
+    static SESSION: std::cell::RefCell<Option<Session>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Provider<'a> {
+    session: &'a Session,
     attempt: &'a Attempt,
 }
 
@@ -141,33 +191,39 @@ impl Tree for Provider<'_> {
     type Node = IUIAutomationElement;
 
     fn first_child(&self, parent: &Self::Node) -> std::result::Result<Option<Self::Node>, Stopped> {
-        self.attempt.time_left().ok_or(Stopped)?;
+        self.attempt.time_left().ok_or(Stopped::Ended)?;
         // SAFETY: The UIA objects belong to this MTA. Navigation caches only the next node,
         // keeping provider responses bounded even when a window has a very wide tree.
         let child = unsafe {
-            self.walker
-                .GetFirstChildElementBuildCache(parent, &self.cache)
+            self.session
+                .walker
+                .GetFirstChildElementBuildCache(parent, &self.session.cache)
         };
-        optional(child).map_err(|_| Stopped)
+        optional(child).map_err(|_| Stopped::Ended)
     }
 
     fn next_sibling(&self, node: &Self::Node) -> std::result::Result<Option<Self::Node>, Stopped> {
-        self.attempt.time_left().ok_or(Stopped)?;
+        self.attempt.time_left().ok_or(Stopped::Ended)?;
         // SAFETY: As for the first child.
         let sibling = unsafe {
-            self.walker
-                .GetNextSiblingElementBuildCache(node, &self.cache)
+            self.session
+                .walker
+                .GetNextSiblingElementBuildCache(node, &self.session.cache)
         };
-        optional(sibling).map_err(|_| Stopped)
+        optional(sibling).map_err(|_| Stopped::Ended)
     }
 
     fn bounds(&self, node: &Self::Node) -> std::result::Result<Option<Edges>, Stopped> {
         // SAFETY: Both properties were cached with the node by this MTA's request.
         unsafe {
-            if node.CachedIsOffscreen().map_err(|_| Stopped)?.as_bool() {
+            if node
+                .CachedIsOffscreen()
+                .map_err(|_| Stopped::Ended)?
+                .as_bool()
+            {
                 return Ok(None);
             }
-            let native = node.CachedBoundingRectangle().map_err(|_| Stopped)?;
+            let native = node.CachedBoundingRectangle().map_err(|_| Stopped::Ended)?;
             Ok(Some(Edges {
                 left: native.left,
                 top: native.top,
@@ -184,72 +240,41 @@ fn read(
     visible: &[Rect],
     attempt: &Attempt,
 ) -> std::result::Result<Vec<Element>, Stopped> {
-    struct Mta;
-    impl Drop for Mta {
-        fn drop(&mut self) {
-            // SAFETY: A successful initialization on this thread precedes this guard.
-            unsafe { CoUninitialize() };
+    attempt.time_left().ok_or(Stopped::Ended)?;
+    SESSION.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(Session::open().map_err(|_| Stopped::Ended)?);
         }
-    }
-
-    let build = || -> Result<(Provider<'_>, IUIAutomationElement)> {
-        // SAFETY: The provider thread owns this COM apartment and creates no windows.
-        // UIA reports bounding rectangles in physical screen coordinates for this context.
-        unsafe {
-            let automation: IUIAutomation2 =
-                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-            let millis = attempt
-                .time_left()
-                .map_or(1, |left| left.as_millis().max(1) as u32);
-            automation.SetConnectionTimeout(millis)?;
-            automation.SetTransactionTimeout(millis)?;
-            let walker = automation.ControlViewWalker()?;
-            let cache = automation.CreateCacheRequest()?;
-            cache.SetTreeScope(TreeScope_Element)?;
-            cache.SetTreeFilter(&automation.ControlViewCondition()?)?;
-            cache.SetAutomationElementMode(AutomationElementMode_Full)?;
-            cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
-            cache.AddProperty(UIA_IsOffscreenPropertyId)?;
-            let root = automation.ElementFromHandleBuildCache(hwnd, &cache)?;
-            Ok((
-                Provider {
-                    walker,
-                    cache,
-                    attempt,
-                },
-                root,
-            ))
+        let session = slot.as_ref().ok_or(Stopped::Ended)?;
+        let left = attempt.time_left().ok_or(Stopped::Ended)?;
+        let millis = left.as_millis().max(1) as u32;
+        // SAFETY: The client and the root belong to this thread's apartment.
+        let root = unsafe {
+            session
+                .automation
+                .SetConnectionTimeout(millis)
+                .and_then(|()| session.automation.SetTransactionTimeout(millis))
+                .and_then(|()| {
+                    session
+                        .automation
+                        .ElementFromHandleBuildCache(hwnd, &session.cache)
+                })
         }
-    };
-
-    attempt.time_left().ok_or(Stopped)?;
-    // SAFETY: Initialization is paired with the guard. Thread DPI context dies with the
-    // provider thread.
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED)
-            .ok()
-            .map_err(|_| Stopped)?;
-    }
-    let _mta = Mta;
-    // SAFETY: The context applies to this thread only.
-    unsafe {
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
-    attempt.time_left().ok_or(Stopped)?;
-    let (provider, root) = build().map_err(|_| Stopped)?;
-    attempt.time_left().ok_or(Stopped)?;
-    walk::collect(
-        &provider,
-        &root,
-        frame,
-        visible,
-        Budget {
-            max_depth: attempt.limits.max_depth,
-            nodes: attempt.limits.max_nodes_per_window,
-            pieces: attempt.piece_limit,
-            keep_going: &|| attempt.time_left().is_some(),
-        },
-    )
+        .map_err(|_| Stopped::Ended)?;
+        attempt.time_left().ok_or(Stopped::Ended)?;
+        walk::collect(
+            &Provider { session, attempt },
+            &root,
+            frame,
+            visible,
+            Budget {
+                max_depth: attempt.limits.max_depth,
+                nodes: attempt.limits.max_nodes_per_window,
+                pieces: attempt.piece_limit,
+                keep_going: &|| attempt.time_left().is_some(),
+            },
+        )
+    })
 }
 
 fn optional(element: Result<IUIAutomationElement>) -> Result<Option<IUIAutomationElement>> {

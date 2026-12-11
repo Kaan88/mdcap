@@ -9,7 +9,7 @@ use std::sync::{
 
 use mdcap_model::geom::Rect;
 
-pub use super::fixture::{LiveFixture, with_live_fixture};
+pub use super::fixture::{LiveFixture, Scenario, with_live_fixture};
 use super::{
     ElementBatch, ElementIndex, ElementScan, FreezeId, ScanEvent, Withdrawal,
     geometry::{FreezeGeometry, append_pieces},
@@ -29,21 +29,39 @@ pub struct Feed {
 /// A scan fed by hand. The windows are front to back, each one opaque, rectangular and
 /// on an SDR display, with the frame it has in the list.
 pub fn stream(windows: Vec<Window>, displays: Vec<Rect>) -> (ElementScan, Feed) {
+    stream_under(Vec::new(), windows, displays)
+}
+
+/// As [`stream`], with these rectangles recorded in front of every window as windows that
+/// are no picks: a disabled dialog, a click-through overlay, another mdcap process.
+pub fn stream_under(
+    covers: Vec<Rect>,
+    windows: Vec<Window>,
+    displays: Vec<Rect>,
+) -> (ElementScan, Feed) {
     let freeze = next_freeze();
+    let record = |identity, rect| VisualWindow {
+        identity,
+        rect,
+        frame: Some(rect),
+        plain: true,
+        clip: None,
+    };
     let stacking = Stacking {
         bounds: displays
             .iter()
             .copied()
             .reduce(Rect::union)
             .unwrap_or_default(),
-        windows: windows
+        windows: covers
             .iter()
-            .map(|window| VisualWindow {
-                identity: window.identity,
-                rect: window.rect,
-                frame: Some(window.rect),
-                plain: true,
-            })
+            .enumerate()
+            .map(|(cover, &rect)| record((usize::MAX - cover, 0), rect))
+            .chain(
+                windows
+                    .iter()
+                    .map(|window| record(window.identity, window.rect)),
+            )
             .collect(),
     };
     let geometry = Arc::new(

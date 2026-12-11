@@ -18,10 +18,18 @@ pub(super) struct Edges {
     pub bottom: i32,
 }
 
-/// The walk ended early: a deadline, a cancellation or a provider failure. Nothing it
-/// collected may be used.
-#[derive(Debug)]
-pub(super) struct Stopped;
+/// Why a walk offers nothing at all for its window.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Stopped {
+    /// A deadline, a cancellation or a provider failure.
+    Ended,
+    /// A control reaches outside its parent. It may be a popup or dropdown painted over
+    /// other controls, and the tree does not say which ones it covers.
+    Overflow,
+    /// A container without size has children: a portal root, whose children are drawn
+    /// anywhere in the window.
+    EmptyContainer,
+}
 
 pub(super) trait Tree {
     type Node;
@@ -41,9 +49,10 @@ pub(super) struct Budget<'a> {
 
 /// Collects the control pieces of one window that can be offered without guessing.
 ///
-/// A control is clipped to the window frame and to every ancestor. Where two siblings
-/// overlap, the provider does not say which one is painted on top, so the overlap is taken
-/// out of both of them and out of everything beneath either.
+/// Every control met must lie inside its parent, so a parent's rectangle holds everything
+/// drawn for its subtree. A window where one does not offers no controls. Where two
+/// siblings overlap, the provider does not say which one is painted on top, so the overlap
+/// is taken out of both of them and out of everything beneath either.
 pub(super) fn collect<T: Tree>(
     tree: &T,
     root: &T::Node,
@@ -57,13 +66,15 @@ pub(super) fn collect<T: Tree>(
         elements: Vec::new(),
     };
     walk.check()?;
-    let Some(clip) = tree
-        .bounds(root)?
-        .and_then(|edges| clipped_rect(edges, frame))
-    else {
+    let Some(hold) = tree.bounds(root)? else {
         return Ok(Vec::new());
     };
-    walk.children(root, clip, visible, 1)?;
+    let Some(clip) = clipped_rect(hold, frame) else {
+        return Ok(Vec::new());
+    };
+    // The window's own rectangle reaches past its DWM frame by the invisible resize
+    // borders. A control there is inside its parent, and is cut to the frame like the rest.
+    walk.children(root, hold, clip, visible, 1)?;
     walk.check()?;
     Ok(walk.elements)
 }
@@ -79,7 +90,7 @@ impl<T: Tree> Walk<'_, T> {
         if (self.budget.keep_going)() {
             Ok(())
         } else {
-            Err(Stopped)
+            Err(Stopped::Ended)
         }
     }
 
@@ -90,6 +101,7 @@ impl<T: Tree> Walk<'_, T> {
     fn children(
         &mut self,
         parent: &T::Node,
+        hold: Edges,
         clip: Rect,
         visible: &[Rect],
         depth: usize,
@@ -104,22 +116,30 @@ impl<T: Tree> Walk<'_, T> {
         while let Some(node) = next {
             self.check()?;
             self.budget.nodes -= 1;
-            let rect = self
-                .tree
-                .bounds(&node)?
-                .and_then(|edges| clipped_rect(edges, clip));
+            let rect = match self.tree.bounds(&node)? {
+                // Reported as off screen: it paints nothing.
+                None => None,
+                Some(edges) if edges.right <= edges.left || edges.bottom <= edges.top => {
+                    if self.tree.first_child(&node)?.is_some() {
+                        return Err(Stopped::EmptyContainer);
+                    }
+                    None
+                }
+                Some(edges) if !inside(edges, hold) => return Err(Stopped::Overflow),
+                Some(edges) => clipped_rect(edges, clip).map(|rect| (edges, rect)),
+            };
             if self.full() {
                 // An unfinished sibling group has unknown overlaps.
                 return Ok(());
             }
             self.check()?;
             next = self.tree.next_sibling(&node)?;
-            if let Some(rect) = rect {
-                siblings.push(node);
+            if let Some((edges, rect)) = rect {
+                siblings.push((node, edges));
                 bounds.push(rect);
             }
         }
-        for (index, node) in siblings.iter().enumerate() {
+        for (index, (node, edges)) in siblings.iter().enumerate() {
             self.check()?;
             let rect = bounds[index];
             let Some(region) = unambiguous(index, &bounds, visible, self.budget.keep_going) else {
@@ -129,7 +149,7 @@ impl<T: Tree> Walk<'_, T> {
                 continue;
             }
             append_pieces(&mut self.elements, rect, depth, &region, self.budget.pieces);
-            self.children(node, rect, &region, depth + 1)?;
+            self.children(node, *edges, rect, &region, depth + 1)?;
             if self.full() {
                 break;
             }
@@ -157,6 +177,14 @@ fn unambiguous<'a>(
         return Some(Cow::Borrowed(visible));
     }
     cut_region(visible.to_vec(), overlaps, keep_going).map(Cow::Owned)
+}
+
+/// Whether a control's reported rectangle lies within its parent's.
+fn inside(native: Edges, parent: Edges) -> bool {
+    native.left >= parent.left
+        && native.top >= parent.top
+        && native.right <= parent.right
+        && native.bottom <= parent.bottom
 }
 
 pub(super) fn clipped_rect(native: Edges, frame: Rect) -> Option<Rect> {
@@ -202,7 +230,7 @@ mod tests {
 
         fn bounds(&self, node: &usize) -> Result<Option<Edges>, Stopped> {
             let rect = self.0[*node].0;
-            Ok((!rect.is_empty()).then_some(Edges {
+            Ok((rect != OFF_SCREEN).then_some(Edges {
                 left: rect.x,
                 top: rect.y,
                 right: rect.right(),
@@ -212,6 +240,8 @@ mod tests {
     }
 
     const FRAME: Rect = Rect::new(-100, 0, 300, 200);
+    /// Stands for a node the provider reports as off screen.
+    const OFF_SCREEN: Rect = Rect::new(9000, 9000, 1, 1);
 
     fn offers(tree: &Fake, visible: &[Rect], nodes: usize) -> Vec<Element> {
         collect(
@@ -390,26 +420,23 @@ mod tests {
     }
 
     #[test]
-    fn children_are_clipped_to_every_ancestor_and_to_what_the_window_shows() {
+    fn nested_controls_are_offered_whole_or_as_the_part_the_window_shows() {
         let viewport = Rect::new(-20, 10, 100, 60);
-        let list = Rect::new(-50, 0, 110, 50);
-        let row = Rect::new(-10, 44, 90, 36);
+        let list = Rect::new(-20, 10, 80, 40);
+        let row = Rect::new(-10, 44, 70, 6);
+        let nothing = Rect::new(0, 0, 0, 0);
         let tree = Fake(vec![
-            (FRAME, vec![1]),
+            (FRAME, vec![1, 4, 5]),
             (viewport, vec![2]),
             (list, vec![3]),
             (row, vec![]),
+            // Neither a node reported off screen nor a childless one without size paints.
+            (OFF_SCREEN, vec![]),
+            (nothing, vec![]),
         ]);
         let elements = offers(&tree, &[FRAME], 64);
         let rects: Vec<_> = elements.iter().map(|e| (e.rect, e.depth)).collect();
-        assert_eq!(
-            rects,
-            [
-                (viewport, 1),
-                (Rect::new(-20, 10, 80, 40), 2),
-                (Rect::new(-10, 44, 70, 6), 3),
-            ]
-        );
+        assert_eq!(rects, [(viewport, 1), (list, 2), (row, 3)]);
         // What another window covers is not offered, and a control seen in part is offered
         // as the part.
         let shown = [Rect::new(-100, 0, 300, 30)];
@@ -418,6 +445,102 @@ mod tests {
             rects,
             [Rect::new(-20, 10, 100, 20), Rect::new(-20, 10, 80, 20)]
         );
+    }
+
+    fn refusal(tree: &Fake) -> Result<Vec<Element>, Stopped> {
+        collect(
+            tree,
+            &0,
+            FRAME,
+            &[FRAME],
+            Budget {
+                max_depth: 8,
+                nodes: 64,
+                pieces: 256,
+                keep_going: &|| true,
+            },
+        )
+    }
+
+    #[test]
+    fn a_dropdown_reaching_out_of_its_parent_leaves_the_window_without_controls() {
+        let nav = Rect::new(-100, 0, 300, 30);
+        let main = Rect::new(-100, 30, 300, 170);
+        let menu = Rect::new(-90, 5, 60, 20);
+        // Absolutely positioned: a child of the menu button, painted over the main pane.
+        let dropdown = Rect::new(-90, 30, 120, 90);
+        let article = Rect::new(-80, 40, 200, 100);
+        let item = Rect::new(-85, 35, 110, 20);
+        let tree = |dropdown_parent: usize, dropdown: Rect| {
+            let mut nodes = vec![
+                (FRAME, vec![1, 2]),
+                (nav, vec![3]),
+                (main, vec![4]),
+                (menu, vec![]),
+                (article, vec![]),
+                (dropdown, vec![6]),
+                (item, vec![]),
+            ];
+            nodes[dropdown_parent].1.push(5);
+            Fake(nodes)
+        };
+        // Under the button, under the strip, and only partly outside its parent.
+        assert_eq!(refusal(&tree(3, dropdown)).unwrap_err(), Stopped::Overflow);
+        assert_eq!(refusal(&tree(1, dropdown)).unwrap_err(), Stopped::Overflow);
+        let partly = Rect::new(-90, 20, 120, 90);
+        assert_eq!(refusal(&tree(1, partly)).unwrap_err(), Stopped::Overflow);
+        // Outside the window frame altogether is still outside its parent.
+        let beyond = Rect::new(400, 30, 120, 90);
+        assert_eq!(refusal(&tree(3, beyond)).unwrap_err(), Stopped::Overflow);
+        // The same dropdown closed (reported off screen) refuses nothing.
+        let offered = refusal(&tree(3, OFF_SCREEN)).unwrap();
+        for whole in [nav, main, menu, article] {
+            assert!(offered.iter().any(|element| element.rect == whole));
+        }
+        assert!(offered.iter().all(|element| element.bounds != item));
+    }
+
+    #[test]
+    fn a_control_in_the_windows_invisible_border_is_inside_it_and_cut_to_the_frame() {
+        // The window's own rectangle is 7 pixels wider than its frame on three sides.
+        let own = Rect::new(-107, 0, 314, 207);
+        let caption = Rect::new(-107, 0, 314, 30);
+        let close = Rect::new(170, 0, 37, 30);
+        let tree = Fake(vec![(own, vec![1]), (caption, vec![2]), (close, vec![])]);
+        let rects: Vec<_> = refusal(&tree).unwrap().iter().map(|e| e.rect).collect();
+        assert_eq!(
+            rects,
+            [Rect::new(-100, 0, 300, 30), Rect::new(170, 0, 30, 30)]
+        );
+        // Past the window's own rectangle is an overflow at the first level too.
+        let tree = Fake(vec![(own, vec![1]), (Rect::new(-108, 0, 20, 20), vec![])]);
+        assert_eq!(refusal(&tree).unwrap_err(), Stopped::Overflow);
+    }
+
+    #[test]
+    fn a_sizeless_container_with_children_leaves_the_window_without_controls() {
+        let app = Rect::new(-100, 0, 300, 200);
+        let button = Rect::new(-50, 50, 80, 30);
+        let portal = Rect::new(-100, 0, 0, 0);
+        let modal = Rect::new(-60, 40, 150, 100);
+        let tree = Fake(vec![
+            (FRAME, vec![1, 3]),
+            (app, vec![2]),
+            (button, vec![]),
+            (portal, vec![4]),
+            (modal, vec![]),
+        ]);
+        assert_eq!(refusal(&tree).unwrap_err(), Stopped::EmptyContainer);
+        // A line without height is sizeless too.
+        let line = Rect::new(-100, 100, 300, 0);
+        let tree = Fake(vec![
+            (FRAME, vec![1]),
+            (app, vec![2, 3]),
+            (button, vec![]),
+            (line, vec![4]),
+            (modal, vec![]),
+        ]);
+        assert_eq!(refusal(&tree).unwrap_err(), Stopped::EmptyContainer);
     }
 
     #[test]

@@ -310,6 +310,7 @@ impl<W: Work> Watchdog<W> {
             }
         }
         let mut remaining = MAX_PIECES_PER_SCAN;
+        let mut provider = None;
         for target in &geometry.targets {
             if canceled()
                 || Instant::now() >= finish_by
@@ -324,7 +325,10 @@ impl<W: Work> Watchdog<W> {
             }
             let deadline = finish_by.min(Instant::now() + self.limits.per_window);
             let keep_going = || !canceled() && Instant::now() < deadline;
-            let Some(permit) = self.slots.acquire() else {
+            if provider.is_none() {
+                provider = self.provider(&geometry);
+            }
+            let Some(active) = &provider else {
                 // All provider threads are still busy. Keep the remaining windows as fallbacks.
                 break;
             };
@@ -334,7 +338,13 @@ impl<W: Work> Watchdog<W> {
                 limits: self.limits,
                 piece_limit: remaining.min(MAX_PIECES_PER_WINDOW),
             };
-            let event = match self.walk(&geometry, target.clone(), attempt, permit) {
+            let outcome = active.ask(target.clone(), &attempt);
+            if outcome.is_none() {
+                // Stalled in another program, or gone. Leave it behind with its slot; the
+                // next window gets a fresh thread.
+                provider = None;
+            }
+            let event = match outcome {
                 Some(Outcome::Elements(elements)) if !elements.is_empty() && keep_going() => {
                     remaining -= elements.len();
                     ScanEvent::Elements(ElementBatch {
@@ -354,31 +364,45 @@ impl<W: Work> Watchdog<W> {
         }
     }
 
-    fn walk(
-        &self,
-        geometry: &Arc<FreezeGeometry>,
-        target: WindowTarget,
-        attempt: Attempt,
-        permit: WorkerPermit,
-    ) -> Option<Outcome> {
-        let (send, receive) = mpsc::sync_channel(1);
+    /// Starts a thread that walks one window after another, so that COM and the UI
+    /// Automation client are set up once for the scan. `None` when no slot is free.
+    fn provider(&self, geometry: &Arc<FreezeGeometry>) -> Option<Provider> {
+        let permit = self.slots.acquire()?;
+        let (jobs, queue) = mpsc::channel::<(WindowTarget, Attempt)>();
+        let (send, results) = mpsc::sync_channel(1);
         let watchdog = thread::current();
         let work = Arc::clone(&self.work);
         let geometry = Arc::clone(geometry);
-        let worker_attempt = attempt.clone();
         thread::Builder::new()
             .name("mdcap-element-uia".into())
             .spawn(move || {
+                // Held until this thread returns, however long another program keeps it.
+                let _permit = permit;
                 let _background = BackgroundThread::enter();
-                let result = work.query(&geometry, &target, &worker_attempt);
-                drop(permit);
-                let _ = send.send(result);
-                watchdog.unpark();
+                while let Ok((target, attempt)) = queue.recv() {
+                    let outcome = work.query(&geometry, &target, &attempt);
+                    if send.send(outcome).is_err() {
+                        break;
+                    }
+                    watchdog.unpark();
+                }
             })
             .ok()?;
+        Some(Provider { jobs, results })
+    }
+}
 
+struct Provider {
+    jobs: Sender<(WindowTarget, Attempt)>,
+    results: Receiver<Outcome>,
+}
+
+impl Provider {
+    /// Walks one window. `None` when the answer did not come by the attempt's deadline.
+    fn ask(&self, target: WindowTarget, attempt: &Attempt) -> Option<Outcome> {
+        self.jobs.send((target, attempt.clone())).ok()?;
         while let Some(wait) = attempt.time_left() {
-            match receive.try_recv() {
+            match self.results.try_recv() {
                 Ok(outcome) => return Some(outcome),
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => thread::park_timeout(wait),

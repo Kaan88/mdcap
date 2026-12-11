@@ -68,6 +68,9 @@ pub(super) struct FreezeGeometry {
     pub targets: Vec<WindowTarget>,
     pub checks: Vec<WindowCheck>,
     windows: Vec<Window>,
+    /// What the freeze shows of each window pick, by position in the list. Empty for a
+    /// window that is covered, off the displays, past the cap or too fragmented.
+    shown: Vec<Vec<Rect>>,
     edges: Vec<Segment>,
 }
 
@@ -84,6 +87,7 @@ impl FreezeGeometry {
         let mut targets = Vec::new();
         let mut checks = Vec::new();
         let mut edges = Vec::new();
+        let mut shown = vec![Vec::new(); windows.len()];
         for (index, window) in windows.iter().take(MAX_WINDOWS).enumerate() {
             if !keep_going() {
                 return None;
@@ -96,6 +100,18 @@ impl FreezeGeometry {
                 continue;
             };
             let record = stacking.windows[z];
+            let above = &stacking.windows[..z];
+            let visible = visible_region(
+                window,
+                record.clip,
+                above.iter().map(|other| other.rect),
+                displays,
+                keep_going,
+            );
+            if !keep_going() {
+                return None;
+            }
+            shown[index].clone_from(&visible);
             let Some(frame) = record.frame else {
                 continue;
             };
@@ -104,16 +120,6 @@ impl FreezeGeometry {
                 identity: window.identity,
                 frame,
             });
-            let above = &stacking.windows[..z];
-            let visible = visible_region(
-                window,
-                above.iter().map(|other| other.rect),
-                displays,
-                keep_going,
-            );
-            if !keep_going() {
-                return None;
-            }
             for &piece in &visible {
                 sides(piece, frame, index, &mut edges);
             }
@@ -141,6 +147,7 @@ impl FreezeGeometry {
             targets,
             checks,
             windows,
+            shown,
             edges,
         })
     }
@@ -235,6 +242,11 @@ impl ElementIndex {
         if !self.matches(batch.freeze, index, batch.window_identity)
             || self.withdrawn[index]
             || self.replaced[index]
+            || !self
+                .geometry
+                .targets
+                .iter()
+                .any(|target| target.index == index)
         {
             return false;
         }
@@ -267,6 +279,16 @@ impl ElementIndex {
     /// Whether the window at this position in the first freeze's list may still be offered.
     pub fn window_available(&self, window: usize) -> bool {
         !self.withdrawn.get(window).copied().unwrap_or(false)
+    }
+
+    /// Whether the freeze shows that window at the point: the point is on a display, inside
+    /// the window's own shape, and under nothing the stacking record has in front of it,
+    /// whether or not that thing can itself be picked.
+    pub fn window_shows(&self, window: usize, at: Pt) -> bool {
+        self.geometry
+            .shown
+            .get(window)
+            .is_some_and(|pieces| pieces.iter().any(|piece| piece.contains(at)))
     }
 
     /// The smallest verified control of that window under the point.
@@ -351,12 +373,16 @@ impl ElementIndex {
 /// shape or transparency. If the region becomes too fragmented the result is empty.
 pub(super) fn visible_region(
     window: &Window,
+    clip: Option<Rect>,
     above: impl IntoIterator<Item = Rect>,
     displays: &[Rect],
     keep_going: &dyn Fn() -> bool,
 ) -> Vec<Rect> {
     let mut region = Vec::new();
     for band in window_bands(window) {
+        let Some(band) = clip.map_or(Some(band), |clip| band.intersect(clip)) else {
+            continue;
+        };
         for display in displays.iter().take(MAX_DISPLAYS) {
             if let Some(piece) = band.intersect(*display) {
                 // Display rectangles can coincide or overlap. Keep the pieces disjoint.
@@ -558,6 +584,7 @@ pub(super) mod tests {
             rect: window.rect,
             frame: Some(window.rect),
             plain: true,
+            clip: None,
         }
     }
 
@@ -685,13 +712,93 @@ pub(super) mod tests {
         let b = window(2, Rect::new(0, 0, 80, 60));
         let mut frameless = plain(&b);
         frameless.frame = None;
-        let geometry = geometry(1, &[a.clone(), b], vec![frameless], &[DISPLAY], &[DISPLAY]);
+        let geometry = geometry(
+            1,
+            &[a.clone(), b.clone()],
+            vec![frameless],
+            &[DISPLAY],
+            &[DISPLAY],
+        );
         assert!(geometry.targets.is_empty());
         assert!(geometry.checks.is_empty());
         assert!(geometry.edges.is_empty());
         let mut index = ElementIndex::new(geometry);
-        assert!(index.apply(batch(1, 0, &a, &[Rect::new(-90, 10, 20, 20)])));
+        // A window the record does not hold is not known to show anywhere. One without a
+        // frame shows, but can be neither compared later nor asked for controls.
+        assert!(!index.window_shows(0, Pt::new(-90, 10)));
+        assert!(index.window_shows(1, Pt::new(10, 10)));
+        assert!(!index.apply(batch(1, 0, &a, &[Rect::new(-90, 10, 20, 20)])));
+        assert!(!index.apply(batch(1, 1, &b, &[Rect::new(10, 10, 20, 20)])));
+        assert!(index.element_in(1, Pt::new(15, 15)).is_none());
         assert_eq!(index.snap(Pt::new(-99, 1), 8), Pt::new(-99, 1));
+    }
+
+    #[test]
+    fn a_window_shows_only_where_nothing_in_the_record_covers_it() {
+        // A pick, with a window in front of it that is no pick: a disabled dialog, a
+        // click-through overlay or another mdcap process's notice.
+        let pick = window(1, Rect::new(-150, -50, 200, 120));
+        let cover = window(2, Rect::new(-60, -20, 80, 60));
+        let displays = [Rect::new(-200, -100, 300, 200)];
+        let visual = vec![plain(&cover), plain(&pick)];
+        let index = ElementIndex::new(geometry(
+            1,
+            std::slice::from_ref(&pick),
+            visual,
+            &displays,
+            &displays,
+        ));
+        for y in (-60..80).step_by(5) {
+            for x in (-160..110).step_by(5) {
+                let at = Pt::new(x, y);
+                let expected =
+                    pick.rect.contains(at) && !cover.rect.contains(at) && displays[0].contains(at);
+                assert_eq!(index.window_shows(0, at), expected, "{at:?}");
+            }
+        }
+        assert!(!index.window_shows(1, Pt::new(-140, -40)));
+    }
+
+    #[test]
+    fn a_maximised_window_shows_nothing_of_its_overhang_on_either_monitor() {
+        let left = Rect::new(-200, 0, 200, 100);
+        let right = Rect::new(0, 0, 200, 100);
+        // Maximised on the right monitor: the frame overhangs it by 8 pixels all round.
+        let zoomed = window(1, Rect::new(-8, -8, 216, 116));
+        let beside = window(2, Rect::new(-100, 20, 96, 60));
+        let mut record = plain(&zoomed);
+        record.clip = Some(right);
+        let windows = [zoomed.clone(), beside.clone()];
+        let prepared = geometry(
+            1,
+            &windows,
+            vec![record, plain(&beside)],
+            &[left, right],
+            &[left, right],
+        );
+        let seen: i64 = prepared.targets[0]
+            .visible
+            .iter()
+            .map(|&piece| area(piece))
+            .sum();
+        assert_eq!(seen, area(right));
+        let index = ElementIndex::new(prepared);
+        assert!(!index.window_shows(0, Pt::new(-4, 50)));
+        assert!(index.window_shows(0, Pt::new(0, 0)));
+        assert!(index.window_shows(0, Pt::new(199, 99)));
+        // Its edges are off screen and attract nothing.
+        assert_eq!(index.snap(Pt::new(-6, 50), 4), Pt::new(-6, 50));
+        // A maximised window whose monitor is unknown shows nowhere.
+        let mut unknown = plain(&zoomed);
+        unknown.clip = Some(Rect::default());
+        let index = ElementIndex::new(geometry(
+            1,
+            std::slice::from_ref(&zoomed),
+            vec![unknown],
+            &[left, right],
+            &[left, right],
+        ));
+        assert!(!index.window_shows(0, Pt::new(50, 50)));
     }
 
     #[test]
@@ -700,7 +807,7 @@ pub(super) mod tests {
         let mut round = window(1, frame);
         let rounded = mdcap_model::overlay::Rounded { frame, radius: 8 };
         round.rounded = Some(rounded);
-        let visible = visible_region(&round, [], &[DISPLAY], GO);
+        let visible = visible_region(&round, None, [], &[DISPLAY], GO);
         let covered = |at: Pt| visible.iter().any(|piece| piece.contains(at));
         for y in 0..10 {
             for x in 0..10 {
@@ -781,7 +888,7 @@ pub(super) mod tests {
         let rear = window(1, Rect::new(-120, -20, 240, 100));
         let front = Rect::new(-20, 0, 100, 40);
         let displays = [Rect::new(-100, -50, 100, 100), Rect::new(0, 10, 100, 100)];
-        let visible = visible_region(&rear, [front], &displays, GO);
+        let visible = visible_region(&rear, None, [front], &displays, GO);
         let mut elements = Vec::new();
         append_pieces(&mut elements, rear.rect, 1, &visible, 1024);
         let hit = |x, y| smallest_element(&elements, Pt::new(x, y)).is_some();
@@ -800,7 +907,7 @@ pub(super) mod tests {
     fn a_control_crossing_an_invisible_band_seam_is_one_rectangle() {
         let rear = window(1, Rect::new(-100, 0, 160, 90));
         let front = Rect::new(-20, 25, 60, 40);
-        let visible = visible_region(&rear, [front], &[DISPLAY, DISPLAY], GO);
+        let visible = visible_region(&rear, None, [front], &[DISPLAY, DISPLAY], GO);
         let fully_visible = Rect::new(-90, 18, 30, 40);
         let mut elements = Vec::new();
         append_pieces(&mut elements, fully_visible, 1, &visible, 10);

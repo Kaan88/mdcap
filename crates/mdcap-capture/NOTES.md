@@ -16,11 +16,20 @@ the disabled and click-through windows and other mdcap processes' windows that
 are no picks. Window picks, occlusion and snap edges all come from these two
 and from `Metadata::displays`. Nothing enumerates again to replace them.
 
-Aiming hit-tests `Metadata::windows` itself. `ElementIndex` holds no window
-picks: it answers, by position in that list, whether a window is still
-available (`window_available`), which verified control lies under a point
-(`element_in`), whether a rectangle is still offered (`offers`), and where a
-dragged point snaps (`snap`).
+Aiming hit-tests `Metadata::windows` itself for the frontmost pick at a point.
+`ElementIndex` holds no window picks: it answers, by position in that list,
+whether a window is still available (`window_available`), whether the freeze
+shows it at a point (`window_shows`), which verified control lies under a
+point (`element_in`), whether a rectangle is still offered (`offers`), and
+where a dragged point snaps (`snap`).
+
+A whole window is offered at a point only where `window_shows` holds: the
+point is on a display, inside the window's own shape, and under nothing the
+stacking record has in front of it. Where a window that is no pick covers the
+point, nothing is offered, not the window behind either. Until the index
+arrives, and if the scan never prepares one, the frozen overlay offers no
+window at all. A maximised window is cut to its monitor: its frame overhangs
+it and the compositor shows none of the overhang.
 
 ### Scope
 
@@ -32,7 +41,10 @@ Controls are offered only for a window that is all of:
   nothing and the GDI copy from the key is the picture on screen.
 - plain (`desktop::surface_plain`): not `WS_EX_LAYERED` (alpha, colour key or
   per-pixel alpha), not `WS_EX_TRANSPARENT`, not `WS_EX_NOREDIRECTIONBITMAP`,
-  no window region, no system backdrop material;
+  no window region, no system backdrop material, and per-monitor DPI aware
+  (`GetWindowDpiAwarenessContext` is per-monitor or per-monitor v2), so the
+  compositor does not scale it and its controls are reported in the pixels
+  they are drawn in;
 - without a hit-test hole sampled at the key (`Window::pass_through`);
 - with a DWM extended frame and a confirmed uncloaked state at the freeze.
 
@@ -43,9 +55,8 @@ covers completely.
 
 Not detectable, and so not excluded: glass made with
 `DwmExtendFrameIntoClientArea` or blur-behind on a window that has a
-redirection surface, and a popup that a program paints inside its own window
-over other controls. In both the outlined rectangle is still exactly the
-frozen pixels shown inside the outline.
+redirection surface. The outlined rectangle is still exactly the frozen pixels
+shown inside the outline.
 
 If the overlay repaints a display from another source (`Aim::picture_replaced`
 calls `ElementIndex::picture_replaced`), the controls of the windows on that
@@ -71,6 +82,9 @@ of the three metadata fields) and runs everything on a watchdog thread:
    and that every window now in front of the target and touching it was
    recorded there with the same rectangle (`desktop::stack_unchanged`).
    Elevated targets and targets whose token cannot be read are skipped.
+   One provider thread serves the whole scan, so COM and the UI Automation
+   client are set up once; a thread that stalls in another program is left
+   behind with its slot and the next window gets a fresh one.
 
 One scan runs at a time process-wide; a second `start` is refused, not queued.
 Dropping the scan cancels preparation and outstanding work. A stalled provider
@@ -81,13 +95,27 @@ window and 8192 per scan bound the work.
 ### The walk (`elements/walk.rs`)
 
 The walk is generic over a `Tree`, so its offers are tested exactly without UI
-Automation. A control is clipped to the window frame and to every ancestor,
-then to what the freeze shows of the window. Where two siblings overlap, the
-provider does not say which is painted on top: the overlap is removed from
-both siblings and from everything beneath either. A sibling group that the
-node budget cuts short offers none of its members. A control seen in part is
-offered as its visible pieces; one that is fully visible across several bands
-is one rectangle.
+Automation. Every control met must lie inside its parent's rectangle, so that
+a parent holds everything drawn for its subtree:
+
+- a control that is not reported off screen and reaches outside its parent
+  (an absolutely positioned dropdown, a popup, a partly scrolled-out row whose
+  provider does not clip it) ends the walk as `Stopped::Overflow`;
+- a container without size that has children (a portal root) ends it as
+  `Stopped::EmptyContainer`.
+
+Either way the window offers no controls and stays a whole-window pick. The
+window's own rectangle counts as reported, invisible resize borders included,
+so a caption that reaches into them is inside it and is cut to the DWM frame.
+The check covers the nodes the walk visits. A subtree it never reaches, past the
+node or depth budget, is not checked.
+
+A control is then cut to what the freeze shows of the window. Where two
+siblings overlap, the provider does not say which is painted on top: the
+overlap is removed from both siblings and from everything beneath either. A
+sibling group that the node budget cuts short offers none of its members. A
+control seen in part is offered as its visible pieces; one that is fully
+visible across several bands is one rectangle.
 
 ### Pixel verification (`elements/verify.rs`)
 
@@ -99,13 +127,20 @@ the same.
 
 ### Aiming rules (`mdcap-app/src/shot/aim.rs`)
 
-- The hover target is recomputed only when the pointer moves. Scan reports
-  update the index silently; the interface does not repaint for them.
+- The hover target is recomputed only when the pointer moves. Controls and
+  withdrawals update the index silently; the interface does not repaint for
+  them. The one repaint on a scan report is the first outline: when the
+  index arrives and the pointer has not moved since the overlay opened.
 - The painter reports what it put on screen (`Aim::presented`) with the input
   clock's reading. A mouse-down takes that outline if it covers the press, is
-  still offered and has been up for 64 ms by the press's own message time.
-  Otherwise the click is declined: nothing is selected and the overlay stays.
-  No hit test is made on mouse-up.
+  still offered there, and has been that outline for 64 ms by the press's own
+  message time. The 64 ms run from the paint that first showed this target in
+  place of a different one; hiding and showing the same outline (a press and
+  release, `Esc`) does not restart them.
+- Any other press with no selection up takes the whole window the freeze
+  shows under the press (`window_target_at`), which is nothing for a moved
+  window or where no window shows. With a selection up, a click outside it
+  only clears it. No hit test is made on mouse-up.
 - `ElementIndex::snap` moves a dragged point only onto visible stretches of
   window and control edges, each with its own span; the snapped point lies on
   every stretch it snapped to.

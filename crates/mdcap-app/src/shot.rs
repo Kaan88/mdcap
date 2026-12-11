@@ -1549,7 +1549,7 @@ fn interact(
             clock.ms(key, clock.now()),
         ));
     }
-    aim.aim_at_frozen_picture();
+    aim.aim_at_frozen_picture(key_elements.is_some());
     paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
     overlay.install_wheel()?;
     // Everything element detection does starts here, after the first paint, and ends when
@@ -1559,7 +1559,9 @@ fn interact(
             // A replayed script clicks windows and expects the same snapping on every
             // run: no controls, and the edges in place before its first event.
             aim.start_elements(freeze, ScanLimits::edges_only(), wake);
-            aim.wait_for_edges(Duration::from_millis(300));
+            if aim.wait_for_edges(Duration::from_millis(300)) {
+                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+            }
         } else {
             aim.start_elements(freeze, ScanLimits::default(), wake);
         }
@@ -1721,9 +1723,13 @@ fn interact(
             (event, false)
         };
         if matches!(event, Event::Wake) {
-            // Scan reports update the index and nothing else. They are not painted and
-            // cannot change the outline: the next pointer move reads them.
-            aim.elements_wake();
+            // Controls and withdrawals update the index and nothing else: they are not
+            // painted and cannot change the outline, and the next pointer move reads
+            // them. The one repaint is for the freeze's geometry arriving while the
+            // pointer still rests where it was at the key.
+            if aim.elements_wake() {
+                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+            }
             continue;
         }
         aim.stamp((!from_script).then(input_tick));
@@ -1966,8 +1972,10 @@ fn paint(
     aim.presented(
         if live.transparent() {
             Shown::Live
-        } else {
+        } else if selected.is_none() && !aim.dragging() {
             Shown::Outline(outline)
+        } else {
+            Shown::Hidden
         },
         tick_now(),
     );
@@ -3365,11 +3373,14 @@ mod tests {
     fn live_own_window_control_rectangles() {
         use mdcap_capture::{
             Modifiers, Wake,
-            elements::{ScanLimits, test_support::with_live_fixture},
+            elements::{
+                ScanLimits,
+                test_support::{LiveFixture, Scenario, with_live_fixture},
+            },
             next_event,
         };
 
-        with_live_fixture(|fixture| {
+        let run = |fixture: LiveFixture<'_>| {
             let clock = Clock::new().unwrap();
             let capture = fixture.capture;
             let displays = [Display {
@@ -3383,15 +3394,16 @@ mod tests {
                 id: 0,
             }];
             let centre = |rect: Rect| Pt::new(rect.x + rect.w / 2, rect.y + rect.h / 2);
-            let corner = Pt::new(fixture.window.right() - 4, fixture.window.y + 4);
+            let whole = fixture.window.intersect(capture.rect).unwrap();
+            let resting = Pt::new(whole.right() - 20, whole.y + 20);
             let mut aim = Aim::new(
                 capture.rect,
-                corner,
+                resting,
                 &fixture.metadata.windows,
                 &displays,
                 &Mode::Select,
             );
-            aim.aim_at_frozen_picture();
+            aim.aim_at_frozen_picture(true);
             // The real overlay, covering the fixture window's frame and nothing else.
             let mut overlay = Overlay::open_with_hidden(
                 capture,
@@ -3408,6 +3420,8 @@ mod tests {
                 paint(overlay, aim, &mut draw, false, None, &picture, &live).unwrap();
             };
             show(&mut aim, &mut overlay);
+            // Before the freeze's geometry arrives nothing is outlined.
+            assert!(aim.outline().is_none());
 
             // As in `interact`: the scan starts after the first paint with the overlay
             // open, and its reports arrive as wakes on this thread's message queue.
@@ -3425,51 +3439,96 @@ mod tests {
             while !aim.scan_finished() {
                 assert!(Instant::now() < deadline, "the scan did not finish");
                 // Only wakes are taken. Anything else on the queue is not this test's input.
-                if matches!(next_event(Some(20)).unwrap(), Event::Wake) {
-                    aim.elements_wake();
+                if matches!(next_event(Some(20)).unwrap(), Event::Wake) && aim.elements_wake() {
+                    show(&mut aim, &mut overlay);
                 }
             }
+            // The geometry's arrival outlined the window where the pointer rests.
+            assert_eq!(aim.outline().map(|target| target.rect), Some(whole));
 
             // Input goes to the reducer as fixture-local points. No system input, hotkey,
             // clipboard publication or other window is involved.
             let mods = Modifiers::default();
             aim.stamp(None);
-            let whole = fixture.window.intersect(capture.rect).unwrap();
-            // The scan's complete offer, read through hit tests over the whole window:
-            // the unchanged visible button and nothing else.
+            let rounded = fixture.metadata.windows[0].rounded;
+            // The complete offer, read through hit tests over the whole window: the
+            // unchanged visible button where controls are offered at all, the window
+            // where the freeze shows it, and nothing under the click-through cover.
             for y in (whole.y..whole.bottom()).step_by(3) {
                 for x in (whole.x..whole.right()).step_by(3) {
                     let at = Pt::new(x, y);
                     aim.event(Event::Move(at, mods, false));
-                    let expected = if fixture.visible.contains(at) {
-                        fixture.visible
+                    let expected = if fixture.cover.contains(at)
+                        || rounded.is_some_and(|rounded| rounded.alpha(at) != 255)
+                    {
+                        None
+                    } else if fixture.controls && fixture.visible.contains(at) {
+                        Some(fixture.visible)
                     } else {
-                        whole
+                        Some(whole)
                     };
-                    assert_eq!(
-                        aim.outline().map(|target| target.rect),
-                        Some(expected),
-                        "{at:?}"
-                    );
+                    assert_eq!(aim.outline().map(|target| target.rect), expected, "{at:?}");
                 }
             }
-            for elsewhere in [fixture.covered, fixture.moved.0, fixture.moved.1] {
+            for elsewhere in [fixture.moved.0, fixture.moved.1] {
                 aim.event(Event::Move(centre(elsewhere), mods, false));
                 show(&mut aim, &mut overlay);
                 assert_eq!(aim.outline().unwrap().rect, whole);
             }
+            aim.event(Event::Move(centre(fixture.covered), mods, false));
+            show(&mut aim, &mut overlay);
+            assert!(aim.outline().is_none());
 
             let pointer = centre(fixture.visible);
+            let before_paint = mdcap_capture::tick_now();
             aim.event(Event::Move(pointer, mods, false));
             show(&mut aim, &mut overlay);
+            let painted = mdcap_capture::tick_now();
+            let click =
+                |aim: &mut Aim<'_>,
+                 overlay: &mut Overlay<'_>,
+                 show: &mut dyn FnMut(&mut Aim<'_>, &mut Overlay<'_>)| {
+                    // The real input clock, as `interact` stamps a hand's press.
+                    let pressed = mdcap_capture::tick_now();
+                    aim.stamp(Some(pressed));
+                    aim.event(Event::Down(pointer, mods));
+                    show(aim, overlay);
+                    aim.stamp(Some(mdcap_capture::tick_now()));
+                    aim.event(Event::Up(pointer, mods));
+                    show(aim, overlay);
+                    pressed
+                };
+            if !fixture.controls {
+                // A window appeared in front of the fixture window after the freeze: the
+                // window offers no controls, and is itself still offered everywhere the
+                // freeze shows it, including where the newcomer now sits.
+                assert_eq!(aim.outline().unwrap().rect, whole);
+                click(&mut aim, &mut overlay, &mut show);
+                assert_eq!(aim.selection.rect(), Some(whole));
+                aim.close_elements();
+                overlay.hide();
+                return;
+            }
+            assert_eq!(aim.outline().unwrap().rect, fixture.visible);
             // Independently of the reducer: the shade windows on screen have exactly the
             // button cut out of them.
             assert_eq!(overlay.shade_holes().unwrap(), [fixture.visible]);
 
-            aim.event(Event::Down(pointer, mods));
+            // A press right after the button's outline first appeared takes the window.
+            let pressed = click(&mut aim, &mut overlay, &mut show);
+            if pressed.wrapping_sub(before_paint) < 64 {
+                assert_eq!(aim.selection.rect(), Some(whole));
+            }
+            aim.event(Event::Right);
             show(&mut aim, &mut overlay);
-            aim.event(Event::Up(pointer, mods));
-            show(&mut aim, &mut overlay);
+            assert_eq!(aim.selection.rect(), None);
+            assert_eq!(overlay.shade_holes().unwrap(), [fixture.visible]);
+            // The same outline, hidden by that click and shown again, is not a new one.
+            // Once it has been the outline for long enough, the click takes the button.
+            while mdcap_capture::tick_now().wrapping_sub(painted) < 96 {
+                let _ = next_event(Some(10)).unwrap();
+            }
+            click(&mut aim, &mut overlay, &mut show);
             assert_eq!(aim.selection.rect(), Some(fixture.visible));
             assert_eq!(overlay.shade_holes().unwrap(), [fixture.visible]);
             let action = aim.event(Event::Key(mdcap_capture::Key::Copy)).unwrap();
@@ -3479,7 +3538,11 @@ mod tests {
             );
             aim.close_elements();
             overlay.hide();
-        });
+        };
+        with_live_fixture(Scenario::Still, run);
+        // The first scan's thread gives its slot back just after its last wake.
+        thread::sleep(Duration::from_millis(300));
+        with_live_fixture(Scenario::WindowInFront, run);
     }
 
     #[test]
