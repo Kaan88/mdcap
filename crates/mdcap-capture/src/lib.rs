@@ -32,7 +32,8 @@ pub use live::{
     terminate_shot_process, wait_for_live_worker,
 };
 pub use mdcap_recorder_ipc::{
-    PipeConn, PipeServer, PipeStop, RecorderProcess, RecorderSingleton, Signal, claim_recorder,
+    PipeConn, PipeServer, PipeStop, RecorderOwner, RecorderProcess, RecorderSingleton, Signal,
+    claim_recorder,
     connect_recorder, current_session_id, current_user_sid, process_identity,
     process_identity_is_alive, process_identity_of, process_user_sid,
     publish_recorder_identity, recorder_exists,

@@ -191,6 +191,7 @@ try {
         throw 'Laptop build and intermediate files must both use the default target directory for this commit.'
     }
     $journalState = New-BatchJournal $run
+    Assert-BatchJournalRewrite $run $journalState
     [LiveBatchDesktop]::KeepAwake($true)
     $awake = $true
     $cargo = (Get-Command cargo.exe -ErrorAction Stop | Select-Object -First 1).Source
@@ -205,6 +206,15 @@ try {
         Invoke-BatchCommand $cargo (@('build', '--workspace') + $cargoFlags) -Cargo -TimeoutSeconds 5400
     } -Prerequisite
     if (!$build) { throw 'Release build failed. See build-release logs.' }
+    if ('product-record' -in $selected) {
+        # The picker self-test and the product route both need this account, inside the
+        # batch's command job, to start a recorder. Asked now, it fails in a second instead
+        # of after the stages that run before product-record.
+        $launch = Invoke-BatchStage 'preflight' 'recorder-launch' 0.1 {
+            Invoke-BatchCommand (Join-Path $targetDir 'release\mdcap-app.exe') @('--selftest', 'recorder_launch') -TimeoutSeconds 30
+        } -Prerequisite
+        if (!$launch) { throw 'This account cannot start a recorder from the batch. See preflight-recorder-launch logs. No stage was run.' }
+    }
 
     foreach ($name in $selected) {
         try { switch ($name) {

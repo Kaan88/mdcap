@@ -73,10 +73,10 @@ try {
         [IO.File]::WriteAllText($pending, [string]$code)
         [IO.File]::Move($pending, $done)
     } finally {
-        if ($task -match '^mdcap-live-batch-(restore-)?\d{8}-\d{6}-[a-f0-9]{8}$') {
-            try { Unregister-ScheduledTask -TaskPath '\' -TaskName $task -Confirm:$false -ErrorAction Stop }
-            catch { [IO.File]::AppendAllText($log, ($_ | Out-String)) }
-        }
+        # The task is not unregistered here. This worker runs with a limited token and may
+        # not delete a task an administrator registered; the launcher's host side removes
+        # it once it has read the completion file written above.
+        [IO.File]::AppendAllText($log, "Task $task is removed by the launcher." + [Environment]::NewLine)
     }
 }
 exit $code

@@ -35,8 +35,44 @@ function Write-BatchJournal([string]$RunDirectory, $State) {
         $file.Write($bytes, 0, $bytes.Length)
         $file.Flush($true)
     } finally { $file.Dispose() }
-    if ([IO.File]::Exists($path)) { [IO.File]::Replace($pending, $path, [NullString]::Value) }
-    else { [IO.File]::Move($pending, $path) }
+    [LiveBatchTree]::ReplaceFile($pending, $path)
+}
+
+# mdcap's per-user data folder. Any ordinary start of mdcap-app (a recorder in a regression
+# row, for one) creates it with an empty setup.lock, the installer's launch gate. In a
+# profile that had no such folder, the batch takes both away again.
+function Get-BatchMdcapData {
+    $path = Join-Path $env:LOCALAPPDATA 'mdcap'
+    [pscustomobject]@{ Path = $path; Existed = [IO.Directory]::Exists($path) }
+}
+
+# Remove the data folder a batch run caused, and nothing a user could have put there: only
+# when the journal says the folder did not exist, only an empty setup.lock, and the folder
+# itself only if it is then empty. Returns what was left in place, for the restore report.
+function Restore-BatchMdcapData($Entry) {
+    if (!$Entry -or $Entry.Existed -or ![IO.Directory]::Exists($Entry.Path)) { return }
+    Assert-PlainBatchPath $Entry.Path
+    $lock = Join-Path $Entry.Path 'setup.lock'
+    $item = Get-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
+    if ($item -and !$item.PSIsContainer -and $item.Length -eq 0 -and
+        !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        try { [IO.File]::Delete($lock) } catch { return "$lock is in use and was left" }
+    }
+    if (@([IO.Directory]::EnumerateFileSystemEntries($Entry.Path)).Count) {
+        return "$($Entry.Path) was created during the run and is not empty; it was left"
+    }
+    [IO.Directory]::Delete($Entry.Path, $false)
+}
+
+# The first thing a run does after writing its journal: write it again. The second write
+# replaces a file the worker owns in the run directory, which is what every later journal
+# update and the restore itself depend on. A worker that may create but not replace there
+# fails here, in the first second, and not after the stages.
+function Assert-BatchJournalRewrite([string]$RunDirectory, $State) {
+    try { Write-BatchJournal $RunDirectory $State }
+    catch {
+        throw "This account cannot replace its own journal in ${RunDirectory}: $($_.Exception.Message). Nothing was run."
+    }
 }
 
 function New-BatchJournal([string]$RunDirectory) {
@@ -51,6 +87,7 @@ function New-BatchJournal([string]$RunDirectory) {
         Audio = @([LiveBatchAudio]::Defaults())
         Cursor = [LiveBatchDesktop]::Cursor()
         Vhds = @()
+        MdcapData = Get-BatchMdcapData
     }
     Write-BatchJournal $RunDirectory $state
     return $state
@@ -176,6 +213,13 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
         if ($product -and $product.Value -and !$product.Value.Done) {
             try {
                 foreach ($issue in @(Restore-ProductProfile $product.Value)) { $issues.Add("profile: $issue") }
+            } catch { $issues.Add("profile: $($_.Exception.Message)") }
+        }
+        $data = $state.PSObject.Properties['MdcapData']
+        if ($data) {
+            try {
+                $left = Restore-BatchMdcapData $data.Value
+                if ($left) { $issues.Add("profile: $left") }
             } catch { $issues.Add("profile: $($_.Exception.Message)") }
         }
         $session = [Diagnostics.Process]::GetCurrentProcess().SessionId

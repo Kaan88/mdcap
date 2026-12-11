@@ -116,6 +116,18 @@ public static class LiveBatchTree {
     static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, ref int delete, uint size);
     [StructLayout(LayoutKind.Sequential)]
     struct AttributeTag { public uint Attributes, ReparseTag; }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool MoveFileEx(string from, string to, uint flags);
+
+    // Put `from` in the place of `to`, atomically, replacing it if it exists.
+    // File.Replace is not used: ReplaceFile also carries the old file's security descriptor
+    // over, which needs WRITE_DAC. A limited worker in the protected batch root has Modify
+    // only, and its owner rights are cut down to read, so ReplaceFile is denied there. A
+    // rename needs no more than the delete and write access Modify gives.
+    public static void ReplaceFile(string from, string to) {
+        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        if (!MoveFileEx(Extended(from), Extended(to), 0x1 | 0x8)) throw new Win32Exception();
+    }
 
     // Vendored crate trees exceed MAX_PATH under %TEMP%; use extended-length paths.
     static string Extended(string path) {

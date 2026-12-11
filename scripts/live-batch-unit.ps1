@@ -778,6 +778,75 @@ try {
     Write-BatchJournal $fakeRun @{ Vhds = @('fixture') }
     Assert-Equal ((Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json).Vhds[0]) 'fixture' 'atomic journal replacement in Windows PowerShell'
     & {
+        # Run A on the laptop: the worker owns its run directory through an ACL like this one
+        # (Modify for the user, owner rights cut down to read). File.Replace needs WRITE_DAC
+        # there and was denied; the journal rewrite must work with Modify alone.
+        $locked = Join-Path $scratch 'limited-acl'
+        [void][IO.Directory]::CreateDirectory($locked)
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+        & $icacls $locked /inheritance:r /grant "*S-1-3-4:(OI)(CI)(RC,S)" /grant "*${me}:(OI)(CI)M" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build the limited ACL fixture.' }
+        try {
+            Write-BatchJournal $locked @{ Vhds = @() }
+            Assert-BatchJournalRewrite $locked @{ Vhds = @('second') }
+            Assert-Equal ((Get-Content -LiteralPath (Join-Path $locked 'restore.json') -Raw | ConvertFrom-Json).Vhds[0]) 'second' 'journal replaced under a Modify-only ACL'
+            Assert-Equal ([IO.File]::Exists((Join-Path $locked 'restore.json.pending'))) $false 'no pending journal is left behind'
+            # The fixture really is the laptop's condition: the old call is denied in it.
+            [IO.File]::WriteAllText((Join-Path $locked 'old.pending'), 'x')
+            $denied = $false
+            try { [IO.File]::Replace((Join-Path $locked 'old.pending'), (Join-Path $locked 'restore.json'), [NullString]::Value) }
+            catch [UnauthorizedAccessException] { $denied = $true }
+            catch { $denied = $_.Exception.InnerException -is [UnauthorizedAccessException] }
+            Assert-Equal $denied $true 'File.Replace is denied under the worker ACL (the run A failure)'
+        } finally {
+            & $icacls $locked /reset /T /C | Out-Null
+            [LiveBatchTree]::Remove($locked)
+        }
+        $failure = $null
+        try { Assert-BatchJournalRewrite (Join-Path $scratch 'no-such-run') @{ Vhds = @() } } catch { $failure = $_.Exception.Message }
+        Assert-Equal ($failure -like 'This account cannot replace its own journal in *Nothing was run.') $true 'a journal that cannot be rewritten stops the run at once'
+    }
+    & {
+        # The data folder an ordinary mdcap-app start creates in a profile that had none.
+        $data = Join-Path $scratch 'mdcap-data'
+        $entry = [pscustomobject]@{ Path = $data; Existed = $false }
+        Assert-Equal (Restore-BatchMdcapData $entry) $null 'nothing to do when the folder never appeared'
+        [void][IO.Directory]::CreateDirectory($data)
+        [IO.File]::WriteAllBytes((Join-Path $data 'setup.lock'), [byte[]]@())
+        Assert-Equal (Restore-BatchMdcapData $entry) $null 'an empty gate in a folder the run caused is removed'
+        Assert-Equal ([IO.Directory]::Exists($data)) $false 'the folder goes with it'
+        # Anything else in it is not the batch's to remove.
+        [void][IO.Directory]::CreateDirectory($data)
+        [IO.File]::WriteAllBytes((Join-Path $data 'setup.lock'), [byte[]]@())
+        [IO.File]::WriteAllText((Join-Path $data 'keys.txt'), 'mine')
+        $left = Restore-BatchMdcapData $entry
+        Assert-Equal ($left -like '*is not empty; it was left') $true 'a folder with other content is left and reported'
+        Assert-Equal ([IO.File]::Exists((Join-Path $data 'keys.txt'))) $true 'other content is untouched'
+        # A gate that is not empty is not the installer's empty lock.
+        [IO.File]::Delete((Join-Path $data 'keys.txt'))
+        [IO.File]::WriteAllText((Join-Path $data 'setup.lock'), 'x')
+        [void](Restore-BatchMdcapData $entry)
+        Assert-Equal ([IO.File]::Exists((Join-Path $data 'setup.lock'))) $true 'a non-empty setup.lock is left'
+        # A folder that was there before the run is never touched.
+        [IO.File]::WriteAllBytes((Join-Path $data 'setup.lock'), [byte[]]@())
+        Assert-Equal (Restore-BatchMdcapData ([pscustomobject]@{ Path = $data; Existed = $true })) $null 'a pre-existing folder is not examined'
+        Assert-Equal ([IO.File]::Exists((Join-Path $data 'setup.lock'))) $true 'a pre-existing folder keeps its gate'
+        [LiveBatchTree]::Remove($data)
+        Assert-Equal ((Get-BatchMdcapData).Path) (Join-Path $env:LOCALAPPDATA 'mdcap') 'the journalled folder is the per-user data folder'
+    }
+    & {
+        # The limited worker must not try to delete its own task: it cannot, and the error
+        # looked like a leftover task. The host removes it.
+        $worker = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'live-batch-task.ps1') -Raw
+        Assert-Equal ($worker -match 'Unregister-ScheduledTask') $false 'the worker does not unregister its task'
+        $hostScript = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'live-batch-remote-host.ps1') -Raw
+        Assert-Equal ($hostScript -match 'Unregister-ScheduledTask') $true 'the host does'
+        $batch = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'live-batch.ps1') -Raw
+        Assert-Equal ($batch.IndexOf('Assert-BatchJournalRewrite') -lt $batch.IndexOf("Invoke-BatchStage 'build'")) $true 'the journal rewrite is checked before the build'
+        Assert-Equal ($batch.IndexOf("'recorder_launch'") -lt $batch.IndexOf('r26 { Invoke-R26 }')) $true 'the recorder launch is checked before any stage'
+    }
+    & {
         $swept = [System.Collections.Generic.List[string]]::new()
         function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly) {
             if (!$StorageOnly) { throw 'Startup must never apply a stale desktop journal.' }

@@ -107,13 +107,32 @@ fn quote_arg(arg: &OsStr) -> Vec<u16> {
     out
 }
 
-fn may_retry_without_breakaway(kill_on_close: bool, denied: bool) -> bool {
-    denied && !kill_on_close
+/// Whose the recorder being started is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecorderOwner {
+    /// A user's recording. It must outlive the picker and the tray, so it is never started
+    /// inside a job that would end it with them.
+    User,
+    /// A self-test's recorder. It belongs to the test harness and is meant to end with it,
+    /// so it may stay in the harness's job when that job forbids breaking away.
+    Test,
 }
 
-/// Start a process without inherited handles, breaking away unless an external non-killing job
-/// forbids it. Never fall back inside a kill-on-close job.
-pub fn start_recorder_process(executable: &Path, args: &[OsString]) -> io::Result<RecorderProcess> {
+fn may_retry_without_breakaway(kill_on_close: bool, denied: bool, owner: RecorderOwner) -> bool {
+    denied && (!kill_on_close || owner == RecorderOwner::Test)
+}
+
+/// Start a process without inherited handles, breaking away unless a job forbids it.
+///
+/// When breaking away is denied, a user's recorder is started inside the job only if that
+/// job does not kill its processes on close: a recording must not die with whoever started
+/// the picker. A test's recorder may stay in any job (a test harness runs its commands in a
+/// kill-on-close job without breakaway, and wants the recorder gone with the test).
+pub fn start_recorder_process(
+    executable: &Path,
+    args: &[OsString],
+    owner: RecorderOwner,
+) -> io::Result<RecorderProcess> {
     let app: Vec<u16> = executable
         .as_os_str()
         .encode_wide()
@@ -184,6 +203,7 @@ pub fn start_recorder_process(executable: &Path, args: &[OsString]) -> io::Resul
                 .LimitFlags
                 .contains(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE),
             error.kind() == io::ErrorKind::PermissionDenied,
+            owner,
         ) {
             return Err(error);
         }
@@ -1085,9 +1105,9 @@ mod tests {
 
     #[test]
     fn fallback_only_for_denied_breakaway_outside_kill_on_close_job() {
-        assert!(may_retry_without_breakaway(false, true));
-        assert!(!may_retry_without_breakaway(true, true));
-        assert!(!may_retry_without_breakaway(false, false));
+        assert!(may_retry_without_breakaway(false, true, RecorderOwner::User));
+        assert!(!may_retry_without_breakaway(true, true, RecorderOwner::User));
+        assert!(!may_retry_without_breakaway(false, false, RecorderOwner::User));
     }
 
     #[test]
@@ -1215,7 +1235,7 @@ mod tests {
             "--exact".into(),
             "tests::survival_probe_recorder".into(),
         ];
-        let _recorder = start_recorder_process(&std::env::current_exe().unwrap(), &args).unwrap();
+        let _recorder = start_recorder_process(&std::env::current_exe().unwrap(), &args, RecorderOwner::User).unwrap();
         while Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -1349,7 +1369,7 @@ mod tests {
             "--exact".into(),
             "tests::launcher_probe_child".into(),
         ];
-        let process = start_recorder_process(&std::env::current_exe().unwrap(), &args);
+        let process = start_recorder_process(&std::env::current_exe().unwrap(), &args, RecorderOwner::User);
         if std::env::var_os("MDCAP_LAUNCH_DENIED").is_some() {
             assert!(process.is_err());
             std::fs::write(prefix.with_extension("result"), "denied").unwrap();
@@ -1682,5 +1702,25 @@ mod identity_tests {
         // It is a kernel object: gone with its owner, never stale.
         drop(published);
         assert_eq!(published_recorder_identity(&name).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_tests_recorder_may_stay_in_a_kill_on_close_job() {
+        // Breakaway denied inside a kill-on-close job: a user's recording is refused, a
+        // self-test's recorder is started in the job.
+        assert!(!may_retry_without_breakaway(true, true, RecorderOwner::User));
+        assert!(may_retry_without_breakaway(true, true, RecorderOwner::Test));
+        // A job that does not kill on close may keep either.
+        assert!(may_retry_without_breakaway(false, true, RecorderOwner::User));
+        // Any other failure is never retried.
+        for owner in [RecorderOwner::User, RecorderOwner::Test] {
+            assert!(!may_retry_without_breakaway(true, false, owner));
+            assert!(!may_retry_without_breakaway(false, false, owner));
+        }
     }
 }

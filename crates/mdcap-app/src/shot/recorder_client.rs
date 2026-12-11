@@ -298,10 +298,13 @@ fn connect_or_start(
         "--library".into(),
         root.as_os_str().to_owned(),
     ];
+    // A self-test's recorder ends with its picker and may stay in the test harness's job.
+    let mut owner = mdcap_capture::RecorderOwner::User;
     if let Some(instance) = instance {
         args.extend(["--instance".into(), instance.into()]);
         if instance.starts_with("selftest-") {
             args.extend(["--stop-on-picker-loss".into(), "1".into()]);
+            owner = mdcap_capture::RecorderOwner::Test;
         }
     }
     let began = Instant::now();
@@ -325,7 +328,7 @@ fn connect_or_start(
             Err(error) => Err(format!("Cannot connect to recorder: {error}")),
         },
         || {
-            let process = start_recorder_process(&executable, &args)
+            let process = start_recorder_process(&executable, &args, owner)
                 .map_err(|e| format!("Cannot start recorder: {e}"))?;
             if process.used_breakaway_fallback() {
                 let detail =

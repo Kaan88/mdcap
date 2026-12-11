@@ -264,6 +264,26 @@ of the unattended run. Record them next to the stage results.
   start refusal on low space, using controlled laptop setups; the named R26
   disk cases give the deterministic disk coverage.
 
+### Access checks at the start of a run
+
+Two checks run before any long stage, because run A on the laptop lost thirty minutes to
+them:
+
+- Right after the journal is first written, the run writes it again
+  (`Assert-BatchJournalRewrite`). The remote worker has Modify on its run directory and its
+  owner rights are cut down to read, so the journal is replaced by a rename
+  (`[LiveBatchTree]::ReplaceFile`), never by `File.Replace`, which needs `WRITE_DAC`. A worker
+  that cannot replace its own journal stops in the first second.
+- Right after the build, when `product-record` is selected, `mdcap-app --selftest
+  recorder_launch` runs inside the batch's command job (stage `preflight` /
+  `recorder-launch`). That job kills its processes on close and forbids breaking away. A
+  user's recorder is refused there by design; a self-test's recorder (`selftest-` instance)
+  is started inside the job. If the launch fails, no stage runs.
+
+The limited worker does not unregister its scheduled task; the launcher's host side does.
+A run in a profile that had no `%LOCALAPPDATA%\mdcap` folder removes the empty `setup.lock`
+and the folder that ordinary `mdcap-app` starts create there, and nothing else.
+
 ### Laptop through SSH
 
 From the reference PC, use the following after the session is authorized.
