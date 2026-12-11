@@ -253,18 +253,10 @@ fn attempt(
     request.write(stdin).map_err(Error::Helper)?;
     let mut reader = ReplyPipe {
         pipe: &stdout,
+        producer: process.0,
         budget,
     };
-    let reply = codec::read_reply(&mut reader, request.max_output).and_then(|result| {
-        if reader.read(&mut [0; 1])? == 0 {
-            Ok(result)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "extra bytes after codec reply",
-            ))
-        }
-    });
+    let reply = reader.receive(request.max_output);
     // The nonblocking reader may have returned because the shared budget expired.
     budget.check()?;
     if let Err(error) = &reply
@@ -298,7 +290,21 @@ fn attempt(
 /// PIPE_NOWAIT guarantees that a read cannot keep us waiting on a stray writer.
 struct ReplyPipe<'a> {
     pipe: &'a Handle,
+    producer: HANDLE,
     budget: &'a Budget<'a>,
+}
+
+impl ReplyPipe<'_> {
+    fn receive(&mut self, max: u32) -> io::Result<Result<Vec<u8>, codec::Failure>> {
+        let reply = codec::read_reply(&mut *self, max)?;
+        if self.read(&mut [0; 1])? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "extra bytes after codec reply",
+            ));
+        }
+        Ok(reply)
+    }
 }
 
 impl Read for ReplyPipe<'_> {
@@ -308,12 +314,23 @@ impl Read for ReplyPipe<'_> {
         }
         loop {
             self.budget.check().map_err(io::Error::other)?;
+            // Check before reading so even the producer's last write is visible to
+            // this read. An empty pipe after exit is final for this producer.
+            // SAFETY: the intended producer's process handle remains live.
+            let exited = match unsafe { WaitForSingleObject(self.producer, 0) } {
+                WAIT_OBJECT_0 => true,
+                WAIT_TIMEOUT => false,
+                _ => return Err(io::Error::last_os_error()),
+            };
             let mut received = 0;
             // SAFETY: a synchronous read into a live slice from our nonblocking pipe.
             match unsafe { ReadFile(self.pipe.0, Some(buffer), Some(&mut received), None) } {
                 Ok(()) => return Ok(received as usize),
                 Err(err) if err.code() == ERROR_BROKEN_PIPE.to_hresult() => return Ok(0),
                 Err(err) if err.code() == ERROR_NO_DATA.to_hresult() => {
+                    if exited {
+                        return Ok(0);
+                    }
                     thread::sleep(self.budget.poll_interval());
                 }
                 Err(err) => return Err(io::Error::from(err)),

@@ -310,11 +310,11 @@ fn dav1d_decodes_avif_color_and_alpha_at_wide_sizes() {
 
     let context = context();
     let options = ImageOptions::for_format(ImageFormat::Avif);
-    for (width, height, grayscale, transparent) in [
-        (65, 49, false, true),
-        (79, 43, true, false),
-        (5120, 1440, true, true),
-        (7680, 2160, false, true),
+    for (width, height, grayscale, transparent, quality) in [
+        (65, 49, false, true, 100),
+        (79, 43, true, false, 85),
+        (5120, 1440, true, true, 85),
+        (7680, 2160, false, true, 85),
     ] {
         let colors = if grayscale {
             [[40; 3], [180; 3]]
@@ -339,7 +339,7 @@ fn dav1d_decodes_avif_color_and_alpha_at_wide_sizes() {
                 height,
                 pixels: &pixels,
             },
-            options,
+            ImageOptions { quality, ..options },
             &context,
         )
         .unwrap_or_else(|error| panic!("{width}x{height} AVIF encode: {error}"));

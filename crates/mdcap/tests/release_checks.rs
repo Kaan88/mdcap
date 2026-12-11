@@ -39,3 +39,8 @@ fn release_notices_match_locked_package_sources() {
 fn release_import_check_rejects_unlisted_codec_dlls() {
     powershell("test-release-checks.ps1", &[]);
 }
+
+#[test]
+fn source_attributions_and_vendored_toolkit_license_are_packaged() {
+    powershell("test-source-notices.ps1", &["-Cargo", env!("CARGO")]);
+}

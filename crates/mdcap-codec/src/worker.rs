@@ -4,6 +4,7 @@ use mdcap_proto::codec::{self, Codec, Failure, MAX_ANIMATION_MS, Request};
 
 use crate::{RgbaImage, process::View};
 
+mod verify;
 #[allow(unsafe_code)]
 mod webp;
 
@@ -14,7 +15,10 @@ pub fn run_worker() -> i32 {
         Err(_) => return mdcap_proto::exit::BAD_ARGUMENTS,
     };
     let result = match View::from_request(request) {
-        Ok(section) => encode(request, section.bytes()),
+        Ok(section) => encode(request, section.bytes()).and_then(|bytes| {
+            verify::output(request, &bytes, section.bytes())?;
+            Ok(bytes)
+        }),
         Err(_) => Err(Failure::InvalidInput),
     };
     match codec::write_reply(
@@ -63,7 +67,7 @@ fn avif(image: RgbaImage<'_>, request: Request) -> Result<Vec<u8>, Failure> {
     // planes. HDR export will need its own input contract and colour signaling.
     ravif::Encoder::new()
         .with_bit_depth(ravif::BitDepth::Eight)
-        .with_quality(f32::from(request.quality).min(99.0))
+        .with_quality(f32::from(request.quality))
         .with_alpha_quality(100.0)
         .with_alpha_color_mode(ravif::AlphaColorMode::UnassociatedDirty)
         .with_speed(10)

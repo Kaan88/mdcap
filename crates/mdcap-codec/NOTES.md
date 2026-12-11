@@ -11,7 +11,7 @@ the calling process. `mdcap-app codec --worker` handles WebP, AVIF, JPEG XL and 
 | PNG | The workspace's existing pure-Rust `png` crate writes RGBA and an sRGB chunk. |
 | JPEG | `jpeg-encoder` 0.7.1 writes baseline JPEG in Rust, with 4:4:4 from quality 85 upward to preserve coloured UI detail and 4:2:0 below. The encoder composites against the chosen background in linear light. `moxcms` generates the embedded sRGB ICC profile. The exported JPEG is EXIF-free. |
 | WebP | `libwebp-sys2` 0.2 provides the reference encoder for both modes, with sharp chroma conversion in lossy mode, lossless alpha and exact hidden RGB in lossless mode. A bounded writer receives C encoder output. Cargo forces `VCPKGRS_NO_LIBWEBP=1` so MSVC builds use the locked vendored libwebp 1.5.0 with the static CRT. |
-| AVIF | `ravif` 0.13 uses rav1e for lossy colour and a separate auxiliary alpha item. The SDR request uses 8-bit output, speed 10, up to four threads per item, and maximum alpha quality. `ravif::Encoder::encode_raw_planes_10_bit` accepts native 10-bit input. HDR export will need its own input contract and explicit HDR colour signaling. |
+| AVIF | `ravif` 0.13 uses rav1e for lossy colour and a separate auxiliary alpha item. The SDR request uses 8-bit output, speed 10, up to four threads per item, and maximum alpha quality. Quality 100 is the top of ravif's lossy scale. `ravif::Encoder::encode_raw_planes_10_bit` accepts native 10-bit input. HDR export will need its own input contract and explicit HDR colour signaling. |
 | JPEG XL | `jixel` 0.5.16 is pure Rust with permissive licensing. It supports Modular lossless and VarDCT lossy with lossless alpha. The helper uses its Fast preset and two threads. |
 
 Independent test decoders are `zune-jpeg`, `image-webp`, `avif-decode` backed by the rav1d port of
@@ -25,15 +25,18 @@ Each request starts one hidden worker, which exits after its reply. Its inherite
 32-byte versioned request and a length-prefixed reply. Pixels are in an unnamed, pagefile-backed
 section. The parent fills it, duplicates a read-only handle into the child and sends that handle
 in the request. Geometry, frame count, section length, duration and reply length are validated
-before use. The caller checks the returned format and container structure before returning bytes
-to the publication path. Input is bounded to 128 MiB per
+before use. The helper checks the signature and structure, then independently decodes the output
+with image-webp, jxl-oxide or strict rav1d. It checks dimensions and alpha, compares lossless pixels
+against the input, and checks every animated frame and delay. The caller checks the returned
+format and container again before publication. Input is bounded to 128 MiB per
 frame and 256 MiB total. Output is bounded to 128 MiB and the requested cap, whichever is smaller.
 
 The worker starts inside a Windows Job Object with a 1 GiB private commit limit, a single active
-process and kill-on-close. The process user-CPU limit is 30 seconds for WebP and JPEG XL and
-120 seconds for AVIF to account for parallel colour and alpha. An explicit handle list limits
-inheritance to the three standard I/O handles. The caller polls the nonblocking reply pipe within
-the 45-second wall deadline, so a stray writer cannot hold up cancellation or expiry. A crash,
+process and kill-on-close. Each attempt gets a process user-CPU limit of 30 seconds for WebP and
+JPEG XL or 120 seconds for AVIF to account for parallel colour and alpha. Both attempts share one
+45-second wall deadline, including verification. An explicit handle list limits inheritance to the
+three standard I/O handles. Once the producer exits, the caller drains buffered reply data and
+checks framing and status without waiting for the last writer to close. A crash,
 broken pipe or malformed reply permits one fresh process within the same deadline. A typed codec
 failure returns directly. The boundary provides crash and resource isolation for user captures.
 The worker runs with the calling user's access to files, environment and network.
@@ -71,9 +74,12 @@ future HDR-specific input contract.
 
 The installer and portable ZIP include `THIRD-PARTY-NOTICES.txt`. Regenerate it with
 `scripts/third-party-notices.ps1` after changing a release dependency. The ordinary test suite and
-release script check it against the resolved Windows dependency graph. The pinned MIT text for
-the two `profiling` packages is copied from their source revision because their crates omit it.
-[Profiling license](https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT)
+release script check it against the resolved Windows dependency graph. An independent test scans
+source attributions and notice files, including Jixel's complete JPEG XL Project Authors notice.
+The toolkit license is embedded by Git revision for checkout and vendor layouts. The archives for
+the two `profiling` packages, `alloc-stdlib` and `atomig-macro` omit their root licenses, so the
+notice generator uses copies from the pinned source revisions.
+[Profiling license](https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT) · [alloc-stdlib license](https://raw.githubusercontent.com/dropbox/rust-alloc-no-stdlib/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE)
 
 ## Release size
 
@@ -84,4 +90,4 @@ script's architecture, version and static CRT checks.
 | Executable | Baseline bytes | M5 bytes | Delta bytes |
 | --- | ---: | ---: | ---: |
 | `mdcap.exe` | 1,164,288 | 1,164,288 | 0 |
-| `mdcap-app.exe` | 9,363,968 | 18,924,032 | +9,560,064 |
+| `mdcap-app.exe` | 9,363,968 | 23,024,640 | +13,660,672 |

@@ -137,6 +137,25 @@ fn a_framed_three_byte_webp_never_reaches_the_caller() {
 }
 
 #[test]
+fn framed_wrong_geometry_and_truncated_output_are_rejected() {
+    let (request, section) = request();
+    let mut webp = Vec::new();
+    image_webp::WebPEncoder::new(&mut webp)
+        .encode(&[20; 8], 2, 1, image_webp::ColorType::Rgba8)
+        .unwrap();
+    let cancellation = Cancellation::default();
+    for output in [&webp[..], &webp[..webp.len() - 1]] {
+        let budget = Budget::new(&cancellation, Duration::from_secs(15));
+        let error =
+            attempt(request, &section, &budget, command(&reply_script(output))).unwrap_err();
+        assert!(
+            matches!(error, Error::Helper(ref cause) if cause.kind() == io::ErrorKind::InvalidData),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
 fn partial_reply_cannot_wait_on_a_surviving_writer() {
     let (pipe, writer) = reply_pipe(&SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -152,6 +171,7 @@ fn partial_reply_cannot_wait_on_a_surviving_writer() {
     let budget = Budget::new(&cancellation, Duration::from_millis(75));
     let mut reader = ReplyPipe {
         pipe: &pipe,
+        producer: unsafe { GetCurrentProcess() },
         budget: &budget,
     };
     assert!(codec::read_reply(&mut reader, 100).is_err());
@@ -160,6 +180,7 @@ fn partial_reply_cannot_wait_on_a_surviving_writer() {
     let budget = Budget::new(&cancellation, Duration::from_secs(5));
     let mut reader = ReplyPipe {
         pipe: &pipe,
+        producer: unsafe { GetCurrentProcess() },
         budget: &budget,
     };
     thread::scope(|scope| {
@@ -171,6 +192,81 @@ fn partial_reply_cannot_wait_on_a_surviving_writer() {
         assert!(matches!(budget.check(), Err(Error::Cancelled)));
     });
     drop(writer);
+}
+
+#[test]
+fn avif_job_has_parallel_cpu_allowance_and_the_shared_wall_limit() {
+    use windows::Win32::System::JobObjects::QueryInformationJobObject;
+
+    assert_eq!(WALL_LIMIT, Duration::from_secs(45));
+    for (codec, cpu_seconds) in [(Codec::Avif, 120), (Codec::WebP, 30)] {
+        let job = job(codec).unwrap();
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: the job and the writable limits structure stay live during the query.
+        unsafe {
+            QueryInformationJobObject(
+                Some(job.0),
+                JobObjectExtendedLimitInformation,
+                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&limits) as u32,
+                None,
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            limits.BasicLimitInformation.PerProcessUserTimeLimit,
+            cpu_seconds * 10_000_000
+        );
+        assert!(
+            limits
+                .BasicLimitInformation
+                .LimitFlags
+                .contains(JOB_OBJECT_LIMIT_PROCESS_TIME)
+        );
+        assert_eq!(limits.ProcessMemoryLimit, 1024 * 1024 * 1024);
+    }
+}
+
+#[test]
+fn an_exited_producer_does_not_need_the_last_writer_to_close() {
+    let job = job(Codec::WebP).unwrap();
+    let (producer, _, _) = launch(&command("exit 0"), &job).unwrap();
+    // SAFETY: producer is owned until all reply checks finish.
+    assert_eq!(
+        unsafe { WaitForSingleObject(producer.0, 10_000) },
+        WAIT_OBJECT_0
+    );
+
+    let (pipe, writer) = reply_pipe(&SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        ..Default::default()
+    })
+    .unwrap();
+    let writer = std::mem::ManuallyDrop::new(writer);
+    // SAFETY: ownership of the write handle transfers to File.
+    let mut writer = unsafe { File::from_raw_handle(writer.0.0) };
+    let cancellation = Cancellation::default();
+    let budget = Budget::new(&cancellation, Duration::from_secs(2));
+    let mut reader = ReplyPipe {
+        pipe: &pipe,
+        producer: producer.0,
+        budget: &budget,
+    };
+    codec::write_reply(&mut writer, Ok(b"complete frame")).unwrap();
+    assert_eq!(reader.receive(100).unwrap().unwrap(), b"complete frame");
+
+    codec::write_reply(&mut writer, Ok(b"complete frame")).unwrap();
+    writer.write_all(b"x").unwrap();
+    assert_eq!(
+        reader.receive(100).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    writer.write_all(b"MC").unwrap();
+    assert_eq!(
+        reader.receive(100).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    // The duplicate writer stays open throughout, including for the incomplete frame.
 }
 
 #[test]

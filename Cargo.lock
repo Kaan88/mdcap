@@ -1841,14 +1841,17 @@ version = "0.1.0"
 name = "mdcap-codec"
 version = "0.1.0"
 dependencies = [
+ "avif-parse",
  "image-webp",
  "jixel",
  "jpeg-encoder",
+ "jxl-oxide",
  "libwebp-sys2 0.2.0",
  "mdcap-model",
  "mdcap-proto",
  "moxcms",
  "png",
+ "rav1d",
  "ravif",
  "windows",
 ]

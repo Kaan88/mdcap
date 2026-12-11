@@ -1,4 +1,4 @@
-//! Cheap structural checks at the publication boundary. Full bitstream decoding belongs in tests.
+//! Cheap structural checks at both ends of the worker boundary.
 
 use std::io;
 

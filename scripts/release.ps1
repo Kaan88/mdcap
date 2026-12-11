@@ -14,6 +14,7 @@ if ((Test-Path Env:RUSTFLAGS) -or (Test-Path Env:CARGO_ENCODED_RUSTFLAGS)) {
 }
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'release-imports.ps1')
+. (Join-Path $PSScriptRoot 'release-build.ps1')
 Push-Location $root
 try {
     $cargo = Get-Content -LiteralPath Cargo.toml -Raw
@@ -53,6 +54,7 @@ try {
     }
     if (-not $dumpbin) { throw 'MSVC dumpbin.exe was not found. Use an x64 Visual Studio Developer PowerShell.' }
 
+    Clear-MdcapNativeCodecArtifacts
     $artifactPaths = @{}
     & cargo build --release --locked -p mdcap -p mdcap-app --message-format=json-render-diagnostics |
         ForEach-Object {
