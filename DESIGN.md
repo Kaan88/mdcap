@@ -1374,7 +1374,8 @@ for it:
   hook route (b) is no longer the assumed one.
 - Checking that the hotkeys are still ours is driven by events, not by a clock: the system's
   messages for resume from sleep, session unlock and the taskbar being created again.
-- No file watching. The library is cleaned at start-up and after a capture, never on a schedule.
+- The settings directory uses a Windows change notification in the resident wait set. The
+  library has no watcher and is cleaned at start-up and after a capture.
 - The update check runs once at start-up and otherwise only when asked.
 - No capture session, no audio session and no encoder exists while idle, so the compositor and
   the audio service do no work for us either.

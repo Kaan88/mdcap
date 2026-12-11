@@ -199,7 +199,7 @@ end;
 
 procedure CurStepChanged(Step: TSetupStep);
 var
-  Pending, ResidentExe: String;
+  Pending, ResidentExe, StartupSetting: String;
   LaunchCode: Integer;
   Value: String;
 begin
@@ -208,6 +208,12 @@ begin
   ReleaseLaunchGate;
   Value := RestartValue;
   ResidentExe := ExpandConstant('{app}\mdcap.exe');
+  if WizardIsTaskSelected('startup') then
+    StartupSetting := 'on'
+  else
+    StartupSetting := 'off';
+  if (not ExecAsOriginalUser(ResidentExe, '--configure-startup ' + StartupSetting, '', SW_HIDE, ewWaitUntilTerminated, LaunchCode)) or (LaunchCode <> 0) then
+    Log('Could not save the start-at-sign-in choice: ' + IntToStr(LaunchCode));
   if Updating then
   begin
     if RegQueryStringValue(HKCU, 'Software\mdcap', Value, Pending)

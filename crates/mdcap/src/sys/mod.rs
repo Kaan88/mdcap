@@ -15,6 +15,7 @@ pub mod recovery;
 pub mod registry;
 pub mod resident;
 pub mod selftest;
+mod settings;
 mod shutdown;
 pub mod single;
 
@@ -204,6 +205,18 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
         return shutdown::for_setup(&title, options.setup_exe.as_deref().map(Path::new));
     }
     match command {
+        Command::ConfigureStartup(enabled) => {
+            console();
+            match mdcap_settings::Store::per_user()
+                .and_then(|store| store.update(|settings| settings.start_with_windows = enabled))
+            {
+                Ok(_) => 0,
+                Err(error) => {
+                    eprintln!("Could not save the startup choice: {error}");
+                    1
+                }
+            }
+        }
         Command::Selftest => {
             console();
             selftest::run()
@@ -223,12 +236,19 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
                     return 1;
                 }
             };
+            let enabled = command == Command::Takeover;
+            let result = if enabled {
+                registry::apply(&backup_path())
+            } else {
+                registry::restore(&backup_path())
+            };
+            let result = if options.setup_gate.is_none() && options.instance.is_none() {
+                settings::persist_takeover(result, enabled)
+            } else {
+                result
+            };
             print_result(
-                if command == Command::Takeover {
-                    registry::apply(&backup_path())
-                } else {
-                    registry::restore(&backup_path())
-                },
+                result,
                 "Restart Explorer (or sign out and in) for this to take effect.",
             )
         }

@@ -272,6 +272,11 @@ struct App {
     hwnd: HWND,
     log: Log,
     rows: Vec<RowState>,
+    settings: mdcap_model::settings::Settings,
+    settings_sub: super::settings::Subscription,
+    external_keys: bool,
+    profile_settings: bool,
+    settings_loaded: bool,
     paused: bool,
     standby: Standby,
     children: Vec<(ChildId, Child)>,
@@ -331,7 +336,25 @@ impl Resident {
                 return 1;
             }
         };
-        let table = load_table(&config, &mut log);
+        let settings = mdcap_model::settings::Settings::default();
+        let table = if config.keys_given {
+            load_table(&config, &mut log)
+        } else {
+            settings.keys.clone()
+        };
+        let profile_settings =
+            config.instance.is_none() && !config.keys_given && config.recovery_library.is_none();
+        let settings_sub = if config.instance.is_none() || config.recovery_library.is_some() {
+            super::settings::Subscription::start(
+                mdcap_settings::Store::for_run(
+                    config.recovery_library.as_deref(),
+                    config.instance.as_deref(),
+                ),
+                |line| log.line(line),
+            )
+        } else {
+            super::settings::Subscription::default()
+        };
         APP_IMAGE.with(|image| {
             *image.borrow_mut() = config
                 .app
@@ -383,6 +406,11 @@ impl Resident {
             hwnd,
             log,
             rows,
+            settings,
+            settings_sub,
+            external_keys: config.keys_given,
+            profile_settings,
+            settings_loaded: false,
             paused: false,
             standby: Standby::new(),
             children: Vec::new(),
@@ -409,7 +437,9 @@ impl Resident {
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         with_app(|a| {
-            a.register_all("start");
+            if a.settings_sub.handles().next().is_none() || a.external_keys {
+                a.register_all("start");
+            }
             a.feed(Event::Begin);
             a.log.flush();
         });
@@ -567,6 +597,7 @@ fn run_loop() -> i32 {
 /// [`SERVICE_TIMER`] runs it while a native modal loop holds the thread.
 fn service() {
     with_app(|a| {
+        a.poll_settings();
         a.poll_children();
         a.poll_recovery();
         a.open_pending_editor();
@@ -666,7 +697,74 @@ impl App {
             .flat_map(|child| child.wait_handles().into_iter().map(|(handle, _)| handle))
             .chain(self.recovery.wait_handles())
             .chain(self.log.wait_handle())
+            .chain(self.settings_sub.handles())
             .collect()
+    }
+
+    fn poll_settings(&mut self) {
+        let Some(result) = self.settings_sub.poll(|line| self.log.line(line)) else {
+            return;
+        };
+        let loaded = match result {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.log.line(&format!("settings reload: {error}"));
+                if !self.settings_loaded {
+                    self.register_all("settings unavailable");
+                }
+                return;
+            }
+        };
+        for warning in loaded.warnings {
+            self.log.line(&format!("settings: {warning}"));
+        }
+        let first = !std::mem::replace(&mut self.settings_loaded, true);
+        let previous = std::mem::replace(&mut self.settings, loaded.settings);
+        let takeover_changed =
+            first || previous.windows_key_takeover != self.settings.windows_key_takeover;
+        if self.profile_settings {
+            if takeover_changed {
+                match super::settings::takeover(&self.settings) {
+                    Ok(true) => {
+                        let text =
+                            "Windows key settings changed. Restart Explorer or sign out and in.";
+                        self.log.line(text);
+                        self.queue_balloon(Balloon {
+                            text: text.into(),
+                            warning: true,
+                            open: None,
+                        });
+                    }
+                    Ok(false) => {}
+                    Err(error) => self.log.line(&format!("Windows key settings: {error}")),
+                }
+            }
+            if (first || previous.start_with_windows != self.settings.start_with_windows)
+                && let Err(error) =
+                    std::env::current_exe()
+                        .map_err(|e| e.to_string())
+                        .and_then(|exe| {
+                            super::settings::startup(self.settings.start_with_windows, &exe)
+                        })
+            {
+                self.log.line(&format!("Start at sign-in: {error}"));
+            }
+        }
+        let keys_changed = !self.external_keys && (first || previous.keys != self.settings.keys);
+        if keys_changed {
+            self.unregister_all(false);
+            let (rows, notes) = keys::plan(&self.settings.keys);
+            self.rows = rows;
+            for note in notes {
+                self.log.line(&note);
+            }
+        }
+        if keys_changed || (takeover_changed && self.profile_settings) {
+            if self.paused {
+                self.unregister_all(true);
+            }
+            self.register_all("settings");
+        }
     }
 
     fn start_recovery(&mut self) {
@@ -994,6 +1092,16 @@ impl App {
                 continue;
             }
             let id = RowState::id(i);
+            if !self.settings.windows_key_takeover
+                && super::settings::windows_capture_key(state.row.key)
+            {
+                // SAFETY: any registration being removed belongs to this resident window.
+                unsafe {
+                    let _ = UnregisterHotKey(Some(self.hwnd), id);
+                }
+                state.held = Held::Paused;
+                continue;
+            }
             let (mods, vk) = keys::hotkey_numbers(&state.row.key);
             // SAFETY: registrations on our own window.
             unsafe {
@@ -1515,7 +1623,7 @@ impl App {
     }
 
     /// A capture asked for by a key, the tray or `--capture`; `qpc` was read first.
-    fn capture(&mut self, shot: Shot, source: &str) {
+    fn capture(&mut self, mut shot: Shot, source: &str) {
         if QUITTING.get() {
             return;
         }
@@ -1528,6 +1636,7 @@ impl App {
             self.change_take(|a| a.recording.press(shot, edge, now_ms()));
             return;
         }
+        shot.after = self.settings.resolve_after(shot.after);
         let mode = shot.mode.to_text();
         self.feed(Event::Hotkey(shot));
         self.log.line(&format!("{source}: capture {mode}"));
@@ -1752,7 +1861,10 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
             std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok()
         })
         .unwrap_or(false),
-        Request::Foreground(_) | Request::EditorReady(_) | Request::EditorAdmission => false, // Handled synchronously in WM_COPYDATA.
+        Request::Foreground(_)
+        | Request::EditorReady(_)
+        | Request::EditorAdmission
+        | Request::HotkeyStatus(_) => false, // Handled synchronously in WM_COPYDATA.
         Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
             if let Some(text) = crate::recording::completion_text(&request) {
                 app.completion_notice(text);
@@ -1793,6 +1905,9 @@ impl Resident {
                     windows_keys_taken: taken,
                     standby: a.standby.word(),
                 });
+                if !a.profile_settings {
+                    items.retain(|item| !matches!(item, Item::Entry { id, .. } if *id == Command::TakeWindowsKeys.id() || *id == Command::GiveWindowsKeysBack.id()));
+                }
                 if end_offer.is_some() {
                     menu::offer_end_recording(&mut items);
                 }
@@ -1923,6 +2038,9 @@ impl Resident {
             return;
         }
         match command {
+            Command::Settings => {
+                with_app(|a| a.start_role(Role::Settings));
+            }
             Command::Open => {
                 with_app(|a| a.start_role(Role::Main));
             }
@@ -2057,7 +2175,12 @@ fn take_keys(hwnd: HWND) {
         return;
     }
     let result = super::registry::apply(&super::backup_path());
-    finish_registry(hwnd, "takeover", result, answer == IDYES);
+    finish_registry(
+        hwnd,
+        "takeover",
+        super::settings::persist_takeover(result, true),
+        answer == IDYES,
+    );
 }
 
 /// The menu's "Give the Windows keys back…".
@@ -2079,7 +2202,12 @@ fn give_keys_back(hwnd: HWND) {
         return;
     }
     let result = super::registry::restore(&super::backup_path());
-    finish_registry(hwnd, "restore", result, answer == IDYES);
+    finish_registry(
+        hwnd,
+        "restore",
+        super::settings::persist_takeover(result, false),
+        answer == IDYES,
+    );
 }
 
 fn finish_registry(hwnd: HWND, what: &str, result: Result<Vec<String>, String>, restart: bool) {
@@ -2169,7 +2297,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let id = wp.0 as i32;
                 match RowState::index(id, a.rows.len()) {
                     Some(i) => {
-                        let row = a.rows[i].row.clone();
+                        let state = &a.rows[i];
+                        let (mods, vk) = keys::hotkey_numbers(&state.row.key);
+                        let event = lp.0 as u32;
+                        if !matches!(state.held, Held::Yes)
+                            || event >> 16 != vk
+                            || event & 0xF != mods & 0xF
+                        {
+                            return;
+                        }
+                        let row = state.row.clone();
                         // Sent first; the log line only after (and only queued).
                         a.capture(
                             Shot {
@@ -2313,6 +2450,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Accepted now, served from the queue when the resident is free: a request that
             // arrives during a nested wait is never refused for it.
             let ok = match request {
+                Some(Request::HotkeyStatus(row)) => with_app(|app| {
+                    app.rows
+                        .iter()
+                        .find(|state| state.row.to_text() == row)
+                        .map_or(0, |state| match &state.held {
+                            Held::Yes => 1,
+                            Held::Paused => 2,
+                            Held::Refused(detail) => detail
+                                .split_whitespace()
+                                .next()
+                                .and_then(|code| {
+                                    u32::from_str_radix(code.trim_start_matches("0x"), 16).ok()
+                                })
+                                .map_or(4, |code| code as usize),
+                            _ => 4,
+                        })
+                })
+                .unwrap_or(0),
                 // Answered at once: the editor waits, suspended, until this returns, so the
                 // right to come to the front is handed on before its window exists.
                 Some(Request::Foreground(pid)) => usize::from(APP_IMAGE.with(|image| {
@@ -2471,6 +2626,11 @@ mod tests {
             hwnd: HWND::default(),
             log: Log::new(PathBuf::from("unused-quit-test.log")),
             rows: Vec::new(),
+            settings: Default::default(),
+            settings_sub: Default::default(),
+            external_keys: false,
+            profile_settings: false,
+            settings_loaded: false,
             paused: false,
             standby,
             children: vec![(1, sleeping_child(&job))],

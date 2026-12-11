@@ -113,8 +113,17 @@ pub fn apply(backup: &Path) -> Result<Vec<String>, String> {
     let mut done = vec![format!("saved the previous values to {}", backup.display())];
     let mut failed = false;
     for c in takeover::changes() {
-        match write(c.key, c.value, &c.new) {
-            Ok(()) => done.push(format!("set HKCU\\{}\\{} = {}", c.key, c.value, c.new.show())),
+        let original = saved
+            .iter()
+            .find(|item| item.key == c.key && item.value == c.value);
+        let desired = desired_takeover(&c, original.map(|item| &item.old));
+        match write(c.key, c.value, &desired) {
+            Ok(()) => done.push(format!(
+                "set HKCU\\{}\\{} = {}",
+                c.key,
+                c.value,
+                desired.show()
+            )),
             Err(e) => {
                 failed = true;
                 done.push(format!("FAILED HKCU\\{}\\{}: {e}", c.key, c.value));
@@ -123,6 +132,26 @@ pub fn apply(backup: &Path) -> Result<Vec<String>, String> {
     }
     if failed { Err(done.join("
 ")) } else { Ok(done) }
+}
+
+/// Preserve any other Explorer shortcuts the user had already disabled.
+pub(super) fn desired_takeover(change: &takeover::Change, previous: Option<&Val>) -> Val {
+    match (&change.new, previous) {
+        (Val::Sz(want), Some(Val::Sz(existing))) => {
+            let mut merged = existing.clone();
+            for letter in want.chars() {
+                if !merged.contains(letter) {
+                    merged.push(letter);
+                }
+            }
+            Val::Sz(merged)
+        }
+        _ => change.new.clone(),
+    }
+}
+
+pub(super) fn takeover_matches(change: &takeover::Change, current: &Val) -> bool {
+    &desired_takeover(change, Some(current)) == current
 }
 
 /// The saved values in `backup`, refused when the file is missing, damaged or names a value the
@@ -152,7 +181,14 @@ pub fn restore(backup: &Path) -> Result<Vec<String>, String> {
     let mut done = Vec::new();
     let mut failed = false;
     for s in &saved {
-        match write(&s.key, &s.value, &s.old) {
+        let restored = write(&s.key, &s.value, &s.old).and_then(|()| {
+            if read(&s.key, &s.value).ok().as_ref() == Some(&s.old) {
+                Ok(())
+            } else {
+                Err("restored value did not verify".into())
+            }
+        });
+        match restored {
             Ok(()) => done.push(format!(
                 "restored HKCU\\{}\\{} = {}",
                 s.key,
