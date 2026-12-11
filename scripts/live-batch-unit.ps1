@@ -243,6 +243,47 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
 }
 
 & {
+    # Resident log lines exactly as crates/mdcap/src/sys/resident.rs writes them (its test
+    # `the_record_log_lines_are_the_ones_the_live_batch_reads` pins the same text).
+    $trayTake = @(
+        '2026-12-11 10:00:00.120 menu: shown for 1400 ms, chose 104'
+        '2026-12-11 10:00:00.121 menu: record key: start'
+        '2026-12-11 10:00:00.122 record: pick dispatched (record)'
+        '2026-12-11 10:00:04.000 capture done: id=00000000000000000001-0000000000000000 outcome=recording-started'
+        '2026-12-11 10:00:09.000 menu: shown for 900 ms, chose 110'
+        '2026-12-11 10:00:09.001 menu: stop recording'
+        '2026-12-11 10:00:09.002 record: stop Selection(SessionToken(7), Selection { attempt: AttemptId(3), generation: 1 })'
+    )
+    Assert-Equal (Get-ProductRecordStarts $trayTake 'menu' 'record') 1 'tray start is read from the resident log'
+    Assert-Equal (Get-ProductRecordStarts $trayTake 'hotkey' 'record') 0 'a tray start is not a hotkey start'
+    Assert-Equal (Get-ProductRecordStarts $trayTake 'menu' 'record-last-region') 0 'the mode must match'
+    Assert-Equal ([bool]($trayTake -match 'menu: stop recording$')) $true 'tray Stop line'
+    $keyTake = @(
+        '2026-12-11 10:01:00.000 hotkey: record key: start'
+        '2026-12-11 10:01:00.001 record: pick dispatched (record)'
+        '2026-12-11 10:01:00.002 hotkey: Win+Shift+R'
+        '2026-12-11 10:01:08.000 hotkey: record key: stop'
+        '2026-12-11 10:01:08.001 record: stop Attempt(TakeKey { session: SessionToken(7), attempt: AttemptId(4) })'
+        '2026-12-11 10:01:08.002 hotkey: Win+Shift+R'
+    )
+    Assert-Equal (Get-ProductRecordStarts $keyTake 'hotkey' 'record') 1 'the Stop press is not counted as a second start'
+    Assert-Equal ([bool]($keyTake -match 'hotkey: record key: stop$')) $true 'key Stop line'
+    $keys = @($keyTake | Select-String 'hotkey: (\S+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+    Assert-Equal ($keys -join ',') 'Win+Shift+R,Win+Shift+R' 'record key decisions are not mistaken for key names'
+    $asked = @(
+        '2026-12-11 10:02:00.000 hotkey: record key: ask the recorder first'
+        '2026-12-11 10:02:00.300 record: pick dispatched (record-last-region)'
+    )
+    Assert-Equal (Get-ProductRecordStarts $asked 'hotkey' 'record-last-region') 1 'a start that first asked the recorder'
+    $twice = $trayTake + $trayTake
+    Assert-Equal (Get-ProductRecordStarts $twice 'menu' 'record') 2 'back-to-back takes'
+    $old = @('2026-12-11 09:00:00.000 menu: capture record')
+    Assert-Equal (Get-ProductRecordStarts $old 'menu' 'record') 0 'the pre-take-model line is not a start'
+    $undelivered = @('2026-12-11 10:03:00.000 menu: record key: start')
+    Assert-Equal (Get-ProductRecordStarts $undelivered 'menu' 'record') 0 'a decision without a dispatched pick is not a start'
+}
+
+& {
     # Window reuse: the owner keeps its first command line while its status file names the
     # capture it shows now.
     $library = Join-Path ([IO.Path]::GetTempPath()) ('mdcap-batch-window-' + [guid]::NewGuid().ToString('N'))

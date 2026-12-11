@@ -4,6 +4,22 @@ function Get-ProductRecordJournal([string]$Path) {
     }
 }
 
+# How many recording picks the resident log shows were started by this route and mode.
+# The resident writes two lines for a start (crates/mdcap/src/sys/resident.rs, pinned by its
+# test `the_record_log_lines_are_the_ones_the_live_batch_reads`):
+#   "<source>: record key: start"            the decision for a press ("menu" or "hotkey")
+#   "record: pick dispatched (<mode>)"       the pick went to the capture helper
+# A press that first has to ask an unknown recorder logs "ask the recorder first" and its
+# dispatch follows when the recorder answers. A press that stops a take logs "stop" and is
+# never counted as a start.
+function Get-ProductRecordStarts([string[]]$Log, [string]$Route, [string]$Mode) {
+    $decided = [regex]::Escape($Route) + ': record key: (start|ask the recorder first)$'
+    $dispatched = 'record: pick dispatched \(' + [regex]::Escape($Mode) + '\)$'
+    $presses = @($Log | Where-Object { $_ -match $decided }).Count
+    $picks = @($Log | Where-Object { $_ -match $dispatched }).Count
+    [Math]::Min($presses, $picks)
+}
+
 function Get-ProductRecordStandby([string]$Resident, [string]$Name) {
     $statusPath = Join-Path $itemPath "$Name-status.txt"
     Invoke-BatchCommand $Resident @('--status', $statusPath)
@@ -144,12 +160,12 @@ function Invoke-ProductRecordRoute {
     $app = Join-Path $targetDir 'release\mdcap-app.exe'
     $residentLog = Join-Path $env:LOCALAPPDATA 'mdcap\log\resident.log'
     $cases = @(
-        @{ Name = 'tray-region-bar'; Count = 1; Intent = 'menu: capture record$'; Steps = 'Use tray Record, drag a region in the picker and accept. Stop with the bar.' }
-        @{ Name = 'key-window-key'; Count = 1; Intent = 'hotkey: capture record$'; Steps = 'Press the configured Record hotkey, choose a window and accept. Stop by physically pressing the same key again.' }
-        @{ Name = 'tray-display-tray'; Count = 1; Intent = 'menu: capture record$'; Steps = 'Use tray Record, choose a display and accept. Stop with the native tray menu.' }
-        @{ Name = 'last-region'; Count = 1; Intent = 'hotkey: capture record-last-region$'; Steps = 'Press the configured RecordLastRegion hotkey, confirm the screenshot region was restored, then accept and stop.' }
-        @{ Name = 'cancel'; Count = 0; Intent = 'menu: capture record$'; Steps = 'Use tray Record and press Escape before Accept.' }
-        @{ Name = 'back-to-back'; Count = 2; Intent = 'menu: capture record$'; Steps = 'Use tray Record for two takes. As soon as the first Stop finishes, start the second without waiting for the first editor or copy. Leave the second editor open.' }
+        @{ Name = 'tray-region-bar'; Count = 1; Route = 'menu'; Mode = 'record'; Steps = 'Use tray Record, drag a region in the picker and accept. Stop with the bar.' }
+        @{ Name = 'key-window-key'; Count = 1; Route = 'hotkey'; Mode = 'record'; Steps = 'Press the configured Record hotkey, choose a window and accept. Stop by physically pressing the same key again.' }
+        @{ Name = 'tray-display-tray'; Count = 1; Route = 'menu'; Mode = 'record'; Steps = 'Use tray Record, choose a display and accept. Stop with the native tray menu.' }
+        @{ Name = 'last-region'; Count = 1; Route = 'hotkey'; Mode = 'record-last-region'; Steps = 'Press the configured RecordLastRegion hotkey, confirm the screenshot region was restored, then accept and stop.' }
+        @{ Name = 'cancel'; Count = 0; Route = 'menu'; Mode = 'record'; Steps = 'Use tray Record and press Escape before Accept.' }
+        @{ Name = 'back-to-back'; Count = 2; Route = 'menu'; Mode = 'record'; Steps = 'Use tray Record for two takes. As soon as the first Stop finishes, start the second without waiting for the first editor or copy. Leave the second editor open.' }
     )
 
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -176,8 +192,15 @@ function Invoke-ProductRecordRoute {
             $standby = $nextStandby
             $log = @(Get-Content -LiteralPath $residentLog | Select-Object -Skip $oldLogCount)
             $log | Set-Content -LiteralPath (Join-Path $itemPath "$name-resident.log") -Encoding UTF8
-            if (@($log -match $case.Intent).Count -ne [Math]::Max(1, $case.Count)) {
-                throw "$name did not log the expected start route."
+            $starts = Get-ProductRecordStarts $log $case.Route $case.Mode
+            if ($starts -ne [Math]::Max(1, $case.Count)) {
+                throw "$name did not log the expected start route ($starts found)."
+            }
+            if ($name -eq 'key-window-key' -and !($log -match 'hotkey: record key: stop$')) {
+                throw 'The second key press was not logged as a Stop.'
+            }
+            if ($name -eq 'tray-display-tray' -and !($log -match 'menu: stop recording$')) {
+                throw 'The tray Stop was not dispatched.'
             }
             if ($name -eq 'key-window-key') {
                 $keys = @($log | Select-String 'hotkey: (\S+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
